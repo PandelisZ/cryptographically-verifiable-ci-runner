@@ -747,8 +747,10 @@ impl Replica {
                 store.remove(gone)?;
             }
             if !p.object_removals.is_empty() {
+                // The server already applied the orphan rule; the local
+                // put_at was not aged with it, so forget without re-checking.
                 let ids: Vec<&str> = p.object_removals.iter().map(String::as_str).collect();
-                let _ = store.remove_objects(&ids)?;
+                let _ = store.forget_objects(&ids)?;
             }
             for r in p.attestations.values() {
                 put_copy(store, &r.key, &r.target, &r.value, r.columns.as_ref())?;
@@ -870,8 +872,11 @@ fn apply_changes(store: &SqliteStore, c: &Changes, full: bool) -> Result<(), Sto
         }
     }
     if !c.gone_objects.is_empty() {
+        // Server `gone` rows: drop locally without grace/orphan re-check
+        // (the local put_at is not aged when the conformance world ages
+        // the server, and the peer already decided these ids are gone).
         let ids: Vec<&str> = c.gone_objects.iter().map(String::as_str).collect();
-        let _ = store.remove_objects(&ids)?;
+        let _ = store.forget_objects(&ids)?;
     }
     for (k, target, value) in &c.attestations {
         match value {

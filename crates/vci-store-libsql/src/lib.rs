@@ -720,15 +720,17 @@ impl AttestationStore for LibsqlStore {
     /// hold them yet, or holds them with a `put_at` the batch refreshes).
     /// Outside a batch, applied at once.
     fn remove_objects(&self, ids: &[&str]) -> Result<usize, StoreError> {
-        let remote = match &self.inner {
-            Inner::Local(s) => return s.remove_objects(ids),
-            Inner::Remote(r) => r,
-            Inner::Replica(p) => &p.remote,
-        };
-        if batch::is_open(remote) {
-            return batch::remove_objects(remote, ids);
+        match &self.inner {
+            Inner::Local(s) => s.remove_objects(ids),
+            Inner::Remote(r) if batch::is_open(r) => batch::remove_objects(r, ids),
+            Inner::Remote(r) => r.remove_objects_now(ids, &BTreeSet::new(), None),
+            Inner::Replica(p) if batch::is_open(&p.remote) => batch::remove_objects(&p.remote, ids),
+            Inner::Replica(p) => {
+                p.writable()?;
+                p.remote
+                    .remove_objects_now(ids, &BTreeSet::new(), Some(&p.after()))
+            }
         }
-        remote.remove_objects_now(ids, &BTreeSet::new())
     }
 
     fn orphan_objects(&self) -> Result<Vec<String>, StoreError> {
@@ -742,8 +744,11 @@ impl AttestationStore for LibsqlStore {
     fn prune_state_objects(&self, older_than: Duration) -> Result<usize, StoreError> {
         match &self.inner {
             Inner::Local(s) => s.prune_state_objects(older_than),
-            Inner::Remote(r) => r.prune_state_objects(older_than),
-            Inner::Replica(p) => p.remote.prune_state_objects(older_than),
+            Inner::Remote(r) => r.prune_state_objects(older_than, None),
+            Inner::Replica(p) => {
+                p.writable()?;
+                p.remote.prune_state_objects(older_than, Some(&p.after()))
+            }
         }
     }
 

@@ -2558,6 +2558,7 @@ impl Remote {
         &self,
         ids: &[&str],
         keep: &BTreeSet<String>,
+        after: Option<&crate::batch::After>,
     ) -> Result<usize, StoreError> {
         for id in ids {
             key::check_object_id(id)?;
@@ -2587,6 +2588,11 @@ impl Remote {
             Err(Fail::Store(e)) => return Err(e),
         }
         self.objects_removed(&found);
+        if let Some(after) = after {
+            let mut p = crate::batch::Pending::with_after(None);
+            p.object_removals = found.iter().cloned().collect();
+            after(&p);
+        }
         Ok(found.len())
     }
 
@@ -2608,7 +2614,11 @@ impl Remote {
     /// Remove every state object put more than `older_than` ago,
     /// referenced or not (one request asks, one removes with a `gone` row
     /// each); how many.
-    pub(crate) fn prune_state_objects(&self, older_than: Duration) -> Result<usize, StoreError> {
+    pub(crate) fn prune_state_objects(
+        &self,
+        older_than: Duration,
+        after: Option<&crate::batch::After>,
+    ) -> Result<usize, StoreError> {
         let t = self.ready()?;
         if self.version()?.is_none() || !self.v2()? {
             return Ok(0);
@@ -2637,6 +2647,11 @@ impl Remote {
             Err(Fail::Store(e)) => return Err(e),
         }
         self.objects_removed(&found);
+        if let Some(after) = after {
+            let mut p = crate::batch::Pending::with_after(None);
+            p.object_removals = found.iter().cloned().collect();
+            after(&p);
+        }
         Ok(found.len())
     }
 

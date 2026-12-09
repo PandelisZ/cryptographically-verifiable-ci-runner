@@ -758,7 +758,9 @@ pub(crate) fn put(remote: &Remote, att: &NewAttestation<'_>) -> Result<StoredEnv
 pub(crate) fn put_manifest(remote: &Remote, root: &str, bytes: &[u8]) -> Result<bool, StoreError> {
     check_manifest(root, bytes)?;
     remote.ready()?;
-    if remote.finished()? {
+    // Cached schema only: a status probe here would talk to the server
+    // inside a deferred batch (c30) before the batch's write.
+    if remote.known_finished() {
         return Err(StoreError::Unsupported {
             backend: KIND,
             operation: "format-1 manifests after `vci store upgrade --finish`",
