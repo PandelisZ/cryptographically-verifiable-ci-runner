@@ -24,7 +24,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,8 +46,14 @@ use crate::conn::{
     json_list, opt_int, opt_text, text,
 };
 
-/// The newest schema version this vci reads and writes.
-pub(crate) const SUPPORTED: u32 = 1;
+/// The newest schema version this vci reads and writes. Version 2 is a
+/// namespace past `vci store upgrade --finish`: no `manifests` table and no
+/// change log (STORE-V2 section 5 step 4).
+pub(crate) const SUPPORTED: u32 = 2;
+
+/// The schema version a new namespace gets, and keeps while a format-1 row
+/// can exist (or while `--finish` has not dropped `manifests` and the log).
+pub(crate) const SCHEMA_V1: u32 = 1;
 
 /// Keys, test keys or roots per request.
 const CHUNK: usize = 5_000;
@@ -147,10 +155,15 @@ pub(crate) struct Tables {
     /// The SQLite store's statements over these tables.
     pub(crate) shared: Sql,
     pub(crate) log: String,
+    /// `<prefix>tx`: commit nonces for write transactions (survives
+    /// `--finish`; the change log does not).
+    pub(crate) tx: String,
     /// The DDL: `vci_schema`, the SQLite store's tables, the log.
     pub(crate) ddl: Vec<String>,
     list_units: String,
     values_with_bases: String,
+    /// Values alone (no manifests join): a namespace past `--finish`.
+    values_only: String,
     manifests_and_bases: String,
     manifests_of: String,
     read_units: String,
@@ -191,6 +204,9 @@ pub(crate) struct Tables {
     /// rows and, by `seq`, the attestations (`?4`: the format-3 cursor) and
     /// the `gone` rows.
     pub(crate) sync_v2: String,
+    /// The sync on a finished namespace (version 2): no log, no manifests;
+    /// attestations, objects and `gone` by `seq`, including object rows.
+    pub(crate) sync_finished: String,
     /// The namespace's version, format-3 flag and whether it holds a
     /// manifest ([`status_v2`]).
     status_v2: String,
@@ -255,8 +271,12 @@ const STATUS: &str = "SELECT version, log_floor FROM vci_schema WHERE ns = ?1";
 /// has written: then [`STATUS`]); `Tables::status_v2`, since the
 /// manifests table is the namespace's.
 fn status_v2(manifests: &str) -> String {
+    // Version 2 has dropped `manifests`: short-circuit so the EXISTS is
+    // never evaluated against a missing table (SQLite CASE stops early).
     format!(
-        "SELECT version, log_floor, v2, EXISTS (SELECT 1 FROM {manifests}) \
+        "SELECT version, log_floor, v2, \
+           CASE WHEN version >= {SUPPORTED} THEN 0 \
+                ELSE EXISTS (SELECT 1 FROM {manifests}) END \
          FROM vci_schema WHERE ns = ?1"
     )
 }
@@ -359,13 +379,32 @@ impl Tables {
         out.push(format!("CREATE INDEX IF NOT EXISTS {g}_seq ON {g} (seq)"));
         out.push(format!("CREATE INDEX IF NOT EXISTS {g}_at ON {g} (at)"));
         out.push(format!(
+            "CREATE TABLE IF NOT EXISTS {}tx (nonce TEXT NOT NULL PRIMARY KEY, at INTEGER NOT NULL)",
+            self.prefix
+        ));
+        out.push(format!(
             "INSERT INTO vci_schema (ns, prefix, version, vci_version, created_at, v2) \
-             VALUES ({}, {}, {SUPPORTED}, {}, {at}, 1) ON CONFLICT (ns) DO UPDATE SET v2 = 1",
+             VALUES ({}, {}, {SCHEMA_V1}, {}, {at}, 1) ON CONFLICT (ns) DO UPDATE SET v2 = 1",
             text(ns),
             text(&self.prefix),
             text(vci_version)
         ));
         out
+    }
+
+    /// Drop `manifests` and the change log and set the namespace to version
+    /// 2 (`vci store upgrade --finish`).
+    pub(crate) fn finish_ddl(&self, ns: &str, vci_version: &str) -> Vec<String> {
+        let (m, log) = (&self.names.manifests, &self.log);
+        vec![
+            format!("DROP TABLE IF EXISTS {m}"),
+            format!("DROP TABLE IF EXISTS {log}"),
+            format!(
+                "UPDATE vci_schema SET version = {SUPPORTED}, vci_version = {} WHERE ns = {}",
+                text(vci_version),
+                text(ns)
+            ),
+        ]
     }
 
     /// The upsert of objects, `rows` being one or more `(id, kind, put_at,
@@ -552,6 +591,7 @@ impl Tables {
         let mark_now = mark(&format!("(SELECT max(seq) FROM {log})"));
         let objects = format!("{prefix}objects");
         let gone = format!("{prefix}gone");
+        let tx = format!("{prefix}tx");
         let (o, g) = (&objects, &gone);
         let unreferenced = ["hdr", "tables_id", "shape", "state_obj"]
             .iter()
@@ -618,7 +658,44 @@ impl Tables {
                    WHERE ?2 = 0 AND seq > ?4 AND hex(substr(value, 1, 1)) = '76' \
                  UNION ALL \
                  SELECT 6, key, object, NULL, NULL, at, NULL, NULL, NULL FROM {g} \
-                   WHERE ?2 = 0 AND seq > ?4"
+                   WHERE ?2 = 0 AND seq > ?4 \
+                 UNION ALL \
+                 SELECT 7, id, CAST(kind AS TEXT), bytes, NULL, put_at, NULL, NULL, NULL FROM {o} \
+                   WHERE ?2 = 1 OR seq > ?4 \
+                 UNION ALL \
+                 SELECT 8, key, format, commit_id, platform, state, duration_ms, expires, \
+                   hdr || char(1) || coalesce(tables_id,'') || char(1) || coalesce(shape,'') \
+                     || char(1) || coalesce(state_obj,'') \
+                   FROM {a} WHERE (?2 = 1 OR seq > ?4) AND format IS NOT NULL"
+            ),
+            // Finished namespace (version 2): no log fingerprints, no manifests.
+            // Header mark fields are NULL; seq2 / gone_floor still drive the cursor.
+            sync_finished: format!(
+                "SELECT 0, NULL, NULL, \
+                   (SELECT created_at FROM vci_schema WHERE ns = ?3), \
+                   (SELECT version FROM vci_schema WHERE ns = ?3), \
+                   0, \
+                   0, \
+                   (SELECT seq FROM vci_schema WHERE ns = ?3), \
+                   (SELECT gone_floor FROM vci_schema WHERE ns = ?3) \
+                 UNION ALL \
+                 SELECT 5, key, target, value, encoding, NULL, NULL, NULL, NULL FROM {a} \
+                   WHERE ?2 = 0 AND seq > ?4 \
+                 UNION ALL \
+                 SELECT 1, key, target, value, encoding, NULL, NULL, NULL, NULL FROM {a} WHERE ?2 = 1 \
+                 UNION ALL \
+                 SELECT 6, key, object, NULL, NULL, at, NULL, NULL, NULL FROM {g} \
+                   WHERE ?2 = 0 AND seq > ?4 \
+                 UNION ALL \
+                 SELECT 6, key, object, NULL, NULL, at, NULL, NULL, NULL FROM {g} WHERE ?2 = 1 \
+                 UNION ALL \
+                 SELECT 7, id, CAST(kind AS TEXT), bytes, NULL, put_at, NULL, NULL, NULL FROM {o} \
+                   WHERE ?2 = 1 OR seq > ?4 \
+                 UNION ALL \
+                 SELECT 8, key, format, commit_id, platform, state, duration_ms, expires, \
+                   hdr || char(1) || coalesce(tables_id,'') || char(1) || coalesce(shape,'') \
+                     || char(1) || coalesce(state_obj,'') \
+                   FROM {a} WHERE (?2 = 1 OR seq > ?4) AND format IS NOT NULL"
             ),
             status_v2: status_v2(m),
             objects,
@@ -638,6 +715,9 @@ impl Tables {
                    AND (root IN (SELECT manifest_ref FROM {a} WHERE key IN ({set})) \
                      OR root IN (SELECT base FROM {m} WHERE base IS NOT NULL AND \
                        root IN (SELECT manifest_ref FROM {a} WHERE key IN ({set}))))"
+            ),
+            values_only: format!(
+                "SELECT 0, key, value, encoding, NULL FROM {a} WHERE key IN ({set})"
             ),
             manifests_and_bases: format!(
                 "SELECT root, value, encoding, base FROM {m} WHERE root IN ({set}) \
@@ -699,6 +779,7 @@ impl Tables {
             names,
             shared,
             log,
+            tx,
             ddl,
         }
     }
@@ -714,8 +795,9 @@ pub(crate) struct Remote {
     repo_id: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
     git_common_dir: PathBuf,
     tables: OnceLock<Tables>,
-    /// The schema version, once known.
-    version: OnceLock<u32>,
+    /// The schema version, once known (`0`: not yet; then 1 or 2). An
+    /// atomic so `--finish` can raise it from 1 to 2 on the same handle.
+    version: AtomicU32,
     cache: Mutex<Cache>,
     memo: Mutex<HashMap<String, BTreeMap<String, String>>>,
     flags: Mutex<Option<BTreeSet<String>>>,
@@ -829,7 +911,7 @@ impl Remote {
             repo_id,
             git_common_dir,
             tables: OnceLock::new(),
-            version: OnceLock::new(),
+            version: AtomicU32::new(0),
             cache: Mutex::new(Cache::default()),
             memo: Mutex::new(HashMap::new()),
             flags: Mutex::new(None),
@@ -855,8 +937,12 @@ impl Remote {
 
     /// Whether the namespace may hold a manifest (it did when the status
     /// was read, or that is not known): a write then collects the
-    /// manifests it leaves unreferenced.
+    /// manifests it leaves unreferenced. Past `--finish` (version 2) it
+    /// never does.
     pub(crate) fn manifests_may_exist(&self) -> bool {
+        if self.version.load(Ordering::Relaxed) >= SUPPORTED {
+            return false;
+        }
         self.manifests.load(Ordering::Relaxed) != 1
     }
 
@@ -1000,9 +1086,8 @@ impl Remote {
     /// newer than this vci, the namespace. Sends nothing.
     pub(crate) fn ready(&self) -> Result<&Tables, StoreError> {
         self.conn.check()?;
-        if let Some(&v) = self.version.get()
-            && v > SUPPORTED
-        {
+        let v = self.version.load(Ordering::Relaxed);
+        if v > SUPPORTED {
             return Err(Self::incompatible(v));
         }
         self.tables()
@@ -1189,11 +1274,12 @@ impl Remote {
     /// unless the database has no such column (none written by 2.9 yet),
     /// in which case the version alone is asked for, once more.
     pub(crate) fn version(&self) -> Result<Option<u32>, StoreError> {
-        if let Some(&v) = self.version.get() {
-            return if v > SUPPORTED {
-                Err(Self::incompatible(v))
+        let cached = self.version.load(Ordering::Relaxed);
+        if cached > 0 {
+            return if cached > SUPPORTED {
+                Err(Self::incompatible(cached))
             } else {
-                Ok(Some(v))
+                Ok(Some(cached))
             };
         }
         let ns = self.ns()?.to_owned();
@@ -1219,7 +1305,11 @@ impl Remote {
                     self.manifests
                         .store(if some >= 1 { 2 } else { 1 }, Ordering::Relaxed);
                 }
-                let _ = self.version.set(u32::try_from(v).unwrap_or(u32::MAX));
+                let v = u32::try_from(v).unwrap_or(u32::MAX);
+                self.version.store(v, Ordering::Relaxed);
+                if v >= SUPPORTED {
+                    self.manifests.store(1, Ordering::Relaxed);
+                }
                 self.version()
             }
             None => Ok(None),
@@ -1231,7 +1321,10 @@ impl Remote {
     /// newer one is refused.
     pub(crate) fn found_version(&self, v: i64) -> Result<(), StoreError> {
         let v = u32::try_from(v.clamp(0, i64::from(u32::MAX))).unwrap_or(u32::MAX);
-        let _ = self.version.set(v);
+        self.version.store(v, Ordering::Relaxed);
+        if v >= SUPPORTED {
+            self.manifests.store(1, Ordering::Relaxed);
+        }
         self.version().map(drop)
     }
 
@@ -1410,6 +1503,19 @@ impl Remote {
         Ok(true)
     }
 
+    /// Whether the namespace is past `vci store upgrade --finish` (schema
+    /// version 2: no `manifests`, no change log).
+    pub(crate) fn finished(&self) -> Result<bool, StoreError> {
+        Ok(self.version()?.is_some_and(|v| v >= SUPPORTED))
+    }
+
+    /// Like [`Remote::finished`], but only from what this handle already
+    /// knows (`0` / unknown → `false`): no status request. Used by the
+    /// replica sync so a no-op sync stays one statement on a new handle.
+    pub(crate) fn known_finished(&self) -> bool {
+        self.version.load(Ordering::Relaxed) >= SUPPORTED
+    }
+
     /// How many rows of the namespace are not format-3 records: what
     /// `vci store upgrade --finish` would have to wait for (STORE-V2
     /// section 5 step 4 refuses while one exists). Counted by the value,
@@ -1439,6 +1545,39 @@ impl Remote {
             .and_then(col_int)
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(0))
+    }
+
+    /// `vci store upgrade --finish` (STORE-V2 section 5 step 4): when no
+    /// format-1 row remains, drop `manifests` and the change log and set
+    /// `vci_schema.version = 2`. Refused with the count otherwise; at
+    /// version 2 already, nothing changes.
+    pub(crate) fn finish(&self) -> Result<crate::Finish, StoreError> {
+        use crate::Finish;
+        let t = self.ready()?;
+        match self.version()? {
+            None => {
+                self.create_or_upgrade(t, true)?;
+                self.version()?;
+            }
+            Some(v) if v >= SUPPORTED => return Ok(Finish::AlreadyFinished),
+            Some(_) => {}
+        }
+        let n = self.format_one_rows()?;
+        if n > 0 {
+            return Ok(Finish::FormatOneRows(n));
+        }
+        // Ensure the format-3 layout (and the tx table) before the drop.
+        self.ensure_v2()?;
+        let t = self.ready()?;
+        let ns = self.ns()?.to_owned();
+        let stmts = t.finish_ddl(&ns, env!("CARGO_PKG_VERSION"));
+        self.write(WRITE, &stmts).map_err(|e| match e {
+            Fail::Store(e) => e,
+            Fail::Absent => Self::not_initialized(),
+        })?;
+        self.version.store(SUPPORTED, Ordering::Relaxed);
+        self.manifests.store(1, Ordering::Relaxed);
+        Ok(Finish::Finished)
     }
 
     pub(crate) fn status(&self) -> Result<StoreStatus, StoreError> {
@@ -1587,6 +1726,16 @@ impl Remote {
         if keys.is_empty() {
             return out;
         }
+        // Past `--finish` there is no manifests table: values alone.
+        // Use the cached schema version only (no status request): a probe
+        // here would steal the first cut of a values read under test, and
+        // a new handle learns finish from the next version()/sync header.
+        let with_manifests = with_manifests && !self.known_finished();
+        let values_sql = if with_manifests {
+            t.values_with_bases.as_str()
+        } else {
+            t.values_only.as_str()
+        };
         let timeout = self.conn.timeout();
         let deadlines = u32::try_from(keys.len().div_ceil(VALUES_PER_DEADLINE))
             .unwrap_or(u32::MAX)
@@ -1636,16 +1785,16 @@ impl Remote {
                 let b = bases.lock().unwrap_or_else(PoisonError::into_inner);
                 json_list(b.iter().take(EXCLUDE_CAP).map(String::as_str))
             };
-            let r = self.conn.query_until(
-                op,
-                &t.values_with_bases,
+            let params = if with_manifests {
                 vec![
                     json_list(chunk.iter().copied()),
-                    V::Integer(i64::from(with_manifests)),
+                    V::Integer(1),
                     exclude,
-                ],
-                Some(until),
-            );
+                ]
+            } else {
+                vec![json_list(chunk.iter().copied())]
+            };
+            let r = self.conn.query_until(op, values_sql, params, Some(until));
             let r = Fail::or_absent(r, Vec::new);
             if let Ok(rows) = &r {
                 // The bases this answer brought: a manifest row (1) whose
@@ -1865,10 +2014,10 @@ impl Remote {
     pub(crate) fn read_values(&self, envs: &mut [&mut StoredEnvelope]) -> Result<(), StoreError> {
         let mut misses: Vec<usize> = Vec::new();
         {
-            let mut c = self.cache();
+            let c = self.cache();
             for (i, e) in envs.iter_mut().enumerate() {
-                match c.take_value(&e.key) {
-                    Some(v) => v.apply(e),
+                match c.value(&e.key) {
+                    Some(v) => v.clone().apply(e),
                     None => misses.push(i),
                 }
             }
@@ -2033,6 +2182,9 @@ impl Remote {
         if let Some(m) = self.cache().manifest(root) {
             return Ok(m);
         }
+        if self.finished()? {
+            return Ok(None);
+        }
         let t = self.ready()?;
         let r = self
             .conn
@@ -2060,7 +2212,7 @@ impl Remote {
                 }
             }
         }
-        if !missing.is_empty() {
+        if !missing.is_empty() && !self.finished()? {
             let t = self.ready()?;
             let missing: Vec<&str> = missing.into_iter().collect();
             for chunk in missing.chunks(CHUNK) {
@@ -2086,6 +2238,13 @@ impl Remote {
     /// Read these manifests and their bases into the cache in one request;
     /// the ones not stored are cached as absent.
     fn fetch_manifests(&self, t: &Tables, roots: &[String]) -> Result<(), StoreError> {
+        if self.finished()? {
+            let mut c = self.cache();
+            for r in roots {
+                c.set_manifest(r.clone(), Manifest::Absent);
+            }
+            return Ok(());
+        }
         for chunk in roots.chunks(CHUNK) {
             let r = self.query(
                 READ,
@@ -2127,6 +2286,9 @@ impl Remote {
     }
 
     pub(crate) fn manifest_roots(&self) -> Result<Vec<String>, StoreError> {
+        if self.finished()? {
+            return Ok(Vec::new());
+        }
         let t = self.ready()?;
         let r = self.query(READ, &t.shared.manifest_roots, Vec::new());
         Ok(Fail::or_absent(r, Vec::new)?
@@ -2139,6 +2301,10 @@ impl Remote {
     pub(crate) fn orphan_manifests(&self, roots: &[&str]) -> Result<Vec<String>, StoreError> {
         if roots.is_empty() {
             return Ok(Vec::new());
+        }
+        if self.finished()? {
+            // No manifests table: every asked root is an orphan of none.
+            return Ok(roots.iter().map(|r| (*r).to_owned()).collect());
         }
         let t = self.ready()?;
         let wanted: BTreeSet<&str> = roots.iter().copied().collect();
@@ -2392,6 +2558,7 @@ impl Remote {
         &self,
         ids: &[&str],
         keep: &BTreeSet<String>,
+        after: Option<&crate::batch::After>,
     ) -> Result<usize, StoreError> {
         for id in ids {
             key::check_object_id(id)?;
@@ -2421,6 +2588,11 @@ impl Remote {
             Err(Fail::Store(e)) => return Err(e),
         }
         self.objects_removed(&found);
+        if let Some(after) = after {
+            let mut p = crate::batch::Pending::with_after(None);
+            p.object_removals = found.iter().cloned().collect();
+            after(&p);
+        }
         Ok(found.len())
     }
 
@@ -2442,7 +2614,11 @@ impl Remote {
     /// Remove every state object put more than `older_than` ago,
     /// referenced or not (one request asks, one removes with a `gone` row
     /// each); how many.
-    pub(crate) fn prune_state_objects(&self, older_than: Duration) -> Result<usize, StoreError> {
+    pub(crate) fn prune_state_objects(
+        &self,
+        older_than: Duration,
+        after: Option<&crate::batch::After>,
+    ) -> Result<usize, StoreError> {
         let t = self.ready()?;
         if self.version()?.is_none() || !self.v2()? {
             return Ok(0);
@@ -2471,6 +2647,11 @@ impl Remote {
             Err(Fail::Store(e)) => return Err(e),
         }
         self.objects_removed(&found);
+        if let Some(after) = after {
+            let mut p = crate::batch::Pending::with_after(None);
+            p.object_removals = found.iter().cloned().collect();
+            after(&p);
+        }
         Ok(found.len())
     }
 

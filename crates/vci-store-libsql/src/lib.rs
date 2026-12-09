@@ -364,25 +364,17 @@ impl LibsqlStore {
     /// `vci store upgrade --finish`. Local: the file's
     /// ([`SqliteStore::upgrade_finish`]). On a server: refused with the
     /// count while a row of the namespace is not a format-3 record
-    /// ([`Finish::FormatOneRows`], STORE-V2 section 5 step 4); at zero the
-    /// step that drops the `manifests` table and the change log is
-    /// [`StoreError::Unsupported`] in this release (the statements of a
-    /// version-2 namespace are a later vci's), and the namespace stays at
-    /// version 1, which every 2.8 and 2.9 reads.
+    /// ([`Finish::FormatOneRows`], STORE-V2 section 5 step 4); at zero
+    /// drops `manifests` and the change log and sets
+    /// `vci_schema.version = 2` ([`Finish::Finished`]), after which a 2.8
+    /// vci refuses the namespace as too new; at version 2 already,
+    /// [`Finish::AlreadyFinished`].
     pub fn upgrade_finish(&self) -> Result<Finish, StoreError> {
-        let r = match &self.inner {
-            Inner::Local(s) => return s.upgrade_finish(),
-            Inner::Remote(r) => r,
-            Inner::Replica(p) => &p.remote,
-        };
-        let n = r.format_one_rows()?;
-        if n > 0 {
-            return Ok(Finish::FormatOneRows(n));
+        match &self.inner {
+            Inner::Local(s) => s.upgrade_finish(),
+            Inner::Remote(r) => r.finish(),
+            Inner::Replica(p) => p.remote.finish(),
         }
-        Err(StoreError::Unsupported {
-            backend: KIND,
-            operation: "finishing the format-3 upgrade (dropping the manifests table and the change log): a later vci does it",
-        })
     }
 
     /// The policy's `max_ttl`: the server's `gone` rows (the deletions a
@@ -473,9 +465,9 @@ impl AttestationStore for LibsqlStore {
     }
 
     /// Local: the SQLite store's (objects and columns as its file keeps
-    /// them). Remote and replica: objects and columns on the server (a
-    /// replica's file keeps neither; its object and column reads ask the
-    /// server, as `orphan_manifests` does).
+    /// them). Remote: objects and columns on the server. Replica: the
+    /// same caps; objects and columns are synced into the local file and
+    /// read from it when the replica is not degraded.
     fn caps(&self) -> Caps {
         match &self.inner {
             Inner::Local(s) => s.caps(),
@@ -680,22 +672,25 @@ impl AttestationStore for LibsqlStore {
 
     // ---- objects and columns (store format 3) ----
 
-    /// Local: the file's. Remote and replica: the server's, the handle's
-    /// own writes included (its cache).
+    /// Local and a healthy replica: the file's. Remote (and a degraded
+    /// replica): the server's, the handle's own writes included (its cache).
     fn get_objects(&self, ids: &[&str]) -> Result<Vec<StoredObject>, StoreError> {
         match &self.inner {
             Inner::Local(s) => s.get_objects(ids),
             Inner::Remote(r) => r.get_objects(ids),
+            Inner::Replica(p) if !p.degraded() => p.local()?.get_objects(ids),
             Inner::Replica(p) => p.remote.get_objects(ids),
         }
     }
 
-    /// Local: the file's. Remote and replica: the server's (one request),
-    /// the handle's cached objects answered from its cache.
+    /// Local and a healthy replica: the file's. Remote (and a degraded
+    /// replica): the server's (one request), the handle's cached objects
+    /// answered from its cache.
     fn object_sizes(&self, ids: &[&str]) -> Result<Vec<vci_store::ObjectSize>, StoreError> {
         match &self.inner {
             Inner::Local(s) => s.object_sizes(ids),
             Inner::Remote(r) => r.object_sizes(ids),
+            Inner::Replica(p) if !p.degraded() => p.local()?.object_sizes(ids),
             Inner::Replica(p) => p.remote.object_sizes(ids),
         }
     }
@@ -725,15 +720,17 @@ impl AttestationStore for LibsqlStore {
     /// hold them yet, or holds them with a `put_at` the batch refreshes).
     /// Outside a batch, applied at once.
     fn remove_objects(&self, ids: &[&str]) -> Result<usize, StoreError> {
-        let remote = match &self.inner {
-            Inner::Local(s) => return s.remove_objects(ids),
-            Inner::Remote(r) => r,
-            Inner::Replica(p) => &p.remote,
-        };
-        if batch::is_open(remote) {
-            return batch::remove_objects(remote, ids);
+        match &self.inner {
+            Inner::Local(s) => s.remove_objects(ids),
+            Inner::Remote(r) if batch::is_open(r) => batch::remove_objects(r, ids),
+            Inner::Remote(r) => r.remove_objects_now(ids, &BTreeSet::new(), None),
+            Inner::Replica(p) if batch::is_open(&p.remote) => batch::remove_objects(&p.remote, ids),
+            Inner::Replica(p) => {
+                p.writable()?;
+                p.remote
+                    .remove_objects_now(ids, &BTreeSet::new(), Some(&p.after()))
+            }
         }
-        remote.remove_objects_now(ids, &BTreeSet::new())
     }
 
     fn orphan_objects(&self) -> Result<Vec<String>, StoreError> {
@@ -747,8 +744,11 @@ impl AttestationStore for LibsqlStore {
     fn prune_state_objects(&self, older_than: Duration) -> Result<usize, StoreError> {
         match &self.inner {
             Inner::Local(s) => s.prune_state_objects(older_than),
-            Inner::Remote(r) => r.prune_state_objects(older_than),
-            Inner::Replica(p) => p.remote.prune_state_objects(older_than),
+            Inner::Remote(r) => r.prune_state_objects(older_than, None),
+            Inner::Replica(p) => {
+                p.writable()?;
+                p.remote.prune_state_objects(older_than, Some(&p.after()))
+            }
         }
     }
 
@@ -762,12 +762,14 @@ impl AttestationStore for LibsqlStore {
         }
     }
 
-    /// Remote and replica: the server's (what an open batch on this thread
-    /// queued for a key first).
+    /// Local and a healthy replica: the file's. Remote (and a degraded
+    /// replica): the server's (what an open batch on this thread queued for
+    /// a key first).
     fn columns(&self, envs: &[&StoredEnvelope]) -> Result<Vec<Columns>, StoreError> {
         match &self.inner {
             Inner::Local(s) => s.columns(envs),
             Inner::Remote(r) => r.columns(envs),
+            Inner::Replica(p) if !p.degraded() => p.local()?.columns(envs),
             Inner::Replica(p) => p.remote.columns(envs),
         }
     }

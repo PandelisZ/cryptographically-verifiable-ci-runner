@@ -758,6 +758,14 @@ pub(crate) fn put(remote: &Remote, att: &NewAttestation<'_>) -> Result<StoredEnv
 pub(crate) fn put_manifest(remote: &Remote, root: &str, bytes: &[u8]) -> Result<bool, StoreError> {
     check_manifest(root, bytes)?;
     remote.ready()?;
+    // Cached schema only: a status probe here would talk to the server
+    // inside a deferred batch (c30) before the batch's write.
+    if remote.known_finished() {
+        return Err(StoreError::Unsupported {
+            backend: KIND,
+            operation: "format-1 manifests after `vci store upgrade --finish`",
+        });
+    }
     let base = manifest_base(bytes);
     let changed = with_pending(remote, |p| {
         let same = p.manifests.get(root).is_some_and(|(_, b)| b == bytes);
@@ -844,6 +852,12 @@ pub(crate) fn put_manifest_now(
 ) -> Result<bool, StoreError> {
     check_manifest(root, bytes)?;
     let t = remote.ready()?;
+    if remote.finished()? {
+        return Err(StoreError::Unsupported {
+            backend: KIND,
+            operation: "format-1 manifests after `vci store upgrade --finish`",
+        });
+    }
     let packed = remote.compress().then(|| compress(bytes)).flatten();
     let r = remote.query(
         READ,
@@ -935,7 +949,7 @@ pub(crate) fn remove_manifests_now(
         return Err(remote.write_time_error());
     }
     let t = remote.ready()?;
-    if remote.version()?.is_none() {
+    if remote.version()?.is_none() || remote.finished()? {
         return Ok(Vec::new());
     }
     let cut = now().saturating_sub(i64::try_from(remote.grace.as_secs()).unwrap_or(i64::MAX));
@@ -1557,14 +1571,23 @@ fn prepare(remote: &Remote, p: Pending, keep: &BTreeSet<String>) -> Result<Tx, S
     let nonce = nonce(remote);
     let ns = remote.ns()?.to_owned();
     let seq = seq_of(&ns);
-    let (a, log, g) = (&t.names.attestations, &t.log, &t.gone);
-    let mut stmts: Vec<String> = vec![
+    let finished = remote.finished()?;
+    let (a, log, g, tx) = (&t.names.attestations, &t.log, &t.gone, &t.tx);
+    // Guard: refuse a copy of a transaction that already committed. The
+    // change log held the nonce before `--finish`; the `{prefix}tx` table
+    // holds it after (and also before, once the format-3 layout is there).
+    let guard = if finished {
+        format!(
+            "SELECT json_extract('{{}}', '{COMMITTED} ' || nonce) FROM {tx} \
+             WHERE nonce = '{nonce}'"
+        )
+    } else {
         format!(
             "SELECT json_extract('{{}}', '{COMMITTED} ' || root) FROM {log} \
              WHERE at = {at} AND root = '{nonce}'"
-        ),
-        Tables::bump_seq(&ns),
-    ];
+        )
+    };
+    let mut stmts: Vec<String> = vec![guard, Tables::bump_seq(&ns)];
     let mut sent = 0usize;
     // The objects first (section 6: a record is never stored before the
     // objects it names), as base64 text.
@@ -1684,26 +1707,36 @@ fn prepare(remote: &Remote, p: Pending, keep: &BTreeSet<String>) -> Result<Tx, S
         let cut = at.saturating_sub(i64::try_from(OBJECT_GRACE.as_secs()).unwrap_or(i64::MAX));
         stmts.extend(t.remove_objects(&list, cut, at, &ns));
     }
-    // The old change log, for 2.8 replicas: the slots removed or emptied
-    // and the format-1 puts; a format-3 record is synced by its `seq`.
-    let slots: Vec<&Slot> = removed_slots
-        .iter()
-        .chain(p.emptied.iter())
-        .chain(
-            p.attestations
-                .iter()
-                .filter(|(_, r)| !r.is_format_three())
-                .map(|(slot, _)| slot),
-        )
-        .collect();
-    let roots: Vec<&str> = p
-        .manifests
-        .keys()
-        .map(String::as_str)
-        .chain(std::iter::once(nonce.as_str()))
-        .collect();
-    stmts.extend(log_rows(log, &slots, &roots, at));
-    let prune = !remote.log_pruned.load(Ordering::Relaxed);
+    // Commit nonce: in `{prefix}tx` (survives `--finish`). Also in the old
+    // change log before finish, for 2.8 replicas.
+    stmts.push(format!(
+        "INSERT INTO {tx} (nonce, at) VALUES ('{nonce}', {at}) \
+         ON CONFLICT (nonce) DO NOTHING"
+    ));
+    let prune = if finished {
+        false
+    } else {
+        // The old change log, for 2.8 replicas: the slots removed or emptied
+        // and the format-1 puts; a format-3 record is synced by its `seq`.
+        let slots: Vec<&Slot> = removed_slots
+            .iter()
+            .chain(p.emptied.iter())
+            .chain(
+                p.attestations
+                    .iter()
+                    .filter(|(_, r)| !r.is_format_three())
+                    .map(|(slot, _)| slot),
+            )
+            .collect();
+        let roots: Vec<&str> = p
+            .manifests
+            .keys()
+            .map(String::as_str)
+            .chain(std::iter::once(nonce.as_str()))
+            .collect();
+        stmts.extend(log_rows(log, &slots, &roots, at));
+        !remote.log_pruned.load(Ordering::Relaxed)
+    };
     if prune {
         let cut = at.saturating_sub(LOG_KEEP_SECS);
         stmts.push(format!(
@@ -1712,9 +1745,12 @@ fn prepare(remote: &Remote, p: Pending, keep: &BTreeSet<String>) -> Result<Tx, S
             text(&ns)
         ));
         stmts.push(format!("DELETE FROM {log} WHERE at < {cut}"));
-        // The `gone` rows past the purge horizon, their newest `seq` kept
-        // as the floor a replica's cursor must be past (else it syncs
-        // everything).
+    }
+    // The `gone` rows past the purge horizon, their newest `seq` kept
+    // as the floor a replica's cursor must be past (else it syncs
+    // everything). Once per handle, including past `--finish`.
+    let horizon_prune = !remote.log_pruned.load(Ordering::Relaxed);
+    if horizon_prune {
         let horizon = at.saturating_sub(remote.gone_keep_secs());
         stmts.push(format!(
             "UPDATE vci_schema SET gone_floor = max(gone_floor, \
@@ -1723,14 +1759,14 @@ fn prepare(remote: &Remote, p: Pending, keep: &BTreeSet<String>) -> Result<Tx, S
         ));
         stmts.push(format!("DELETE FROM {g} WHERE at < {horizon}"));
     }
-    let probe = format!("SELECT 1 FROM {log} WHERE at = {at} AND root = '{nonce}'");
+    let probe = format!("SELECT 1 FROM {tx} WHERE nonce = '{nonce}'");
     Ok(Tx {
         p,
         stmts,
         probe,
         nonce,
         sent,
-        prune,
+        prune: prune || horizon_prune,
         only_removals,
     })
 }
