@@ -15,9 +15,11 @@
 //!   units run. Values and stored manifests are not read again while
 //!   cached (a key names one attestation, a root one manifest); a manifest
 //!   cached as absent is asked for again by the next prefetch of it.
-//! * An attestation value leaves the cache when `read_values` reads it (the
-//!   caller keeps it). Listings and manifests stay: bases are shared and
-//!   read again.
+//! * Attestation values stay in the cache after `read_values` hands them
+//!   out (still under [`CAP`]), so a later round's
+//!   `prefetch(Units{choose: None})` skips keys this handle already
+//!   returned instead of re-fetching them. Listings and manifests stay
+//!   too: bases are shared and read again.
 //! * It holds at most [`CAP`] bytes; above that nothing more is added, and
 //!   reads go to the server.
 
@@ -364,8 +366,12 @@ mod tests {
             v
         });
         assert!(!c.has_value(&old));
-        assert_eq!(c.take_value(&new), Some(Value::Bytes(b"new".to_vec())));
-        assert!(!c.has_value(&new), "a value leaves the cache when read");
+        assert_eq!(
+            c.value(&new).cloned(),
+            Some(Value::Bytes(b"new".to_vec())),
+            "a handed-out value stays cached for a later round"
+        );
+        assert!(c.has_value(&new));
         c.removed(&other);
         assert_eq!(c.listed_keys(TK).unwrap(), vec![new]);
     }

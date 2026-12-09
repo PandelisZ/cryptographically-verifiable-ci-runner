@@ -262,10 +262,10 @@ pub(crate) fn read_values(
 ) -> Result<(), StoreError> {
     let mut misses: Vec<usize> = Vec::new();
     {
-        let mut c = inner.cache();
+        let c = inner.cache();
         for (i, e) in envs.iter_mut().enumerate() {
-            match c.take_value(&e.key) {
-                Some(v) => v.apply(e),
+            match c.value(&e.key) {
+                Some(v) => v.clone().apply(e),
                 None => misses.push(i),
             }
         }
