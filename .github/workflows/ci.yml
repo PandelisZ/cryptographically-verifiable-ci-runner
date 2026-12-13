@@ -188,17 +188,30 @@ jobs:
           python3 - "$RUNNER_TEMP/keyless-envelope.json" <<'PY'
           import json, os, sqlite3, subprocess, sys, tempfile
           out_path = sys.argv[1]
+
+          def record_bytes(value, is_ref):
+              # Inline rows hold a JSON string of the value; git-ref rows
+              # name a blob of the UTF-8 value (optionally JSON-wrapped).
+              if is_ref:
+                  text = subprocess.run(
+                      ["git", "cat-file", "blob", value], capture_output=True, check=True
+                  ).stdout.decode()
+              else:
+                  text = value if isinstance(value, str) else value.decode()
+              try:
+                  decoded = json.loads(text)
+                  if isinstance(decoded, str):
+                      text = decoded
+              except (ValueError, json.JSONDecodeError):
+                  pass
+              return text.encode()
+
           db = sqlite3.connect(".git/git-meta.sqlite")
           rows = db.execute(
               "SELECT key, value, is_git_ref FROM metadata WHERE key LIKE 'vci:attestation:%'"
           ).fetchall()
           for key, value, is_ref in rows:
-              if is_ref:
-                  raw = subprocess.run(
-                      ["git", "cat-file", "blob", value], capture_output=True, check=True
-                  ).stdout
-              else:
-                  raw = value.encode() if isinstance(value, str) else value
+              raw = record_bytes(value, is_ref)
               with tempfile.NamedTemporaryFile(delete=False) as tmp:
                   tmp.write(raw)
                   path = tmp.name
@@ -219,7 +232,7 @@ jobs:
                   print(key)
                   break
           else:
-              sys.exit("no keyless envelope in the store")
+              sys.exit(f"no keyless envelope in the store ({len(rows)} attestation row(s))")
           PY
           vci verify "$RUNNER_TEMP/keyless-envelope.json" --base-ref "$BASE_WITH_TRUST"
 
