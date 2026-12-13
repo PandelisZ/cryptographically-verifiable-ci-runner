@@ -325,6 +325,16 @@ jobs:
       - name: Unit tests of vci-adapter and vci-core
         run: cargo test --locked -p vci-adapter -p vci-core --lib
 
+  # Optional OpenTelemetry feature graph (docs/OPENTELEMETRY.md): default
+  # binaries stay slim; this job only proves `otel` compiles.
+  otel-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build vci-cli with OpenTelemetry
+        run: cargo build --locked --release -p vci-cli --features otel
+
   # The command line on each store, end to end (crates/vci-cli/tests/
   # store_select.rs, store_backends.rs and store_credential.rs): selection,
   # secrets kept out of every test's environment, fail open, run, plan,

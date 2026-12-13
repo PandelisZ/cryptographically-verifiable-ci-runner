@@ -2166,10 +2166,12 @@ fn verdict_run(f: &TestFile, reason: &str) -> FileVerdict {
 /// Top-level plan. Never fails: problems become `run_all` (for everything,
 /// or for one project).
 pub fn plan(opts: &PlanOptions) -> Result<PlanResult> {
-    let t_plan = std::time::Instant::now();
-    let r = plan_timed(opts);
-    timing("plan total", t_plan);
-    r
+    vci_telemetry::plan_phase("total", || {
+        let t_plan = std::time::Instant::now();
+        let r = plan_timed(opts);
+        timing("plan total", t_plan);
+        r
+    })
 }
 
 fn plan_timed(opts: &PlanOptions) -> Result<PlanResult> {

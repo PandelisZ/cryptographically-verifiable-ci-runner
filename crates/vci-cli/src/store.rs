@@ -260,10 +260,22 @@ fn open(repo: &Repo, env: &dyn Fn(&str) -> Option<String>) -> Opened {
     }
     let store = vci_store::open(&factories, &sel, &cx)
         .unwrap_or_else(|e| Arc::new(FailedStore::for_request(&factories, &sel.kind.value, &e)));
+    let store = telemetry_wrap(store);
     Opened {
         store,
         selection: Some(sel),
     }
+}
+
+/// Wrap the opened store for OTEL when the binary was built with `otel`.
+fn telemetry_wrap(store: Arc<dyn AttestationStore>) -> Arc<dyn AttestationStore> {
+    #[cfg(feature = "otel")]
+    {
+        if vci_telemetry::enabled() {
+            return vci_telemetry::instrument(store);
+        }
+    }
+    store
 }
 
 /// Close every store this process opened (their pooled connections and
