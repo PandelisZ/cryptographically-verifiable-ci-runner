@@ -1893,6 +1893,16 @@ impl Conn {
         if statements.is_empty() {
             return Ok(());
         }
+        let _otel = vci_telemetry::backend_scope(
+            "libsql.send_batch",
+            &[
+                ("vci.backend.statement_count", statements.len() as u64),
+                (
+                    "vci.backend.sql_bytes",
+                    statements.iter().map(|s| s.len()).sum::<usize>() as u64,
+                ),
+            ],
+        );
         let sql = format!("BEGIN IMMEDIATE;\n{};\nCOMMIT", statements.join(";\n"));
         let db = self.database()?;
         self.run(op, true, None, None, move |c, n, _| {

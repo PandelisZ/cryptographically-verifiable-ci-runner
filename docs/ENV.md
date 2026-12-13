@@ -170,6 +170,12 @@ Set by vci for every test process (never inputs, and not changeable with `set`):
 RSpec's `SPEC_OPTS`, `BUNDLE_WITHOUT`, `RAILS_MASTER_KEY`, `BOOTSNAP_*`, `SPRING_*`, `OPENSSL_*`, `VIPS_*`: removed,
 they are unset on every machine, so they cannot make two runs differ. List one in `hash` (or `set`) to use it.
 
+## OpenTelemetry (optional)
+
+vci does **not** read OpenTelemetry variables for test hashing or selection. When the binary is built with the `otel`
+cargo feature (`cargo build -p vci-cli --features otel`), export uses the standard SDK variables
+(`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_SDK_DISABLED`, …). See [OPENTELEMETRY.md](OPENTELEMETRY.md).
+
 ## `vci env`
 
 ```

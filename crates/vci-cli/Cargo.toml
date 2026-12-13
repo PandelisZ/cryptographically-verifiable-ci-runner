@@ -26,9 +26,12 @@ vci-store = { version = "2.0.0", path = "../vci-store" }
 vci-store-libsql = { version = "2.0.0", path = "../vci-store-libsql", optional = true }
 vci-store-postgres = { version = "2.0.0", path = "../vci-store-postgres", optional = true }
 vci-store-sqlite = { version = "2.0.0", path = "../vci-store-sqlite", optional = true }
+vci-telemetry = { version = "2.0.0", path = "../vci-telemetry" }
 
 [features]
 default = ["sqlite", "postgres", "libsql"]
+# OpenTelemetry traces/metrics (`OTEL_*` env, OTLP export). See docs/OPENTELEMETRY.md.
+otel = ["vci-telemetry/otel"]
 # The attestation store backends this vci is built with (git-meta always).
 sqlite = ["dep:vci-store-sqlite"]
 postgres = ["dep:vci-store-postgres"]

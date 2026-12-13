@@ -341,6 +341,7 @@ fn main() {
     // SAFETY: nothing has started a thread yet (this is the first thing
     // `main` does), so changing the environment cannot race a read.
     unsafe { store::take_secrets() };
+    let otel = vci_telemetry::init_from_env();
     let started = std::time::Instant::now();
     let argv: Vec<String> = std::env::args().collect();
     let cli = Cli::parse();
@@ -526,6 +527,7 @@ fn main() {
         Err(_) => 2,
     };
     store::close_all();
+    vci_telemetry::shutdown(otel);
     metrics::write(
         &argv,
         exit,
