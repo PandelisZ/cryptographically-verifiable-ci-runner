@@ -181,22 +181,41 @@ jobs:
 
       # One stored envelope (DSSE + Sigstore bundle material), verified with
       # `vci verify` and kept as an artifact (a test fixture for vci).
+      # Format-3 records are `vci3` frames in the store; `vci verify --envelope`
+      # rebuilds the DSSE JSON (with `sigstore` for keyless) from the frame.
       - name: Export and verify one keyless envelope
         run: |
           python3 - "$RUNNER_TEMP/keyless-envelope.json" <<'PY'
-          import json, sqlite3, subprocess, sys
+          import json, os, sqlite3, subprocess, sys, tempfile
+          out_path = sys.argv[1]
           db = sqlite3.connect(".git/git-meta.sqlite")
-          rows = db.execute("SELECT key, value, is_git_ref FROM metadata WHERE key LIKE 'vci:attestation:%'").fetchall()
+          rows = db.execute(
+              "SELECT key, value, is_git_ref FROM metadata WHERE key LIKE 'vci:attestation:%'"
+          ).fetchall()
           for key, value, is_ref in rows:
-              raw = subprocess.run(["git", "cat-file", "blob", value], capture_output=True, check=True).stdout.decode() if is_ref else value
+              if is_ref:
+                  raw = subprocess.run(
+                      ["git", "cat-file", "blob", value], capture_output=True, check=True
+                  ).stdout
+              else:
+                  raw = value.encode() if isinstance(value, str) else value
+              with tempfile.NamedTemporaryFile(delete=False) as tmp:
+                  tmp.write(raw)
+                  path = tmp.name
               try:
-                  env = json.loads(raw)
-                  if isinstance(env, str):
-                      env = json.loads(env)
-              except ValueError:
+                  # Format-1 JSON or format-3 frame → stored envelope bytes.
+                  proc = subprocess.run(
+                      ["vci", "verify", path, "--envelope"], capture_output=True
+                  )
+                  if proc.returncode != 0:
+                      continue
+                  env = json.loads(proc.stdout)
+              except (ValueError, json.JSONDecodeError):
                   continue
+              finally:
+                  os.unlink(path)
               if isinstance(env, dict) and "sigstore" in env:
-                  json.dump(env, open(sys.argv[1], "w"), indent=1)
+                  json.dump(env, open(out_path, "w"), indent=1)
                   print(key)
                   break
           else:
