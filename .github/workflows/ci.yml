@@ -179,15 +179,14 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # One stored envelope (DSSE + Sigstore bundle material), verified with
-      # `vci verify` and kept as an artifact (a test fixture for vci).
-      # Format-3 records are `vci3` frames in the store; `vci verify --envelope`
-      # rebuilds the DSSE JSON (with `sigstore` for keyless) from the frame.
+      # One keyless record: verify the store value (format-3 frame keeps its
+      # descriptor for the manifest check), and keep the rebuilt DSSE+Sigstore
+      # JSON as an artifact (`vci verify --envelope`).
       - name: Export and verify one keyless envelope
         run: |
-          python3 - "$RUNNER_TEMP/keyless-envelope.json" <<'PY'
+          python3 - "$RUNNER_TEMP/keyless-envelope.json" "$RUNNER_TEMP/keyless-record.vci3" <<'PY'
           import json, os, sqlite3, subprocess, sys, tempfile
-          out_path = sys.argv[1]
+          envelope_path, record_path = sys.argv[1], sys.argv[2]
 
           def record_bytes(value, is_ref):
               # Inline rows hold a JSON string of the value; git-ref rows
@@ -228,13 +227,16 @@ jobs:
               finally:
                   os.unlink(path)
               if isinstance(env, dict) and "sigstore" in env:
-                  json.dump(env, open(out_path, "w"), indent=1)
+                  open(record_path, "wb").write(raw)
+                  json.dump(env, open(envelope_path, "w"), indent=1)
                   print(key)
                   break
           else:
               sys.exit(f"no keyless envelope in the store ({len(rows)} attestation row(s))")
           PY
-          vci verify "$RUNNER_TEMP/keyless-envelope.json" --base-ref "$BASE_WITH_TRUST"
+          # Verify the store record (frame), not the rebuilt envelope alone:
+          # a v2 predicate needs the frame's descriptor for the manifest line.
+          vci verify "$RUNNER_TEMP/keyless-record.vci3" --base-ref "$BASE_WITH_TRUST"
 
       - uses: actions/upload-artifact@v4
         if: always()
