@@ -131,7 +131,9 @@ jobs:
           export GIT_INDEX_FILE="$RUNNER_TEMP/base.index"
           export GIT_AUTHOR_NAME=vci GIT_AUTHOR_EMAIL=vci@localhost GIT_COMMITTER_NAME=vci GIT_COMMITTER_EMAIL=vci@localhost
           git read-tree "$base"
-          git rm -q --cached --ignore-unmatch -- "${files[@]}"
+          # -f: when the PR changes a trust file, the temp index (base) differs
+          # from HEAD and the worktree (merge), and plain `git rm --cached` refuses.
+          git rm -f -q --cached --ignore-unmatch -- "${files[@]}"
           without=$(git commit-tree "$(git write-tree)" -p "$base" -m 'base without keyless trust')
           for f in "${files[@]}"; do
             git update-index --add --cacheinfo "100644,$(git rev-parse "HEAD:$f"),$f"
