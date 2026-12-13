@@ -19,7 +19,7 @@ use vci_core::ObjectKind;
 use vci_store::conformance::scenarios::Run3;
 use vci_store::{
     AttestationStore, Columns, KeyHint, NewAttestation, NewObject, OBJECT_GRACE, Prefetch,
-    StoreError, StoreStatus, StoredEnvelope, ValueState, key, object_to_base64,
+    StoreStatus, StoredEnvelope, ValueState, key, object_to_base64,
 };
 use vci_store_libsql::{Finish, LibsqlStore, table_prefix, testkit};
 
@@ -236,8 +236,8 @@ fn the_first_write_upgrades_a_v1_namespace_in_a_request_of_its_own() {
         .unwrap();
     assert_eq!(s2.requests() - before, 1, "the write alone");
 
-    // `--finish` is refused while a format-1 row exists, and not done yet
-    // without one.
+    // `--finish` is refused while a format-1 row exists, then drops
+    // manifests and the log once only format-3 rows remain.
     assert!(
         matches!(s2.upgrade_finish(), Ok(Finish::FormatOneRows(1))),
         "one format-1 row"
@@ -246,12 +246,18 @@ fn the_first_write_upgrades_a_v1_namespace_in_a_request_of_its_own() {
     let (rec, cols) = run.record(UNIT, 1, 7);
     s2.put_objects(&run.new_objects()).unwrap();
     put3(&s2, UNIT, &hex64(1), Some(&hint(6)), &rec, &cols);
-    match s2.upgrade_finish() {
-        Err(StoreError::Unsupported { operation, .. }) => {
-            assert!(operation.contains("finishing"), "{operation}");
-        }
-        other => panic!("expected Unsupported, got {other:?}"),
-    }
+    // Replace the format-1 row so none remain.
+    s2.remove(s2.list_units(&[UNIT]).unwrap().into_iter().flatten().collect())
+        .unwrap();
+    put3(&s2, UNIT, &hex64(1), Some(&hint(7)), &rec, &cols);
+    assert_eq!(s2.upgrade_finish().unwrap(), Finish::Finished);
+    assert!(matches!(
+        s2.status(),
+        Ok(StoreStatus::Ready {
+            schema_version: Some(2)
+        })
+    ));
+    assert_eq!(s2.upgrade_finish().unwrap(), Finish::AlreadyFinished);
 }
 
 /// A namespace 2.9 creates has the layout from its first request, one
@@ -655,12 +661,11 @@ fn upgrade_finish_counts_rows_by_their_value() {
         ))
         .unwrap();
     assert_eq!(format(&e2.key), "NULL");
-    match s.upgrade_finish() {
-        Err(StoreError::Unsupported { operation, .. }) => {
-            assert!(operation.contains("finishing"), "{operation}");
-        }
-        other => panic!("expected no format-1 row, got {other:?}"),
-    }
+    assert_eq!(
+        s.upgrade_finish().unwrap(),
+        Finish::Finished,
+        "a frame without columns is still format-3 by its value"
+    );
 }
 
 /// A format-3 record is under 2 kB: a transaction holds as many as fit
@@ -730,12 +735,12 @@ fn a_replica_syncs_format_3_rows_and_deletions_by_seq() {
     assert_eq!(
         r.get_objects(&run.id_refs()).unwrap().len(),
         4,
-        "from the server"
+        "from the replica file"
     );
     assert_eq!(
         r.columns(&[&got[0]]).unwrap(),
         vec![cols.clone()],
-        "from the server"
+        "from the replica file"
     );
 
     // Another record, synced at the next sync; the first's removal too.
@@ -905,7 +910,7 @@ fn a_2_8_replica_file_is_synced_in_full_once_then_by_seq() {
     }
     let k_planted = plant_row(&path, planted);
     let mut v = sidecar();
-    assert_eq!(v["v"].as_i64(), Some(3), "{v}");
+    assert_eq!(v["v"].as_i64(), Some(4), "{v}");
     v["v"] = serde_json::json!(1);
     v.as_object_mut().unwrap().remove("seq2");
     std::fs::write(&side, v.to_string()).unwrap();
@@ -923,7 +928,7 @@ fn a_2_8_replica_file_is_synced_in_full_once_then_by_seq() {
     assert_eq!(r.get_objects(&run.id_refs()).unwrap().len(), 4);
     drop(r);
     let v = sidecar();
-    assert_eq!(v["v"].as_i64(), Some(3), "{v}");
+    assert_eq!(v["v"].as_i64(), Some(4), "{v}");
     assert_eq!(v["seq2"].as_i64(), Some(counter()), "{v}");
     let cursor = counter();
 

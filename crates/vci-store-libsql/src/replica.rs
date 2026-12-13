@@ -15,7 +15,8 @@
 //!   handle's first request, which is bounded by the connect timeout):
 //!   the namespace's schema version (a newer one is refused) and
 //!   everything the change log names since the last sync, in one
-//!   snapshot. Everything is
+//!   snapshot, plus format-3 objects, attestation columns and `gone`
+//!   rows by `seq`. Everything is
 //!   read when the file is new, belongs to another server or namespace, is
 //!   older than the log, or when the log no longer holds the entry the file
 //!   was synced to as it was (the namespace was dropped and created again,
@@ -46,7 +47,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use libsql::Value as V;
 use serde_json::json;
 use vci_store::timing::Step;
-use vci_store::{AttestationStore, KeyHint, NewAttestation, StoreError, StoredEnvelope, key};
+use vci_core::ObjectKind;
+use vci_store::{
+    AttestationStore, Columns, KeyHint, NewAttestation, NewObject, StoreError, StoredEnvelope, key,
+    object_from_base64, object_kind,
+};
 use vci_store_sqlite::{SqliteOptions, SqliteStore};
 
 use crate::batch::{After, Pending};
@@ -98,9 +103,10 @@ struct Changes {
     /// cursor is older missed deletions and syncs everything.
     gone_floor: i64,
     /// The keys whose `gone` rows are past the cursor: removed on the
-    /// server (object ids in `gone` are left out: the file keeps no
-    /// objects).
+    /// server. Object ids in `gone` land in [`Changes::gone_objects`].
     removed: BTreeSet<String>,
+    /// Object ids whose `gone` rows are past the cursor.
+    gone_objects: BTreeSet<String>,
     /// The fingerprint of the entry the file was synced to, as the log
     /// holds it now (`None`: gone, or the file was synced to none).
     mark_then: Option<String>,
@@ -116,17 +122,22 @@ struct Changes {
     manifests: Vec<(String, Result<Vec<u8>, String>)>,
     /// The roots touched.
     roots: BTreeSet<String>,
+    /// Objects touched: id, kind, bytes.
+    objects: Vec<(String, ObjectKind, Vec<u8>)>,
+    /// Attestation columns by key (format-3 listing pre-filter).
+    columns: BTreeMap<String, Columns>,
 }
 
 /// What `<file>.sync`'s `v` says: which values the vci that synced the
 /// file could read. 1 (2.8.1 and before) read only values stored as they
 /// are; 2 (2.8.2) reads zstd frames too; 3 (2.9) syncs format-3 records
-/// and deletions by `seq` beside the log (`seq2`). A sync leaves out a
+/// and deletions by `seq` beside the log (`seq2`); 4 syncs objects and
+/// attestation columns into the replica file. A sync leaves out a
 /// value it cannot read (its unit runs) yet moves the mark past it, so
 /// the changes after the mark never bring it back: a file whose sidecar
 /// has an older `v` (or none) is synced in full once, and has every value
 /// this vci reads. A vci that reads a new encoding raises it.
-const SYNC_FORMAT: i64 = 3;
+const SYNC_FORMAT: i64 = 4;
 
 /// `<file>.sync`: which server and namespace the file copies, and up to
 /// which entry of its log.
@@ -536,15 +547,39 @@ impl Replica {
         let t = self.remote.ready()?;
         let ns = self.remote.ns()?.to_owned();
         let params = vec![V::Integer(last), V::Integer(i64::from(full)), V::Text(ns)];
+        let with_seq = {
+            let mut with = params.clone();
+            with.push(V::Integer(last2));
+            with
+        };
+        // Prefer the version already known on this handle (no status
+        // request). A new handle tries `sync_v2` first; after `--finish`
+        // that names dropped tables and the finished statement follows
+        // (one more request that once, then remembered via the header).
+        let known_finished = self.remote.known_finished();
         let mut v2 = true;
         let mut r = if self.remote.v2_known_no() {
             v2 = false;
             self.remote.query(READ, &t.sync, params.clone())
+        } else if known_finished {
+            self.remote.query(READ, &t.sync_finished, with_seq.clone())
         } else {
-            let mut with = params.clone();
-            with.push(V::Integer(last2));
-            self.remote.query(READ, &t.sync_v2, with)
+            self.remote.query(READ, &t.sync_v2, with_seq.clone())
         };
+        // sync_v2 names manifests/log: after `--finish` those tables are
+        // gone (`no such table`), so the finished statement follows.
+        if v2
+            && !known_finished
+            && match &r {
+                Err(Fail::Store(e)) => {
+                    let lower = e.to_string().to_ascii_lowercase();
+                    lower.contains("no such table")
+                }
+                _ => false,
+            }
+        {
+            r = self.remote.query(READ, &t.sync_finished, with_seq.clone());
+        }
         if v2
             && match &r {
                 Err(Fail::Absent) => true,
@@ -596,7 +631,11 @@ impl Replica {
                         c.attestations.push((k, t, col_value(&row[3], &row[4])));
                     }
                 }
-                Some(6) => c.removed.extend(col_text(&row[1])),
+                Some(6) => {
+                    // Attestation key and/or object id in the gone row.
+                    c.removed.extend(col_text(&row[1]));
+                    c.gone_objects.extend(col_text(&row[2]));
+                }
                 Some(2) => c.slots.extend(col_text(&row[1])),
                 Some(3) => {
                     if let Some(r) = col_text(&row[1]) {
@@ -604,6 +643,29 @@ impl Replica {
                     }
                 }
                 Some(4) => c.roots.extend(col_text(&row[1])),
+                Some(7) => {
+                    // id, kind as text, bytes (base64 text or blob).
+                    if let (Some(id), Some(kind_s)) = (col_text(&row[1]), col_text(&row[2])) {
+                        let kind = kind_s
+                            .parse::<u8>()
+                            .ok()
+                            .and_then(object_kind);
+                        let bytes = match &row[3] {
+                            V::Text(s) => object_from_base64(s).ok(),
+                            V::Blob(b) => Some(b.clone()),
+                            _ => None,
+                        };
+                        if let (Some(kind), Some(bytes)) = (kind, bytes) {
+                            c.objects.push((id, kind, bytes));
+                        }
+                    }
+                }
+                Some(8) => {
+                    if let Some(k) = col_text(&row[1]) {
+                        let cols = columns_from_sync_row(&row);
+                        c.columns.insert(k, cols);
+                    }
+                }
                 _ => {}
             }
         }
@@ -654,6 +716,14 @@ impl Replica {
         let r = (|| -> Result<(), StoreError> {
             self.mark()?;
             let b = store.batch()?;
+            if !p.objects.is_empty() {
+                let objs: Vec<NewObject<'_>> = p
+                    .objects
+                    .values()
+                    .map(|(kind, bytes)| NewObject::new(*kind, bytes))
+                    .collect();
+                store.put_objects(&objs)?;
+            }
             for (root, (_, bytes)) in &p.manifests {
                 store.put_manifest(root, bytes)?;
             }
@@ -676,8 +746,14 @@ impl Replica {
             if !gone.is_empty() {
                 store.remove(gone)?;
             }
+            if !p.object_removals.is_empty() {
+                // The server already applied the orphan rule; the local
+                // put_at was not aged with it, so forget without re-checking.
+                let ids: Vec<&str> = p.object_removals.iter().map(String::as_str).collect();
+                let _ = store.forget_objects(&ids)?;
+            }
             for r in p.attestations.values() {
-                put_copy(store, &r.key, &r.target, &r.value)?;
+                put_copy(store, &r.key, &r.target, &r.value, r.columns.as_ref())?;
             }
             // SQLite's batch warns of nothing after its commit.
             b.finish().map(drop)
@@ -702,22 +778,55 @@ impl Replica {
 }
 
 /// Store a record under exactly `key`: its hint makes the same key, and an
-/// unhinted put of a slot keeps (or makes) the plain key.
-fn put_copy(store: &SqliteStore, k: &str, target: &str, bytes: &[u8]) -> Result<(), StoreError> {
+/// unhinted put of a slot keeps (or makes) the plain key. `columns` when
+/// the sync brought listing columns for this key.
+fn put_copy(
+    store: &SqliteStore,
+    k: &str,
+    target: &str,
+    bytes: &[u8],
+    columns: Option<&Columns>,
+) -> Result<(), StoreError> {
     let Some(mut e) = StoredEnvelope::from_key(target, k) else {
         return Ok(());
     };
     e.set_value(bytes.to_vec());
     let hint: Option<KeyHint> = key::parse_key_hint(k);
-    store.put(&NewAttestation::copy_of(&e, hint.as_ref()))?;
+    let mut att = NewAttestation::copy_of(&e, hint.as_ref());
+    if let Some(c) = columns {
+        att = att.with_columns(c);
+    }
+    store.put(&att)?;
     Ok(())
+}
+
+/// Listing columns packed into sync row kind 8.
+fn columns_from_sync_row(row: &[V]) -> Columns {
+    let mut cols = Columns {
+        format: col_int(&row[2]).and_then(|n| u8::try_from(n).ok()),
+        commit: col_text(&row[3]),
+        platform: col_text(&row[4]),
+        state: col_text(&row[5]),
+        duration_ms: col_int(&row[6]).and_then(|n| u64::try_from(n).ok()),
+        expires: col_int(&row[7]),
+        ..Columns::default()
+    };
+    if let Some(packed) = col_text(row.get(8).unwrap_or(&V::Null)) {
+        let mut parts = packed.split(char::from(1));
+        cols.hdr = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+        cols.tables = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+        cols.shape = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+        cols.state_obj = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+    }
+    cols
 }
 
 /// Apply what the server sent, in one transaction of the file. Each slot
 /// touched ends as the server has it (its other keys removed, or every key
 /// when the server holds none), and each root touched too; after a sync of
 /// everything, so does every slot and root of the file (other handles may
-/// be reading it, so it is reconciled in place, never replaced).
+/// be reading it, so it is reconciled in place, never replaced). Objects
+/// and columns land in the file so format-3 plans read them locally.
 fn apply_changes(store: &SqliteStore, c: &Changes, full: bool) -> Result<(), StoreError> {
     let b = store.batch()?;
     let remote_keys: BTreeMap<String, &String> = c
@@ -747,9 +856,33 @@ fn apply_changes(store: &SqliteStore, c: &Changes, full: bool) -> Result<(), Sto
             store.put_manifest(root, bytes)?;
         }
     }
+    if !c.objects.is_empty() {
+        let objs: Vec<NewObject<'_>> = c
+            .objects
+            .iter()
+            .filter(|(id, kind, bytes)| {
+                // Drop a row whose bytes do not hash to the id the server
+                // named (fail-open: the plan fetches from the server).
+                NewObject::new(*kind, bytes).validate().ok().as_deref() == Some(id.as_str())
+            })
+            .map(|(_, kind, bytes)| NewObject::new(*kind, bytes))
+            .collect();
+        if !objs.is_empty() {
+            store.put_objects(&objs)?;
+        }
+    }
+    if !c.gone_objects.is_empty() {
+        // Server `gone` rows: drop locally without grace/orphan re-check
+        // (the local put_at is not aged when the conformance world ages
+        // the server, and the peer already decided these ids are gone).
+        let ids: Vec<&str> = c.gone_objects.iter().map(String::as_str).collect();
+        let _ = store.forget_objects(&ids)?;
+    }
     for (k, target, value) in &c.attestations {
         match value {
-            Ok(bytes) if !bytes.is_empty() => put_copy(store, k, target, bytes)?,
+            Ok(bytes) if !bytes.is_empty() => {
+                put_copy(store, k, target, bytes, c.columns.get(k))?
+            }
             // A value this vci cannot read is left out: its unit runs (and
             // `orphan_manifests` asks the server, which still counts it).
             _ => {

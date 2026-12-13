@@ -277,6 +277,21 @@ impl SqliteStore {
             }
         })
     }
+
+    /// Delete these object ids from the file with no orphan or grace check.
+    /// Used by a libSQL replica when applying the server's `gone` object
+    /// rows or write-through of a remove the server already accepted under
+    /// the orphan rule (the local `put_at` was not aged with the server's).
+    pub fn forget_objects(&self, ids: &[&str]) -> Result<usize, StoreError> {
+        for id in ids {
+            key::check_object_id(id)?;
+        }
+        if ids.is_empty() || !self.inner.exists()? {
+            return Ok(0);
+        }
+        self.inner
+            .write("write", |c, _| write::forget_objects(c, ids))
+    }
 }
 
 /// What [`SqliteStore::upgrade_finish`] did.

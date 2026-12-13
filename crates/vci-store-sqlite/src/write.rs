@@ -226,6 +226,19 @@ pub(crate) fn remove_objects(
     Ok(n)
 }
 
+/// Delete these object ids with no orphan or grace check (a replica syncing
+/// `gone` rows, or write-through of a server remove). Returns how many
+/// rows were deleted.
+pub(crate) fn forget_objects(conn: &Connection, ids: &[&str]) -> rusqlite::Result<usize> {
+    let mut stmt = conn.prepare(&sql().object_forget)?;
+    let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+    let mut n = 0;
+    for id in unique {
+        n += stmt.execute(params![id])?;
+    }
+    Ok(n)
+}
+
 /// Delete every state object put before `before`, referenced or not.
 /// Returns how many went.
 pub(crate) fn prune_state_objects(conn: &Connection, before: i64) -> rusqlite::Result<usize> {

@@ -188,6 +188,10 @@ pub struct Sql {
     /// `tables_id`, `shape` or `state_obj` column names it and it was put
     /// before `?2`.
     pub object_remove: String,
+    /// Delete one object by id with no orphan or grace check (`?1` id): a
+    /// replica applying a peer's `gone` row, or write-through of a remove
+    /// the server already accepted under the orphan rule.
+    pub object_forget: String,
     /// The ids [`Sql::object_remove`] would delete now, sorted (`?1` as
     /// there).
     pub orphan_objects: String,
@@ -332,6 +336,7 @@ CREATE INDEX IF NOT EXISTS {p}attestations_state  ON {a} (state_obj) WHERE state
             object_remove: format!(
                 "DELETE FROM {o} WHERE id = ?1 AND put_at < ?2 AND NOT {referenced}"
             ),
+            object_forget: format!("DELETE FROM {o} WHERE id = ?1"),
             orphan_objects: format!(
                 "SELECT id FROM {o} WHERE put_at < ?1 AND NOT {referenced} ORDER BY id"
             ),

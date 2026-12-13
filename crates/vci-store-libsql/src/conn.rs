@@ -1127,12 +1127,16 @@ impl Conn {
             || lower.contains("sqlite_interrupt")
             || lower.contains("error: interrupted")
         {
+            // Under several writers, sqld 0.24.32's write-lock queue can
+            // stall for good (STORE-BACKENDS §21 item 17): vci then times
+            // out and fails open (tests re-run). Prefer one writer per
+            // namespace, or restart a stalled self-hosted sqld.
             return Class {
                 busy: true,
                 ..Class::fail(
                     Fail::Store(StoreError::Timeout {
                         backend: KIND,
-                        operation: "waiting for another writer",
+                        operation: "waiting for the libsql write lock (another writer, or a stalled sqld under multi-writer load; vci fails open and re-runs)",
                         after: self.timeout,
                     }),
                     false,

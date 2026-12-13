@@ -402,33 +402,24 @@ The gates, in order (STORE-V2 section 5):
    reading every record while a manifest remains (a 2.8 writer may have left a format-1 value, with its
    `manifestRef`, under a frame's columns) and, once none does, a format-3 record through its columns and a
    confirming read.
-4. **`vci store upgrade --finish`**, manual, once no format-1 row remains: drops `manifests` (SQLite and PostgreSQL)
-   and sets `vci_schema.version = 2`, after which a 2.8 binary reports the store as too new and fails open (checked:
-   2.8.1's `vci store info` exits 2 with `schema version 2 is newer than this vci reads`, its plan runs every unit,
-   its run attests nothing). It is refused, with the count, while a format-1 row exists; the count is by the
-   value's first byte, never by the `format` column (a 2.8 writer's upsert leaves the column stale, and a frame copied
-   in without columns has NULL). **On libSQL this release ends the migration here, at gate 3**: every statement that
-   names `manifests` and the change log has to branch on version 2 first, and that is 2.10's work (STORE-V2 section 5
-   step 4, section 21 below). `--finish` on a libSQL namespace is refused with the count while a format-1 row
-   remains (exit 1) and at zero prints `vci: error: the libsql store does not support finishing the format-3 upgrade
-   (dropping the manifests table and the change log): a later vci does it` and exits 2 (run it to read the count all
-   the same). The namespace stays at version 1, which 2.8 reads, so the `too new` guard never arrives there: a 2.8
-   binary that still holds a write token (a developer's stale install using `token_command`, a workflow left at 2.8)
-   keeps writing format-1 rows and manifests, and the operator's substitute guard is to rotate the Turso write token
-   or run `vci update` on every machine that writes. Each such write re-opens the migration window: prune and
-   supersession go back to reading every row while a manifest exists (gate 3), and every batch carries the
-   superseded-manifest statements again (section 18 measured them at 1.1 MB of SQL per 800 removals), until a 2.9
-   `vci prune` or supersession removes the manifest.
+4. **`vci store upgrade --finish`**, manual, once no format-1 row remains: drops `manifests` (SQLite, PostgreSQL,
+   and libSQL) and the libSQL change log, and sets `vci_schema.version = 2`, after which a 2.8 binary reports the
+   store as too new and fails open (checked: 2.8.1's `vci store info` exits 2 with `schema version 2 is newer than
+   this vci reads`, its plan runs every unit, its run attests nothing). It is refused, with the count, while a
+   format-1 row exists; the count is by the value's first byte, never by the `format` column (a 2.8 writer's upsert
+   leaves the column stale, and a frame copied in without columns has NULL). On libSQL, statements that named
+   `manifests` / the change log branch on version 2 first (STORE-V2 section 5 step 4); `--finish` at zero drops both
+   tables and sets version 2.
 5. **git-meta** has no schema: a 2.8 clone reads the keys it knows and the values it cannot parse (fail open),
    ignores `vci:object:` keys (rule 2), and never deletes a key it does not parse. No bytes path and no value-type
    change in `git-meta.sqlite`.
 6. **Existing records** keep working until they expire or are superseded by the next run; nothing is re-signed (a
    format-1 statement's bytes are what was signed and stay readable). `vci prune` then drops the `manifests` rows.
-7. **Replicas.** A 2.9 libSQL replica syncs the old log for format-1 rows and `seq`/`gone` for frames; its objects
-   and columns come from the server in 2.9.0 (section 18). A replica file a 2.8 synced is synced in full once, as is a
-   2.9 replica whose cursor is older than the `gone` purge horizon. A 2.8 replica syncs format-1 rows only and never
-   sees a format-3 deletion: it keeps superseded rows until their signed expiry (fail-open: their inputs mismatch at
-   HEAD), so upgrade the replica's binary with the rest.
+7. **Replicas.** A libSQL replica syncs the old log for format-1 rows and `seq`/`gone` for frames, and syncs objects
+   and attestation columns into the local file (section 18). A replica file an older vci synced is synced in full
+   once (sidecar format bump), as is a replica whose cursor is older than the `gone` purge horizon. A 2.8 replica
+   syncs format-1 rows only and never sees a format-3 deletion: it keeps superseded rows until their signed expiry
+   (fail-open: their inputs mismatch at HEAD), so upgrade the replica's binary with the rest.
 8. **Plan JSON and `vci explain`**: the same keys, targets and check names, plus the `signer` check's new failure
    text; `by.metaKey` byte-identical. `expected`/`actual` texts unchanged in content where the run's state object is
    loaded, labelled `attested (unsigned, from the run's state object)`; otherwise the observed value and `(attested
@@ -2902,8 +2893,9 @@ manifests by root, including negative entries.
 - **Writes through the handle keep it current.** A put updates its unit's listing and value only when that listing
   is cached. A remove drops the entry. A `put_manifest` replaces a root only when it was cached (an absent answer
   too), and `remove_manifests` marks removed roots absent.
-- **Values move out on read.** An attestation value leaves the cache on its first read, because the caller keeps it.
-  Listings and manifests stay: bases are shared and re-read.
+- **Values stay after read.** An attestation value handed out by `read_values` remains cached (under the size cap), so
+  a later round's `prefetch(Units{choose: None})` skips keys this handle already returned. Listings and manifests stay
+  too: bases are shared and re-read.
 - **Size cap.** The cache is capped at 256 MiB. Above that, nothing more is cached and reads go to the server.
 
 Each read is served from the cache when it can be, and otherwise:
@@ -3177,7 +3169,7 @@ against the client's panics, SQL literals), `remote` (the tables of a namespace,
 |---|---|---|---|---|
 | local | `VCI_STORE=libsql` with no `VCI_STORE_URL`, or `VCI_STORE_URL=file:<path>` | a file, `<git common dir>/vci-store.libsql` by default | the file | the SQLite store's (`LOCAL.with_hints(true).with_objects(true).with_columns(true)`, section 16) |
 | remote | a `libsql://` `VCI_STORE_URL` (or `https://`/`http://` with `VCI_STORE=libsql`) | the server, through a per-handle cache | the server, a batch as transactions of whole units of at most 1 MiB, one request each | `with_shared_writes(true).with_hints(true).with_remote_reads(true).with_objects(true).with_columns(true)` |
-| replica | remote, plus `VCI_STORE_SYNC=replica`, `VCI_STORE_REPLICA=<path>` or `[store.libsql] replica = true` | a local file synced from the server at its first use and at each later prefetch; objects and columns from the server | the server, then written through to the file | `with_shared_writes(true).with_hints(true).with_objects(true).with_columns(true)` |
+| replica | remote, plus `VCI_STORE_SYNC=replica`, `VCI_STORE_REPLICA=<path>` or `[store.libsql] replica = true` | a local file synced from the server at its first use and at each later prefetch (attestations, objects, columns, `gone`) | the server, then written through to the file (objects and columns included) | `with_shared_writes(true).with_hints(true).with_objects(true).with_columns(true)` |
 
 **Crate.** `vci-store-libsql` depends on `vci-store`, `vci-core`, `vci-store-sqlite` (the schema SQL and the file
 format), `serde_json`, `libsql = { version = "=0.10.0", default-features = false, features = ["remote"] }` (the Hrana
@@ -3301,8 +3293,9 @@ CREATE INDEX IF NOT EXISTS <prefix>log_at ON <prefix>log (at);
   whether anything was sent; `upgrade_finish()` (`--finish`) counts the rows that are not format-3 records (`encoding <> 0 OR
   hex(substr(value, 1, 1)) <> '76'`: by the value, as the SQLite store counts, since a frame is never stored
   compressed and starts with `v`, and the `format` column is what a 2.8 writer's upsert leaves stale) and is
-  refused while one exists, and at zero is `Unsupported` in this release: dropping `manifests` and the change log
-  needs every statement that names them branched on a version 2, which a later vci carries. A handle that found a
+  refused while one exists; at zero drops `manifests` and the change log and sets `vci_schema.version = 2`
+  (`Finish::Finished`), after which a 2.8 binary refuses the namespace as too new; already at version 2 is
+  `Finish::AlreadyFinished`. Statements that named those tables branch on version 2 first. A handle that found a
   namespace without the layout answers no objects and no columns for the rest of the process; a write of its
   upgrades the namespace first. The `gone` table holds the deletions a replica syncs: a row per removed key and per
   removed object, with the removing transaction's `seq`; rows older than the purge horizon, the larger of 30 days
@@ -3806,31 +3799,30 @@ read them on a new handle in 0.10 s and 4 requests (not measured again).
 
 The replica is a SQLite store file (the local mode's format), by default `<git common dir>/vci-store.libsql`, else
 `VCI_STORE_REPLICA` (absolute or relative to the git common directory) or `[store.libsql] path`. Beside it,
-`<file>.sync` (JSON: `{"v": 3, "source": "<url> namespace <ns>", "seq": N, "mark": "<at>:<slot or root>", "epoch":
+`<file>.sync` (JSON: `{"v": 4, "source": "<url> namespace <ns>", "seq": N, "mark": "<at>:<slot or root>", "epoch":
 <created_at>, "seq2": M}`) says which server and namespace it copies, up to which log entry, that entry's fingerprint
 (when it was written and what it names), when the namespace was created, and (2.9) up to which value of the
 namespace's write counter the format-3 rows were synced. `v` (`SYNC_FORMAT`) says which values the vci that synced
 the file reads: 1 (2.8.1 and earlier) only values stored as they are, 2 (2.8.2) zstd frames too, 3 (2.9) format-3
-records and deletions by `seq`. A sync leaves out a value it cannot read (its unit runs) yet moves the mark past it,
-so syncing what changed since never brings it back: a file 2.8.1 synced while another vci wrote compressed values
-lacks them after the upgrade, until their slots are written again or the log's floor passes the mark (30 days). A
-sidecar whose `v` is older than this vci's (or missing) is therefore synced in full once
-(`a_replica_synced_by_an_older_vci_is_synced_in_full_once`). Removing `<file>.sync` forces a full sync with any
+records and deletions by `seq`, 4 objects and attestation columns too. A sync leaves out a value it cannot read (its
+unit runs) yet moves the mark past it, so syncing what changed since never brings it back: a file 2.8.1 synced while
+another vci wrote compressed values lacks them after the upgrade, until their slots are written again or the log's
+floor passes the mark (30 days). A sidecar whose `v` is older than this vci's (or missing) is therefore synced in full
+once (`a_replica_synced_by_an_older_vci_is_synced_in_full_once`). Removing `<file>.sync` forces a full sync with any
 version.
 
 **Store format 3** (2.9). A format-3 put writes no log row, so the sync reads, in the same request as the log's rows,
 the frames (`hex(substr(value, 1, 1)) = '76'`; a format-1 row this vci wrote has a `seq` too, but the old log names
 its slot, so it is synced once) whose `seq` is past `seq2` (each row's slot then ends as the server has it, like a
-slot the log names) and the `gone` rows past it (the keys they name leave the file; the object ids are left out, since the file
-keeps no objects). The statement with those branches is sent first; a namespace without the layout refuses it (a
-column or the `gone` table missing) and the plain statement follows, so a 2.9 replica of a 2.8 namespace costs one
-more request a sync until the namespace is upgraded, and one of a 2.9 namespace none. Everything is synced again
-when `seq2` is older than `vci_schema.gone_floor` (deletions the file never saw were purged at the horizon, STORE-V2
-section 2.1) or past the counter (the namespace was restored to an earlier point), beside the log's own rules. The
-sync brings the file **no objects and no columns** in this release (section 16's file could keep them; the sync does
-not read them yet): a replica's `get_objects`, `columns`, `orphan_objects`, `remove_objects`, `prune_state_objects`
-and `prefetch(Objects)` ask the server, as `orphan_manifests` does, and a write's objects and columns are not written
-through. When the sync reads `objects WHERE seq > ?`, the `gone` object rows and the columns, the file can answer.
+slot the log names), the `gone` rows past it (keys leave the file; object ids leave the file's objects table),
+objects whose `seq` is past `seq2`, and attestation columns for the slots that changed. The statement with those
+branches is sent first; a namespace without the layout refuses it (a column or the `gone` table missing) and the
+plain statement follows, so a 2.9 replica of a 2.8 namespace costs one more request a sync until the namespace is
+upgraded, and one of a 2.9 namespace none. Everything is synced again when `seq2` is older than
+`vci_schema.gone_floor` (deletions the file never saw were purged at the horizon, STORE-V2 section 2.1) or past the
+counter (the namespace was restored to an earlier point), beside the log's own rules. A healthy replica's
+`get_objects`, `object_sizes` and `columns` answer from the file; a write's objects and columns are written through.
+When degraded (sync failed), those reads fall back to the server, as `orphan_manifests` does.
 
 - **The sync**, the first time the store is read (`warm()` starts it on a thread at the start of a plan), and again
   at each later `prefetch` (the plan's later rounds, `vci run`'s before supersession: section 4's "the next prefetch
@@ -3952,10 +3944,11 @@ macOS arm64, two repetitions, on a laptop that other work kept at a load average
 | `vci run`, 1,200 units edited: the store's writes | 2,400 records in one transaction, 0.20-0.76 s | 1,200 manifests and 1,200 attestations in one request, 0.14-0.25 s | that request, then 2,400 records written through, 0.10-0.11 s |
 | `vci run`: "check, sign and store" | 0.47-1.80 s | 0.35-1.11 s (an empty namespace; 1.08-2.37 s into the filled one) | 0.80-1.03 s |
 
-Round 2 reads all 3,600 values again because `read_values` moved the first ones out of the cache, as PostgreSQL does
-(section 21, open item 2). Against a server across the internet, a plan pays about a dozen round trips (the status,
-the flags, the memo, the prefetches, one read, the memo's write, and the first description of each statement on each
-connection) plus the bytes (about 11 MB of values for 3,600 attestations here).
+Round 2 used to re-fetch the values `read_values` had already handed out (open item 2, now closed: values stay in the
+per-handle cache, and prefetch skips keys this handle already holds). Against a server across the internet, a plan
+pays about a dozen round trips (the status, the flags, the memo, the prefetches, one read, the memo's write, and the
+first description of each statement on each connection) plus the bytes (about 11 MB of values for 3,600 attestations
+here when every unit still needs a fresh value).
 
 **Turso's hosted service, from vex's runners** (27 October 2026, vci 2.8.0, three workflow runs on
 `composal-x64-8x` runners, one runner each, Turso in aws-eu-west-1 about 25 ms of TCP round trip away; runs
@@ -4460,16 +4453,12 @@ Still open:
    <target> <key>` whatever `remove` returns). That is exact for git-meta and SQLite; PostgreSQL (grace 0 under
    prune) still keeps a root that became referenced or a base meanwhile and returns 0 for it. Print from the returned
    count (a vci-cli change). The push hint half of this item is decision 29.
-1a. **libSQL's `vci store upgrade --finish` lands in 2.10.** The statements of the libSQL store that name `manifests`
-   and the change log (the batch's superseded-manifest collection, the replica's sync of the old log, the status
-   read's `EXISTS (SELECT 1 FROM manifests)`, prune's manifest reads) each need a version-2 branch before the drop
-   can be sent, so 2.9.0 refuses `--finish` at zero on libSQL (gate 4 above; STORE-V2 section 5 step 4) and a Turso
-   namespace keeps schema version 1 for the whole release, with the consequences gate 4 lists: no `too new` guard
-   against a 2.8 writer, and a re-opened window per 2.8 write. 2.10 adds the branches, the drop of `manifests` and
-   the `log`, and `vci_schema.version = 2`.
-2. **PostgreSQL re-reads values in round 2.** `read_values` moves values out of the per-handle cache, so a round-2
-   `prefetch(Units{choose: None})` fetches them again: a third of a plan's bytes when every unit runs (section 17).
-   Keep values handed out in the cache (memory), or let prefetch skip keys this handle already returned.
+1a. **libSQL's `vci store upgrade --finish` lands in 2.10.** Closed: version-2 branches for statements that named
+   `manifests` / the change log, the drop of both, and `vci_schema.version = 2` (gate 4; STORE-V2 section 5 step 4).
+   A finished namespace refuses format-1 `put_manifest`; a 2.8 binary then sees schema version 2 as too new.
+2. **PostgreSQL re-reads values in round 2.** Closed: `read_values` keeps handed-out values in the per-handle cache
+   (libSQL remote too), and prefetch already skips keys `has_value` (section 17). Round 2 no longer re-fetches the
+   third of plan bytes that were already returned.
 3. **A PostgreSQL server that stops answering mid-session.** Connecting is bounded (decision 18), but a statement on
    an open connection is bounded by the server's `statement_timeout` and by TCP: a server frozen after the connection
    was made (its kernel still acknowledging) blocks that statement. (`VCI_STORE` in `NEVER_TO_CHILDREN`, once item 3,
@@ -4518,26 +4507,24 @@ Still open:
 16. **The libSQL change log.** Every write logs a row per slot and root it touched, kept 30 days; its size on a busy
     namespace, and whether a shorter retention (a full sync after it) is better, have not been measured. A replica on
     an ephemeral runner syncs everything every time; a cache of the replica file would make that a delta.
-17. **The libSQL conformance suite on a loaded machine.** Its intermittent failures had a cause in the client: libsql
-    0.10.0 drops each read's answer before the end of its HTTP body, so every read closed its connection, and each
-    close held an ephemeral port in `TIME_WAIT` (30 s on macOS); a run opened about 5,900 connections (2,000 in the
-    three seconds of one scenario, c32), and two runs close together, or a slow one on a loaded machine, ran out of
-    macOS's 16,384 ports (`Can't assign requested address`), after which most scenarios failed: three runs back to
-    back on 26 October, at a load average of 12 to 34, reached 16,344 sockets in `TIME_WAIT`, and the second failed 30
-    of its 102 tests. The connector now closes its sockets with a reset (section 18, "Pool"): the same three runs
-    passed, at most ten sockets in `TIME_WAIT`, in 10 to 11 s each. Still open, and in `sqld`, not in vci: **`sqld`
-    0.24.32's write lock stalls for good under concurrent writers.** Every write then waits out its request timeout
-    while reads go on, until the server restarts. Against a fresh `sqld` per run (26 October, `RUST_LOG=info`, load
-    average 14 to 78 on 14 CPUs), the suite passed 10 of 15 runs; each failed run was this stall (a write sent after
-    the run hung for its 20 s), its `sqld` alive. The suspected trigger, a batch that reads before it writes (libsql's
-    transactional batch begins with a deferred `BEGIN`, and a namespace's first batch began by creating `vci_schema`,
-    which only reads once it exists), is not it: with every batch taking the write lock first (decision 28) the suite
-    passed 11 of 15, and with every batch writing first under the deferred `BEGIN` (tried, not kept) 6 of 15, the
-    other runs stalling the same way. Run with `--use-custom-wal libsql-wal` (its newer WAL), `sqld` stalled in 3 runs
-    of 3. On one `sqld`, its scenarios with the most concurrency each ran 25 times without a stall (c12, 14 writer
-    threads on four handles; c32, 16 readers and a writer; c21, six first writes at once), and the replica half of the
-    suite 15 times; the remote half stalled it at its eighth run (with the batches before decision 28 as with it), and
-    the whole suite with four test threads at its ninth.
+17. **The libSQL conformance suite on a loaded machine / `sqld` write-lock stalls.** Client-side TIME_WAIT was fixed
+    (section 18, "Pool"). Still open upstream, and in `sqld`, not in vci: **`sqld` 0.24.32's write lock stalls for
+    good under concurrent writers.** Every write then waits out its request timeout while reads go on, until the
+    server restarts. vci mitigates inside one handle (one write transaction at a time since 2.10.1) and surfaces a
+    clear timeout (`waiting for the libsql write lock …; vci fails open and re-runs`). **Operational guidance:** prefer
+    a single writer process per Turso/`sqld` namespace (or shard namespaces); under a stall, restart self-hosted
+    `sqld` (Turso-hosted behavior vs local `sqld` is still unmeasured); integrity is fail-open so CI re-runs rather
+    than skipping wrongly. Against a fresh `sqld` per run (26 October, `RUST_LOG=info`, load average 14 to 78 on 14
+    CPUs), the suite passed 10 of 15 runs; each failed run was this stall (a write sent after the run hung for its
+    20 s), its `sqld` alive. The suspected trigger, a batch that reads before it writes (libsql's transactional batch
+    begins with a deferred `BEGIN`, and a namespace's first batch began by creating `vci_schema`, which only reads
+    once it exists), is not it: with every batch taking the write lock first (decision 28) the suite passed 11 of 15,
+    and with every batch writing first under the deferred `BEGIN` (tried, not kept) 6 of 15, the other runs stalling
+    the same way. Run with `--use-custom-wal libsql-wal` (its newer WAL), `sqld` stalled in 3 runs of 3. On one
+    `sqld`, its scenarios with the most concurrency each ran 25 times without a stall (c12, 14 writer threads on four
+    handles; c32, 16 readers and a writer; c21, six first writes at once), and the replica half of the suite 15 times;
+    the remote half stalled it at its eighth run (with the batches before decision 28 as with it), and the whole suite
+    with four test threads at its ninth.
     A stress test of `sqld` alone (Python; one fresh server per case; writers sending vci-shaped batches of 50 rows of
     2 KB, `BEGIN IMMEDIATE` first, each request closing its stream; 40 s a case) stalled it in all 8 runs with four
     writers (after 1,016 to 12,425 commits), with eight and with 32, and with three when four readers held snapshots
@@ -4597,10 +4584,13 @@ Still open:
     external one) its scenarios slow as the tables of earlier runs accumulate (four runs in a row took 10, 28, 42 and
     50 s; 15 to 18 s for the remote ones at 7,500 schema objects, against 2.5 to 4.8 s at a few hundred, in an earlier
     measurement).
-18. **Compressed values travel as hex.** A libSQL write is SQL text (libsql's `execute_batch` takes no parameters),
-    so a zstd frame, which is not UTF-8, is sent as a hex literal, twice its size: vex's values travel at about two
-    thirds of their size compressed rather than a third. Parameters (base64 in Hrana's JSON, a third larger) would
-    need one request per statement with libsql 0.10.0's API, or a Hrana client of vci's own.
+18. **Compressed values travel as hex / literal-only batch.** A libSQL write is still one SQL string (libsql 0.10.0's
+    `execute_batch` takes no parameters), so a zstd frame, which is not UTF-8, is sent as a hex literal, twice its
+    size: vex's values travel at about two thirds of their size compressed rather than a third. Format-3 frames are
+    UTF-8 and travel 1:1; objects stay base64 TEXT (1.33×) per STORE-V2 decision 2 until a parameterized path lands.
+    **Still open:** a one-request Hrana batch with arguments (libsql's public API is one request per parameterized
+    statement, which would hold the write lock across RTTs and worsen item 17; a Hrana client of vci's own that sends
+    one pipeline/batch with args would escape the hex/base64 tax without that cost).
 19. **Small writes beside a stream of short transactions.** On 28 October (section 18, "Measured") a flag set 4 s
     into a draft 2.8.2 `vci run`'s writes was dropped at its 5 s deadline in each of three runs, where beside 2.8.1,
     still sending its first 8 MB, it took 0.2 s; a one-row write every 1.2 s waited at most 16.9 s beside 2.8.2 and
