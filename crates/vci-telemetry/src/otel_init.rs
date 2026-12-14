@@ -10,6 +10,8 @@ use crate::Guard;
 
 pub(crate) struct Providers {
     tracer: TracerProvider,
+    /// Keeps the Tokio runtime alive for the OTLP batch exporter / tonic.
+    _runtime: tokio::runtime::Runtime,
 }
 
 pub(crate) fn try_init() -> Option<(Guard, Providers)> {
@@ -25,6 +27,24 @@ pub(crate) fn try_init() -> Option<(Guard, Providers)> {
     if !export {
         return None;
     }
+
+    // OTLP tonic + BatchSpanProcessor need a Tokio reactor. vci's main is
+    // otherwise sync, so own a multi-thread runtime for the process lifetime.
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .thread_name("vci-otel")
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("vci: warning: OpenTelemetry trace export disabled: {e}");
+            return None;
+        }
+    };
+    // BatchSpanProcessor's Tokio runtime uses Handle::current() on this
+    // thread; keep the enter guard for the process (runtime lives in Providers).
+    std::mem::forget(runtime.enter());
 
     let service_name = std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "vci".to_owned());
     let resource = opentelemetry_sdk::Resource::new_with_defaults([KeyValue::new(
@@ -67,6 +87,7 @@ pub(crate) fn try_init() -> Option<(Guard, Providers)> {
         Guard(()),
         Providers {
             tracer: tracer_provider,
+            _runtime: runtime,
         },
     ))
 }

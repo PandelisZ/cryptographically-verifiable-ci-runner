@@ -27,7 +27,9 @@ Set the usual [OTEL environment variables](https://opentelemetry.io/docs/languag
 
 Export starts only when an endpoint or a non-`none` traces exporter is
 configured. If initialization fails, vci prints a warning and continues
-(fail-open, same as store errors).
+(fail-open, same as store errors). The `otel` build owns a small Tokio
+runtime for OTLP gRPC / the batch span processor; default (non-`otel`)
+builds still do not pull Tokio in for telemetry.
 
 Example with a local [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/):
 
