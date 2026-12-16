@@ -1,14 +1,18 @@
 # Demo and self-test of the vci action: run only the pytest files, Go packages,
 # cargo test targets and Rails test files of demo/ that no trusted signer has already attested.
 #
-# This repository uses the action from its own checkout (`uses: ./`). Other
-# repositories use `@v1` (or the full SHA v1 points to): see docs/GITHUB_ACTIONS.md.
+# The demo jobs use the published action, pinned to a release commit, as other
+# repositories do (`@v2`, or the full SHA v2 points to): see docs/GITHUB_ACTIONS.md.
+# Only action-gate uses the action from this checkout (`uses: ./`).
 #
-# The demo and demo-main jobs test the development version of vci, whose
-# sources usually have no published binary yet, so they pass
-# `build-from-source: true`. They are the only place vci is ever compiled in CI
-# (release.yml builds the published binaries): the action never compiles
-# unless asked to, and fails instead when it has no published binary.
+# The demo, demo-main and demo-oidc jobs run the published release binary of
+# vci (v2.12.0, below), as any other repository does: they never compile vci,
+# so they do not exercise this checkout's vci sources (the cargo test jobs
+# below do, and `otel-build` compiles the optional `otel` feature, which no
+# prebuilt binary has). To move them to a newer release, update the two
+# `PandelisZ/cryptographically-verifiable-ci-runner@<SHA>` pins (the release's
+# commit, the one `@v2` points to) and the VCI_RELEASE_* values of demo-oidc
+# together.
 name: ci
 
 on:
@@ -41,11 +45,9 @@ jobs:
       - uses: ./.github/actions/demo-setup
 
       # Fetches the attestations (git-meta metadata on refs/meta/main of this
-      # repository, pushed with `vci push`), plans, and runs the rest. Compiles
-      # this commit's vci (cached) unless it is a published release.
-      - uses: ./
-        with:
-          build-from-source: true
+      # repository, pushed with `vci push`), plans, and runs the rest, with the
+      # published vci release binary the pinned action installs.
+      - uses: PandelisZ/cryptographically-verifiable-ci-runner@b5922209412dd8b9379390be376d4dfd8327c52a # v2.12.0
 
       - name: Show the audit log
         if: always()
@@ -70,9 +72,8 @@ jobs:
 
       - uses: ./.github/actions/demo-setup
 
-      - uses: ./
+      - uses: PandelisZ/cryptographically-verifiable-ci-runner@b5922209412dd8b9379390be376d4dfd8327c52a # v2.12.0
         with:
-          build-from-source: true # this commit's vci, as in the demo job
           signing-key: ${{ secrets.VCI_SIGNING_KEY }}
 
       - name: Show the audit log
@@ -105,11 +106,27 @@ jobs:
 
       - uses: ./.github/actions/demo-setup
 
-      - name: Build vci from this commit
+      # The same published release as the demo jobs' action pin, installed
+      # here (not through the action, which would also fetch main's
+      # attestations into the store this job starts empty). The SHA-256 is
+      # that of release/manifest.txt for v2.12.0. The collectors are this
+      # checkout's, which are unchanged since the release.
+      - name: Install the published vci release
+        env:
+          VCI_RELEASE_TAG: v2.12.0
+          VCI_RELEASE_SHA256: 04edf32844bf74e798d8f939bc4a0c36454fb84cfbcaf79b3c9c0be47897be3d
         run: |
-          cargo build --release --locked -p vci-cli
+          set -euo pipefail
+          asset=vci-x86_64-unknown-linux-musl.tar.gz
+          bin="$RUNNER_TEMP/vci-bin"
+          mkdir -p "$bin"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$asset" \
+            "https://github.com/PandelisZ/cryptographically-verifiable-ci-runner/releases/download/$VCI_RELEASE_TAG/$asset"
+          echo "$VCI_RELEASE_SHA256  $RUNNER_TEMP/$asset" | sha256sum -c -
+          tar -C "$bin" -xzf "$RUNNER_TEMP/$asset" vci
+          "$bin/vci" --version
           {
-            echo "$PWD/target/release"
+            echo "$bin"
           } >> "$GITHUB_PATH"
           {
             echo "VCI_PY_PLUGIN=$PWD/py/pytest-plugin"
@@ -326,7 +343,8 @@ jobs:
         run: cargo test --locked -p vci-adapter -p vci-core --lib
 
   # Optional OpenTelemetry feature graph (docs/OPENTELEMETRY.md): default
-  # binaries stay slim; this job only proves `otel` compiles.
+  # binaries stay slim; this job only proves `otel` compiles. It stays a
+  # source build: no prebuilt binary carries the `otel` feature.
   otel-build:
     runs-on: ubuntu-latest
     steps:

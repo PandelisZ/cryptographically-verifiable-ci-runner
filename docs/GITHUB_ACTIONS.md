@@ -493,8 +493,8 @@ It downloads the public release URL with `curl` (one request, no API call), or `
 neither is installed or they fail (a private copy of the action) with `gh release download` and the `token` input, so
 container jobs and self-hosted runners need one of those three.
 
-`build-from-source: true` is for working on vci itself, as this repository's own CI does to test sources that are not
-released yet. When no published binary fits, the action then compiles `vci` (`cargo build --release`, about two
+`build-from-source: true` is for working on vci itself, to test sources that are not released yet (this repository's
+own demo jobs use the published release instead, and its cargo test jobs cover the sources). When no published binary fits, the action then compiles `vci` (`cargo build --release`, about two
 minutes on `ubuntu-latest` without a cache) instead of failing, and a failed download or checksum mismatch is a
 warning. It needs a Rust toolchain before the action (for example `dtolnay/rust-toolchain`). It caches the binary per
 source fingerprint, and cargo's registry and build directory per `Cargo.lock` and `rustc` version, so a commit that
