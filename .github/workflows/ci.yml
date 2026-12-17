@@ -23,6 +23,13 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels that pull request's runs still in
+# progress. Pushes to main are never cancelled (each has its own group): they
+# publish the attestations the next commit skips on.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # TZ and CGO_ENABLED come from vci.toml ([env] set): vci sets them in every
 # test process, here and on laptops alike.
 env:
@@ -37,6 +44,7 @@ jobs:
   demo:
     if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,6 +68,7 @@ jobs:
   demo-main:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: vci-attest
     # `vci ci --push` publishes the attestations it makes (git-meta pushes
     # refs/meta/main with the checkout's credentials).
@@ -96,6 +105,7 @@ jobs:
   demo-oidc:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -278,6 +288,7 @@ jobs:
   # covers the throwaway cluster.
   store-stock-git:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     container: ubuntu:24.04
     services:
       postgres:
@@ -289,29 +300,61 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
-      libsql:
-        image: ghcr.io/tursodatabase/libsql-server:v0.24.32
     env:
       VCI_TEST_POSTGRES_URL: postgres://postgres:vci@postgres:5432/postgres?sslmode=disable
       VCI_TEST_POSTGRES: require
+    steps:
+      - name: Stock git and a Rust toolchain
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates curl build-essential pkg-config libssl-dev zstd
+          git --version
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Store tests
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global user.email ci@vci.invalid
+          git config --global user.name vci
+          cargo test --locked -p vci-store --features vci-store/conformance -p vci-git -p vci-store-sqlite -p vci-store-postgres
+
+  # The libSQL crate's tests, on their own job: one sqld serves every libSQL
+  # test and they run one at a time (about 160 s), so they would otherwise
+  # sit on the critical path next to the git, SQLite and PostgreSQL tests.
+  # Same stock-git container as store-stock-git, with the libsql-server
+  # service instead of PostgreSQL.
+  store-stock-git-libsql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: ubuntu:24.04
+    services:
+      libsql:
+        image: ghcr.io/tursodatabase/libsql-server:v0.24.32
+    env:
       VCI_TEST_LIBSQL_URL: http://libsql:8080
       VCI_TEST_LIBSQL: require
     steps:
       - name: Stock git and a Rust toolchain
         run: |
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates curl build-essential pkg-config libssl-dev
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates curl build-essential pkg-config libssl-dev zstd
           git --version
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
-      - name: Store tests
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: libSQL store tests
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           for i in $(seq 30); do curl -sf "$VCI_TEST_LIBSQL_URL/health" >/dev/null && break; sleep 1; done
-          cargo test --locked -p vci-store --features vci-store/conformance -p vci-git -p vci-store-sqlite -p vci-store-postgres
           # One sqld serves every libSQL test: run them one at a time, or a
           # hundred concurrent writers queue on its one write lock and time out.
           cargo test --locked -p vci-store-libsql -- --test-threads=1
@@ -320,9 +363,13 @@ jobs:
   # (its rustdoc is authoritative), and every public item is documented.
   store-docs:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          cache-on-failure: true
       - name: Rustdoc of the store crates, warnings denied
         env:
           RUSTDOCFLAGS: -D warnings
@@ -336,6 +383,7 @@ jobs:
   # killed) had never run anywhere before this job.
   unit-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -347,11 +395,64 @@ jobs:
   # source build: no prebuilt binary carries the `otel` feature.
   otel-build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the OTLP smoke step below plans against HEAD^1
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          cache-on-failure: true
       - name: Build vci-cli with OpenTelemetry
         run: cargo build --locked --release -p vci-cli --features otel
+
+      # Optional: keep vci's own span timings from this run. The otel feature
+      # exports OTLP/gRPC only, so a throwaway OpenTelemetry Collector (its
+      # `file` exporter) catches one `vci plan` of this commit and the result
+      # is uploaded as the `vci-otel-traces` artifact (JSON lines, OTLP
+      # format). Never fails the job: it is a measurement, not a check.
+      - name: Capture vci's spans of one plan with a collector
+        id: otel
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/otel"
+          mkdir -p "$out"
+          chmod 777 "$out"
+          cat > "$out/config.yaml" <<'YAML'
+          receivers:
+            otlp:
+              protocols:
+                grpc:
+                  endpoint: 0.0.0.0:4317
+          exporters:
+            file:
+              path: /out/vci-traces.jsonl
+          service:
+            pipelines:
+              traces:
+                receivers: [otlp]
+                exporters: [file]
+          YAML
+          docker run -d --name otelcol -p 4317:4317 \
+            -v "$out:/out" -v "$out/config.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+            otel/opentelemetry-collector-contrib:0.116.1
+          sleep 3
+          # Plan only fails when vci cannot plan (the artifact is still kept).
+          OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317 OTEL_SERVICE_NAME=vci-ci \
+            target/release/vci plan --base-ref HEAD^1 || echo "vci plan exited $?"
+          sleep 2
+          docker stop otelcol
+          docker logs otelcol 2>&1 | tail -n 20
+          ls -l "$out"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vci-otel-traces
+          path: ${{ runner.temp }}/otel/vci-traces.jsonl
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The command line on each store, end to end (crates/vci-cli/tests/
   # store_select.rs, store_backends.rs and store_credential.rs): selection,
@@ -363,6 +464,7 @@ jobs:
   # Without go the tests would skip, so the module is downloaded first.
   store-cli:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16
@@ -387,6 +489,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          cache-on-failure: true
       - uses: actions/setup-go@v5
         with:
           go-version-file: fixtures/go-abcd/go.mod
@@ -397,7 +502,46 @@ jobs:
         run: |
           for i in $(seq 30); do curl -sf "$VCI_TEST_LIBSQL_URL/health" >/dev/null && break; sleep 1; done
           cargo test --locked -p vci-cli --test store_select --test store_backends
-      # The store job above runs in a container without Docker; here the
+
+  # The credential half of the command-line store tests, on its own job so
+  # the two halves of store-cli run side by side.
+  store-cli-credential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: vci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+      libsql:
+        image: ghcr.io/tursodatabase/libsql-server:v0.24.32
+        ports:
+          - 8080:8080
+    env:
+      VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres
+      VCI_TEST_POSTGRES: require
+      VCI_TEST_LIBSQL_URL: http://localhost:8080
+      VCI_TEST_LIBSQL: require
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          cache-on-failure: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: fixtures/go-abcd/go.mod
+          cache-dependency-path: fixtures/go-abcd/go.sum
+      - name: The fixture's Go modules
+        run: cd fixtures/go-abcd && go mod download
+      # store-stock-git-libsql runs in a container without Docker; here the
       # tests start the libsql-server image themselves, with a JWT key.
       - name: libSQL tokens against a server that checks them
         run: |
@@ -412,11 +556,15 @@ jobs:
   # test process exits.
   store-pg-initdb:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       VCI_TEST_POSTGRES: require
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          cache-on-failure: true
       - name: PostgreSQL's initdb and the en_US.UTF-8 locale
         run: |
           if ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1; then
@@ -440,6 +588,7 @@ jobs:
   # action-v1 already proves the download, so the check is skipped there.
   action-gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Do these sources have a published binary?
@@ -471,6 +620,7 @@ jobs:
   # project only.
   action-v1:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:

@@ -66,8 +66,8 @@ Built and in use (vci 2.8.0):
   two more round trips after them (section 4, "Objects and columns"; section 15, git-meta, "Run-state links").
 - **The temporary-PostgreSQL test helper** (`vci_store_postgres::testkit`, section 14), the temporary libSQL server
   (`vci_store_libsql::testkit`, section 18) and the CI jobs that run all of the above (`store-stock-git`,
-  `store-docs`, `store-cli`, `store-pg-initdb` in `.github/workflows/ci.yml`; the libSQL server is the
-  `libsql-server` image as a service container).
+  `store-stock-git-libsql`, `store-docs`, `store-cli`, `store-cli-credential`, `store-pg-initdb` in
+  `.github/workflows/ci.yml`; the libSQL server is the `libsql-server` image as a service container).
 
 Not built yet: `vci store init`, `vci store copy`, `vci init --store`, and the action inputs `store` and `store-url`
 (section 9). The questions still open are in section 21.
