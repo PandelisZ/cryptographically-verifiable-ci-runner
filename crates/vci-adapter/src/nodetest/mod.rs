@@ -1284,6 +1284,7 @@ impl Adapter for NodeTestAdapter {
     }
 
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
+        let _s = vci_core::span!(info, "vci.adapter.list_test_files", adapter = "node-test");
         let inv = self.invocation()?;
         let mut cmd = self.node_cmd();
         cmd.args(&inv.strip_flags)
@@ -1353,6 +1354,7 @@ impl Adapter for NodeTestAdapter {
     }
 
     fn tool_versions_with_env(&self, env: &ChildEnv) -> Result<ToolVersions, AdapterError> {
+        let _s = vci_core::span!(info, "vci.adapter.tool_versions", adapter = "node-test");
         let mut cmd = self.node_cmd();
         cmd.arg("--version");
         apply_env(&mut cmd, env);
@@ -1458,6 +1460,12 @@ impl Adapter for NodeTestAdapter {
     }
 
     fn run_collect(&self, files: &[String], env: &ChildEnv) -> Result<RunOutput, AdapterError> {
+        let _s = vci_core::span!(
+            info,
+            "vci.adapter.run_collect",
+            adapter = "node-test",
+            files = files.len()
+        );
         let inv = self.invocation()?;
         let plugin = self.plugin()?;
         let preload = plugin.join("src/node-test/preload.cjs");

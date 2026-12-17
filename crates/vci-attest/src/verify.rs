@@ -64,6 +64,7 @@ pub fn verify_envelope(
     allowed: &AllowedSigners,
     now: i64,
 ) -> Result<Verified, VerifyError> {
+    let _s = vci_core::span!(debug, "vci.attest.verify_envelope");
     if envelope.payload_type != PAYLOAD_TYPE {
         return Err(VerifyError::WrongPayloadType(envelope.payload_type.clone()));
     }
@@ -106,6 +107,7 @@ fn verify_one(
     allowed: &AllowedSigners,
     now: i64,
 ) -> Result<(String, String), VerifyError> {
+    let _s = vci_core::span!(debug, "vci.attest.verify_signature");
     let pem = b64_decode(sig_b64)
         .map_err(|e| VerifyError::Malformed(format!("signature base64: {e}")))?;
     let sshsig =

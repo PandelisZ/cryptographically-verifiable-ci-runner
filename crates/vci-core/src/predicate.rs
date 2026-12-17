@@ -470,12 +470,14 @@ pub fn sorted_compact_json<T: Serialize>(value: &T) -> Result<String, serde_json
 impl VciPredicateV2 {
     /// The predicate as compact JSON with sorted keys ([`sorted_compact_json`]).
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        let _s = crate::span!(debug, "vci.predicate.to_json");
         sorted_compact_json(self)
     }
 
     /// The predicate of a statement's `predicate` member. Unknown members
     /// are ignored, as for v1; a reader never re-serializes.
     pub fn from_json(bytes: &[u8]) -> Result<Self, PredicateError> {
+        let _s = crate::span!(debug, "vci.predicate.from_json", bytes = bytes.len());
         serde_json::from_slice(bytes).map_err(|e| PredicateError::Json(e.to_string()))
     }
 }
@@ -527,6 +529,7 @@ impl Context {
         hdr_bytes: &[u8],
         tables_bytes: &[u8],
     ) -> Result<Self, PredicateError> {
+        let _s = crate::span!(debug, "vci.predicate.decode");
         check_id("hdr", &p.hdr, hdr_bytes)?;
         check_id("tables", &p.tables, tables_bytes)?;
         let hdr = Hdr::decode(hdr_bytes).map_err(|source| PredicateError::Object {

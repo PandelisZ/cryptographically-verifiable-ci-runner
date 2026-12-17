@@ -362,6 +362,7 @@ pub fn run_files(
     spawn: &(dyn Fn(&mut Command) -> std::io::Result<std::process::Child> + Sync),
     done: &(dyn Fn(usize, FileRun) + Sync),
 ) {
+    let _s = vci_core::span!(info, "vci.adapter.run_files", files = count, jobs = jobs);
     let jobs = jobs.clamp(1, count.max(1));
     let files = Files {
         make,

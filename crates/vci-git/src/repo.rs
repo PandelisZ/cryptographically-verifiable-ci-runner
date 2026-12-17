@@ -32,6 +32,8 @@ pub struct Repo {
     /// The common git directory of a linked worktree, `None` elsewhere,
     /// asked of git once ([`Repo::common_git_dir`]).
     linked_common: std::sync::OnceLock<Option<Utf8PathBuf>>,
+    /// Whether the repository is bare, known when discovery learned it.
+    bare: std::sync::OnceLock<bool>,
 }
 
 /// How many of `oids` the object database at `root` holds, asked without
@@ -80,6 +82,9 @@ impl Repo {
             path: start.to_string(),
             detail,
         };
+        if let Some(repo) = Self::discover_once(dir) {
+            return Ok(repo);
+        }
         let (describe, out) = Git::at(dir)
             .args(["rev-parse", "--is-bare-repository"])
             .output_described()?;
@@ -103,7 +108,64 @@ impl Repo {
             root: Utf8PathBuf::from(root),
             git_dir: std::sync::OnceLock::new(),
             linked_common: std::sync::OnceLock::new(),
+            bare: std::sync::OnceLock::from(bare),
         })
+    }
+
+    /// Discovery in one `git rev-parse` (it used to take two, and the git
+    /// directory, the common directory and the bare flag each asked again
+    /// later): `None` sends the caller to the step-by-step discovery, which
+    /// also words the errors (not a repository, git older than
+    /// `--path-format`, a work tree that is not there).
+    fn discover_once(dir: &Utf8Path) -> Option<Self> {
+        let _s = vci_core::span!(debug, "vci.git.discover");
+        let out = Git::at(dir)
+            .args([
+                "rev-parse",
+                "--is-bare-repository",
+                "--absolute-git-dir",
+                "--path-format=absolute",
+                "--git-dir",
+                "--git-common-dir",
+                "--show-toplevel",
+            ])
+            .output()
+            .ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        let mut lines = text.lines().map(str::trim);
+        let bare = match lines.next()? {
+            "true" => true,
+            "false" => false,
+            _ => return None,
+        };
+        let (abs_dir, git_dir, common) = (lines.next()?, lines.next()?, lines.next()?);
+        if abs_dir.is_empty() || git_dir.is_empty() || common.is_empty() {
+            return None;
+        }
+        let root = if bare {
+            abs_dir
+        } else {
+            // A failed `--show-toplevel` (inside a git directory) prints
+            // nothing and exits non-zero.
+            if !out.status.success() {
+                return None;
+            }
+            lines.next().filter(|l| !l.is_empty())?
+        };
+        let canon = |p: &str| {
+            Utf8Path::new(p)
+                .canonicalize_utf8()
+                .unwrap_or_else(|_| Utf8PathBuf::from(p))
+        };
+        let linked = (canon(git_dir) != canon(common)).then(|| canon(common));
+        let repo = Repo {
+            root: Utf8PathBuf::from(root),
+            git_dir: std::sync::OnceLock::new(),
+            linked_common: std::sync::OnceLock::from(linked),
+            bare: std::sync::OnceLock::from(bare),
+        };
+        let _ = repo.git_dir.set(Utf8PathBuf::from(abs_dir));
+        Some(repo)
     }
 
     /// The repository root.
@@ -173,6 +235,9 @@ impl Repo {
 
     /// The work tree root, or `None` for a bare repository.
     pub fn work_tree(&self) -> Option<Utf8PathBuf> {
+        if let Some(bare) = self.bare.get() {
+            return (!bare).then(|| self.root.clone());
+        }
         let out = self
             .git()
             .args(["rev-parse", "--is-bare-repository"])

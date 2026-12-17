@@ -28,6 +28,21 @@ pub fn printing() -> bool {
 /// Keep `line` (without its `vci: timing: ` prefix), and print it under
 /// `VCI_TIMING`.
 pub fn record(line: String) {
+    #[cfg(feature = "trace")]
+    if let Some((label, secs)) = split(&line) {
+        crate::trace::step(label, secs);
+    }
+    keep(line);
+}
+
+/// [`record`] for `<label>: <seconds>s` with the seconds at full precision
+/// for the trace (the line itself keeps two decimals).
+pub fn record_secs(label: &str, secs: f64) {
+    crate::trace::step(label, secs);
+    keep(format!("{label}: {secs:.2}s"));
+}
+
+fn keep(line: String) {
     if printing() {
         eprintln!("vci: timing: {line}");
     }

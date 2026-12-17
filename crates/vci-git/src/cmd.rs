@@ -93,8 +93,26 @@ impl Git {
         self.display.join(" ")
     }
 
+    /// The git subcommand (the first word that is neither an option nor the
+    /// value of `-c`), for span attributes.
+    #[allow(dead_code)]
+    fn subcommand(&self) -> &str {
+        let mut skip = false;
+        for a in &self.display {
+            if skip {
+                skip = false;
+            } else if a == "-c" {
+                skip = true;
+            } else if !a.starts_with('-') {
+                return a;
+            }
+        }
+        ""
+    }
+
     /// Run and return the raw output whatever the exit status.
     pub fn output(mut self) -> Result<Output, GitError> {
+        let _s = vci_core::span!(info, "vci.git.spawn", subcommand = self.subcommand());
         let slow = SlowGit::start(&self);
         self.cmd
             .stdout(Stdio::piped())
@@ -149,6 +167,12 @@ impl Git {
     pub fn run_with_stdin(mut self, input: &[u8]) -> Result<Vec<u8>, GitError> {
         use std::io::Write as _;
         let describe = self.describe();
+        let _s = vci_core::span!(
+            info,
+            "vci.git.spawn",
+            subcommand = self.subcommand(),
+            stdin_bytes = input.len()
+        );
         self.cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -186,6 +210,12 @@ impl Git {
         use std::io::Write as _;
         use std::os::unix::process::CommandExt as _;
         let describe = self.describe();
+        let _s = vci_core::span!(
+            info,
+            "vci.git.spawn",
+            subcommand = self.subcommand(),
+            stdin_bytes = input.len()
+        );
         self.cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -536,17 +536,35 @@ pub(crate) struct Db<'c> {
     n: &'c AtomicU64,
 }
 
+/// The first words of a statement, for span attributes.
+#[allow(dead_code)]
+fn sql_head(sql: &str) -> String {
+    sql.split_whitespace().take(3).collect::<Vec<_>>().join(" ")
+}
+
 impl Db<'_> {
     pub(crate) fn query(
         &mut self,
         sql: &str,
         params: &[P<'_>],
     ) -> Result<Vec<Row>, postgres::Error> {
+        let _s = vci_core::span!(
+            debug,
+            "vci.postgres.statement",
+            sql = sql_head(sql).as_str(),
+            params = params.len()
+        );
         self.n.fetch_add(1, Ordering::Relaxed);
         self.client.query_typed(sql, params)
     }
 
     pub(crate) fn execute(&mut self, sql: &str, params: &[P<'_>]) -> Result<u64, postgres::Error> {
+        let _s = vci_core::span!(
+            debug,
+            "vci.postgres.statement",
+            sql = sql_head(sql).as_str(),
+            params = params.len()
+        );
         self.n.fetch_add(1, Ordering::Relaxed);
         self.client.execute_typed(sql, params)
     }
@@ -558,6 +576,12 @@ impl Db<'_> {
         params: &[P<'_>],
         mut each: impl FnMut(Row) -> Result<(), postgres::Error>,
     ) -> Result<(), postgres::Error> {
+        let _s = vci_core::span!(
+            debug,
+            "vci.postgres.statement",
+            sql = sql_head(sql).as_str(),
+            params = params.len()
+        );
         use postgres::fallible_iterator::FallibleIterator;
         self.n.fetch_add(1, Ordering::Relaxed);
         let mut it = self.client.query_typed_raw(sql, params.iter().cloned())?;
@@ -589,22 +613,36 @@ impl Tx<'_> {
         sql: &str,
         params: &[P<'_>],
     ) -> Result<Vec<Row>, postgres::Error> {
+        let _s = vci_core::span!(
+            debug,
+            "vci.postgres.statement",
+            sql = sql_head(sql).as_str(),
+            params = params.len()
+        );
         self.n.fetch_add(1, Ordering::Relaxed);
         self.tx.query_typed(sql, params)
     }
 
     pub(crate) fn execute(&mut self, sql: &str, params: &[P<'_>]) -> Result<u64, postgres::Error> {
+        let _s = vci_core::span!(
+            debug,
+            "vci.postgres.statement",
+            sql = sql_head(sql).as_str(),
+            params = params.len()
+        );
         self.n.fetch_add(1, Ordering::Relaxed);
         self.tx.execute_typed(sql, params)
     }
 
     /// Several statements without parameters, in one round trip (DDL).
     pub(crate) fn batch_execute(&mut self, sql: &str) -> Result<(), postgres::Error> {
+        let _s = vci_core::span!(debug, "vci.postgres.statement", sql = "batch_execute");
         self.n.fetch_add(1, Ordering::Relaxed);
         self.tx.batch_execute(sql)
     }
 
     pub(crate) fn commit(self) -> Result<(), postgres::Error> {
+        let _s = vci_core::span!(info, "vci.postgres.commit");
         self.n.fetch_add(1, Ordering::Relaxed);
         self.tx.commit()
     }
@@ -841,6 +879,7 @@ impl Conn {
     /// and drops a connection that arrives too late. The last host's error
     /// is the result, as with the client library's own failover.
     fn connect(&self) -> Result<Client, StoreError> {
+        let _s = vci_core::span!(info, "vci.postgres.connect");
         let tls = match self.spec.ssl_mode {
             SslMode::Disable => None,
             _ => Some(self.tls()?),

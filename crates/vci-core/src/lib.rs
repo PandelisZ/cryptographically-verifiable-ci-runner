@@ -14,6 +14,7 @@ pub mod path;
 pub mod predicate;
 
 pub mod metrics;
+pub mod trace;
 pub use frame::{
     BUNDLE_MEDIA_TYPE, FRAME_FIRST_LINE, Frame, FrameError, FrameSig, MAX_RECORD, SigstoreMaterial,
     VarintError, is_frame, sshsig_armor, sshsig_dearmor,

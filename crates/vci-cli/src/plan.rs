@@ -746,6 +746,7 @@ impl ManifestLoader {
         root: &str,
         timers: &Timers,
     ) -> Result<Arc<InputManifest>, ManifestUnavailable> {
+        let _s = vci_core::span!(debug, "vci.plan.load_manifest");
         if let Some(r) = self
             .cache
             .lock()
@@ -925,6 +926,8 @@ impl ObjectLoader {
         id: &str,
         bytes: &[u8],
     ) -> Result<Object, ObjectUnavailable> {
+        let _s =
+            vci_core::span!(debug, "vci.plan.decode_object", kind = ?kind, bytes = bytes.len());
         self.lock().decodes += 1;
         let found = hex32(&object_id(bytes));
         if found != id {
@@ -1002,6 +1005,7 @@ impl ObjectLoader {
     /// the cap's count at that place) is what an insert at every place
     /// would keep.
     fn load(&self, store: &dyn AttestationStore, timers: &Timers, wanted: &[(ObjectKind, String)]) {
+        let _s = vci_core::span!(info, "vci.plan.load_objects", wanted = wanted.len());
         let mut ids: Vec<&str> = Vec::new();
         let mut asked: HashSet<&str> = HashSet::new();
         {
@@ -1034,7 +1038,7 @@ impl ObjectLoader {
                     .map(|o| (o.id.as_str(), o.bytes.as_slice()))
                     .collect();
                 let mut decoded: HashMap<(ObjectKind, &str), Result<Object, ObjectUnavailable>> =
-                    HashMap::new();
+                    self.decode_first_places(wanted, &asked, &by_id);
                 for (kind, id) in wanted {
                     if !asked.contains(id.as_str()) {
                         continue;
@@ -1088,6 +1092,47 @@ impl ObjectLoader {
             }
         }
         Timers::add(&timers.manifest_decode, t_decode);
+    }
+
+    /// [`ObjectLoader::decode`] of each asked id at its first place in
+    /// `wanted` (the place [`ObjectLoader::load`] decodes it at), with the
+    /// hashing and decoding of a large batch spread over the plan's threads:
+    /// they are independent of each other and of the cache, which `load`
+    /// then fills in order, so what it keeps is what decoding one at a time
+    /// keeps. Empty for a small batch (`load` decodes as it goes).
+    fn decode_first_places<'w>(
+        &self,
+        wanted: &'w [(ObjectKind, String)],
+        asked: &HashSet<&str>,
+        by_id: &HashMap<&str, &[u8]>,
+    ) -> HashMap<(ObjectKind, &'w str), Result<Object, ObjectUnavailable>> {
+        const PARALLEL_FROM: usize = 256;
+        if by_id.len() < PARALLEL_FROM {
+            return HashMap::new();
+        }
+        let mut first: HashSet<&str> = HashSet::new();
+        let mut todo: Vec<(ObjectKind, &'w str, &[u8])> = Vec::new();
+        for (kind, id) in wanted {
+            if !asked.contains(id.as_str()) || !first.insert(id.as_str()) {
+                continue;
+            }
+            if let Some(bytes) = by_id.get(id.as_str()) {
+                todo.push((*kind, id.as_str(), bytes));
+            }
+        }
+        let tctx = vci_core::trace::capture();
+        let done: Vec<Result<Object, ObjectUnavailable>> = in_plan_pool(|| {
+            todo.par_iter()
+                .map(|(kind, id, bytes)| {
+                    let _e = tctx.enter();
+                    self.decode(*kind, id, bytes)
+                })
+                .collect()
+        });
+        todo.iter()
+            .map(|(kind, id, _)| (*kind, *id))
+            .zip(done)
+            .collect()
     }
 
     /// The object `id`, expected to be of `kind`: from the cache, else
@@ -1403,6 +1448,7 @@ fn preload_objects<'a>(
     cands: impl Iterator<Item = &'a StoredEnvelope>,
     head_tree: Option<&str>,
 ) {
+    let _s = vci_core::span!(info, "vci.plan.preload_objects");
     let head16: Option<String> = head_tree.map(|t| t.chars().take(16).collect());
     let mut ranked: Vec<RankedIds> = Vec::new();
     let mut tables_by_key: Vec<(String, String)> = Vec::new();
@@ -2310,7 +2356,7 @@ struct Resolved {
 /// `VCI_TIMING=1`: print how long a phase of the plan took, on stderr.
 pub(crate) fn timing(what: &str, since: std::time::Instant) {
     if vci_core::metrics::on() {
-        vci_core::timing_line!("{what}: {:.2}s", since.elapsed().as_secs_f64());
+        vci_core::metrics::record_secs(what, since.elapsed().as_secs_f64());
     }
 }
 
@@ -2322,6 +2368,7 @@ fn passing_memos(
     head: Option<&str>,
     base: Option<&str>,
 ) -> BTreeMap<String, String> {
+    let _s = vci_core::span!(info, "vci.plan.passing_memos");
     let first16 = |t: &str| -> String { t.chars().take(16).collect() };
     let mut memos = base
         .map(|b| store.passing_on(&first16(b)))
@@ -2365,6 +2412,11 @@ fn probe_project(
     repo_id: &Result<String, String>,
     early: bool,
 ) -> Probed {
+    let _s = vci_core::span!(
+        info,
+        "vci.plan.probe_project",
+        project = project.name.as_str()
+    );
     let env = child.to_child_env();
     std::thread::scope(|s| {
         let resolving = resolve.then(|| {
@@ -2952,6 +3004,7 @@ fn plan_with(
     // and may boot a Rails application, once per project, for the native
     // libraries a candidate records), collected in project and file order.
     let t_verdicts = std::time::Instant::now();
+    let tctx = vci_core::trace::capture();
     let verdicts: Vec<Vec<FileVerdict>> = in_plan_pool(|| {
         verifiers
             .par_iter()
@@ -2963,6 +3016,7 @@ fn plan_with(
                     Ok(v) => mine
                         .par_iter()
                         .map(|f| {
+                            let _e = tctx.enter();
                             // A test id listed by two projects: both see the
                             // same candidates (they are ambiguous and run
                             // anyway).
@@ -3122,6 +3176,7 @@ fn hydrate_for_plan(
     files: &[TestFile],
     res: &mut PlanResult,
 ) {
+    let _s = vci_core::span!(info, "vci.plan.hydrate_for_plan", files = files.len());
     let t = std::time::Instant::now();
     let ids = verified_ids(files, res);
     let choose = plan_chooser(store, repo, res);
@@ -3280,6 +3335,7 @@ fn hydrate_more(
     res: &mut PlanResult,
     beside: Beside,
 ) -> BTreeMap<String, Vec<StoredEnvelope>> {
+    let _s = vci_core::span!(info, "vci.plan.hydrate_more");
     // A unit whose remembered attestation (the one that passed on the base
     // commit's tree, see `passing_memos`) was read and failed on its inputs
     // has changed inputs: it runs, and no older attestation is fetched or
@@ -3531,6 +3587,7 @@ fn hydrate_more(
         let reused_before = reused();
         let fresh = &current;
         let mut rechecked = 0usize;
+        let tctx = vci_core::trace::capture();
         in_plan_pool(|| {
             verifiers
                 .par_iter()
@@ -3543,6 +3600,7 @@ fn hydrate_more(
                         .zip(verdicts.par_iter_mut())
                         .filter(|(f, out)| !out.skip && ids.contains(f.test_id.as_str()))
                         .for_each(|(f, out)| {
+                            let _e = tctx.enter();
                             let cands = fresh
                                 .get(f.test_id.as_str())
                                 .or_else(|| by_id.get(f.test_id.as_str()))
@@ -3644,6 +3702,7 @@ fn round_two_objects(
     older: &BTreeSet<String>,
     beside: Beside,
 ) -> Vec<String> {
+    let _s = vci_core::span!(info, "vci.plan.round_two_objects");
     let cands_of = |id: &str| -> &[StoredEnvelope] {
         current
             .get(id)
@@ -3811,6 +3870,7 @@ fn ask_state_objects(
     cands: &[RunCandidate<'_>],
     budget: StateBudget,
 ) -> Option<AskedStates> {
+    let _s = vci_core::span!(info, "vci.plan.ask_state_objects", candidates = cands.len());
     let mut by_run: BTreeMap<(&str, String), Vec<usize>> = BTreeMap::new();
     for (k, c) in cands.iter().enumerate() {
         let run = match vci_store::parse_key_hint(&c.record.key) {
@@ -3920,6 +3980,7 @@ fn name_changed_inputs(
     budget: StateBudget,
     every_candidate: bool,
 ) -> NamedInputs {
+    let _s = vci_core::span!(info, "vci.plan.name_changed_inputs");
     /// One candidate to name: where its verdict is, its record, its shape,
     /// whether it is its unit's best.
     struct Pending<'a> {
@@ -4108,6 +4169,7 @@ fn read_again(
     current: &mut BTreeMap<String, Vec<StoredEnvelope>>,
     round: usize,
 ) -> usize {
+    let _s = vci_core::span!(info, "vci.plan.read_again", units = ids.len());
     let t = std::time::Instant::now();
     let mut again: Vec<(String, Vec<StoredEnvelope>)> = ids
         .iter()
@@ -4173,6 +4235,11 @@ fn choose_candidates(
     base: Option<&str>,
     memo: Option<&str>,
 ) -> Vec<usize> {
+    let _s = vci_core::span!(
+        debug,
+        "vci.plan.choose_candidates",
+        candidates = cands.len()
+    );
     let first16 = |t: &str| -> String { t.chars().take(16).collect() };
     // The attestation a plan on this tree (or the base commit's) found
     // passing (2.7.29): read first, and alone among the hinted ones.
@@ -4301,6 +4368,7 @@ struct GlobalsNow {
 
 impl Verifier<'_> {
     fn verdict(&self, f: &TestFile, cands: &[StoredEnvelope]) -> FileVerdict {
+        let _s = vci_core::span!(debug, "vci.plan.verdict", candidates = cands.len());
         let mut out = verdict_run(f, "");
         out.libraries = self.project.policy.libraries_for(&f.project_rel);
         out.rails_inputs = self
@@ -4511,6 +4579,7 @@ impl Verifier<'_> {
         env: &Envelope,
         m: &vci_attest::keyless::SigstoreMaterial,
     ) -> Result<vci_attest::keyless::KeylessVerified, Failure> {
+        let _s = vci_core::span!(debug, "vci.plan.verify_keyless");
         const EXPECTED: &str = "a Sigstore signature, certified and timestamped by an authority of base .vci/sigstore-trusted-root.json, by an identity in base .vci/identities.toml";
         let trust = self.keyless.ok_or_else(|| {
             Failure::one(
@@ -4553,6 +4622,7 @@ impl Verifier<'_> {
         gm: &InputManifest,
         global_input_root: &str,
     ) -> Result<(), Failure> {
+        let _s = vci_core::span!(debug, "vci.plan.global_check");
         if let Some(id) = hdr_id
             && let Some(r) = self
                 .hdr_checks
@@ -4957,6 +5027,11 @@ impl Verifier<'_> {
         state: &State,
         records: &[&StoredEnvelope],
     ) -> Vec<Option<Vec<Detail>>> {
+        let _s = vci_core::span!(
+            debug,
+            "vci.plan.entries_with_state",
+            records = records.len()
+        );
         let none = || vec![None; records.len()];
         let Ok(shape) = self.objects.shape(self.store, &self.timers, shape_id) else {
             return none();
@@ -5095,6 +5170,7 @@ impl Verifier<'_> {
         info: &mut CandidateInfo,
         lasting: &mut bool,
     ) -> Result<(), Failure> {
+        let _s = vci_core::span!(debug, "vci.plan.check_candidate");
         // A value the store could not read (e.g. a blob missing from the
         // object database) only fails its own candidate.
         if let Some(e) = &s.error {

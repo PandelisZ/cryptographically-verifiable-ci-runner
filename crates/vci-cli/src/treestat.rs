@@ -213,6 +213,7 @@ impl TreeStat {
     /// checkout: never inputs, and often most of the tree) are recorded but
     /// not walked. The walk runs in parallel, one task per directory.
     pub fn snapshot_skipping(root: &Utf8Path, skip: &[Utf8PathBuf]) -> Result<Self> {
+        let _s = vci_core::span!(info, "vci.treestat.snapshot");
         Self::snapshot_with(root, skip, submodules_of(root))
     }
 

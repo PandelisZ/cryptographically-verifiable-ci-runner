@@ -261,6 +261,7 @@ impl Frame {
     /// that is empty, does not start with `{`, is not UTF-8 or holds a line
     /// feed or NUL; an empty SSHSIG; a record over [`MAX_RECORD`].
     pub fn encode(&self) -> Result<String, FrameError> {
+        let _s = crate::span!(debug, "vci.frame.encode");
         check_statement(&self.statement)?;
         let mut sig_frame = Vec::new();
         let (kind, sig): (u8, Cow<'_, [u8]>) = match &self.sig {
@@ -311,6 +312,7 @@ impl Frame {
     /// and nothing after it. A value starting with `{` is
     /// [`FrameError::NotAFrame`].
     pub fn decode(value: &[u8]) -> Result<Frame, FrameError> {
+        let _s = crate::span!(debug, "vci.frame.decode", bytes = value.len());
         if value.first() == Some(&b'{') {
             return Err(FrameError::NotAFrame);
         }

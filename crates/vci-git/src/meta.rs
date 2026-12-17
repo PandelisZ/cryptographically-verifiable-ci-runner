@@ -115,7 +115,7 @@
 //! fetched tip no longer has (it could not publish it).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::str::FromStr;
 use std::time::Duration;
@@ -1097,7 +1097,7 @@ impl Reader {
             return Ok(Vec::new());
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
-        let mut stmt = db.prepare(sql).map_err(|e| sql_err(path, e))?;
+        let mut stmt = db.prepare_cached(sql).map_err(|e| sql_err(path, e))?;
         let rows = stmt
             .query_map(params, |r| {
                 Ok((
@@ -1235,6 +1235,7 @@ impl Reader {
     /// `None` when the store has none. A value that cannot be read is
     /// returned with [`StoredManifest::error`] set.
     pub fn manifest(&self, root: &str) -> Result<Option<StoredManifest>, GitError> {
+        let _s = vci_core::span!(debug, "vci.git_meta", op = "reader.manifest");
         if !validate::is_hex_id(root) {
             return Ok(None);
         }
@@ -1529,12 +1530,19 @@ impl Reader {
     /// one id under two), and its text as [`Reader::object`] reads it. One
     /// listing of the object keys, then one lookup per object held.
     pub fn objects(&self, ids: &[&str]) -> Result<Vec<ObjectText>, GitError> {
+        let _s = vci_core::span!(
+            info,
+            "vci.git_meta",
+            op = "reader.objects",
+            count = ids.len()
+        );
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut kinds: BTreeMap<&str, ObjectKind> = BTreeMap::new();
+        let asked: HashSet<&str> = ids.iter().copied().collect();
+        let mut kinds: HashMap<&str, ObjectKind> = HashMap::with_capacity(ids.len());
         for r in self.object_rows()? {
-            if let Some(id) = ids.iter().find(|i| **i == r.id) {
+            if let Some(id) = asked.get(r.id.as_str()) {
                 kinds.entry(id).or_insert(r.kind);
             }
         }
@@ -1628,6 +1636,7 @@ impl Reader {
         test_id: &str,
         read: impl Fn(&str) -> bool,
     ) -> Result<Vec<StoredEnvelope>, GitError> {
+        let _s = vci_core::span!(debug, "vci.git_meta", op = "reader.candidates");
         self.candidates_on(&target_for(test_id), &vci_core::test_key(test_id), read)
     }
 
@@ -1698,6 +1707,7 @@ impl Reader {
         &self,
         read: impl Fn(&str) -> bool,
     ) -> Result<Vec<StoredEnvelope>, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "reader.all");
         let prefix = format!("{KEY_PREFIX}:");
         let len = prefix.len() as i64;
         let rows = self.rows(
@@ -2237,6 +2247,7 @@ impl<'a> AttestStore<'a> {
     /// units opened three sessions and three connections each, and read
     /// every earlier attestation of the unit, 33 s in all).
     pub fn batch(&self) -> Result<BatchGuard, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "batch");
         let root = self.repo.root().to_owned();
         let open = BATCH.with(|b| {
             b.borrow_mut().as_mut().map(|c| {
@@ -2668,6 +2679,7 @@ impl<'a> AttestStore<'a> {
         storage_key: &str,
         bytes: &[u8],
     ) -> Result<StoredEnvelope, GitError> {
+        let _s = vci_core::span!(debug, "vci.git_meta", op = "put", bytes = bytes.len());
         self.put_hinted(test_id, signer, storage_key, None, bytes)
     }
 
@@ -2684,6 +2696,12 @@ impl<'a> AttestStore<'a> {
         hint: Option<&KeyHint>,
         bytes: &[u8],
     ) -> Result<StoredEnvelope, GitError> {
+        let _s = vci_core::span!(
+            debug,
+            "vci.git_meta",
+            op = "put_hinted",
+            bytes = bytes.len()
+        );
         let tk = vci_core::test_key(test_id);
         let target = target_for(test_id);
         let key = self.put_keyed(&target, &tk, signer, storage_key, hint, bytes)?;
@@ -2767,6 +2785,7 @@ impl<'a> AttestStore<'a> {
 
     /// All stored envelopes, or only those for one test id.
     pub fn list(&self, test_id: Option<&str>) -> Result<Vec<StoredEnvelope>, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "list");
         let r = self.reader()?;
         match test_id {
             Some(id) => r.candidates(id),
@@ -2784,6 +2803,7 @@ impl<'a> AttestStore<'a> {
         &self,
         envs: impl IntoIterator<Item = &'e mut StoredEnvelope>,
     ) -> Result<(), GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "read_values");
         let envs: Vec<&mut StoredEnvelope> = envs.into_iter().collect();
         if envs.is_empty() {
             return Ok(());
@@ -2792,7 +2812,10 @@ impl<'a> AttestStore<'a> {
         let mut t = std::time::Instant::now();
         let mut part = |what: &str| {
             if timed {
-                vci_core::timing_line!("read values: {what}: {:.2}s", t.elapsed().as_secs_f64());
+                vci_core::metrics::record_secs(
+                    &format!("read values: {what}"),
+                    t.elapsed().as_secs_f64(),
+                );
             }
             t = std::time::Instant::now();
         };
@@ -2871,6 +2894,7 @@ impl<'a> AttestStore<'a> {
     /// Delete one envelope (git-meta writes a tombstone, which `push`
     /// publishes). Returns whether it existed.
     pub fn remove(&self, e: &StoredEnvelope) -> Result<bool, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "remove");
         let target = Target::parse(&e.target).map_err(meta_err)?;
         let removed = self
             .session()?
@@ -2906,6 +2930,12 @@ impl<'a> AttestStore<'a> {
         &self,
         doomed: Vec<StoredEnvelope>,
     ) -> Result<Vec<StoredEnvelope>, GitError> {
+        let _s = vci_core::span!(
+            info,
+            "vci.git_meta",
+            op = "remove_envelopes",
+            count = doomed.len()
+        );
         if doomed.is_empty() {
             return Ok(doomed);
         }
@@ -2950,6 +2980,12 @@ impl<'a> AttestStore<'a> {
     /// guarantees `bytes` decode to a manifest whose root is `root` (a
     /// reader recomputes it anyway).
     pub fn put_manifest(&self, root: &str, bytes: &[u8]) -> Result<bool, GitError> {
+        let _s = vci_core::span!(
+            debug,
+            "vci.git_meta",
+            op = "put_manifest",
+            bytes = bytes.len()
+        );
         let clock = |i: usize, since: std::time::Instant| {
             PUT_NS[i].fetch_add(
                 since.elapsed().as_nanos() as u64,
@@ -3127,6 +3163,12 @@ impl<'a> AttestStore<'a> {
     /// take an object a run just put). Returns how many were not stored
     /// before.
     pub fn put_objects(&self, objects: &[(ObjectKind, String, String)]) -> Result<usize, GitError> {
+        let _s = vci_core::span!(
+            info,
+            "vci.git_meta",
+            op = "put_objects",
+            count = objects.len()
+        );
         if objects.is_empty() {
             return Ok(0);
         }
@@ -3364,6 +3406,7 @@ impl<'a> AttestStore<'a> {
         &self,
         test_ids: impl IntoIterator<Item = &'s str>,
     ) -> Result<Hydration, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "hydrate_units");
         self.hydrate_units_choosing(test_ids, |c| (0..c.len()).collect())
     }
 
@@ -3380,6 +3423,7 @@ impl<'a> AttestStore<'a> {
         test_ids: impl IntoIterator<Item = &'s str>,
         choose: impl Fn(&[StoredEnvelope]) -> Vec<usize>,
     ) -> Result<Hydration, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "hydrate_units_choosing");
         self.hydrate_units_with_objects(test_ids, choose, &BTreeSet::new())
     }
 
@@ -3396,6 +3440,7 @@ impl<'a> AttestStore<'a> {
         choose: impl Fn(&[StoredEnvelope]) -> Vec<usize>,
         objects: &BTreeSet<&str>,
     ) -> Result<Hydration, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "hydrate_units_with_objects");
         let ids: BTreeSet<&str> = test_ids.into_iter().collect();
         if ids.is_empty() || self.reader()?.promised()? == 0 {
             return Ok(Hydration::default());
@@ -3417,7 +3462,10 @@ impl<'a> AttestStore<'a> {
         let mut t = std::time::Instant::now();
         let mut part = |what: &str| {
             if timed {
-                vci_core::timing_line!("hydrate: {what}: {:.2}s", t.elapsed().as_secs_f64());
+                vci_core::metrics::record_secs(
+                    &format!("hydrate: {what}"),
+                    t.elapsed().as_secs_f64(),
+                );
             }
             t = std::time::Instant::now();
         };
@@ -3600,6 +3648,7 @@ impl<'a> AttestStore<'a> {
         &self,
         roots: impl IntoIterator<Item = &'s str>,
     ) -> Result<Hydration, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "hydrate_manifests");
         let roots: BTreeSet<&str> = roots.into_iter().collect();
         if roots.is_empty() || self.reader()?.promised()? == 0 {
             return Ok(Hydration::default());
@@ -3624,6 +3673,7 @@ impl<'a> AttestStore<'a> {
         &self,
         ids: impl IntoIterator<Item = &'s str>,
     ) -> Result<Hydration, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "hydrate_objects");
         let ids: BTreeSet<&str> = ids.into_iter().collect();
         if ids.is_empty() || self.reader()?.promised()? == 0 {
             return Ok(Hydration::default());
@@ -3824,6 +3874,7 @@ impl<'a> AttestStore<'a> {
     /// excluded): what reading the whole store (`vci prune`) needs. On a
     /// large store that is most of what a full fetch used to download.
     pub fn hydrate_attestations(&self) -> Result<Hydration, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "hydrate_attestations");
         if self.reader()?.promised()? == 0 {
             return Ok(Hydration::default());
         }
@@ -6583,6 +6634,7 @@ impl<'a> AttestStore<'a> {
     /// leaves it at the previous commit or at a checked one (see
     /// [`AttestStore::serialize_with_git_meta`]).
     fn serialize_checked(&self, session: &Session, local_ref: &str) -> Result<(), GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "serialize_checked");
         self.recover_serialize_journal()?;
         let prev = self.read_ref(local_ref)?;
         // A commit built from a store that covered the previous one (its
@@ -6778,6 +6830,12 @@ impl<'a> AttestStore<'a> {
         originals: &BTreeMap<String, String>,
     ) -> Result<(), GitError> {
         {
+            let _s = vci_core::span!(
+                info,
+                "vci.git_meta",
+                op = "serialize.git_meta_lib",
+                full = full
+            );
             let s = self.session_at(&scratch.dir)?;
             let _ = guarded("serializing the git-meta store", || {
                 if full {
@@ -7704,6 +7762,7 @@ impl<'a> AttestStore<'a> {
     /// merge, done from the trees' paths). Same refs and result as `git meta
     /// pull`.
     pub fn fetch(&self, remote: Option<&str>) -> Result<FetchOutcome, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "fetch");
         self.fetch_ahead(remote, None)
     }
 
@@ -7722,6 +7781,7 @@ impl<'a> AttestStore<'a> {
         remote: Option<&str>,
         ahead: Option<&vci_store::ReadsAhead>,
     ) -> Result<FetchOutcome, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "fetch_ahead");
         // However the fetch ends, the plan's units are no longer waited
         // for.
         struct Close<'r>(Option<&'r vci_store::ReadsAhead>);
@@ -7867,7 +7927,10 @@ impl<'a> AttestStore<'a> {
         let timed = vci_core::metrics::on();
         let step = |what: &str, since: std::time::Instant| {
             if timed {
-                vci_core::timing_line!("fetch: {what}: {:.2}s", since.elapsed().as_secs_f64());
+                vci_core::metrics::record_secs(
+                    &format!("fetch: {what}"),
+                    since.elapsed().as_secs_f64(),
+                );
             }
         };
         // The local metadata commit's tree first (2.7.0): a store restored
@@ -8651,6 +8714,7 @@ impl<'a> AttestStore<'a> {
     /// row. The marker, the journal and the removal are one write
     /// transaction.
     pub fn compact_store(&self) -> Result<Compacted, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "compact_store");
         let mut out = Compacted::default();
         let Some((path, mut db)) = self.db_rw()? else {
             return Ok(out);
@@ -8972,7 +9036,10 @@ impl<'a> AttestStore<'a> {
         let mut t = std::time::Instant::now();
         let mut part = |what: &str| {
             if timed {
-                vci_core::timing_line!("materialize: {what}: {:.2}s", t.elapsed().as_secs_f64());
+                vci_core::metrics::record_secs(
+                    &format!("materialize: {what}"),
+                    t.elapsed().as_secs_f64(),
+                );
             }
             t = std::time::Instant::now();
         };
@@ -10011,7 +10078,10 @@ impl<'a> AttestStore<'a> {
         let mut t = std::time::Instant::now();
         let mut part = |what: &str| {
             if timed {
-                vci_core::timing_line!("put back: {what}: {:.2}s", t.elapsed().as_secs_f64());
+                vci_core::metrics::record_secs(
+                    &format!("put back: {what}"),
+                    t.elapsed().as_secs_f64(),
+                );
             }
             t = std::time::Instant::now();
         };
@@ -10546,6 +10616,7 @@ impl<'a> AttestStore<'a> {
     /// fast-forward commit on the remote tip (git-meta's push), retrying from
     /// the fetch when the remote moved in the meantime.
     pub fn push(&self, remote: Option<&str>) -> Result<PushOutcome, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "push");
         self.push_with_hook(remote, |_| {})
     }
 
@@ -10615,6 +10686,7 @@ impl<'a> AttestStore<'a> {
         remote: Option<&str>,
         before_push: impl FnMut(u32),
     ) -> Result<PushOutcome, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "push_with_hook");
         self.push_impl(remote, before_push, Rewrite::Never)
     }
 

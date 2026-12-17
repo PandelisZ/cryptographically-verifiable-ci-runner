@@ -132,6 +132,7 @@ impl SshSigner {
     /// The signature is re-checked in Rust before it is returned, and with
     /// [`SshSigner::load_for`] refused when another key made it.
     pub fn sign_payload(&self, payload: &[u8]) -> Result<Envelope, SignError> {
+        let _s = vci_core::span!(debug, "vci.attest.sign_payload", bytes = payload.len());
         let message = pae(PAYLOAD_TYPE, payload);
         let pem = match &self.how {
             How::Key(k) => match k
@@ -347,6 +348,7 @@ pub fn sign_payload(payload: &[u8], key_path: &Utf8Path) -> Result<Envelope, Sig
 /// `ssh-keygen -Y sign -n vci-attest -f <key>` with `message` on stdin: the
 /// SSHSIG PEM text.
 fn ssh_keygen_sign(message: &[u8], key_path: &Utf8Path) -> Result<String, SignError> {
+    let _s = vci_core::span!(info, "vci.attest.ssh_keygen_spawn", bytes = message.len());
     // A private key on disk is used as it is: ssh-keygen consults ssh-agent
     // first whenever SSH_AUTH_SOCK is set, and an agent that asks a person
     // to approve each signature (1Password's does) refuses an unattended
@@ -413,6 +415,7 @@ fn envelope(
     pem: String,
     named: Option<&[u8]>,
 ) -> Result<Envelope, SignError> {
+    let _s = vci_core::span!(debug, "vci.attest.check_signature");
     let sshsig = SshSig::from_pem(pem.as_bytes())
         .map_err(|e| SignError::BadOutput(format!("parse SSHSIG: {e}")))?;
     if sshsig.namespace() != NAMESPACE {

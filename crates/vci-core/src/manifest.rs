@@ -376,9 +376,11 @@ fn read_link_utf8(abs: &Utf8Path) -> Result<Utf8PathBuf, ManifestError> {
 }
 
 fn hash_file(abs: &Utf8Path) -> Result<(String, u64), ManifestError> {
+    let _s = crate::span!(debug, "vci.hash.file", bytes = crate::trace::Empty);
     let mut f = fs::File::open(abs).map_err(|e| io_err(abs, e))?;
     let mut h = blake3::Hasher::new();
     let n = io::copy(&mut f, &mut h).map_err(|e| io_err(abs, e))?;
+    crate::record!(_s, "bytes", n);
     Ok((h.finalize().to_hex().to_string(), n))
 }
 
@@ -386,6 +388,7 @@ fn hash_dir(
     abs: &Utf8Path,
     skip: Option<&BTreeSet<String>>,
 ) -> Result<(String, u64), ManifestError> {
+    let _s = crate::span!(debug, "vci.hash.dir");
     let mut children = Vec::new();
     for ent in fs::read_dir(abs).map_err(|e| io_err(abs, e))? {
         let ent = ent.map_err(|e| io_err(abs, e))?;
@@ -1014,9 +1017,13 @@ fn observe_from(
     } else {
         src.autoload_index(&autoload_dirs)?
     };
+    let tctx = crate::trace::capture();
     set[from.min(set.len())..]
         .par_iter()
-        .map(|exp| observe_one(src, exp, &excl, &autoload_idx))
+        .map(|exp| {
+            let _e = tctx.enter();
+            observe_one(src, exp, &excl, &autoload_idx)
+        })
         .collect()
 }
 
@@ -1098,6 +1105,7 @@ impl ShapeObservations {
         cache: &CheckoutCache,
         extra_excluded: &[RepoPath],
     ) -> Result<Vec<std::borrow::Cow<'s, InputEntry>>, ManifestError> {
+        let _s = crate::span!(debug, "vci.manifest.observe_shape", entries = idx.len());
         let src = Source::Cache(cache);
         let autoload_dirs: Vec<usize> = idx
             .iter()
@@ -1136,9 +1144,13 @@ impl ShapeObservations {
             for (parent, names) in exclusions(extra_excluded.iter()) {
                 excl.entry(parent).or_default().extend(names);
             }
+            let tctx = crate::trace::capture();
             let got: Vec<InputEntry> = missing
                 .par_iter()
-                .map(|&k| observe_one(src, &entries[idx[k]], &excl, &autoload_idx))
+                .map(|&k| {
+                    let _e = tctx.enter();
+                    observe_one(src, &entries[idx[k]], &excl, &autoload_idx)
+                })
                 .collect::<Result<_, _>>()?;
             for (&k, e) in missing.iter().zip(got) {
                 if matches!(e.kind, EntryKind::DirListing | EntryKind::AutoloadMiss) {
@@ -1248,15 +1260,20 @@ impl InputManifest {
     where
         F: Fn(&str) -> Option<OsString> + Sync,
     {
+        let _s = crate::span!(info, "vci.manifest.capture", paths = observed.len());
         let excl = exclusions(
             observed
                 .iter()
                 .filter(|(_, o)| *o == Observation::Exclude)
                 .map(|(p, _)| p),
         );
+        let tctx = crate::trace::capture();
         let per_obs: Vec<Vec<InputEntry>> = observed
             .par_iter()
-            .map(|(p, o)| capture_one(src, p, *o, &excl))
+            .map(|(p, o)| {
+                let _e = tctx.enter();
+                capture_one(src, p, *o, &excl)
+            })
             .collect::<Result<_, _>>()?;
         let mut entries: Vec<InputEntry> = per_obs.into_iter().flatten().collect();
         let dirs: Vec<RepoPath> = entries
@@ -1325,6 +1342,7 @@ impl InputManifest {
     /// [`Self::root`] of the manifest of these entries, externals and env,
     /// without making it (the entries in any order).
     pub fn root_of(entries: Vec<&InputEntry>, externals: &[External], env: &[EnvEntry]) -> String {
+        let _s = crate::span!(debug, "vci.manifest.root_of", entries = entries.len());
         let mut externals: Vec<&External> = externals.iter().collect();
         externals.sort();
         let mut env: Vec<&EnvEntry> = env.iter().collect();
@@ -1431,6 +1449,11 @@ impl InputManifest {
     /// manifest must equal the signed input root, and it hashes the entries,
     /// not this encoding.
     pub fn to_compact(&self) -> String {
+        let _s = crate::span!(
+            debug,
+            "vci.manifest.encode_compact",
+            entries = self.entries.len()
+        );
         self.compact_with(None)
     }
 
@@ -1445,6 +1468,12 @@ impl InputManifest {
     /// itself a plain manifest (no base of its own), stored under its own
     /// root like any other.
     pub fn to_compact_on(&self, base: &InputManifest) -> String {
+        let _s = crate::span!(
+            debug,
+            "vci.manifest.encode_compact",
+            entries = self.entries.len(),
+            on_base = true
+        );
         let mine: HashSet<&InputEntry> = self.entries.iter().collect();
         if base.entries.is_empty()
             || !base.entries.iter().all(|e| mine.contains(e))
@@ -1567,6 +1596,7 @@ impl InputManifest {
         bytes: &[u8],
         base: impl FnOnce(&str) -> Result<Vec<u8>, ManifestError>,
     ) -> Result<Self, ManifestError> {
+        let _s = crate::span!(debug, "vci.manifest.decode_compact", bytes = bytes.len());
         let mut base = Some(base);
         Self::decode_compact(bytes, &mut |root| match base.take() {
             Some(f) => f(root),
@@ -1684,6 +1714,11 @@ impl InputManifest {
     where
         F: Fn(&str) -> Option<OsString> + Sync,
     {
+        let _s = crate::span!(
+            info,
+            "vci.manifest.diff_checkout",
+            entries = self.entries.len()
+        );
         self.diff_against_checkout_excluding(repo_root, env, &[])
     }
 
@@ -1735,6 +1770,11 @@ impl InputManifest {
     where
         F: Fn(&str) -> Option<OsString> + Sync,
     {
+        let _s = crate::span!(
+            info,
+            "vci.manifest.diff_cache",
+            entries = self.entries.len()
+        );
         self.diff_from(Source::Cache(cache), env, extra_excluded, from)
     }
 

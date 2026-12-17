@@ -6,17 +6,20 @@ license.workspace = true
 description = "Optional OpenTelemetry traces and metrics for vci (feature `otel`)"
 
 [dependencies]
-tracing = "0.1.44"
+tracing = { version = "0.1.44", optional = true }
+vci-core = { version = "2.0.0", path = "../vci-core" }
 vci-store = { version = "2.0.0", path = "../vci-store" }
 
 [features]
 default = []
 # Real OTEL export (opentelemetry + OTLP). Off in default builds and CI.
 otel = [
+    "vci-core/trace",
     "dep:opentelemetry",
     "dep:opentelemetry-otlp",
     "dep:opentelemetry_sdk",
     "dep:tokio",
+    "dep:tracing",
     "dep:tracing-opentelemetry",
     "dep:tracing-subscriber",
 ]
