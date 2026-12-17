@@ -88,6 +88,7 @@ fn err(line: usize, reason: impl Into<String>) -> AllowedSignersError {
 
 impl AllowedSigners {
     pub fn parse(text: &str) -> Result<Self, AllowedSignersError> {
+        let _s = vci_core::span!(info, "vci.attest.parse_allowed_signers", bytes = text.len());
         let mut entries = Vec::new();
         for (idx, raw) in text.lines().enumerate() {
             let lineno = idx + 1;

@@ -828,6 +828,7 @@ impl Hdr {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let _s = crate::span!(debug, "vci.object.encode", kind = "hdr");
         let mut out = start(ObjectKind::Hdr, 4096);
         for s in [
             &self.repo_id,
@@ -865,6 +866,12 @@ impl Hdr {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let _s = crate::span!(
+            debug,
+            "vci.object.decode",
+            kind = "hdr",
+            bytes = bytes.len()
+        );
         check_object_size("hdr", bytes.len(), ObjectKind::Hdr.max_bytes())?;
         let mut r = Reader::new(bytes);
         r.object(ObjectKind::Hdr)?;
@@ -932,6 +939,7 @@ pub struct Tables {
 
 impl Tables {
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let _s = crate::span!(debug, "vci.object.encode", kind = "tables");
         if !strictly_increasing(&self.waivers) {
             return Err(EncodeError::Unsorted("waiver table"));
         }
@@ -949,6 +957,12 @@ impl Tables {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let _s = crate::span!(
+            debug,
+            "vci.object.decode",
+            kind = "tables",
+            bytes = bytes.len()
+        );
         check_object_size("tables", bytes.len(), ObjectKind::Tables.max_bytes())?;
         let mut r = Reader::new(bytes);
         r.object(ObjectKind::Tables)?;
@@ -1008,6 +1022,12 @@ pub struct Shape {
 
 impl Shape {
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let _s = crate::span!(
+            debug,
+            "vci.object.encode",
+            kind = "shape",
+            entries = self.entries.len()
+        );
         if !strictly_increasing(&self.entries) {
             return Err(EncodeError::Unsorted("shape entries"));
         }
@@ -1039,6 +1059,12 @@ impl Shape {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let _s = crate::span!(
+            debug,
+            "vci.object.decode",
+            kind = "shape",
+            bytes = bytes.len()
+        );
         check_object_size("shape", bytes.len(), ObjectKind::Shape.max_bytes())?;
         let mut r = Reader::new(bytes);
         r.object(ObjectKind::Shape)?;
@@ -1082,12 +1108,24 @@ pub struct State {
 
 impl State {
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let _s = crate::span!(
+            debug,
+            "vci.object.encode",
+            kind = "state",
+            entries = self.entries.len()
+        );
         let mut out = start(ObjectKind::State, 32 + self.entries.len() * 44);
         put_entries(&mut out, "state entries", &self.entries)?;
         encoded(ObjectKind::State, out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let _s = crate::span!(
+            debug,
+            "vci.object.decode",
+            kind = "state",
+            bytes = bytes.len()
+        );
         check_object_size("state", bytes.len(), ObjectKind::State.max_bytes())?;
         let mut r = Reader::new(bytes);
         r.object(ObjectKind::State)?;
@@ -1143,6 +1181,7 @@ impl Descriptor {
 
     /// The descriptor's bytes; the tables give the bitmaps their lengths.
     pub fn encode(&self, tables: &Tables) -> Result<Vec<u8>, EncodeError> {
+        let _s = crate::span!(debug, "vci.object.encode", kind = "descriptor");
         if !strictly_increasing(&self.own) {
             return Err(EncodeError::Unsorted("own entries"));
         }
@@ -1190,6 +1229,12 @@ impl Descriptor {
     /// names (rules 3 and 4 as far as the tables decide them; the shape's
     /// checks are [`Descriptor::resolve`]'s).
     pub fn decode(bytes: &[u8], tables: &Tables) -> Result<Self, DecodeError> {
+        let _s = crate::span!(
+            debug,
+            "vci.object.decode",
+            kind = "descriptor",
+            bytes = bytes.len()
+        );
         check_object_size("descriptor", bytes.len(), DESCRIPTOR_MAX)?;
         let mut r = Reader::new(bytes);
         let shape = r.hash("shape id")?;
@@ -1249,6 +1294,7 @@ impl Descriptor {
     /// shape or tables, a group the shape lacks, an own entry the group has,
     /// or an inline external the tables have.
     pub fn resolve(&self, shape: &Shape, tables: &Tables) -> Result<ResolvedManifest, DecodeError> {
+        let _s = crate::span!(debug, "vci.object.resolve_descriptor");
         let r = self.resolve_indices(shape, tables)?;
         Ok(ResolvedManifest {
             set: r.set.iter().map(|&i| shape.entries[i].clone()).collect(),
@@ -1446,6 +1492,7 @@ impl Run {
     /// that [`Descriptor::resolve`] gives back exactly the unit's manifest's
     /// `(path, kind, exec)` set, externals and env.
     pub fn build(units: &[UnitInputs<'_>]) -> Result<Run, EncodeError> {
+        let _s = crate::span!(info, "vci.object.build_run", units = units.len());
         // The shape's entries and the state's.
         let shape_set: BTreeSet<ShapeEntry> = units
             .iter()

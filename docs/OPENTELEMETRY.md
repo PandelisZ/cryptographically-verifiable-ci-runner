@@ -76,6 +76,40 @@ Use these signals to compare before/after storage PRs: plan total time,
 `read_values` / `prefetch` latency and `bytes_read`, libSQL batch size and
 duration, and per-backend `list_units` fan-out.
 
+### Function-level spans (profiling vci itself)
+
+An `otel` build also carries spans for the hot paths of vci's own code. They
+are compiled to nothing without the feature (a zero-sized guard, no
+allocation), and use the `vci` tracing target at two levels:
+
+- `info` (the default `RUST_LOG=info`): coarse operations, tens of spans a
+  command. `vci.cmd.*`, `vci.plan.*` phases (`probe_project`, `hydrate_*`,
+  `preload_objects`, `load_objects`, `passing_memos`), `vci.run.*`,
+  `vci.adapter.*` (listing, tool versions, running a file), `vci.git.spawn`
+  (one per `git` process, attribute `subcommand`), `vci.git_meta` (`op`:
+  `push`, `fetch`, `serialize_checked`, `serialize.git_meta_lib`,
+  `reader.all`, `reader.objects`, ...), `vci.treestat.snapshot`.
+- `debug` (`RUST_LOG=info,vci=debug`): one span per unit or object. About 20
+  spans per attested unit in a plan: `vci.plan.verdict`,
+  `vci.plan.check_candidate`, `vci.plan.global_check`,
+  `vci.manifest.{capture,observe_shape,root_of}`, `vci.hash.file`,
+  `vci.attest.{verify_envelope,verify_signature}`,
+  `vci.object.{encode,decode}` and `vci.frame.{encode,decode}` (attribute
+  `kind`, `bytes`), `vci.sqlite.*` and `vci.postgres.*` (connections, statements, commits).
+
+The `VCI_TIMING` lines are also emitted as `vci.step` events (attributes
+`step`, `secs`), so a trace carries the phase timings that `VCI_TIMING=1`
+prints.
+
+`scripts/profile/` holds the tooling built on them:
+
+| Script | Use |
+|--------|-----|
+| `bench.sh` | Repeatable wall-time benchmark of vci itself (plan, run, store, prune, push, fetch, verify) over a synthetic attested repository on `git-meta`, `sqlite`, `libsql` and `postgres`; `--otel` also exports traces per workload (service name `vci.<backend>.<workload>`) |
+| `analyze.py` | Aggregates a collector file-exporter dump into self and total time per span, and per `VCI_TIMING` step |
+| `compare.py` | Before/after table of two `bench.sh` outputs |
+| `record.py` | Extracts one attestation record for the `verify` workload |
+
 ## Complementary: `VCI_TIMING` and `vci metrics`
 
 [`VCI_TIMING`](ENV.md) and the `vci metrics` JSONL log remain the

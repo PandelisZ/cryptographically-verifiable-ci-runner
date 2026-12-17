@@ -363,6 +363,7 @@ impl<'s> StoreLoop<'s> {
     /// ([`StoreLoop::objects_failed`]), so that no record names an object
     /// the store does not hold. Signing only, nothing is put.
     fn put_objects(&mut self, objects: &[RunObject]) {
+        let _s = vci_core::span!(info, "vci.run.store_put_objects", count = objects.len());
         if self.mode == StoreMode::SignOnly || objects.is_empty() {
             return;
         }
@@ -393,6 +394,7 @@ impl<'s> StoreLoop<'s> {
     /// plan can name a changed input from it. A store that refuses it is a
     /// warning, never a refused unit: no verdict reads it.
     fn put_run_state(&mut self, run: &Run3) {
+        let _s = vci_core::span!(info, "vci.run.store_put_run_state");
         let Some(state) = run.state.as_deref() else {
             return;
         };
@@ -419,6 +421,7 @@ impl<'s> StoreLoop<'s> {
     /// verdict reads it (a push then keeps every object while one of the
     /// run's records remains).
     fn put_run_objects(&mut self, run: &Run3) {
+        let _s = vci_core::span!(info, "vci.run.store_put_run_objects");
         if self.mode == StoreMode::SignOnly
             || self.objects_failed.is_some()
             || run.hints.is_empty()
@@ -517,6 +520,7 @@ impl<'s> StoreLoop<'s> {
     /// supersedes, and report it (with a deferred batch: once the batch
     /// finishes). Signing only, it is counted and reported as not stored.
     fn attest(&mut self, u: ToStore) {
+        let _s = vci_core::span!(debug, "vci.run.attest_unit");
         let outcome = UnitOutcome {
             test_id: u.label.clone(),
             project: self.owner.project.clone(),
@@ -605,6 +609,7 @@ impl<'s> StoreLoop<'s> {
         BTreeSet<String>,
         Vec<String>,
     )> {
+        let _s = vci_core::span!(debug, "vci.run.write_unit");
         let t = std::time::Instant::now();
         if let Some(m) = &u.manifest {
             self.store
@@ -658,6 +663,7 @@ impl<'s> StoreLoop<'s> {
     /// batch's writes were durable (git-meta's log re-stamp) is a warning
     /// after them.
     fn finish(self) -> Stored {
+        let _s = vci_core::span!(info, "vci.run.store_finish");
         let StoreLoop {
             store,
             batch,
@@ -772,6 +778,7 @@ pub fn global_manifest(
     child: &ChildEnvMap,
     test_abs: &Utf8Path,
 ) -> Result<InputManifest> {
+    let _s = vci_core::span!(debug, "vci.run.global_manifest");
     global_manifest_in(&Checkout::direct(&ctx.root), project, child, test_abs)
 }
 
@@ -813,6 +820,7 @@ pub fn observations_for(
     adapter: &str,
     tsconfig: bool,
 ) -> Result<Vec<(RepoPath, Observation)>, String> {
+    let _s = vci_core::span!(debug, "vci.run.observations");
     observations_in(&Checkout::direct(root), o, adapter, tsconfig)
 }
 
@@ -1429,11 +1437,13 @@ fn in_order<T: Sync, R: Send>(
         return;
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let tctx = vci_core::trace::capture();
     std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::channel();
         for _ in 0..jobs.min(items.len()) {
-            let (tx, next, work) = (tx.clone(), &next, &work);
+            let (tx, next, work, tctx) = (tx.clone(), &next, &work, &tctx);
             s.spawn(move || {
+                let _e = tctx.enter();
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(t) = items.get(i) else { break };
@@ -1514,6 +1524,7 @@ fn attested_warnings(
 
 /// Sign the statement of an attestable unit: the envelope bytes to store.
 fn sign_predicate(key: &Signer<'_>, p: &VciPredicate) -> Result<Vec<u8>> {
+    let _s = vci_core::span!(debug, "vci.run.sign_predicate");
     let value = serde_json::to_value(p)?;
     let mut digest = BTreeMap::new();
     digest.insert("blake3".to_owned(), p.core.input_root.clone());
@@ -1543,6 +1554,7 @@ fn check_one(
     scratch: &[Utf8PathBuf],
     checkout: &Checkout<'_>,
 ) -> Result<Attestable, String> {
+    let _s = vci_core::span!(debug, "vci.run.check_one");
     let file = file.ok_or_else(|| "not in the runner's test file list".to_owned())?;
     if file.ambiguous {
         return Err(
@@ -2653,6 +2665,7 @@ pub fn run_units(
     summary: Option<&Utf8Path>,
     mode: StoreMode,
 ) -> Result<RunOutcome> {
+    let _s = vci_core::span!(info, "vci.run.units");
     let ttl = parse_duration(ttl_arg).context("--ttl")?;
     let ctx = Ctx::new(repo, root.clone(), config)?;
     let key = match signing {
@@ -2727,6 +2740,7 @@ pub fn run_units(
         })
         .collect();
     // Every project is listed at once (listing shells out), in order after.
+    let tctx = vci_core::trace::capture();
     let listings: Vec<Option<Result<Vec<TestFile>>>> = std::thread::scope(|s| {
         let handles: Vec<_> = ctx
             .projects
@@ -2734,7 +2748,9 @@ pub fn run_units(
             .enumerate()
             .map(|(i, p)| {
                 let (listing, children) = (&listing, &children);
+                let tctx = &tctx;
                 s.spawn(move || {
+                    let _e = tctx.enter();
                     listing[i].then(|| {
                         p.adapter
                             .list_test_files(&children[i].to_child_env())
@@ -2840,7 +2856,9 @@ pub fn run_units(
                 .iter()
                 .map(|&pi| {
                     let (p, env) = (&ctx.projects[pi], children[pi].to_child_env());
+                    let tctx = &tctx;
                     s.spawn(move || {
+                        let _e = tctx.enter();
                         let v = p
                             .adapter
                             .tool_versions_with_env(&env)
@@ -2987,6 +3005,12 @@ pub fn run_units(
             } else {
                 None
             };
+            let _run = vci_core::span!(
+                info,
+                "vci.run.adapter_run",
+                adapter = project.adapter.name(),
+                files = rels.len()
+            );
             let out = project.adapter.run_collect_timed(
                 &rels,
                 &child.to_child_env(),
@@ -3626,6 +3650,7 @@ fn superseded_by(
     window: bool,
     hdrs: &HdrPlatforms,
 ) -> Vec<Doomed> {
+    let _s = vci_core::span!(debug, "vci.run.superseded_by");
     let issued = crate::util::parse_rfc3339(&p.core.issued_at).ok();
     let tc = &p.core.toolchain;
     let platform = format!("{}-{}", tc.os, tc.arch);
@@ -3840,6 +3865,7 @@ fn remove_superseded(
     dropped_objects: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) -> usize {
+    let _s = vci_core::span!(debug, "vci.run.remove_superseded", count = doomed.len());
     if doomed.is_empty() {
         return 0;
     }
@@ -3932,6 +3958,7 @@ fn shared_manifest_bases(
 /// unit that cannot be read has none. The columns fetched (one round trip
 /// for every unit's records) come back by key for supersession.
 fn last_durations(store: &dyn AttestationStore, test_ids: &[&str]) -> UnitRecords {
+    let _s = vci_core::span!(info, "vci.run.last_durations", units = test_ids.len());
     let mut out = UnitRecords::default();
     let newest_read = |cands: &[StoredEnvelope]| -> Option<u64> {
         cands
@@ -4033,6 +4060,7 @@ fn read_units_parallel(
     store: &dyn AttestationStore,
     test_ids: &[&str],
 ) -> Result<Vec<Vec<StoredEnvelope>>, vci_store::StoreError> {
+    let _s = vci_core::span!(info, "vci.run.read_units_parallel", units = test_ids.len());
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .clamp(1, 8)
@@ -4042,10 +4070,17 @@ fn read_units_parallel(
         return store.read_units(test_ids);
     }
     let share = test_ids.len().div_ceil(threads);
+    let tctx = vci_core::trace::capture();
     std::thread::scope(|s| {
+        let tctx = &tctx;
         let handles: Vec<_> = test_ids
             .chunks(share)
-            .map(|ids| s.spawn(move || store.read_units(ids)))
+            .map(|ids| {
+                s.spawn(move || {
+                    let _e = tctx.enter();
+                    store.read_units(ids)
+                })
+            })
             .collect();
         let mut out = Vec::with_capacity(test_ids.len());
         for h in handles {
@@ -4194,6 +4229,7 @@ fn build_run3(
     units: &[(usize, &Attestable, String)],
     explain_hashes: bool,
 ) -> Result<Run3, String> {
+    let _s = vci_core::span!(info, "vci.run.build_run3", units = units.len());
     let mut header_of: BTreeMap<String, usize> = BTreeMap::new();
     let mut hdrs: Vec<RunObject> = Vec::new();
     let mut inputs: Vec<UnitInputs<'_>> = Vec::with_capacity(units.len());
@@ -4320,6 +4356,7 @@ fn record_hint(p: &VciPredicate) -> Option<KeyHint> {
 /// exactly as a format-1 statement is signed, the descriptor, the text
 /// frame; with the listing columns copied from what was signed.
 fn sign_format3(key: &Signer<'_>, a: &Attestable, run: &Run3, u: &Unit3) -> Result<Signed> {
+    let _s = vci_core::span!(debug, "vci.run.sign_format3");
     let (hdr, tables_id) = &run.headers[u.header];
     let tables = &run.tables[u.header].value;
     let p = &a.predicate;
@@ -4511,6 +4548,7 @@ impl HdrPlatforms {
 /// value, they are left to `vci prune` (STORE-V2 section 2.2). Returns how
 /// many were removed.
 fn drop_orphan_objects(store: &dyn AttestationStore, ids: &BTreeSet<String>) -> usize {
+    let _s = vci_core::span!(info, "vci.run.drop_orphan_objects", count = ids.len());
     if ids.is_empty() || !store.caps().columns {
         return 0;
     }
@@ -4530,6 +4568,7 @@ fn drop_orphan_objects(store: &dyn AttestationStore, ids: &BTreeSet<String>) -> 
 /// prints the observed value without the attested hash). Returns how many
 /// were removed.
 fn prune_state_objects(store: &dyn AttestationStore, days: u32) -> usize {
+    let _s = vci_core::span!(info, "vci.run.prune_state_objects");
     let older_than = std::time::Duration::from_secs(u64::from(days) * 86_400);
     match store.prune_state_objects(older_than) {
         Ok(n) => n,
@@ -4577,6 +4616,7 @@ fn longest_first<'a, T>(
 /// the deletion) puts the manifest back when it merges the deletion in (see
 /// `vci fetch`). Returns how many were deleted.
 fn drop_orphan_manifests(store: &dyn AttestationStore, roots: &BTreeSet<String>) -> usize {
+    let _s = vci_core::span!(info, "vci.run.drop_orphan_manifests", count = roots.len());
     if roots.is_empty() {
         return 0;
     }

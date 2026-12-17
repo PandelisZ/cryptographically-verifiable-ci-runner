@@ -749,6 +749,7 @@ impl AttestationStore for SqliteStore {
 /// freed anything. (vci-git's `compact_sqlite` does the same for
 /// git-meta's file.)
 fn compact_file(db: &Connection) -> rusqlite::Result<Option<(u64, u64)>> {
+    let _s = vci_core::span!(info, "vci.sqlite.compact_file");
     let pragma = |name: &str| -> rusqlite::Result<i64> {
         db.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
     };
@@ -845,6 +846,7 @@ impl Inner {
         &self,
         f: impl FnOnce(&Connection, Schema) -> rusqlite::Result<T>,
     ) -> Result<Option<T>, StoreError> {
+        let _s = vci_core::span!(debug, "vci.sqlite.read");
         self.with_conn(Mode::Read, |c| {
             let schema = c.schema.unwrap_or(STALE);
             f(&c.db, schema).map_err(|e| self.error("read", e))
@@ -861,6 +863,7 @@ impl Inner {
         operation: &'static str,
         f: impl FnOnce(&Connection, Schema) -> Result<T, E>,
     ) -> Result<T, StoreError> {
+        let _s = vci_core::span!(debug, "vci.sqlite.write", operation);
         self.writable(operation)?;
         let start = Instant::now();
         let batched = self.pin_with(|_| ()).is_some();
@@ -893,6 +896,7 @@ impl Inner {
         db: &mut Connection,
         f: impl FnOnce(&Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        let _s = vci_core::span!(debug, "vci.sqlite.write_in_batch", operation);
         let (open, broken) = self
             .pin_with(|p| (p.open, p.broken.clone()))
             .unwrap_or((false, None));
@@ -1002,6 +1006,7 @@ impl Inner {
         mode: Mode,
         f: impl FnOnce(&mut Conn) -> Result<T, StoreError>,
     ) -> Result<Option<T>, StoreError> {
+        let _s = vci_core::span!(debug, "vci.sqlite.with_conn");
         let pinned = self.pin_take();
         let in_batch = pinned.is_some();
         let from_pin = matches!(pinned, Some(Some(_)));
@@ -1153,6 +1158,7 @@ impl Inner {
 
     /// Create the file (and its directory) and connect to it.
     fn create(&self) -> Result<Conn, StoreError> {
+        let _s = vci_core::span!(info, "vci.sqlite.create_connection");
         if let Some(dir) = self.path.parent()
             && !dir.as_os_str().is_empty()
             && let Err(e) = std::fs::create_dir_all(dir)
@@ -1267,6 +1273,7 @@ impl BatchEnd for SqliteBatch {
     /// connection back to the pool. It fails when the commit does, or when
     /// the transaction was lost; nothing of the batch is stored then.
     fn finish(self: Box<Self>) -> Result<Vec<String>, StoreError> {
+        let _s = vci_core::span!(info, "vci.sqlite.batch_finish");
         let id = self.inner.id;
         let ended = PINNED
             .try_with(|p| {

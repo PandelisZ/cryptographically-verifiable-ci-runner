@@ -31,19 +31,24 @@ impl AttestationStore for InstrumentedStore {
     }
 
     fn status(&self) -> Result<StoreStatus, StoreError> {
-        self.inner.status()
+        store_op(
+            self.inner.kind(),
+            "status",
+            0,
+            || self.inner.status(),
+            |_, _| {},
+        )
     }
 
     fn list_units(&self, test_ids: &[&str]) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
         store_op(
             self.inner.kind(),
             "list_units",
+            test_ids.len(),
             || self.inner.list_units(test_ids),
-            |r| {
-                #[cfg(feature = "otel")]
+            |r, span| {
                 if let Ok(v) = r {
-                    let entries: usize = v.iter().map(|u| u.len()).sum();
-                    tracing::debug!(unit_count = test_ids.len(), entry_count = entries);
+                    record_count(span, v.iter().map(|u| u.len()).sum());
                 }
             },
         )
@@ -53,60 +58,78 @@ impl AttestationStore for InstrumentedStore {
         store_op(
             self.inner.kind(),
             "list_all",
+            0,
             || self.inner.list_all(),
-            |r| {
+            |r, span| {
                 if let Ok(v) = r {
-                    tracing::debug!(entry_count = v.len());
+                    record_count(span, v.len());
                 }
             },
         )
     }
 
     fn read_values(&self, envs: &mut [&mut StoredEnvelope]) -> Result<(), StoreError> {
-        #[cfg(feature = "otel")]
-        {
-            let kind = self.inner.kind();
-            let span = tracing::info_span!(
-                "vci.store",
-                op = "read_values",
-                kind,
-                envelope_count = envs.len(),
-            );
-            let _g = span.enter();
-            let r = self.inner.read_values(envs);
-            let bytes: u64 = envs.iter().map(|e| e.bytes.len() as u64).sum();
-            tracing::debug!(bytes_read = bytes);
-            return r;
-        }
-        #[cfg(not(feature = "otel"))]
-        self.inner.read_values(envs)
+        store_op(
+            self.inner.kind(),
+            "read_values",
+            envs.len(),
+            || self.inner.read_values(envs),
+            |_, _| {},
+        )
+        .inspect(|_| {
+            #[cfg(feature = "otel")]
+            {
+                let bytes: usize = envs.iter().map(|e| e.bytes.len()).sum();
+                tracing::Span::current().record("bytes", bytes as u64);
+            }
+        })
     }
 
     fn manifest(&self, root: &str) -> Result<Option<StoredManifest>, StoreError> {
         store_op(
             self.inner.kind(),
             "manifest",
+            1,
             || self.inner.manifest(root),
-            |_| {},
+            |r, span| {
+                if let Ok(Some(m)) = r {
+                    record_bytes(span, m.bytes.len());
+                }
+            },
         )
     }
 
     fn manifest_roots(&self) -> Result<Vec<String>, StoreError> {
-        self.inner.manifest_roots()
+        store_op(
+            self.inner.kind(),
+            "manifest_roots",
+            0,
+            || self.inner.manifest_roots(),
+            |r, span| {
+                if let Ok(v) = r {
+                    record_count(span, v.len());
+                }
+            },
+        )
     }
 
     fn put(&self, att: &NewAttestation<'_>) -> Result<StoredEnvelope, StoreError> {
-        store_op(self.inner.kind(), "put", || self.inner.put(att), |_| {})
+        store_op(
+            self.inner.kind(),
+            "put",
+            1,
+            || self.inner.put(att),
+            |_, _| {},
+        )
     }
 
     fn put_manifest(&self, root: &str, bytes: &[u8]) -> Result<bool, StoreError> {
         store_op(
             self.inner.kind(),
             "put_manifest",
+            1,
             || self.inner.put_manifest(root, bytes),
-            |_| {
-                tracing::debug!(byte_len = bytes.len());
-            },
+            |_, span| record_bytes(span, bytes.len()),
         )
     }
 
@@ -115,10 +138,9 @@ impl AttestationStore for InstrumentedStore {
         store_op(
             self.inner.kind(),
             "remove",
+            n,
             || self.inner.remove(doomed),
-            |_| {
-                tracing::debug!(envelope_count = n);
-            },
+            |_, _| {},
         )
     }
 
@@ -126,10 +148,9 @@ impl AttestationStore for InstrumentedStore {
         store_op(
             self.inner.kind(),
             "remove_manifests",
+            roots.len(),
             || self.inner.remove_manifests(roots),
-            |_| {
-                tracing::debug!(root_count = roots.len());
-            },
+            |_, _| {},
         )
     }
 
@@ -137,55 +158,88 @@ impl AttestationStore for InstrumentedStore {
         store_op(
             self.inner.kind(),
             "get_objects",
+            ids.len(),
             || self.inner.get_objects(ids),
-            |r| {
+            |r, span| {
                 if let Ok(objs) = r {
-                    let bytes: u64 = objs.iter().map(|o| o.bytes.len() as u64).sum();
-                    tracing::debug!(object_count = ids.len(), bytes_read = bytes);
+                    record_count(span, objs.len());
+                    record_bytes(span, objs.iter().map(|o| o.bytes.len()).sum());
                 }
             },
         )
     }
 
     fn object_sizes(&self, ids: &[&str]) -> Result<Vec<ObjectSize>, StoreError> {
-        self.inner.object_sizes(ids)
+        store_op(
+            self.inner.kind(),
+            "object_sizes",
+            ids.len(),
+            || self.inner.object_sizes(ids),
+            |_, _| {},
+        )
     }
 
     fn put_objects(&self, objects: &[NewObject<'_>]) -> Result<usize, StoreError> {
         store_op(
             self.inner.kind(),
             "put_objects",
+            objects.len(),
             || self.inner.put_objects(objects),
-            |_| {
-                tracing::debug!(object_count = objects.len());
-            },
+            |_, span| record_bytes(span, objects.iter().map(|o| o.bytes.len()).sum()),
         )
     }
 
     fn remove_objects(&self, ids: &[&str]) -> Result<usize, StoreError> {
-        self.inner.remove_objects(ids)
+        store_op(
+            self.inner.kind(),
+            "remove_objects",
+            ids.len(),
+            || self.inner.remove_objects(ids),
+            |_, _| {},
+        )
     }
 
     fn orphan_objects(&self) -> Result<Vec<String>, StoreError> {
-        self.inner.orphan_objects()
+        store_op(
+            self.inner.kind(),
+            "orphan_objects",
+            0,
+            || self.inner.orphan_objects(),
+            |r, span| {
+                if let Ok(v) = r {
+                    record_count(span, v.len());
+                }
+            },
+        )
     }
 
     fn prune_state_objects(&self, older_than: std::time::Duration) -> Result<usize, StoreError> {
-        self.inner.prune_state_objects(older_than)
+        store_op(
+            self.inner.kind(),
+            "prune_state_objects",
+            0,
+            || self.inner.prune_state_objects(older_than),
+            |_, _| {},
+        )
     }
 
     fn compact(&self) -> Result<Option<(u64, u64)>, StoreError> {
-        self.inner.compact()
+        store_op(
+            self.inner.kind(),
+            "compact",
+            0,
+            || self.inner.compact(),
+            |_, _| {},
+        )
     }
 
     fn columns(&self, envs: &[&StoredEnvelope]) -> Result<Vec<Columns>, StoreError> {
         store_op(
             self.inner.kind(),
             "columns",
+            envs.len(),
             || self.inner.columns(envs),
-            |_| {
-                tracing::debug!(envelope_count = envs.len());
-            },
+            |_, _| {},
         )
     }
 
@@ -200,22 +254,24 @@ impl AttestationStore for InstrumentedStore {
             let pk = crate::prefetch_kind(&what);
             let n = crate::prefetch_unit_count(&what);
             let span = tracing::info_span!(
+                target: "vci",
                 "vci.store",
                 op = "prefetch",
                 kind,
                 prefetch_kind = pk,
-                unit_count = n,
+                items = n,
+                resolved = tracing::field::Empty,
+                unresolved = tracing::field::Empty,
+                fetched = tracing::field::Empty,
             );
             let _g = span.enter();
             let r = self.inner.prefetch(what);
             if let Ok(ref h) = r {
-                tracing::debug!(
-                    hydration_resolved = h.resolved,
-                    hydration_unresolved = h.unresolved,
-                    hydration_fetched = h.fetched,
-                );
+                span.record("resolved", h.resolved as u64);
+                span.record("unresolved", h.unresolved as u64);
+                span.record("fetched", h.fetched as u64);
             }
-            return r;
+            r
         }
         #[cfg(not(feature = "otel"))]
         {
@@ -233,10 +289,23 @@ impl AttestationStore for InstrumentedStore {
     }
 
     fn passing_on(&self, tree16: &str) -> std::collections::BTreeMap<String, String> {
+        let _s = vci_core::span!(
+            info,
+            "vci.store",
+            op = "passing_on",
+            kind = self.inner.kind()
+        );
         self.inner.passing_on(tree16)
     }
 
     fn remember_passing(&self, tree16: &str, items: &[(String, String)]) {
+        let _s = vci_core::span!(
+            info,
+            "vci.store",
+            op = "remember_passing",
+            kind = self.inner.kind(),
+            items = items.len()
+        );
         self.inner.remember_passing(tree16, items)
     }
 
@@ -257,22 +326,59 @@ impl AttestationStore for InstrumentedStore {
     }
 }
 
-fn store_op<T, F, R>(kind: &'static str, op: &'static str, f: F, after: R) -> Result<T, StoreError>
+#[cfg(feature = "otel")]
+type SpanRef<'a> = &'a tracing::Span;
+#[cfg(not(feature = "otel"))]
+type SpanRef<'a> = &'a ();
+
+#[inline]
+fn record_count(span: SpanRef<'_>, n: usize) {
+    #[cfg(feature = "otel")]
+    span.record("entries", n as u64);
+    #[cfg(not(feature = "otel"))]
+    let _ = (span, n);
+}
+
+#[inline]
+fn record_bytes(span: SpanRef<'_>, n: usize) {
+    #[cfg(feature = "otel")]
+    span.record("bytes", n as u64);
+    #[cfg(not(feature = "otel"))]
+    let _ = (span, n);
+}
+
+/// Run `f` inside a `vci.store` span (`items`: how many things the call
+/// names; `after` records what came back).
+fn store_op<T, F, R>(
+    kind: &'static str,
+    op: &'static str,
+    items: usize,
+    f: F,
+    after: R,
+) -> Result<T, StoreError>
 where
     F: FnOnce() -> Result<T, StoreError>,
-    R: FnOnce(&Result<T, StoreError>),
+    R: FnOnce(&Result<T, StoreError>, SpanRef<'_>),
 {
     #[cfg(feature = "otel")]
     {
-        let span = tracing::info_span!("vci.store", op, kind);
+        let span = tracing::info_span!(
+            target: "vci",
+            "vci.store",
+            op,
+            kind,
+            items,
+            entries = tracing::field::Empty,
+            bytes = tracing::field::Empty,
+        );
         let _g = span.enter();
         let r = f();
-        after(&r);
-        return r;
+        after(&r, &span);
+        r
     }
     #[cfg(not(feature = "otel"))]
     {
-        let _ = (kind, op, after);
+        let _ = (kind, op, items, after);
         f()
     }
 }

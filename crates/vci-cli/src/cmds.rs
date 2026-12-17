@@ -646,6 +646,7 @@ pub fn verify(
     manifest_file: Option<&Utf8Path>,
     print_envelope: bool,
 ) -> Result<i32> {
+    let _s = vci_core::span!(info, "vci.cmd.verify");
     let bytes = if envelope_path == "-" {
         let mut v = Vec::new();
         std::io::Read::read_to_end(&mut std::io::stdin(), &mut v)?;
@@ -824,6 +825,7 @@ fn verify_ssh(
     base_ref: Option<&str>,
     now: i64,
 ) -> Result<Checked> {
+    let _s = vci_core::span!(info, "vci.verify.ssh", bytes = bytes.len());
     let (text, source) = match allowed_signers {
         Some(p) => (
             std::fs::read_to_string(p).with_context(|| format!("reading {p}"))?,
@@ -1057,6 +1059,7 @@ fn verify_manifest_v2(
     objects: &Result<RunObjects, String>,
     ctx: &Result<vci_core::Context, String>,
 ) -> Result<String, String> {
+    let _s = vci_core::span!(info, "vci.verify.manifest_v2");
     if let Some(f) = file {
         let bytes = std::fs::read(f).map_err(|e| format!("reading {f}: {e}"))?;
         let m = vci_core::InputManifest::from_compact(&bytes)
@@ -1653,6 +1656,7 @@ fn push_with(
     on_remote: OnRemote,
     base_ref: Option<&str>,
 ) -> Result<i32> {
+    let _s = vci_core::span!(info, "vci.cmd.push");
     let kind = store.kind();
     let Some(ex) = store.exchange() else {
         // A store that cannot be used (it could not be selected or opened,
@@ -2062,6 +2066,7 @@ pub fn fetch_messages_ahead(
     remote: Option<&str>,
     ahead: Option<&vci_store::ReadsAhead>,
 ) -> Result<Vec<String>> {
+    let _s = vci_core::span!(info, "vci.cmd.fetch");
     let kind = store.kind();
     let Some(ex) = store.exchange() else {
         store.status()?;
@@ -2419,6 +2424,7 @@ impl Pruned {
 /// and compacts the local store's file ([`AttestationStore::compact`],
 /// which SQLite does too).
 pub fn prune(args: PruneArgs) -> Result<i32> {
+    let _s = vci_core::span!(info, "vci.cmd.prune");
     let PruneArgs {
         dry_run,
         superseded,
@@ -2648,6 +2654,7 @@ fn apply_removals(
 /// the store unable to push, or the push put the value back). A failure is
 /// a warning: the store is no worse than before.
 fn prune_deletion_records(gm: &AttestStore<'_>, dry_run: bool) -> usize {
+    let _s = vci_core::span!(info, "vci.prune.deletion_records");
     let waiting = |n: usize, what: &str| {
         if n == 0 {
             String::new()
@@ -2805,6 +2812,7 @@ fn rewrite_long_history(
 /// The attestations pass over every value (a store without listing
 /// columns, git-meta): every value is read, as vci 2.0 to 2.8 did.
 fn prune_by_values(store: &dyn AttestationStore, policy: &Policy, now: i64) -> Result<Pruned> {
+    let _s = vci_core::span!(info, "vci.prune.by_values");
     let mut p = Pruned {
         referenced: Some(BTreeSet::new()),
         ..Pruned::default()
@@ -2935,6 +2943,7 @@ enum Role {
 /// column or a key's hint can cause extra value reads (the row's, or its
 /// unit's), never a wrong deletion.
 fn prune_by_columns(store: &dyn AttestationStore, policy: &Policy, now: i64) -> Result<Pruned> {
+    let _s = vci_core::span!(info, "vci.prune.by_columns");
     let all = store.list_all()?;
     let refs: Vec<&StoredEnvelope> = all.iter().collect();
     let columns = store.columns(&refs)?;
@@ -3133,6 +3142,7 @@ fn prune_manifests(
     mut referenced: Option<BTreeSet<String>>,
     fetch_hint: &str,
 ) -> Result<usize> {
+    let _s = vci_core::span!(info, "vci.prune.manifests");
     // One that cannot be read keeps every manifest (its base is unknown).
     // One the store does not hold at all (2.10) has no base to keep: the
     // attestations that reference it cannot be verified anyway (on vex one
@@ -3207,6 +3217,7 @@ fn prune_manifests(
 /// hash). On git-meta both scans read every value, once each. Returns how
 /// many objects went.
 fn prune_objects(store: &dyn AttestationStore, dry_run: bool, days: u32) -> Result<usize> {
+    let _s = vci_core::span!(info, "vci.prune.objects");
     let orphans = match store.orphan_objects() {
         Ok(ids) => ids,
         Err(StoreError::Unsupported { .. }) => return Ok(0),
