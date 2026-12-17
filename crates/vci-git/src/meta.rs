@@ -4250,7 +4250,16 @@ impl<'a> AttestStore<'a> {
         let Ok(Some((_, db))) = self.db_rw() else {
             return out;
         };
-        if Self::memo_schema(&db).is_err() {
+        // Reading must not create the table (a write, an fsync: about 60 ms
+        // on a store's first plan); no table means nothing remembered.
+        let exists = db
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vci_memo'",
+                [],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if !exists {
             return out;
         }
         let Ok(mut stmt) = db.prepare("SELECT test_key, key FROM vci_memo WHERE tree16 = ?1")
@@ -4279,8 +4288,13 @@ impl<'a> AttestStore<'a> {
         }
         let now = now_ms();
         let Ok(tx) = db.transaction() else { return };
+        // A row that already says this is left alone (rewriting ~2000 rows
+        // on every plan cost a write transaction); its time is refreshed
+        // once it is a day old, well inside the week it is kept for.
         if let Ok(mut stmt) = tx.prepare_cached(
-            "INSERT OR REPLACE INTO vci_memo (tree16, test_key, key, at) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO vci_memo (tree16, test_key, key, at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (tree16, test_key) DO UPDATE SET key = excluded.key, at = excluded.at
+             WHERE key != excluded.key OR at < excluded.at - 86400000",
         ) {
             for (tk, key) in items {
                 let _ = stmt.execute(rusqlite::params![tree16, tk, key, now]);
@@ -6099,7 +6113,7 @@ impl<'a> AttestStore<'a> {
         };
         let records = split_ls_tree(&listing);
         let mut bad = Vec::new();
-        let mut keep: Vec<u8> = Vec::new();
+        let mut kept = Vec::with_capacity(records.len());
         let mut values = BTreeSet::new();
         let mut value_blobs = BTreeMap::new();
         let mut tombstones = BTreeSet::new();
@@ -6107,7 +6121,7 @@ impl<'a> AttestStore<'a> {
         let mut manifest_blobs = BTreeMap::new();
         let mut object_blobs = BTreeMap::new();
         let mut others = Vec::new();
-        for (mode, kind, oid, path) in &records {
+        for (_, _, oid, path) in &records {
             let oid_str = || String::from_utf8_lossy(oid).into_owned();
             let reason = match std::str::from_utf8(path) {
                 Err(_) => Some("name is not UTF-8"),
@@ -6157,22 +6171,27 @@ impl<'a> AttestStore<'a> {
                 }
             };
             match reason {
-                Some(r) => bad.push(format!("{} ({r})", String::from_utf8_lossy(path))),
-                None => {
-                    keep.extend_from_slice(mode);
-                    keep.push(b' ');
-                    keep.extend_from_slice(kind);
-                    keep.push(b' ');
-                    keep.extend_from_slice(oid);
-                    keep.push(b'\t');
-                    keep.extend_from_slice(path);
-                    keep.push(0);
+                Some(r) => {
+                    bad.push(format!("{} ({r})", String::from_utf8_lossy(path)));
+                    kept.push(false);
                 }
+                None => kept.push(true),
             }
         }
         let clean_tree = if bad.is_empty() {
             None
         } else {
+            let mut keep: Vec<u8> = Vec::new();
+            for ((mode, kind, oid, path), _) in records.iter().zip(&kept).filter(|(_, k)| **k) {
+                keep.extend_from_slice(mode);
+                keep.push(b' ');
+                keep.extend_from_slice(kind);
+                keep.push(b' ');
+                keep.extend_from_slice(oid);
+                keep.push(b'\t');
+                keep.extend_from_slice(path);
+                keep.push(0);
+            }
             let dir = tempfile::tempdir()?;
             let index = dir.path().join("index");
             self.repo

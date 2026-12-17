@@ -83,9 +83,12 @@ are compiled to nothing without the feature (a zero-sized guard, no
 allocation), and use the `vci` tracing target at two levels:
 
 - `info` (the default `RUST_LOG=info`): coarse operations, tens of spans a
-  command. `vci.cmd.*`, `vci.plan.*` phases (`probe_project`, `hydrate_*`,
-  `preload_objects`, `load_objects`, `passing_memos`), `vci.run.*`,
-  `vci.adapter.*` (listing, tool versions, running a file), `vci.git.spawn`
+  command. `vci.cmd.*`, `vci.plan.*` phases (`probe_project`, and under it
+  `resolve_toolchain` and `native_hint`, one thread each, attribute
+  `project`; `hydrate_*`, `preload_objects`, `load_objects`,
+  `passing_memos`), `vci.run.*`,
+  `vci.adapter.*` (listing, `list_native`, `cargo_warm` (the first cargo of a
+  project: a rustup toolchain install shows here), tool versions, running a file), `vci.git.spawn`
   (one per `git` process, attribute `subcommand`), `vci.git_meta` (`op`:
   `push`, `fetch`, `serialize_checked`, `serialize.git_meta_lib`,
   `reader.all`, `reader.objects`, ...), `vci.treestat.snapshot`.

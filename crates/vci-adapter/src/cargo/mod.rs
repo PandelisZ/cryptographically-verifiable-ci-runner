@@ -1104,6 +1104,7 @@ pub struct CargoAdapter {
     cargo: OsString,
     probe: OnceLock<Result<Probe, String>>,
     workspace: OnceLock<Result<Workspace, String>>,
+    warmed: OnceLock<()>,
 }
 
 impl CargoAdapter {
@@ -1121,7 +1122,26 @@ impl CargoAdapter {
             cargo,
             probe: OnceLock::new(),
             workspace: OnceLock::new(),
+            warmed: OnceLock::new(),
         }
+    }
+
+    /// Run `cargo -vV` once before anything else. Through rustup's proxy the
+    /// first cargo of a project whose `rust-toolchain.toml` names a toolchain
+    /// that is not installed installs it (seconds to a minute), and two
+    /// cargos started together (the plan lists the workspace while it
+    /// resolves the toolchain) install it twice: rustup's downloads collide
+    /// and one of them fails ("could not rename 'downloaded' file"), which
+    /// failed the listing and made the plan run every unit. The second
+    /// caller waits here for the first, then finds the toolchain installed.
+    /// The result is not used: each caller reports its own errors.
+    fn warm(&self, env: &ChildEnv) {
+        self.warmed.get_or_init(|| {
+            let _s = vci_core::span!(info, "vci.adapter.cargo_warm");
+            let mut c = self.cargo_cmd(env);
+            c.arg("-vV").stdin(Stdio::null());
+            let _ = c.output();
+        });
     }
 
     fn cmd(&self, program: &OsString, env: &ChildEnv) -> Command {
@@ -1241,6 +1261,7 @@ impl CargoAdapter {
     }
 
     fn load_workspace(&self, env: &ChildEnv) -> Result<Workspace, AdapterError> {
+        self.warm(env);
         let meta = self.metadata(env)?;
         let root = canonical(Utf8Path::new(&meta.workspace_root));
         if root != self.project_dir {
@@ -1276,6 +1297,7 @@ impl CargoAdapter {
     }
 
     fn run_probe(&self, env: &ChildEnv) -> Result<Probe, AdapterError> {
+        self.warm(env);
         let kv = |text: &str| -> BTreeMap<String, String> {
             text.lines()
                 .filter_map(|l| l.split_once(": "))
@@ -2444,6 +2466,37 @@ impl Adapter for CargoAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_first_cargo_runs_alone_so_a_toolchain_installs_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("log");
+        let fake = d.path().join("cargo");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho start >> {log}\nsleep 0.3\necho end >> {log}\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let a = CargoAdapter {
+            project_dir: Utf8PathBuf::from_path_buf(d.path().to_owned()).unwrap(),
+            cargo: fake.into_os_string(),
+            probe: OnceLock::new(),
+            workspace: OnceLock::new(),
+            warmed: OnceLock::new(),
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| a.warm(&None));
+            s.spawn(|| a.warm(&None));
+        });
+        a.warm(&None);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "start\nend\n");
+    }
 
     #[test]
     fn unit_ids_round_trip_and_select_targets() {
