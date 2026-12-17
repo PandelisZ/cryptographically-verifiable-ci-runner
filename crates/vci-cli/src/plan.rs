@@ -2418,9 +2418,18 @@ fn probe_project(
         project = project.name.as_str()
     );
     let env = child.to_child_env();
+    let tctx = vci_core::trace::capture();
     std::thread::scope(|s| {
         let resolving = resolve.then(|| {
             s.spawn(|| {
+                let _e = tctx.enter();
+                let _s = vci_core::span!(
+                    info,
+                    "vci.plan.resolve_toolchain",
+                    project = project.name.as_str(),
+                    adapter = project.adapter.name(),
+                    early = early
+                );
                 let t = std::time::Instant::now();
                 let r = if early {
                     resolve_declared(ctx, project, child, repo_id)
@@ -2447,6 +2456,12 @@ fn probe_project(
         // only when the first flag is not set).
         let natives = (resolve && !early && project.adapter.name() == "rails").then(|| {
             s.spawn(|| {
+                let _e = tctx.enter();
+                let _s = vci_core::span!(
+                    info,
+                    "vci.plan.native_hint",
+                    project = project.name.as_str()
+                );
                 if store.flag(&natives_flag(&project.name)) {
                     project.adapter.start_native_externals(&env);
                     false
