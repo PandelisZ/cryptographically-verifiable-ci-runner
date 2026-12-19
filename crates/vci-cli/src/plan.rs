@@ -2790,8 +2790,12 @@ fn plan_with(
     // with that reason. The verdict phase then reports every unit as having
     // no attestation, where a failing probe used to make its project "run
     // everything" with the probe's error.
-    let nothing_stored =
-        fetch.is_none() && matches!(store.status(), Ok(vci_store::StoreStatus::Absent { .. }));
+    // Asked only when a probe would run: a plan that verifies nothing reads
+    // nothing from the store (and never runs a token command).
+    let probes = trusted && starts.iter().any(|s| s.run_all.is_none());
+    let nothing_stored = probes
+        && fetch.is_none()
+        && matches!(store.status(), Ok(vci_store::StoreStatus::Absent { .. }));
     let t_probe0 = std::time::Instant::now();
     if nothing_stored {
         timing(
