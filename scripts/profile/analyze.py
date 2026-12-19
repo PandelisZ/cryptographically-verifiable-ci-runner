@@ -4,7 +4,7 @@
     analyze.py traces.ndjson [--service PREFIX] [--top N] [--format md|json]
 
 Spans are grouped by name plus the attributes that say which operation it
-was (`op`, `kind`, `subcommand`, `adapter`). For each group:
+was (`op`, `kind`, `subcommand`, `adapter`, `project`). For each group:
 
   count   how many spans
   total   sum of durations (thread-seconds: parallel spans add up)
@@ -23,7 +23,7 @@ import re
 import sys
 from collections import defaultdict
 
-KEYS = ("op", "kind", "subcommand", "adapter")
+KEYS = ("op", "kind", "subcommand", "adapter", "project")
 
 
 def attr_map(attrs):

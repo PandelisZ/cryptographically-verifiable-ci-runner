@@ -20,6 +20,7 @@
 //! `<assignments> node <every option of the command> --test <files>`; of
 //! every file, the command itself (`<package manager> run <script>`).
 
+mod glob;
 mod procs;
 mod shell;
 
@@ -1117,6 +1118,99 @@ impl NodeTestAdapter {
         c
     }
 
+    /// The listing of plain glob patterns, walked natively (see [`glob`]):
+    /// the same files, as absolute paths, that `list.js` prints, without
+    /// starting node to list them. Node 22 or later is checked (as `list.js`
+    /// does, by its absence of `fs.globSync`) while the walk runs. `None`
+    /// when node must answer: an exotic pattern, an error, an old node.
+    fn list_natively(&self, env: &ChildEnv, patterns: &[String]) -> Option<Vec<String>> {
+        let _s = vci_core::span!(info, "vci.adapter.list_native", patterns = patterns.len());
+        use std::path::Component;
+        let dir = self.project_dir.as_std_path();
+        if !dir.is_absolute()
+            || dir
+                .components()
+                .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+        {
+            return None;
+        }
+        let (found, node_new_enough) = std::thread::scope(|s| {
+            let version = s.spawn(|| {
+                let mut cmd = self.node_cmd();
+                cmd.arg("--version");
+                apply_env(&mut cmd, env);
+                let out = cmd.stdin(Stdio::null()).output().ok()?;
+                let v = String::from_utf8_lossy(&out.stdout);
+                let major: u32 = v
+                    .trim()
+                    .trim_start_matches('v')
+                    .split('.')
+                    .next()?
+                    .parse()
+                    .ok()?;
+                Some(out.status.success() && major >= 22)
+            });
+            let found = glob::list(dir, patterns);
+            (found, version.join().ok().flatten().unwrap_or(false))
+        });
+        if !node_new_enough {
+            return None;
+        }
+        Some(
+            found?
+                .into_iter()
+                .map(|rel| dir.join(rel).to_string_lossy().into_owned())
+                .collect(),
+        )
+    }
+
+    /// The listing `list.js` prints, run by the project's node.
+    fn list_with_node(
+        &self,
+        env: &ChildEnv,
+        inv: &Invocation,
+    ) -> Result<Vec<String>, AdapterError> {
+        let mut cmd = self.node_cmd();
+        cmd.args(&inv.strip_flags)
+            .args(["--no-warnings", "--input-type=module", "-e", LIST_JS, "--"])
+            .arg(self.project_dir.as_str())
+            .args(&inv.patterns);
+        apply_env(&mut cmd, env);
+        for (k, v) in &inv.assignments {
+            cmd.env(k, v);
+        }
+        let out = cmd.stdin(Stdio::null()).output()?;
+        if !out.status.success() {
+            return Err(AdapterError::Command {
+                cmd: format!("node (listing the files of {})", inv.source),
+                status: out.status.to_string(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| AdapterError::Parse {
+            what: "node:test file listing".into(),
+            detail: e.to_string(),
+        })?;
+        let files =
+            v.get("files")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AdapterError::Parse {
+                    what: "node:test file listing".into(),
+                    detail: "no files".into(),
+                })?;
+        files
+            .iter()
+            .map(|f| {
+                f.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| AdapterError::Parse {
+                        what: "node:test file listing".into(),
+                        detail: format!("{f}"),
+                    })
+            })
+            .collect()
+    }
+
     fn plugin(&self) -> Result<Utf8PathBuf, AdapterError> {
         match &self.js_plugin {
             Some(p) => Ok(p.canonicalize_utf8().unwrap_or_else(|_| p.clone())),
@@ -1286,40 +1380,12 @@ impl Adapter for NodeTestAdapter {
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
         let _s = vci_core::span!(info, "vci.adapter.list_test_files", adapter = "node-test");
         let inv = self.invocation()?;
-        let mut cmd = self.node_cmd();
-        cmd.args(&inv.strip_flags)
-            .args(["--no-warnings", "--input-type=module", "-e", LIST_JS, "--"])
-            .arg(self.project_dir.as_str())
-            .args(&inv.patterns);
-        apply_env(&mut cmd, env);
-        for (k, v) in &inv.assignments {
-            cmd.env(k, v);
-        }
-        let out = cmd.stdin(Stdio::null()).output()?;
-        if !out.status.success() {
-            return Err(AdapterError::Command {
-                cmd: format!("node (listing the files of {})", inv.source),
-                status: out.status.to_string(),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            });
-        }
-        let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| AdapterError::Parse {
-            what: "node:test file listing".into(),
-            detail: e.to_string(),
-        })?;
-        let files =
-            v.get("files")
-                .and_then(Value::as_array)
-                .ok_or_else(|| AdapterError::Parse {
-                    what: "node:test file listing".into(),
-                    detail: "no files".into(),
-                })?;
+        let listed = match self.list_natively(env, &inv.patterns) {
+            Some(files) => files,
+            None => self.list_with_node(env, inv)?,
+        };
         let mut out = Vec::new();
-        for f in files {
-            let p = f.as_str().ok_or_else(|| AdapterError::Parse {
-                what: "node:test file listing".into(),
-                detail: format!("{f}"),
-            })?;
+        for p in &listed {
             let abs = Utf8PathBuf::from(p);
             let abs = abs.canonicalize_utf8().unwrap_or(abs);
             if !abs.starts_with(&self.project_dir) {
