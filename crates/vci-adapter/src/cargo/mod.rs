@@ -1104,7 +1104,7 @@ pub struct CargoAdapter {
     cargo: OsString,
     probe: OnceLock<Result<Probe, String>>,
     workspace: OnceLock<Result<Workspace, String>>,
-    warmed: OnceLock<()>,
+    warmed: OnceLock<Option<String>>,
 }
 
 impl CargoAdapter {
@@ -1134,14 +1134,21 @@ impl CargoAdapter {
     /// and one of them fails ("could not rename 'downloaded' file"), which
     /// failed the listing and made the plan run every unit. The second
     /// caller waits here for the first, then finds the toolchain installed.
-    /// The result is not used: each caller reports its own errors.
-    fn warm(&self, env: &ChildEnv) {
-        self.warmed.get_or_init(|| {
-            let _s = vci_core::span!(info, "vci.adapter.cargo_warm");
-            let mut c = self.cargo_cmd(env);
-            c.arg("-vV").stdin(Stdio::null());
-            let _ = c.output();
-        });
+    /// The probe reads the `cargo -vV` output this ran (the toolchain it
+    /// names), so cargo starts once for both. A failed run is not kept:
+    /// each caller reports its own errors.
+    fn warm(&self, env: &ChildEnv) -> Option<&str> {
+        self.warmed
+            .get_or_init(|| {
+                let _s = vci_core::span!(info, "vci.adapter.cargo_warm");
+                let mut c = self.cargo_cmd(env);
+                c.arg("-vV").stdin(Stdio::null());
+                let out = c.output().ok()?;
+                out.status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+            })
+            .as_deref()
     }
 
     fn cmd(&self, program: &OsString, env: &ChildEnv) -> Command {
@@ -1166,6 +1173,7 @@ impl CargoAdapter {
     }
 
     fn output(&self, cmd: &mut Command, what: &str) -> Result<std::process::Output, AdapterError> {
+        let _s = vci_core::span!(info, "vci.adapter.tool", tool = what.to_owned());
         let out = cmd.output().map_err(|e| self.not_installed(what, e))?;
         if !out.status.success() {
             return Err(AdapterError::Command {
@@ -1304,15 +1312,41 @@ impl CargoAdapter {
                 .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
                 .collect()
         };
-        let mut c = self.cargo_cmd(env);
-        c.arg("-vV");
-        let cargo_v = kv(&String::from_utf8_lossy(
-            &self.output(&mut c, "cargo")?.stdout,
-        ));
         let rustc = self.rustc_for(env);
-        let mut c = self.cmd(&rustc, env);
-        c.arg("-vV");
-        let rustc_out = String::from_utf8_lossy(&self.output(&mut c, "rustc")?.stdout).into_owned();
+        let print_cfg = |flags: &[String]| -> Result<Vec<String>, AdapterError> {
+            let mut c = self.cmd(&rustc, env);
+            c.args(["--print", "cfg"]).args(flags);
+            let mut v: Vec<String> = String::from_utf8_lossy(&self.output(&mut c, "rustc")?.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect();
+            v.sort();
+            Ok(v)
+        };
+        let cargo_text = match self.warm(env) {
+            Some(t) => t.to_owned(),
+            None => {
+                let mut c = self.cargo_cmd(env);
+                c.arg("-vV");
+                String::from_utf8_lossy(&self.output(&mut c, "cargo")?.stdout).into_owned()
+            }
+        };
+        let cargo_v = kv(&cargo_text);
+        // `rustc -vV` and the plain `rustc --print cfg` do not depend on each
+        // other: run together.
+        let (rustc_out, plain) = std::thread::scope(|sc| {
+            let vv = sc.spawn(|| {
+                let mut c = self.cmd(&rustc, env);
+                c.arg("-vV");
+                self.output(&mut c, "rustc")
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            });
+            let plain = print_cfg(&[]);
+            let vv = vv.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+            Ok::<_, AdapterError>((vv, plain?))
+        })?;
         let rustc_v = kv(&rustc_out);
         let runner = rustc_id(&rustc_out);
         let get = |m: &BTreeMap<String, String>, k: &str| m.get(k).cloned().unwrap_or_default();
@@ -1331,19 +1365,6 @@ impl CargoAdapter {
         // features, --cfg): from the environment, else the config files'
         // target tables (a `cfg(..)` table matched against the plain cfg
         // set), else `build.rustflags`.
-        let print_cfg = |flags: &[String]| -> Result<Vec<String>, AdapterError> {
-            let mut c = self.cmd(&rustc, env);
-            c.args(["--print", "cfg"]).args(flags);
-            let mut v: Vec<String> = String::from_utf8_lossy(&self.output(&mut c, "rustc")?.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_owned)
-                .collect();
-            v.sort();
-            Ok(v)
-        };
-        let plain = print_cfg(&[])?;
         // Unfiltered: an empty RUSTFLAGS is set (no flags), which cargo lets
         // override the config's.
         let var = |k: &str| Self::child_var_raw(env, k);

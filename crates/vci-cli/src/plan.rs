@@ -2411,6 +2411,7 @@ fn probe_project(
     resolve: bool,
     repo_id: &Result<String, String>,
     early: bool,
+    resolve_after_listing: bool,
 ) -> Probed {
     let _s = vci_core::span!(
         info,
@@ -2420,7 +2421,9 @@ fn probe_project(
     let env = child.to_child_env();
     let tctx = vci_core::trace::capture();
     std::thread::scope(|s| {
-        let resolving = resolve.then(|| {
+        // Nothing stored can match a listed unit: no toolchain is resolved.
+        let resolve_now = resolve && !resolve_after_listing;
+        let resolving = resolve_now.then(|| {
             s.spawn(|| {
                 let _e = tctx.enter();
                 let _s = vci_core::span!(
@@ -2454,7 +2457,7 @@ fn probe_project(
         // ([`start_native_boots`]), unless a plan before it started one that
         // way for nothing ([`unused_hint_flag`], asked on the same thread
         // only when the first flag is not set).
-        let natives = (resolve && !early && project.adapter.name() == "rails").then(|| {
+        let natives = (resolve_now && !early && project.adapter.name() == "rails").then(|| {
             s.spawn(|| {
                 let _e = tctx.enter();
                 let _s = vci_core::span!(
@@ -2480,7 +2483,13 @@ fn probe_project(
         timing(&format!("{}: list test files", project.name), t);
         // What the project's configuration leaves out (Rails: test files of
         // the runner `runner` does not select), as `vci run` prints it.
-        let warnings = project.adapter.warnings(&env);
+        // The pytest warnings run the environment probe; with nothing
+        // stored there is no toolchain to warn about.
+        let warnings = if resolve_after_listing {
+            Vec::new()
+        } else {
+            project.adapter.warnings(&env)
+        };
         let resolved = resolving.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
         let boot_hint = natives
             .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
@@ -2774,6 +2783,22 @@ fn plan_with(
         }
     }
     let repo_id = ctx.repo.repo_id().map_err(|e| format!("{e:#}"));
+    // Nothing stored and nothing being fetched: no unit can be skipped, so
+    // every unit runs whatever its toolchain is, and the toolchain probes
+    // (go, cargo, ruby, uv: seconds on a cold CI runner) are not needed.
+    // Listing still runs: a project whose listing fails runs everything
+    // with that reason. The verdict phase then reports every unit as having
+    // no attestation, where a failing probe used to make its project "run
+    // everything" with the probe's error.
+    let nothing_stored =
+        fetch.is_none() && matches!(store.status(), Ok(vci_store::StoreStatus::Absent { .. }));
+    let t_probe0 = std::time::Instant::now();
+    if nothing_stored {
+        timing(
+            "the store holds no attestation: toolchain probes skipped",
+            t_probe0,
+        );
+    }
     let probed: Vec<Probed> = std::thread::scope(|s| {
         let handles: Vec<_> = ctx
             .projects
@@ -2793,7 +2818,17 @@ fn plan_with(
                             boot_hint: false,
                         };
                     }
-                    probe_project(ctx, store, i, p, &start.child, resolve, repo_id, early)
+                    probe_project(
+                        ctx,
+                        store,
+                        i,
+                        p,
+                        &start.child,
+                        resolve,
+                        repo_id,
+                        early,
+                        nothing_stored,
+                    )
                 })
             })
             .collect();
@@ -2975,6 +3010,59 @@ fn plan_with(
             |(pi, (project, resolved))| match (&res.projects[pi].run_all, trusted, resolved) {
                 (Some(r), _, _) => Err(r.clone()),
                 (None, false, _) => Err("no trusted signers".to_owned()),
+                (None, true, None) if nothing_stored => (|| -> Result<Resolved, String> {
+                    // Nothing stored: no candidate is compared, so the
+                    // toolchain is not needed; repo id and TTL still are.
+                    Ok(Resolved {
+                        repo_id: repo_id.clone()?,
+                        versions: Default::default(),
+                        max_ttl: project
+                            .policy
+                            .max_ttl_secs()
+                            .map_err(|e| format!("{e:#}"))?,
+                        python_externals: None,
+                        go_modules: None,
+                        cargo_lock: None,
+                        rails_gems: None,
+                        declared: None,
+                    })
+                })()
+                .map(|r| Verifier {
+                    ctx: &ctx,
+                    store,
+                    head_tree: head_tree.clone(),
+                    project,
+                    allowed: allowed.as_ref().unwrap_or(&no_ssh_signers),
+                    keyless: keyless.as_ref(),
+                    now,
+                    max_ttl: r.max_ttl,
+                    repo_id: r.repo_id,
+                    versions: r.versions,
+                    child: res.projects[pi].child_env.clone().unwrap_or_default(),
+                    no_skip_ref: res.projects[pi].no_skip_ref.clone(),
+                    python_externals: r.python_externals,
+                    go_modules: r.go_modules,
+                    cargo_lock: r.cargo_lock,
+                    rails_gems: r.rails_gems,
+                    declared: r.declared,
+                    natives: std::sync::OnceLock::new(),
+                    manifests: ManifestLoader::default(),
+                    objects: &objects,
+                    hdr_checks: Mutex::default(),
+                    checkout: &checkout,
+                    ignored: &ignored,
+                    globals: Mutex::default(),
+                    collisions: Mutex::default(),
+                    base_checks: Mutex::default(),
+                    group_cases: Mutex::default(),
+                    outcomes: Mutex::default(),
+                    shapes_seen: Mutex::default(),
+                    globals_by_unit: Mutex::default(),
+                    inputs_seen: Mutex::default(),
+                    recheck,
+                    timers: Timers::default(),
+                })
+                .map_err(|e| format!("{e:#}")),
                 (None, true, None) => Err("internal: the project was not resolved".to_owned()),
                 (None, true, Some(r)) => r.map(|r| Verifier {
                     ctx: &ctx,

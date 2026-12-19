@@ -1029,6 +1029,12 @@ impl RailsAdapter {
         script: &str,
         rails_app: bool,
     ) -> Result<Probe, AdapterError> {
+        let _s = vci_core::span!(
+            info,
+            "vci.adapter.tool",
+            tool = "ruby probe",
+            boot = script == BOOT_SCRIPT
+        );
         let collector = self.collector_file()?;
         let dirs = RunDirs::new()?;
         let mut cmd = self.ruby_cmd(env, "probe", &dirs, &collector);
@@ -2573,6 +2579,7 @@ impl RailsAdapter {
         let mut cmd = self.ruby_cmd_for(env, "plain", &dirs, &collector, RailsRunner::Rspec);
         script_args(&mut cmd, &dirs, "vci-rspec-list.rb", RSPEC_LIST_SCRIPT);
         cmd.args(RSPEC_ARGS);
+        let _s = vci_core::span!(info, "vci.adapter.tool", tool = "ruby rspec list");
         let out = cmd.output().map_err(|e| self.not_installed(e))?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let fail = |detail: String| AdapterError::Command {

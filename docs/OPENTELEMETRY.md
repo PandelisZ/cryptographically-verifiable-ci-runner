@@ -87,7 +87,7 @@ allocation), and use the `vci` tracing target at two levels:
   `resolve_toolchain` and `native_hint`, one thread each, attribute
   `project`; `hydrate_*`, `preload_objects`, `load_objects`,
   `passing_memos`), `vci.run.*`,
-  `vci.adapter.*` (listing, `list_native`, `cargo_warm` (the first cargo of a
+  `vci.adapter.tool` (one per toolchain process vci starts: `go`, `cargo`, `rustc`, the ruby probe and RSpec listing, the uv probe; attribute `tool`), `vci.adapter.*` (listing, `list_native`, `cargo_warm` (the first cargo of a
   project: a rustup toolchain install shows here), tool versions, running a file), `vci.git.spawn`
   (one per `git` process, attribute `subcommand`), `vci.git_meta` (`op`:
   `push`, `fetch`, `serialize_checked`, `serialize.git_meta_lib`,

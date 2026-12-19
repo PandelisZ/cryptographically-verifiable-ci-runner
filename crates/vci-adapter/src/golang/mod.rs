@@ -338,6 +338,17 @@ impl GoAdapter {
     }
 
     fn output(&self, cmd: &mut Command) -> Result<std::process::Output, AdapterError> {
+        let _s = vci_core::span!(
+            info,
+            "vci.adapter.tool",
+            tool = "go",
+            args = cmd
+                .get_args()
+                .take(3)
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
         let out = cmd.output().map_err(|e| self.not_installed(e))?;
         if !out.status.success() {
             return Err(AdapterError::Command {
