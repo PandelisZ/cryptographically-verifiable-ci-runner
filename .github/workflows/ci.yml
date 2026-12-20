@@ -304,14 +304,28 @@ jobs:
     env:
       VCI_TEST_POSTGRES_URL: postgres://postgres:vci@postgres:5432/postgres?sslmode=disable
       VCI_TEST_POSTGRES: require
+      CARGO_HOME: /github/home/.cargo
+      RUSTUP_HOME: /github/home/.rustup
     steps:
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /github/home/.rustup
+            /github/home/.cargo/bin
+            /github/home/.cargo/registry
+            /github/home/.cargo/git
+          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
       - name: Stock git and a Rust toolchain
         run: |
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates curl build-essential pkg-config libssl-dev zstd
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash git ca-certificates curl build-essential pkg-config libssl-dev zstd
           git --version
-          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          cargo --version
+          rustc --version
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
@@ -321,7 +335,9 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
-          cargo test --locked -p vci-store --features vci-store/conformance -p vci-git -p vci-store-sqlite -p vci-store-postgres
+          # cargo test runs one integration-test binary after another; the
+          # git crate alone has a dozen files whose walls add up.
+          scripts/ci-cargo-test.sh --locked -p vci-store --features vci-store/conformance -p vci-git -p vci-store-sqlite -p vci-store-postgres
 
   # The libSQL crate's tests, on their own job so they do not sit on the
   # critical path next to the git, SQLite and PostgreSQL tests. These tests
@@ -556,7 +572,9 @@ jobs:
       - name: Store selection and the stores end to end
         run: |
           for i in $(seq 30); do curl -sf "$VCI_TEST_LIBSQL_URL/health" >/dev/null && break; sleep 1; done
-          cargo test --locked -p vci-cli --test store_select --test store_backends
+          # cargo test runs store_backends then store_select; the files share
+          # no process state, so the two binaries run together.
+          scripts/ci-cargo-test.sh --locked -p vci-cli --test store_select --test store_backends
 
   # The credential half of the command-line store tests, on its own job so
   # the two halves of store-cli run side by side.
