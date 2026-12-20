@@ -9,7 +9,8 @@
 # vci (v2.12.0, below), as any other repository does: they never compile vci,
 # so they do not exercise this checkout's vci sources (the cargo test jobs
 # below do, and `otel-build` compiles the optional `otel` feature, which no
-# prebuilt binary has). To move them to a newer release, update the two
+# prebuilt binary has, then plans the demo suite with that binary). To move
+# them to a newer release, update the two
 # `PandelisZ/cryptographically-verifiable-ci-runner@<SHA>` pins (the release's
 # commit, the one `@v2` points to) and the VCI_RELEASE_* values of demo-oidc
 # together.
@@ -391,8 +392,12 @@ jobs:
         run: cargo test --locked -p vci-adapter -p vci-core --lib
 
   # Optional OpenTelemetry feature graph (docs/OPENTELEMETRY.md): default
-  # binaries stay slim; this job only proves `otel` compiles. It stays a
-  # source build: no prebuilt binary carries the `otel` feature.
+  # binaries stay slim; this job proves `otel` compiles and then plans the
+  # demo suite with that binary. It stays a source build: no prebuilt binary
+  # carries the `otel` feature. The smoke plan is a real skip-decision
+  # workload: the demo toolchains and dependencies are installed first, and
+  # the attestation store is fetched read-only from origin (this job never
+  # writes refs/meta/main).
   otel-build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -417,14 +422,52 @@ jobs:
       - name: Build vci-cli with OpenTelemetry
         run: cargo build --locked --release -p vci-cli --features otel
 
+      # Same demo toolchains as `.github/actions/demo-setup`, except Go is
+      # taken from demo/go-app/go.mod (the module's `go` line) so `go list`
+      # does not download a toolchain during the plan, and the default Rust
+      # stays stable (this job compiles vci) with 1.95.0 pre-installed above.
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.7"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: demo/go-app/go.mod
+          cache-dependency-path: demo/go-app/go.sum
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4.9" # same as demo/rails-app/.ruby-version
+          bundler-cache: true
+          working-directory: demo/rails-app
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4.9" # same as demo/rspec-app/.ruby-version
+          bundler-cache: true
+          working-directory: demo/rspec-app
+      - name: Set up demo project dependencies
+        run: |
+          (cd demo/pytest-app && uv sync --locked)
+          (cd demo/go-app && go mod download)
+          (cd demo/cargo-app && cargo fetch --locked)
+
+      # Populate the local git-meta store from origin's refs/meta/main.
+      # Read-only: fetch never pushes. Without a store the plan skips the
+      # toolchain probes and reports 0 skipped, which is not a real workload.
+      - name: Fetch attestations (read-only)
+        run: target/release/vci fetch --remote origin
+
       # Optional: keep vci's own span timings from this run. The otel feature
       # exports OTLP/gRPC only, so a throwaway OpenTelemetry Collector (its
-      # `file` exporter) catches one `vci plan` of this commit and the result
-      # is uploaded as the `vci-otel-traces` artifact (JSON lines, OTLP
-      # format). Never fails the job: it is a measurement, not a check.
+      # `file` exporter) catches one `vci plan` of this commit, after the
+      # setup above, and the result is uploaded as the `vci-otel-traces`
+      # artifact (JSON lines, OTLP format, plus the plan text). Never fails
+      # the job: it is a measurement, not a check.
       - name: Capture vci's spans of one plan with a collector
         id: otel
         continue-on-error: true
+        env:
+          VCI_PY_PLUGIN: ${{ github.workspace }}/py/pytest-plugin
+          VCI_JS_PLUGIN: ${{ github.workspace }}/js/vitest-plugin
+          VCI_RUBY_COLLECTOR: ${{ github.workspace }}/ruby/vci-collector
         run: |
           set -uo pipefail
           out="$RUNNER_TEMP/otel"
@@ -451,7 +494,8 @@ jobs:
           sleep 3
           # Plan only fails when vci cannot plan (the artifact is still kept).
           OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317 OTEL_SERVICE_NAME=vci-ci \
-            target/release/vci plan --base-ref HEAD^1 || echo "vci plan exited $?"
+            target/release/vci plan --base-ref HEAD^1 | tee "$out/vci-plan.txt" \
+            || echo "vci plan exited $?"
           sleep 2
           docker stop otelcol
           docker logs otelcol 2>&1 | tail -n 20
@@ -460,7 +504,9 @@ jobs:
         if: always()
         with:
           name: vci-otel-traces
-          path: ${{ runner.temp }}/otel/vci-traces.jsonl
+          path: |
+            ${{ runner.temp }}/otel/vci-traces.jsonl
+            ${{ runner.temp }}/otel/vci-plan.txt
           if-no-files-found: ignore
           retention-days: 14
 

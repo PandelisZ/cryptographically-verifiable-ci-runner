@@ -123,5 +123,11 @@ aimed at shared collectors, dashboards, and comparing runs across CI agents.
 
 - Crate: `crates/vci-telemetry` (feature `otel`).
 - CLI feature: `vci-cli/otel` enables `vci-telemetry/otel`.
-- CI builds default features; a separate job compiles `--features otel` to guard
-  the optional dependency graph.
+- CI builds default features; a separate job (`otel-build`) compiles
+  `--features otel` to guard the optional dependency graph. After that build
+  the job installs the demo toolchains (Ruby 3.4.9 and Bundler for the Rails
+  and RSpec apps, Go from `demo/go-app/go.mod` with the module cache, uv for
+  pytest, the cargo app's pinned 1.95.0), fetches attestations read-only from
+  `origin` (`vci fetch --remote origin`, no write to `refs/meta/main`), then
+  captures one `vci plan --base-ref HEAD^1` as the `vci-otel-traces` artifact
+  so the plan measures skip decisions with the probes actually running.
