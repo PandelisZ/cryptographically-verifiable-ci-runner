@@ -36,6 +36,37 @@ use vci_store::{
     Prefetch, StoreError, StoreStatus, StoredEnvelope, StoredManifest, StoredObject, WriteBatch,
     key,
 };
+use vci_store_libsql::testkit;
+use vci_store_libsql::{LibsqlStore, table_prefix};
+
+/// The server of this test, chosen on the test thread. Replica reads and
+/// some world hooks reopen a handle from a thread the test started, and
+/// that thread has no server of its own: a throwaway `sqld` belongs to
+/// the test thread that started it.
+fn this_server() -> &'static vci_store_libsql::testkit::Server {
+    testkit::server().expect("the server this suite was started with")
+}
+
+fn open_remote_on(url: &str, token: Option<&str>, ns: &str) -> vci_store_libsql::LibsqlStore {
+    vci_store_libsql::LibsqlStore::open(
+        &testkit::selection(LibsqlMode::Remote, Some(url), token, Some(ns), None),
+        &testkit::cx(),
+    )
+    .expect("open the remote store")
+}
+
+fn open_replica_on(
+    url: &str,
+    token: Option<&str>,
+    ns: &str,
+    path: &Path,
+) -> vci_store_libsql::LibsqlStore {
+    vci_store_libsql::LibsqlStore::open(
+        &testkit::selection(LibsqlMode::Replica, Some(url), token, Some(ns), Some(path)),
+        &testkit::cx(),
+    )
+    .expect("open the replica")
+}
 
 /// The statement that moves the objects `ids` of namespace `ns` back in
 /// time by `by` (`World::age_objects`, behind the store's back).
@@ -47,8 +78,6 @@ fn age_objects_sql(ns: &str, ids: &[&str], by: Duration) -> String {
         by.as_secs()
     )
 }
-use vci_store_libsql::testkit;
-use vci_store_libsql::{LibsqlStore, table_prefix};
 
 /// The token in the unreachable store's URL, which no message may show.
 const SECRET: &str = "s3cret-conformance-token";
@@ -264,8 +293,11 @@ mod remote {
         }
 
         fn world(&self) -> Box<dyn World> {
+            let server = this_server();
             Box::new(RemoteWorld {
                 ns: testkit::namespace(),
+                url: server.url.clone(),
+                token: server.token.clone(),
                 peers: Mutex::new(BTreeMap::new()),
             })
         }
@@ -273,14 +305,14 @@ mod remote {
 
     struct RemoteWorld {
         ns: String,
+        url: String,
+        token: Option<String>,
         peers: Mutex<BTreeMap<usize, Arc<LibsqlStore>>>,
     }
 
     impl RemoteWorld {
         fn handle(&self) -> Arc<LibsqlStore> {
-            Arc::new(
-                testkit::open_remote(&self.ns).expect("the server this suite was started with"),
-            )
+            Arc::new(open_remote_on(&self.url, self.token.as_deref(), &self.ns))
         }
 
         fn raw(&self, stmts: &[String]) -> bool {
@@ -357,11 +389,10 @@ mod remote {
         /// server does not serve: every request fails, and its batches
         /// fail when they finish.
         fn failing_batches(&self) -> Option<Arc<dyn AttestationStore>> {
-            let server = testkit::server().ok()?;
             let sel = testkit::selection(
                 LibsqlMode::Remote,
-                Some(&format!("{}/no-such-database", server.url)),
-                server.token.as_deref(),
+                Some(&format!("{}/no-such-database", self.url)),
+                self.token.as_deref(),
                 Some(&self.ns),
                 None,
             );
@@ -389,8 +420,11 @@ mod replica {
         }
 
         fn world(&self) -> Box<dyn World> {
+            let server = this_server();
             Box::new(ReplicaWorld {
                 ns: testkit::namespace(),
+                url: server.url.clone(),
+                token: server.token.clone(),
                 dir: tempfile::tempdir().expect("a temporary directory"),
                 peers: Mutex::new(BTreeMap::new()),
             })
@@ -399,6 +433,8 @@ mod replica {
 
     struct ReplicaWorld {
         ns: String,
+        url: String,
+        token: Option<String>,
         dir: tempfile::TempDir,
         peers: Mutex<BTreeMap<usize, Arc<Peer>>>,
     }
@@ -407,21 +443,27 @@ mod replica {
     /// fresh one (synced when it opens).
     struct Peer {
         ns: String,
+        url: String,
+        token: Option<String>,
         path: PathBuf,
         writer: LibsqlStore,
     }
 
     impl Peer {
-        fn new(ns: &str, path: PathBuf) -> Peer {
+        fn new(ns: &str, url: &str, token: Option<&str>, path: PathBuf) -> Peer {
             Peer {
-                writer: testkit::open_replica(ns, &path).expect("the server"),
+                writer: open_replica_on(url, token, ns, &path),
                 ns: ns.to_owned(),
+                url: url.to_owned(),
+                token: token.map(str::to_owned),
                 path,
             }
         }
 
         fn fresh(&self) -> LibsqlStore {
-            testkit::open_replica(&self.ns, &self.path).expect("the server")
+            // Reads run on threads the scenario started. Open against the
+            // URL chosen when the peer was made, not `server()` here.
+            open_replica_on(&self.url, self.token.as_deref(), &self.ns, &self.path)
         }
     }
 
@@ -543,7 +585,14 @@ mod replica {
             let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
             peers
                 .entry(i)
-                .or_insert_with(|| Arc::new(Peer::new(&self.ns, self.peer_path(i))))
+                .or_insert_with(|| {
+                    Arc::new(Peer::new(
+                        &self.ns,
+                        &self.url,
+                        self.token.as_deref(),
+                        self.peer_path(i),
+                    ))
+                })
                 .clone()
         }
 
@@ -552,18 +601,18 @@ mod replica {
                 .dir
                 .path()
                 .join(format!("replica-fresh-{}.libsql", testkit::namespace()));
-            Arc::new(Peer::new(&self.ns, path))
+            Arc::new(Peer::new(&self.ns, &self.url, self.token.as_deref(), path))
         }
 
         fn sync(&self, _from: usize, _to: &[usize]) {}
 
         fn backing_exists(&self, _i: usize) -> Option<bool> {
-            let probe = testkit::open_remote(&self.ns)?;
+            let probe = open_remote_on(&self.url, self.token.as_deref(), &self.ns);
             Some(matches!(probe.status(), Ok(StoreStatus::Ready { .. })))
         }
 
         fn inject_raw(&self, _i: usize, target: &str, k: &str, value: &[u8]) -> bool {
-            let setup = testkit::open_remote(&self.ns).expect("the server");
+            let setup = open_remote_on(&self.url, self.token.as_deref(), &self.ns);
             if !matches!(setup.status(), Ok(StoreStatus::Ready { .. })) {
                 let e = setup
                     .put_for_test("src/setup.test.ts", "1111111111111111", "00", None, b"{}")
@@ -576,10 +625,9 @@ mod replica {
         }
 
         fn age_objects(&self, _i: usize, ids: &[&str], by: Duration) -> bool {
-            testkit::open_remote(&self.ns).is_some_and(|s| {
-                s.__execute_for_test(&[age_objects_sql(&self.ns, ids, by)])
-                    .is_ok()
-            })
+            open_remote_on(&self.url, self.token.as_deref(), &self.ns)
+                .__execute_for_test(&[age_objects_sql(&self.ns, ids, by)])
+                .is_ok()
         }
     }
 

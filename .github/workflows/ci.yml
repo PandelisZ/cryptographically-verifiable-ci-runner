@@ -322,42 +322,34 @@ jobs:
           git config --global user.name vci
           cargo test --locked -p vci-store --features vci-store/conformance -p vci-git -p vci-store-sqlite -p vci-store-postgres
 
-  # The libSQL crate's tests, on their own job: one sqld serves every libSQL
-  # test and they run one at a time (about 160 s), so they would otherwise
-  # sit on the critical path next to the git, SQLite and PostgreSQL tests.
-  # Same stock-git container as store-stock-git, with the libsql-server
-  # service instead of PostgreSQL.
+  # The libSQL crate's tests, on their own job so they do not sit on the
+  # critical path next to the git, SQLite and PostgreSQL tests. These tests
+  # never invoke git, so the job uses the runner image (not the stock-git
+  # container of store-stock-git). Each test thread starts its own sqld
+  # 0.24.32: one shared server has one write lock, and parallel writers on
+  # it time out.
   store-stock-git-libsql:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    container: ubuntu:24.04
-    services:
-      libsql:
-        image: ghcr.io/tursodatabase/libsql-server:v0.24.32
     env:
-      VCI_TEST_LIBSQL_URL: http://libsql:8080
       VCI_TEST_LIBSQL: require
     steps:
-      - name: Stock git and a Rust toolchain
-        run: |
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates curl build-essential pkg-config libssl-dev zstd
-          git --version
-          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
           cache-on-failure: true
-      - name: libSQL store tests
+      - name: sqld 0.24.32
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git config --global user.email ci@vci.invalid
-          git config --global user.name vci
-          for i in $(seq 30); do curl -sf "$VCI_TEST_LIBSQL_URL/health" >/dev/null && break; sleep 1; done
-          # One sqld serves every libSQL test: run them one at a time, or a
-          # hundred concurrent writers queue on its one write lock and time out.
-          cargo test --locked -p vci-store-libsql -- --test-threads=1
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/libsql-server.tar.xz \
+            https://github.com/tursodatabase/libsql/releases/download/libsql-server-v0.24.32/libsql-server-x86_64-unknown-linux-gnu.tar.xz
+          echo "71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f  /tmp/libsql-server.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/libsql-server.tar.xz -C /tmp
+          sudo install -m 755 /tmp/libsql-server-x86_64-unknown-linux-gnu/sqld /usr/local/bin/sqld
+          sqld --version
+      - name: libSQL store tests
+        run: cargo test --locked -p vci-store-libsql
 
   # The store crates' rustdoc: vci-store is the contract a backend implements
   # (its rustdoc is authoritative), and every public item is documented.
@@ -551,8 +543,8 @@ jobs:
           cache-dependency-path: fixtures/go-abcd/go.sum
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
-      # store-stock-git-libsql runs in a container without Docker; here the
-      # tests start the libsql-server image themselves, with a JWT key.
+      # The tests start a sqld that checks tokens (from PATH, else the
+      # libsql-server image), with a JWT key.
       - name: libSQL tokens against a server that checks them
         run: |
           cargo test --locked -p vci-store-libsql --test libsql -- tokens_are_sent_and_never_shown a_token_command_supplies_the_token --nocapture

@@ -3,11 +3,11 @@
 //! integration tests and vci-cli's can use it without a self
 //! dev-dependency.
 //!
-//! [`server`] finds one once per test process:
+//! [`server`] finds one for the calling test:
 //!
 //! 1. `VCI_TEST_LIBSQL_URL` (and `VCI_TEST_LIBSQL_TOKEN`), when set: any
 //!    server where the token may create tables (CI's service container, a
-//!    Turso database).
+//!    Turso database). One such server serves the whole test process.
 //! 2. Otherwise a throwaway `sqld` on a free port of 127.0.0.1 (retried up
 //!    to five times): `sqld` on `PATH` (Homebrew's `libsql` formula, or the
 //!    release binaries), else `turso dev`, else the Docker image
@@ -15,10 +15,13 @@
 //!    watcher process holds the read end of a pipe that only this process
 //!    writes: when this process exits for any reason the pipe closes, and
 //!    the watcher stops the server and deletes its directory.
+//!    Each test thread starts a server of its own, so the tests of one
+//!    process can run in parallel: `sqld` 0.24 has one write lock, and
+//!    concurrent writers on one server queue on it and time out.
 //! 3. Otherwise the test is skipped with a message, or, under
 //!    `VCI_TEST_LIBSQL=require`, it panics.
 //!
-//! Tests share the server and keep apart by namespace
+//! Tests that share a server keep apart by namespace
 //! ([`namespace`]): each namespace has tables of its own.
 
 use std::io::{Read as _, Write as _};
@@ -54,7 +57,12 @@ const PORT_ATTEMPTS: usize = 5;
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static SERVER: OnceLock<Result<Server, String>> = OnceLock::new();
 
-/// The server this process uses.
+thread_local! {
+    static THREAD_SERVER: OnceLock<Result<&'static Server, &'static str>> =
+        const { OnceLock::new() };
+}
+
+/// A libSQL server a test talks to.
 pub struct Server {
     /// Its URL (`http://127.0.0.1:<port>` for a throwaway one).
     pub url: String,
@@ -104,17 +112,44 @@ impl Drop for Process {
     }
 }
 
-/// The server of this test process, or why there is none.
-pub fn server() -> Result<&'static Server, &'static str> {
-    SERVER
-        .get_or_init(find_server)
-        .as_ref()
-        .map_err(String::as_str)
+/// Whether `VCI_TEST_LIBSQL_URL` names a server this process should use.
+fn shared_url() -> bool {
+    std::env::var(URL_VAR)
+        .ok()
+        .is_some_and(|u| !u.trim().is_empty())
 }
 
-/// Whether a server is available to this test process (starting the
-/// throwaway one if it is the one). Panics under `VCI_TEST_LIBSQL=require`
-/// when there is none.
+fn leak_server(server: Server) -> &'static Server {
+    Box::leak(Box::new(server))
+}
+
+fn leak_err(why: String) -> &'static str {
+    Box::leak(why.into_boxed_str())
+}
+
+/// The server of this test, or why there is none.
+///
+/// A URL in the environment is shared by the process. A throwaway server is
+/// started once per test thread, so parallel tests do not share `sqld`'s
+/// write lock. The value lives until the process exits.
+pub fn server() -> Result<&'static Server, &'static str> {
+    if shared_url() {
+        return SERVER
+            .get_or_init(find_server)
+            .as_ref()
+            .map_err(String::as_str);
+    }
+    THREAD_SERVER.with(|slot| {
+        *slot.get_or_init(|| match find_server() {
+            Ok(server) => Ok(leak_server(server)),
+            Err(why) => Err(leak_err(why)),
+        })
+    })
+}
+
+/// Whether a server is available to this test (starting the throwaway one
+/// if it is the one). Panics under `VCI_TEST_LIBSQL=require` when there is
+/// none.
 pub fn available() -> bool {
     match server() {
         Ok(_) => true,
@@ -562,9 +597,9 @@ pub fn selection(
         value: p.display().to_string(),
         source: env("VCI_STORE_REPLICA"),
     });
-    // The connect timeout also bounds the server's first answer: a test
-    // server shared by a hundred concurrent tests on a loaded machine can
-    // take longer than the default 5 s. Tests of the bound set their own.
+    // The connect timeout also bounds the server's first answer: a shared
+    // test server on a loaded machine can take longer than the default 5 s.
+    // Tests of the bound set their own.
     s.connect_timeout = Sourced {
         value: Duration::from_secs(30),
         source: env("VCI_STORE_CONNECT_TIMEOUT_SECS"),
@@ -572,7 +607,7 @@ pub fn selection(
     s
 }
 
-/// A remote store on this process's server in namespace `ns`.
+/// A remote store on this test thread's server in namespace `ns`.
 pub fn open_remote(ns: &str) -> Option<LibsqlStore> {
     let s = server().ok()?;
     Some(
@@ -590,7 +625,7 @@ pub fn open_remote(ns: &str) -> Option<LibsqlStore> {
     )
 }
 
-/// A replica at `path` of namespace `ns` on this process's server.
+/// A replica at `path` of namespace `ns` on this test thread's server.
 pub fn open_replica(ns: &str, path: &Path) -> Option<LibsqlStore> {
     let s = server().ok()?;
     Some(
