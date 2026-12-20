@@ -359,6 +359,7 @@ impl PytestAdapter {
         let script = utf8_tmp(&tmp)?.join("vci_probe.py");
         std::fs::write(&script, PROBE_SCRIPT)?;
         let mut cmd = self.probe_cmd(env, &script);
+        let _s = vci_core::span!(info, "vci.adapter.tool", tool = "uv run python (probe)");
         let out = cmd.output().map_err(|e| self.not_installed(e))?;
         if !out.status.success() {
             return Err(AdapterError::Command {
