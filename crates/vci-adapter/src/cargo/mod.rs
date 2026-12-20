@@ -1334,18 +1334,27 @@ impl CargoAdapter {
             }
         };
         let cargo_v = kv(&cargo_text);
-        // `rustc -vV` and the plain `rustc --print cfg` do not depend on each
-        // other: run together.
-        let (rustc_out, plain) = std::thread::scope(|sc| {
+        // `rustc -vV`, the plain `rustc --print cfg`, and `rustc --print
+        // sysroot` do not depend on each other: run together.
+        let (rustc_out, plain, sysroot_out) = std::thread::scope(|sc| {
             let vv = sc.spawn(|| {
                 let mut c = self.cmd(&rustc, env);
                 c.arg("-vV");
                 self.output(&mut c, "rustc")
                     .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             });
+            let sys = sc.spawn(|| {
+                let mut c = self.cmd(&rustc, env);
+                c.args(["--print", "sysroot"]);
+                self.output(&mut c, "rustc")
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            });
             let plain = print_cfg(&[]);
             let vv = vv.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
-            Ok::<_, AdapterError>((vv, plain?))
+            let sysroot_out = sys
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+            Ok::<_, AdapterError>((vv, plain?, sysroot_out))
         })?;
         let rustc_v = kv(&rustc_out);
         let runner = rustc_id(&rustc_out);
@@ -1380,11 +1389,7 @@ impl CargoAdapter {
             print_cfg(&flags)?
         };
         let rustflags = flags;
-        let mut c = self.cmd(&rustc, env);
-        c.args(["--print", "sysroot"]);
-        let sysroot = canonical(Utf8Path::new(
-            String::from_utf8_lossy(&self.output(&mut c, "rustc")?.stdout).trim(),
-        ));
+        let sysroot = canonical(Utf8Path::new(sysroot_out.trim()));
         let problems = self.config_problems(env);
         if !problems.is_empty() {
             return Err(AdapterError::NotFound(problems.join("; ")));

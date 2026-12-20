@@ -2412,6 +2412,7 @@ fn probe_project(
     repo_id: &Result<String, String>,
     early: bool,
     resolve_after_listing: bool,
+    listed: &std::sync::mpsc::Sender<(usize, Result<Vec<TestFile>, String>)>,
 ) -> Probed {
     let _s = vci_core::span!(
         info,
@@ -2481,6 +2482,9 @@ fn probe_project(
             .and_then(|l| project.test_files(idx, l))
             .map_err(|e| format!("listing test files failed: {e:#}"));
         timing(&format!("{}: list test files", project.name), t);
+        // The plan reads the stored values once every project has listed,
+        // while the resolves still running finish.
+        let _ = listed.send((idx, files.clone()));
         // What the project's configuration leaves out (Rails: test files of
         // the runner `runner` does not select), as `vci run` prints it.
         // The pytest warnings run the environment probe; with nothing
@@ -2803,7 +2807,13 @@ fn plan_with(
             t_probe0,
         );
     }
+    let mut files: Vec<TestFile> = Vec::new();
+    // Set when the stored values were fetched beside the resolves.
+    let mut hydrated = false;
+    let mut hydrate_warning: Option<String> = None;
+    let mut fetch_joined = false;
     let probed: Vec<Probed> = std::thread::scope(|s| {
+        let (listed_tx, listed_rx) = std::sync::mpsc::channel();
         let handles: Vec<_> = ctx
             .projects
             .iter()
@@ -2813,8 +2823,10 @@ fn plan_with(
                 let resolve = start.run_all.is_none() && trusted;
                 let (ctx, repo_id) = (&ctx, &repo_id);
                 let (early, skip) = (opts.early, not_early[i]);
+                let listed_tx = listed_tx.clone();
                 s.spawn(move || {
                     if skip {
+                        let _ = listed_tx.send((i, Ok(Vec::new())));
                         return Probed {
                             files: Ok(Vec::new()),
                             warnings: Vec::new(),
@@ -2832,16 +2844,70 @@ fn plan_with(
                         repo_id,
                         early,
                         nothing_stored,
+                        &listed_tx,
                     )
                 })
             })
             .collect();
+        drop(listed_tx);
+        // Every listing is in before any resolve has to finish: the stored
+        // values a verdict reads can be fetched while the resolves run.
+        // A probe that panics drops its sender without sending; the join
+        // below then resumes that panic, and nothing is fetched from a
+        // partial listing.
+        let mut listed: Vec<Option<Result<Vec<TestFile>, String>>> =
+            (0..ctx.projects.len()).map(|_| None).collect();
+        for _ in 0..ctx.projects.len() {
+            match listed_rx.recv() {
+                Ok((i, got)) => listed[i] = Some(got),
+                Err(_) => break,
+            }
+        }
+        if listed.iter().all(Option::is_some) {
+            for ((p, start), got) in ctx.projects.iter().zip(&starts).zip(listed) {
+                let mut run_all = start.run_all.clone();
+                match got.expect("every listing arrived") {
+                    Ok(f) => files.extend(f),
+                    Err(e) => run_all = Some(e),
+                }
+                res.projects.push(ProjectPlan {
+                    name: p.name.clone(),
+                    path: p.rel.clone(),
+                    adapter: p.adapter.name().to_owned(),
+                    run_all,
+                    no_skip_ref: start.no_skip_ref.clone(),
+                    on_no_skip_ref: start.on_no_skip_ref,
+                    no_skip_refs_except: p.policy.no_skip_refs_except.clone(),
+                    attest_on_any_ref: p.policy.attest_on_any_ref.clone(),
+                    dir: p.dir.clone(),
+                    child_env: Some(start.child.clone()),
+                    adapter_options: p.adapter_options.clone(),
+                });
+            }
+            mark_cross_project_ambiguity(&mut files);
+            if let Some(id) = &opts.only {
+                files.retain(|f| f.test_id.as_str() == id);
+            }
+            // 3. Stored candidates from the store (git-meta: the local store,
+            // which `vci fetch`, or `--fetch`, materializes the remote's
+            // into). The fetch is told what this plan reads and joined
+            // before the values are fetched; both overlap the resolves.
+            tell_ahead(fetch, store, &ctx.repo, &files, res);
+            join_fetch(fetch, res);
+            fetch_joined = true;
+            if !res.projects.iter().all(|p| p.run_all.is_some()) {
+                // The main thread fetches the values while the probe
+                // threads finish resolving.
+                hydrate_warning = hydrate_plan_values(store, &ctx.repo, &files, res);
+                hydrated = true;
+            }
+        }
         handles
             .into_iter()
             .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
             .collect()
     });
-    let mut files: Vec<TestFile> = Vec::new();
+    let assembled = res.projects.len() == ctx.projects.len();
     let mut resolved: Vec<Option<Result<Resolved, String>>> = Vec::new();
     let mut boot_hint: Vec<bool> = Vec::new();
     for ((p, start), probed) in ctx.projects.iter().zip(starts).zip(probed) {
@@ -2850,7 +2916,11 @@ fn plan_with(
         }
         let mut run_all = start.run_all;
         match probed.files {
-            Ok(f) => files.extend(f),
+            Ok(f) => {
+                if !assembled {
+                    files.extend(f);
+                }
+            }
             Err(e) => run_all = Some(e),
         }
         for w in probed.warnings {
@@ -2864,31 +2934,29 @@ fn plan_with(
         }
         resolved.push(probed.resolved);
         boot_hint.push(probed.boot_hint);
-        res.projects.push(ProjectPlan {
-            name: p.name.clone(),
-            path: p.rel.clone(),
-            adapter: p.adapter.name().to_owned(),
-            run_all,
-            no_skip_ref: start.no_skip_ref,
-            on_no_skip_ref: start.on_no_skip_ref,
-            no_skip_refs_except: p.policy.no_skip_refs_except.clone(),
-            attest_on_any_ref: p.policy.attest_on_any_ref.clone(),
-            dir: p.dir.clone(),
-            child_env: Some(start.child),
-            adapter_options: p.adapter_options.clone(),
-        });
+        if !assembled {
+            res.projects.push(ProjectPlan {
+                name: p.name.clone(),
+                path: p.rel.clone(),
+                adapter: p.adapter.name().to_owned(),
+                run_all,
+                no_skip_ref: start.no_skip_ref,
+                on_no_skip_ref: start.on_no_skip_ref,
+                no_skip_refs_except: p.policy.no_skip_refs_except.clone(),
+                attest_on_any_ref: p.policy.attest_on_any_ref.clone(),
+                dir: p.dir.clone(),
+                child_env: Some(start.child),
+                adapter_options: p.adapter_options.clone(),
+            });
+        }
     }
-    mark_cross_project_ambiguity(&mut files);
-    if let Some(id) = &opts.only {
-        files.retain(|f| f.test_id.as_str() == id);
+    if !assembled {
+        mark_cross_project_ambiguity(&mut files);
+        if let Some(id) = &opts.only {
+            files.retain(|f| f.test_id.as_str() == id);
+        }
     }
 
-    // 3. Stored candidates from the store (git-meta: the local store, which
-    // `vci fetch`, or `--fetch` above, materializes the remote's into),
-    // looked up per unit, then per project: toolchain, repo identity, and
-    // the checks.
-    tell_ahead(fetch, store, &ctx.repo, &files, res);
-    join_fetch(fetch, res);
     let mut by_id: BTreeMap<String, Vec<StoredEnvelope>> = BTreeMap::new();
     // The candidates read only for the units the first pass cannot skip
     // (`hydrate_more`), by unit.
@@ -2896,11 +2964,22 @@ fn plan_with(
     // The format-3 objects the candidates name, loaded once per plan.
     let objects = ObjectLoader::default();
     let load_timers = Timers::default();
+    if !fetch_joined {
+        tell_ahead(fetch, store, &ctx.repo, &files, res);
+        join_fetch(fetch, res);
+    }
     if !res.projects.iter().all(|p| p.run_all.is_some()) {
         // A fetch downloads keys, not values: fetch the values this plan
         // reads (the candidates of the units it verifies, then the input
         // manifests they reference) in one batch each.
-        hydrate_for_plan(store, &ctx.repo, &files, res);
+        if hydrated {
+            if let Some(w) = hydrate_warning {
+                eprintln!("vci: warning: {w}");
+                res.warnings.push(w);
+            }
+        } else {
+            hydrate_for_plan(store, &ctx.repo, &files, res);
+        }
         let t_lookup = std::time::Instant::now();
         let looked_up = (|| -> Result<BTreeMap<String, Vec<StoredEnvelope>>, StoreError> {
             if let StoreStatus::Absent { advice } = store.status()? {
@@ -3283,6 +3362,21 @@ fn hydrate_for_plan(
     files: &[TestFile],
     res: &mut PlanResult,
 ) {
+    if let Some(w) = hydrate_plan_values(store, repo, files, res) {
+        eprintln!("vci: warning: {w}");
+        res.warnings.push(w);
+    }
+}
+
+/// Fetch the stored values the plan reads. The warning is returned rather
+/// than printed, so a fetch that ran beside the toolchain resolves can
+/// print it after the probes' own warnings.
+fn hydrate_plan_values(
+    store: &dyn AttestationStore,
+    repo: &Repo,
+    files: &[TestFile],
+    res: &PlanResult,
+) -> Option<String> {
     let _s = vci_core::span!(info, "vci.plan.hydrate_for_plan", files = files.len());
     let t = std::time::Instant::now();
     let ids = verified_ids(files, res);
@@ -3301,11 +3395,8 @@ fn hydrate_for_plan(
             "could not fetch the stored attestation values this plan reads: {e:#}; units whose values were not fetched run"
         )),
     };
-    if let Some(w) = warning {
-        eprintln!("vci: warning: {w}");
-        res.warnings.push(w);
-    }
     timing("fetch the stored values the plan reads", t);
+    warning
 }
 
 /// The units whose candidates the plan reads: those of every project that
