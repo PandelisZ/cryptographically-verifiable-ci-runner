@@ -304,9 +304,10 @@ jobs:
     env:
       VCI_TEST_POSTGRES_URL: postgres://postgres:vci@postgres:5432/postgres?sslmode=disable
       VCI_TEST_POSTGRES: require
-      CARGO_HOME: /github/home/.cargo
-      RUSTUP_HOME: /github/home/.rustup
     steps:
+      # HOME in this container is /github/home. Leave CARGO_HOME and
+      # RUSTUP_HOME unset: rust-cache hashes those variables, and setting
+      # them misses the cache main already saved for this job.
       - uses: actions/cache@v4
         with:
           path: |
@@ -320,12 +321,12 @@ jobs:
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash git ca-certificates curl build-essential pkg-config libssl-dev zstd
           git --version
-          if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
+          if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
             curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           fi
           # GITHUB_PATH applies to later steps only; this step still needs cargo.
-          export PATH="$CARGO_HOME/bin:$PATH"
-          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           cargo --version
           rustc --version
       - uses: actions/checkout@v4

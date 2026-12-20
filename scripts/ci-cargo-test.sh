@@ -50,8 +50,24 @@ mapfile -t bins < <(
   # Only test artifacts: cargo test also builds the package binary, which
   # integration tests invoke, and that binary is not a test harness.
   # profile.test is the harness; target.test is true for bins too.
+  # Long files start first so the job wall is the longest file, not the
+  # sum of whatever happened to be queued ahead of it.
   grep '"reason":"compiler-artifact"' "$json" | grep '"overflow_checks":true,"test":true' \
-    | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++'
+    | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' \
+    | awk '{
+        name=$0
+        sub(/.*\//, "", name)
+        pri=9
+        if (name ~ /^store_lazy/) pri=0
+        else if (name ~ /^store_drop_cost/) pri=1
+        else if (name ~ /^conformance/) pri=2
+        else if (name ~ /^sqlite/) pri=3
+        else if (name ~ /^store_rewrite/) pri=4
+        else if (name ~ /^store_robustness/) pri=5
+        else if (name ~ /^store_ref_damage/) pri=6
+        else if (name ~ /^store_backends/) pri=0
+        print pri "\t" $0
+      }' | sort -n -k1,1 | cut -f2-
 )
 
 # cargo test sets CARGO_BIN_EXE_<name> for each package binary; running the
