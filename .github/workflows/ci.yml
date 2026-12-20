@@ -422,16 +422,23 @@ jobs:
       - name: Build vci-cli with OpenTelemetry
         run: cargo build --locked --release -p vci-cli --features otel
 
-      # Same demo toolchains as `.github/actions/demo-setup`, except Go is
-      # taken from demo/go-app/go.mod (the module's `go` line) so `go list`
-      # does not download a toolchain during the plan, and the default Rust
-      # stays stable (this job compiles vci) with 1.95.0 pre-installed above.
+      # Same demo toolchains as `.github/actions/demo-setup`. Go is the pin
+      # that action installs (not go.mod's `go` line: demo-main attests with
+      # demo-setup's Go, and a different version fails the toolchain check).
+      # The default Rust stays stable (this job compiles vci) with 1.95.0
+      # pre-installed above.
       - uses: astral-sh/setup-uv@v6
         with:
           version: "0.11.7"
+      - name: Read the demo Go version from demo-setup
+        id: demo-go
+        run: |
+          ver=$(sed -n 's/^[[:space:]]*go-version:[[:space:]]*"\(.*\)"/\1/p' .github/actions/demo-setup/action.yml)
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@v5
         with:
-          go-version-file: demo/go-app/go.mod
+          go-version: ${{ steps.demo-go.outputs.version }}
           cache-dependency-path: demo/go-app/go.sum
       - uses: ruby/setup-ruby@v1
         with:
