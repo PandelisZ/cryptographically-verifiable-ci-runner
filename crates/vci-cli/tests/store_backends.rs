@@ -1466,10 +1466,12 @@ fn unreachable_libsql_fails_open_and_keeps_its_tokens() {
 
 /// A libSQL server that accepts and never answers (a frozen server, a
 /// stuck proxy) over plain HTTP, used remotely and through a replica: with
-/// the default timeouts the plan exits 0 within the connect timeout (5 s)
-/// and runs everything, `vci run` runs the tests and refuses to store, and
-/// store info, fetch, push and prune (whose requests may take ten
-/// minutes) exit 2 within the connect timeout; no output shows a token.
+/// the default connect timeout the plan exits 0 within that timeout (5 s)
+/// and runs everything. The rest of the commands use a 1 s connect
+/// timeout, as the matching PostgreSQL test does: `vci run` runs the tests
+/// and refuses to store, and store info, fetch, push and prune (whose
+/// requests may take ten minutes) exit 2 within the connect timeout; no
+/// output shows a token.
 #[test]
 fn a_libsql_server_that_never_answers_fails_open_in_time() {
     const TOKEN: &str = "s3cretSilentTok";
@@ -1488,12 +1490,15 @@ fn a_libsql_server_that_never_answers_fails_open_in_time() {
             env.push(("VCI_STORE_SYNC", "replica"));
         }
         let mut outs = Vec::new();
+        // The default connect timeout (5 s).
         let t = Instant::now();
         let (plan, out) = w.plan(&env);
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
         assert_eq!(plan.run, set(UNITS), "{plan:?}");
         assert!(stderr(&out).contains("libsql"), "{}", text(&out));
         outs.push(out);
+        // The rest with a 1 s timeout, to keep the test short.
+        env.push(("VCI_STORE_CONNECT_TIMEOUT_SECS", "1"));
         let t = Instant::now();
         let out = w.vci(&["run", "--key", &key], &env);
         assert_eq!(out.status.code(), Some(0), "{}", text(&out));
