@@ -7122,9 +7122,12 @@ impl<'a> AttestStore<'a> {
     /// on the `project` target (18 s a push on vex, with thousands). The
     /// result is the same tree when the local ref holds what the store
     /// held at the last serialization, which git-meta's incremental mode
-    /// assumes too. Returns how many entries were written, or `None` when
-    /// git-meta must serialize (no local metadata commit or marker yet,
-    /// prune rules, a set or list value, a value not fetched, a row gone
+    /// assumes too. With no local metadata commit yet, every row is
+    /// written onto an empty tree: the same commit git-meta's first
+    /// serialization builds, as one pack rather than a loose object per
+    /// entry. Returns how many entries were written, or `None` when
+    /// git-meta must serialize (a local commit with no marker yet, prune
+    /// rules, a set or list value, a value not fetched, a row gone
     /// without a deletion record; or `VCI_SERIALIZE=git-meta`).
     fn serialize_changed(
         &self,
@@ -7134,13 +7137,8 @@ impl<'a> AttestStore<'a> {
         if std::env::var_os("VCI_SERIALIZE").is_some_and(|v| v == "git-meta") {
             return Ok(None);
         }
-        let Some(prev) = self.read_ref(local_ref)? else {
-            return Ok(None);
-        };
+        let prev = self.read_ref(local_ref)?;
         let store = session.store();
-        let Some(since) = guarded("reading the store", || store.get_last_materialized())? else {
-            return Ok(None);
-        };
         if guarded("reading git-meta prune rules", || {
             git_meta_lib::prune::read_prune_rules(store)
         })?
@@ -7151,11 +7149,51 @@ impl<'a> AttestStore<'a> {
         // As git-meta does: the marker is the time before the store is
         // read, so a row stored meanwhile stays newer than it.
         let now = now_ms();
-        let modified = guarded("reading the store", || store.get_modified_since(since))?;
-        let keys: BTreeSet<(TargetType, String, String)> = modified
-            .into_iter()
-            .map(|m| (m.target_type, m.target_value, m.key))
-            .collect();
+        let keys: BTreeSet<(TargetType, String, String)> = if prev.is_some() {
+            let Some(since) = guarded("reading the store", || store.get_last_materialized())?
+            else {
+                return Ok(None);
+            };
+            let modified = guarded("reading the store", || store.get_modified_since(since))?;
+            modified
+                .into_iter()
+                .map(|m| (m.target_type, m.target_value, m.key))
+                .collect()
+        } else {
+            // No commit yet: the whole store, rows and deletion records.
+            let Some((db_path, db)) = self.db_rw()? else {
+                return Ok(None);
+            };
+            let mut keys = BTreeSet::new();
+            let mut stmt = db
+                .prepare("SELECT target_type, target_value, key FROM metadata")
+                .map_err(|e| sql_err(&db_path, e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| sql_err(&db_path, e))?;
+            for row in rows {
+                let (tt, tv, key) = row.map_err(|e| sql_err(&db_path, e))?;
+                let Ok(tt) = TargetType::from_str(&tt) else {
+                    return Ok(None);
+                };
+                keys.insert((tt, tv, key));
+            }
+            drop(stmt);
+            drop(db);
+            for t in guarded("reading the store", || store.get_all_tombstones())? {
+                keys.insert((t.target_type, t.target_value, t.key));
+            }
+            if keys.is_empty() {
+                return Ok(None);
+            }
+            keys
+        };
         let deleted: BTreeMap<(TargetType, String, String), Tombstone> =
             guarded("reading the store", || store.get_all_tombstones())?
                 .into_iter()
@@ -7248,7 +7286,7 @@ impl<'a> AttestStore<'a> {
         // loose object, tens of thousands for a run's 8,000 entries on
         // git-meta's deep paths, 10 s on vex's runners); gix when it fails.
         let t = std::time::Instant::now();
-        let imported = self.fast_import_commit(&prev, &by_oid, &by_bytes, &removed, n);
+        let imported = self.fast_import_commit(prev.as_deref(), &by_oid, &by_bytes, &removed, n);
         if vci_core::metrics::on() {
             vci_core::timing_line!(
                 "serialize: fast-import {}: {:.2}s",
@@ -7262,8 +7300,16 @@ impl<'a> AttestStore<'a> {
         }
         match imported {
             Ok(Some(commit)) => {
-                self.cas_ref(local_ref, Some(&commit), &prev, "vci: serialize")?;
-                if self.known_complete(&prev) {
+                self.cas_ref(
+                    local_ref,
+                    Some(&commit),
+                    prev.as_deref().unwrap_or(ABSENT_REF),
+                    "vci: serialize",
+                )?;
+                // A first commit is not marked complete: completeness is
+                // inherited from a previous commit this process checked,
+                // and a cache can lose trees of a commit that was pushed.
+                if prev.as_deref().is_some_and(|p| self.known_complete(p)) {
                     self.mark_complete(&commit);
                 }
                 Self::mark_serialized(store, now);
@@ -7275,6 +7321,11 @@ impl<'a> AttestStore<'a> {
             }
             Err(_) => {}
         }
+        // The gix fallback edits the previous tree. A first commit that
+        // fast-import could not write is left to git-meta.
+        let Some(prev) = prev else {
+            return Ok(None);
+        };
         // The new blobs and the trees on their paths, written through gix
         // (only the subtrees that change; 2,000 entries through a git
         // index took 5 s on a laptop).
@@ -7355,7 +7406,7 @@ impl<'a> AttestStore<'a> {
     /// fast-import failed (the caller writes through gix instead).
     fn fast_import_commit(
         &self,
-        prev: &str,
+        prev: Option<&str>,
         by_oid: &[(String, String)],
         by_bytes: &[(String, Vec<u8>)],
         removed: &[String],
@@ -7403,9 +7454,12 @@ impl<'a> AttestStore<'a> {
         );
         let _ = write!(
             input,
-            "commit {tmp_ref}\ncommitter {name} <{email}> {when} +0000\ndata {}\n{msg}\nfrom {prev}\n",
+            "commit {tmp_ref}\ncommitter {name} <{email}> {when} +0000\ndata {}\n{msg}\n",
             msg.len()
         );
+        if let Some(prev) = prev {
+            let _ = writeln!(input, "from {prev}");
+        }
         for path in removed {
             let _ = writeln!(input, "D {}", quote(path));
         }
@@ -7463,7 +7517,9 @@ impl<'a> AttestStore<'a> {
                 .run()
                 .and_then(|o| parse_oid(&o))
         };
-        if tree(&commit)? == tree(prev)? {
+        if let Some(prev) = prev
+            && tree(&commit)? == tree(prev)?
+        {
             return Ok(None);
         }
         Ok(Some(commit))
