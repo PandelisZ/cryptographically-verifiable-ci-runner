@@ -67,7 +67,9 @@ Built and in use (vci 2.8.0):
 - **The temporary-PostgreSQL test helper** (`vci_store_postgres::testkit`, section 14), the temporary libSQL server
   (`vci_store_libsql::testkit`, section 18) and the CI jobs that run all of the above (`store-stock-git`,
   `store-stock-git-libsql`, `store-docs`, `store-cli`, `store-cli-credential`, `store-pg-initdb` in
-  `.github/workflows/ci.yml`; the libSQL server is the `libsql-server` image as a service container).
+  `.github/workflows/ci.yml`; `store-cli` and `store-cli-credential` use the `libsql-server` image as a service
+  container, and `store-stock-git-libsql` installs the matching `sqld` binary so each test thread can start a server
+  of its own).
 
 Not built yet: `vci store init`, `vci store copy`, `vci init --store`, and the action inputs `store` and `store-url`
 (section 9). The questions still open are in section 21.
@@ -1821,6 +1823,7 @@ cargo test --locked -p vci-git --test conformance
 cargo test --locked -p vci-store-sqlite --test conformance
 VCI_TEST_POSTGRES=require cargo test --locked -p vci-store-postgres --test conformance   # a server from the testkit
 VCI_TEST_LIBSQL=require cargo test --locked -p vci-store-libsql --test conformance       # sqld, turso dev or Docker
+# With VCI_TEST_LIBSQL_URL set, one server serves the process: add -- --test-threads=1.
 ```
 
 The macro expands to one `#[test]` per scenario, so failures are named and run in parallel, each in its own world. A
@@ -4181,15 +4184,17 @@ plan's rows written.
 
 ### The temporary libSQL server for tests
 
-`vci_store_libsql::testkit` (`#[doc(hidden)]`, always compiled) finds a server once per test process:
-`VCI_TEST_LIBSQL_URL` (and `VCI_TEST_LIBSQL_TOKEN`) when set; else a throwaway `sqld` from `PATH` (Homebrew's `libsql`
-formula, the release binaries) on a free port of 127.0.0.1, else `turso dev`, else the Docker image
-`ghcr.io/tursodatabase/libsql-server:v0.24.32` when Docker is running, each retried on up to five ports. A watcher
-process (`/bin/sh` in its own process group, ignoring INT and HUP, reading a pipe only the test process holds) stops
-the server and deletes its directory when the test process ends, however it ends. Without a server the tests that need
-one say `skipping: no libsql server: …`, or panic under `VCI_TEST_LIBSQL=require`. Tests keep apart by namespace
+`vci_store_libsql::testkit` (`#[doc(hidden)]`, always compiled) finds a server for the calling test:
+`VCI_TEST_LIBSQL_URL` (and `VCI_TEST_LIBSQL_TOKEN`) when set, shared by the test process; else a throwaway `sqld` from
+`PATH` (Homebrew's `libsql` formula, the release binaries) on a free port of 127.0.0.1, else `turso dev`, else the
+Docker image `ghcr.io/tursodatabase/libsql-server:v0.24.32` when Docker is running, each retried on up to five ports.
+A throwaway server is started once per test thread, so the tests of one process can run in parallel: `sqld` 0.24 has
+one write lock, and concurrent writers on one server queue on it and time out. A watcher process (`/bin/sh` in its own
+process group, ignoring INT and HUP, reading a pipe only the test process holds) stops the server and deletes its
+directory when the test process ends, however it ends. Without a server the tests that need one say `skipping: no
+libsql server: …`, or panic under `VCI_TEST_LIBSQL=require`. Tests that share a server keep apart by namespace
 (`testkit::namespace()`). `testkit::selection` sets a connect timeout of 30 s, since it also bounds the server's first
-answer and one test server serves a hundred concurrent tests (the tests of that bound set their own).
+answer (the tests of that bound set their own).
 `start_sqld(args)` and `start_docker_with_env(env)` start servers of their own (the token test starts one that checks
 JWTs), and `start_sqld_with_admin()` one with its admin API, whose database `set_config(admin, patch)` changes (the
 tests of a server that takes no more writes block its writes and set its size limit there).
