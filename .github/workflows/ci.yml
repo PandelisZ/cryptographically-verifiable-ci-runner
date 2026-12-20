@@ -323,6 +323,8 @@ jobs:
           if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
             curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           fi
+          # GITHUB_PATH applies to later steps only; this step still needs cargo.
+          export PATH="$CARGO_HOME/bin:$PATH"
           echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
           cargo --version
           rustc --version
