@@ -416,7 +416,8 @@ jobs:
   # carries the `otel` feature. The smoke plan is a real skip-decision
   # workload: the demo toolchains and dependencies are installed while the
   # release build runs, and the attestation store is fetched read-only from
-  # origin (this job never writes refs/meta/main).
+  # origin (this job never writes refs/meta/main). The plan must succeed
+  # and skip every demo unit; a failed or partial skip fails the job.
   otel-build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -490,12 +491,12 @@ jobs:
       - name: Fetch attestations (read-only)
         run: target/release/vci fetch --remote origin
 
-      # Optional: keep vci's own span timings from this run. The otel feature
-      # exports OTLP/gRPC only, so a throwaway OpenTelemetry Collector (its
-      # `file` exporter) catches one `vci plan` of this commit, after the
-      # setup above, and the result is uploaded as the `vci-otel-traces`
-      # artifact (JSON lines, OTLP format, plus the plan text). Never fails
-      # the job: it is a measurement, not a check.
+      # Keep vci's own span timings from this run. The otel feature exports
+      # OTLP/gRPC only, so a throwaway OpenTelemetry Collector (its `file`
+      # exporter) catches one `vci plan` of this commit, after the setup
+      # above, and the result is uploaded as the `vci-otel-traces` artifact
+      # (JSON lines, OTLP format, plus the plan text). Collector setup is
+      # allowed to fail; the plan itself is a check (the next step).
       - name: Capture vci's spans of one plan with a collector
         id: otel
         continue-on-error: true
@@ -532,10 +533,11 @@ jobs:
             fi
             sleep 0.2
           done
-          # Plan only fails when vci cannot plan (the artifact is still kept).
+          # Record the plan's exit status for the check below. The artifact
+          # upload still runs when this step or the check fails.
           OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317 OTEL_SERVICE_NAME=vci-ci \
-            target/release/vci plan --base-ref HEAD^1 | tee "$out/vci-plan.txt" \
-            || echo "vci plan exited $?"
+            target/release/vci plan --base-ref HEAD^1 | tee "$out/vci-plan.txt"
+          echo "${PIPESTATUS[0]}" > "$out/vci-plan.status"
           for i in $(seq 20); do
             if [ -s "$out/vci-traces.jsonl" ]; then
               break
@@ -551,6 +553,25 @@ jobs:
           done
           docker logs otelcol 2>&1 | tail -n 20
           ls -l "$out"
+      - name: Check the smoke plan skipped every demo unit
+        if: always()
+        env:
+          VCI_PY_PLUGIN: ${{ github.workspace }}/py/pytest-plugin
+          VCI_JS_PLUGIN: ${{ github.workspace }}/js/vitest-plugin
+          VCI_RUBY_COLLECTOR: ${{ github.workspace }}/ruby/vci-collector
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/otel"
+          mkdir -p "$out"
+          # If the collector step died before planning, plan here so the
+          # check still runs. A failed plan fails the job.
+          if [ ! -s "$out/vci-plan.txt" ] || [ ! -f "$out/vci-plan.status" ]; then
+            set +e
+            target/release/vci plan --base-ref HEAD^1 | tee "$out/vci-plan.txt"
+            echo "${PIPESTATUS[0]}" > "$out/vci-plan.status"
+            set -e
+          fi
+          scripts/ci-otel-plan-check.sh "$out/vci-plan.txt" "$out/vci-plan.status"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

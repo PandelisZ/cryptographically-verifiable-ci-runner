@@ -4796,6 +4796,12 @@ fn a_stalled_server_latches_a_handle_written_by_six_threads_with_its_reason() {
 /// too. 2.8.2 as first reviewed bounded only the time of writes that
 /// failed, so a Rails job's 800 units, each transaction committing just
 /// within the timeout behind other writers, could take minutes.
+///
+/// The wall-clock ceiling is the unbounded batch on this runner (40
+/// delayed transactions), not a fixed 7.5 s: a slower host stretches both
+/// the bound and the unbounded run, and a 7.738 s finish on an Azure
+/// westus2 runner failed a 7.500 s ceiling while the bound had still cut
+/// the batch.
 #[test]
 fn a_process_writes_for_a_bounded_time_in_all() {
     let Some((server, token)) = proxied_server() else {
@@ -4810,15 +4816,44 @@ fn a_process_writes_for_a_bounded_time_in_all() {
     // Each answer held 250 ms: within the timeout, and the transactions
     // keep their size (between a tenth and a third of it).
     proxy.delay_answers(250);
+    // Delayed transactions on this runner, on another handle so the
+    // process under test still has its full write budget.
+    let probe_ns = testkit::namespace();
+    let probe = proxied(&proxy, token.as_deref(), &probe_ns, 1);
+    let (f, _) = small_batch(&probe, "seed", 1, 100);
+    assert_eq!(f.lost_count(), 0);
+    // First delayed batch warms the connection; the second is the
+    // per-transaction time of the run that follows.
+    let (f, _) = small_batch(&probe, "warm", 64, 100);
+    assert_eq!(f.lost_count(), 0, "warm {:?}", f.into_error());
+    let t = Instant::now();
+    let (f, _) = small_batch(&probe, "base", 64, 100);
+    let baseline = t.elapsed();
+    assert_eq!(f.lost_count(), 0, "baseline {:?}", f.into_error());
+    assert!(
+        baseline >= Duration::from_millis(200),
+        "delay not applied: {baseline:?}"
+    );
+    let writes_before = proxy.writes();
     let t = Instant::now();
     // 64 a transaction: 40 transactions, more than 10 s without the bound.
     let (f, keys) = small_batch(&s, "slow", 2_560, 100);
     let took = t.elapsed();
+    let writes = proxy.writes() - writes_before;
     let lost = f.lost_count();
+    eprintln!("baseline {baseline:?}, writes {writes}, took {took:?}, lost {lost}");
     assert!(lost > 0 && lost < keys.len(), "lost {lost}");
+    // The bound cuts the batch well short of 40 transactions. A host that
+    // stretches each delayed write still finishes far sooner than the
+    // unbounded batch of the same writes.
     assert!(
-        took >= Duration::from_secs(6) && took < Duration::from_millis(7_500),
-        "{took:?}"
+        writes > 0 && writes < 36,
+        "bound did not cut the batch: {writes} writes"
+    );
+    let unbounded = baseline.saturating_mul(40);
+    assert!(
+        took >= Duration::from_secs(6) && took < unbounded.mul_f64(0.85),
+        "{took:?} (baseline {baseline:?}, unbounded about {unbounded:?})"
     );
     let why = f.into_error().unwrap().to_string();
     assert!(why.contains("this process's writes"), "{why}");

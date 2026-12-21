@@ -3732,7 +3732,8 @@ Turso in every raw round of the fourth review, quiet or not (0 to 200 of 800 uni
 database at 187 to 189 s of writes, 294 to 690 while vex's Rails jobs wrote; "Measured", below), and removing
 unreferenced manifests afterwards still waited the whole request timeout. (`a_process_writes_for_a_bounded_time_in_all`:
 at a 1 s timeout, each answer held 250 ms, 2,560 small units stop after about 6 s with the units stored kept, nothing
-latched, and a later batch lost at once; `a_process_that_keeps_storing_writes_past_six_timeouts`: 480 units of about
+latched, and a later batch lost at once, with the wall clock kept under the unbounded batch timed on the same
+runner; `a_process_that_keeps_storing_writes_past_six_timeouts`: 480 units of about
 25 kB, 12 MB, at a 2 s timeout with each answer held 800 ms, all stored in more than 12 s; `removing_manifests_keeps_to_the_time_for_writes`.)
 Units lost so run again in the next pipeline, which costs test time but never a wrong skip; the timeout (`[store]
 timeout`, `VCI_STORE_TIMEOUT_SECS`) sets the bound. A unit reported lost may still have been stored: a transaction out
