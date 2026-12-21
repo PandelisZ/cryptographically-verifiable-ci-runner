@@ -562,13 +562,17 @@ used as it is (vci neither redirects nor prepares it; since 1.4.0). A child proc
 maintenance (`ActiveRecord::Migration.load_schema!` in the bundle's activerecord gem running `bin/rails
 db:test:prepare`) is started with `VCI_RAILS_MODE=engine`, in which the collector does nothing:
 
-- `tool_versions_with_env` / `installed_externals` (cached): `ruby -e 'require File.expand_path("config/environment")'`
-  (plain Ruby: `require "bundler/setup"`) in mode `probe`; the collector prints `VCI-PROBE {ruby, engine, rails,
+- `tool_versions_with_env` / `installed_externals` (cached): the light probe, `ruby -e 'require "bundler/setup";
+  VciCollector::Probe.light!(true)'` (plain Ruby: `light!(false)`), mode `probe`. `RUBYOPT` loads `vci_probe.rb`
+  (the collector when that file is absent; the helper requires no gem, because `RUBYOPT` loads it before Bundler,
+  and it installs none of the collector's recording hooks). The process prints `VCI-PROBE {ruby, engine, rails,
   bundler, runner, platform, libs, db, gems: [{name, version, platform, source}], gemfile, taints}` at exit (`db`: the
   adapter names of Active Record's test configurations, sorted and `;`-joined; it becomes `ruby_db`). Taints
   (Bootsnap/Spring active, another Gemfile, load path entries outside the repository/bundle/Ruby) or a Gemfile other
   than the project's are errors. `runner` names the bundle's test frameworks from its specs (`minitest <ver>`, and
   `rspec-core <ver>, rspec-expectations <ver>, ...` when RSpec is in the bundle), the same in every process.
+  Booting the application (`require File.expand_path("config/environment")`) is the native-library probe; it still
+  loads `vci_collector.rb`.
 - RSpec listing (`list_test_files`): mode `plain`, `VCI_RAILS_RUNNER=rspec`, `RUBYOPT` loads
   `vci_rspec_list.rb` (the collector when that file is absent; the helper requires no gem, because
   `RUBYOPT` loads it before Bundler), `ruby -e 'require "bundler/setup";
