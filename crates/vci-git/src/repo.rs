@@ -2,7 +2,7 @@
 
 use camino::{Utf8Path, Utf8PathBuf};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::GitError;
 use crate::cmd::{Git, command_error};
@@ -743,29 +743,118 @@ impl Repo {
     /// yields its target. A directory or submodule is an error, as is an
     /// unknown revision.
     pub fn show_file(&self, rev: &str, path: &str) -> Result<Option<Vec<u8>>, GitError> {
-        validate::repo_path(path)?;
+        self.show_files(rev, &[path])?
+            .into_iter()
+            .next()
+            .expect("one path")
+    }
+
+    /// Contents of each `path` at `rev`, in the same order.
+    ///
+    /// Same per-path result as [`Self::show_file`]: `Ok(None)` if the path
+    /// does not exist, a symlink yields its target, a directory or submodule
+    /// is an error. One resolve, one `ls-tree`, and one `cat-file --batch`
+    /// for the blobs that are present.
+    pub fn show_files(
+        &self,
+        rev: &str,
+        paths: &[&str],
+    ) -> Result<Vec<Result<Option<Vec<u8>>, GitError>>, GitError> {
+        for path in paths {
+            validate::repo_path(path)?;
+        }
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
         let commit = self.resolve(rev)?;
-        let listing = self
-            .git()
-            .args(["ls-tree", "-z", "--full-tree", &commit, "--", path])
-            .run()?;
+        let mut listing_cmd =
+            self.git()
+                .args(["ls-tree", "-t", "-z", "--full-tree", &commit, "--"]);
+        for path in paths {
+            listing_cmd = listing_cmd.arg(*path);
+        }
+        let listing = listing_cmd.run()?;
+        let mut found: BTreeMap<Vec<u8>, (String, String, String)> = BTreeMap::new();
         for record in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
             let entry = TreeEntry::parse(record)?;
-            if entry.path != path.as_bytes() {
-                continue;
-            }
-            return match (entry.mode.as_str(), entry.kind.as_str()) {
-                ("100644" | "100755" | "120000", "blob") => Ok(Some(
-                    self.git().args(["cat-file", "blob", &entry.oid]).run()?,
-                )),
-                (_, kind) => Err(GitError::NotAFile {
-                    rev: rev.to_owned(),
-                    path: path.to_owned(),
-                    kind: kind.to_owned(),
-                }),
-            };
+            found.insert(entry.path.to_vec(), (entry.mode, entry.kind, entry.oid));
         }
-        Ok(None)
+        let mut oids: Vec<String> = Vec::new();
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
+        let mut slots: Vec<Result<Option<String>, GitError>> = Vec::with_capacity(paths.len());
+        for path in paths {
+            match found.get(path.as_bytes()) {
+                None => slots.push(Ok(None)),
+                Some((mode, kind, oid))
+                    if matches!(
+                        (mode.as_str(), kind.as_str()),
+                        ("100644" | "100755" | "120000", "blob")
+                    ) =>
+                {
+                    if wanted.insert(oid.clone()) {
+                        oids.push(oid.clone());
+                    }
+                    slots.push(Ok(Some(oid.clone())));
+                }
+                Some((_, kind, _)) => slots.push(Err(GitError::NotAFile {
+                    rev: rev.to_owned(),
+                    path: (*path).to_owned(),
+                    kind: kind.clone(),
+                })),
+            }
+        }
+        let mut blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        if !oids.is_empty() {
+            let mut input = Vec::new();
+            for oid in &oids {
+                input.extend_from_slice(oid.as_bytes());
+                input.push(b'\n');
+            }
+            let out = self
+                .git()
+                .args(["cat-file", "--batch"])
+                .run_with_stdin(&input)?;
+            let mut rest = out.as_slice();
+            for oid in &oids {
+                let Some(nl) = rest.iter().position(|b| *b == b'\n') else {
+                    return Err(GitError::Meta("git cat-file --batch: short".into()));
+                };
+                let header = String::from_utf8_lossy(&rest[..nl]).into_owned();
+                rest = &rest[nl + 1..];
+                let parts: Vec<&str> = header.split(' ').collect();
+                match parts.as_slice() {
+                    [_, "missing"] => {
+                        return Err(GitError::Meta(format!(
+                            "git cat-file --batch: {oid} is missing"
+                        )));
+                    }
+                    [_, "blob", size] => {
+                        let size: usize = size.parse().map_err(|_| {
+                            GitError::Meta(format!("git cat-file --batch: {header}"))
+                        })?;
+                        if rest.len() < size + 1 {
+                            return Err(GitError::Meta("git cat-file --batch: short".into()));
+                        }
+                        blobs.insert(oid.clone(), rest[..size].to_vec());
+                        rest = &rest[size + 1..];
+                    }
+                    _ => return Err(GitError::Meta(format!("git cat-file --batch: {header}"))),
+                }
+            }
+        }
+        Ok(slots
+            .into_iter()
+            .map(|slot| match slot {
+                Ok(None) => Ok(None),
+                Ok(Some(oid)) => match blobs.get(&oid) {
+                    Some(bytes) => Ok(Some(bytes.clone())),
+                    None => Err(GitError::Meta(format!(
+                        "git cat-file --batch: {oid} is missing"
+                    ))),
+                },
+                Err(e) => Err(e),
+            })
+            .collect())
     }
 
     /// The submodules checked out in the work tree, recursively: paths the

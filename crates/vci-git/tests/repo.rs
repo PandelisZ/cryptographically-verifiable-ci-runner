@@ -182,6 +182,31 @@ fn show_file_at_revision() {
     ));
 }
 
+#[test]
+fn show_files_matches_show_file() {
+    let (_t, root) = init_repo();
+    let repo = Repo::discover(&root).unwrap();
+    let paths = ["a.txt", "dir/b.txt", "nope.txt", "dir"];
+    let batched = repo.show_files("HEAD", &paths).unwrap();
+    assert_eq!(batched.len(), paths.len());
+    for (path, got) in paths.iter().zip(batched) {
+        match (repo.show_file("HEAD", path), got) {
+            (Ok(want), Ok(have)) => assert_eq!(have, want, "{path}"),
+            (Err(want), Err(have)) => assert_eq!(have.to_string(), want.to_string(), "{path}"),
+            (want, have) => panic!("{path}: show_file {want:?}, show_files {have:?}"),
+        }
+    }
+    assert!(repo.show_files("HEAD", &[]).unwrap().is_empty());
+    assert!(matches!(
+        repo.show_files("no-such-rev", &["a.txt"]),
+        Err(GitError::UnknownRevision(_))
+    ));
+    assert!(matches!(
+        repo.show_files("HEAD", &["../a.txt"]),
+        Err(GitError::Invalid { .. })
+    ));
+}
+
 #[cfg(unix)]
 #[test]
 fn show_file_symlink_yields_target() {

@@ -335,12 +335,19 @@ pub(crate) struct KeylessTrust {
     pub root: Result<TrustedRoot, String>,
 }
 
-/// Read keyless trust from `base`: `None` without an identities.toml there.
-/// A file that is invalid or unreadable is a warning, and every keyless
-/// candidate then fails (its unit runs) naming it.
-fn load_keyless(repo: &Repo, base: &str, warnings: &mut Vec<String>) -> Option<KeylessTrust> {
-    let read = |file: &str| -> Result<Option<String>, String> {
-        match repo.show_file(base, file) {
+/// Read keyless trust from files already read at the base commit: `None`
+/// without an identities.toml there. A file that is invalid or unreadable
+/// is a warning, and every keyless candidate then fails (its unit runs)
+/// naming it.
+fn load_keyless(
+    identities_file: Result<Option<Vec<u8>>, vci_git::GitError>,
+    root_file: Result<Option<Vec<u8>>, vci_git::GitError>,
+    warnings: &mut Vec<String>,
+) -> Option<KeylessTrust> {
+    let read = |file: &str,
+                got: Result<Option<Vec<u8>>, vci_git::GitError>|
+     -> Result<Option<String>, String> {
+        match got {
             Ok(Some(b)) => String::from_utf8(b)
                 .map(Some)
                 .map_err(|_| format!("{file} at base is not UTF-8")),
@@ -348,14 +355,14 @@ fn load_keyless(repo: &Repo, base: &str, warnings: &mut Vec<String>) -> Option<K
             Err(e) => Err(format!("reading {file} at base: {e}")),
         }
     };
-    let identities = match read(IDENTITIES_FILE) {
+    let identities = match read(IDENTITIES_FILE, identities_file) {
         Ok(None) => return None,
         Ok(Some(t)) => {
             Identities::parse(&t).map_err(|e| format!("{IDENTITIES_FILE} at base is invalid: {e}"))
         }
         Err(e) => Err(e),
     };
-    let root = match read(TRUSTED_ROOT_FILE) {
+    let root = match read(TRUSTED_ROOT_FILE, root_file) {
         Ok(None) => Err(format!(
             "{TRUSTED_ROOT_FILE} is missing at the base commit (write it with `gh attestation trusted-root > {TRUSTED_ROOT_FILE}`, or `vci init --oidc`)"
         )),
@@ -2661,7 +2668,28 @@ fn plan_with(
     }
     res.base_ref = Some(base_ref);
     res.base_commit = Some(base.clone());
-    let config = match repo.show_file(&base, CONFIG_FILE) {
+    let policy = match repo.show_files(
+        &base,
+        &[
+            CONFIG_FILE,
+            IDENTITIES_FILE,
+            TRUSTED_ROOT_FILE,
+            ALLOWED_SIGNERS_FILE,
+        ],
+    ) {
+        Ok(files) => files,
+        Err(e) => {
+            res.run_all = Some(format!("reading the base commit's policy: {e}"));
+            return fallback_listing(opts, res, repo, root);
+        }
+    };
+    let [
+        config_file,
+        identities_file,
+        trusted_root_file,
+        allowed_file,
+    ]: [_; 4] = policy.try_into().expect("four policy files");
+    let config = match config_file {
         Ok(Some(bytes)) => match std::str::from_utf8(&bytes)
             .map_err(anyhow::Error::from)
             .and_then(Config::parse)
@@ -2691,8 +2719,8 @@ fn plan_with(
     config.select_projects(&opts.projects, &format!("{CONFIG_FILE} at the base commit"))?;
     // Keyless trust (identities and the Sigstore trust root) from the base
     // commit too; without identities.toml there is none.
-    let keyless = load_keyless(&repo, &base, &mut res.warnings);
-    let allowed = match repo.show_file(&base, ALLOWED_SIGNERS_FILE) {
+    let keyless = load_keyless(identities_file, trusted_root_file, &mut res.warnings);
+    let allowed = match allowed_file {
         Ok(Some(bytes)) => match std::str::from_utf8(&bytes)
             .map_err(|e| e.to_string())
             .and_then(|t| AllowedSigners::parse(t).map_err(|e| e.to_string()))
