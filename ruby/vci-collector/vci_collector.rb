@@ -7549,49 +7549,286 @@ module VciCollector
     # The test environment's database adapters as DB.adapters reports them
     # after booting: config/database.yml read as
     # Rails::Application::Configuration#database_configuration reads it, with
-    # DATABASE_URL merged in by Active Record's DatabaseConfigurations. ""
-    # without Active Record in the bundle, or without config/database.yml
-    # and DATABASE_URL (an application that does not use Active Record).
+    # DATABASE_URL merged in as Active Record's DatabaseConfigurations does.
+    # The same adapter list, without loading Active Record: the plan waits
+    # for this process, and `require "active_record"` is most of the light
+    # probe after Bundler. "" without Active Record available, or without
+    # config/database.yml and DATABASE_URL (an application that does not use
+    # Active Record).
+    PROTOCOL_ADAPTERS = { "sqlite" => "sqlite3", "mysql" => "mysql2", "postgres" => "postgresql" }.freeze
+
     def light_db
       path = File.join(VciCollector.root, "config", "database.yml")
       return "" unless File.exist?(path) || ENV["DATABASE_URL"]
-      begin
-        require "active_record"
-      rescue LoadError
-        return ""
-      end
-      require "active_support/configuration_file"
-      require "active_record/database_configurations"
+      return "" unless active_record_available?
       config = File.exist?(path) ? database_configuration(path) : {}
-      configs = ::ActiveRecord::DatabaseConfigurations.new(config)
-      list = begin
-        configs.configs_for(env_name: DB.env_name, include_hidden: true)
-      rescue ArgumentError
-        configs.configs_for(env_name: DB.env_name)
-      end
-      list.map { |c| c.adapter.to_s }.reject(&:empty?).uniq.sort.join(";")
+      adapters_for_env(config, DB.env_name)
     rescue StandardError, LoadError, SyntaxError => e
       @light_db_error = "#{e.class}: #{e.message}"
       nil
     end
 
-    # Rails::Application::Configuration#database_configuration (Rails 8.1).
+    # Active Record is what the booted probe needs to report adapters. The
+    # light probe only needs to know it is there: loading it is the cost.
+    def active_record_available?
+      if defined?(::Bundler) && ::Bundler.respond_to?(:definition)
+        specs = (::Bundler.definition.specs["activerecord"] rescue nil)
+        return true if specs && !specs.empty?
+      end
+      return true if ::Gem.loaded_specs["activerecord"]
+      ::Gem.find_files("active_record.rb").any?
+    rescue StandardError
+      false
+    end
+
+    def activerecord_version
+      if defined?(::Bundler) && ::Bundler.respond_to?(:definition)
+        specs = (::Bundler.definition.specs["activerecord"] rescue nil)
+        return specs.first.version.to_s if specs && specs.first
+      end
+      s = ::Gem.loaded_specs["activerecord"]
+      return s.version.to_s if s
+      path = ::Gem.find_files("active_record.rb").first
+      path && path[%r{activerecord-([^/]+)/}, 1]
+    rescue StandardError
+      nil
+    end
+
+    # Rails 6.1 added `include_hidden:`. Older `configs_for` hides replicas
+    # and `database_tasks: false`.
+    def include_hidden_configs?
+      v = activerecord_version
+      return true if v.nil? || v.empty?
+      ::Gem::Version.new(v) >= ::Gem::Version.new("6.1.0")
+    rescue StandardError
+      true
+    end
+
+    # Rails::Application::Configuration#database_configuration (Rails 8.1),
+    # without Active Support: same ERB and YAML as ConfigurationFile.parse,
+    # same `shared` merge.
     def database_configuration(path)
-      loaded = ::ActiveSupport::ConfigurationFile.parse(path)
-      if (shared = loaded.delete("shared"))
+      loaded = parse_configuration_file(path)
+      shared = loaded.delete("shared") if loaded.is_a?(Hash)
+      shared = loaded.delete(:shared) if shared.nil? && loaded.is_a?(Hash) && loaded.key?(:shared)
+      if shared
         loaded.each do |_env, config|
           if config.is_a?(Hash) && config.values.all?(Hash)
             if shared.is_a?(Hash) && shared.values.all?(Hash)
-              config.map { |name, sub| sub.reverse_merge!(shared[name]) }
+              config.each do |name, sub|
+                reverse_merge!(sub, shared[name] || shared[name.to_s] || (name.respond_to?(:to_sym) ? shared[name.to_sym] : nil))
+              end
             else
-              config.map { |_name, sub| sub.reverse_merge!(shared) }
+              config.each { |_name, sub| reverse_merge!(sub, shared) }
             end
           else
-            config.reverse_merge!(shared)
+            reverse_merge!(config, shared)
           end
         end
       end
-      Hash.new(shared).merge(loaded)
+      loaded
+    end
+
+    def reverse_merge!(hash, other)
+      return hash unless hash.is_a?(Hash) && other.is_a?(Hash)
+      other.each { |k, v| hash[k] = v unless hash.key?(k) }
+      hash
+    end
+
+    def parse_configuration_file(path)
+      require "yaml" unless defined?(::YAML)
+      content = File.read(path)
+      source = content.include?("<%") ? render_erb(content, path) : content
+      loaded = if source == content
+        if ::YAML.respond_to?(:unsafe_load_file)
+          ::YAML.unsafe_load_file(path) || {}
+        else
+          ::YAML.load_file(path) || {}
+        end
+      elsif ::YAML.respond_to?(:unsafe_load)
+        ::YAML.unsafe_load(source) || {}
+      else
+        ::YAML.load(source) || {}
+      end
+      loaded
+    rescue ::Psych::SyntaxError => error
+      raise "YAML syntax error occurred while parsing #{path}. " \
+            "Please note that YAML must be consistently indented using spaces. Tabs are not allowed. " \
+            "Error: #{error.message}"
+    end
+
+    def render_erb(content, path)
+      require "erb" unless defined?(::ERB)
+      ::ERB.new(content).tap { |e| e.filename = path }.result
+    end
+
+    def hash_value(hash, key)
+      return nil unless hash.is_a?(Hash)
+      return hash[key] if hash.key?(key)
+      s = key.to_s
+      return hash[s] if hash.key?(s)
+      sym = key.to_sym
+      hash.key?(sym) ? hash[sym] : nil
+    end
+
+    def hash_key?(hash, key)
+      hash.is_a?(Hash) && (hash.key?(key) || hash.key?(key.to_s) || hash.key?(key.to_sym))
+    end
+
+    # Active Record's DEFAULT_ENV: RAILS_ENV, else RACK_ENV, else
+    # "default_env". Empty values are treated as unset (`presence`).
+    def ar_current_env
+      e = ENV["RAILS_ENV"]
+      e = nil if e.nil? || e.empty?
+      unless e
+        e = ENV["RACK_ENV"]
+        e = nil if e.nil? || e.empty?
+      end
+      e || "default_env"
+    end
+
+    def blank_url?(url)
+      url.nil? || url.to_s.empty? || url.to_s.match?(/\A[[:space:]]*\z/)
+    end
+
+    def environment_value_for(name)
+      url = ENV["#{name.to_s.upcase}_DATABASE_URL"]
+      url ||= ENV["DATABASE_URL"] if name.to_s == "primary"
+      url
+    end
+
+    def url_query(url)
+      require "uri" unless defined?(::URI)
+      uri = ::URI.parse(url.to_s)
+      uri.opaque ? uri.opaque.to_s.split("?", 2)[1] : uri.query
+    rescue StandardError
+      nil
+    end
+
+    def query_value(query, key)
+      (query || "").split("&").each do |pair|
+        k, v = pair.split("=", 2)
+        return v if k == key
+      end
+      nil
+    end
+
+    # Adapter of a database URL, as ConnectionUrlResolver: protocol mapping
+    # (postgres → postgresql, …), query `adapter=` wins, jdbc/http/https keep
+    # the hash adapter (nil here).
+    def url_adapter(url)
+      raise "Database URL cannot be empty" if blank_url?(url)
+      s = url.to_s
+      return nil if s.start_with?("jdbc:", "http:", "https:")
+      require "uri" unless defined?(::URI)
+      uri = ::URI.parse(s)
+      from_query = query_value(uri.opaque ? uri.opaque.to_s.split("?", 2)[1] : uri.query, "adapter")
+      return from_query unless from_query.nil? || from_query.empty?
+      adapter = uri.scheme && uri.scheme.tr("-", "_")
+      PROTOCOL_ADAPTERS[adapter] || adapter
+    end
+
+    def validate_pool!(hash)
+      pool = hash_value(hash, :pool)
+      max_connections = hash_value(hash, :max_connections)
+      min_connections = hash_value(hash, :min_connections)
+      if pool && max_connections && pool.to_i != max_connections.to_i
+        raise "Ambiguous configuration: 'pool' (#{pool.to_i}) and 'max_connections' (#{max_connections.to_i}) are set to different values. Prefer just 'max_connections'."
+      end
+      if pool && min_connections
+        raise "Ambiguous configuration: when setting 'min_connections', use 'max_connections' instead of 'pool'."
+      end
+    end
+
+    def hidden_config?(replica, database_tasks)
+      replica || !database_tasks
+    end
+
+    def url_flag(query, key, current)
+      v = query_value(query, key)
+      return current if v.nil?
+      v != "false"
+    end
+
+    def config_adapter_and_hidden(raw)
+      case raw
+      when String
+        adapter = url_adapter(raw)
+        query = url_query(raw)
+        replica = url_flag(query, "replica", false)
+        database_tasks = url_flag(query, "database_tasks", true)
+        [adapter.to_s, hidden_config?(replica, database_tasks)]
+      when Hash
+        validate_pool!(raw)
+        url = hash_value(raw, :url)
+        replica = hash_value(raw, :replica)
+        database_tasks = hash_key?(raw, :database_tasks) ? hash_value(raw, :database_tasks) : true
+        adapter = hash_value(raw, :adapter)
+        if url
+          from_url = url_adapter(url)
+          adapter = from_url unless from_url.nil?
+          unless url.to_s.start_with?("jdbc:", "http:", "https:")
+            query = url_query(url)
+            replica = url_flag(query, "replica", replica)
+            database_tasks = url_flag(query, "database_tasks", database_tasks)
+          end
+        end
+        [adapter.nil? ? "" : adapter.to_s, hidden_config?(replica, database_tasks)]
+      else
+        raise "'#{raw}' is not a valid configuration. Expected '#{raw}' to be a URL string or a Hash."
+      end
+    end
+
+    def merge_url(raw, url)
+      if raw.is_a?(Hash)
+        h = raw.dup
+        h.delete("url")
+        h.delete(:url)
+        h["url"] = url
+        h
+      else
+        { "url" => url }
+      end
+    end
+
+    def build_one(env, name, raw)
+      urlconfig = raw.is_a?(String) || (raw.is_a?(Hash) && hash_value(raw, :url))
+      if raw.is_a?(String)
+        require "uri" unless defined?(::URI)
+        uri = ::URI.parse(raw)
+        unless uri.scheme
+          raise "'{ #{env} => #{raw} }' is not a valid configuration. Expected '#{raw}' to be a URL string or a Hash."
+        end
+      elsif !raw.is_a?(Hash)
+        raise "'{ #{env} => #{raw} }' is not a valid configuration. Expected '#{raw}' to be a URL string or a Hash."
+      end
+      adapter, hidden = config_adapter_and_hidden(raw)
+      { env: env, name: name, adapter: adapter, hidden: hidden, urlconfig: urlconfig, raw: raw }
+    end
+
+    def adapters_for_env(config, env_name)
+      current = ar_current_env
+      built = []
+      config.each do |ename, raw|
+        ename = ename.to_s
+        if raw.is_a?(Hash) && raw.values.all?(Hash)
+          raw.each { |name, sub| built << build_one(ename, name.to_s, sub) }
+        else
+          built << build_one(ename, "primary", raw)
+        end
+      end
+      unless built.any? { |c| c[:env] == current }
+        url = environment_value_for("primary")
+        built << build_one(current, "primary", url) if url
+      end
+      built.map! do |c|
+        next c if c[:urlconfig] || c[:env] != current
+        url = environment_value_for(c[:name])
+        url ? build_one(c[:env], c[:name], merge_url(c[:raw], url)) : c
+      end
+      list = built.select { |c| c[:env] == env_name.to_s }
+      list = list.reject { |c| c[:hidden] } unless include_hidden_configs?
+      list.map { |c| c[:adapter] }.reject(&:empty?).uniq.sort.join(";")
     end
 
     def print!

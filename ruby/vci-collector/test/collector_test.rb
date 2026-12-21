@@ -431,6 +431,11 @@ class CollectorTest < Minitest::Test
     # ERB that needs the application: not read (vci boots it for this).
     got = db.call("test:\n  adapter: sqlite3\n  database: <%= Rails.root.join(\"db/t.sqlite3\") %>\n")
     assert got.start_with?("nil NameError"), got
+    # The plan waits for this process: reading the adapters must not load
+    # Active Record (the booted probe still does).
+    put("config/database.yml", "#{default}test:\n  <<: *default\n  database: db/test.sqlite3\n")
+    out = probe_run("VciCollector::Probe.light_db\nputs \"AR=\#{defined?(::ActiveRecord).inspect}\"\n")
+    assert_includes out, "AR=nil", out
   end
 
   # SQLite3 is loaded without booting exactly when Bundler.require(*Rails.groups)
