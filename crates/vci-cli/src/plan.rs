@@ -2813,6 +2813,20 @@ fn plan_with(
     let mut hydrate_warning: Option<String> = None;
     let mut fetch_joined = false;
     let probed: Vec<Probed> = std::thread::scope(|s| {
+        // Keys are already local (`vci fetch`): download the hinted
+        // envelopes, and on a small store the manifests and objects beside
+        // them, while the projects list. Hydrate after listing then finds
+        // those blobs here. `--fetch` is still bringing the keys, so that
+        // plan keeps fetching values after listing.
+        let ahead = (probes && fetch.is_none() && store.caps().lazy_values && !nothing_stored)
+            .then(|| {
+                s.spawn(|| {
+                    let t = std::time::Instant::now();
+                    let r = store.prefetch_ahead();
+                    timing("prefetch the stored values the plan may read", t);
+                    r
+                })
+            });
         let (listed_tx, listed_rx) = std::sync::mpsc::channel();
         let handles: Vec<_> = ctx
             .projects
@@ -2852,6 +2866,7 @@ fn plan_with(
         drop(listed_tx);
         // Every listing is in before any resolve has to finish: the stored
         // values a verdict reads can be fetched while the resolves run.
+        // Hinted blobs may already be here from the prefetch beside listing.
         // A probe that panics drops its sender without sending; the join
         // below then resumes that panic, and nothing is fetched from a
         // partial listing.
@@ -2895,6 +2910,26 @@ fn plan_with(
             tell_ahead(fetch, store, &ctx.repo, &files, res);
             join_fetch(fetch, res);
             fetch_joined = true;
+            if let Some(h) = ahead {
+                match h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)) {
+                    Ok(done) => {
+                        if let Some(e) = done.error {
+                            let w = format!(
+                                "could not prefetch stored attestation values: {e}; the plan fetches what it reads"
+                            );
+                            eprintln!("vci: warning: {w}");
+                            res.warnings.push(w);
+                        }
+                    }
+                    Err(e) => {
+                        let w = format!(
+                            "could not prefetch stored attestation values: {e:#}; the plan fetches what it reads"
+                        );
+                        eprintln!("vci: warning: {w}");
+                        res.warnings.push(w);
+                    }
+                }
+            }
             if !res.projects.iter().all(|p| p.run_all.is_some()) {
                 // The main thread fetches the values while the probe
                 // threads finish resolving.

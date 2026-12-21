@@ -2264,6 +2264,20 @@ pub trait AttestationStore: Send + Sync {
         Ok(Hydration::default())
     }
 
+    /// Download blobs a plan is likely to read before the units are listed
+    /// (git-meta: hinted attestation values, and on a small store the
+    /// manifests and objects beside them). Rows stay promised; the later
+    /// [`AttestationStore::prefetch`] of the chosen units marks the rows
+    /// the plan reads. A store that already holds its values, or a lazy
+    /// store too large for this guess, does nothing. Failure is reported
+    /// in [`Hydration::error`]; the plan's own hydrate retries.
+    ///
+    /// Used by: plan.rs, beside listing, when `vci fetch` already brought
+    /// the keys.
+    fn prefetch_ahead(&self) -> Result<Hydration, StoreError> {
+        Ok(Hydration::default())
+    }
+
     /// Start, in the background, whatever makes the first reads fast (page
     /// in a file, open a connection and its TLS session). It never blocks
     /// and never fails. Default: nothing.

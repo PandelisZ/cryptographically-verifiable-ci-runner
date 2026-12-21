@@ -830,6 +830,12 @@ impl AttestationStore for GitMetaStore {
         Ok(out?)
     }
 
+    fn prefetch_ahead(&self) -> Result<Hydration, StoreError> {
+        let out = self.attest_store().prefetch_ahead()?;
+        self.refresh_readers();
+        Ok(out)
+    }
+
     /// Reads the store file ([`AttestStore::store_path`]) through once on a
     /// thread.
     fn warm(&self) {

@@ -3436,6 +3436,88 @@ impl<'a> AttestStore<'a> {
         self.hydrate_units_choosing(test_ids, |c| (0..c.len()).collect())
     }
 
+    /// Download the blobs a plan is likely to read, without the listed unit
+    /// ids: every promised hinted attestation, and on a small store every
+    /// promised manifest and format-3 object. The rows stay promised, so a
+    /// later [`AttestStore::hydrate_units_choosing`] still marks only the
+    /// rows the plan chose, and an unchosen envelope stays unread. A store
+    /// with more hinted rows than [`PREFETCH_MANIFESTS_AND_OBJECTS_MAX`]
+    /// does nothing here; the plan fetches the chosen envelopes after
+    /// listing, as before.
+    pub fn prefetch_ahead(&self) -> Result<Hydration, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "prefetch_ahead");
+        if self.reader()?.promised()? == 0 {
+            return Ok(Hydration::default());
+        }
+        let _lock = self.exchange_lock()?;
+        let remote = self.value_remote()?;
+        let ctx = self.hydrate_ctx()?;
+        let hinted: Vec<Key> = ctx
+            .promised
+            .iter()
+            .filter(|k| parse_key(&k.key).is_some() && parse_key_hint(&k.key).is_some())
+            .cloned()
+            .collect();
+        if hinted.is_empty() || hinted.len() > PREFETCH_MANIFESTS_AND_OBJECTS_MAX {
+            return Ok(Hydration::default());
+        }
+        let rest: Vec<Key> = ctx
+            .promised
+            .iter()
+            .filter(|k| {
+                k.target_type == TargetType::Project
+                    && (parse_manifest_key(&k.key).is_some() || parse_object_key(&k.key).is_some())
+            })
+            .cloned()
+            .collect();
+        let prefetch_rest = rest.len() <= PREFETCH_MANIFESTS_AND_OBJECTS_MAX;
+        let Some(local) = self.read_ref(&ctx.local_ref)? else {
+            return Ok(Hydration {
+                unresolved: hinted.len(),
+                error: Some(format!("{} does not exist", ctx.local_ref)),
+                ..Default::default()
+            });
+        };
+        let snap = self.snapshot_keys(&local)?;
+        let oids: BTreeSet<String> = hinted
+            .iter()
+            .filter_map(|k| snap.value_blobs.get(k).cloned())
+            .collect();
+        if oids.is_empty() {
+            return Ok(Hydration::default());
+        }
+        let extra: BTreeSet<String> = if prefetch_rest {
+            rest.iter()
+                .filter_map(|k| snap.value_blobs.get(k).cloned())
+                .filter(|o| !oids.contains(o))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        // One fetch: this download overlaps listing and the probes, and a
+        // second `git fetch` beside it contended with those processes. A
+        // failure is retried by the plan's own hydrate, which still fetches
+        // the chosen envelopes and the objects beside them separately.
+        let mut all = oids.clone();
+        all.extend(extra.iter().cloned());
+        let started = std::time::Instant::now();
+        let (_have, fetched, error) = self.ensure_blobs(&remote, &all)?;
+        if vci_core::metrics::on() {
+            vci_core::timing_line!(
+                "prefetch {} hinted value(s) and {} object(s) ({} blob(s) downloaded): {:.2}s",
+                hinted.len(),
+                extra.len(),
+                fetched,
+                started.elapsed().as_secs_f64()
+            );
+        }
+        Ok(Hydration {
+            fetched,
+            error,
+            ..Default::default()
+        })
+    }
+
     /// [`AttestStore::hydrate_units`], fetching the input manifests of only
     /// the attestations `choose` picks among each unit's (by index into the
     /// unit's stored attestations, every one fetched by then): a plan checks
