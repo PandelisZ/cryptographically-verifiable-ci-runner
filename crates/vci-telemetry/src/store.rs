@@ -280,6 +280,23 @@ impl AttestationStore for InstrumentedStore {
         }
     }
 
+    fn prefetch_ahead(&self) -> Result<Hydration, StoreError> {
+        // The trait default is a no-op. The otel binary wraps the store, so
+        // a plan on that binary would skip the download beside listing
+        // unless this call reaches the inner store.
+        store_op(
+            self.inner.kind(),
+            "prefetch_ahead",
+            0,
+            || self.inner.prefetch_ahead(),
+            |r, span| {
+                if let Ok(h) = r {
+                    record_count(span, h.fetched);
+                }
+            },
+        )
+    }
+
     fn warm(&self) {
         self.inner.warm()
     }
@@ -380,5 +397,62 @@ where
     {
         let _ = (kind, op, items, after);
         f()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vci_store::NewAttestation;
+
+    /// A backend that only answers `prefetch_ahead`, so the wrapper is
+    /// tested without a git-meta store.
+    struct Ahead;
+
+    impl AttestationStore for Ahead {
+        fn kind(&self) -> &'static str {
+            "ahead"
+        }
+        fn list_units(&self, ids: &[&str]) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
+            Ok(ids.iter().map(|_| Vec::new()).collect())
+        }
+        fn list_all(&self) -> Result<Vec<StoredEnvelope>, StoreError> {
+            Ok(Vec::new())
+        }
+        fn read_values(&self, _envs: &mut [&mut StoredEnvelope]) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn manifest(&self, _root: &str) -> Result<Option<StoredManifest>, StoreError> {
+            Ok(None)
+        }
+        fn manifest_roots(&self) -> Result<Vec<String>, StoreError> {
+            Ok(Vec::new())
+        }
+        fn put(&self, att: &NewAttestation<'_>) -> Result<StoredEnvelope, StoreError> {
+            att.validate()?;
+            Ok(att.stored(att.plain_key()))
+        }
+        fn put_manifest(&self, _root: &str, _bytes: &[u8]) -> Result<bool, StoreError> {
+            Ok(true)
+        }
+        fn remove(&self, doomed: Vec<StoredEnvelope>) -> Result<Vec<StoredEnvelope>, StoreError> {
+            Ok(doomed)
+        }
+        fn remove_manifests(&self, _roots: &[&str]) -> Result<usize, StoreError> {
+            Ok(0)
+        }
+        fn prefetch_ahead(&self) -> Result<Hydration, StoreError> {
+            Ok(Hydration {
+                fetched: 7,
+                ..Hydration::default()
+            })
+        }
+    }
+
+    #[test]
+    fn instrumented_store_forwards_prefetch_ahead() {
+        let wrapped = instrument(Arc::new(Ahead));
+        let h = wrapped.prefetch_ahead().unwrap();
+        assert_eq!(h.fetched, 7);
     }
 }

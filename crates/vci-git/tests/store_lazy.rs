@@ -99,6 +99,18 @@ fn value_blob(w: &World, test_id: &str, signer: &str, sk: &str) -> String {
     git(&w.remote, &["rev-parse", &format!("refs/meta/main:{path}")])
 }
 
+fn value_blob_hinted(
+    w: &World,
+    test_id: &str,
+    signer: &str,
+    sk: &str,
+    hint: &vci_git::KeyHint,
+) -> String {
+    let key = vci_git::attestation_key_hinted(&vci_core::test_key(test_id), signer, sk, hint);
+    let path = git_meta_lib::tree_paths::tree_path(&target_for(test_id), &key).unwrap();
+    git(&w.remote, &["rev-parse", &format!("refs/meta/main:{path}")])
+}
+
 fn manifest_blob(w: &World, root: &str) -> String {
     let path =
         git_meta_lib::tree_paths::tree_path(&Target::project(), &vci_git::manifest_key(root))
@@ -357,6 +369,67 @@ fn a_plan_fetches_only_the_chosen_envelopes_and_a_rewrite_replaces_the_key() {
     );
     assert_eq!(sf.manifest(&r2).unwrap().unwrap().bytes, manifest("two"));
     assert_eq!(sf.manifest(&r1).unwrap().unwrap().bytes, manifest("one"));
+}
+
+/// Prefetch before listing downloads hinted envelopes and, on a small
+/// store, the manifests beside them. Rows stay promised until the plan
+/// chooses, so an unhinted envelope stays unfetched and a later choose
+/// downloads nothing.
+#[test]
+fn prefetch_ahead_brings_hinted_blobs_and_leaves_rows_promised() {
+    use vci_git::KeyHint;
+    let w = lazy_world(1);
+    let a = repo(&w.clones[0]);
+    let st = AttestStore::new(&a);
+    let r1 = hex64(0xe1);
+    st.put_manifest(&r1, &manifest("one")).unwrap();
+    let hint = KeyHint {
+        issued: 200,
+        tree: Some("0123456789abcdef".to_owned()),
+    };
+    st.put_hinted(A, S1, &hex64(1), Some(&hint), &env("a-hint", &r1))
+        .unwrap();
+    st.put(B, S1, &hex64(2), &env("b-plain", &r1)).unwrap();
+    assert_eq!(st.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+
+    let f = fresh_clone(&w, "fresh");
+    let rf = repo(&f);
+    let sf = AttestStore::new(&rf);
+    assert!(sf.fetch(Some("origin")).unwrap().found);
+    let promised = sf.reader().unwrap().promised().unwrap();
+    assert!(promised >= 3, "{promised}");
+    let hinted = sf
+        .list(Some(A))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.issued == Some(200))
+        .unwrap();
+    assert!(hinted.not_fetched());
+    let blob = value_blob_hinted(&w, A, S1, &hex64(1), &hint);
+    assert!(!has_object(&f, &blob));
+
+    let h = sf.prefetch_ahead().unwrap();
+    assert!(h.error.is_none(), "{h:?}");
+    assert!(h.fetched >= 2, "{h:?}");
+    assert!(has_object(&f, &blob));
+    assert!(has_object(&f, &manifest_blob(&w, &r1)));
+    // Rows stay promised: listing still reports the values as not fetched.
+    assert!(sf.list(Some(A)).unwrap()[0].not_fetched());
+    assert!(sf.list(Some(B)).unwrap()[0].not_fetched());
+    assert_eq!(sf.reader().unwrap().promised().unwrap(), promised);
+
+    let h = sf
+        .hydrate_units_choosing([A], |c| {
+            c.iter()
+                .enumerate()
+                .filter(|(_, e)| e.issued == Some(200))
+                .map(|(i, _)| i)
+                .collect()
+        })
+        .unwrap();
+    assert_eq!((h.resolved, h.fetched), (1, 0), "{h:?}");
+    assert!(sf.list(Some(A)).unwrap()[0].error.is_none());
+    assert!(sf.list(Some(B)).unwrap()[0].not_fetched());
 }
 
 /// Above the small-store beside limit, hydrate still reads the chosen
