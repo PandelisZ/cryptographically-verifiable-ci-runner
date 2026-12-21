@@ -416,8 +416,9 @@ unless set below:
   configuration file that cannot be read, `--pyargs`, and `-c`/`--config-file`/`--rootdir` or paths in
   `PYTEST_ADDOPTS` are errors, so `vci plan` runs everything.
 - `tool_versions_with_env` / `installed_externals`: one `uv run --locked python <tmp>/vci_probe.py` (cached per
-  adapter) reporting `platform.python_version()`, `sys.implementation.name`, `pytest.__version__`, the bundled sqlite
-  and OpenSSL versions, `sys.base_prefix` and every installed distribution (PEP 503 names).
+  adapter) reporting `platform.python_version()`, `sys.implementation.name`, pytest's distribution version from its
+  installed metadata, the bundled sqlite and OpenSSL versions, `sys.base_prefix` and every installed distribution
+  (PEP 503 names). The probe reads `METADATA` / `PKG-INFO` on `sys.path` and does not import `importlib.metadata`.
 - `run_collect`: one process per file, `$VCI_JOBS` (default CPUs, max 8) at a time:
   `PYTHONPATH=<plugin dir> VCI_OUT=<fresh dir> uv run --locked pytest -p vci_pytest <file>`; each process's output is
   written to stderr as one block; exit code 0 only if every process exited 0 or 5 (no test collected), also when every

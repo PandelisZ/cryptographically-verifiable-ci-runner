@@ -126,13 +126,118 @@ pub const UV_RUN_ARGS: &[&str] = &["run", "--locked", "--exact", "--no-env-file"
 /// Written to a temp dir and run with the project's interpreter: versions
 /// and installed distributions, the same way the collector sees them
 /// (`platform.python_version()`, `sys.implementation.name`, PEP 503 names).
-/// pytest's version is its distribution's (`importlib.metadata`), which is
+/// pytest's version is its distribution's (`METADATA` / `PKG-INFO`), which is
 /// what `pytest.__version__` reports (setuptools-scm writes both from one
 /// version) without importing pytest: importing it compiled pytest and its
 /// dependencies from source in every probe, about 0.3 CPU-s. `vci run`
 /// still compares it with the `pytest.__version__` the collector reports
 /// and attests nothing when they differ.
-const PROBE_SCRIPT: &str = r#"import importlib.metadata as m, json, platform, re, sys
+///
+/// The probe reads those metadata files from `sys.path` itself. Importing
+/// `importlib.metadata` loaded `zipfile`, `typing` and the metadata parser
+/// on every plan (about 0.2 s here) to list the same distributions.
+const PROBE_SCRIPT: &str = r#"import json, os, platform, re, sys
+from email.parser import BytesHeaderParser
+
+def _norm(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+def _add(dists, name, ver):
+    if not name or not ver:
+        return
+    vs = dists.setdefault(_norm(str(name)), [])
+    ver = str(ver)
+    if ver not in vs:
+        vs.append(ver)
+
+def _read_meta(fp):
+    msg = BytesHeaderParser().parse(fp)
+    return msg.get("Name"), msg.get("Version")
+
+def _from_dir(dists, path, name):
+    low = name.lower()
+    full = os.path.join(path, name)
+    meta = None
+    if low.endswith((".dist-info", ".egg-info")):
+        if os.path.isdir(full):
+            for leaf in ("METADATA", "PKG-INFO"):
+                cand = os.path.join(full, leaf)
+                if os.path.isfile(cand):
+                    meta = cand
+                    break
+        elif os.path.isfile(full) and low.endswith(".egg-info"):
+            meta = full
+    elif low.endswith(".egg") and os.path.isdir(full):
+        cand = os.path.join(full, "EGG-INFO", "PKG-INFO")
+        if os.path.isfile(cand):
+            meta = cand
+        else:
+            cand = os.path.join(full, "EGG-INFO")
+            if os.path.isfile(cand):
+                meta = cand
+    if not meta:
+        return
+    try:
+        with open(meta, "rb") as f:
+            n, v = _read_meta(f)
+    except Exception:
+        return
+    _add(dists, n, v)
+
+def _from_zip(dists, path):
+    import zipfile
+    try:
+        zf = zipfile.ZipFile(path)
+    except Exception:
+        return
+    with zf:
+        names = zf.namelist()
+        tops = dict.fromkeys(n.split("/", 1)[0] for n in names)
+        for name in tops:
+            low = name.lower()
+            member = None
+            if low.endswith(".dist-info"):
+                for leaf in ("METADATA", "PKG-INFO"):
+                    cand = name + "/" + leaf
+                    if cand in names:
+                        member = cand
+                        break
+            elif low.endswith(".egg-info"):
+                cand = name + "/PKG-INFO"
+                if cand in names:
+                    member = cand
+                elif name in names:
+                    member = name
+            elif low.endswith(".egg"):
+                cand = name + "/EGG-INFO/PKG-INFO"
+                if cand in names:
+                    member = cand
+            if not member:
+                continue
+            try:
+                with zf.open(member) as f:
+                    n, v = _read_meta(f)
+            except Exception:
+                continue
+            _add(dists, n, v)
+
+dists = {}
+seen = set()
+for p in sys.path:
+    if p in seen:
+        continue
+    seen.add(p)
+    path = p if p else os.getcwd()
+    try:
+        children = os.listdir(path)
+    except OSError:
+        children = None
+    if children is not None:
+        for name in children:
+            _from_dir(dists, path, name)
+    elif os.path.isfile(path):
+        _from_zip(dists, path)
+
 libs = []
 try:
     import sqlite3
@@ -144,21 +249,13 @@ try:
     libs.append("openssl=" + ssl.OPENSSL_VERSION)
 except Exception:
     libs.append("openssl=none")
-dists = {}
-for d in m.distributions():
-    try:
-        name, ver = d.metadata["Name"], d.version
-    except Exception:
-        continue
-    if not name or not ver:
-        continue
-    vs = dists.setdefault(re.sub(r"[-_.]+", "-", name).lower(), [])
-    if ver not in vs:
-        vs.append(ver)
+pytest_vers = dists.get("pytest")
+if not pytest_vers:
+    raise SystemExit("pytest is not installed")
 print("VCI-PROBE " + json.dumps({
     "python": platform.python_version(),
     "implementation": sys.implementation.name,
-    "pytest": m.version("pytest"),
+    "pytest": pytest_vers[0],
     "dists": dists,
     "libs": ";".join(libs),
     "basePrefix": sys.base_prefix,
@@ -798,6 +895,8 @@ mod tests {
     /// compiled the standard library and pytest into a fresh bytecode prefix:
     /// about 0.5 s per plan. It now imports neither pytest nor any project
     /// source and reads the interpreter's own bytecode, writing none.
+    /// It also does not import `importlib.metadata`: that loaded `zipfile`
+    /// and `typing` on every plan to list the installed distributions.
     #[test]
     fn probe_reads_shipped_bytecode_and_does_not_import_pytest() {
         assert!(
@@ -807,7 +906,11 @@ mod tests {
                     || l.contains("import") && l.contains(" pytest")),
             "{PROBE_SCRIPT}"
         );
-        assert!(PROBE_SCRIPT.contains(r#""pytest": m.version("pytest")"#));
+        assert!(
+            !PROBE_SCRIPT.contains("importlib.metadata"),
+            "{PROBE_SCRIPT}"
+        );
+        assert!(PROBE_SCRIPT.contains(r#""pytest": pytest_vers[0]"#));
         let a = PytestAdapter::new(Utf8Path::new("/nonexistent/proj"));
         let env = Some(vec![("PYTHONPYCACHEPREFIX".into(), "/user/pyc".into())]);
         let c = a.probe_cmd(&env, Utf8Path::new("/tmp/p/vci_probe.py"));
