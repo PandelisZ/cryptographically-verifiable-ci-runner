@@ -547,9 +547,9 @@ fn put_run_hinted(s: &GitMetaStore, run: &Run3, hint: &vci_store::KeyHint, sk: &
 /// carries, and the objects the metadata commit that added it added (the
 /// first run's four; the second run's hdr, shape and state, its tables
 /// object having been stored before). One prefetch fetches the unit's
-/// records and those objects (`Prefetch::UnitsWithObjects`); with nothing
-/// of the units left to fetch, the objects are not fetched (no round trip
-/// of their own).
+/// records and those objects (`Prefetch::UnitsWithObjects`). This store is
+/// small, so that prefetch also brings the other run's objects. With
+/// nothing of the units left to fetch, a later prefetch fetches nothing.
 #[test]
 fn a_new_records_run_objects_come_from_keys_and_its_records_round_trip() {
     use vci_store::{KeyHint, hint_segment};
@@ -649,9 +649,12 @@ fn a_new_records_run_objects_come_from_keys_and_its_records_round_trip() {
         })
         .unwrap();
     assert_eq!(h, vci_store::Hydration::default());
+    // This store is small, so the first prefetch already brought every
+    // object beside the records. A prefetch with nothing of the units
+    // left still fetches nothing of its own.
     assert_eq!(
         fetched(&[&run1.ids.shape, &run1.ids.state]),
-        [false; 2],
-        "no round trip of their own"
+        [true; 2],
+        "brought beside the first prefetch, not by this one"
     );
 }

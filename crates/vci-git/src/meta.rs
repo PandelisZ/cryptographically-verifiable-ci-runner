@@ -210,6 +210,15 @@ const BESIDE_GRACE_MIN: Duration = Duration::from_secs(1);
 /// repack on git 2.43; one `git fetch` of 2,000 values from GitHub takes
 /// about as long as four (1.6 s against 1.4 s on a laptop).
 const FETCH_BLOB_PARALLEL_MIN: usize = 4000;
+/// When a lazy store still has at most this many promised manifest and
+/// object rows, a unit hydrate fetches those blobs beside the chosen
+/// envelopes. The manifest fetch and the verdict-object fetch then find
+/// the blobs already here. A larger store keeps fetching only the
+/// manifests the chosen envelopes name (2.1.13). Unchosen attestations
+/// stay unfetched either way. A blob fetched beside the envelopes is not
+/// a round trip of its own, and a failure of that fetch is not the
+/// envelopes'.
+const PREFETCH_MANIFESTS_AND_OBJECTS_MAX: usize = 256;
 
 /// Packs in the object database from which a batched fetch merges them
 /// (gix, which git-meta reads it with, has 32 pack slots at least).
@@ -779,6 +788,27 @@ pub fn decode_manifest(reader: &Reader, bytes: &[u8]) -> Result<vci_core::InputM
     })
 }
 
+/// A git-meta blob's text, the way `get_value` reads it: lossy UTF-8.
+/// Valid UTF-8 is returned unchanged, without walking the bytes twice.
+fn stored_blob_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// git-meta may store a string value as a JSON string. Any other text is
+/// the value itself. Only a value that can be a JSON string is parsed:
+/// parsing every envelope as JSON and throwing the result away was a
+/// large part of reading a plan's candidates.
+fn unwrap_stored_string(s: String) -> String {
+    let trimmed = s.trim_start_matches([' ', '\t', '\n', '\r']);
+    if !trimmed.starts_with('"') {
+        return s;
+    }
+    serde_json::from_str(&s).unwrap_or(s)
+}
+
 /// The `manifestRef` of a stored DSSE envelope's vci predicate (unverified:
 /// only which stored manifest it names), if it has one
 /// ([`vci_store::key::envelope_manifest_ref`]'s `Root`).
@@ -1189,7 +1219,7 @@ impl Reader {
             }
             let r = blobs.as_mut().expect("started").blob(oid);
             match r {
-                Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+                Ok(b) => Ok(stored_blob_text(&b)),
                 Err((usable, e)) => {
                     if !usable {
                         *blobs = None;
@@ -1202,10 +1232,7 @@ impl Reader {
         } else {
             Ok(row.value)
         };
-        raw.map(|s| {
-            let s: String = serde_json::from_str(&s).unwrap_or(s);
-            s.into_bytes()
-        })
+        raw.map(|s| unwrap_stored_string(s).into_bytes())
     }
 
     /// Fill [`Reader::present`] once: the store's fetched values the object
@@ -2870,7 +2897,7 @@ impl<'a> AttestStore<'a> {
                 None => Err("the store no longer holds this key".to_owned()),
                 Some((_, true, _)) => Err(NOT_FETCHED.to_owned()),
                 Some((true, _, v)) => match blobs.get(v.trim()) {
-                    Some(b) => Ok(String::from_utf8_lossy(b).into_owned()),
+                    Some(b) => Ok(stored_blob_text(b)),
                     None => Err(format!(
                         "blob {} is missing from the object database",
                         v.trim()
@@ -2880,8 +2907,7 @@ impl<'a> AttestStore<'a> {
             };
             match raw {
                 Ok(s) => {
-                    let s: String = serde_json::from_str(&s).unwrap_or(s);
-                    e.bytes = s.into_bytes();
+                    e.bytes = unwrap_stored_string(s).into_bytes();
                     e.error = None;
                 }
                 Err(err) => e.error = Some(err),
@@ -3493,6 +3519,18 @@ impl<'a> AttestStore<'a> {
         }
         drop(reader);
         part("choose the candidates");
+        // A small store's later rounds are mostly the wait for the next
+        // `git fetch`. Those blobs ride beside the envelopes when there
+        // are few of them; a failure leaves them for the rounds below.
+        let rest = ctx
+            .promised
+            .iter()
+            .filter(|k| {
+                k.target_type == TargetType::Project
+                    && (parse_manifest_key(&k.key).is_some() || parse_object_key(&k.key).is_some())
+            })
+            .count();
+        let prefetch_rest = rest > 0 && rest <= PREFETCH_MANIFESTS_AND_OBJECTS_MAX;
         let (mut out, _) = self.hydrate_with_beside(
             &mut ctx,
             &remote,
@@ -3511,7 +3549,10 @@ impl<'a> AttestStore<'a> {
             },
             |k| {
                 k.target_type == TargetType::Project
-                    && parse_object_key(&k.key).is_some_and(|(_, id)| objects.contains(id))
+                    && ((prefetch_rest
+                        && (parse_manifest_key(&k.key).is_some()
+                            || parse_object_key(&k.key).is_some()))
+                        || parse_object_key(&k.key).is_some_and(|(_, id)| objects.contains(id)))
             },
         )?;
         part("fetch the chosen envelopes");

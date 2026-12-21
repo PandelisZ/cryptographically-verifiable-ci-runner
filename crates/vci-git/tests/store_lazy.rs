@@ -187,15 +187,15 @@ fn a_fresh_clone_fetches_keys_only_and_reads_what_it_hydrates() {
     }
     assert!(sf.manifest(&r1).unwrap().unwrap().error.is_some());
 
-    // A plan of unit A reads A's attestations and the manifest they
-    // reference: those, and only those, are fetched (one batch each).
+    // A plan of unit A reads A's attestations. This store is small, so the
+    // manifests ride beside those envelopes; B's and C's attestations do not.
     let h = sf.hydrate_units([A]).unwrap();
     assert_eq!(
         (h.resolved, h.unresolved, h.error.as_deref()),
-        (3, 0, None),
+        (2, 0, None),
         "{h:?}"
     );
-    assert_eq!(h.fetched, 3);
+    assert_eq!(h.fetched, 2);
     let got: BTreeSet<Vec<u8>> = sf
         .list(Some(A))
         .unwrap()
@@ -209,26 +209,26 @@ fn a_fresh_clone_fetches_keys_only_and_reads_what_it_hydrates() {
     assert_eq!(got, want);
     assert_eq!(sf.manifest(&r1).unwrap().unwrap().bytes, manifest("one"));
     for (i, oid) in values.iter().enumerate() {
-        assert_eq!(has_object(&f, oid), [0, 1, 4].contains(&i), "value {i}");
+        assert_eq!(has_object(&f, oid), [0, 1, 4, 5].contains(&i), "value {i}");
     }
     assert!(sf.list(Some(B)).unwrap()[0].error.is_some());
-    assert!(sf.manifest(&r2).unwrap().unwrap().error.is_some());
+    assert_eq!(sf.manifest(&r2).unwrap().unwrap().bytes, manifest("two"));
     // Nothing left to fetch for A.
     assert_eq!(sf.hydrate_units([A]).unwrap().resolved, 0);
 
-    // `vci prune` reads every attestation: all of them are fetched, the
-    // manifests are not (it only lists their roots).
+    // `vci prune` reads every attestation: all of them are fetched. The
+    // manifests were already brought by the small-store hydrate.
     let h = sf.hydrate_attestations().unwrap();
     assert_eq!((h.resolved, h.unresolved), (2, 0), "{h:?}");
     assert!(sf.list(None).unwrap().iter().all(|e| e.error.is_none()));
-    assert_eq!(sf.reader().unwrap().promised().unwrap(), 1);
-    assert!(!has_object(&f, &values[5]));
+    assert_eq!(sf.reader().unwrap().promised().unwrap(), 0);
+    assert!(has_object(&f, &values[5]));
 }
 
-/// A plan fetches the manifests of the attestations it chooses (each unit's
-/// newest) and the rest in a later round, for the units that need them: the
-/// first round downloads the unit's attestations and only the chosen
-/// manifest, the second the other.
+/// A plan fetches the envelopes it chooses. On a small store the manifests
+/// ride beside them, including one the chosen attestation does not name;
+/// the later round then has nothing to download. The unchosen envelope
+/// stays unfetched.
 #[test]
 fn a_plan_fetches_the_chosen_manifests_first_and_the_rest_in_a_later_round() {
     let w = lazy_world(1);
@@ -246,9 +246,9 @@ fn a_plan_fetches_the_chosen_manifests_first_and_the_rest_in_a_later_round() {
     let rf = repo(&f);
     let sf = AttestStore::new(&rf);
     assert!(sf.fetch(Some("origin")).unwrap().found);
-    // Choose A's attestation by S2 (the one referencing r2): that envelope
-    // and r2 are fetched (vci 2.2: the chosen envelopes only), S1's and r1
-    // are not.
+    // Choose A's attestation by S2 (the one referencing r2). The chosen
+    // envelope is fetched; on this small store both manifests ride beside
+    // it. S1's envelope is not.
     let h = sf
         .hydrate_units_choosing([A], |c| {
             c.iter()
@@ -258,17 +258,16 @@ fn a_plan_fetches_the_chosen_manifests_first_and_the_rest_in_a_later_round() {
                 .collect()
         })
         .unwrap();
-    assert_eq!((h.resolved, h.unresolved, h.fetched), (2, 0, 2), "{h:?}");
+    assert_eq!((h.resolved, h.unresolved, h.fetched), (1, 0, 1), "{h:?}");
     let a_list = sf.list(Some(A)).unwrap();
     assert!(a_list.iter().any(|e| e.signer == S2 && e.error.is_none()));
     assert!(a_list.iter().any(|e| e.signer == S1 && e.not_fetched()));
     assert_eq!(sf.manifest(&r2).unwrap().unwrap().bytes, manifest("two"));
-    let m1 = sf.manifest(&r1).unwrap().unwrap();
-    assert!(m1.not_fetched(), "{m1:?}");
-    assert!(!has_object(&f, &manifest_blob(&w, &r1)));
-    // The later round takes r1 alone.
+    assert_eq!(sf.manifest(&r1).unwrap().unwrap().bytes, manifest("one"));
+    assert!(has_object(&f, &manifest_blob(&w, &r1)));
+    // The later round finds r1 already here.
     let h = sf.hydrate_manifests([r1.as_str()]).unwrap();
-    assert_eq!((h.resolved, h.fetched), (1, 1), "{h:?}");
+    assert_eq!((h.resolved, h.fetched), (0, 0), "{h:?}");
     assert_eq!(sf.manifest(&r1).unwrap().unwrap().bytes, manifest("one"));
     // B's value was never asked for.
     assert!(sf.list(Some(B)).unwrap()[0].not_fetched());
@@ -333,7 +332,8 @@ fn a_plan_fetches_only_the_chosen_envelopes_and_a_rewrite_replaces_the_key() {
         cands.iter().filter(|e| e.issued == Some(200)).collect();
     assert_eq!(newest.len(), 1);
     assert_eq!(newest[0].tree.as_deref(), Some("0123456789abcdef"));
-    // Choosing the newest fetches its envelope and manifest only: 2 blobs.
+    // Choosing the newest fetches its envelope. This store is small, so
+    // both manifests ride beside it; the older envelope stays unfetched.
     let h = sf
         .hydrate_units_choosing([A], |c| {
             c.iter()
@@ -343,7 +343,7 @@ fn a_plan_fetches_only_the_chosen_envelopes_and_a_rewrite_replaces_the_key() {
                 .collect()
         })
         .unwrap();
-    assert_eq!((h.resolved, h.fetched), (2, 2), "{h:?}");
+    assert_eq!((h.resolved, h.fetched), (1, 1), "{h:?}");
     let after = sf.list(Some(A)).unwrap();
     assert!(
         after
@@ -356,7 +356,7 @@ fn a_plan_fetches_only_the_chosen_envelopes_and_a_rewrite_replaces_the_key() {
             .any(|e| e.issued == Some(100) && e.not_fetched())
     );
     assert_eq!(sf.manifest(&r2).unwrap().unwrap().bytes, manifest("two"));
-    assert!(sf.manifest(&r1).unwrap().unwrap().not_fetched());
+    assert_eq!(sf.manifest(&r1).unwrap().unwrap().bytes, manifest("one"));
 }
 
 /// Two blobless clones delete the same attestation (two jobs superseding
@@ -830,7 +830,7 @@ fn values_that_cannot_be_fetched_read_as_not_fetched() {
     );
     // Back online, the same call reads it.
     git(&f, &["config", "remote.meta.url", w.remote.as_str()]);
-    assert_eq!(sf.hydrate_units([B]).unwrap().resolved, 2);
+    assert_eq!(sf.hydrate_units([B]).unwrap().resolved, 1);
     assert!(sf.list(Some(B)).unwrap()[0].error.is_none());
 }
 
@@ -1054,7 +1054,7 @@ fn a_metadata_fetch_leaves_the_code_repository_alone() {
     assert!(has_object(&f, &missing), "fetch --all fetched origin");
     // And vci still reads and fetches values after the gc.
     let h = sf.hydrate_units([A]).unwrap();
-    assert_eq!((h.resolved, h.error), (3, None));
+    assert_eq!((h.resolved, h.error), (2, None));
 }
 
 /// The first fetch takes the older commits without their trees; a merge
@@ -1320,7 +1320,7 @@ fn a_server_refusing_tree_filters_still_serves_keys_only() {
     assert!(sf.fetch(Some("origin")).unwrap().found);
     assert!(!has_object(&f, &value_blob(&w, A, S1, &hex64(1))));
     assert_eq!(sf.reader().unwrap().promised().unwrap(), 6);
-    assert_eq!(sf.hydrate_units([A]).unwrap().resolved, 3);
+    assert_eq!(sf.hydrate_units([A]).unwrap().resolved, 2);
 }
 
 /// A manifest stored on top of a base (vci 2.1.8: the entries a run's
@@ -1364,9 +1364,13 @@ fn a_manifest_on_a_base_is_fetched_with_its_base() {
     assert!(sf.manifest(&rfull).unwrap().unwrap().error.is_some());
     assert!(sf.manifest(&rbase).unwrap().unwrap().error.is_some());
     // Without the base: the manifest cannot be decoded, never a manifest
-    // with fewer entries.
+    // with fewer entries. This store is small, so the manifest and its
+    // base ride beside the attestation and are not counted in its hydration.
     let h = sf.hydrate_units([A]).unwrap();
-    assert_eq!(h.resolved, 3, "the attestation, the manifest, its base");
+    assert_eq!(
+        h.resolved, 1,
+        "the attestation; the manifest and its base rode beside it"
+    );
     assert_eq!(sf.manifest(&rbase).unwrap().unwrap().bytes, mbase);
     let m = sf.manifest_decoded(&rfull).unwrap().unwrap().unwrap();
     assert_eq!(m.root(), rfull);

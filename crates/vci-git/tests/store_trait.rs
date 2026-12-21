@@ -481,7 +481,7 @@ fn pool_is_refreshed_after_prefetch() {
             choose: None,
         })
         .unwrap();
-    assert_eq!(h.resolved, 2, "{h:?}");
+    assert_eq!(h.resolved, 1, "{h:?}");
     let b = gs.read_units(&[B]).unwrap();
     assert_eq!(b[0][0].bytes, env("b1", &hex64(0xe2)));
     assert_eq!(gs.pooled_readers(), 1);
@@ -498,10 +498,12 @@ fn pool_is_refreshed_after_prefetch() {
             .iter()
             .all(StoredEnvelope::not_fetched)
     );
-    assert!(gs.manifest(&r1).unwrap().unwrap().not_fetched());
+    // This store is small, so B's prefetch also brought the manifests.
+    assert_eq!(gs.manifest(&r1).unwrap().unwrap().bytes, manifest("one"));
     assert_eq!(gs.pooled_readers(), 1);
 
-    // Choosing A's attestation by S2 fetches it and r1; then the rest.
+    // Choosing A's attestation by S2 fetches that envelope; r1 is already
+    // here. Then the rest.
     let h = gs
         .prefetch(Prefetch::Units {
             test_ids: &[A],
@@ -514,7 +516,7 @@ fn pool_is_refreshed_after_prefetch() {
             }),
         })
         .unwrap();
-    assert_eq!((h.resolved, h.unresolved), (2, 0), "{h:?}");
+    assert_eq!((h.resolved, h.unresolved), (1, 0), "{h:?}");
     assert_eq!(gs.pooled_readers(), 0, "the pool is emptied");
     let a = gs.read_units(&[A]).unwrap().remove(0);
     assert!(
