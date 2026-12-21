@@ -4572,7 +4572,7 @@ pub mod select {
 
         /// The credential [`Selection::token_command`] prints, run in the
         /// repository's top level (`cx.repo_root`) when first asked for, for
-        /// at most [`crate::credential::TIMEOUT`] or the connect timeout if
+        /// at most [`crate::credential::timeout`] or the connect timeout if
         /// longer; `None` without a command. A backend asks for it only when
         /// it connects and neither `VCI_STORE_TOKEN` nor the URL gives a
         /// credential.
@@ -4581,7 +4581,7 @@ pub mod select {
                 Credential::command(
                     c.clone(),
                     cx.repo_root.clone(),
-                    self.connect_timeout.value.max(crate::credential::TIMEOUT),
+                    self.connect_timeout.value.max(crate::credential::timeout()),
                 )
             })
         }

@@ -715,8 +715,8 @@ fn the_command_never_reads_vcis_stdin() {
     assert!(text.contains("1 passed"), "{text}");
 }
 
-/// The time the command gets: [`vci_store::credential::TIMEOUT`] (a
-/// minute), or the store's connect timeout when that is longer.
+/// The time the command gets: [`vci_store::credential::timeout`] (a
+/// minute by default), or the store's connect timeout when that is longer.
 #[test]
 fn the_command_gets_a_minute_or_the_connect_timeout() {
     #[derive(serde::Deserialize)]
@@ -739,6 +739,7 @@ fn the_command_gets_a_minute_or_the_connect_timeout() {
         long_running: false,
     };
     assert_eq!(vci_store::credential::TIMEOUT, Duration::from_secs(60));
+    assert_eq!(vci_store::credential::timeout(), Duration::from_secs(60));
     for (connect, given) in [(5, 60), (60, 60), (90, 90)] {
         s.connect_timeout.value = Duration::from_secs(connect);
         let c = s.token_credential(&cx).unwrap();
