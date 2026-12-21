@@ -132,3 +132,5 @@ aimed at shared collectors, dashboards, and comparing runs across CI agents.
   `origin` (`vci fetch --remote origin`, no write to `refs/meta/main`), then
   captures one `vci plan --base-ref HEAD^1` as the `vci-otel-traces` artifact
   so the plan measures skip decisions with the probes actually running.
+  The plan must succeed and report every demo unit skipped (`N to skip, 0 to
+  run`); the artifact is still uploaded when that check fails.

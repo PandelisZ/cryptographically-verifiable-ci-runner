@@ -47,7 +47,8 @@ wait_done() {
     echo "ci-otel-build: release build failed ($build_status)" >&2
     exit "$build_status"
   fi
-  # The capture step is continue-on-error; a failed pull must not fail the job.
+  # Collector setup is continue-on-error; a failed pull must not fail the job.
+  # The smoke plan itself is checked afterwards.
   if wait_file "$dir/pull.status" "collector image pull"; then
     cat "$dir/pull.log"
     local pull_status
