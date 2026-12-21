@@ -1223,6 +1223,7 @@ impl Inner {
                 backend: self.opts.kind,
                 operation: "waiting for another writer",
                 after: self.opts.busy_timeout,
+                detail: String::new(),
             },
             Some(
                 ErrorCode::ReadOnly

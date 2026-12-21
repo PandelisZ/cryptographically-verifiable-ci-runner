@@ -765,6 +765,10 @@ impl Guard<'_> {
             n: &self.conn.statements,
         }
     }
+
+    fn client(&mut self) -> &mut Client {
+        self.client.as_mut().expect("a checked-out client")
+    }
 }
 
 impl Drop for Guard<'_> {
@@ -846,8 +850,19 @@ impl Conn {
         let detail = match &e {
             StoreError::Unavailable { detail, .. } => Some(detail.clone()),
             StoreError::Timeout {
-                operation, after, ..
-            } => Some(format!("{operation} timed out after {after:?}")),
+                operation,
+                after,
+                detail,
+                ..
+            } => {
+                let mut s = format!("{operation} timed out after {after:?}");
+                if !detail.is_empty() {
+                    s.push_str(" (");
+                    s.push_str(detail);
+                    s.push(')');
+                }
+                Some(s)
+            }
             _ => None,
         };
         if let Some(d) = detail {
@@ -941,6 +956,7 @@ impl Conn {
                     backend: KIND,
                     operation: "connecting",
                     after: bound,
+                    detail: String::new(),
                 });
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -960,6 +976,7 @@ impl Conn {
                     backend: KIND,
                     operation: "connecting",
                     after: self.spec.connect_timeout,
+                    detail: String::new(),
                 }
             } else {
                 StoreError::unavailable(
@@ -1008,6 +1025,7 @@ impl Conn {
                     backend: KIND,
                     operation: "a connection from the pool",
                     after: self.spec.connect_timeout,
+                    detail: String::new(),
                 });
             }
             p = self
@@ -1043,6 +1061,7 @@ impl Conn {
                         backend: KIND,
                         operation: "a statement",
                         after: self.spec.statement_timeout,
+                        detail: String::new(),
                     },
                     latch: true,
                     lost: false,
@@ -1052,6 +1071,7 @@ impl Conn {
                         backend: KIND,
                         operation: "a lock",
                         after: LOCK_TIMEOUT,
+                        detail: String::new(),
                     },
                     latch: true,
                     lost: false,
@@ -1111,6 +1131,17 @@ impl Conn {
     pub(crate) fn run<T>(
         &self,
         op: Op,
+        f: impl FnMut(&mut Db<'_>) -> Result<T, postgres::Error>,
+    ) -> Result<T, Fail> {
+        self.run_with_schema_lock(op, None, f)
+    }
+
+    /// As [`run`], and when `lock_key` is set a 55P03 names that schema
+    /// advisory lock and, if `pg_locks` can see it, the holding backend.
+    pub(crate) fn run_with_schema_lock<T>(
+        &self,
+        op: Op,
+        lock_key: Option<&str>,
         mut f: impl FnMut(&mut Db<'_>) -> Result<T, postgres::Error>,
     ) -> Result<T, Fail> {
         let mut attempt = 0;
@@ -1125,14 +1156,85 @@ impl Conn {
                         attempt += 1;
                     }
                     Class::Absent => return Err(Fail::Absent),
-                    Class::Fail { err, latch, lost } => {
+                    Class::Fail {
+                        mut err,
+                        latch,
+                        lost,
+                    } => {
                         g.lost |= lost;
+                        if let (Some(key), Some(db)) = (lock_key, e.as_db_error())
+                            && db.code().code() == "55P03"
+                        {
+                            err = self.schema_lock_timeout(g.client(), key);
+                        }
                         drop(g);
                         return Err(Fail::Store(if latch { self.latch(err) } else { err }));
                     }
                 },
             }
         }
+    }
+
+    /// Timeout for a schema advisory-lock wait that ran out. The key is
+    /// always named; the holder is added when `pg_locks` and
+    /// `pg_stat_activity` can see it on this connection.
+    fn schema_lock_timeout(&self, client: &mut Client, lock_key: &str) -> StoreError {
+        let mut detail = lock_key.to_owned();
+        if let Some((pid, query)) = self.advisory_lock_holder(client, lock_key) {
+            detail.push_str(&format!("; held by pid {pid}"));
+            if !query.is_empty() {
+                detail.push_str(": ");
+                detail.push_str(&query);
+            }
+        }
+        StoreError::Timeout {
+            backend: KIND,
+            operation: "a lock",
+            after: LOCK_TIMEOUT,
+            detail,
+        }
+    }
+
+    /// The backend holding `hashtext(lock_key)` as an advisory lock, if
+    /// this role can read it. The failed wait left the transaction aborted,
+    /// so this rolls back first. A lookup failure adds nothing.
+    fn advisory_lock_holder(&self, client: &mut Client, lock_key: &str) -> Option<(i32, String)> {
+        let _ = client.batch_execute("ROLLBACK");
+        let rows = client
+            .query(
+                "SELECT a.pid, a.query
+                 FROM pg_locks l
+                 JOIN pg_stat_activity a ON a.pid = l.pid
+                 WHERE l.locktype = 'advisory'
+                   AND l.granted
+                   AND l.objsubid = 1
+                   AND l.pid <> pg_backend_pid()
+                   AND l.database = (
+                     SELECT oid FROM pg_database WHERE datname = current_database()
+                   )
+                   AND (
+                     CASE WHEN l.classid = 0 THEN l.objid::bigint
+                          ELSE l.objid::bigint - 4294967296
+                     END
+                   ) = hashtext($1)::bigint
+                 ORDER BY a.pid
+                 LIMIT 1",
+                &[&lock_key],
+            )
+            .ok()?;
+        let row = rows.first()?;
+        let pid: i32 = row.get(0);
+        let query: String = row.get::<_, Option<String>>(1).unwrap_or_default();
+        let mut query = self.secret.scrub(query.trim());
+        if let Some(p) = &self.password {
+            query = p.scrub(&query);
+        }
+        const MAX: usize = 200;
+        if query.len() > MAX {
+            query.truncate(query.floor_char_boundary(MAX));
+            query.push('…');
+        }
+        Some((pid, query))
     }
 
     /// Whether connecting now would run `[store] token_command`

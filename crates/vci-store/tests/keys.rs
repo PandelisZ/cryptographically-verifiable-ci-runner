@@ -553,6 +553,7 @@ fn errors_say_what_happened() {
                 backend: "postgres",
                 operation: "connecting",
                 after: std::time::Duration::from_secs(5),
+                detail: String::new(),
             },
             "postgres store: connecting timed out after 5s",
             "timeout",

@@ -2854,7 +2854,9 @@ the additions missing asks again at its next check, since any writer may add the
 
 - The first write creates or upgrades the schema in one transaction, under `SELECT
   pg_advisory_xact_lock(hashtext('vci-store:' || <schema>))`. Concurrent `CREATE … IF NOT EXISTS` otherwise races on
-  `pg_type`.
+  `pg_type`. A wait that hits `lock_timeout` (10 s, SQLSTATE 55P03) fails as `Timeout{operation: "a lock"}` whose
+  detail names that key (`vci-store:<schema>`) and, when `pg_locks` and `pg_stat_activity` can see it, the holding
+  backend's pid and query. The timeout itself is unchanged.
 - (2.9) A schema that lacks the format-3 additions gets them from the first write of this vci (`put`, `remove`, the
   object writes, a batch's `finish`; not `put_manifest` or `remove_manifests`, which touch nothing new) **in a
   request of its own before the write**, the same DDL transaction under the same lock, so a batch's transaction never
