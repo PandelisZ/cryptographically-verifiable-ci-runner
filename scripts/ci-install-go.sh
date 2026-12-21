@@ -13,11 +13,23 @@ if [ -z "$ver" ]; then
   exit 2
 fi
 
+use_go() {
+  local root=$1
+  echo "$root/bin" >>"${GITHUB_PATH:-/dev/null}"
+  # Later steps must use this toolchain, not download another.
+  if [ -n "${GITHUB_ENV:-}" ]; then
+    echo "GOROOT=$root" >>"$GITHUB_ENV"
+    echo "GOTOOLCHAIN=local" >>"$GITHUB_ENV"
+  fi
+  export PATH="$root/bin:$PATH"
+  export GOROOT="$root"
+  export GOTOOLCHAIN=local
+  "$root/bin/go" version
+}
+
 tc="/opt/hostedtoolcache/go/${ver}/x64"
 if [ -x "$tc/bin/go" ]; then
-  echo "$tc/bin" >>"${GITHUB_PATH:-/dev/null}"
-  export PATH="$tc/bin:$PATH"
-  go version
+  use_go "$tc"
   exit 0
 fi
 
@@ -25,6 +37,4 @@ dest="${RUNNER_TEMP:-/tmp}/go-${ver}"
 mkdir -p "$dest"
 curl -fsSL --retry 3 -o /tmp/go.tgz "https://go.dev/dl/go${ver}.linux-amd64.tar.gz"
 tar -C "$dest" --strip-components=1 -xzf /tmp/go.tgz
-echo "$dest/bin" >>"${GITHUB_PATH:-/dev/null}"
-export PATH="$dest/bin:$PATH"
-"$dest/bin/go" version
+use_go "$dest"

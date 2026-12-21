@@ -349,8 +349,6 @@ jobs:
           cache-on-failure: true
           cache-workspace-crates: true
       - name: Store tests
-        env:
-          CARGO_TEST_JOBS: "8"
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git config --global user.email ci@vci.invalid
@@ -623,13 +621,16 @@ jobs:
             ~/go/pkg/mod
             ~/.cache/go-build
           key: store-cli-go-${{ runner.os }}-${{ hashFiles('fixtures/go-abcd/go.sum') }}
+      - name: Wait for the store CLI test compile
+        run: scripts/ci-bg.sh wait store-cli-compile
+      # Compile and `go test` both want the runner's CPUs and memory. Warm
+      # the fixture only after the test binaries are built, so the timing
+      # assertions in store_backends are not competing with rustc.
       - name: The fixture's Go modules
         run: |
           cd fixtures/go-abcd
           go mod download
           go test -run='^$' ./...
-      - name: Wait for the store CLI test compile
-        run: scripts/ci-bg.sh wait store-cli-compile
       - name: Store selection and the stores end to end
         run: |
           for i in $(seq 30); do curl -sf "$VCI_TEST_LIBSQL_URL/health" >/dev/null && break; sleep 1; done
@@ -668,15 +669,15 @@ jobs:
             ~/go/pkg/mod
             ~/.cache/go-build
           key: store-cli-credential-go-${{ runner.os }}-${{ hashFiles('fixtures/go-abcd/go.sum') }}
+      - name: sqld 0.24.32
+        run: scripts/ci-install-sqld.sh
+      - name: Wait for the credential test compile
+        run: scripts/ci-bg.sh wait credential-compile
       - name: The fixture's Go modules
         run: |
           cd fixtures/go-abcd
           go mod download
           go test -run='^$' ./...
-      - name: sqld 0.24.32
-        run: scripts/ci-install-sqld.sh
-      - name: Wait for the credential test compile
-        run: scripts/ci-bg.sh wait credential-compile
       - name: libSQL tokens against a server that checks them
         run: scripts/ci-credential-tests.sh
 
