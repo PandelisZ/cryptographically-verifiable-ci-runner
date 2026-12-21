@@ -302,20 +302,22 @@ pub(crate) fn ensure(inner: &Inner) -> Result<(), StoreError> {
     }
     let sql = &inner.schema_sql;
     let vci_version = env!("CARGO_PKG_VERSION");
-    let r = inner.conn.run(MIGRATE, |db| {
-        let mut tx = db.tx()?;
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtext($1))",
-            &[(&sql.lock_key, Type::TEXT)],
-        )?;
-        tx.batch_execute(&sql.ddl)?;
-        tx.execute(&sql.insert_version, &[(&vci_version, Type::TEXT)])?;
-        let rows = tx.query(&sql.version, &[(&sql.objects_regclass, Type::TEXT)])?;
-        tx.commit()?;
-        rows.first()
-            .map(|r| Ok((r.try_get::<_, i32>(0)?, r.try_get::<_, bool>(1)?)))
-            .transpose()
-    });
+    let r = inner
+        .conn
+        .run_with_schema_lock(MIGRATE, Some(&sql.lock_key), |db| {
+            let mut tx = db.tx()?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1))",
+                &[(&sql.lock_key, Type::TEXT)],
+            )?;
+            tx.batch_execute(&sql.ddl)?;
+            tx.execute(&sql.insert_version, &[(&vci_version, Type::TEXT)])?;
+            let rows = tx.query(&sql.version, &[(&sql.objects_regclass, Type::TEXT)])?;
+            tx.commit()?;
+            rows.first()
+                .map(|r| Ok((r.try_get::<_, i32>(0)?, r.try_get::<_, bool>(1)?)))
+                .transpose()
+        });
     let advice = if state == State::Absent {
         advice(&inner.schema)
     } else {
@@ -362,28 +364,30 @@ pub(crate) fn finish(inner: &Inner) -> Result<Finish, StoreError> {
     inner.ready()?;
     ensure(inner)?;
     let sql = &inner.schema_sql;
-    let r = inner.conn.run(MIGRATE, |db| {
-        let mut tx = db.tx()?;
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtext($1))",
-            &[(&sql.lock_key, Type::TEXT)],
-        )?;
-        let rows = tx.query(&sql.version, &[(&sql.objects_regclass, Type::TEXT)])?;
-        let version: i32 = rows.first().map(|r| r.try_get(0)).transpose()?.unwrap_or(0);
-        if version.max(0) as u32 >= SUPPORTED {
+    let r = inner
+        .conn
+        .run_with_schema_lock(MIGRATE, Some(&sql.lock_key), |db| {
+            let mut tx = db.tx()?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1))",
+                &[(&sql.lock_key, Type::TEXT)],
+            )?;
+            let rows = tx.query(&sql.version, &[(&sql.objects_regclass, Type::TEXT)])?;
+            let version: i32 = rows.first().map(|r| r.try_get(0)).transpose()?.unwrap_or(0);
+            if version.max(0) as u32 >= SUPPORTED {
+                tx.commit()?;
+                return Ok(Finish::Already);
+            }
+            let rows = tx.query(&sql.format_one_rows, &[])?;
+            let n: i64 = rows.first().map(|r| r.try_get(0)).transpose()?.unwrap_or(0);
+            if n > 0 {
+                tx.commit()?;
+                return Ok(Finish::FormatOneRows(n.max(0) as u64));
+            }
+            tx.batch_execute(&sql.finish)?;
             tx.commit()?;
-            return Ok(Finish::Already);
-        }
-        let rows = tx.query(&sql.format_one_rows, &[])?;
-        let n: i64 = rows.first().map(|r| r.try_get(0)).transpose()?.unwrap_or(0);
-        if n > 0 {
-            tx.commit()?;
-            return Ok(Finish::FormatOneRows(n.max(0) as u64));
-        }
-        tx.batch_execute(&sql.finish)?;
-        tx.commit()?;
-        Ok(Finish::Done)
-    });
+            Ok(Finish::Done)
+        });
     match r {
         Ok(Finish::Done) => {
             inner.version.store(SUPPORTED, Ordering::Relaxed);

@@ -1209,6 +1209,7 @@ impl Remote {
             backend: KIND,
             operation: "this process's writes (the server took them too slowly)",
             after: Duration::from_secs(self.write_time_budget().as_secs()),
+            detail: String::new(),
         }
     }
 
@@ -1757,6 +1758,7 @@ impl Remote {
                 "a read of values (its keys not read within its time)"
             },
             after: budget,
+            detail: String::new(),
         };
         if Instant::now() >= until {
             out.failed.extend(keys.iter().map(|k| (*k).to_owned()));

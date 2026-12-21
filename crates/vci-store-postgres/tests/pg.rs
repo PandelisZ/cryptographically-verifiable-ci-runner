@@ -721,6 +721,56 @@ fn absent_not_initialized_and_incompatible() {
     ));
 }
 
+/// A schema advisory-lock wait that hits the 10 s timeout names the lock
+/// key, and the holder when `pg_locks` can see it. The timeout stays 10 s.
+#[test]
+fn a_schema_lock_timeout_names_the_key_and_the_holder() {
+    let Some(db) = pg() else { return };
+    let key = format!("vci-store:{}", db.schema);
+    let mut holder = postgres::Client::connect(&db.url, postgres::NoTls).expect("holder");
+    holder
+        .execute("SELECT pg_advisory_lock(hashtext($1))", &[&key])
+        .expect("hold the schema lock");
+    let pid: i32 = holder
+        .query_one("SELECT pg_backend_pid()", &[])
+        .expect("holder pid")
+        .get(0);
+    let s = db.open();
+    let t = Instant::now();
+    let err = s
+        .put_for_test(UNIT_A, S1, &hex64(1), Some(&hint(1)), b"x")
+        .expect_err("the held schema lock");
+    let waited = t.elapsed();
+    holder
+        .execute("SELECT pg_advisory_unlock(hashtext($1))", &[&key])
+        .expect("release the schema lock");
+    match &err {
+        StoreError::Timeout {
+            operation: "a lock",
+            after,
+            detail,
+            ..
+        } => {
+            assert_eq!(*after, Duration::from_secs(10));
+            assert!(
+                detail.contains(&key),
+                "the error names the schema lock key: {detail}"
+            );
+            assert!(
+                detail.contains(&format!("pid {pid}")),
+                "the error names the holder: {detail}"
+            );
+        }
+        other => panic!("expected Timeout, got {other:?}"),
+    }
+    let text = err.to_string();
+    assert!(text.contains(&key), "{text}");
+    assert!(
+        waited >= Duration::from_secs(9) && waited < Duration::from_secs(15),
+        "{waited:?}"
+    );
+}
+
 /// Test 7: a statement over the timeout is a Timeout, and later calls fail
 /// at once.
 #[test]

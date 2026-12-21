@@ -1404,6 +1404,9 @@ pub enum StoreError {
         operation: &'static str,
         /// How long.
         after: std::time::Duration,
+        /// Extra context when the backend has it: a lock key, the holder.
+        /// Empty when there is nothing to add.
+        detail: String,
     },
     /// The store does not exist where a write expected it, and this role or
     /// file cannot create it.
@@ -1526,7 +1529,14 @@ impl fmt::Display for StoreError {
                 backend,
                 operation,
                 after,
-            } => write!(f, "{backend} store: {operation} timed out after {after:?}"),
+                detail,
+            } => {
+                write!(f, "{backend} store: {operation} timed out after {after:?}")?;
+                if !detail.is_empty() {
+                    write!(f, " ({detail})")?;
+                }
+                Ok(())
+            }
             StoreError::NotInitialized { backend, advice } => {
                 write!(f, "{backend} store is not set up: {advice}")
             }

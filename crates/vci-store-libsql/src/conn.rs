@@ -1059,6 +1059,7 @@ impl Conn {
                     backend: KIND,
                     operation: "a connection from the pool",
                     after: self.connect_timeout,
+                    detail: String::new(),
                 });
             }
             p = self
@@ -1107,6 +1108,7 @@ impl Conn {
                     backend: KIND,
                     operation: "the server's first answer",
                     after: self.first_answer_timeout(),
+                    detail: String::new(),
                 }),
                 true,
                 true,
@@ -1138,6 +1140,7 @@ impl Conn {
                         backend: KIND,
                         operation: "waiting for the libsql write lock (another writer, or a stalled sqld under multi-writer load; vci fails open and re-runs)",
                         after: self.timeout,
+                        detail: String::new(),
                     }),
                     false,
                     false,
@@ -1465,6 +1468,7 @@ impl Conn {
                         } else {
                             timeout
                         },
+                        detail: String::new(),
                     };
                     timed_out += 1;
                     // A hint is dropped (nothing waits for it), a read
@@ -1846,6 +1850,7 @@ impl Conn {
                     after: Duration::from_millis(
                         u64::try_from(now.duration_since(began).as_millis()).unwrap_or(u64::MAX),
                     ),
+                    detail: String::new(),
                 });
             }
             under_way = self
