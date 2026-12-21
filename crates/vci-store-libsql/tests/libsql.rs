@@ -1909,6 +1909,63 @@ fn a_replica_syncs_what_changed() {
     assert_eq!(std::fs::read(&local).unwrap(), before);
 }
 
+/// Concurrent handles on one replica file (each syncs when it opens) while
+/// another handle writes: after the writer finishes, a fresh handle holds
+/// every write. Without a lock on the file, a sync that fetched before a
+/// write can apply that snapshot afterwards and advance `<file>.sync` past
+/// the write, so the row stays missing.
+#[test]
+fn concurrent_replica_syncs_keep_every_write() {
+    let Some((w, ns)) = remote() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.libsql");
+    w.put_for_test(
+        "src/seed.test.ts",
+        S1,
+        &hex64(1),
+        Some(&hint(1)),
+        &envelope(None, "seed"),
+    )
+    .unwrap();
+    let writer = testkit::open_replica(&ns, &path).unwrap();
+    assert_eq!(writer.count().unwrap(), 1);
+    let done = AtomicBool::new(false);
+    const WRITES: u8 = 40;
+    std::thread::scope(|sc| {
+        for _ in 0..8 {
+            let path = path.clone();
+            let ns = ns.clone();
+            let done = &done;
+            sc.spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let r = testkit::open_replica(&ns, &path).unwrap();
+                    let _ = r.list_all();
+                    let _ = r.count();
+                }
+            });
+        }
+        for i in 0..WRITES {
+            writer
+                .put_for_test(
+                    &format!("src/w{i}.test.ts"),
+                    S1,
+                    &hex64(i.wrapping_add(2)),
+                    Some(&hint(i as i64 + 2)),
+                    &envelope(None, "w"),
+                )
+                .unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    drop(writer);
+    let r = testkit::open_replica(&ns, &path).unwrap();
+    assert_eq!(
+        r.count().unwrap(),
+        1 + WRITES as usize,
+        "a concurrent sync lost a write-through"
+    );
+}
+
 /// A replica opened before anything was stored (the first `vci run` on a
 /// new database: its sync finds no tables) becomes a replica with its first
 /// write: the write goes through to the file, and the next handle syncs
