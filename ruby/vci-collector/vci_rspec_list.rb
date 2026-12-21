@@ -8,11 +8,12 @@
 # The light probe loads `vci_probe.rb` when that file is present. Boot
 # probes and test processes still load `vci_collector.rb`.
 #
-# RUBYOPT loads this file before `require "bundler/setup"`. It must not
-# require a gem: activating Ruby's default `json` here makes Bundler refuse
-# a Gemfile that pins a different `json` (CI's Ruby 3.4.9 ships json 2.9.1;
-# the demo app pins 3.0.2). The list line is encoded below, as the
-# collector encodes its own JSON.
+# RUBYOPT loads this file before RSpec. It must not require a gem:
+# activating Ruby's default `json` here makes Bundler refuse a Gemfile
+# that pins a different `json` (CI's Ruby 3.4.9 ships json 2.9.1; the
+# demo app pins 3.0.2), and listing falls back to `bundler/setup` when a
+# required file needs the rest of the bundle. The list line is encoded
+# below, as the collector encodes its own JSON.
 
 module VciCollector
   module RSpecSupport
@@ -81,18 +82,174 @@ module VciCollector
 
       # The files `rspec` with no file arguments would run. `.rspec`
       # `--require`s are loaded by ConfigurationOptions, as in a run.
+      #
+      # Listing only needs RSpec and the files `.rspec` requires. Loading
+      # the whole bundle (`bundler/setup`) activates every gem in the
+      # lockfile and was most of the listing process. The lockfile versions
+      # of `rspec-core`, `rspec-expectations`, `rspec-mocks` and their
+      # runtime dependencies are activated first; if a required file needs
+      # another gem, or a loaded gem is not the lockfile version, listing
+      # falls back to `bundler/setup`.
       def list!(args)
+        listed = false
+        begin
+          prepare_rspec_from_lockfile!
+          listed = emit_list!(args, true)
+        rescue LoadError, StandardError
+          listed = false
+        end
+        return if listed
+
+        require "bundler/setup"
+        require "rspec/core"
+        unless emit_list!(args, false)
+          warn "vci_collector: RSpec could not load its configuration (see above)"
+          exit 1
+        end
+      end
+
+      def prepare_rspec_from_lockfile!
+        versions, deps = lockfile_specs
+        @lock_versions = versions
+        raise LoadError, "no rspec-core in the lockfile" unless versions["rspec-core"]
+
+        # `.rspec` usually loads spec_helper, which configures expectations
+        # and mocks. rspec-rails is left out: activating it would pull Rails.
+        need = ["rspec-core"]
+        %w[rspec-expectations rspec-mocks diff-lcs].each do |name|
+          need << name if versions[name]
+        end
+        seen = {}
+        until need.empty?
+          name = need.pop
+          next if seen[name]
+
+          seen[name] = true
+          (deps[name] || []).each { |dep| need << dep }
+        end
+        roots = gem_lib_roots
+        seen.each_key do |name|
+          ver = versions[name]
+          raise LoadError, "#{name} is not in the lockfile" unless ver
+
+          activate_locked_gem!(name, ver)
+          lib = find_gem_lib(name, ver, roots)
+          raise LoadError, "#{name} #{ver} is not installed" unless lib
+
+          $LOAD_PATH.unshift(lib) unless $LOAD_PATH.include?(lib)
+        end
+        require "rspec/core"
+      end
+
+      def activate_locked_gem!(name, ver)
+        gem name, "=#{locked_gem_version(ver)}"
+      rescue Gem::LoadError => e
+        raise LoadError, e.message
+      end
+
+      def locked_gem_version(locked)
+        return locked if Gem::Version.correct?(locked)
+
+        locked.split("-", 2).first
+      end
+
+      def loaded_gems_match_lockfile?
+        versions = @lock_versions || {}
+        Gem.loaded_specs.each do |name, spec|
+          locked = versions[name]
+          if locked
+            ver = spec.version.to_s
+            return false unless locked == ver || locked.start_with?("#{ver}-")
+          elsif !spec.default_gem?
+            return false
+          end
+        end
+        true
+      end
+
+      def lockfile_specs
+        gemfile = ENV["BUNDLE_GEMFILE"].to_s
+        gemfile = File.expand_path("Gemfile") if gemfile.empty?
+        lock = "#{gemfile}.lock"
+        lock = File.expand_path("Gemfile.lock") unless File.file?(lock)
+        lock = File.expand_path("gems.locked") unless File.file?(lock)
+        raise LoadError, "no lockfile" unless File.file?(lock)
+
+        versions = {}
+        deps = Hash.new { |h, k| h[k] = [] }
+        section = nil
+        current = nil
+        File.foreach(lock) do |line|
+          if line =~ /^(GEM|GIT|PATH)\s*$/
+            section = $1
+            current = nil
+            next
+          end
+          if line =~ /^\S/
+            section = nil
+            current = nil
+            next
+          end
+          next unless section
+
+          if line =~ /^    ([^ ].*?) \(([^)]+)\)\s*$/
+            current = $1
+            versions[current] = $2
+          elsif current && line =~ /^      ([^ (]+)/
+            deps[current] << $1
+          end
+        end
+        [versions, deps]
+      end
+
+      def gem_lib_roots
+        roots = []
+        %w[BUNDLE_PATH GEM_HOME].each do |key|
+          value = ENV[key].to_s
+          roots << value unless value.empty?
+        end
+        config = File.expand_path(".bundle/config")
+        if File.file?(config)
+          File.foreach(config) do |line|
+            if line =~ /BUNDLE_PATH:\s*["']?([^"'\s]+)/
+              roots << File.expand_path($1)
+            end
+          end
+        end
+        roots.concat(Gem.path)
+        roots << File.expand_path("vendor/bundle")
+        roots.uniq
+      end
+
+      def find_gem_lib(name, ver, roots)
+        roots.each do |root|
+          direct = File.join(root, "gems", "#{name}-#{ver}", "lib")
+          return direct if File.directory?(direct)
+
+          Dir.glob(File.join(root, "gems", "#{name}-#{ver}-*", "lib")).each do |path|
+            return path if File.directory?(path)
+          end
+          Dir.glob(File.join(root, "ruby", "*", "gems", "#{name}-#{ver}*", "lib")).each do |path|
+            return path if File.directory?(path)
+          end
+        end
+        nil
+      end
+
+      def emit_list!(args, check_lock)
         install_if_loaded
         opts = ::RSpec::Core::ConfigurationOptions.new(args)
         config = ::RSpec.configuration
         opts.configure(config)
         world = ::RSpec.world
         if world.wants_to_quit || world.non_example_failure
-          warn "vci_collector: RSpec could not load its configuration (see above)"
-          exit 1
+          return false
         end
+        return false if check_lock && !loaded_gems_match_lockfile?
+
         files = config.files_to_run.map { |f| File.expand_path(f) }
         $stdout.puts "VCI-RSPEC-LIST #{list_json(files, config)}"
+        true
       end
 
       def list_json(files, config)

@@ -339,7 +339,9 @@ pub const RSPEC_RUN_SCRIPT: &str =
     "require \"bundler/setup\"; require \"rspec/core\"; $0 = \"rspec\"; RSpec::Core::Runner.invoke";
 
 /// Lists the files `rspec` would run (`VciCollector::RSpecSupport.list!`).
-const RSPEC_LIST_SCRIPT: &str = "require \"bundler/setup\"; require \"rspec/core\"; $0 = \"rspec\"; VciCollector::RSpecSupport.list!(ARGV)";
+/// The helper activates the lockfile's RSpec gems and falls back to
+/// `bundler/setup` when a required file needs the rest of the bundle.
+const RSPEC_LIST_SCRIPT: &str = "$0 = \"rspec\"; VciCollector::RSpecSupport.list!(ARGV)";
 
 /// Arguments every RSpec process gets: read the project's `.rspec` and no
 /// other options file (`~/.rspec`, `$XDG_CONFIG_HOME/rspec/options` and

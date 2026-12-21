@@ -578,8 +578,10 @@ db:test:prepare`) is started with `VCI_RAILS_MODE=engine`, in which the collecto
   loads `vci_collector.rb`.
 - RSpec listing (`list_test_files`): mode `plain`, `VCI_RAILS_RUNNER=rspec`, `RUBYOPT` loads
   `vci_rspec_list.rb` (the collector when that file is absent; the helper requires no gem, because
-  `RUBYOPT` loads it before Bundler), `ruby -e 'require "bundler/setup";
-  require "rspec/core"; $0 = "rspec"; VciCollector::RSpecSupport.list!(ARGV)' -- --options .rspec`: RSpec's
+  `RUBYOPT` loads it before Bundler), `ruby -e '$0 = "rspec"; VciCollector::RSpecSupport.list!(ARGV)' --
+  --options .rspec`: the helper activates the lockfile versions of `rspec-core`, `rspec-expectations`,
+  `rspec-mocks` and their runtime dependencies, falls back to `bundler/setup` when a `.rspec` `--require`
+  needs another gem or a loaded gem is not the lockfile version, and RSpec's
   `ConfigurationOptions` configure `RSpec.configuration` (default path, pattern, exclude pattern; `.rspec`'s
   `--require`s are loaded) and the process prints `VCI-RSPEC-LIST {files: [<abs>...], defaultPath, pattern,
   excludePattern}`. A file outside the project dir, or a load error, is an error.
