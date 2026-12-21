@@ -5873,6 +5873,10 @@ module VciCollector
       # pattern, exclude_pattern, as .rspec and SPEC_OPTS set them; files
       # .rspec requires are loaded, as they would be).
       def list!(args)
+        unless defined?(::RSpec::Core::Configuration)
+          require "bundler/setup"
+          require "rspec/core"
+        end
         opts = ::RSpec::Core::ConfigurationOptions.new(args)
         config = ::RSpec.configuration
         opts.configure(config)
