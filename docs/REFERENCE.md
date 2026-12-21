@@ -2935,7 +2935,7 @@ token_command = ["com", "secrets", "get", "vci-store-token", "--org", "vex"]
   password in a PostgreSQL connection string), then the command; when the environment gives a token the command is never
   run. CI, which sets `VCI_STORE_URL` and `VCI_STORE_TOKEN` from secrets, never runs it, as long as `VCI_STORE_TOKEN` is
   not empty: an empty variable counts as unset.
-- **Bounded.** After 60 s (or the connect timeout, when longer) it is stopped with every process it started: it runs
+- **Bounded.** After 60 s (or the connect timeout, when longer; `VCI_TOKEN_COMMAND_TIMEOUT_SECS` sets the 60 s) it is stopped with every process it started: it runs
   in a process group of its own, which is killed. So it cannot prompt on the terminal (the system stops it until the
   timeout; sign in first: `com login`, `op signin`, `ssh-add`), and a Ctrl-C that stops vci does not reach it.
 - **When it fails** (it is not found, exits non-zero, is killed by a signal or stopped after its time, or prints

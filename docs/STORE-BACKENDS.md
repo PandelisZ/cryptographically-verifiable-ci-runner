@@ -1197,6 +1197,7 @@ share one handle, one pool and one circuit breaker. On any error, selecting or o
 | `VCI_STORE_NAMESPACE` | a shared server's namespace (PostgreSQL, libSQL) | `[store.postgres]` or `[store.libsql] namespace`, else the repository id (smallest root commit) |
 | `VCI_STORE_CONNECT_TIMEOUT_SECS` | bound on connecting, in seconds (a number, more than 0 and at most 3600) | 5 |
 | `VCI_STORE_TIMEOUT_SECS` | bound on one statement or request, same form | 30 (a network backend lifts it to 10 min for `vci prune`, `OpenContext::long_running`) |
+| `VCI_TOKEN_COMMAND_TIMEOUT_SECS` | seconds `[store] token_command` may run (more than 0 and at most 3600); the command still gets the connect timeout when that is longer | 60 |
 | `VCI_STORE_SYNC` | `off` disables SQLite `synchronous`, in git-meta's store (which also turns it off when `CI` is set) and in the SQLite backend and libSQL's files (which do not look at `CI`); `replica` asks the libSQL store for its replica mode | unchanged |
 | `VCI_STORE_MAX_AGE_DAYS` | 2.10: `vci prune` removes a unit's attestations issued more than this many days ago but its newest by each signer (0: no limit, at most 3650) | `[store] max_age_days`, else 14 |
 | `VCI_STORE_DELETION_RECORDS_HOURS` | 2.10, git-meta: hours a deletion record stays in the metadata tree (0 to 720) | `[store] deletion_records_hours`, else 6 |
@@ -1392,7 +1393,7 @@ token_command = ["com", "secrets", "get", "vci-store-token", "--org", "vex"]
   (`credential::discard`), so the command never blocks on it and nothing it wrote there is kept. Once the command exits,
   what it wrote on stdout is read within a second, even when a process it started (a secrets tool's daemon) keeps the
   pipe open. On unix the command leads a process group of its own (`process_group(0)`): after 60 s (or the connect
-  timeout, when longer, `Credential::timeout`) the whole group is killed (`kill -KILL -<pgid>`, as the Rails adapter
+  timeout, when longer, `Credential::timeout`; `VCI_TOKEN_COMMAND_TIMEOUT_SECS` sets the 60 s) the whole group is killed (`kill -KILL -<pgid>`, as the Rails adapter
   stops a test file, since the crate has no unsafe code to call `kill(2)`), so a wrapper script's program or each stage
   of a `sh -c` pipeline is stopped with it, and the command is waited for. Two consequences: outside the terminal's
   foreground group the command cannot prompt there (the system stops a process that reads the terminal, until the

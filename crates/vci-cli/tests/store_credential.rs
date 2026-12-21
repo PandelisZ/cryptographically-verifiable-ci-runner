@@ -137,6 +137,7 @@ const SCRUB: &[&str] = &[
     "NODE_OPTIONS",
     "CI",
     "GOMAXPROCS",
+    "VCI_TOKEN_COMMAND_TIMEOUT_SECS",
 ];
 
 /// The fixture's packages, plus the one that dumps its environment.
@@ -931,9 +932,11 @@ fn a_token_command_that_fails_fails_open() {
     w.assert_no_token(&outs);
 }
 
-/// 4. A helper that hangs is stopped after a minute, with what it started
+/// 4. A helper that hangs is stopped after its bound, with what it started
 ///    (its process group is killed: here a program it runs without
-///    `exec`), and the store fails open.
+///    `exec`), and the store fails open. The default bound is a minute
+///    ([`vci_store::credential::TIMEOUT`]); this test sets a 2 s bound so
+///    the same kill and fail-open are proved without waiting that minute.
 #[test]
 fn a_token_command_that_hangs_is_stopped_and_fails_open() {
     let Some(w) = World::new() else { return };
@@ -946,22 +949,24 @@ fn a_token_command_that_hangs_is_stopped_and_fails_open() {
         ),
     );
     w.use_store(&com);
+    let bound = Duration::from_secs(2);
     let started = Instant::now();
-    let (plan, out) = w.plan(&[]);
+    let (plan, out) = w.plan(&[
+        ("VCI_TOKEN_COMMAND_TIMEOUT_SECS", "2"),
+        // The command gets the longer of this and the connect timeout.
+        ("VCI_STORE_CONNECT_TIMEOUT_SECS", "2"),
+    ]);
     let took = started.elapsed();
     assert!(plan.skip.is_empty(), "{plan:?}");
     assert_eq!(plan.run, set(UNITS));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains(&format!(
-            "the token_command ({com} secrets get vci-store-token --org vex) did not finish within 60 s (it was stopped); {HINT}"
+            "the token_command ({com} secrets get vci-store-token --org vex) did not finish within 2 s (it was stopped); {HINT}"
         )),
         "{err}"
     );
-    assert!(
-        took >= Duration::from_secs(60) && took < Duration::from_secs(150),
-        "{took:?}"
-    );
+    assert!(took >= bound && took < Duration::from_secs(30), "{took:?}");
     assert_eq!(w.helper_runs(), 1);
     // The program the helper ran is gone too.
     let pid = std::fs::read_to_string(&pid_file).unwrap();

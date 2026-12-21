@@ -41,7 +41,7 @@
 //!   pipeline's stage that echoes its input, a wrapper's log line, a
 //!   passphrase cut at its spaces), which no scrubbing can be sure to find.
 //! * **Bounded.** On unix the command leads a process group of its own.
-//!   After [`TIMEOUT`] (or the store's connect timeout, when longer) the
+//!   After [`timeout`] (or the store's connect timeout, when longer) the
 //!   whole group is killed, so a pipeline or a wrapper script leaves
 //!   nothing running, and the command is waited for. Being outside the
 //!   terminal's foreground group, it cannot prompt there (the system stops
@@ -71,8 +71,29 @@ use crate::StoreError;
 use crate::select::{NEVER_TO_CHILDREN, Secret};
 
 /// How long a token command may take, at least (a store's longer connect
-/// timeout raises it).
+/// timeout raises it). [`timeout`] reads [`ENV_TIMEOUT`] when that is set.
 pub const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Seconds a token command may take (more than 0, at most 3600). Empty,
+/// unset or invalid: [`TIMEOUT`]. The hang test sets a short value so it
+/// still proves the command and its process group are stopped, without
+/// waiting out the default minute.
+pub const ENV_TIMEOUT: &str = "VCI_TOKEN_COMMAND_TIMEOUT_SECS";
+
+/// [`TIMEOUT`], or [`ENV_TIMEOUT`] when that names 1 to 3600 seconds.
+pub fn timeout() -> Duration {
+    let Ok(raw) = std::env::var(ENV_TIMEOUT) else {
+        return TIMEOUT;
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return TIMEOUT;
+    }
+    match raw.parse::<u64>() {
+        Ok(secs) if (1..=3600).contains(&secs) => Duration::from_secs(secs),
+        _ => TIMEOUT,
+    }
+}
 
 /// The most a token command may print on standard output.
 pub const MAX_OUTPUT: usize = 64 * 1024;

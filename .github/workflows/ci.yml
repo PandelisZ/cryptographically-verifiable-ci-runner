@@ -308,7 +308,10 @@ jobs:
       # HOME in this container is /github/home. Leave CARGO_HOME and
       # RUSTUP_HOME unset: rust-cache hashes those variables, and setting
       # them misses the cache main already saved for this job.
-      - uses: actions/cache@v4
+      # Restore the v1 key main already writes. The v2 cache saved by the
+      # previous run of this job was not restored by the next run.
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
         with:
           path: |
             /github/home/.rustup
@@ -329,10 +332,21 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           cargo --version
           rustc --version
+      - uses: actions/cache/save@v4
+        if: steps.rustup-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            /github/home/.rustup
+            /github/home/.cargo/bin
+            /github/home/.cargo/registry
+            /github/home/.cargo/git
+          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
           cache-on-failure: true
+          cache-workspace-crates: true
       - name: Store tests
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -359,15 +373,9 @@ jobs:
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
           cache-on-failure: true
+          cache-workspace-crates: true
       - name: sqld 0.24.32
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 3 -o /tmp/libsql-server.tar.xz \
-            https://github.com/tursodatabase/libsql/releases/download/libsql-server-v0.24.32/libsql-server-x86_64-unknown-linux-gnu.tar.xz
-          echo "71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f  /tmp/libsql-server.tar.xz" | sha256sum -c -
-          tar -xJf /tmp/libsql-server.tar.xz -C /tmp
-          sudo install -m 755 /tmp/libsql-server-x86_64-unknown-linux-gnu/sqld /usr/local/bin/sqld
-          sqld --version
+        run: scripts/ci-install-sqld.sh
       - name: libSQL store tests
         run: cargo test --locked -p vci-store-libsql
 
@@ -456,10 +464,14 @@ jobs:
           ver=$(sed -n 's/^[[:space:]]*go-version:[[:space:]]*"\(.*\)"/\1/p' .github/actions/demo-setup/action.yml)
           test -n "$ver"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-go@v5
+      - name: Install the demo Go toolchain
+        run: scripts/ci-install-go.sh "${{ steps.demo-go.outputs.version }}"
+      - uses: actions/cache@v4
         with:
-          go-version: ${{ steps.demo-go.outputs.version }}
-          cache-dependency-path: demo/go-app/go.sum
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: otel-build-go-${{ runner.os }}-${{ hashFiles('demo/go-app/go.sum') }}
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.4.9" # same as demo/rails-app/.ruby-version
@@ -594,10 +606,18 @@ jobs:
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
           cache-on-failure: true
+          cache-workspace-crates: true
+      - name: Start compiling the store CLI tests
+        run: scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_select --test store_backends
+      # setup-go restores the module cache and the Go build cache main
+      # already saved. A new cache key missed both, and the store tests
+      # then spent about a minute compiling the fixture under load.
       - uses: actions/setup-go@v5
         with:
           go-version-file: fixtures/go-abcd/go.mod
           cache-dependency-path: fixtures/go-abcd/go.sum
+      - name: Wait for the store CLI test compile
+        run: scripts/ci-bg.sh wait store-cli-compile
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
       - name: Store selection and the stores end to end
@@ -610,8 +630,9 @@ jobs:
   # The credential half of the command-line store tests, on its own job so
   # the two halves of store-cli run side by side. These tests start a sqld
   # that checks JWTs themselves; they do not use store-cli's PostgreSQL or
-  # unauthenticated libSQL services. The hanging token_command test waits
-  # out vci's 60 s timeout beside the other credential tests.
+  # unauthenticated libSQL services. The hanging token_command test proves
+  # the command is stopped after a short bound, beside the other credential
+  # tests.
   store-cli-credential:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -624,14 +645,19 @@ jobs:
         with:
           cache-on-failure: true
           cache-workspace-crates: true
+      - name: Start compiling the credential tests
+        run: scripts/ci-bg.sh start credential-compile -- cargo test --locked --no-run -p vci-store-libsql --test libsql -p vci-cli --test store_credential
+      # Same cache setup-go restores on main: modules and the Go build cache.
       - uses: actions/setup-go@v5
         with:
           go-version-file: fixtures/go-abcd/go.mod
           cache-dependency-path: fixtures/go-abcd/go.sum
-      - name: The fixture's Go modules
-        run: cd fixtures/go-abcd && go mod download
       - name: sqld 0.24.32
         run: scripts/ci-install-sqld.sh
+      - name: Wait for the credential test compile
+        run: scripts/ci-bg.sh wait credential-compile
+      - name: The fixture's Go modules
+        run: cd fixtures/go-abcd && go mod download
       - name: libSQL tokens against a server that checks them
         run: scripts/ci-credential-tests.sh
 

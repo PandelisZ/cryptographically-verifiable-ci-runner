@@ -1881,7 +1881,7 @@ impl Conn {
             (self.timeout, 1, self.probe_timeout())
         };
         let token = if self.db.get().is_none() && self.token.is_some() {
-            vci_store::credential::TIMEOUT
+            vci_store::credential::timeout()
         } else {
             Duration::ZERO
         };

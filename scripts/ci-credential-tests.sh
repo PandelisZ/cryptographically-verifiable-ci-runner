@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build the credential-job test binaries once, then run the libSQL token
-# tests, the rest of store_credential, and the 60 s hanging token_command
-# case together. The hang test waits out vci's timeout, so overlapping it
-# keeps that wait off the job's critical path without a second cold job.
+# tests, the rest of store_credential, and the hanging token_command case
+# together. The hang test proves the command is stopped after its bound
+# (2 s in that test; the product default remains 60 s).
 set -euo pipefail
 
 json=$(mktemp)
