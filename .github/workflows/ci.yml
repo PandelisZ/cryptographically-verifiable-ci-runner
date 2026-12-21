@@ -595,28 +595,14 @@ jobs:
   # secrets kept out of every test's environment, fail open, run, plan,
   # explain, prune, fetch, push and ci on SQLite, PostgreSQL and libSQL
   # (local, remote and replica), and [store] token_command, against a copy of
-  # fixtures/go-abcd. The PostgreSQL service is reached on
-  # localhost, where vci does not require TLS, and so is the libSQL server.
+  # fixtures/go-abcd. PostgreSQL and the libSQL server are reached on
+  # localhost, where vci does not require TLS. GitHub service containers
+  # start before any step; pulling those images beside the compile keeps
+  # the same servers without putting the pull on the critical path.
   # Without go the tests would skip, so the module is downloaded first.
   store-cli:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: vci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-      libsql:
-        image: ghcr.io/tursodatabase/libsql-server:v0.24.32
-        ports:
-          - 8080:8080
     env:
       VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres
       VCI_TEST_POSTGRES: require
@@ -624,6 +610,8 @@ jobs:
       VCI_TEST_LIBSQL: require
     steps:
       - uses: actions/checkout@v4
+      - name: Start PostgreSQL and the libSQL server
+        run: scripts/ci-bg.sh start store-cli-services -- scripts/ci-store-cli-services.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
@@ -640,6 +628,8 @@ jobs:
           cache-dependency-path: fixtures/go-abcd/go.sum
       - name: Wait for the store CLI test compile
         run: scripts/ci-bg.sh wait store-cli-compile
+      - name: Wait for PostgreSQL and the libSQL server
+        run: scripts/ci-bg.sh wait store-cli-services
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
       - name: Store selection and the stores end to end

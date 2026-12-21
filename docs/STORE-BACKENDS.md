@@ -67,8 +67,8 @@ Built and in use (vci 2.8.0):
 - **The temporary-PostgreSQL test helper** (`vci_store_postgres::testkit`, section 14), the temporary libSQL server
   (`vci_store_libsql::testkit`, section 18) and the CI jobs that run all of the above (`store-stock-git`,
   `store-stock-git-libsql`, `store-docs`, `store-cli`, `store-cli-credential`, `store-pg-initdb` in
-  `.github/workflows/ci.yml`; `store-cli` uses the `libsql-server` image as a service
-  container, and `store-stock-git-libsql` and `store-cli-credential` install the matching `sqld` binary so the tests can start a server of their own).
+  `.github/workflows/ci.yml`; `store-cli` starts the `libsql-server` image on
+  localhost beside the compile, and `store-stock-git-libsql` and `store-cli-credential` install the matching `sqld` binary so the tests can start a server of their own).
 
 Not built yet: `vci store init`, `vci store copy`, `vci init --store`, and the action inputs `store` and `store-url`
 (section 9). The questions still open are in section 21.

@@ -4604,7 +4604,7 @@ The libSQL tests take their server from `vci_store_libsql::testkit`: `VCI_TEST_L
 formula installs it), else `turso dev`, else the Docker image `ghcr.io/tursodatabase/libsql-server:v0.24.32`, on a free
 port of 127.0.0.1 and stopped by a watcher process when the test process exits. Tests that share a server keep apart
 by namespace. Without a server they say `skipping` and pass; `VCI_TEST_LIBSQL=require` makes them fail. CI's
-`store-cli` job runs them against that image as a service container;
+`store-cli` job runs them against that image, started on localhost beside the compile;
 `store-stock-git-libsql` and `store-cli-credential` install the matching `sqld` binary and let the tests start a server of their own.
 
 Every runner's end-to-end suite (`e2e.rs` for Vitest, `e2e_node_test.rs`, `e2e_pytest.rs`, `e2e_go.rs`,
