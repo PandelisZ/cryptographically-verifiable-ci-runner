@@ -406,9 +406,9 @@ jobs:
   # binaries stay slim; this job proves `otel` compiles and then plans the
   # demo suite with that binary. It stays a source build: no prebuilt binary
   # carries the `otel` feature. The smoke plan is a real skip-decision
-  # workload: the demo toolchains and dependencies are installed first, and
-  # the attestation store is fetched read-only from origin (this job never
-  # writes refs/meta/main).
+  # workload: the demo toolchains and dependencies are installed while the
+  # release build runs, and the attestation store is fetched read-only from
+  # origin (this job never writes refs/meta/main).
   otel-build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -422,6 +422,11 @@ jobs:
       # in the middle of the plan's rust probe (about 9 s of its wall time).
       # The default toolchain stays stable and the toolchain file is only
       # read, so the units vci considers affected do not change.
+      # Install before rust-cache: that action hashes every installed rustc.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
+          key: otel-build-rust-1.95.0-${{ runner.os }}-v1
       - name: Pre-install the demo's pinned Rust toolchain
         run: |
           channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' demo/cargo-app/rust-toolchain.toml)
@@ -430,8 +435,12 @@ jobs:
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
           cache-on-failure: true
-      - name: Build vci-cli with OpenTelemetry
-        run: cargo build --locked --release -p vci-cli --features otel
+          # Default rust-cache drops workspace crate artifacts, so every run
+          # recompiled vci in release (~90 s) even on a cache hit. Cargo still
+          # rebuilds a crate whose sources changed.
+          cache-workspace-crates: true
+      - name: Start the OpenTelemetry release build
+        run: scripts/ci-otel-build.sh start
 
       # Same demo toolchains as `.github/actions/demo-setup`. Go is the pin
       # that action installs (not go.mod's `go` line: demo-main attests with
@@ -465,7 +474,10 @@ jobs:
         run: |
           (cd demo/pytest-app && uv sync --locked)
           (cd demo/go-app && go mod download)
-          (cd demo/cargo-app && cargo fetch --locked)
+      - name: Wait for the OpenTelemetry release build
+        run: scripts/ci-otel-build.sh wait
+      - name: Fetch the demo cargo dependencies
+        run: cd demo/cargo-app && cargo fetch --locked
 
       # Populate the local git-meta store from origin's refs/meta/main.
       # Read-only: fetch never pushes. Without a store the plan skips the
@@ -509,13 +521,29 @@ jobs:
           docker run -d --name otelcol -p 4317:4317 \
             -v "$out:/out" -v "$out/config.yaml:/etc/otelcol-contrib/config.yaml:ro" \
             otel/opentelemetry-collector-contrib:0.116.1
-          sleep 3
+          for i in $(seq 50); do
+            if bash -c 'echo >/dev/tcp/127.0.0.1/4317' 2>/dev/null; then
+              break
+            fi
+            sleep 0.2
+          done
           # Plan only fails when vci cannot plan (the artifact is still kept).
           OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317 OTEL_SERVICE_NAME=vci-ci \
             target/release/vci plan --base-ref HEAD^1 | tee "$out/vci-plan.txt" \
             || echo "vci plan exited $?"
-          sleep 2
+          for i in $(seq 20); do
+            if [ -s "$out/vci-traces.jsonl" ]; then
+              break
+            fi
+            sleep 0.1
+          done
           docker stop otelcol
+          for i in $(seq 20); do
+            if [ -s "$out/vci-traces.jsonl" ]; then
+              break
+            fi
+            sleep 0.1
+          done
           docker logs otelcol 2>&1 | tail -n 20
           ls -l "$out"
       - uses: actions/upload-artifact@v4
@@ -580,30 +608,14 @@ jobs:
           scripts/ci-cargo-test.sh --locked -p vci-cli --test store_select --test store_backends
 
   # The credential half of the command-line store tests, on its own job so
-  # the two halves of store-cli run side by side.
+  # the two halves of store-cli run side by side. These tests start a sqld
+  # that checks JWTs themselves; they do not use store-cli's PostgreSQL or
+  # unauthenticated libSQL services. The hanging token_command test waits
+  # out vci's 60 s timeout beside the other credential tests.
   store-cli-credential:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: vci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-      libsql:
-        image: ghcr.io/tursodatabase/libsql-server:v0.24.32
-        ports:
-          - 8080:8080
     env:
-      VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres
-      VCI_TEST_POSTGRES: require
-      VCI_TEST_LIBSQL_URL: http://localhost:8080
       VCI_TEST_LIBSQL: require
     steps:
       - uses: actions/checkout@v4
@@ -611,18 +623,17 @@ jobs:
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
           cache-on-failure: true
+          cache-workspace-crates: true
       - uses: actions/setup-go@v5
         with:
           go-version-file: fixtures/go-abcd/go.mod
           cache-dependency-path: fixtures/go-abcd/go.sum
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
-      # The tests start a sqld that checks tokens (from PATH, else the
-      # libsql-server image), with a JWT key.
+      - name: sqld 0.24.32
+        run: scripts/ci-install-sqld.sh
       - name: libSQL tokens against a server that checks them
-        run: |
-          cargo test --locked -p vci-store-libsql --test libsql -- tokens_are_sent_and_never_shown a_token_command_supplies_the_token --nocapture
-          cargo test --locked -p vci-cli --test store_credential
+        run: scripts/ci-credential-tests.sh
 
   # The temporary-PostgreSQL helper's own path: no server is given, so
   # vci_store_postgres::testkit starts a throwaway cluster with the runner's
