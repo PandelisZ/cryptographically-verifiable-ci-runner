@@ -611,7 +611,7 @@ jobs:
   # the two halves of store-cli run side by side. These tests start a sqld
   # that checks JWTs themselves; they do not use store-cli's PostgreSQL or
   # unauthenticated libSQL services. The hanging token_command test waits
-  # out vci's 60 s timeout, so it runs in store-cli-credential-hang.
+  # out vci's 60 s timeout beside the other credential tests.
   store-cli-credential:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -633,32 +633,7 @@ jobs:
       - name: sqld 0.24.32
         run: scripts/ci-install-sqld.sh
       - name: libSQL tokens against a server that checks them
-        run: scripts/ci-credential-tests.sh rest
-
-  # The hanging `[store] token_command` case: vci stops the helper after
-  # 60 s and fails open. Isolated so that wait is not the credential job.
-  store-cli-credential-hang:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      VCI_TEST_LIBSQL: require
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        with:
-          cache-on-failure: true
-          cache-workspace-crates: true
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: fixtures/go-abcd/go.mod
-          cache-dependency-path: fixtures/go-abcd/go.sum
-      - name: The fixture's Go modules
-        run: cd fixtures/go-abcd && go mod download
-      - name: sqld 0.24.32
-        run: scripts/ci-install-sqld.sh
-      - name: A hanging token_command is stopped and fails open
-        run: scripts/ci-credential-tests.sh hang
+        run: scripts/ci-credential-tests.sh
 
   # The temporary-PostgreSQL helper's own path: no server is given, so
   # vci_store_postgres::testkit starts a throwaway cluster with the runner's

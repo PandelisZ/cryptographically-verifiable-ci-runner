@@ -1,31 +1,16 @@
 #!/usr/bin/env bash
-# Build the credential-job test binaries once, then run the requested group.
-# The hang test waits out vci's 60 s token_command timeout, so CI runs it in
-# its own job; the other credential and libSQL token tests stay together.
-#
-# Usage: scripts/ci-credential-tests.sh rest|hang
+# Build the credential-job test binaries once, then run the libSQL token
+# tests, the rest of store_credential, and the 60 s hanging token_command
+# case together. The hang test waits out vci's timeout, so overlapping it
+# keeps that wait off the job's critical path without a second cold job.
 set -euo pipefail
-
-mode=${1:-}
-case "$mode" in
-  rest|hang) ;;
-  *)
-    echo "usage: scripts/ci-credential-tests.sh rest|hang" >&2
-    exit 2
-    ;;
-esac
 
 json=$(mktemp)
 trap 'rm -f "$json"' EXIT
 
-if [ "$mode" = rest ]; then
-  cargo test --locked --no-run --message-format=json \
-    -p vci-store-libsql --test libsql \
-    -p vci-cli --test store_credential >"$json"
-else
-  cargo test --locked --no-run --message-format=json \
-    -p vci-cli --test store_credential >"$json"
-fi
+cargo test --locked --no-run --message-format=json \
+  -p vci-store-libsql --test libsql \
+  -p vci-cli --test store_credential >"$json"
 
 mapfile -t bins < <(
   grep '"reason":"compiler-artifact"' "$json" | grep '"overflow_checks":true,"test":true' \
@@ -52,13 +37,9 @@ if [ -z "$cred_bin" ]; then
   echo "ci-credential-tests: store_credential test binary missing" >&2
   exit 1
 fi
-if [ "$mode" = rest ] && [ -z "$libsql_bin" ]; then
+if [ -z "$libsql_bin" ]; then
   echo "ci-credential-tests: libsql test binary missing" >&2
   exit 1
-fi
-
-if [ "$mode" = hang ]; then
-  exec "$cred_bin" a_token_command_that_hangs_is_stopped_and_fails_open --exact
 fi
 
 fail=0
@@ -66,6 +47,9 @@ fail=0
 pid_libsql=$!
 "$cred_bin" --skip a_token_command_that_hangs_is_stopped_and_fails_open &
 pid_cred=$!
+"$cred_bin" a_token_command_that_hangs_is_stopped_and_fails_open --exact &
+pid_hang=$!
 wait "$pid_libsql" || fail=1
 wait "$pid_cred" || fail=1
+wait "$pid_hang" || fail=1
 exit "$fail"

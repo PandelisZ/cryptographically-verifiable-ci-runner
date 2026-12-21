@@ -4596,7 +4596,7 @@ of its own, dropped with its roles and databases. Without a server, or as root (
 `skipping` and pass; `VCI_TEST_POSTGRES=require` makes them fail instead. CI (`.github/workflows/ci.yml`) runs the
 store crates against a `postgres:16` service container with stock Ubuntu's git (`store-stock-git`), the libSQL crate's tests
 (`store-stock-git-libsql`), the store crates' rustdoc (`store-docs`), the CLI suites with Go and a service container
-(`store-cli`, with the credential tests in `store-cli-credential` and the hanging `token_command` case in `store-cli-credential-hang`), and the testkit and the
+(`store-cli`, with the credential tests in `store-cli-credential`), and the testkit and the
 PostgreSQL conformance suite on a cluster `initdb` starts (`store-pg-initdb`).
 
 The libSQL tests take their server from `vci_store_libsql::testkit`: `VCI_TEST_LIBSQL_URL` (and
@@ -4605,7 +4605,7 @@ formula installs it), else `turso dev`, else the Docker image `ghcr.io/tursodata
 port of 127.0.0.1 and stopped by a watcher process when the test process exits. Tests that share a server keep apart
 by namespace. Without a server they say `skipping` and pass; `VCI_TEST_LIBSQL=require` makes them fail. CI's
 `store-cli` job runs them against that image as a service container;
-`store-stock-git-libsql`, `store-cli-credential` and `store-cli-credential-hang` install the matching `sqld` binary and let the tests start a server of their own.
+`store-stock-git-libsql` and `store-cli-credential` install the matching `sqld` binary and let the tests start a server of their own.
 
 Every runner's end-to-end suite (`e2e.rs` for Vitest, `e2e_node_test.rs`, `e2e_pytest.rs`, `e2e_go.rs`,
 `e2e_cargo.rs`, `e2e_rails.rs`, `e2e_rspec.rs`) has one environment policy test built on
