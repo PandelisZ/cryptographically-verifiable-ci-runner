@@ -235,7 +235,7 @@ pub struct ToolVersions {
     pub node: String,
     pub runner: String,
     pub bundler: String,
-    /// Full Python version (`platform.python_version()`).
+    /// Full Python version (the first word of `sys.version`).
     pub python: String,
     /// `sys.implementation.name`.
     pub implementation: String,
