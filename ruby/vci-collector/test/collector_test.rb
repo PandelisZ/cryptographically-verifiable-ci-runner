@@ -438,6 +438,22 @@ class CollectorTest < Minitest::Test
     assert_includes out, "AR=nil", out
   end
 
+  # The plan waits for the light probe: it reports the TZInfo data source
+  # without loading tzinfo (the booted probe still does).
+  def test_probe_without_booting_reads_tz_without_loading_tzinfo
+    skip "tzinfo is not installed" unless installed?("tzinfo")
+    out = probe_run("VciCollector::Probe.light!(true)\n" \
+                    "puts \"TZ=\#{defined?(::TZInfo).inspect} SRC=\#{VciCollector::Tz.source}\"\n")
+    assert_includes out, "TZ=nil", out
+    src = out.lines.find { |l| l.start_with?("TZ=") }
+    assert src, out
+    refute_equal "SRC=", src.split(" ", 2).last.to_s.strip, out
+    loaded = probe_run("require \"tzinfo\"\nputs \"SRC=\#{VciCollector::Tz.source}\"\n")
+    loaded_src = loaded.lines.find { |l| l.start_with?("SRC=") }
+    assert loaded_src, loaded
+    assert_includes out, loaded_src.strip, out
+  end
+
   # SQLite3 is loaded without booting exactly when Bundler.require(*Rails.groups)
   # (default, the environment, RAILS_GROUPS) would require it.
   def test_probe_without_booting_requires_what_bundler_require_would

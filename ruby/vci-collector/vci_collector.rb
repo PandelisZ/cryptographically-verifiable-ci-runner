@@ -6376,16 +6376,62 @@ module VciCollector
       @source ||= compute_source
     end
 
+    # The light probe reports the same source TZInfo would choose, without
+    # loading tzinfo: the plan waits for that process, and `require "tzinfo"`
+    # is most of the light probe after Bundler.
+    def read_without_tzinfo!
+      @without_tzinfo = true
+      @source = nil
+    end
+
     def compute_source
-      return "" unless defined?(::TZInfo::DataSource)
-      ds = ::TZInfo::DataSource.get
-      return "tzinfo-data" unless ds.respond_to?(:zoneinfo_dir)
-      dir = ds.zoneinfo_dir.to_s
+      if defined?(::TZInfo::DataSource)
+        ds = ::TZInfo::DataSource.get
+        return "tzinfo-data" unless ds.respond_to?(:zoneinfo_dir)
+        return zoneinfo_version(ds.zoneinfo_dir.to_s)
+      end
+      return "" unless @without_tzinfo
+      return "" unless tzinfo_available?
+      return "tzinfo-data" if tzinfo_data_available?
+      dir = zoneinfo_dir
+      return "unknown TZInfo::DataSourceNotFound" unless dir
+      zoneinfo_version(dir)
+    rescue StandardError => e
+      "unknown #{e.class}"
+    end
+
+    def tzinfo_available?
+      requirable?("tzinfo.rb", "tzinfo")
+    end
+
+    # TZInfo::DataSource.create_default_data_source: Ruby data when
+    # `require "tzinfo/data"` would succeed, else zoneinfo. Under Bundler
+    # that is the bundle's load path, not every installed gem.
+    def tzinfo_data_available?
+      requirable?("tzinfo/data.rb", "tzinfo-data")
+    end
+
+    def requirable?(rel, spec_name)
+      return true if ::Gem.loaded_specs[spec_name]
+      return true if $LOAD_PATH.any? { |d| File.file?(File.join(d.to_s, rel)) }
+      bundler = defined?(::Bundler) && (::Bundler.default_gemfile rescue nil)
+      return false if bundler
+      ::Gem.find_files(rel).any?
+    rescue StandardError
+      false
+    end
+
+    def zoneinfo_dir
+      iso = File.file?("/usr/share/misc/iso3166.tab") || File.file?("/usr/share/misc/iso3166")
+      %w[/usr/share/zoneinfo /usr/share/lib/zoneinfo /etc/zoneinfo].find do |d|
+        File.directory?(d) && (File.file?(File.join(d, "zone1970.tab")) || File.file?(File.join(d, "zone.tab"))) && (File.file?(File.join(d, "iso3166.tab")) || iso)
+      end
+    end
+
+    def zoneinfo_version(dir)
       v = (File.read(File.join(dir, "+VERSION")).strip rescue nil)
       v ||= (File.foreach(File.join(dir, "tzdata.zi")).first.to_s[/version\s+(\S+)/, 1] rescue nil)
       "zoneinfo #{v || "unknown"}"
-    rescue StandardError => e
-      "unknown #{e.class}"
     end
   end
 
@@ -7455,7 +7501,12 @@ module VciCollector
 
     def spec_version(name)
       s = ::Gem.loaded_specs[name]
-      s&.version&.to_s
+      return s.version.to_s if s
+      if defined?(::Bundler) && ::Bundler.respond_to?(:load)
+        specs = (::Bundler.load.specs[name] rescue nil)
+        return specs.first.version.to_s if specs && specs.first
+      end
+      nil
     rescue StandardError
       nil
     end
@@ -7493,11 +7544,12 @@ module VciCollector
     # which sets up the bundle as in every test process (and fails as they
     # would when it is not installed). For a Rails application (`rails_app`)
     # what booting it loads that the toolchain reports is loaded or read the
-    # way booting does: YAML and TZInfo (every Rails application loads both),
-    # SQLite3 when Bundler.require(*Rails.groups) requires it, both default
-    # encodings set to UTF-8 (Rails' config.encoding), and the adapters of
-    # the test environment's databases from config/database.yml as Rails
-    # reads it (ERB, `shared`, DATABASE_URL), never the application's code.
+    # way booting does: YAML (every Rails application loads it), the TZInfo
+    # data source without loading tzinfo, SQLite3 when
+    # Bundler.require(*Rails.groups) requires it, both default encodings set
+    # to UTF-8 (Rails' config.encoding), and the adapters of the test
+    # environment's databases from config/database.yml as Rails reads it
+    # (ERB, `shared`, DATABASE_URL), never the application's code.
     # When config/database.yml cannot be read that way (its ERB uses the
     # application), "db" is null and dbError says why (vci then boots the
     # application for it). `vci run` also boots the application and refuses
@@ -7512,11 +7564,7 @@ module VciCollector
         Encoding.default_internal = Encoding::UTF_8
         $VERBOSE = verbose
         require "psych"
-        begin
-          require "tzinfo"
-        rescue LoadError
-          nil
-        end
+        Tz.read_without_tzinfo!
         @light_db = light_db
         begin
           require "sqlite3" if autorequired?("sqlite3")
