@@ -39,15 +39,17 @@
 //!   the server for the rest of the process, so it still reads its own
 //!   writes; the next sync brings them to the file.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use libsql::Value as V;
 use serde_json::json;
-use vci_store::timing::Step;
 use vci_core::ObjectKind;
+use vci_store::timing::Step;
 use vci_store::{
     AttestationStore, Columns, KeyHint, NewAttestation, NewObject, StoreError, StoredEnvelope, key,
     object_from_base64, object_kind,
@@ -73,7 +75,8 @@ pub(crate) struct Replica {
     /// than fail.
     stale_ok: bool,
     local: OnceLock<Result<SqliteStore, String>>,
-    /// One sync at a time.
+    /// One sync of this handle at a time. The file itself is locked
+    /// across handles and processes (`with_replica_lock`).
     syncing: Mutex<()>,
     /// `<file>.sync` is known to exist.
     marked: AtomicBool,
@@ -168,6 +171,79 @@ fn sidecar(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".sync");
     PathBuf::from(s)
+}
+
+/// `<file>.lock`: the exclusive lock of one replica file.
+fn lock_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".lock");
+    PathBuf::from(s)
+}
+
+/// In-process mutex for `path`. Unix `flock` (and [`File::lock`]) is
+/// per-process, so two threads of one process would both take the file
+/// lock; this mutex serializes them, and the file lock serializes
+/// processes that share the default replica path.
+fn replica_mutex(path: &Path) -> Arc<Mutex<()>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut map = MAP
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    map.entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// Run `f` while this process and every other hold `path`'s replica lock.
+/// Waits at most `timeout` for the file lock (the store's busy timeout).
+fn with_replica_lock<T>(
+    path: &Path,
+    timeout: Duration,
+    f: impl FnOnce() -> T,
+) -> Result<T, String> {
+    let mutex = replica_mutex(path);
+    let _thread = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    let lock_file = open_lock_file(path)?;
+    lock_exclusive(&lock_file, timeout)
+        .map_err(|e| format!("cannot lock the replica {}: {e}", lock_path(path).display()))?;
+    let out = f();
+    let _ = lock_file.unlock();
+    Ok(out)
+}
+
+fn open_lock_file(path: &Path) -> Result<File, String> {
+    let lock = lock_path(path);
+    if let Some(dir) = lock.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot keep the replica {}: {e}", path.display()))?;
+    }
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock)
+        .map_err(|e| format!("cannot open {}: {e}", lock.display()))
+}
+
+fn lock_exclusive(file: &File, timeout: Duration) -> std::io::Result<()> {
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {
+                if start.elapsed() >= timeout {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "replica file lock",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
 }
 
 impl Replica {
@@ -435,8 +511,30 @@ impl Replica {
 
     /// Bring `store` (this replica's file) up to date with the server: the
     /// changes since the entry `<file>.sync` names, or everything.
+    /// Apply, sidecar updates and write-through of one replica file run
+    /// one at a time: a snapshot applied after a later write-through, or
+    /// a sidecar advanced past a row the file never got, would leave that
+    /// row missing until a full sync. The server request itself is not
+    /// under that lock; if the sidecar moved while it was in flight, the
+    /// sync starts again from the new mark.
     fn sync(&self, store: &SqliteStore) -> Result<(), SyncFail> {
         let _one = self.syncing.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now() + self.opts.busy_timeout;
+        loop {
+            if self.sync_once(store)? {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(SyncFail::File(
+                    "the replica changed while it was being synced".into(),
+                ));
+            }
+        }
+    }
+
+    /// One fetch and, if `<file>.sync` is still the mark the fetch used,
+    /// one apply. `Ok(false)`: the sidecar moved, try again.
+    fn sync_once(&self, store: &SqliteStore) -> Result<bool, SyncFail> {
         let source = self.source().map_err(SyncFail::Server)?;
         let found = self.read_sidecar();
         let exists = self.path.exists();
@@ -468,52 +566,58 @@ impl Replica {
             full = true;
             changes = self.changes(0, 0, true).map_err(SyncFail::Server)?;
         }
-        let Some(changes) = changes else {
-            // The server holds nothing for this namespace (its tables are
-            // gone, or were never made): neither does the file.
-            if exists {
-                self.reconcile_to_nothing(store, &source)?;
+        with_replica_lock(&self.path, self.opts.busy_timeout, || {
+            if self.read_sidecar() != found {
+                return Ok(false);
             }
-            return Ok(());
-        };
-        // The file is a replica from its first write on; an interrupted
-        // full sync is done again in full.
-        let before = if full {
-            Sidecar {
-                source: source.clone(),
-                ..Sidecar::default()
+            let Some(changes) = changes else {
+                // The server holds nothing for this namespace (its tables are
+                // gone, or were never made): neither does the file.
+                if exists {
+                    self.reconcile_to_nothing(store, &source)?;
+                }
+                return Ok(true);
+            };
+            // The file is a replica from its first write on; an interrupted
+            // full sync is done again in full.
+            let before = if full {
+                Sidecar {
+                    source: source.clone(),
+                    ..Sidecar::default()
+                }
+            } else {
+                same.cloned().unwrap_or_default()
+            };
+            self.write_sidecar(&before).map_err(|e| {
+                SyncFail::File(format!(
+                    "cannot write {}: {e}",
+                    sidecar(&self.path).display()
+                ))
+            })?;
+            self.marked.store(true, Ordering::Relaxed);
+            let (na, nm) = (changes.attestations.len(), changes.manifests.len());
+            apply_changes(store, &changes, full).map_err(|e| SyncFail::File(e.to_string()))?;
+            let after = Sidecar {
+                format: SYNC_FORMAT,
+                source,
+                seq: changes.seq,
+                mark: changes.mark_now.clone(),
+                epoch: changes.epoch,
+                seq2: changes.seq2,
+            };
+            if let Err(e) = self.write_sidecar(&after) {
+                eprintln!(
+                    "vci: warning: cannot write {}: {e}; the next sync reads the same changes again",
+                    sidecar(&self.path).display()
+                );
             }
-        } else {
-            same.cloned().unwrap_or_default()
-        };
-        self.write_sidecar(&before).map_err(|e| {
-            SyncFail::File(format!(
-                "cannot write {}: {e}",
-                sidecar(&self.path).display()
-            ))
-        })?;
-        self.marked.store(true, Ordering::Relaxed);
-        let (na, nm) = (changes.attestations.len(), changes.manifests.len());
-        apply_changes(store, &changes, full).map_err(|e| SyncFail::File(e.to_string()))?;
-        let after = Sidecar {
-            format: SYNC_FORMAT,
-            source,
-            seq: changes.seq,
-            mark: changes.mark_now.clone(),
-            epoch: changes.epoch,
-            seq2: changes.seq2,
-        };
-        if let Err(e) = self.write_sidecar(&after) {
-            eprintln!(
-                "vci: warning: cannot write {}: {e}; the next sync reads the same changes again",
-                sidecar(&self.path).display()
-            );
-        }
-        step.done(format_args!(
-            "sync replica: {na} attestation(s), {nm} manifest(s), {}",
-            if full { "everything" } else { "changes" }
-        ));
-        Ok(())
+            step.done(format_args!(
+                "sync replica: {na} attestation(s), {nm} manifest(s), {}",
+                if full { "everything" } else { "changes" }
+            ));
+            Ok(true)
+        })
+        .map_err(SyncFail::File)?
     }
 
     /// The server holds nothing for the namespace: empty the file, which
@@ -646,10 +750,7 @@ impl Replica {
                 Some(7) => {
                     // id, kind as text, bytes (base64 text or blob).
                     if let (Some(id), Some(kind_s)) = (col_text(&row[1]), col_text(&row[2])) {
-                        let kind = kind_s
-                            .parse::<u8>()
-                            .ok()
-                            .and_then(object_kind);
+                        let kind = kind_s.parse::<u8>().ok().and_then(object_kind);
                         let bytes = match &row[3] {
                             V::Text(s) => object_from_base64(s).ok(),
                             V::Blob(b) => Some(b.clone()),
@@ -713,51 +814,54 @@ impl Replica {
         let Some(Ok(store)) = self.local.get() else {
             return;
         };
-        let r = (|| -> Result<(), StoreError> {
-            self.mark()?;
-            let b = store.batch()?;
-            if !p.objects.is_empty() {
-                let objs: Vec<NewObject<'_>> = p
-                    .objects
-                    .values()
-                    .map(|(kind, bytes)| NewObject::new(*kind, bytes))
+        let r = with_replica_lock(&self.path, self.opts.busy_timeout, || {
+            (|| -> Result<(), StoreError> {
+                self.mark()?;
+                let b = store.batch()?;
+                if !p.objects.is_empty() {
+                    let objs: Vec<NewObject<'_>> = p
+                        .objects
+                        .values()
+                        .map(|(kind, bytes)| NewObject::new(*kind, bytes))
+                        .collect();
+                    store.put_objects(&objs)?;
+                }
+                for (root, (_, bytes)) in &p.manifests {
+                    store.put_manifest(root, bytes)?;
+                }
+                let mut gone: Vec<StoredEnvelope> = p
+                    .removals
+                    .iter()
+                    .filter_map(|k| StoredEnvelope::from_key("project", k))
                     .collect();
-                store.put_objects(&objs)?;
-            }
-            for (root, (_, bytes)) in &p.manifests {
-                store.put_manifest(root, bytes)?;
-            }
-            let mut gone: Vec<StoredEnvelope> = p
-                .removals
-                .iter()
-                .filter_map(|k| StoredEnvelope::from_key("project", k))
-                .collect();
-            if !p.emptied.is_empty() {
-                for e in store.list_all()? {
-                    if p.emptied.contains(&(
-                        e.test_key.clone(),
-                        e.signer.clone(),
-                        e.storage_key.clone(),
-                    )) {
-                        gone.push(e);
+                if !p.emptied.is_empty() {
+                    for e in store.list_all()? {
+                        if p.emptied.contains(&(
+                            e.test_key.clone(),
+                            e.signer.clone(),
+                            e.storage_key.clone(),
+                        )) {
+                            gone.push(e);
+                        }
                     }
                 }
-            }
-            if !gone.is_empty() {
-                store.remove(gone)?;
-            }
-            if !p.object_removals.is_empty() {
-                // The server already applied the orphan rule; the local
-                // put_at was not aged with it, so forget without re-checking.
-                let ids: Vec<&str> = p.object_removals.iter().map(String::as_str).collect();
-                let _ = store.forget_objects(&ids)?;
-            }
-            for r in p.attestations.values() {
-                put_copy(store, &r.key, &r.target, &r.value, r.columns.as_ref())?;
-            }
-            // SQLite's batch warns of nothing after its commit.
-            b.finish().map(drop)
-        })();
+                if !gone.is_empty() {
+                    store.remove(gone)?;
+                }
+                if !p.object_removals.is_empty() {
+                    // The server already applied the orphan rule; the local
+                    // put_at was not aged with it, so forget without re-checking.
+                    let ids: Vec<&str> = p.object_removals.iter().map(String::as_str).collect();
+                    let _ = store.forget_objects(&ids)?;
+                }
+                for r in p.attestations.values() {
+                    put_copy(store, &r.key, &r.target, &r.value, r.columns.as_ref())?;
+                }
+                // SQLite's batch warns of nothing after its commit.
+                b.finish().map(drop)
+            })()
+        })
+        .unwrap_or_else(|e| Err(StoreError::unavailable(KIND, e)));
         if let Err(e) = r {
             self.degraded.store(true, Ordering::Relaxed);
             if !self.write_through_warned.swap(true, Ordering::Relaxed) {
@@ -880,9 +984,7 @@ fn apply_changes(store: &SqliteStore, c: &Changes, full: bool) -> Result<(), Sto
     }
     for (k, target, value) in &c.attestations {
         match value {
-            Ok(bytes) if !bytes.is_empty() => {
-                put_copy(store, k, target, bytes, c.columns.get(k))?
-            }
+            Ok(bytes) if !bytes.is_empty() => put_copy(store, k, target, bytes, c.columns.get(k))?,
             // A value this vci cannot read is left out: its unit runs (and
             // `orphan_manifests` asks the server, which still counts it).
             _ => {

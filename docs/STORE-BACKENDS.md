@@ -3837,7 +3837,10 @@ When degraded (sync failed), those reads fall back to the server, as `orphan_man
   or the namespace was created at another time (it was dropped and created again, or restored to an earlier point).
   It is applied to the file in one transaction: each slot and root touched ends as the server has it (keys of the
   slot the server no longer holds removed; after a full sync, every slot and root of the file is reconciled), so a
-  reader of the file never sees half of it. When the server holds nothing for the namespace (no tables, or no
+  reader of the file never sees half of it. One replica file's sync, sidecar updates and write-through run one at a
+  time (an in-process mutex and `<file>.lock`): a snapshot applied after a later write-through, or a sidecar advanced
+  past a row the file never got, would leave that row missing until a full sync. Wait for the lock is the store's
+  busy timeout. When the server holds nothing for the namespace (no tables, or no
   `vci_schema` row), the file is emptied. `<file>.sync` is written before the file is first changed (at entry 0, so
   an interrupted first sync is redone in full) and after the transaction. Timing line: `store: libsql: sync replica: N
   attestation(s), M manifest(s), everything|changes`. A sync of nothing new is one request.
