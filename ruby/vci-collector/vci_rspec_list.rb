@@ -5,7 +5,8 @@
 # own file list, with the same option-file and SimpleCov rules as a run:
 # `.rspec` is the only options file, the example status file stays in
 # TMPDIR, and SimpleCov configuration outside the repository looks absent.
-# Probe and test processes still load `vci_collector.rb`.
+# The light probe loads `vci_probe.rb` when that file is present. Boot
+# probes and test processes still load `vci_collector.rb`.
 #
 # RUBYOPT loads this file before `require "bundler/setup"`. It must not
 # require a gem: activating Ruby's default `json` here makes Bundler refuse

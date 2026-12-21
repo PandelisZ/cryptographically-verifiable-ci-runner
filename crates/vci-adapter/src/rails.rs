@@ -64,6 +64,11 @@ const COLLECTOR_FILE: &str = "vci_collector.rb";
 /// reads the store.
 const RSPEC_LIST_FILE: &str = "vci_rspec_list.rb";
 
+/// The light probe loads this instead of the collector: the toolchain
+/// identity does not need the recording hooks, and the plan waits for
+/// that process. The collector when the file is absent.
+const RUBY_PROBE_FILE: &str = "vci_probe.rb";
+
 /// Set to `1` (in vci's environment): `vci run` runs one process per Rails
 /// test file, as before batch mode (for debugging, or to compare).
 pub const RAILS_PER_FILE_ENV: &str = "VCI_RAILS_PER_FILE";
@@ -969,7 +974,12 @@ impl RailsAdapter {
 
     fn run_light(&self, env: &ChildEnv) -> Result<Probe, AdapterError> {
         let rails_app = !self.plain_ruby();
-        let mut p = self.run_probe_script(env, &light_script(rails_app), rails_app)?;
+        let mut p = self.run_probe_script_with(
+            env,
+            &light_script(rails_app),
+            rails_app,
+            &self.light_probe_file()?,
+        )?;
         if let Some(why) = p.db_error.take() {
             let booted = self.probe(env).map_err(|e| AdapterError::NotFound(format!(
                 "config/database.yml could not be read without booting the application ({why}), and booting it failed: {e}"
@@ -1034,15 +1044,35 @@ impl RailsAdapter {
         script: &str,
         rails_app: bool,
     ) -> Result<Probe, AdapterError> {
+        let collector = self.collector_file()?;
+        self.run_probe_script_with(env, script, rails_app, &collector)
+    }
+
+    /// The file the light probe loads: [`RUBY_PROBE_FILE`] beside the
+    /// collector when it is present, else the collector.
+    fn light_probe_file(&self) -> Result<Utf8PathBuf, AdapterError> {
+        let collector = self.collector_file()?;
+        let helper = collector.with_file_name(RUBY_PROBE_FILE);
+        Ok(if helper.is_file() { helper } else { collector })
+    }
+
+    /// A probe process loading `loaded` (`RUBYOPT`): the collector, or the
+    /// light-probe helper.
+    fn run_probe_script_with(
+        &self,
+        env: &ChildEnv,
+        script: &str,
+        rails_app: bool,
+        loaded: &Utf8Path,
+    ) -> Result<Probe, AdapterError> {
         let _s = vci_core::span!(
             info,
             "vci.adapter.tool",
             tool = "ruby probe",
             boot = script == BOOT_SCRIPT
         );
-        let collector = self.collector_file()?;
         let dirs = RunDirs::new()?;
-        let mut cmd = self.ruby_cmd(env, "probe", &dirs, &collector);
+        let mut cmd = self.ruby_cmd(env, "probe", &dirs, loaded);
         script_args(&mut cmd, &dirs, "vci-probe.rb", script);
         // A boot started ahead of time (2.7.26) is waited for instead.
         let started = if rails_app && script == BOOT_SCRIPT {
@@ -3687,6 +3717,41 @@ mod tests {
         assert!(
             d[1].contains("without booting only [\"rack==3.2.7\"]"),
             "{d:?}"
+        );
+    }
+
+    /// The light-probe helper reports `collector=` in `libs`. That string
+    /// must stay the collector's VERSION, or a skip would compare two
+    /// identities of the same collector.
+    #[test]
+    fn light_probe_helper_reports_the_collector_version() {
+        let dir = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Utf8Path::parent)
+            .unwrap()
+            .join("ruby/vci-collector");
+        let collector = std::fs::read_to_string(dir.join(COLLECTOR_FILE)).unwrap();
+        let helper = std::fs::read_to_string(dir.join(RUBY_PROBE_FILE)).unwrap();
+        let version = |src: &str| {
+            src.lines()
+                .find_map(|l| {
+                    l.trim()
+                        .strip_prefix("VERSION = ")
+                        .map(|v| v.trim().trim_matches('"').to_owned())
+                })
+                .expect("VERSION")
+        };
+        assert_eq!(version(&helper), version(&collector));
+        assert!(
+            helper.contains("require \"rbconfig\""),
+            "the helper loads before Bundler and must not require a gem"
+        );
+        assert!(
+            !helper.lines().any(|l| {
+                let t = l.trim_start();
+                t.starts_with("require \"json\"") || t.starts_with("require 'json'")
+            }),
+            "activating Ruby's default json before Bundler refuses a Gemfile that pins another json"
         );
     }
 }
