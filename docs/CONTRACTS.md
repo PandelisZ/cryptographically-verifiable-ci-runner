@@ -178,6 +178,8 @@ impl Repo {
     pub fn moved_on(&self, old: &str, new: &str) -> Result<bool, GitError>;
     /// `git show <rev>:<path>`; Ok(None) if the path doesn't exist at that rev.
     pub fn show_file(&self, rev: &str, path: &str) -> Result<Option<Vec<u8>>, GitError>;
+    /// The same result as `show_file` for each path, in order, from one resolve, one ls-tree, and one cat-file --batch.
+    pub fn show_files(&self, rev: &str, paths: &[&str]) -> Result<Vec<Result<Option<Vec<u8>>, GitError>>, GitError>;
 }
 
 pub struct StoredEnvelope {
