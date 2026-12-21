@@ -957,7 +957,7 @@ impl RailsAdapter {
 
     /// The toolchain without booting the application (once): Bundler sets up
     /// the bundle, and the collector loads what booting would load for the
-    /// toolchain (`VciCollector::Probe.light!`). Rails' own code reads
+    /// toolchain (`VciCollector::Probe.light!`). The light probe reads
     /// config/database.yml for the database adapters; only when that needs
     /// the application (its ERB uses it) is the application booted for them.
     /// A project without Rails is probed this way already (`require
