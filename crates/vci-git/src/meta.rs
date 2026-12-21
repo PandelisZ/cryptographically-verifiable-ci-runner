@@ -3498,10 +3498,38 @@ impl<'a> AttestStore<'a> {
         // second `git fetch` beside it contended with those processes. A
         // failure is retried by the plan's own hydrate, which still fetches
         // the chosen envelopes and the objects beside them separately.
+        //
+        // Ask git to fetch the blobs rather than asking the object database
+        // which of them are already here. The in-process present check
+        // yields once for every missing object, and beside listing that
+        // stall is tens of milliseconds. `git fetch --stdin` of objects
+        // this clone already holds returns without a round trip; of a
+        // missing object it downloads it. The downloaded count is the
+        // requested objects that landed in pack indexes this fetch added,
+        // so a later prefetch that finds them already here reports zero.
         let mut all = oids.clone();
         all.extend(extra.iter().cloned());
         let started = std::time::Instant::now();
-        let (_have, fetched, error) = self.ensure_blobs(&remote, &all)?;
+        let list: Vec<&String> = all.iter().collect();
+        let packs_before = self.pack_idx_paths().unwrap_or_default();
+        let error = if list.is_empty() {
+            None
+        } else {
+            VALUE_ROUND_TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let fetched_err = self
+                .fetch_blobs_unpacked(&remote, &list, true)
+                .err()
+                .map(|e| e.to_string());
+            fetched_err
+        };
+        let fetched = self
+            .oids_in_new_packs(&all, &packs_before)
+            .unwrap_or(0);
+        if !list.is_empty() {
+            self.consolidate_packs();
+        }
+        // Hydrate after listing reads these blobs from the object database.
+        let _ = self.present(&all);
         if vci_core::metrics::on() {
             vci_core::timing_line!(
                 "prefetch {} hinted value(s) and {} object(s) ({} blob(s) downloaded): {:.2}s",
@@ -5486,6 +5514,60 @@ impl<'a> AttestStore<'a> {
             }
         }
         Ok(chosen.len())
+    }
+
+    /// Pack index files in this repository's object database.
+    fn pack_idx_paths(&self) -> Result<BTreeSet<Utf8PathBuf>, GitError> {
+        let dir = self
+            .repo
+            .git()
+            .args([
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects/pack",
+            ])
+            .run_str()?;
+        let mut out = BTreeSet::new();
+        let Ok(entries) = std::fs::read_dir(dir.trim()) else {
+            return Ok(out);
+        };
+        for e in entries.flatten() {
+            let Ok(path) = Utf8PathBuf::from_path_buf(e.path()) else {
+                continue;
+            };
+            if path.extension() == Some("idx") {
+                out.insert(path);
+            }
+        }
+        Ok(out)
+    }
+
+    /// How many of `oids` sit in pack indexes that were not in `before`.
+    /// Used after a prefetch fetch: listing those new indexes does not walk
+    /// the object database for misses, so it stays cheap beside listing.
+    fn oids_in_new_packs(
+        &self,
+        oids: &BTreeSet<String>,
+        before: &BTreeSet<Utf8PathBuf>,
+    ) -> Result<usize, GitError> {
+        let after = self.pack_idx_paths()?;
+        let mut found = BTreeSet::new();
+        for idx in after.difference(before) {
+            let listed = self
+                .repo
+                .git()
+                .args(["verify-pack", "-v"])
+                .arg(idx.as_str())
+                .run()?;
+            for line in String::from_utf8_lossy(&listed).lines() {
+                let oid = line.split(' ').next().unwrap_or("");
+                if oids.contains(oid) {
+                    found.insert(oid.to_owned());
+                }
+            }
+        }
+        Ok(found.len())
     }
 
     /// How many packs the object database has, when that can be read.
