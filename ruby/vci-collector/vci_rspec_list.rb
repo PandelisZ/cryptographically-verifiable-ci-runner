@@ -6,8 +6,12 @@
 # `.rspec` is the only options file, the example status file stays in
 # TMPDIR, and SimpleCov configuration outside the repository looks absent.
 # Probe and test processes still load `vci_collector.rb`.
-
-require "json"
+#
+# RUBYOPT loads this file before `require "bundler/setup"`. It must not
+# require a gem: activating Ruby's default `json` here makes Bundler refuse
+# a Gemfile that pins a different `json` (CI's Ruby 3.4.9 ships json 2.9.1;
+# the demo app pins 3.0.2). The list line is encoded below, as the
+# collector encodes its own JSON.
 
 module VciCollector
   module RSpecSupport
@@ -87,13 +91,34 @@ module VciCollector
           exit 1
         end
         files = config.files_to_run.map { |f| File.expand_path(f) }
-        out = {
-          "files" => files,
-          "defaultPath" => config.default_path.to_s,
-          "pattern" => config.pattern.to_s,
-          "excludePattern" => config.exclude_pattern.to_s
-        }
-        $stdout.puts "VCI-RSPEC-LIST #{JSON.generate(out)}"
+        $stdout.puts "VCI-RSPEC-LIST #{list_json(files, config)}"
+      end
+
+      def list_json(files, config)
+        +"{\"files\":[#{files.map { |f| json_str(f) }.join(",")}]," \
+          "\"defaultPath\":#{json_str(config.default_path)}," \
+          "\"pattern\":#{json_str(config.pattern)}," \
+          "\"excludePattern\":#{json_str(config.exclude_pattern)}}"
+      end
+
+      def json_str(value)
+        s = value.to_s
+        unless (s.encoding == Encoding::UTF_8 && s.valid_encoding?) || (s.encoding.ascii_compatible? && s.ascii_only?)
+          s = s.encode("UTF-8", invalid: :replace, undef: :replace)
+        end
+        out = +"\""
+        s.each_char do |c|
+          out << case c
+                 when "\"" then "\\\""
+                 when "\\" then "\\\\"
+                 when "\n" then "\\n"
+                 when "\r" then "\\r"
+                 when "\t" then "\\t"
+                 else c.ord < 0x20 ? format("\\u%04x", c.ord) : c
+                 end
+        end
+        out << "\""
+        out
       end
     end
   end

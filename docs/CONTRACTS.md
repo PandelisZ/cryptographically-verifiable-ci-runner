@@ -570,7 +570,8 @@ db:test:prepare`) is started with `VCI_RAILS_MODE=engine`, in which the collecto
   than the project's are errors. `runner` names the bundle's test frameworks from its specs (`minitest <ver>`, and
   `rspec-core <ver>, rspec-expectations <ver>, ...` when RSpec is in the bundle), the same in every process.
 - RSpec listing (`list_test_files`): mode `plain`, `VCI_RAILS_RUNNER=rspec`, `RUBYOPT` loads
-  `vci_rspec_list.rb` (the collector when that file is absent), `ruby -e 'require "bundler/setup";
+  `vci_rspec_list.rb` (the collector when that file is absent; the helper requires no gem, because
+  `RUBYOPT` loads it before Bundler), `ruby -e 'require "bundler/setup";
   require "rspec/core"; $0 = "rspec"; VciCollector::RSpecSupport.list!(ARGV)' -- --options .rspec`: RSpec's
   `ConfigurationOptions` configure `RSpec.configuration` (default path, pattern, exclude pattern; `.rspec`'s
   `--require`s are loaded) and the process prints `VCI-RSPEC-LIST {files: [<abs>...], defaultPath, pattern,
