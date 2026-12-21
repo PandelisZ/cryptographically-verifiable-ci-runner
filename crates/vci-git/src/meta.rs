@@ -3556,6 +3556,27 @@ impl<'a> AttestStore<'a> {
             },
         )?;
         part("fetch the chosen envelopes");
+        // Name reads exist so a later fetch can bring the manifests those
+        // envelopes reference. A small store already fetched every promised
+        // manifest beside the envelopes (above); a store whose manifests
+        // are here has nothing left for that fetch. Reading 272 envelopes
+        // then named nothing the hydrate still had to download (the CI
+        // demo plan spent 127 to 159 ms on the read, and the manifest
+        // fetch that followed was 0 ms). Unchosen attestations stay
+        // unfetched either way: this only skips the name read.
+        let manifests_promised = ctx
+            .promised
+            .iter()
+            .any(|k| k.target_type == TargetType::Project && parse_manifest_key(&k.key).is_some());
+        if !manifests_promised {
+            if vci_core::metrics::on() {
+                vci_core::timing_line!(
+                    "hydrate: {} chosen, every manifest already here, names not read",
+                    chosen_keys.len()
+                );
+            }
+            return Ok(out);
+        }
         // The manifest each chosen attestation names, remembered by its
         // blob id when read before (2.7.19); only the others are read.
         let blob_of = self.value_blob_ids(&chosen_keys);
@@ -3577,10 +3598,8 @@ impl<'a> AttestStore<'a> {
                 }
             }
         }
-        let unread_targets: BTreeSet<(String, String)> =
-            unread.iter().map(|k| (k.0.clone(), k.1.clone())).collect();
         let mut learnt = BTreeMap::new();
-        if !unread_targets.is_empty() {
+        if !unread.is_empty() {
             let reader = self.reader()?;
             part("open the reader");
             if vci_core::metrics::on() {
@@ -3591,31 +3610,60 @@ impl<'a> AttestStore<'a> {
                     unread.len()
                 );
             }
-            for id in &ids {
-                let t = target_for(id);
-                let tt = t.target_type().as_str().to_owned();
-                let tv = t.value().unwrap_or("").to_owned();
-                if !unread_targets.contains(&(tt.clone(), tv.clone())) {
+            // One scan and one `git cat-file` batch, as `read_values`
+            // does: a plan of this repository read 272 chosen envelopes
+            // one unit at a time, about 150 ms, then read the same blobs
+            // again in 50 to 60 ms.
+            let prefix = format!("{KEY_PREFIX}:");
+            let len = prefix.len() as i64;
+            let mut pending: Vec<((String, String, String), Row)> = Vec::new();
+            let mut unread_oids: BTreeSet<String> = BTreeSet::new();
+            for row in reader.rows(
+                "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised \
+                 FROM metadata WHERE value_type = 'string' AND substr(key, 1, ?1) = ?2",
+                &[&len, &prefix],
+            )? {
+                let k = (
+                    row.target.target_type().as_str().to_owned(),
+                    row.target.value().unwrap_or("").to_owned(),
+                    row.key.clone(),
+                );
+                if !unread.contains(&k) {
                     continue;
                 }
-                let cands = reader.candidates_reading(id, |key| {
-                    unread.contains(&(tt.clone(), tv.clone(), key.to_owned()))
-                })?;
-                for e in cands {
-                    let k = (tt.clone(), tv.clone(), e.key.clone());
-                    if e.error.is_some() || !unread.contains(&k) {
-                        continue;
-                    }
-                    let r = envelope_manifest_ref(&e.bytes);
-                    if let Some(o) = blob_of.get(&k) {
-                        learnt.insert(o.clone(), r.clone().unwrap_or_default());
-                    }
-                    if let Some(r) = r {
-                        roots.insert(r);
-                    }
+                if row.is_git_ref && !row.is_promised && is_oid(row.value.trim()) {
+                    unread_oids.insert(row.value.trim().to_owned());
                 }
+                pending.push((k, row));
             }
             drop(reader);
+            let blobs = self.read_blobs(&unread_oids)?;
+            for (k, row) in pending {
+                let raw: Result<String, String> = if row.is_promised {
+                    Err(NOT_FETCHED.to_owned())
+                } else if row.is_git_ref {
+                    match blobs.get(row.value.trim()) {
+                        Some(b) => Ok(stored_blob_text(b)),
+                        None => Err(format!(
+                            "blob {} is missing from the object database",
+                            row.value.trim()
+                        )),
+                    }
+                } else {
+                    Ok(row.value)
+                };
+                let Ok(s) = raw else {
+                    continue;
+                };
+                let bytes = unwrap_stored_string(s).into_bytes();
+                let r = envelope_manifest_ref(&bytes);
+                if let Some(o) = blob_of.get(&k) {
+                    learnt.insert(o.clone(), r.clone().unwrap_or_default());
+                }
+                if let Some(r) = r {
+                    roots.insert(r);
+                }
+            }
         }
         self.put_blob_refs("manifest", &learnt);
         part("read the chosen envelopes' manifest names");
