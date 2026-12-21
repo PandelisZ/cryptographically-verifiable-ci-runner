@@ -417,6 +417,9 @@ fn prefetch_ahead_brings_hinted_blobs_and_leaves_rows_promised() {
     assert!(sf.list(Some(A)).unwrap()[0].not_fetched());
     assert!(sf.list(Some(B)).unwrap()[0].not_fetched());
     assert_eq!(sf.reader().unwrap().promised().unwrap(), promised);
+    let again = sf.prefetch_ahead().unwrap();
+    assert!(again.error.is_none(), "{again:?}");
+    assert_eq!(again.fetched, 0, "{again:?}");
 
     let h = sf
         .hydrate_units_choosing([A], |c| {
