@@ -569,10 +569,11 @@ db:test:prepare`) is started with `VCI_RAILS_MODE=engine`, in which the collecto
   (Bootsnap/Spring active, another Gemfile, load path entries outside the repository/bundle/Ruby) or a Gemfile other
   than the project's are errors. `runner` names the bundle's test frameworks from its specs (`minitest <ver>`, and
   `rspec-core <ver>, rspec-expectations <ver>, ...` when RSpec is in the bundle), the same in every process.
-- RSpec listing (`list_test_files`): mode `plain`, `VCI_RAILS_RUNNER=rspec`, `ruby -e 'require "bundler/setup";
+- RSpec listing (`list_test_files`): mode `plain`, `VCI_RAILS_RUNNER=rspec`, `RUBYOPT` loads
+  `vci_rspec_list.rb` (the collector when that file is absent), `ruby -e 'require "bundler/setup";
   require "rspec/core"; $0 = "rspec"; VciCollector::RSpecSupport.list!(ARGV)' -- --options .rspec`: RSpec's
   `ConfigurationOptions` configure `RSpec.configuration` (default path, pattern, exclude pattern; `.rspec`'s
-  `--require`s are loaded) and the collector prints `VCI-RSPEC-LIST {files: [<abs>...], defaultPath, pattern,
+  `--require`s are loaded) and the process prints `VCI-RSPEC-LIST {files: [<abs>...], defaultPath, pattern,
   excludePattern}`. A file outside the project dir, or a load error, is an error.
 - `run_collect`: per file, one at a time (the files share the test database), mode `collect`,
   `VCI_OUT=<fresh>`, `VCI_TEST_ID=<project-relative file>`: Minitest `ruby bin/rails test <file> --seed 0`; RSpec

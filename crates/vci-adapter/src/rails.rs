@@ -59,6 +59,11 @@ pub const RUBY_COLLECTOR_ENV: &str = "VCI_RUBY_COLLECTOR";
 
 const COLLECTOR_FILE: &str = "vci_collector.rb";
 
+/// Listing loads this instead of the collector: the file list does not
+/// need the recording hooks, and the plan waits for that process before it
+/// reads the store.
+const RSPEC_LIST_FILE: &str = "vci_rspec_list.rb";
+
 /// Set to `1` (in vci's environment): `vci run` runs one process per Rails
 /// test file, as before batch mode (for debugging, or to compare).
 pub const RAILS_PER_FILE_ENV: &str = "VCI_RAILS_PER_FILE";
@@ -2575,8 +2580,14 @@ impl RailsAdapter {
     /// `exclude_pattern`; files `.rspec` requires are loaded.
     fn list_rspec(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
         let collector = self.collector_file()?;
+        let listing = collector.with_file_name(RSPEC_LIST_FILE);
+        let loaded = if listing.is_file() {
+            listing
+        } else {
+            collector
+        };
         let dirs = RunDirs::new()?;
-        let mut cmd = self.ruby_cmd_for(env, "plain", &dirs, &collector, RailsRunner::Rspec);
+        let mut cmd = self.ruby_cmd_for(env, "plain", &dirs, &loaded, RailsRunner::Rspec);
         script_args(&mut cmd, &dirs, "vci-rspec-list.rb", RSPEC_LIST_SCRIPT);
         cmd.args(RSPEC_ARGS);
         let _s = vci_core::span!(info, "vci.adapter.tool", tool = "ruby rspec list");
