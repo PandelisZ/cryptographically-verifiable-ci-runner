@@ -450,28 +450,21 @@ jobs:
       - name: Start the OpenTelemetry release build
         run: scripts/ci-otel-build.sh start
 
-      # Same demo toolchains as `.github/actions/demo-setup`. Go is the pin
-      # that action installs (not go.mod's `go` line: demo-main attests with
-      # demo-setup's Go, and a different version fails the toolchain check).
-      # The default Rust stays stable (this job compiles vci) with 1.95.0
-      # pre-installed above.
+      # Same demo toolchains as `.github/actions/demo-setup`, so this job's
+      # smoke plan sees the environment demo-main attested. Go is the same
+      # setup-go step: pin 1.26.2 (not go.mod's `go` line) and
+      # cache-dependency-path demo/go-app/go.sum. setup-go sets
+      # GOTOOLCHAIN=auto; a hand install that set GOTOOLCHAIN=local made the
+      # four Go units fail the env check. The default Rust stays stable
+      # (this job compiles vci) with 1.95.0 pre-installed above, which
+      # demo/cargo-app/rust-toolchain.toml selects for the cargo units.
       - uses: astral-sh/setup-uv@v6
         with:
           version: "0.11.7"
-      - name: Read the demo Go version from demo-setup
-        id: demo-go
-        run: |
-          ver=$(sed -n 's/^[[:space:]]*go-version:[[:space:]]*"\(.*\)"/\1/p' .github/actions/demo-setup/action.yml)
-          test -n "$ver"
-          echo "version=$ver" >> "$GITHUB_OUTPUT"
-      - name: Install the demo Go toolchain
-        run: scripts/ci-install-go.sh "${{ steps.demo-go.outputs.version }}"
-      - uses: actions/cache@v4
+      - uses: actions/setup-go@v5
         with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: otel-build-go-${{ runner.os }}-${{ hashFiles('demo/go-app/go.sum') }}
+          go-version: "1.26.2"
+          cache-dependency-path: demo/go-app/go.sum
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.4.9" # same as demo/rails-app/.ruby-version
