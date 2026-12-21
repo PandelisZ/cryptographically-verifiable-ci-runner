@@ -568,7 +568,9 @@ db:test:prepare`) is started with `VCI_RAILS_MODE=engine`, in which the collecto
   and it installs none of the collector's recording hooks). The process prints `VCI-PROBE {ruby, engine, rails,
   bundler, runner, platform, libs, db, gems: [{name, version, platform, source}], gemfile, taints}` at exit (`db`: the
   adapter names of Active Record's test configurations, sorted and `;`-joined, read from
-  `config/database.yml` without loading Active Record; it becomes `ruby_db`). Taints
+  `config/database.yml` without loading Active Record; it becomes `ruby_db`). `libs` includes
+  the TZInfo data source (`tzinfo-data` or `zoneinfo <version>`) without loading tzinfo.
+  Taints
   (Bootsnap/Spring active, another Gemfile, load path entries outside the repository/bundle/Ruby) or a Gemfile other
   than the project's are errors. `runner` names the bundle's test frameworks from its specs (`minitest <ver>`, and
   `rspec-core <ver>, rspec-expectations <ver>, ...` when RSpec is in the bundle), the same in every process.
