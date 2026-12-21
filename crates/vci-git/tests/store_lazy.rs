@@ -359,6 +359,52 @@ fn a_plan_fetches_only_the_chosen_envelopes_and_a_rewrite_replaces_the_key() {
     assert_eq!(sf.manifest(&r1).unwrap().unwrap().bytes, manifest("one"));
 }
 
+/// Above the small-store beside limit, hydrate still reads the chosen
+/// envelopes for the manifests they name and fetches those, not every
+/// promised manifest. The unchosen attestation stays unfetched.
+#[test]
+fn a_large_store_reads_chosen_envelope_names_and_fetches_only_those_manifests() {
+    let w = lazy_world(1);
+    let a = repo(&w.clones[0]);
+    let st = AttestStore::new(&a);
+    let named = format!("{:064x}", 1);
+    let other = format!("{:064x}", 2);
+    st.put_manifest(&named, &manifest("named")).unwrap();
+    st.put_manifest(&other, &manifest("other")).unwrap();
+    // 255 more manifests: with the two above, 257 promised manifest rows,
+    // past the 256-row beside prefetch.
+    for i in 3..=257 {
+        let root = format!("{i:064x}");
+        st.put_manifest(&root, &manifest(&format!("m{i}"))).unwrap();
+    }
+    st.put(A, S1, &hex64(1), &env("a1", &named)).unwrap();
+    st.put(B, S1, &hex64(2), &env("b1", &other)).unwrap();
+    assert_eq!(st.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+
+    let f = fresh_clone(&w, "fresh");
+    let rf = repo(&f);
+    let sf = AttestStore::new(&rf);
+    assert!(sf.fetch(Some("origin")).unwrap().found);
+    let h = sf.hydrate_units([A]).unwrap();
+    // The chosen envelope and the manifest it names. Other manifests stay
+    // promised: this store is past the beside-prefetch limit.
+    assert_eq!(
+        (h.resolved, h.unresolved, h.fetched, h.error.as_deref()),
+        (2, 0, 2, None),
+        "{h:?}"
+    );
+    assert_eq!(
+        sf.manifest(&named).unwrap().unwrap().bytes,
+        manifest("named")
+    );
+    assert!(
+        sf.manifest(&other).unwrap().unwrap().error.is_some(),
+        "an unnamed manifest stays unfetched on a large store"
+    );
+    assert!(sf.list(Some(B)).unwrap()[0].not_fetched());
+    assert!(!has_object(&f, &manifest_blob(&w, &other)));
+}
+
 /// Two blobless clones delete the same attestation (two jobs superseding
 /// the same older one), in either order of their deletion records' stamps;
 /// the second to push also stores a new value in that target. Its push must
