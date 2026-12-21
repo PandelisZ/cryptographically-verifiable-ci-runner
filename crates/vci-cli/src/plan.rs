@@ -3035,9 +3035,11 @@ fn plan_with(
                 // And the few newest after them: when the newest fails (a
                 // pull request attested the file on its own tree), the
                 // one before it usually passes, without a second round.
-                let mut by_age: Vec<usize> = (0..cands.len()).collect();
-                by_age.sort_by_key(|&i| std::cmp::Reverse(cands[i].issued));
-                chosen.extend(by_age.into_iter().take(read_first));
+                // A key without a hint sorts last (`issued` is `None`) and
+                // is not one of those newest: when the unit has hinted
+                // keys, reading it here would fetch an envelope the first
+                // pass does not need.
+                chosen.extend(newest_hinted_first(cands, read_first));
                 for (i, c) in cands.iter_mut().enumerate() {
                     if chosen.contains(&i) {
                         read.push(c);
@@ -3417,9 +3419,12 @@ fn verified_ids<'f>(files: &'f [TestFile], res: &PlanResult) -> Vec<&'f str> {
 /// the envelopes and manifests of each unit's likeliest attestation(s)
 /// only, chosen from the keys (vci 2.2 keys say when an attestation was
 /// issued and on which tree): one made on this checkout's tree, else the
-/// newest; keys without a hint (older) are fetched too. The verdict checks
-/// those first and the plan fetches the rest only for the units it could
-/// not skip (`hydrate_more`).
+/// newest. A key without a hint does not say when it was issued, so it is
+/// read in this first pass only when the unit has no hinted key; otherwise
+/// the hint is enough to pick, and the unhinted envelopes wait for a later
+/// round if the unit cannot skip. The verdict checks those first and the
+/// plan fetches the rest only for the units it could not skip
+/// (`hydrate_more`).
 fn plan_chooser(
     store: &dyn AttestationStore,
     repo: &Repo,
@@ -3615,12 +3620,14 @@ fn hydrate_more(
                 }
             }
         }
-        // Round 2 reads the newest candidates of a unit only (2.10.3): a
-        // store nothing prunes holds every attestation ever made of a unit,
-        // and a plan that fetched and read them all for every unit it could
-        // not skip took minutes (vex, 12 November 2026: 180,033 values for
-        // 1,798 units, 125 a unit, 288 s). The older ones are never read:
-        // a unit only one of them covers runs, and the plan says so.
+        // Round 2 reads the newest hinted candidates of a unit only
+        // (2.10.3): a store nothing prunes holds every attestation ever
+        // made of a unit, and a plan that fetched and read them all for
+        // every unit it could not skip took minutes (vex, 12 November
+        // 2026: 180,033 values for 1,798 units, 125 a unit, 288 s). Older
+        // hinted keys are never read: a unit only one of them covers
+        // runs, and the plan says so. A key without a hint does not say
+        // when it was issued, so it is not ranked as oldest here.
         if round == 2 {
             let cap = round_candidates(unread.len());
             let (mut units, mut left_out) = (0usize, 0usize);
@@ -3630,7 +3637,7 @@ fn hydrate_more(
                     .or_else(|| by_id.get(*id))
                     .map(Vec::as_slice)
                     .unwrap_or_default();
-                let mut pending: Vec<&StoredEnvelope> = cands
+                let pending: Vec<&StoredEnvelope> = cands
                     .iter()
                     .filter(|c| {
                         !older.contains(&c.key)
@@ -3638,15 +3645,22 @@ fn hydrate_more(
                                 || set_aside.get(*id).is_some_and(|s| s.contains(&c.key)))
                     })
                     .collect();
-                if pending.len() <= cap {
+                // Keys without a hint do not say when they were issued.
+                // Ranking them as oldest would drop them unread, and a
+                // unit only one of them covers would run. They stay in
+                // this round; the cap applies to the hinted pending keys.
+                let mut hinted: Vec<&StoredEnvelope> = pending
+                    .iter()
+                    .copied()
+                    .filter(|c| c.issued.is_some())
+                    .collect();
+                if hinted.len() <= cap {
                     continue;
                 }
-                // Newest first; one whose key does not say when it was
-                // issued (before vci 2.2) is the oldest.
-                pending.sort_by(|a, b| b.issued.cmp(&a.issued).then_with(|| a.key.cmp(&b.key)));
+                hinted.sort_by(|a, b| b.issued.cmp(&a.issued).then_with(|| a.key.cmp(&b.key)));
                 units += 1;
-                left_out += pending.len() - cap;
-                older.extend(pending[cap..].iter().map(|c| c.key.clone()));
+                left_out += hinted.len() - cap;
+                older.extend(hinted[cap..].iter().map(|c| c.key.clone()));
             }
             if left_out > 0 {
                 let w = format!(
@@ -4423,10 +4437,31 @@ fn read_again(
 /// issued), its place in the store's order, the envelope.
 type RankedCandidate<'a> = ((bool, Option<i64>), usize, &'a StoredEnvelope);
 
+/// Indices of a unit's candidates a first pass reads besides
+/// [`choose_candidates`]: the `n` newest by the key's issue time. When the
+/// unit has any hinted key, only hinted keys count: a key without a hint
+/// has `issued == None` and would otherwise fill a slot the first pass
+/// does not need.
+fn newest_hinted_first(cands: &[StoredEnvelope], n: usize) -> Vec<usize> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let hinted = cands.iter().any(|c| c.issued.is_some());
+    let mut by_age: Vec<usize> = (0..cands.len())
+        .filter(|&i| !hinted || cands[i].issued.is_some())
+        .collect();
+    by_age.sort_by_key(|&i| std::cmp::Reverse(cands[i].issued));
+    by_age.truncate(n);
+    by_age
+}
+
 /// Which of a unit's stored attestations a plan reads first (by index): the
 /// ones whose key says they were made on `head` (this checkout's tree),
-/// else the newest by the key's issue time (ties: all), plus every key
-/// without a hint. A unit with no hinted key reads them all, as before 2.2.
+/// else the newest by the key's issue time (ties: all). A key without a
+/// hint is included only when the unit has no hinted key: then the unit
+/// reads them all, as before 2.2. When a hinted key exists, the hint is
+/// enough to pick the first candidates, and a later round reads the
+/// unhinted envelopes if the unit cannot skip.
 fn choose_candidates(
     cands: &[StoredEnvelope],
     head: Option<&str>,
@@ -4439,14 +4474,20 @@ fn choose_candidates(
         candidates = cands.len()
     );
     let first16 = |t: &str| -> String { t.chars().take(16).collect() };
+    let any_hinted = cands.iter().any(|c| c.issued.is_some());
+    let unhinted = |cands: &[StoredEnvelope]| -> Vec<usize> {
+        if any_hinted {
+            Vec::new()
+        } else {
+            (0..cands.len()).collect()
+        }
+    };
     // The attestation a plan on this tree (or the base commit's) found
     // passing (2.7.29): read first, and alone among the hinted ones.
     if let Some(k) = memo
         && let Some(i) = cands.iter().position(|c| c.key == k)
     {
-        let mut out: Vec<usize> = (0..cands.len())
-            .filter(|&i| cands[i].issued.is_none())
-            .collect();
+        let mut out = unhinted(cands);
         out.push(i);
         out.sort_unstable();
         out.dedup();
@@ -4462,9 +4503,7 @@ fn choose_candidates(
             })
             .collect()
     };
-    let mut out: Vec<usize> = (0..cands.len())
-        .filter(|&i| cands[i].issued.is_none())
-        .collect();
+    let mut out = unhinted(cands);
     let same_head = on_tree(head);
     // 2.7.27: a pull request's likeliest attestation is the one made on
     // its base commit's tree (master's), not the newest, which another
@@ -8745,5 +8784,66 @@ adapter = "pytest"
         let checked = [(0, &new), (1, &old), (2, &sig)];
         assert_eq!(best_failure(checked).unwrap().details[0].what, "entry:old");
         assert!(best_failure([]).is_none());
+    }
+
+    fn cand(issued: Option<i64>, tree: Option<&str>, sk: u8) -> StoredEnvelope {
+        let tk = "aa".repeat(32);
+        let signer = "0123456789abcdef";
+        let storage = format!("{sk:02x}").repeat(32);
+        let key = match issued {
+            Some(i) => format!(
+                "vci:attestation:{tk}:{signer}:{storage}:{:x}.{}",
+                i,
+                tree.unwrap_or("-")
+            ),
+            None => format!("vci:attestation:{tk}:{signer}:{storage}"),
+        };
+        StoredEnvelope::from_key("path:src/a.test.ts", &key).expect("key")
+    }
+
+    /// A unit whose keys all lack a hint still reads every candidate first.
+    #[test]
+    fn choose_candidates_reads_every_unhinted_key_when_none_is_hinted() {
+        let cands = [cand(None, None, 1), cand(None, None, 2)];
+        assert_eq!(choose_candidates(&cands, None, None, None), vec![0, 1]);
+    }
+
+    /// When a hinted key exists, the first pass picks from the hints and
+    /// leaves the unhinted envelopes for a later round.
+    #[test]
+    fn choose_candidates_leaves_unhinted_keys_when_a_hint_can_pick() {
+        let cands = [
+            cand(None, None, 1),
+            cand(Some(100), None, 2),
+            cand(Some(200), Some("0123456789abcdef"), 3),
+        ];
+        assert_eq!(
+            choose_candidates(&cands, Some("0123456789abcdef0000"), None, None),
+            vec![2]
+        );
+        assert_eq!(choose_candidates(&cands, None, None, None), vec![2]);
+        assert_eq!(
+            choose_candidates(&cands, None, None, Some(&cands[1].key)),
+            vec![1]
+        );
+        // The memo itself may be an unhinted key.
+        assert_eq!(
+            choose_candidates(&cands, None, None, Some(&cands[0].key)),
+            vec![0]
+        );
+    }
+
+    /// `READ_FIRST` takes the newest hinted keys, not an unhinted one whose
+    /// issue time the key does not name.
+    #[test]
+    fn newest_hinted_first_does_not_fill_a_slot_with_an_unhinted_key() {
+        let cands = [
+            cand(None, None, 1),
+            cand(Some(100), None, 2),
+            cand(Some(200), None, 3),
+        ];
+        assert_eq!(newest_hinted_first(&cands, 2), vec![2, 1]);
+        let only_unhinted = [cand(None, None, 1), cand(None, None, 2)];
+        assert_eq!(newest_hinted_first(&only_unhinted, 2).len(), 2);
     }
 }

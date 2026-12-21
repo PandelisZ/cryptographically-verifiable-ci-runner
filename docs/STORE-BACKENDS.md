@@ -904,11 +904,13 @@ only the plan's `mark_not_fetched` does.
 
 1. **Round 1.**
    - `prefetch(Units{ids, choose})` for the units of every project that is verified. `choose` picks, from the keys
-     alone, every key without a hint and: the memo's key, when the memo (the attestation a plan found passing on the
-     head or base tree) names a listed one; else the keys made on the head tree; else those made on the base commit's
-     tree; else the newest.
+     alone: the memo's key, when the memo (the attestation a plan found passing on the head or base tree) names a
+     listed one; else the keys made on the head tree; else those made on the base commit's tree; else the newest.
+     A key without a hint is chosen in this round only when the unit has no hinted key; otherwise a later round
+     reads it if the unit cannot skip.
    - `status()`, then `list_units(ids)` for every unit.
-   - For each unit the plan reads the same choice plus its two newest candidates (`READ_FIRST`), and calls
+   - For each unit the plan reads the same choice plus its two newest hinted candidates (`READ_FIRST`; when the
+     unit has no hinted key, its two newest listed candidates), and calls
      `mark_not_fetched` on the rest. It records the keys it set aside, per unit (`SetAside`): the plan never infers
      them from the error text. One `read_values` reads the chosen ones. On a store whose reads go over the network
      (`Caps::remote_reads`, 2.8.2) it reads the choice alone: the newest two were a second request of 1,170 to 1,462
