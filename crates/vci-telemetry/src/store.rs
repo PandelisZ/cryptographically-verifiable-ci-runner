@@ -297,6 +297,23 @@ impl AttestationStore for InstrumentedStore {
         )
     }
 
+    fn prefetch_ahead_notifying(
+        &self,
+        started: &(dyn Fn() + Sync),
+    ) -> Result<Hydration, StoreError> {
+        store_op(
+            self.inner.kind(),
+            "prefetch_ahead",
+            0,
+            || self.inner.prefetch_ahead_notifying(started),
+            |r, span| {
+                if let Ok(h) = r {
+                    record_count(span, h.fetched);
+                }
+            },
+        )
+    }
+
     fn warm(&self) {
         self.inner.warm()
     }

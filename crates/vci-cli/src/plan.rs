@@ -2886,15 +2886,28 @@ fn plan_with(
         // them, while the projects list. Hydrate after listing then finds
         // those blobs here. `--fetch` is still bringing the keys, so that
         // plan keeps fetching values after listing.
+        let (fetch_started_tx, fetch_started_rx) = std::sync::mpsc::channel();
         let ahead = (probes && fetch.is_none() && store.caps().lazy_values && !nothing_stored)
             .then(|| {
-                s.spawn(|| {
+                let fetch_started_tx = fetch_started_tx.clone();
+                s.spawn(move || {
                     let t = std::time::Instant::now();
-                    let r = store.prefetch_ahead();
+                    let r = store.prefetch_ahead_notifying(&|| {
+                        let _ = fetch_started_tx.send(());
+                    });
                     timing("prefetch the stored values the plan may read", t);
                     r
                 })
             });
+        drop(fetch_started_tx);
+        // Prefetch setup is a few git and store reads. Beside listing and
+        // the probes those reads stretch, and `git fetch` starts later.
+        // Wait until the fetch is about to start, then list and probe
+        // beside the download. A prefetch that returns without fetching
+        // still signals, so listing is not left waiting.
+        if ahead.is_some() {
+            let _ = fetch_started_rx.recv();
+        }
         let (listed_tx, listed_rx) = std::sync::mpsc::channel();
         let handles: Vec<_> = ctx
             .projects

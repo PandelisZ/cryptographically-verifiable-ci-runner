@@ -3445,7 +3445,33 @@ impl<'a> AttestStore<'a> {
     /// does nothing here; the plan fetches the chosen envelopes after
     /// listing, as before.
     pub fn prefetch_ahead(&self) -> Result<Hydration, GitError> {
+        self.prefetch_ahead_notifying(&|| {})
+    }
+
+    /// [`AttestStore::prefetch_ahead`], calling `started` just before
+    /// `git fetch`, or when this prefetch returns without fetching.
+    pub fn prefetch_ahead_notifying(
+        &self,
+        started: &(dyn Fn() + Sync),
+    ) -> Result<Hydration, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "prefetch_ahead");
+        // Early returns still have to release a plan that is waiting to
+        // start listing and the probes.
+        struct NotifyOnDrop<'a> {
+            started: &'a (dyn Fn() + Sync),
+            armed: bool,
+        }
+        impl Drop for NotifyOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    (self.started)();
+                }
+            }
+        }
+        let mut notify = NotifyOnDrop {
+            started,
+            armed: true,
+        };
         if self.reader()?.promised()? == 0 {
             return Ok(Hydration::default());
         }
@@ -3509,9 +3535,13 @@ impl<'a> AttestStore<'a> {
         // so a later prefetch that finds them already here reports zero.
         let mut all = oids.clone();
         all.extend(extra.iter().cloned());
-        let started = std::time::Instant::now();
+        let fetch_started_at = std::time::Instant::now();
         let list: Vec<&String> = all.iter().collect();
         let packs_before = self.pack_idx_paths().unwrap_or_default();
+        // Listing and the probes may start now: the remaining work is the
+        // fetch itself, which is meant to overlap them.
+        notify.armed = false;
+        started();
         let error = if list.is_empty() {
             None
         } else {
@@ -3536,7 +3566,7 @@ impl<'a> AttestStore<'a> {
                 hinted.len(),
                 extra.len(),
                 fetched,
-                started.elapsed().as_secs_f64()
+                fetch_started_at.elapsed().as_secs_f64()
             );
         }
         Ok(Hydration {
