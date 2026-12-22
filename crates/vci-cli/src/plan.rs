@@ -1790,39 +1790,7 @@ impl IgnoredChildren {
         if dirs.is_empty() {
             return vec![];
         }
-        let ignored: Option<Vec<Arc<Vec<String>>>> = {
-            let mut known = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            let mut missing: Vec<&RepoPath> = dirs
-                .iter()
-                .copied()
-                .filter(|d| !known.contains_key(*d))
-                .collect();
-            missing.sort();
-            missing.dedup();
-            if !missing.is_empty() {
-                match Self::ask(cache, &missing) {
-                    Some(found) => {
-                        for (d, names) in missing.into_iter().zip(found) {
-                            known.insert(d.clone(), Some(Arc::new(names)));
-                        }
-                    }
-                    // Git stopped at a child of one of them: each directory
-                    // on its own, so that only those git cannot answer about
-                    // are asked about per manifest.
-                    None => {
-                        for d in missing {
-                            let names = Self::ask(cache, &[d])
-                                .and_then(|f| f.into_iter().next())
-                                .map(Arc::new);
-                            known.insert(d.clone(), names);
-                        }
-                    }
-                }
-            }
-            dirs.iter()
-                .map(|d| known.get(*d).cloned().flatten())
-                .collect()
-        };
+        let ignored = self.known_for(cache, &dirs);
         let Some(ignored) = ignored else {
             // As before 2.1: one `git check-ignore` for this manifest's
             // children, and what git printed before it stopped.
@@ -1856,36 +1824,7 @@ impl IgnoredChildren {
         if dirs.is_empty() {
             return vec![];
         }
-        let ignored: Option<Vec<Arc<Vec<String>>>> = {
-            let mut known = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            let mut missing: Vec<&RepoPath> = dirs
-                .iter()
-                .copied()
-                .filter(|d| !known.contains_key(*d))
-                .collect();
-            missing.sort();
-            missing.dedup();
-            if !missing.is_empty() {
-                match Self::ask(cache, &missing) {
-                    Some(found) => {
-                        for (d, names) in missing.into_iter().zip(found) {
-                            known.insert(d.clone(), Some(Arc::new(names)));
-                        }
-                    }
-                    None => {
-                        for d in missing {
-                            let names = Self::ask(cache, &[d])
-                                .and_then(|f| f.into_iter().next())
-                                .map(Arc::new);
-                            known.insert(d.clone(), names);
-                        }
-                    }
-                }
-            }
-            dirs.iter()
-                .map(|d| known.get(*d).cloned().flatten())
-                .collect()
-        };
+        let ignored = self.known_for(cache, &dirs);
         let Some(ignored) = ignored else {
             return self.of(cache, m);
         };
@@ -1900,6 +1839,72 @@ impl IgnoredChildren {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// Ask git about every listed directory of the shapes the plan already
+    /// loaded, in one `git check-ignore`, before the verdict threads start.
+    /// Each thread otherwise asks about the directories its own candidate
+    /// lists, and the plan's skip-all verdicts ran twelve of those processes
+    /// one after the other.
+    fn prime(&self, cache: &CheckoutCache, dirs: &[RepoPath]) {
+        if dirs.is_empty() {
+            return;
+        }
+        let refs: Vec<&RepoPath> = dirs.iter().collect();
+        let _ = self.known_for(cache, &refs);
+    }
+
+    /// The ignored children of `dirs`, asking git only about directories
+    /// this plan has not asked about yet. The lock is held to read and
+    /// write the cache, and dropped while `git check-ignore` runs, so
+    /// verdict threads do not wait on each other's git process.
+    fn known_for(
+        &self,
+        cache: &CheckoutCache,
+        dirs: &[&RepoPath],
+    ) -> Option<Vec<Arc<Vec<String>>>> {
+        let missing: Vec<RepoPath> = {
+            let known = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            let mut missing: Vec<RepoPath> = dirs
+                .iter()
+                .copied()
+                .filter(|d| !known.contains_key(*d))
+                .cloned()
+                .collect();
+            missing.sort();
+            missing.dedup();
+            missing
+        };
+        if !missing.is_empty() {
+            let refs: Vec<&RepoPath> = missing.iter().collect();
+            match Self::ask(cache, &refs) {
+                Some(found) => {
+                    let mut known = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                    for (d, names) in missing.into_iter().zip(found) {
+                        known.entry(d).or_insert(Some(Arc::new(names)));
+                    }
+                }
+                // Git stopped at a child of one of them: each directory
+                // on its own, so that only those git cannot answer about
+                // are asked about per manifest.
+                None => {
+                    for d in missing {
+                        let names = Self::ask(cache, &[&d])
+                            .and_then(|f| f.into_iter().next())
+                            .map(Arc::new);
+                        self.0
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .entry(d)
+                            .or_insert(names);
+                    }
+                }
+            }
+        }
+        let known = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        dirs.iter()
+            .map(|d| known.get(*d).cloned().flatten())
+            .collect()
     }
 
     /// The names git ignores among the children of each of `dirs`, in one
@@ -2612,6 +2617,41 @@ fn resolve_declared(
 /// flag is set): a hinted boot that no verdict reads sets
 /// [`unused_hint_flag`] after the verdicts, and later plans no longer start
 /// one from the hint. Which projects were started this way.
+/// Directory listings named by the format-3 shapes of the candidates this
+/// plan has already read. One `git check-ignore` of those directories
+/// before the verdicts replaces the per-candidate asks those verdicts
+/// would otherwise serialize.
+fn listing_dirs_of(
+    objects: &ObjectLoader,
+    store: &dyn AttestationStore,
+    timers: &Timers,
+    by_id: &BTreeMap<String, Vec<StoredEnvelope>>,
+) -> Vec<RepoPath> {
+    let mut dirs = BTreeSet::new();
+    for cands in by_id.values() {
+        for s in cands {
+            if s.error.is_some() || s.bytes.is_empty() {
+                continue;
+            }
+            let Ok(Record::FormatThree(frame)) = decode_record(&s.bytes) else {
+                continue;
+            };
+            let Ok(shape_id) = Descriptor::shape_id(&frame.descriptor) else {
+                continue;
+            };
+            let Ok(shape) = objects.shape(store, timers, &hex32(&shape_id)) else {
+                continue;
+            };
+            for e in &shape.entries {
+                if e.kind == EntryKind::DirListing {
+                    dirs.insert(e.path.clone());
+                }
+            }
+        }
+    }
+    dirs.into_iter().collect()
+}
+
 fn start_native_boots(
     ctx: &Ctx,
     res: &PlanResult,
@@ -3147,6 +3187,10 @@ fn plan_with(
     // for every candidate of every file (and every project).
     let checkout = CheckoutCache::new(&ctx.root);
     let ignored = IgnoredChildren::default();
+    ignored.prime(
+        &checkout,
+        &listing_dirs_of(&objects, store, &load_timers, &by_id),
+    );
     let head_tree = ctx.repo.head_tree().ok();
     let recheck = std::env::var_os("VCI_PLAN_RECHECK").is_some_and(|v| v == "1");
     let verifiers: Vec<Result<Verifier<'_>, String>> = ctx
