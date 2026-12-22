@@ -2278,6 +2278,20 @@ pub trait AttestationStore: Send + Sync {
         Ok(Hydration::default())
     }
 
+    /// [`AttestationStore::prefetch_ahead`], calling `started` once the
+    /// download itself is about to begin, or once this prefetch has nothing
+    /// to download. A plan waits for that call before it starts listing and
+    /// the probes, so those processes do not stretch the setup that decides
+    /// which blobs to fetch. The default calls `started` and then
+    /// [`AttestationStore::prefetch_ahead`].
+    fn prefetch_ahead_notifying(
+        &self,
+        started: &(dyn Fn() + Sync),
+    ) -> Result<Hydration, StoreError> {
+        started();
+        self.prefetch_ahead()
+    }
+
     /// Start, in the background, whatever makes the first reads fast (page
     /// in a file, open a connection and its TLS session). It never blocks
     /// and never fails. Default: nothing.
