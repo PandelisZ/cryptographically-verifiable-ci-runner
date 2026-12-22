@@ -33,15 +33,18 @@
 //! observed (processes, sockets, native code, environment enumeration,
 //! reads outside the recorded inputs; see [`scan`]).
 //!
-//! How a run goes (see [`lane`]): a warm-up build of each requested package
-//! (alone, so its features are its units') with cargo's full parallelism,
-//! then the cargo lane builds each unit alone (`cargo test <unit> --no-run`,
-//! so its features and the artifacts it reports are the unit's own) and
-//! hands its test executable to the execution pool, which runs several units
-//! at once the way `cargo test` runs them ([`exec`]; `VCI_CARGO_JOBS` at a
-//! time). Once every test has run, the units are analysed (in parallel, with
-//! run-wide caches). Doctests cannot be built without running them: `#doc`
-//! units run `cargo test --doc` in the lane.
+//! How a run goes (see [`lane`]): a warm-up build groups requested packages
+//! with identical Cargo invocation settings and compatible feature unification
+//! into one parallel `cargo test --locked --no-run --message-format=json -p ...`
+//! build (splitting packages whose feature unification would differ into
+//! separate warm-up builds), and `prepare()` reuses each unit's sliced
+//! compiler artifacts and build-script metadata directly to hand its test
+//! executable to the execution pool (`exec`; `VCI_CARGO_JOBS` at a time),
+//! falling back to a per-unit `cargo test <unit> --no-run` build when a unit
+//! is missing from the warm-up output or its warm-up build failed. Once every
+//! test has run, the units are analysed (in parallel, with run-wide caches).
+//! Doctests cannot be built without running them: `#doc` units run `cargo
+//! test --doc` in the lane.
 
 pub(crate) mod cfgexpr;
 pub(crate) mod config;
@@ -443,6 +446,31 @@ struct Target {
     required_features: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Dependency {
+    name: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    rename: Option<String>,
+    #[serde(default)]
+    optional: bool,
+    #[serde(default = "default_true")]
+    uses_default_features: bool,
+    #[serde(default)]
+    features: Vec<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct Package {
     id: String,
@@ -455,6 +483,8 @@ struct Package {
     targets: Vec<Target>,
     #[serde(default)]
     features: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    dependencies: Vec<Dependency>,
     /// The fields `cargo test` exports to test processes (`CARGO_PKG_*`).
     #[serde(default)]
     authors: Vec<String>,
@@ -524,6 +554,7 @@ struct Locked {
     version: String,
     source: String,
     checksum: String,
+    dependencies: Vec<String>,
 }
 
 fn parse_lock(text: &str) -> Result<Vec<Locked>, String> {
@@ -542,11 +573,21 @@ fn parse_lock(text: &str) -> Result<Vec<Locked>, String> {
         if s("name").is_empty() || s("version").is_empty() {
             return Err("package without name or version".into());
         }
+        let dependencies = p
+            .get("dependencies")
+            .and_then(toml::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         out.push(Locked {
             name: s("name"),
             version: s("version"),
             source: s("source"),
             checksum: s("checksum"),
+            dependencies,
         });
     }
     Ok(out)
