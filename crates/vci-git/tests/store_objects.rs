@@ -658,3 +658,107 @@ fn a_new_records_run_objects_come_from_keys_and_its_records_round_trip() {
         "brought beside the first prefetch, not by this one"
     );
 }
+
+#[test]
+fn run_objects_finds_reused_hdr_via_run_object_links_in_one_round_trip() {
+    use vci_store::{KeyHint, hint_segment};
+    let w = lazy_world(1);
+    let a = store(&w.clones[0]);
+    let put_linked = |run: &Run3, hint: &KeyHint, sk: &str| {
+        let batch = a.batch().unwrap();
+        a.put_objects(&run.new_objects()).unwrap();
+        a.put_run_state(&run.ids.shape, std::slice::from_ref(hint), &run.ids.state)
+            .unwrap();
+        a.put_run_objects(
+            std::slice::from_ref(hint),
+            S1,
+            &[
+                (ObjectKind::Hdr, run.ids.hdr.as_str()),
+                (ObjectKind::Tables, run.ids.tables.as_str()),
+                (ObjectKind::Shape, run.ids.shape.as_str()),
+                (ObjectKind::State, run.ids.state.as_str()),
+            ],
+        )
+        .unwrap();
+        let (rec, cols) = run.record(A, 1, 7);
+        a.put(&NewAttestation::for_test(A, S1, sk, Some(hint), &rec).with_columns(&cols))
+            .unwrap();
+        batch.finish().unwrap();
+    };
+
+    let hint1 = KeyHint {
+        issued: 0x6a00_0000,
+        tree: Some("0123456789abcdef".into()),
+    };
+    let run1 = Run3::build(&[A, "src/b.ts"]);
+    put_linked(&run1, &hint1, &hex64(11));
+    push(&a);
+
+    // Second run on a later commit reusing the EXACT same hdr object:
+    // its metadata commit does NOT add the hdr blob, so `objects_added_with`
+    // alone cannot find it — only `vci:run-object:` links can.
+    let hint2 = KeyHint {
+        issued: 0x6a00_0200,
+        tree: Some("fedcba9876543210".into()),
+    };
+    let run2 = Run3::build(&[A, "src/c.ts"]);
+    assert_eq!(run2.ids.hdr, run1.ids.hdr, "same hdr reused across runs");
+    put_linked(&run2, &hint2, &hex64(12));
+    push(&a);
+
+    let f = fresh_clone(&w, "fresh-linked");
+    let b = store(&f);
+    assert!(fetch(&b).found);
+
+    let listed = b.list_units(&[A]).unwrap().remove(0);
+    let r2 = listed
+        .iter()
+        .find(|r| r.key.ends_with(&hint_segment(&hint2)))
+        .unwrap();
+    let got = b.run_objects(&[r2]).unwrap();
+    assert!(
+        got[0].contains(&(ObjectKind::Hdr, run2.ids.hdr.clone())),
+        "run_objects must resolve reused hdr via run-object links: {:?}",
+        got[0]
+    );
+
+    let fetched_hdr = || {
+        b.attest_store()
+            .reader()
+            .unwrap()
+            .object_rows()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run2.ids.hdr)
+            .unwrap()
+            .fetched
+    };
+    assert!(!fetched_hdr(), "reused hdr starts promised on partial clone");
+
+    let hdr_ids: Vec<&str> = got[0]
+        .iter()
+        .filter(|(k, _)| *k == ObjectKind::Hdr)
+        .map(|(_, id)| id.as_str())
+        .collect();
+    let h = b
+        .prefetch(Prefetch::UnitsWithObjects {
+            test_ids: &[A],
+            choose: None,
+            objects: &hdr_ids,
+        })
+        .unwrap();
+    assert_eq!(h.unresolved, 0);
+    assert!(
+        fetched_hdr(),
+        "reused hdr must be hydrated alongside unit envelopes in Prefetch::UnitsWithObjects"
+    );
+    let objs = b.get_objects(&hdr_ids).unwrap();
+    assert_eq!(objs.len(), 1);
+    assert_eq!(objs[0].id, run2.ids.hdr);
+    let second = b.prefetch(Prefetch::Objects { ids: &hdr_ids }).unwrap();
+    assert_eq!(
+        second,
+        vci_store::Hydration::default(),
+        "no second fetch needed once hdr was hydrated beside units"
+    );
+}

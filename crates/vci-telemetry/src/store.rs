@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use vci_store::{
-    AttestationStore, Caps, Columns, Exchange, Hydration, NewAttestation, NewObject, ObjectSize,
-    Prefetch, StoreError, StoreStatus, StoredEnvelope, StoredManifest, StoredObject, WriteBatch,
+    AttestationStore, Caps, Collected, Columns, Exchange, Hydration, KeyHint, NewAttestation,
+    NewObject, ObjectSize, Prefetch, RunOf, StoreError, StoreStatus, StoredEnvelope,
+    StoredManifest, StoredObject, WriteBatch,
 };
 
 /// Wrap `inner` with store-level tracing when the `otel` feature is on.
@@ -243,6 +244,151 @@ impl AttestationStore for InstrumentedStore {
         )
     }
 
+    fn run_state_objects(&self, runs: &[RunOf<'_>]) -> Result<Vec<Option<String>>, StoreError> {
+        store_op(
+            self.inner.kind(),
+            "run_state_objects",
+            runs.len(),
+            || self.inner.run_state_objects(runs),
+            |_, _| {},
+        )
+    }
+
+    fn run_objects(
+        &self,
+        records: &[&StoredEnvelope],
+    ) -> Result<Vec<Vec<(vci_core::ObjectKind, String)>>, StoreError> {
+        store_op(
+            self.inner.kind(),
+            "run_objects",
+            records.len(),
+            || self.inner.run_objects(records),
+            |r, span| {
+                if let Ok(v) = r {
+                    record_count(span, v.iter().map(Vec::len).sum());
+                }
+            },
+        )
+    }
+
+    fn put_run_state(
+        &self,
+        shape: &str,
+        hints: &[KeyHint],
+        state: &str,
+    ) -> Result<usize, StoreError> {
+        store_op(
+            self.inner.kind(),
+            "put_run_state",
+            hints.len(),
+            || self.inner.put_run_state(shape, hints, state),
+            |_, _| {},
+        )
+    }
+
+    fn put_run_objects(
+        &self,
+        hints: &[KeyHint],
+        signer: &str,
+        objects: &[(vci_core::ObjectKind, &str)],
+    ) -> Result<usize, StoreError> {
+        store_op(
+            self.inner.kind(),
+            "put_run_objects",
+            objects.len(),
+            || self.inner.put_run_objects(hints, signer, objects),
+            |_, _| {},
+        )
+    }
+
+    fn collect_objects(
+        &self,
+        state_older_than: std::time::Duration,
+    ) -> Result<Collected, StoreError> {
+        store_op(
+            self.inner.kind(),
+            "collect_objects",
+            0,
+            || self.inner.collect_objects(state_older_than),
+            |_, _| {},
+        )
+    }
+
+    fn read_units(&self, test_ids: &[&str]) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
+        store_op(
+            self.inner.kind(),
+            "read_units",
+            test_ids.len(),
+            || self.inner.read_units(test_ids),
+            |r, span| {
+                if let Ok(v) = r {
+                    record_count(span, v.iter().map(Vec::len).sum());
+                    let bytes: usize = v.iter().flatten().map(|e| e.bytes.len()).sum();
+                    record_bytes(span, bytes);
+                }
+            },
+        )
+    }
+
+    fn read_all(&self) -> Result<Vec<StoredEnvelope>, StoreError> {
+        store_op(
+            self.inner.kind(),
+            "read_all",
+            0,
+            || self.inner.read_all(),
+            |r, span| {
+                if let Ok(v) = r {
+                    record_count(span, v.len());
+                    let bytes: usize = v.iter().map(|e| e.bytes.len()).sum();
+                    record_bytes(span, bytes);
+                }
+            },
+        )
+    }
+
+    fn count(&self) -> Result<usize, StoreError> {
+        store_op(
+            self.inner.kind(),
+            "count",
+            0,
+            || self.inner.count(),
+            |r, span| {
+                if let Ok(n) = r {
+                    record_count(span, *n);
+                }
+            },
+        )
+    }
+
+    fn manifests(&self, roots: &[&str]) -> Result<Vec<Option<StoredManifest>>, StoreError> {
+        store_op(
+            self.inner.kind(),
+            "manifests",
+            roots.len(),
+            || self.inner.manifests(roots),
+            |r, span| {
+                if let Ok(v) = r {
+                    let bytes: usize = v.iter().flatten().map(|m| m.bytes.len()).sum();
+                    record_bytes(span, bytes);
+                }
+            },
+        )
+    }
+
+    fn orphan_manifests(&self, roots: &[&str]) -> Result<Vec<String>, StoreError> {
+        store_op(
+            self.inner.kind(),
+            "orphan_manifests",
+            roots.len(),
+            || self.inner.orphan_manifests(roots),
+            |r, span| {
+                if let Ok(v) = r {
+                    record_count(span, v.len());
+                }
+            },
+        )
+    }
+
     fn batch(&self) -> Result<WriteBatch, StoreError> {
         self.inner.batch()
     }
@@ -468,6 +614,36 @@ mod tests {
                 ..Hydration::default()
             })
         }
+        fn run_objects(
+            &self,
+            records: &[&StoredEnvelope],
+        ) -> Result<Vec<Vec<(vci_core::ObjectKind, String)>>, StoreError> {
+            Ok(records
+                .iter()
+                .map(|_| vec![(vci_core::ObjectKind::Hdr, "a".repeat(64))])
+                .collect())
+        }
+        fn read_units(&self, ids: &[&str]) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
+            // Distinct from list_units (which returns empty vecs) so the test
+            // confirms InstrumentedStore does not fall back to the default impl.
+            Ok(ids
+                .iter()
+                .map(|_| {
+                    let mut e = StoredEnvelope::from_key(
+                        "project",
+                        &format!(
+                            "vci:attestation:{}:{}:{}",
+                            "1".repeat(64),
+                            "2".repeat(16),
+                            "3".repeat(64)
+                        ),
+                    )
+                    .unwrap();
+                    e.set_value(b"direct".to_vec());
+                    vec![e]
+                })
+                .collect())
+        }
     }
 
     #[test]
@@ -475,5 +651,17 @@ mod tests {
         let wrapped = instrument(Arc::new(Ahead));
         let h = wrapped.prefetch_ahead().unwrap();
         assert_eq!(h.fetched, 7);
+    }
+
+    #[test]
+    fn instrumented_store_forwards_run_objects_and_read_units() {
+        let wrapped = instrument(Arc::new(Ahead));
+        let units = wrapped.read_units(&["a.test"]).unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].len(), 1);
+        assert_eq!(units[0][0].bytes, b"direct");
+        let refs: Vec<&StoredEnvelope> = units[0].iter().collect();
+        let objs = wrapped.run_objects(&refs).unwrap();
+        assert_eq!(objs, vec![vec![(vci_core::ObjectKind::Hdr, "a".repeat(64))]]);
     }
 }

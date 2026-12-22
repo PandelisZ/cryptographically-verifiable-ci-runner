@@ -519,14 +519,14 @@ impl AttestationStore for GitMetaStore {
             .collect())
     }
 
-    /// From keys alone (2.10.1): the shape and state objects of every
-    /// run-state link that carries the record's hint (one listing of the
-    /// links on a pooled reader; a run's links name its shape and state
-    /// object), and, for the records the last fetch brought that are not
-    /// fetched yet, the objects the metadata commit that added the record
-    /// added ([`AttestStore::objects_added_with`]: the run's hdr and tables
-    /// objects too, when they were new). Best effort: a lookup that fails
-    /// names nothing.
+    /// From keys alone (2.10.1 / 2.11): the objects of every run-object
+    /// link (`vci:run-object:<hint>:<signer>:<kind>:<id>`, written by runs
+    /// since 2.11 — covers hdr, tables, shape and state even when reused
+    /// across commits, with zero git subprocesses) and every run-state link
+    /// that carries the record's hint, on one pooled reader; and, only for
+    /// older records with no run-object links, the objects the metadata
+    /// commit that added the record added ([`AttestStore::objects_added_with`]).
+    /// Best effort: a lookup that fails names nothing.
     fn run_objects(
         &self,
         records: &[&StoredEnvelope],
@@ -538,11 +538,15 @@ impl AttestationStore for GitMetaStore {
         if hints.iter().all(Option::is_none) {
             return Ok(vec![Vec::new(); records.len()]);
         }
-        let links = self
-            .with_reader(|r| r.run_state_keys(&format!("{}:", vci_store::RUN_STATE_PREFIX)))
+        let (state_links, object_links) = self
+            .with_reader(|r| {
+                let state = r.run_state_keys(&format!("{}:", vci_store::RUN_STATE_PREFIX))?;
+                let objs = r.run_object_links()?;
+                Ok((state, objs))
+            })
             .unwrap_or_default();
         let mut by_hint: BTreeMap<String, Vec<(ObjectKind, String)>> = BTreeMap::new();
-        for k in &links {
+        for k in &state_links {
             if let Some((shape, hint, state)) = vci_store::parse_run_state_key(k) {
                 let objects = by_hint.entry(vci_store::hint_segment(&hint)).or_default();
                 for o in [
@@ -555,24 +559,52 @@ impl AttestationStore for GitMetaStore {
                 }
             }
         }
-        let added = self.attest_store().objects_added_with(records);
-        Ok(hints
-            .iter()
-            .zip(added)
-            .map(|(h, added)| {
-                let mut objects: Vec<(ObjectKind, String)> = h
-                    .as_ref()
-                    .and_then(|h| by_hint.get(h))
-                    .cloned()
-                    .unwrap_or_default();
-                for o in added {
-                    if !objects.contains(&o) {
-                        objects.push(o);
+        let mut by_hint_signer: BTreeMap<(String, String), Vec<(ObjectKind, String)>> =
+            BTreeMap::new();
+        for (k, _) in &object_links {
+            if let Some((hint, signer, kind, id)) = vci_store::parse_run_object_key(k) {
+                let objects = by_hint_signer
+                    .entry((hint.to_owned(), signer.to_owned()))
+                    .or_default();
+                let o = (kind, id.to_owned());
+                if !objects.contains(&o) {
+                    objects.push(o);
+                }
+            }
+        }
+        let mut out: Vec<Vec<(ObjectKind, String)>> = Vec::with_capacity(records.len());
+        let mut unlinked_indices: Vec<usize> = Vec::new();
+        let mut unlinked_records: Vec<&StoredEnvelope> = Vec::new();
+        for (i, (r, h)) in records.iter().zip(&hints).enumerate() {
+            let mut objects: Vec<(ObjectKind, String)> = Vec::new();
+            if let Some(h) = h {
+                if let Some(linked) = by_hint_signer.get(&(h.clone(), r.signer.clone())) {
+                    objects.extend(linked.iter().cloned());
+                } else {
+                    unlinked_indices.push(i);
+                    unlinked_records.push(r);
+                }
+                if let Some(state_objs) = by_hint.get(h) {
+                    for o in state_objs {
+                        if !objects.contains(o) {
+                            objects.push(o.clone());
+                        }
                     }
                 }
-                objects
-            })
-            .collect())
+            }
+            out.push(objects);
+        }
+        if !unlinked_records.is_empty() && by_hint_signer.is_empty() {
+            let added = self.attest_store().objects_added_with(&unlinked_records);
+            for (idx, objs) in unlinked_indices.into_iter().zip(added) {
+                for o in objs {
+                    if !out[idx].contains(&o) {
+                        out[idx].push(o);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// A run-state link per distinct hint (inside the open batch, with the

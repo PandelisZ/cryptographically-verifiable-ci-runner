@@ -2922,12 +2922,12 @@ pub fn run_units(
         .map(|&i| files[i].test_id.as_str())
         .collect();
     // [lazy metadata] Supersession below reads these units' stored
-    // attestations: fetch the values not fetched yet, in one batch (best
-    // effort: one not fetched is kept, never superseded).
-    let _ = store.prefetch(Prefetch::Units {
-        test_ids: &selected_ids,
-        choose: None,
-    });
+    // attestations and their format-3 hdr objects: fetch both in one
+    // prefetch round trip when the store can name the runs' hdr objects
+    // from keys alone (best effort: anything not fetched is kept, never
+    // superseded, and `HdrPlatforms::preload` still fetches any hdr that
+    // was not covered).
+    prefetch_units_and_hdrs(store, &selected_ids);
     // What the units took last time (any signer's newest attestation), to
     // hand the runner the longest first; with it, on a store with columns,
     // every stored record's columns and the platform of every hdr they
@@ -3297,6 +3297,60 @@ pub fn run_units(
                 t,
             );
         }
+        // Batch-read stored attestations for supersession once across all
+        // attestable units in this project (after `adapter_run` + signing,
+        // so concurrent local writes during a test run are observed and the
+        // store serves one batched listing/read instead of one per unit).
+        let supersede_candidates: Vec<
+            std::sync::Mutex<Option<Result<Vec<(StoredEnvelope, Columns)>, String>>>,
+        > = {
+            let t = std::time::Instant::now();
+            let mut batch_indices: Vec<usize> = Vec::new();
+            let mut batch_reqs: Vec<SupersessionRequest<'_>> = Vec::new();
+            if mode == StoreMode::Write {
+                for (i, v) in verdicts.iter().enumerate() {
+                    if let Some(Verdict::Attestable {
+                        a,
+                        signed: Some(Ok(_)),
+                        ..
+                    }) = v.as_ref()
+                    {
+                        let tc = &a.predicate.core.toolchain;
+                        batch_indices.push(i);
+                        batch_reqs.push(SupersessionRequest {
+                            test_id: a.predicate.core.test_id.as_str(),
+                            commit: a.predicate.core.commit.as_str(),
+                            platform: format!("{}-{}", tc.os, tc.arch),
+                        });
+                    }
+                }
+            }
+            let mut slots: Vec<Option<Result<Vec<(StoredEnvelope, Columns)>, String>>> =
+                (0..units.len()).map(|_| None).collect();
+            if !batch_reqs.is_empty() {
+                match load_supersession_candidates(
+                    store,
+                    &batch_reqs,
+                    &signer,
+                    &unit_columns,
+                    unit_window,
+                ) {
+                    Ok(per_unit) => {
+                        for (idx, cands) in batch_indices.into_iter().zip(per_unit) {
+                            slots[idx] = Some(Ok(cands));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        for idx in batch_indices {
+                            slots[idx] = Some(Err(msg.clone()));
+                        }
+                    }
+                }
+            }
+            add(&tm_supersede, t);
+            slots.into_iter().map(std::sync::Mutex::new).collect()
+        };
         // Each unit made ready to store on the pool (what it supersedes
         // found, its manifest encoded on its group's shared one) and handed
         // in unit order to one writer
@@ -3329,19 +3383,22 @@ pub fn run_units(
                     let t = std::time::Instant::now();
                     // The same signer's stored attestations of the unit it
                     // supersedes, removed once it is stored; signing only,
-                    // nothing is superseded, nothing is superseded.
+                    // nothing is superseded.
                     let doomed = if signed.is_ok() && mode == StoreMode::Write {
+                        let cands = supersede_candidates[i]
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                            .unwrap_or_else(|| Ok(Vec::new()));
                         superseded_by(
                             store,
                             &ctx.repo,
                             &a.predicate,
                             &a.manifest,
-                            &signer,
                             &moved_on,
                             &live_trees,
-                            &unit_columns,
-                            unit_window,
                             &hdr_platforms,
+                            cands,
                         )
                     } else {
                         Vec::new()
@@ -3632,28 +3689,103 @@ enum OldFiles {
     EntriesRoot(String),
 }
 
+/// One unit's parameters for [`load_supersession_candidates`].
+struct SupersessionRequest<'a> {
+    test_id: &'a str,
+    commit: &'a str,
+    platform: String,
+}
+
+/// Read the same signer's stored candidate records for every unit in
+/// `requests` in one batched store pass (one `list_units` + one
+/// `read_values` on a store with listing columns, or one
+/// [`read_units_parallel`] on a store without them). Called after the
+/// project's tests finish so concurrent writes during `adapter_run` are
+/// observed without doing a separate read per unit.
+fn load_supersession_candidates(
+    store: &dyn AttestationStore,
+    requests: &[SupersessionRequest<'_>],
+    signer: &str,
+    columns: &BTreeMap<String, Columns>,
+    window: bool,
+) -> Result<Vec<Vec<(StoredEnvelope, Columns)>>, StoreError> {
+    let _s = vci_core::span!(
+        debug,
+        "vci.run.load_supersession_candidates",
+        units = requests.len()
+    );
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let test_ids: Vec<&str> = requests.iter().map(|r| r.test_id).collect();
+    let t = std::time::Instant::now();
+    if store.caps().columns {
+        let listed = store.list_units(&test_ids)?;
+        supersede_add(0, t);
+        let mut per_unit: Vec<Vec<(StoredEnvelope, Columns)>> = requests
+            .iter()
+            .zip(listed)
+            .map(|(req, mine)| {
+                let mine: Vec<StoredEnvelope> =
+                    mine.into_iter().filter(|e| e.signer == signer).collect();
+                old_records_to_read(mine, columns, req.commit, &req.platform, window)
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        let mut refs: Vec<&mut StoredEnvelope> = per_unit
+            .iter_mut()
+            .flat_map(|cands| cands.iter_mut().map(|(e, _)| e))
+            .collect();
+        if !refs.is_empty() {
+            store.read_values(&mut refs)?;
+        }
+        supersede_add(1, t);
+        Ok(per_unit)
+    } else {
+        let read = read_units_parallel(store, &test_ids)?;
+        supersede_add(1, t);
+        Ok(read
+            .into_iter()
+            .map(|mine| {
+                mine.into_iter()
+                    .filter(|e| e.signer == signer)
+                    .map(|e| (e, Columns::default()))
+                    .collect()
+            })
+            .collect())
+    }
+}
+
 /// The same signer's stored records of the unit that the new record
-/// supersedes, with the object ids each names. `columns` are the
-/// listing columns of the unit's records as [`last_durations`] fetched
-/// them for the whole run, by key; a record not in them (stored since) is
-/// read as if it had none.
+/// supersedes, with the object ids each names, judged over the pre-loaded
+/// `candidates` from [`load_supersession_candidates`].
 #[allow(clippy::too_many_arguments)]
 fn superseded_by(
     store: &dyn AttestationStore,
     repo: &vci_git::Repo,
     p: &VciPredicate,
     manifest: &InputManifest,
-    signer: &str,
     moved_on: &MovedOn,
     live_trees: &BTreeSet<String>,
-    columns: &BTreeMap<String, Columns>,
-    window: bool,
     hdrs: &HdrPlatforms,
+    candidates: Result<Vec<(StoredEnvelope, Columns)>, String>,
 ) -> Vec<Doomed> {
     let _s = vci_core::span!(debug, "vci.run.superseded_by");
+    let test_id = p.core.test_id.as_str();
+    let mut candidates = match candidates {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "vci: warning: {test_id}: cannot read its stored attestations to supersede them: {e}"
+            );
+            return Vec::new();
+        }
+    };
+    if candidates.is_empty() {
+        return Vec::new();
+    }
     let issued = crate::util::parse_rfc3339(&p.core.issued_at).ok();
     let tc = &p.core.toolchain;
-    let platform = format!("{}-{}", tc.os, tc.arch);
     let mut entries: Vec<&vci_core::InputEntry> = manifest.entries.iter().collect();
     entries.sort();
     // The new manifest's entries root, for a format-3 old record's "same
@@ -3797,51 +3929,6 @@ fn superseded_by(
         objects.sort_unstable();
         objects.dedup();
         Some(objects)
-    };
-    let test_id = p.core.test_id.as_str();
-    let cannot_read = |e: &StoreError| {
-        eprintln!(
-            "vci: warning: {test_id}: cannot read its stored attestations to supersede them: {e}"
-        );
-        Vec::new()
-    };
-    // The same signer's records of the unit, read. On a store with listing
-    // columns (STORE-V2 section 1.4 step 5) the columns, fetched once for
-    // the run's units, pre-filter which to read: one made at the same
-    // commit or for another platform is skipped without a read (a column
-    // that lies costs one read, never a deletion: every fact below comes
-    // from the signed statement), except while the store holds a manifest
-    // (`window`: a 2.8 value under a frame's columns is read like any
-    // other). Without them (git-meta), the backend's own targeted read of
-    // the unit.
-    let t = std::time::Instant::now();
-    let mut candidates: Vec<(StoredEnvelope, Columns)> = if store.caps().columns {
-        let mine: Vec<StoredEnvelope> = match store.list_units(&[test_id]) {
-            Ok(mut units) => units.pop().unwrap_or_default(),
-            Err(e) => return cannot_read(&e),
-        }
-        .into_iter()
-        .filter(|e| e.signer == signer)
-        .collect();
-        supersede_add(0, t);
-        let mut chosen = old_records_to_read(mine, columns, &p.core.commit, &platform, window);
-        let t = std::time::Instant::now();
-        let mut refs: Vec<&mut StoredEnvelope> = chosen.iter_mut().map(|(e, _)| e).collect();
-        if let Err(e) = store.read_values(&mut refs) {
-            return cannot_read(&e);
-        }
-        supersede_add(1, t);
-        chosen
-    } else {
-        let mine = match store.read_units(&[test_id]) {
-            Ok(mut units) => units.pop().unwrap_or_default(),
-            Err(e) => return cannot_read(&e),
-        };
-        supersede_add(1, t);
-        mine.into_iter()
-            .filter(|e| e.signer == signer)
-            .map(|e| (e, Columns::default()))
-            .collect()
     };
     candidates
         .drain(..)
@@ -4478,27 +4565,105 @@ fn frame_meta(frame: &Frame) -> Option<FrameMeta> {
 #[derive(Default)]
 struct HdrPlatforms(std::sync::Mutex<BTreeMap<String, Option<(String, String)>>>);
 
+/// Upper bound on `hdr` objects a single record's hint may contribute to
+/// [`prefetch_units_and_hdrs`]: a 1-second timestamp hint shared by hundreds
+/// of units with distinct per-unit headers would otherwise pull every
+/// unit's `hdr` when running a single test. Any `hdr` left out is still
+/// fetched on demand by [`HdrPlatforms::preload`].
+const PREFETCH_HDRS_PER_RECORD_MAX: usize = 8;
+/// Total distinct `hdr` objects [`prefetch_units_and_hdrs`] rides beside
+/// the unit envelopes in one prefetch round trip.
+const PREFETCH_HDRS_TOTAL_MAX: usize = 64;
+
+/// Prefetch `test_ids`' stored attestations and (on a lazy store whose
+/// keys name the runs' `hdr` objects via [`AttestationStore::run_objects`])
+/// their format-3 `hdr` objects together in one prefetch round trip
+/// ([`Prefetch::UnitsWithObjects`]), so [`HdrPlatforms::preload`] does not
+/// trigger a second sequential fetch round trip.
+fn prefetch_units_and_hdrs(store: &dyn AttestationStore, test_ids: &[&str]) {
+    if test_ids.is_empty() {
+        return;
+    }
+    let hdr_ids: Vec<String> = if store.caps().lazy_values {
+        store
+            .list_units(test_ids)
+            .ok()
+            .and_then(|listed| {
+                let envs: Vec<&StoredEnvelope> = listed.iter().flatten().collect();
+                if envs.is_empty() {
+                    return None;
+                }
+                let run_objs = store.run_objects(&envs).ok()?;
+                let mut ids: BTreeSet<String> = BTreeSet::new();
+                for objs in run_objs {
+                    let record_hdrs: Vec<String> = objs
+                        .into_iter()
+                        .filter(|(k, id)| *k == ObjectKind::Hdr && vci_store::key::is_object_id(id))
+                        .map(|(_, id)| id)
+                        .collect();
+                    if record_hdrs.len() > PREFETCH_HDRS_PER_RECORD_MAX {
+                        continue;
+                    }
+                    for id in record_hdrs {
+                        if ids.len() >= PREFETCH_HDRS_TOTAL_MAX {
+                            break;
+                        }
+                        ids.insert(id);
+                    }
+                }
+                Some(ids.into_iter().collect())
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let hdr_refs: Vec<&str> = hdr_ids.iter().map(String::as_str).collect();
+    let _ = store.prefetch(if hdr_refs.is_empty() {
+        Prefetch::Units {
+            test_ids,
+            choose: None,
+        }
+    } else {
+        Prefetch::UnitsWithObjects {
+            test_ids,
+            choose: None,
+            objects: &hdr_refs,
+        }
+    });
+}
+
 impl HdrPlatforms {
     /// The platforms of these hdr ids (the ones the units' records name,
-    /// distinct), read in one `get_objects` before the per-unit pass (on a
-    /// store whose values a fetch leaves out, git-meta's blobless clone,
-    /// after one `Prefetch::Objects`: `get_objects` fetches nothing, and
-    /// without it a clone that never read the hdr would keep every old
-    /// record as made for an unknown platform); an id the store lacks is
-    /// remembered as such.
+    /// distinct), read in one `get_objects` before the per-unit pass. On a
+    /// lazy store, [`prefetch_units_and_hdrs`] has usually already hydrated
+    /// them alongside the unit envelopes, so `get_objects` runs first and
+    /// `Prefetch::Objects` is only called for any ids still missing (e.g.
+    /// pre-2.11 records whose hdr was reused across commits, or a beside
+    /// fetch that timed out); an id the store lacks is remembered as such.
     fn preload<'a>(&self, store: &dyn AttestationStore, ids: impl Iterator<Item = &'a str>) {
         let ids: BTreeSet<&str> = ids.filter(|id| vci_store::key::is_object_id(id)).collect();
         if ids.is_empty() {
             return;
         }
         let ids: Vec<&str> = ids.into_iter().collect();
-        if store.caps().lazy_values {
-            // A failure leaves the objects missing: their records are kept.
-            let _ = store.prefetch(Prefetch::Objects { ids: &ids });
-        }
-        let Ok(objects) = store.get_objects(&ids) else {
+        let Ok(mut objects) = store.get_objects(&ids) else {
             return;
         };
+        if store.caps().lazy_values && objects.len() < ids.len() {
+            let have: BTreeSet<&str> = objects.iter().map(|o| o.id.as_str()).collect();
+            let missing: Vec<&str> = ids
+                .iter()
+                .copied()
+                .filter(|id| !have.contains(id))
+                .collect();
+            if !missing.is_empty() {
+                // A failure leaves the objects missing: their records are kept.
+                let _ = store.prefetch(Prefetch::Objects { ids: &missing });
+                if let Ok(extra) = store.get_objects(&missing) {
+                    objects.extend(extra);
+                }
+            }
+        }
         let mut found: BTreeMap<String, Option<(String, String)>> =
             ids.iter().map(|id| ((*id).to_owned(), None)).collect();
         for o in objects {
@@ -4526,14 +4691,18 @@ impl HdrPlatforms {
         if let Some(known) = self.0.lock().ok().and_then(|m| m.get(id).cloned()) {
             return known;
         }
-        if store.caps().lazy_values {
-            let _ = store.prefetch(Prefetch::Objects { ids: &[id] });
-        }
-        let found = store
+        let mut obj = store
             .get_objects(&[id])
             .ok()
-            .and_then(|objects| objects.into_iter().find(|o| o.id == id))
-            .and_then(|o| Self::platform_of(&o.id, &o.bytes));
+            .and_then(|objects| objects.into_iter().find(|o| o.id == id));
+        if obj.is_none() && store.caps().lazy_values {
+            let _ = store.prefetch(Prefetch::Objects { ids: &[id] });
+            obj = store
+                .get_objects(&[id])
+                .ok()
+                .and_then(|objects| objects.into_iter().find(|o| o.id == id));
+        }
+        let found = obj.and_then(|o| Self::platform_of(&o.id, &o.bytes));
         if let Ok(mut m) = self.0.lock() {
             m.insert(id.to_owned(), found.clone());
         }
@@ -6687,5 +6856,385 @@ mod tests {
         assert!(s3.format3(&with));
         assert!(!s3.format3(&without));
         assert!(!s1.format3(&with));
+    }
+
+    #[test]
+    fn prefetch_units_and_hdrs_coalesces_round_trip_and_falls_back_only_for_missing() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vci_core::{Hdr, ObjectKind};
+        use vci_store::{
+            AttestationStore, Caps, Hydration, NewAttestation, NewObject, Prefetch, StoreError,
+            StoredEnvelope, StoredManifest, StoredObject,
+        };
+
+        struct LazyProbeStore {
+            inner: crate::store::mem::MemStore,
+            run_hdrs: BTreeMap<String, Vec<(ObjectKind, String)>>,
+            hydrated_objects: Mutex<BTreeSet<String>>,
+            units_with_objects_calls: AtomicUsize,
+            objects_prefetch_calls: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl AttestationStore for LazyProbeStore {
+            fn kind(&self) -> &'static str {
+                "lazy-probe"
+            }
+            fn caps(&self) -> Caps {
+                Caps::LOCAL.with_lazy_values(true).with_objects(true)
+            }
+            fn list_units(&self, test_ids: &[&str]) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
+                self.inner.list_units(test_ids)
+            }
+            fn list_all(&self) -> Result<Vec<StoredEnvelope>, StoreError> {
+                self.inner.list_all()
+            }
+            fn read_values(&self, envs: &mut [&mut StoredEnvelope]) -> Result<(), StoreError> {
+                self.inner.read_values(envs)
+            }
+            fn manifest(&self, root: &str) -> Result<Option<StoredManifest>, StoreError> {
+                self.inner.manifest(root)
+            }
+            fn manifest_roots(&self) -> Result<Vec<String>, StoreError> {
+                self.inner.manifest_roots()
+            }
+            fn put(&self, att: &NewAttestation<'_>) -> Result<StoredEnvelope, StoreError> {
+                self.inner.put(att)
+            }
+            fn put_manifest(&self, root: &str, bytes: &[u8]) -> Result<bool, StoreError> {
+                self.inner.put_manifest(root, bytes)
+            }
+            fn remove(
+                &self,
+                doomed: Vec<StoredEnvelope>,
+            ) -> Result<Vec<StoredEnvelope>, StoreError> {
+                self.inner.remove(doomed)
+            }
+            fn remove_manifests(&self, roots: &[&str]) -> Result<usize, StoreError> {
+                self.inner.remove_manifests(roots)
+            }
+            fn get_objects(&self, ids: &[&str]) -> Result<Vec<StoredObject>, StoreError> {
+                let hydrated = self.hydrated_objects.lock().unwrap();
+                let available: Vec<&str> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| hydrated.contains(*id))
+                    .collect();
+                drop(hydrated);
+                self.inner.get_objects(&available)
+            }
+            fn put_objects(&self, objects: &[NewObject<'_>]) -> Result<usize, StoreError> {
+                self.inner.put_objects(objects)
+            }
+            fn run_objects(
+                &self,
+                records: &[&StoredEnvelope],
+            ) -> Result<Vec<Vec<(ObjectKind, String)>>, StoreError> {
+                Ok(records
+                    .iter()
+                    .map(|r| self.run_hdrs.get(&r.key).cloned().unwrap_or_default())
+                    .collect())
+            }
+            fn prefetch(&self, what: Prefetch<'_>) -> Result<Hydration, StoreError> {
+                match what {
+                    Prefetch::UnitsWithObjects { objects, .. } => {
+                        self.units_with_objects_calls.fetch_add(1, Ordering::SeqCst);
+                        let mut hydrated = self.hydrated_objects.lock().unwrap();
+                        for id in objects {
+                            hydrated.insert((*id).to_owned());
+                        }
+                        Ok(Hydration::default())
+                    }
+                    Prefetch::Objects { ids } => {
+                        let owned: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+                        self.objects_prefetch_calls
+                            .lock()
+                            .unwrap()
+                            .push(owned.clone());
+                        let mut hydrated = self.hydrated_objects.lock().unwrap();
+                        for id in owned {
+                            hydrated.insert(id);
+                        }
+                        Ok(Hydration::default())
+                    }
+                    _ => Ok(Hydration::default()),
+                }
+            }
+        }
+
+        let make_hdr = |os: &str, arch: &str| {
+            let hdr = Hdr {
+                tool_version: "2.12.0".into(),
+                adapter: "pytest".into(),
+                toolchain: vci_core::Toolchain {
+                    os: os.into(),
+                    arch: arch.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let bytes = hdr.encode().unwrap();
+            let id = vci_core::objects::hex32(&vci_core::object_id(&bytes));
+            (id, bytes)
+        };
+        let (hdr1_id, hdr1_bytes) = make_hdr("linux", "x86_64");
+        let (hdr2_id, hdr2_bytes) = make_hdr("darwin", "arm64");
+
+        let inner = crate::store::mem::MemStore::new().objects(true);
+        inner
+            .put_objects(&[
+                NewObject::new(ObjectKind::Hdr, &hdr1_bytes),
+                NewObject::new(ObjectKind::Hdr, &hdr2_bytes),
+            ])
+            .unwrap();
+        let sk = "ab".repeat(32);
+        let env = inner
+            .put(&NewAttestation::for_test(
+                "tests/a.py",
+                "1111111111111111",
+                &sk,
+                None,
+                b"record",
+            ))
+            .unwrap();
+
+        let mut run_hdrs = BTreeMap::new();
+        run_hdrs.insert(env.key.clone(), vec![(ObjectKind::Hdr, hdr1_id.clone())]);
+
+        let store = LazyProbeStore {
+            inner,
+            run_hdrs,
+            hydrated_objects: Mutex::new(BTreeSet::new()),
+            units_with_objects_calls: AtomicUsize::new(0),
+            objects_prefetch_calls: Mutex::new(Vec::new()),
+        };
+
+        // Coalesced prefetch fetches unit envelopes + known hdr1 in one round trip.
+        prefetch_units_and_hdrs(&store, &["tests/a.py"]);
+        assert_eq!(store.units_with_objects_calls.load(Ordering::SeqCst), 1);
+
+        // Preloading hdr1 finds it locally with ZERO `Prefetch::Objects` calls.
+        let hdrs = HdrPlatforms::default();
+        hdrs.preload(&store, [hdr1_id.as_str()].into_iter());
+        assert!(
+            store.objects_prefetch_calls.lock().unwrap().is_empty(),
+            "coalesced hdr should not trigger a second Prefetch::Objects"
+        );
+        assert_eq!(
+            hdrs.of(&store, &hdr1_id),
+            Some(("linux".to_owned(), "x86_64".to_owned()))
+        );
+
+        // Preloading a mix of already-hydrated hdr1 and unlinked hdr2 falls back
+        // to `Prefetch::Objects` ONLY for the missing hdr2.
+        let hdrs2 = HdrPlatforms::default();
+        hdrs2.preload(&store, [hdr1_id.as_str(), hdr2_id.as_str()].into_iter());
+        assert_eq!(
+            *store.objects_prefetch_calls.lock().unwrap(),
+            vec![vec![hdr2_id.clone()]],
+            "fallback Prefetch::Objects must request only missing hdr ids"
+        );
+        assert_eq!(
+            hdrs2.of(&store, &hdr2_id),
+            Some(("darwin".to_owned(), "arm64".to_owned()))
+        );
+    }
+
+    #[test]
+    fn load_supersession_candidates_batches_reads_and_observes_concurrent_writes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vci_store::{
+            AttestationStore, Caps, Columns, NewAttestation, StoreError, StoredEnvelope,
+            StoredManifest,
+        };
+
+        struct CountingStore {
+            inner: crate::store::mem::MemStore,
+            with_columns: bool,
+            list_units_calls: AtomicUsize,
+            read_values_calls: AtomicUsize,
+            read_units_calls: AtomicUsize,
+        }
+
+        impl AttestationStore for CountingStore {
+            fn kind(&self) -> &'static str {
+                "counting"
+            }
+            fn caps(&self) -> Caps {
+                Caps::LOCAL
+                    .with_objects(self.with_columns)
+                    .with_columns(self.with_columns)
+            }
+            fn list_units(&self, test_ids: &[&str]) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
+                self.list_units_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.list_units(test_ids)
+            }
+            fn list_all(&self) -> Result<Vec<StoredEnvelope>, StoreError> {
+                self.inner.list_all()
+            }
+            fn read_values(&self, envs: &mut [&mut StoredEnvelope]) -> Result<(), StoreError> {
+                self.read_values_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.read_values(envs)
+            }
+            fn read_units(&self, test_ids: &[&str]) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
+                self.read_units_calls.fetch_add(1, Ordering::SeqCst);
+                let mut units = self.inner.list_units(test_ids)?;
+                {
+                    let mut refs: Vec<&mut StoredEnvelope> = units.iter_mut().flatten().collect();
+                    self.inner.read_values(&mut refs)?;
+                }
+                Ok(units)
+            }
+            fn manifest(&self, root: &str) -> Result<Option<StoredManifest>, StoreError> {
+                self.inner.manifest(root)
+            }
+            fn manifest_roots(&self) -> Result<Vec<String>, StoreError> {
+                self.inner.manifest_roots()
+            }
+            fn put(&self, att: &NewAttestation<'_>) -> Result<StoredEnvelope, StoreError> {
+                self.inner.put(att)
+            }
+            fn put_manifest(&self, root: &str, bytes: &[u8]) -> Result<bool, StoreError> {
+                self.inner.put_manifest(root, bytes)
+            }
+            fn remove(
+                &self,
+                doomed: Vec<StoredEnvelope>,
+            ) -> Result<Vec<StoredEnvelope>, StoreError> {
+                self.inner.remove(doomed)
+            }
+            fn remove_manifests(&self, roots: &[&str]) -> Result<usize, StoreError> {
+                self.inner.remove_manifests(roots)
+            }
+            fn columns(&self, envs: &[&StoredEnvelope]) -> Result<Vec<Columns>, StoreError> {
+                self.inner.columns(envs)
+            }
+        }
+
+        let me = "1111111111111111";
+        let other = "2222222222222222";
+        let cur_commit = "c".repeat(40);
+        let old_commit = "a".repeat(40);
+        let unit_ids = ["u0", "u1", "u2", "u3", "u4"];
+
+        let seed = |with_columns: bool| -> (CountingStore, BTreeMap<String, Columns>, Vec<String>) {
+            let inner = crate::store::mem::MemStore::new().objects(with_columns);
+            let mut initial_cols = BTreeMap::new();
+            let mut expected_old_keys = Vec::new();
+            for (idx, u) in unit_ids.iter().enumerate() {
+                let col_old = Columns {
+                    commit: Some(old_commit.clone()),
+                    platform: Some("linux-x86_64".into()),
+                    ..Default::default()
+                };
+                let col_same = Columns {
+                    commit: Some(cur_commit.clone()),
+                    platform: Some("linux-x86_64".into()),
+                    ..Default::default()
+                };
+                let sk_old = format!("{:02x}", idx + 1).repeat(32);
+                let old_bytes = format!("old-{u}");
+                let mut att_old =
+                    NewAttestation::for_test(u, me, &sk_old, None, old_bytes.as_bytes());
+                if with_columns {
+                    att_old = att_old.with_columns(&col_old);
+                }
+                let e_old = inner.put(&att_old).unwrap();
+                initial_cols.insert(e_old.key.clone(), col_old);
+                expected_old_keys.push(e_old.key);
+
+                // Same-commit record for `me`: skipped by column pre-filter when with_columns.
+                let sk_same = format!("{:02x}", idx + 0x20).repeat(32);
+                let same_bytes = format!("same-{u}");
+                let mut att_same =
+                    NewAttestation::for_test(u, me, &sk_same, None, same_bytes.as_bytes());
+                if with_columns {
+                    att_same = att_same.with_columns(&col_same);
+                }
+                let e_same = inner.put(&att_same).unwrap();
+                initial_cols.insert(e_same.key, col_same);
+
+                // Another signer's record: must never be returned.
+                let sk_other = format!("{:02x}", idx + 0x40).repeat(32);
+                let other_bytes = format!("other-{u}");
+                inner
+                    .put(&NewAttestation::for_test(
+                        u,
+                        other,
+                        &sk_other,
+                        None,
+                        other_bytes.as_bytes(),
+                    ))
+                    .unwrap();
+            }
+            // Concurrent write arriving AFTER initial `last_durations` (absent from `initial_cols`):
+            let sk_conc = "fe".repeat(32);
+            let concurrent = inner
+                .put(&NewAttestation::for_test(
+                    "u2",
+                    me,
+                    &sk_conc,
+                    None,
+                    b"concurrent-u2",
+                ))
+                .unwrap();
+            expected_old_keys.push(concurrent.key);
+
+            let store = CountingStore {
+                inner,
+                with_columns,
+                list_units_calls: AtomicUsize::new(0),
+                read_values_calls: AtomicUsize::new(0),
+                read_units_calls: AtomicUsize::new(0),
+            };
+            (store, initial_cols, expected_old_keys)
+        };
+
+        let reqs: Vec<SupersessionRequest<'_>> = unit_ids
+            .iter()
+            .map(|u| SupersessionRequest {
+                test_id: u,
+                commit: &cur_commit,
+                platform: "linux-x86_64".into(),
+            })
+            .collect();
+
+        // Case 1: store with columns -> ONE list_units + ONE read_values across all 5 units.
+        let (store_cols, cols, keys_cols) = seed(true);
+        let got_cols = load_supersession_candidates(&store_cols, &reqs, me, &cols, false).unwrap();
+        assert_eq!(store_cols.list_units_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store_cols.read_values_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(got_cols.len(), 5);
+        for (idx, unit_cands) in got_cols.iter().enumerate() {
+            assert!(unit_cands.iter().all(|(e, _)| e.signer == me));
+            assert!(unit_cands.iter().all(|(e, _)| !e.bytes.is_empty()));
+            if idx == 2 {
+                // u2 has both its older record and the concurrent write (absent from initial cols).
+                assert_eq!(unit_cands.len(), 2);
+                assert!(unit_cands.iter().any(|(e, _)| e.key == keys_cols[5]));
+            } else {
+                // Same-commit record was pre-filtered out; only older record remains.
+                assert_eq!(unit_cands.len(), 1);
+                assert_eq!(unit_cands[0].0.key, keys_cols[idx]);
+            }
+        }
+
+        // Case 2: store without columns (git-meta shape) -> ONE read_units across all 5 units.
+        let (store_nocols, empty_cols, keys_nocols) = seed(false);
+        let got_nocols =
+            load_supersession_candidates(&store_nocols, &reqs, me, &empty_cols, false).unwrap();
+        assert_eq!(store_nocols.read_units_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store_nocols.read_values_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(got_nocols.len(), 5);
+        for (idx, unit_cands) in got_nocols.iter().enumerate() {
+            assert!(unit_cands.iter().all(|(e, _)| e.signer == me));
+            assert!(unit_cands.iter().all(|(e, _)| !e.bytes.is_empty()));
+            // Without columns, every record of `me` (old + same_commit, plus concurrent on u2) is returned.
+            let expected_len = if idx == 2 { 3 } else { 2 };
+            assert_eq!(unit_cands.len(), expected_len);
+            if idx == 2 {
+                assert!(unit_cands.iter().any(|(e, _)| e.key == keys_nocols[5]));
+            }
+        }
     }
 }
