@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
-# Fail otel-build when the smoke plan failed or did not skip every demo unit.
-# A listing failure prints "N to skip, 0 to run, and everything in <project>"
-# and a toolchain mismatch prints units to run; both used to leave the job green
-# because the capture step ignored the plan's exit status.
+# Fail otel-build when the smoke plan failed or did not skip the demo units
+# whose attestations still match. A listing failure prints
+# "N to skip, 0 to run, and everything in <project>" and a toolchain mismatch
+# prints units to run; both used to leave the job green because the capture
+# step ignored the plan's exit status.
+#
+# Cargo units hash every Cargo.lock from demo/cargo-app up to the repository
+# root. A pull request that changes the root lockfile therefore runs those
+# units: the stored attestations name the base lockfile. That run is the plan
+# telling the truth. The check still requires every other demo unit to skip,
+# and it still requires every cargo unit to skip when no Cargo.lock changed.
 #
 # Usage: scripts/ci-otel-plan-check.sh PLAN.txt [PLAN.status]
 set -euo pipefail
@@ -70,16 +77,58 @@ fail() {
   exit 1
 }
 
-if [ "$summary" != "$expected to skip, 0 to run" ]; then
+lock_changed=0
+if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+  set +e
+  git diff --quiet HEAD^1 -- Cargo.lock demo/cargo-app/Cargo.lock
+  diff_status=$?
+  set -e
+  if [ "$diff_status" -eq 1 ]; then
+    lock_changed=1
+  elif [ "$diff_status" -ne 0 ]; then
+    echo "::error title=vci::could not compare Cargo.lock with HEAD^1"
+    exit 1
+  fi
+fi
+
+if [ "$summary" = "$expected to skip, 0 to run" ] && [ "$skip" -eq "$expected" ] && [ "$run" -eq 0 ]; then
+  for tag in py go rust rails rspec; do
+    if ! grep -q "\\[$tag\\]" "$plan"; then
+      fail "smoke plan listed no [$tag] units"
+    fi
+  done
+  echo "smoke plan skipped every demo unit: $summary"
+  exit 0
+fi
+
+if [ "$lock_changed" -ne 1 ]; then
   fail "smoke plan did not skip every demo unit ($expected to skip, 0 to run)"
 fi
-if [ "$skip" -ne "$expected" ] || [ "$run" -ne 0 ]; then
-  fail "smoke plan listed $skip skip and $run run, expected $expected skip and 0 run"
+
+# The root or demo lockfile changed, so cargo units may run. Every other
+# demo unit must still skip, and every cargo run must be that lockfile miss.
+if [ $((skip + run)) -ne "$expected" ]; then
+  fail "smoke plan listed $skip skip and $run run, expected $expected demo units"
 fi
-for tag in py go rust rails rspec; do
-  if ! grep -q "\\[$tag\\]" "$plan"; then
-    fail "smoke plan listed no [$tag] units"
+if [ "$run" -eq 0 ]; then
+  fail "smoke plan did not skip every demo unit ($expected to skip, 0 to run)"
+fi
+if grep -E '^RUN ' "$plan" | grep -vq '\[rust\].*global-inputs: entry:Cargo.lock'; then
+  fail "smoke plan ran a unit for a reason other than the changed Cargo.lock"
+fi
+if grep -E '^SKIP ' "$plan" | grep -q '\[rust\]'; then
+  fail "smoke plan skipped a cargo unit after Cargo.lock changed"
+fi
+for tag in py go rails rspec; do
+  if ! grep -q "SKIP .*\\[$tag\\]" "$plan"; then
+    fail "smoke plan skipped no [$tag] units"
+  fi
+  if grep -q "RUN .*\\[$tag\\]" "$plan"; then
+    fail "smoke plan ran a [$tag] unit"
   fi
 done
+if ! grep -q '\[rust\]' "$plan"; then
+  fail "smoke plan listed no [rust] units"
+fi
 
-echo "smoke plan skipped every demo unit: $summary"
+echo "smoke plan skipped every demo unit whose inputs still match: $summary"

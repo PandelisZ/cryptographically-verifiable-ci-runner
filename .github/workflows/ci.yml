@@ -424,8 +424,10 @@ jobs:
   # carries the `otel` feature. The smoke plan is a real skip-decision
   # workload: the demo toolchains and dependencies are installed while the
   # release build runs, and the attestation store is fetched read-only from
-  # origin (this job never writes refs/meta/main). The plan must succeed
-  # and skip every demo unit; a failed or partial skip fails the job.
+  # origin (this job never writes refs/meta/main). The plan must succeed.
+  # It skips every demo unit when the lockfiles still match the attestations.
+  # A Cargo.lock change runs the cargo units, because those units hash the
+  # lockfile; every other demo unit must still skip. Any other run fails the job.
   otel-build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -561,7 +563,7 @@ jobs:
           done
           docker logs otelcol 2>&1 | tail -n 20
           ls -l "$out"
-      - name: Check the smoke plan skipped every demo unit
+      - name: Check the smoke plan skipped the demo units whose inputs still match
         if: always()
         env:
           VCI_PY_PLUGIN: ${{ github.workspace }}/py/pytest-plugin
