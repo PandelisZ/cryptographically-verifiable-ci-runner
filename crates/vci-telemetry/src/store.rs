@@ -314,6 +314,10 @@ impl AttestationStore for InstrumentedStore {
         )
     }
 
+    fn begin_prefetch_advertisement(&self) {
+        self.inner.begin_prefetch_advertisement()
+    }
+
     fn warm(&self) {
         self.inner.warm()
     }

@@ -2292,6 +2292,12 @@ pub trait AttestationStore: Send + Sync {
         self.prefetch_ahead()
     }
 
+    /// Start the value remote's fetch advertisement, if this store fetches
+    /// blobs over HTTPS. The advertisement does not need the object ids, so
+    /// a plan starts it before prefetch setup. Default: nothing. Never
+    /// blocks and never fails.
+    fn begin_prefetch_advertisement(&self) {}
+
     /// Start, in the background, whatever makes the first reads fast (page
     /// in a file, open a connection and its TLS session). It never blocks
     /// and never fails. Default: nothing.

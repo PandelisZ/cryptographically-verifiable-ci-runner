@@ -3598,6 +3598,60 @@ impl<'a> AttestStore<'a> {
         self.prefetch_ahead_notifying(&|| {})
     }
 
+    /// Start the value remote's protocol v2 advertisement. The object ids
+    /// are not needed yet, so this overlaps the repository id and prefetch
+    /// setup. A remote that is not HTTPS is left to `git fetch`.
+    pub fn begin_prefetch_advertisement(&self) {
+        let Ok(remote) = self.value_remote() else {
+            return;
+        };
+        let Ok(Some(url)) = self.remote_url(&remote) else {
+            return;
+        };
+        crate::fetch_blob::begin(self.repo.root(), &url);
+    }
+
+    /// Download prefetch blobs: the early advertisement's connection when
+    /// that pack holds every wanted id, otherwise `git fetch`.
+    fn fetch_prefetched_blobs(&self, remote: &str, oids: &[&String]) -> Result<(), GitError> {
+        let before = self.pack_idx_paths().unwrap_or_default();
+        if self.fetch_blobs_advertised(remote, oids).is_ok() {
+            let wanted: BTreeSet<String> = oids.iter().map(|o| (*o).clone()).collect();
+            let landed = self.oids_in_new_packs(&wanted, &before).unwrap_or(0);
+            let present = self.present(&wanted).map(|s| s.len()).unwrap_or(0);
+            if landed == wanted.len() || present == wanted.len() {
+                return Ok(());
+            }
+        }
+        self.fetch_blobs_unpacked(remote, oids, true)
+    }
+
+    /// Index the pack from the advertisement started by
+    /// [`AttestStore::begin_prefetch_advertisement`].
+    fn fetch_blobs_advertised(&self, remote: &str, oids: &[&String]) -> Result<(), GitError> {
+        let Some(pending) = crate::fetch_blob::take(self.repo.root()) else {
+            return Err(GitError::Meta(
+                "no blob advertisement is waiting".to_owned(),
+            ));
+        };
+        let ids: Vec<String> = oids.iter().map(|o| (*o).clone()).collect();
+        let pack = pending
+            .fetch_pack(&ids)
+            .map_err(GitError::Meta)?;
+        self.ensure_no_lazy_fetch_remote()?;
+        let _ = remote;
+        self.repo
+            .git()
+            .args(["index-pack", "--stdin", "--fix-thin", "--promisor"])
+            .run_with_stdin(&pack)?;
+        Ok(())
+    }
+
+    /// Drop an advertisement that prefetch will not use.
+    fn drop_prefetch_advertisement(&self) {
+        let _ = crate::fetch_blob::take(self.repo.root());
+    }
+
     /// [`AttestStore::prefetch_ahead`], calling `started` just before
     /// `git fetch`, or when this prefetch returns without fetching.
     pub fn prefetch_ahead_notifying(
@@ -3622,6 +3676,15 @@ impl<'a> AttestStore<'a> {
             started,
             armed: true,
         };
+        struct DropAdvert<'a> {
+            store: &'a AttestStore<'a>,
+        }
+        impl Drop for DropAdvert<'_> {
+            fn drop(&mut self) {
+                self.store.drop_prefetch_advertisement();
+            }
+        }
+        let _advert = DropAdvert { store: self };
         if self.reader()?.promised()? == 0 {
             return Ok(Hydration::default());
         }
@@ -3698,7 +3761,7 @@ impl<'a> AttestStore<'a> {
         } else {
             VALUE_ROUND_TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let fetched_err = self
-                .fetch_blobs_unpacked(&remote, &list, true)
+                .fetch_prefetched_blobs(&remote, &list)
                 .err()
                 .map(|e| e.to_string());
             fetched_err

@@ -6,7 +6,10 @@ license.workspace = true
 
 [dependencies]
 base64 = "0.23.1"
+bytes = "1.12.1"
 camino = "1.2.6"
+h2 = "0.4.21"
+http = "1.6.0"
 # Attestations are git-meta metadata (https://git-meta.com/). Pinned exactly:
 # `internal` exposes the store's key listing, which is not a stable API.
 git-meta-lib = { version = "=0.1.13", features = ["internal"] }
@@ -16,7 +19,11 @@ git-meta-lib = { version = "=0.1.13", features = ["internal"] }
 # parser. Features come from git-meta-lib (rusqlite's bundled SQLite).
 gix = { version = "=0.87.1", default-features = false }
 rusqlite = { version = "=0.39.0", default-features = false }
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = "1.0.151"
+tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "macros", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0.9"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 vci-core = { version = "2.0.0", path = "../vci-core" }

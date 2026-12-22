@@ -2854,7 +2854,6 @@ fn plan_with(
             }
         }
     }
-    let repo_id = ctx.repo.repo_id().map_err(|e| format!("{e:#}"));
     // Nothing stored and nothing being fetched: no unit can be skipped, so
     // every unit runs whatever its toolchain is, and the toolchain probes
     // (go, cargo, ruby, uv: seconds on a cold CI runner) are not needed.
@@ -2875,6 +2874,13 @@ fn plan_with(
             t_probe0,
         );
     }
+    // The blob fetch's advertisement does not need the object ids. Start it
+    // before the repository id and prefetch setup, and keep `git fetch` as
+    // the fallback. A plan that verifies nothing does not start it.
+    if probes && fetch.is_none() && store.caps().lazy_values && !nothing_stored {
+        store.begin_prefetch_advertisement();
+    }
+    let repo_id = ctx.repo.repo_id().map_err(|e| format!("{e:#}"));
     let mut files: Vec<TestFile> = Vec::new();
     // Set when the stored values were fetched beside the resolves.
     let mut hydrated = false;
