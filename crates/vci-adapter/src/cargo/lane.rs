@@ -3,25 +3,29 @@
 //! One `cargo` runs at a time (cargo locks the build directory): the lane, a
 //! single thread, makes every cargo invocation of a run in order:
 //!
-//! 1. a warm-up build of each package with a requested unit (`cargo test
-//!    --no-run --manifest-path <package>`), which compiles all its test
-//!    targets with cargo's full parallelism. One package at a time, like the
-//!    units' own builds, so that features are unified as they are for its
-//!    units (a build of several packages unifies their dependencies'
-//!    features, and the units' builds would then compile again what
-//!    differs). Its failure is not fatal: each unit's own build then
-//!    compiles what it needs, as before;
-//! 2. per unit, `cargo test <unit> --no-run --message-format=json`: the unit
-//!    alone, so its feature unification, the artifacts analysed and the
-//!    executable run are its own (after the warm-up, mostly fresh). `#doc`
-//!    units run `cargo test --doc` here (doctests cannot be built without
-//!    running them).
+//! 1. warm-up builds grouping requested workspace members that share identical
+//!    Cargo invocation settings ([`BuildConfigKey`]) and compatible feature
+//!    unification ([`graphs_compatible`]) into one parallel
+//!    `cargo test --locked --no-run --message-format=json -p <pkg1> -p <pkg2> ...`
+//!    call (packages whose feature unification would differ, such as `fb`
+//!    enabling feature `x` on `fa`, are placed in separate warm-up groups so
+//!    each package builds with its exact solo feature set). A warm-up failure
+//!    is not fatal: each unit then falls back to its own build;
+//! 2. per unit, reuse the warm-up compiler-artifact and build-script JSON
+//!    messages (sliced strictly to that unit's own target and dependency
+//!    closure) to construct its [`exec::Spec`] directly without spawning
+//!    another `cargo test --no-run`. Units whose warm-up failed, whose target
+//!    was not emitted by `cargo test --no-run` (such as a bench target), or
+//!    that are `#doc` (doctests cannot be built without running them) fall
+//!    back to per-unit `cargo test --manifest-path <pkg>/Cargo.toml <target>`.
 //!
 //! Each prepared unit goes to the execution pool (`VCI_CARGO_JOBS` threads,
 //! default the number of CPUs), which runs its test executable (see
-//! [`exec`]) and prints its output as one block when it is done. A unit
-//! whose build fails, or whose executable is missing or cannot be started,
-//! is refused with a taint; the others proceed.
+//! [`exec`]) and prints its output as one block when it is done. Units that
+//! reuse warm-up artifacts are dispatched to the pool before `#doc` or
+//! fallback builds so test binaries execute concurrently with `rustdoc --test`.
+//! A unit whose build fails, or whose executable is missing or cannot be
+//! started, is refused with a taint; the others proceed.
 //!
 //! Units are analysed once every test of the run has run (by as many
 //! threads): the walks of package directories, shared by the units of the
@@ -29,14 +33,15 @@
 //! analysed right after it ran alone, and do not depend on which units ran
 //! first.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::sync::{Mutex, mpsc};
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 
 use super::{
-    Artifact, BuildRun, CargoAdapter, LIB_KINDS, RunCtx, UnitKind, exec, lock, manifest_arg,
+    Artifact, BuildRun, CargoAdapter, Dependency, LIB_KINDS, Locked, Package, PkgId, RunCtx,
+    UnitKind, cfgexpr, child_vars, default_features, exec, lock, manifest_arg, parse_pkgid,
     parse_unit, rustc_sysroot, rustc_used, split_messages, unit_result,
 };
 use crate::vitest::describe;
@@ -80,6 +85,121 @@ struct Ran {
     analyse: bool,
 }
 
+/// Cargo invocation settings that must match for two packages to share one
+/// parallel warm-up build.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct BuildConfigKey {
+    workspace_root: Utf8PathBuf,
+    target_dir: Utf8PathBuf,
+    cargo_flags: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+impl BuildConfigKey {
+    fn for_run(ctx: &RunCtx, env: &ChildEnv) -> Self {
+        let mut vars = child_vars(env);
+        vars.sort();
+        Self {
+            workspace_root: ctx.ws.root.clone(),
+            target_dir: ctx.target_dir.clone(),
+            cargo_flags: vec!["--locked".into()],
+            env: vars,
+        }
+    }
+}
+
+/// Feature request placed on a dependency package.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FeatureReq {
+    default_features: bool,
+    features: BTreeSet<String>,
+}
+
+impl FeatureReq {
+    /// Merge `other` into `self`; returns `true` if `self` grew.
+    fn merge(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        if other.default_features && !self.default_features {
+            self.default_features = true;
+            changed = true;
+        }
+        for f in &other.features {
+            if self.features.insert(f.clone()) {
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+/// Exact feature-unification and lockfile reachability summary for one
+/// workspace member built alone (`cargo test --manifest-path <pkg>/Cargo.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PkgFeatureGraph {
+    /// Workspace member lockfile index -> enabled features (target: normal + dev).
+    target_member_feats: BTreeMap<usize, BTreeSet<String>>,
+    /// Workspace member lockfile index -> enabled features (host: build + proc-macro).
+    host_member_feats: BTreeMap<usize, BTreeSet<String>>,
+    /// Direct non-workspace dependency lockfile index -> feature request (target).
+    target_ext_reqs: BTreeMap<usize, FeatureReq>,
+    /// Direct non-workspace dependency lockfile index -> feature request (host).
+    host_ext_reqs: BTreeMap<usize, FeatureReq>,
+    /// For each direct non-workspace dependency, every lockfile index reachable
+    /// from it through `Cargo.lock` (including itself).
+    ext_reach: BTreeMap<usize, BTreeSet<usize>>,
+    /// Weak feature requests (`dep?/feat`) on inactive optional dependencies:
+    /// target lockfile index -> requested feature names.
+    weak_reqs: BTreeMap<usize, BTreeSet<String>>,
+    /// Every lockfile index reachable when testing this member alone.
+    reach: BTreeSet<usize>,
+}
+
+/// Result of statically analysing a workspace member's feature graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MemberGraph {
+    /// Feature unification could not be proven statically (e.g. unparseable
+    /// target cfg or ambiguous lockfile edge): warm up alone.
+    Opaque,
+    Resolved(PkgFeatureGraph),
+}
+
+/// One package candidate to place into a warm-up group.
+#[derive(Debug, Clone)]
+struct WarmUpItem {
+    pkg_rel: String,
+    canon_dir: Utf8PathBuf,
+    pkg_spec: String,
+    config: BuildConfigKey,
+    graph: MemberGraph,
+}
+
+/// A group of packages safe to warm up in a single `cargo test --no-run` call.
+#[derive(Debug, Clone)]
+struct WarmUpGroup {
+    items: Vec<WarmUpItem>,
+}
+
+/// Output captured from one successful warm-up `cargo test --no-run` call.
+struct WarmedBatch {
+    arts: Vec<Artifact>,
+    runs: Vec<BuildRun>,
+    rustc_used: Option<String>,
+}
+
+/// Warm-up lookup entry for one package directory.
+struct WarmedPkg {
+    batch_idx: usize,
+    is_solo: bool,
+    graph: Option<PkgFeatureGraph>,
+}
+
+/// All warm-up build outputs available for `prepare()` to reuse.
+#[derive(Default)]
+struct Warmed {
+    batches: Vec<WarmedBatch>,
+    by_dir: BTreeMap<Utf8PathBuf, WarmedPkg>,
+}
+
 /// Whether artifact `a` is the test harness of `kind`.
 fn is_unit_target(a: &Artifact, kind: &UnitKind) -> bool {
     let is = |k: &str| a.kind.iter().any(|x| x == k);
@@ -94,6 +214,642 @@ fn is_unit_target(a: &Artifact, kind: &UnitKind) -> bool {
             UnitKind::Example(n) => named("example", n),
             UnitKind::Bench(n) => named("bench", n),
         }
+}
+
+fn is_lib_like(a: &Artifact) -> bool {
+    LIB_KINDS.iter().any(|k| a.kind.iter().any(|x| x == k))
+}
+
+fn is_custom_build(a: &Artifact) -> bool {
+    a.kind.iter().any(|x| x == "custom-build")
+}
+
+fn is_bin(a: &Artifact) -> bool {
+    a.kind.iter().any(|x| x == "bin")
+}
+
+/// Whether an artifact of the unit's own package belongs to `kind`.
+fn keep_own_artifact(a: &Artifact, kind: &UnitKind) -> bool {
+    if is_unit_target(a, kind) {
+        return true;
+    }
+    if a.test_profile {
+        return false;
+    }
+    if is_custom_build(a) {
+        return true;
+    }
+    match kind {
+        UnitKind::Lib | UnitKind::Doc => false,
+        UnitKind::Bin(_) | UnitKind::Example(_) => is_lib_like(a),
+        UnitKind::Test(_) | UnitKind::Bench(_) => is_lib_like(a) || is_bin(a),
+    }
+}
+
+/// Parse one `Cargo.lock` `dependencies` entry: `name`, `name ver`, or
+/// `name ver (source)`.
+fn parse_lock_dep(spec: &str) -> (&str, Option<&str>, Option<&str>) {
+    let Some((name, rest)) = spec.split_once(' ') else {
+        return (spec, None, None);
+    };
+    match rest.split_once(' ') {
+        Some((ver, src)) => (
+            name,
+            Some(ver),
+            Some(
+                src.strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(src),
+            ),
+        ),
+        None => (name, Some(rest), None),
+    }
+}
+
+/// Unique index in `lock` matching a `Cargo.lock` dependency spec.
+fn resolve_lock_dep(lock: &[Locked], spec: &str) -> Option<usize> {
+    let (name, ver, src) = parse_lock_dep(spec);
+    let mut found = None;
+    for (i, l) in lock.iter().enumerate() {
+        if l.name != name {
+            continue;
+        }
+        if let Some(v) = ver
+            && l.version != v
+        {
+            continue;
+        }
+        if let Some(s) = src
+            && l.source != s
+        {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(i);
+    }
+    found
+}
+
+/// Unique index in `lock` matching a parsed Cargo `package_id`.
+fn resolve_pkgid_in_lock(lock: &[Locked], pid: &PkgId) -> Option<usize> {
+    let mut found = None;
+    for (i, l) in lock.iter().enumerate() {
+        if l.name != pid.name || l.version != pid.version {
+            continue;
+        }
+        let src_ok = match &pid.source {
+            None => l.source.is_empty(),
+            Some(src) => {
+                !l.source.is_empty()
+                    && l.source.split('#').next() == Some(src.split('#').next().unwrap_or(src))
+            }
+        };
+        if !src_ok {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(i);
+    }
+    found
+}
+
+/// Unique index in `lock` for a workspace member package.
+fn member_lock_index(pkg: &Package, lock: &[Locked]) -> Option<usize> {
+    let mut found = None;
+    for (i, l) in lock.iter().enumerate() {
+        if l.name == pkg.name && l.version == pkg.version && l.source.is_empty() {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
+/// Evaluate a dependency's `target` filter on the probed host.
+fn eval_dep_target(target: Option<&str>, host: &str, rust_cfg: &[String]) -> Result<bool, ()> {
+    let Some(t) = target else {
+        return Ok(true);
+    };
+    if t == host {
+        return Ok(true);
+    }
+    if let Some(pred) = t.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')')) {
+        return cfgexpr::holds(pred, rust_cfg).map_err(|_| ());
+    }
+    Ok(false)
+}
+
+/// Resolve a workspace member's declared dependency edge to its unique
+/// `Cargo.lock` index.
+fn resolve_member_dep(
+    owner_lock_idx: usize,
+    dep: &Dependency,
+    lock: &[Locked],
+    member_by_dir: &BTreeMap<Utf8PathBuf, usize>,
+    canon: &impl Fn(&Utf8Path) -> Utf8PathBuf,
+) -> Option<usize> {
+    if let Some(path) = &dep.path {
+        let dir = canon(Utf8Path::new(path));
+        if let Some(&idx) = member_by_dir.get(&dir) {
+            return Some(idx);
+        }
+    }
+    let owner = lock.get(owner_lock_idx)?;
+    let mut found = None;
+    for spec in &owner.dependencies {
+        let idx = resolve_lock_dep(lock, spec)?;
+        let l = &lock[idx];
+        if l.name != dep.name {
+            continue;
+        }
+        if dep.path.is_some() {
+            if !l.source.is_empty() {
+                continue;
+            }
+        } else if let Some(s) = &dep.source
+            && l.source.split('#').next() != Some(s.split('#').next().unwrap_or(s))
+        {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(idx);
+    }
+    found
+}
+
+struct ExpandedMemberFeatures {
+    enabled_feats: BTreeSet<String>,
+    enabled_opt_deps: BTreeSet<String>,
+    dep_extra_feats: BTreeMap<String, BTreeSet<String>>,
+    dep_weak_feats: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Expand `req` through `pkg`'s `[features]` table.
+fn expand_member_features(pkg: &Package, req: &FeatureReq) -> ExpandedMemberFeatures {
+    let opt_dep_keys: BTreeSet<&str> = pkg
+        .dependencies
+        .iter()
+        .filter(|d| d.optional)
+        .map(|d| d.rename.as_deref().unwrap_or(d.name.as_str()))
+        .collect();
+    let mut enabled_feats = BTreeSet::new();
+    let mut enabled_opt_deps = BTreeSet::new();
+    let mut dep_extra_feats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut dep_weak_feats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut todo: Vec<String> = req.features.iter().cloned().collect();
+    if req.default_features && pkg.features.contains_key("default") {
+        todo.push("default".to_owned());
+    }
+    while let Some(f) = todo.pop() {
+        if !enabled_feats.insert(f.clone()) {
+            continue;
+        }
+        if opt_dep_keys.contains(f.as_str()) && !pkg.features.contains_key(&f) {
+            enabled_opt_deps.insert(f.clone());
+        }
+        for item in pkg.features.get(&f).into_iter().flatten() {
+            if let Some(dep_k) = item.strip_prefix("dep:") {
+                enabled_opt_deps.insert(dep_k.to_owned());
+            } else if let Some((dep_k, sub_f)) = item.split_once("?/") {
+                dep_weak_feats
+                    .entry(dep_k.to_owned())
+                    .or_default()
+                    .insert(sub_f.to_owned());
+            } else if let Some((dep_k, sub_f)) = item.split_once('/') {
+                if opt_dep_keys.contains(dep_k) {
+                    enabled_opt_deps.insert(dep_k.to_owned());
+                    if pkg.features.contains_key(dep_k) {
+                        todo.push(dep_k.to_owned());
+                    }
+                }
+                dep_extra_feats
+                    .entry(dep_k.to_owned())
+                    .or_default()
+                    .insert(sub_f.to_owned());
+            } else {
+                todo.push(item.clone());
+            }
+        }
+    }
+    ExpandedMemberFeatures {
+        enabled_feats,
+        enabled_opt_deps,
+        dep_extra_feats,
+        dep_weak_feats,
+    }
+}
+
+/// Transitive `Cargo.lock` closure reachable from `start` (including `start`).
+fn lock_transitive_closure(lock: &[Locked], start: usize) -> Option<BTreeSet<usize>> {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![start];
+    while let Some(idx) = stack.pop() {
+        if !seen.insert(idx) {
+            continue;
+        }
+        for spec in &lock.get(idx)?.dependencies {
+            let dep_idx = resolve_lock_dep(lock, spec)?;
+            if !seen.contains(&dep_idx) {
+                stack.push(dep_idx);
+            }
+        }
+    }
+    Some(seen)
+}
+
+/// Shared workspace graph inputs for [`analyze_member_graph`].
+struct GraphCtx<'a, F> {
+    packages: &'a [Package],
+    member_pkg_by_lock: &'a BTreeMap<usize, usize>,
+    member_lock_by_dir: &'a BTreeMap<Utf8PathBuf, usize>,
+    lock: &'a [Locked],
+    host: &'a str,
+    rust_cfg: &'a [String],
+    canon: &'a F,
+}
+
+/// Statically compute a workspace member's solo feature-unification graph and
+/// transitive lockfile reachability.
+fn analyze_member_graph<F: Fn(&Utf8Path) -> Utf8PathBuf>(
+    root_pkg_idx: usize,
+    g: &GraphCtx<'_, F>,
+) -> MemberGraph {
+    let Some(root_lock_idx) = member_lock_index(&g.packages[root_pkg_idx], g.lock) else {
+        return MemberGraph::Opaque;
+    };
+    let mut graph = PkgFeatureGraph::default();
+    graph.reach.insert(root_lock_idx);
+
+    let mut target_member_reqs: BTreeMap<usize, FeatureReq> = BTreeMap::new();
+    let mut host_member_reqs: BTreeMap<usize, FeatureReq> = BTreeMap::new();
+    target_member_reqs.insert(
+        root_lock_idx,
+        FeatureReq {
+            default_features: true,
+            features: BTreeSet::new(),
+        },
+    );
+
+    let mut worklist: Vec<(usize, bool)> = vec![(root_lock_idx, false)];
+    let mut expanded_cache: BTreeMap<(usize, bool), ExpandedMemberFeatures> = BTreeMap::new();
+
+    while let Some((m_lock_idx, is_host)) = worklist.pop() {
+        let Some(&pkg_idx) = g.member_pkg_by_lock.get(&m_lock_idx) else {
+            return MemberGraph::Opaque;
+        };
+        let pkg = &g.packages[pkg_idx];
+        let req = if is_host {
+            host_member_reqs
+                .get(&m_lock_idx)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            target_member_reqs
+                .get(&m_lock_idx)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let exp = expand_member_features(pkg, &req);
+        if is_host {
+            graph
+                .host_member_feats
+                .insert(m_lock_idx, exp.enabled_feats.clone());
+        } else {
+            graph
+                .target_member_feats
+                .insert(m_lock_idx, exp.enabled_feats.clone());
+        }
+        let is_root = m_lock_idx == root_lock_idx && !is_host;
+        let is_proc_macro = pkg
+            .targets
+            .iter()
+            .any(|t| t.kind.iter().any(|k| k == "proc-macro"));
+
+        for dep in &pkg.dependencies {
+            let dep_is_host = match dep.kind.as_deref() {
+                None => is_host || (!is_root && is_proc_macro),
+                Some("dev") => {
+                    if !is_root {
+                        continue;
+                    }
+                    false
+                }
+                Some("build") => true,
+                Some(_) => return MemberGraph::Opaque,
+            };
+            match eval_dep_target(dep.target.as_deref(), g.host, g.rust_cfg) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(()) => return MemberGraph::Opaque,
+            }
+            let dep_key = dep.rename.as_deref().unwrap_or(dep.name.as_str());
+            if dep.optional && !exp.enabled_opt_deps.contains(dep_key) {
+                continue;
+            }
+            let Some(target_lock_idx) =
+                resolve_member_dep(m_lock_idx, dep, g.lock, g.member_lock_by_dir, g.canon)
+            else {
+                return MemberGraph::Opaque;
+            };
+            let mut child_req = FeatureReq {
+                default_features: dep.uses_default_features,
+                features: dep.features.iter().cloned().collect(),
+            };
+            if let Some(extra) = exp.dep_extra_feats.get(dep_key) {
+                child_req.features.extend(extra.iter().cloned());
+            }
+            if let Some(weak) = exp.dep_weak_feats.get(dep_key) {
+                child_req.features.extend(weak.iter().cloned());
+            }
+            graph.reach.insert(target_lock_idx);
+            if g.member_pkg_by_lock.contains_key(&target_lock_idx) {
+                let reqs = if dep_is_host {
+                    &mut host_member_reqs
+                } else {
+                    &mut target_member_reqs
+                };
+                let entry = reqs.get_mut(&target_lock_idx);
+                let enqueue = match entry {
+                    None => {
+                        reqs.insert(target_lock_idx, child_req);
+                        true
+                    }
+                    Some(existing) => existing.merge(&child_req),
+                };
+                if enqueue {
+                    worklist.push((target_lock_idx, dep_is_host));
+                }
+            } else {
+                let ext_reqs = if dep_is_host {
+                    &mut graph.host_ext_reqs
+                } else {
+                    &mut graph.target_ext_reqs
+                };
+                ext_reqs
+                    .entry(target_lock_idx)
+                    .or_default()
+                    .merge(&child_req);
+                if !graph.ext_reach.contains_key(&target_lock_idx) {
+                    let Some(closure) = lock_transitive_closure(g.lock, target_lock_idx) else {
+                        return MemberGraph::Opaque;
+                    };
+                    graph.reach.extend(closure.iter().copied());
+                    graph.ext_reach.insert(target_lock_idx, closure);
+                }
+            }
+        }
+        expanded_cache.insert((m_lock_idx, is_host), exp);
+    }
+
+    // Collect weak feature requests (`dep?/feat`) for optional dependencies
+    // that remained inactive after the fixed point: another package in the
+    // same batch that activates that dependency would unify these features.
+    for ((m_lock_idx, is_host), exp) in &expanded_cache {
+        if exp.dep_weak_feats.is_empty() {
+            continue;
+        }
+        let pkg = &g.packages[g.member_pkg_by_lock[m_lock_idx]];
+        let is_root = *m_lock_idx == root_lock_idx && !*is_host;
+        for dep in &pkg.dependencies {
+            if !dep.optional {
+                continue;
+            }
+            if dep.kind.as_deref() == Some("dev") && !is_root {
+                continue;
+            }
+            match eval_dep_target(dep.target.as_deref(), g.host, g.rust_cfg) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(()) => return MemberGraph::Opaque,
+            }
+            let dep_key = dep.rename.as_deref().unwrap_or(dep.name.as_str());
+            if exp.enabled_opt_deps.contains(dep_key) {
+                continue;
+            }
+            let Some(weak) = exp.dep_weak_feats.get(dep_key) else {
+                continue;
+            };
+            let Some(target_lock_idx) =
+                resolve_member_dep(*m_lock_idx, dep, g.lock, g.member_lock_by_dir, g.canon)
+            else {
+                return MemberGraph::Opaque;
+            };
+            graph
+                .weak_reqs
+                .entry(target_lock_idx)
+                .or_default()
+                .extend(weak.iter().cloned());
+        }
+    }
+
+    MemberGraph::Resolved(graph)
+}
+
+/// Whether building two workspace members in one `cargo test -p A -p B`
+/// invocation is guaranteed to unify identical features for every crate
+/// reachable from `a` and every crate reachable from `b` as building each
+/// alone.
+fn graphs_compatible(a: &PkgFeatureGraph, b: &PkgFeatureGraph) -> bool {
+    for &idx in a.reach.intersection(&b.reach) {
+        let a_tm = a.target_member_feats.get(&idx);
+        let b_tm = b.target_member_feats.get(&idx);
+        let a_hm = a.host_member_feats.get(&idx);
+        let b_hm = b.host_member_feats.get(&idx);
+        if (a_tm.is_some() || b_tm.is_some() || a_hm.is_some() || b_hm.is_some())
+            && (a_tm != b_tm || a_hm != b_hm)
+        {
+            return false;
+        }
+        let a_te = a.target_ext_reqs.get(&idx);
+        let b_te = b.target_ext_reqs.get(&idx);
+        let a_he = a.host_ext_reqs.get(&idx);
+        let b_he = b.host_ext_reqs.get(&idx);
+        if (a_te.is_some() || b_te.is_some() || a_he.is_some() || b_he.is_some())
+            && (a_te != b_te || a_he != b_he)
+        {
+            return false;
+        }
+    }
+    // An external crate exclusive to one member whose transitive closure enters
+    // the other member's reach could request extra features on the shared
+    // crate (external manifests are not loaded in `--no-deps` metadata).
+    for (&ext_idx, ext_closure) in &a.ext_reach {
+        if !b.reach.contains(&ext_idx) && !ext_closure.is_disjoint(&b.reach) {
+            return false;
+        }
+    }
+    for (&ext_idx, ext_closure) in &b.ext_reach {
+        if !a.reach.contains(&ext_idx) && !ext_closure.is_disjoint(&a.reach) {
+            return false;
+        }
+    }
+    let weak_ok = |weak: &BTreeMap<usize, BTreeSet<String>>, other: &PkgFeatureGraph| -> bool {
+        for (target_idx, feats) in weak {
+            if !other.reach.contains(target_idx) {
+                continue;
+            }
+            let is_member = other.target_member_feats.contains_key(target_idx)
+                || other.host_member_feats.contains_key(target_idx);
+            if is_member {
+                let tm_ok = other
+                    .target_member_feats
+                    .get(target_idx)
+                    .is_none_or(|enabled| feats.is_subset(enabled));
+                let hm_ok = other
+                    .host_member_feats
+                    .get(target_idx)
+                    .is_none_or(|enabled| feats.is_subset(enabled));
+                if !tm_ok || !hm_ok {
+                    return false;
+                }
+            } else {
+                let has_t = other.target_ext_reqs.contains_key(target_idx);
+                let has_h = other.host_ext_reqs.contains_key(target_idx);
+                let t_ok = other
+                    .target_ext_reqs
+                    .get(target_idx)
+                    .is_none_or(|req| feats.is_subset(&req.features));
+                let h_ok = other
+                    .host_ext_reqs
+                    .get(target_idx)
+                    .is_none_or(|req| feats.is_subset(&req.features));
+                if (!has_t && !has_h) || !t_ok || !h_ok {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    weak_ok(&a.weak_reqs, b) && weak_ok(&b.weak_reqs, a)
+}
+
+/// Partition `items` into warm-up groups whose members share identical
+/// [`BuildConfigKey`] and pairwise-compatible feature unification.
+fn partition_warm_up_groups(items: Vec<WarmUpItem>) -> Vec<WarmUpGroup> {
+    let mut groups: Vec<WarmUpGroup> = Vec::new();
+    for item in items {
+        let MemberGraph::Resolved(ref cand) = item.graph else {
+            groups.push(WarmUpGroup { items: vec![item] });
+            continue;
+        };
+        let target_group = groups.iter_mut().find(|g| {
+            g.items[0].config == item.config
+                && g.items.iter().all(|existing| match &existing.graph {
+                    MemberGraph::Resolved(eg) => graphs_compatible(cand, eg),
+                    MemberGraph::Opaque => false,
+                })
+        });
+        match target_group {
+            Some(g) => g.items.push(item),
+            None => groups.push(WarmUpGroup { items: vec![item] }),
+        }
+    }
+    groups
+}
+
+/// Slice a warm-up batch's `(arts, runs)` to the exact artifacts and build
+/// script runs that `cargo test --manifest-path <pkg>/Cargo.toml <kind>`
+/// produces for `(pkg, kind)`. Returns `None` when anything required is
+/// missing or ambiguous so the caller falls back to a per-unit build.
+fn slice_unit_artifacts(
+    pkg: &Package,
+    kind: &UnitKind,
+    batch: &WarmedBatch,
+    is_solo: bool,
+    graph: Option<&PkgFeatureGraph>,
+    lock: &[Locked],
+) -> Option<(Vec<Artifact>, Vec<BuildRun>)> {
+    if *kind == UnitKind::Doc {
+        return None;
+    }
+    let reach = if is_solo { None } else { Some(&graph?.reach) };
+
+    let mut unit_arts = Vec::new();
+    for a in &batch.arts {
+        if a.package_id == pkg.id {
+            if keep_own_artifact(a, kind) {
+                unit_arts.push(a.clone());
+            }
+            continue;
+        }
+        if let Some(reach) = reach {
+            let pid = parse_pkgid(&a.package_id)?;
+            let idx = resolve_pkgid_in_lock(lock, &pid)?;
+            if reach.contains(&idx) && !a.test_profile && (is_lib_like(a) || is_custom_build(a)) {
+                unit_arts.push(a.clone());
+            }
+        } else {
+            unit_arts.push(a.clone());
+        }
+    }
+
+    let mut unit_runs = Vec::new();
+    for r in &batch.runs {
+        if r.package_id == pkg.id {
+            unit_runs.push(r.clone());
+            continue;
+        }
+        if let Some(reach) = reach {
+            let pid = parse_pkgid(&r.package_id)?;
+            let idx = resolve_pkgid_in_lock(lock, &pid)?;
+            if reach.contains(&idx) {
+                unit_runs.push(r.clone());
+            }
+        } else {
+            unit_runs.push(r.clone());
+        }
+    }
+
+    // The unit's own test harness executable must be present.
+    let has_harness = unit_arts
+        .iter()
+        .any(|a| a.package_id == pkg.id && is_unit_target(a, kind));
+    if !has_harness {
+        return None;
+    }
+
+    // Integration tests and benches expect every default-enabled binary target
+    // of the package (`CARGO_BIN_EXE_<name>`).
+    if matches!(kind, UnitKind::Test(_) | UnitKind::Bench(_)) {
+        let defaults = default_features(pkg);
+        for t in &pkg.targets {
+            if !t.kind.iter().any(|k| k == "bin") {
+                continue;
+            }
+            if !t.required_features.iter().all(|f| defaults.contains(f)) {
+                continue;
+            }
+            let found_bin = unit_arts.iter().any(|a| {
+                a.package_id == pkg.id
+                    && !a.test_profile
+                    && is_bin(a)
+                    && a.target_name == t.name
+                    && a.executable.is_some()
+            });
+            if !found_bin {
+                return None;
+            }
+        }
+    }
+
+    Some((unit_arts, unit_runs))
+}
+
+fn package_spec(pkg: &Package, lock: &[Locked]) -> String {
+    let same_name = lock.iter().filter(|l| l.name == pkg.name).count();
+    if !pkg.name.is_empty() && same_name == 1 {
+        pkg.name.clone()
+    } else {
+        pkg.id.clone()
+    }
 }
 
 impl CargoAdapter {
@@ -176,8 +932,10 @@ impl CargoAdapter {
         Ok(results.into_iter().map(|r| (r.code, r.o)).collect())
     }
 
-    /// The cargo lane: the warm-up build, then each unit's build, handed to
-    /// the pool in order.
+    /// The cargo lane: parallel warm-up builds grouped by identical config and
+    /// compatible feature unification, then each unit prepared (reusing
+    /// warm-up artifacts when available, else running its own `cargo test`)
+    /// and handed to the execution pool.
     fn lane(
         &self,
         files: &[String],
@@ -186,8 +944,20 @@ impl CargoAdapter {
         collect: bool,
         tx: &mpsc::Sender<Prepared>,
     ) -> Result<(), AdapterError> {
-        self.warm_up(files, env, ctx, collect)?;
+        let warmed = self.warm_up(files, env, ctx, collect)?;
+        // Dispatch warmed units first so test executables run concurrently in
+        // the execution pool while the lane runs `#doc` or fallback builds.
+        let mut deferred: Vec<(usize, &str)> = Vec::new();
         for (idx, unit) in files.iter().enumerate() {
+            if let Some(p) = self.try_prepare_warmed(idx, unit, env, ctx, collect, &warmed) {
+                if tx.send(p).is_err() {
+                    return Ok(());
+                }
+            } else {
+                deferred.push((idx, unit.as_str()));
+            }
+        }
+        for (idx, unit) in deferred {
             let p = self.prepare(idx, unit, env, ctx, collect)?;
             if tx.send(p).is_err() {
                 // Every worker is gone (they panicked); the scope reports it.
@@ -197,43 +967,87 @@ impl CargoAdapter {
         Ok(())
     }
 
-    /// One `cargo test --no-run` of each package with a requested unit, so
-    /// the units' own builds find their artifacts fresh. With `collect`, a
-    /// repository crate cargo reused from a build vci did not make in this
-    /// run is cleaned and the package's warm-up repeated, once.
+    /// Warm-up builds of requested packages with non-doc units, grouped by
+    /// identical build config and compatible feature unification so compatible
+    /// workspace members compile in one parallel `cargo test --no-run -p ...`
+    /// invocation. Captures each successful batch's JSON messages for
+    /// [`Self::try_prepare_warmed`].
     fn warm_up(
         &self,
         files: &[String],
         env: &ChildEnv,
         ctx: &RunCtx,
         collect: bool,
-    ) -> Result<(), AdapterError> {
+    ) -> Result<Warmed, AdapterError> {
+        let mut member_pkg_by_lock: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut member_lock_by_dir: BTreeMap<Utf8PathBuf, usize> = BTreeMap::new();
+        for (dir, &pkg_idx) in &ctx.members {
+            if let Some(lock_idx) = member_lock_index(&ctx.ws.meta.packages[pkg_idx], &ctx.lock) {
+                member_pkg_by_lock.insert(lock_idx, pkg_idx);
+                member_lock_by_dir.insert(dir.clone(), lock_idx);
+            }
+        }
+
+        let config = BuildConfigKey::for_run(ctx, env);
+        let canon = |p: &Utf8Path| ctx.canon(p);
+        let gctx = GraphCtx {
+            packages: &ctx.ws.meta.packages,
+            member_pkg_by_lock: &member_pkg_by_lock,
+            member_lock_by_dir: &member_lock_by_dir,
+            lock: &ctx.lock,
+            host: &ctx.probe.versions.rust_host,
+            rust_cfg: &ctx.probe.versions.rust_cfg,
+            canon: &canon,
+        };
         let mut seen = BTreeSet::new();
-        let pkgs: Vec<String> = files
-            .iter()
-            .filter_map(|f| parse_unit(f))
-            .filter(|(d, _)| ctx.member(&self.project_dir, d).is_some())
-            .filter(|(d, _)| seen.insert(ctx.canon(&self.project_dir.join(d))))
-            .map(|(d, _)| d)
-            .collect();
-        for pkg_rel in pkgs {
-            if !self.warm_up_package(&pkg_rel, env, ctx, collect)? {
+        let mut items = Vec::new();
+        for f in files {
+            let Some((pkg_rel, kind)) = parse_unit(f) else {
+                continue;
+            };
+            if kind == UnitKind::Doc {
+                continue;
+            }
+            let canon_dir = ctx.canon(&self.project_dir.join(&pkg_rel));
+            let Some(&pkg_idx) = ctx.members.get(&canon_dir) else {
+                continue;
+            };
+            if !seen.insert(canon_dir.clone()) {
+                continue;
+            }
+            let pkg = &ctx.ws.meta.packages[pkg_idx];
+            let graph = analyze_member_graph(pkg_idx, &gctx);
+            items.push(WarmUpItem {
+                pkg_rel,
+                canon_dir,
+                pkg_spec: package_spec(pkg, &ctx.lock),
+                config: config.clone(),
+                graph,
+            });
+        }
+
+        let groups = partition_warm_up_groups(items);
+        let mut warmed = Warmed::default();
+        for group in groups {
+            if !self.warm_up_group(&group, env, ctx, collect, &mut warmed)? {
                 break;
             }
         }
-        Ok(())
+        Ok(warmed)
     }
 
-    /// The warm-up build of the package in `pkg_rel`; `false` when a
-    /// temporary directory cannot be made (the units' own builds then
-    /// compile, or are refused).
-    fn warm_up_package(
+    /// Run one warm-up group (`--manifest-path` when solo, `-p ...` when
+    /// multi-package); returns `false` only when a temporary directory cannot
+    /// be created.
+    fn warm_up_group(
         &self,
-        pkg_rel: &str,
+        group: &WarmUpGroup,
         env: &ChildEnv,
         ctx: &RunCtx,
         collect: bool,
+        warmed: &mut Warmed,
     ) -> Result<bool, AdapterError> {
+        let is_solo = group.items.len() == 1;
         let mut retried = false;
         loop {
             let tmp = match tempfile::Builder::new().prefix("vci-cargotmp-").tempdir() {
@@ -247,14 +1061,21 @@ impl CargoAdapter {
                 }
             };
             let mut cmd = self.cargo_cmd(env);
-            cmd.args(["test", "--locked", "--no-run", "--manifest-path"])
-                .arg(manifest_arg(pkg_rel))
-                .arg("--message-format=json")
+            cmd.args(["test", "--locked", "--no-run"]);
+            if is_solo {
+                cmd.arg("--manifest-path")
+                    .arg(manifest_arg(&group.items[0].pkg_rel));
+            } else {
+                for item in &group.items {
+                    cmd.arg("-p").arg(&item.pkg_spec);
+                }
+            }
+            cmd.arg("--message-format=json")
                 .arg("--target-dir")
                 .arg(ctx.target_dir.as_str())
                 .env("TMPDIR", tmp.path());
             let out = cmd.output().map_err(|e| self.not_installed("cargo", e))?;
-            let (arts, _, _) = split_messages(&String::from_utf8_lossy(&out.stdout));
+            let (arts, runs, _) = split_messages(&String::from_utf8_lossy(&out.stdout));
             let mut block = format!(
                 "vci: warm-up build: {} (exit {})\n",
                 describe(&cmd),
@@ -288,14 +1109,98 @@ impl CargoAdapter {
                 block.extend_from_slice(
                     b"vci: the warm-up build failed; each unit's own build compiles what it needs\n",
                 );
+            } else {
+                let batch_idx = warmed.batches.len();
+                warmed.batches.push(WarmedBatch {
+                    arts,
+                    runs,
+                    rustc_used: collect.then(|| rustc_used(&ctx.target_dir)).flatten(),
+                });
+                for item in &group.items {
+                    let graph = match &item.graph {
+                        MemberGraph::Resolved(g) => Some(g.clone()),
+                        MemberGraph::Opaque => None,
+                    };
+                    warmed.by_dir.insert(
+                        item.canon_dir.clone(),
+                        WarmedPkg {
+                            batch_idx,
+                            is_solo,
+                            graph,
+                        },
+                    );
+                }
             }
             let _ = std::io::stderr().write_all(&block);
             return Ok(true);
         }
     }
 
-    /// The cargo lane's part of one unit: its build (`--no-run`), or its
-    /// doctests.
+    /// Prepare one unit directly from a successful warm-up build, avoiding a
+    /// redundant per-unit `cargo test --no-run --message-format=json` call.
+    /// Returns `None` for doctests, invalid unit ids, or any unit not cleanly
+    /// satisfied by the warm-up output (the caller then runs [`Self::prepare`]).
+    fn try_prepare_warmed(
+        &self,
+        idx: usize,
+        unit: &str,
+        env: &ChildEnv,
+        ctx: &RunCtx,
+        collect: bool,
+        warmed: &Warmed,
+    ) -> Option<Prepared> {
+        let (pkg_rel, kind) = parse_unit(unit)?;
+        if kind == UnitKind::Doc {
+            return None;
+        }
+        let canon_dir = ctx.canon(&self.project_dir.join(&pkg_rel));
+        let entry = warmed.by_dir.get(&canon_dir)?;
+        let pkg = ctx.member(&self.project_dir, &pkg_rel)?;
+        let batch = &warmed.batches[entry.batch_idx];
+        let (arts, runs) = slice_unit_artifacts(
+            pkg,
+            &kind,
+            batch,
+            entry.is_solo,
+            entry.graph.as_ref(),
+            &ctx.lock,
+        )?;
+        if collect && !self.reused_repo_packages(&arts, ctx).is_empty() {
+            return None;
+        }
+        let spec = self
+            .exec_spec(&pkg_rel, &kind, &arts, &runs, env, ctx)
+            .ok()?;
+        let mut o = Observed {
+            shared_group: None,
+            test_id: unit.to_owned(),
+            root: self.project_dir.to_string(),
+            adapter: "cargo".into(),
+            collector: "cargo".into(),
+            runner_version: ctx.probe.versions.runner.clone(),
+            ..Default::default()
+        };
+        if collect && let Some(used) = &batch.rustc_used {
+            o.runner_version = used.clone();
+        }
+        let sel = kind.selector().join(" ");
+        let block = format!(
+            "vci: reused warm-up build: cargo test --locked --manifest-path {} {} --no-run\n",
+            manifest_arg(&pkg_rel),
+            sel,
+        )
+        .into_bytes();
+        Some(Prepared {
+            idx,
+            o,
+            arts,
+            runs,
+            block,
+            step: Step::Exec(spec),
+        })
+    }
+
+    /// The cargo lane's per-unit fallback build (`--no-run`), or its doctests.
     fn prepare(
         &self,
         idx: usize,
@@ -562,5 +1467,768 @@ impl CargoAdapter {
             analyse: true,
         };
         (ran, block)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::process::Command;
+
+    use super::*;
+    use crate::Adapter as _;
+
+    fn pkg(
+        name: &str,
+        features: &[(&str, &[&str])],
+        deps: Vec<Dependency>,
+        targets: Vec<super::super::Target>,
+    ) -> Package {
+        Package {
+            id: format!("path+file:///ws/{name}#0.1.0"),
+            name: name.into(),
+            version: "0.1.0".into(),
+            manifest_path: format!("/ws/{name}/Cargo.toml"),
+            targets,
+            features: features
+                .iter()
+                .map(|(k, v)| ((*k).into(), v.iter().map(|s| (*s).to_owned()).collect()))
+                .collect(),
+            dependencies: deps,
+            authors: vec![],
+            description: None,
+            homepage: None,
+            repository: None,
+            license: None,
+            license_file: None,
+            rust_version: None,
+            readme: None,
+        }
+    }
+
+    fn dep_path(
+        name: &str,
+        features: &[&str],
+        uses_default: bool,
+        kind: Option<&str>,
+    ) -> Dependency {
+        Dependency {
+            name: name.into(),
+            kind: kind.map(str::to_owned),
+            rename: None,
+            optional: false,
+            uses_default_features: uses_default,
+            features: features.iter().map(|s| (*s).to_owned()).collect(),
+            target: None,
+            path: Some(format!("/ws/{name}")),
+            source: None,
+        }
+    }
+
+    fn dep_ext(name: &str, features: &[&str], uses_default: bool, optional: bool) -> Dependency {
+        Dependency {
+            name: name.into(),
+            kind: None,
+            rename: None,
+            optional,
+            uses_default_features: uses_default,
+            features: features.iter().map(|s| (*s).to_owned()).collect(),
+            target: None,
+            path: None,
+            source: Some("registry+https://github.com/rust-lang/crates.io-index".into()),
+        }
+    }
+
+    fn locked_path(name: &str, deps: &[&str]) -> Locked {
+        Locked {
+            name: name.into(),
+            version: "0.1.0".into(),
+            source: String::new(),
+            checksum: String::new(),
+            dependencies: deps.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn locked_ext(name: &str, ver: &str, deps: &[&str]) -> Locked {
+        Locked {
+            name: name.into(),
+            version: ver.into(),
+            source: "registry+https://github.com/rust-lang/crates.io-index".into(),
+            checksum: "abc".into(),
+            dependencies: deps.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn base_cfg() -> BuildConfigKey {
+        BuildConfigKey {
+            workspace_root: "/ws".into(),
+            target_dir: "/ws/target/vci".into(),
+            cargo_flags: vec!["--locked".into()],
+            env: vec![],
+        }
+    }
+
+    fn make_groups(
+        pkgs: &[Package],
+        lock: &[Locked],
+        configs: Option<&[BuildConfigKey]>,
+    ) -> Vec<Vec<String>> {
+        let mut by_lock = BTreeMap::new();
+        let mut by_dir = BTreeMap::new();
+        for (i, p) in pkgs.iter().enumerate() {
+            if let Some(li) = member_lock_index(p, lock) {
+                by_lock.insert(li, i);
+                let dir = Utf8Path::new(&p.manifest_path).parent().unwrap().to_owned();
+                by_dir.insert(dir, li);
+            }
+        }
+        let canon = |p: &Utf8Path| p.to_owned();
+        let host = "x86_64-unknown-linux-gnu";
+        let rust_cfg = vec!["target_os=\"linux\"".to_owned(), "unix".to_owned()];
+        let gctx = GraphCtx {
+            packages: pkgs,
+            member_pkg_by_lock: &by_lock,
+            member_lock_by_dir: &by_dir,
+            lock,
+            host,
+            rust_cfg: &rust_cfg,
+            canon: &canon,
+        };
+        let items: Vec<WarmUpItem> = pkgs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| WarmUpItem {
+                pkg_rel: p.name.clone(),
+                canon_dir: Utf8Path::new(&p.manifest_path).parent().unwrap().to_owned(),
+                pkg_spec: package_spec(p, lock),
+                config: configs.map_or_else(base_cfg, |c| c[i].clone()),
+                graph: analyze_member_graph(i, &gctx),
+            })
+            .collect();
+        partition_warm_up_groups(items)
+            .into_iter()
+            .map(|g| g.items.into_iter().map(|it| it.pkg_rel).collect())
+            .collect()
+    }
+
+    #[test]
+    fn compatible_workspace_members_share_one_warm_up_group() {
+        let pkgs = [
+            pkg("a", &[], vec![], vec![]),
+            pkg("b", &[], vec![], vec![]),
+            pkg("c", &[], vec![], vec![]),
+            pkg(
+                "d",
+                &[],
+                vec![
+                    dep_path("a", &[], true, None),
+                    dep_ext("hex", &[], true, false),
+                ],
+                vec![],
+            ),
+        ];
+        let lock = [
+            locked_path("a", &[]),
+            locked_path("b", &[]),
+            locked_path("c", &[]),
+            locked_path("d", &["a", "hex"]),
+            locked_ext("hex", "0.4.3", &[]),
+        ];
+        assert_eq!(
+            make_groups(&pkgs, &lock, None),
+            vec![vec!["a", "b", "c", "d"]]
+        );
+    }
+
+    #[test]
+    fn conflicting_feature_unification_splits_warm_up_groups() {
+        // Case 1: fb enables feature `x` on workspace member `fa`.
+        let pkgs = [
+            pkg("fa", &[("x", &[])], vec![], vec![]),
+            pkg("fb", &[], vec![dep_path("fa", &["x"], true, None)], vec![]),
+            pkg("indep", &[], vec![], vec![]),
+        ];
+        let lock = [
+            locked_path("fa", &[]),
+            locked_path("fb", &["fa"]),
+            locked_path("indep", &[]),
+        ];
+        assert_eq!(
+            make_groups(&pkgs, &lock, None),
+            vec![vec!["fa", "indep"], vec!["fb"]]
+        );
+
+        // Case 2: two packages enable different features on a shared external crate.
+        let pkgs = [
+            pkg(
+                "pa",
+                &[],
+                vec![dep_ext("tokio", &["rt"], false, false)],
+                vec![],
+            ),
+            pkg(
+                "pb",
+                &[],
+                vec![dep_ext("tokio", &["rt", "net"], false, false)],
+                vec![],
+            ),
+            pkg(
+                "pc",
+                &[],
+                vec![dep_ext("tokio", &["rt"], false, false)],
+                vec![],
+            ),
+        ];
+        let lock = [
+            locked_path("pa", &["tokio"]),
+            locked_path("pb", &["tokio"]),
+            locked_path("pc", &["tokio"]),
+            locked_ext("tokio", "1.0.0", &[]),
+        ];
+        assert_eq!(
+            make_groups(&pkgs, &lock, None),
+            vec![vec!["pa", "pc"], vec!["pb"]]
+        );
+
+        // Case 3: default-features = false vs true on a workspace member with default features.
+        let pkgs = [
+            pkg(
+                "base",
+                &[("default", &["std"]), ("std", &[])],
+                vec![],
+                vec![],
+            ),
+            pkg(
+                "nostd",
+                &[],
+                vec![dep_path("base", &[], false, None)],
+                vec![],
+            ),
+        ];
+        let lock = [locked_path("base", &[]), locked_path("nostd", &["base"])];
+        assert_eq!(
+            make_groups(&pkgs, &lock, None),
+            vec![vec!["base"], vec!["nostd"]]
+        );
+
+        // Case 4: exclusive external crates reaching a shared transitive crate.
+        let pkgs = [
+            pkg("e1", &[], vec![dep_ext("ext_a", &[], true, false)], vec![]),
+            pkg("e2", &[], vec![dep_ext("ext_b", &[], true, false)], vec![]),
+        ];
+        let lock = [
+            locked_path("e1", &["ext_a"]),
+            locked_path("e2", &["ext_b"]),
+            locked_ext("ext_a", "1.0.0", &["shared"]),
+            locked_ext("ext_b", "1.0.0", &["shared"]),
+            locked_ext("shared", "1.0.0", &[]),
+        ];
+        assert_eq!(
+            make_groups(&pkgs, &lock, None),
+            vec![vec!["e1"], vec!["e2"]]
+        );
+
+        // Case 5: weak dependency feature (`opt?/extra`) on an inactive optional
+        // dep conflicts with another member that activates `opt` without `extra`.
+        let pkgs = [
+            pkg(
+                "w1",
+                &[("default", &["opt?/extra"])],
+                vec![dep_ext("opt", &[], true, true)],
+                vec![],
+            ),
+            pkg("w2", &[], vec![dep_ext("opt", &[], true, false)], vec![]),
+        ];
+        let lock = [
+            locked_path("w1", &["opt"]),
+            locked_path("w2", &["opt"]),
+            locked_ext("opt", "1.0.0", &[]),
+        ];
+        assert_eq!(
+            make_groups(&pkgs, &lock, None),
+            vec![vec!["w1"], vec!["w2"]]
+        );
+    }
+
+    #[test]
+    fn distinct_build_config_keys_never_share_a_warm_up_group() {
+        let pkgs = [
+            pkg("a", &[], vec![], vec![]),
+            pkg("b", &[], vec![], vec![]),
+            pkg("c", &[], vec![], vec![]),
+        ];
+        let lock = [
+            locked_path("a", &[]),
+            locked_path("b", &[]),
+            locked_path("c", &[]),
+        ];
+        let mut alt_flags = base_cfg();
+        alt_flags.cargo_flags.push("--all-features".into());
+        let mut alt_env = base_cfg();
+        alt_env
+            .env
+            .push(("RUSTFLAGS".into(), "-Copt-level=1".into()));
+        let configs = [base_cfg(), alt_flags, alt_env];
+        assert_eq!(
+            make_groups(&pkgs, &lock, Some(&configs)),
+            vec![vec!["a"], vec!["b"], vec!["c"]]
+        );
+    }
+
+    #[test]
+    fn slice_unit_artifacts_isolates_per_unit_and_falls_back_when_missing() {
+        let art = |pkg_id: &str, kind: &str, name: &str, test_profile: bool, exe: Option<&str>| {
+            Artifact {
+                package_id: pkg_id.into(),
+                manifest_path: Utf8PathBuf::from(format!("/ws/{name}/Cargo.toml")),
+                kind: vec![kind.into()],
+                filenames: vec![],
+                features: vec![],
+                fresh: false,
+                target_name: name.into(),
+                test_profile,
+                executable: exe.map(Utf8PathBuf::from),
+            }
+        };
+        let target = |kind: &str, name: &str| super::super::Target {
+            name: name.into(),
+            kind: vec![kind.into()],
+            test: true,
+            doctest: false,
+            required_features: vec![],
+        };
+        let pkg_a = pkg("a", &[], vec![], vec![target("lib", "a")]);
+        let pkg_b = pkg(
+            "b",
+            &[],
+            vec![dep_path("a", &[], true, None)],
+            vec![
+                target("lib", "b"),
+                target("bin", "btool"),
+                target("test", "it"),
+            ],
+        );
+        let pkg_c = pkg("c", &[], vec![], vec![target("lib", "c")]);
+        let lock = [
+            locked_path("a", &[]),
+            locked_path("b", &["a"]),
+            locked_path("c", &[]),
+        ];
+        let pkgs = [pkg_a.clone(), pkg_b.clone(), pkg_c.clone()];
+        let mut by_lock = BTreeMap::new();
+        let mut by_dir = BTreeMap::new();
+        for (i, p) in pkgs.iter().enumerate() {
+            let li = member_lock_index(p, &lock).unwrap();
+            by_lock.insert(li, i);
+            by_dir.insert(
+                Utf8Path::new(&p.manifest_path).parent().unwrap().to_owned(),
+                li,
+            );
+        }
+        let canon = |p: &Utf8Path| p.to_owned();
+        let gctx = GraphCtx {
+            packages: &pkgs,
+            member_pkg_by_lock: &by_lock,
+            member_lock_by_dir: &by_dir,
+            lock: &lock,
+            host: "x86_64-unknown-linux-gnu",
+            rust_cfg: &[],
+            canon: &canon,
+        };
+        let MemberGraph::Resolved(ga) = analyze_member_graph(0, &gctx) else {
+            panic!("expected resolved graph for a");
+        };
+        let MemberGraph::Resolved(gb) = analyze_member_graph(1, &gctx) else {
+            panic!("expected resolved graph for b");
+        };
+
+        let batch = WarmedBatch {
+            arts: vec![
+                art(&pkg_a.id, "lib", "a", false, None),
+                art(&pkg_a.id, "lib", "a", true, Some("/t/a-1")),
+                art(&pkg_b.id, "lib", "b", false, None),
+                art(&pkg_b.id, "bin", "btool", false, Some("/t/btool")),
+                art(&pkg_b.id, "test", "it", true, Some("/t/it-1")),
+                art(&pkg_c.id, "custom-build", "build-script-build", false, None),
+                art(&pkg_c.id, "lib", "c", true, Some("/t/c-1")),
+            ],
+            runs: vec![BuildRun {
+                package_id: pkg_c.id.clone(),
+                linked_libs: vec![],
+                linked_paths: vec![],
+                out_dir: "/t/build/c/out".into(),
+                env: vec![],
+            }],
+            rustc_used: None,
+        };
+
+        // `a#lib` gets ONLY its own test harness (not `b`, not `c`, not `c`'s build run).
+        let (a_arts, a_runs) =
+            slice_unit_artifacts(&pkg_a, &UnitKind::Lib, &batch, false, Some(&ga), &lock).unwrap();
+        assert_eq!(a_arts.len(), 1);
+        assert_eq!(
+            a_arts[0].executable.as_deref(),
+            Some(Utf8Path::new("/t/a-1"))
+        );
+        assert!(a_runs.is_empty());
+
+        // `b#test:it` gets `a`'s non-test lib, `b`'s non-test lib, `btool` bin, and `it` harness; not `c`.
+        let (b_arts, b_runs) = slice_unit_artifacts(
+            &pkg_b,
+            &UnitKind::Test("it".into()),
+            &batch,
+            false,
+            Some(&gb),
+            &lock,
+        )
+        .unwrap();
+        let names: Vec<(&str, bool)> = b_arts
+            .iter()
+            .map(|a| (a.target_name.as_str(), a.test_profile))
+            .collect();
+        assert_eq!(
+            names,
+            vec![("a", false), ("b", false), ("btool", false), ("it", true)]
+        );
+        assert!(b_runs.is_empty());
+
+        // Missing target (e.g., bench not built by `cargo test --no-run`) -> None (fallback).
+        assert!(
+            slice_unit_artifacts(
+                &pkg_b,
+                &UnitKind::Bench("speed".into()),
+                &batch,
+                false,
+                Some(&gb),
+                &lock,
+            )
+            .is_none()
+        );
+        // Doctests never reuse warm-up artifacts.
+        assert!(
+            slice_unit_artifacts(&pkg_a, &UnitKind::Doc, &batch, false, Some(&ga), &lock).is_none()
+        );
+
+        // Missing required bin for integration test -> None (fallback).
+        let batch_no_bin = WarmedBatch {
+            arts: batch
+                .arts
+                .iter()
+                .filter(|a| a.target_name != "btool")
+                .cloned()
+                .collect(),
+            runs: vec![],
+            rustc_used: None,
+        };
+        assert!(
+            slice_unit_artifacts(
+                &pkg_b,
+                &UnitKind::Test("it".into()),
+                &batch_no_bin,
+                false,
+                Some(&gb),
+                &lock,
+            )
+            .is_none()
+        );
+    }
+
+    /// Write an executable shell script from a child process so this
+    /// multi-threaded test binary never holds a write fd on the script's inode
+    /// across a sibling thread's `fork()` (which otherwise races with `execve`
+    /// and triggers `ETXTBSY` / "Text file busy" on Linux).
+    #[cfg(unix)]
+    fn write_executable_script(path: &Utf8Path, body: &str) {
+        let st = Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#,
+                "_",
+                path.as_str(),
+                body,
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success(), "failed to create test script {path}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_package_workspace_warms_once_reuses_artifacts_and_isolates_depinfo() {
+        if Command::new("cargo").arg("--version").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join("a/src")).unwrap();
+        std::fs::create_dir_all(ws.join("b/src")).unwrap();
+        std::fs::create_dir_all(ws.join("c/src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\", \"c\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ndoctest = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/src/lib.rs"),
+            "pub fn one() -> u32 { 1 }\n#[test] fn t_a() { assert_eq!(one(), 1); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("b/Cargo.toml"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ndoctest = false\n[dependencies]\na = { path = \"../a\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("b/src/lib.rs"),
+            "#[test] fn t_b() { assert_eq!(a::one(), 1); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("c/Cargo.toml"),
+            "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ndoctest = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("c/src/lib.rs"),
+            "#[test] fn t_c() { assert_eq!(2 + 2, 4); }\n",
+        )
+        .unwrap();
+        let st = Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        // Wrap cargo to record every `cargo test` invocation made by the run.
+        let real_cargo = Command::new("which").arg("cargo").output().unwrap().stdout;
+        let real_cargo = String::from_utf8_lossy(&real_cargo).trim().to_owned();
+        let log = root.join("cargo.log");
+        let wrapper = root.join("cargo-wrap");
+        write_executable_script(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"test\" ]; then echo \"$*\" >> {log}; fi\nexec {real_cargo} \"$@\"\n"
+            ),
+        );
+
+        let adapter = CargoAdapter {
+            project_dir: ws.clone(),
+            cargo: wrapper.into_string().into(),
+            probe: std::sync::OnceLock::new(),
+            workspace: std::sync::OnceLock::new(),
+            warmed: std::sync::OnceLock::new(),
+        };
+        let mut env_vars: Vec<(OsString, OsString)> =
+            vec![("CARGO_NET_OFFLINE".into(), "true".into())];
+        for k in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+        ] {
+            if let Some(v) = std::env::var_os(k) {
+                env_vars.push((k.into(), v));
+            }
+        }
+        let env: ChildEnv = Some(env_vars);
+        let units = vec!["a#lib".into(), "b#lib".into(), "c#lib".into()];
+        let out = adapter.run_collect(&units, &env).unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.files.len(), 3);
+        for o in &out.files {
+            assert!(o.taints.is_empty(), "{}: {:?}", o.test_id, o.taints);
+            assert!(
+                o.result.as_ref().unwrap().is_pass(),
+                "{}: {:?}",
+                o.test_id,
+                o.result
+            );
+        }
+
+        // Exactly ONE `cargo test` invocation for all 3 packages!
+        let invocations: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            invocations.len(),
+            1,
+            "expected 1 parallel warm-up cargo test call and 0 redundant prepare() calls, got: {invocations:?}"
+        );
+        assert!(
+            invocations[0].contains("-p a")
+                && invocations[0].contains("-p b")
+                && invocations[0].contains("-p c"),
+            "unexpected warm-up args: {}",
+            invocations[0]
+        );
+
+        // Dep-info / package inputs must stay isolated per unit (never cross-contaminated).
+        let a_mods = &out.files[0].modules;
+        let b_mods = &out.files[1].modules;
+        let c_mods = &out.files[2].modules;
+        assert!(a_mods.contains(&ws.join("a/src/lib.rs")));
+        assert!(!a_mods.contains(&ws.join("b/src/lib.rs")));
+        assert!(!a_mods.contains(&ws.join("c/src/lib.rs")));
+        assert!(b_mods.contains(&ws.join("b/src/lib.rs")));
+        assert!(b_mods.contains(&ws.join("a/src/lib.rs")));
+        assert!(!b_mods.contains(&ws.join("c/src/lib.rs")));
+        assert!(c_mods.contains(&ws.join("c/src/lib.rs")));
+        assert!(!c_mods.contains(&ws.join("a/src/lib.rs")));
+        assert!(!c_mods.contains(&ws.join("b/src/lib.rs")));
+
+        // Fallback when one package fails to compile: passing units still build
+        // and pass via per-unit fallback while the broken unit fails cleanly.
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(ws.join("c/src/lib.rs"), "pub fn broken( { }\n").unwrap();
+        let out = adapter.run_collect(&units, &env).unwrap();
+        assert_ne!(out.exit_code, Some(0));
+        assert!(out.files[0].result.as_ref().unwrap().is_pass());
+        assert!(out.files[1].result.as_ref().unwrap().is_pass());
+        assert!(!out.files[2].result.as_ref().unwrap().is_pass());
+        let fallback_calls: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            fallback_calls.len(),
+            4,
+            "1 failed batch warm-up + 3 per-unit fallbacks: {fallback_calls:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflicting_feature_packages_warm_up_separately_and_reuse_artifacts() {
+        if Command::new("cargo").arg("--version").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join("fa/src")).unwrap();
+        std::fs::create_dir_all(ws.join("fb/src")).unwrap();
+        std::fs::create_dir_all(ws.join("fc/src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"fa\", \"fb\", \"fc\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("fa/Cargo.toml"),
+            "[package]\nname = \"fa\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ndoctest = false\n[features]\nx = []\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("fa/src/lib.rs"),
+            "pub fn has_x() -> bool { cfg!(feature = \"x\") }\n#[test] fn plain() { assert!(!has_x()); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("fb/Cargo.toml"),
+            "[package]\nname = \"fb\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ndoctest = false\n[dependencies]\nfa = { path = \"../fa\", features = [\"x\"] }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("fb/src/lib.rs"),
+            "#[test] fn unified() { assert!(fa::has_x()); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("fc/Cargo.toml"),
+            "[package]\nname = \"fc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ndoctest = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("fc/src/lib.rs"),
+            "#[test] fn indep() { assert_eq!(1 + 1, 2); }\n",
+        )
+        .unwrap();
+        let st = Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&ws)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let real_cargo = Command::new("which").arg("cargo").output().unwrap().stdout;
+        let real_cargo = String::from_utf8_lossy(&real_cargo).trim().to_owned();
+        let log = root.join("cargo.log");
+        let wrapper = root.join("cargo-wrap");
+        write_executable_script(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"test\" ]; then echo \"$*\" >> {log}; fi\nexec {real_cargo} \"$@\"\n"
+            ),
+        );
+
+        let adapter = CargoAdapter {
+            project_dir: ws.clone(),
+            cargo: wrapper.into_string().into(),
+            probe: std::sync::OnceLock::new(),
+            workspace: std::sync::OnceLock::new(),
+            warmed: std::sync::OnceLock::new(),
+        };
+        let mut env_vars: Vec<(OsString, OsString)> =
+            vec![("CARGO_NET_OFFLINE".into(), "true".into())];
+        for k in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+        ] {
+            if let Some(v) = std::env::var_os(k) {
+                env_vars.push((k.into(), v));
+            }
+        }
+        let env: ChildEnv = Some(env_vars);
+        let units = vec!["fa#lib".into(), "fb#lib".into(), "fc#lib".into()];
+        let out = adapter.run_collect(&units, &env).unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        for o in &out.files {
+            assert!(o.taints.is_empty(), "{}: {:?}", o.test_id, o.taints);
+            assert!(
+                o.result.as_ref().unwrap().is_pass(),
+                "{}: {:?}",
+                o.test_id,
+                o.result
+            );
+        }
+
+        // Group 1: `-p fa -p fc` (compatible); Group 2: `--manifest-path fb/Cargo.toml` (conflicting `fa/x`).
+        // Zero redundant per-unit prepare() calls!
+        let invocations: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            invocations.len(),
+            2,
+            "expected 2 warm-up groups ([fa, fc] and [fb]) and 0 redundant prepare() calls: {invocations:?}"
+        );
+        assert!(
+            invocations[0].contains("-p fa") && invocations[0].contains("-p fc"),
+            "first group should batch compatible fa + fc: {}",
+            invocations[0]
+        );
+        assert!(
+            invocations[1].contains("--manifest-path fb/Cargo.toml"),
+            "second group should warm conflicting fb alone: {}",
+            invocations[1]
+        );
     }
 }
