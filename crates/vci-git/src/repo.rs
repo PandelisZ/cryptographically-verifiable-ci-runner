@@ -22,7 +22,12 @@ type BatchObject = (String, Vec<u8>);
 
 /// A git repository, identified by its root directory (the work tree root, or
 /// the git directory for a bare repository).
-#[derive(Debug, Clone)]
+///
+/// A plan asks for HEAD's tree and the base commit's tree several times
+/// after the last probe. Those reads do not change while this `Repo` is
+/// used, so each is asked of git once. A caller that moves HEAD opens the
+/// repository again.
+#[derive(Debug)]
 pub struct Repo {
     root: Utf8PathBuf,
     /// The git directory, asked of git once ([`Repo::git_dir`]: storing an
@@ -34,6 +39,28 @@ pub struct Repo {
     linked_common: std::sync::OnceLock<Option<Utf8PathBuf>>,
     /// Whether the repository is bare, known when discovery learned it.
     bare: std::sync::OnceLock<bool>,
+    /// HEAD's tree, asked of git once ([`Repo::head_tree`]).
+    head_tree: std::sync::OnceLock<String>,
+    /// Trees of commits already resolved ([`Repo::tree_of`]).
+    commit_trees: std::sync::Mutex<BTreeMap<String, String>>,
+}
+
+impl Clone for Repo {
+    fn clone(&self) -> Self {
+        let trees = self
+            .commit_trees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Repo {
+            root: self.root.clone(),
+            git_dir: self.git_dir.clone(),
+            linked_common: self.linked_common.clone(),
+            bare: self.bare.clone(),
+            head_tree: self.head_tree.clone(),
+            commit_trees: std::sync::Mutex::new(trees),
+        }
+    }
 }
 
 /// How many of `oids` the object database at `root` holds, asked without
@@ -109,6 +136,8 @@ impl Repo {
             git_dir: std::sync::OnceLock::new(),
             linked_common: std::sync::OnceLock::new(),
             bare: std::sync::OnceLock::from(bare),
+            head_tree: std::sync::OnceLock::new(),
+            commit_trees: std::sync::Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -163,6 +192,8 @@ impl Repo {
             git_dir: std::sync::OnceLock::new(),
             linked_common: std::sync::OnceLock::from(linked),
             bare: std::sync::OnceLock::from(bare),
+            head_tree: std::sync::OnceLock::new(),
+            commit_trees: std::sync::Mutex::new(BTreeMap::new()),
         };
         let _ = repo.git_dir.set(Utf8PathBuf::from(abs_dir));
         Some(repo)
@@ -269,21 +300,42 @@ impl Repo {
 
     /// The tree HEAD's commit points at.
     pub fn head_tree(&self) -> Result<String, GitError> {
+        if let Some(tree) = self.head_tree.get() {
+            return Ok(tree.clone());
+        }
         let out = self
             .git()
             .args(["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])
             .run()?;
-        parse_oid(&out)
+        let tree = parse_oid(&out)?;
+        let _ = self.head_tree.set(tree.clone());
+        Ok(tree)
     }
 
     /// The tree of commit `rev`.
     pub fn tree_of(&self, rev: &str) -> Result<String, GitError> {
+        // A full commit id names one tree. Other revisions are resolved
+        // every time: the name can move.
+        let cacheable = rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit());
+        if cacheable {
+            let trees = self.commit_trees.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tree) = trees.get(rev) {
+                return Ok(tree.clone());
+            }
+        }
         let out = self
             .git()
             .args(["rev-parse", "--verify", "--quiet"])
             .arg(format!("{rev}^{{tree}}"))
             .run()?;
-        parse_oid(&out)
+        let tree = parse_oid(&out)?;
+        if cacheable {
+            self.commit_trees
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(rev.to_owned(), tree.clone());
+        }
+        Ok(tree)
     }
 
     /// The trees at the tips of every branch, remote-tracking branch and

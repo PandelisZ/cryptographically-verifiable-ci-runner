@@ -134,6 +134,103 @@ use crate::cmd::{IDENTITY, command_error};
 use crate::repo::{Repo, is_oid, parse_oid};
 use crate::validate;
 
+/// Namespace and remote lists a plan reads again after prefetch.
+///
+/// A cached value is used only while the git config files that produced it
+/// still have the same bytes. `git remote add`, `git config`, and any other
+/// writer outside this process therefore cannot leave a stale remote or
+/// namespace behind. When those files cannot be read, the cache is not used.
+struct MetaCache {
+    namespaces: std::sync::Mutex<BTreeMap<Utf8PathBuf, CachedNamespace>>,
+    remotes: std::sync::Mutex<BTreeMap<Utf8PathBuf, CachedRemotes>>,
+}
+
+struct CachedNamespace {
+    stamp: Vec<u8>,
+    value: String,
+}
+
+struct CachedRemotes {
+    stamp: Vec<u8>,
+    value: Vec<(String, String, bool, bool)>,
+}
+
+fn meta_cache() -> &'static MetaCache {
+    static CACHE: std::sync::OnceLock<MetaCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| MetaCache {
+        namespaces: std::sync::Mutex::new(BTreeMap::new()),
+        remotes: std::sync::Mutex::new(BTreeMap::new()),
+    })
+}
+
+/// Bytes of the config files `git config` reads for this repository.
+/// `None` when a file exists and cannot be read, or the git directory is
+/// unknown: the caller then asks git instead of trusting a cache.
+fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
+    let git_dir = repo.git_dir().ok()?;
+    let common = repo.common_git_dir().ok()?;
+    let mut paths = vec![common.join("config")];
+    if git_dir != common {
+        paths.push(git_dir.join("config"));
+    }
+    paths.push(git_dir.join("config.worktree"));
+    if let Some(system) = std::env::var_os("GIT_CONFIG_SYSTEM") {
+        paths.push(Utf8PathBuf::from(system.to_string_lossy().as_ref()));
+    }
+    paths.push(Utf8PathBuf::from("/etc/gitconfig"));
+    if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        paths.push(Utf8PathBuf::from(global.to_string_lossy().as_ref()));
+    } else {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = Utf8PathBuf::from(home.to_string_lossy().as_ref());
+            paths.push(home.join(".gitconfig"));
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            paths.push(Utf8PathBuf::from(xdg.to_string_lossy().as_ref()).join("git/config"));
+        } else if let Some(home) = std::env::var_os("HOME") {
+            paths.push(
+                Utf8PathBuf::from(home.to_string_lossy().as_ref()).join(".config/git/config"),
+            );
+        }
+    }
+    let mut stamp = Vec::new();
+    for path in paths {
+        stamp.extend_from_slice(path.as_str().as_bytes());
+        stamp.push(0);
+        match std::fs::read(path.as_std_path()) {
+            Ok(bytes) => {
+                // An include can point at a file this stamp does not read.
+                if config_has_include(&bytes) {
+                    return None;
+                }
+                stamp.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                stamp.extend_from_slice(&bytes);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => stamp.push(0),
+            Err(_) => return None,
+        }
+        stamp.push(0xff);
+    }
+    // Command-line config overrides are not in those files.
+    if std::env::var_os("GIT_CONFIG_COUNT").is_some()
+        || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
+    {
+        return None;
+    }
+    Some(stamp)
+}
+
+fn config_has_include(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines().any(|line| {
+        let line = line.trim();
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("[include]")
+            || lower.starts_with("[includeif")
+            || lower.contains("include.path")
+    })
+}
+
 // The key format, the records and the exchange outcomes live in vci-store
 // (every backend shares them); re-exported here so every import path still
 // compiles.
@@ -347,8 +444,8 @@ static KEY_SNAPSHOTS: std::sync::Mutex<
 static READ_PROMISED_BLOBS: std::sync::Mutex<BTreeSet<Utf8PathBuf>> =
     std::sync::Mutex::new(BTreeSet::new());
 
-fn snapshot_lock(
-) -> std::sync::MutexGuard<'static, BTreeMap<Utf8PathBuf, (String, std::sync::Arc<KeySnapshot>)>> {
+fn snapshot_lock()
+-> std::sync::MutexGuard<'static, BTreeMap<Utf8PathBuf, (String, std::sync::Arc<KeySnapshot>)>> {
     KEY_SNAPSHOTS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -1754,11 +1851,7 @@ impl Reader {
                 found = Some(if promised {
                     match reads_promised_blobs(&self.root)
                         .then(|| {
-                            snapshot_blob(
-                                &self.root,
-                                &Target::project(),
-                                &object_key(kind, id),
-                            )
+                            snapshot_blob(&self.root, &Target::project(), &object_key(kind, id))
                         })
                         .flatten()
                     {
@@ -3635,9 +3728,7 @@ impl<'a> AttestStore<'a> {
             ));
         };
         let ids: Vec<String> = oids.iter().map(|o| (*o).clone()).collect();
-        let pack = pending
-            .fetch_pack(&ids)
-            .map_err(GitError::Meta)?;
+        let pack = pending.fetch_pack(&ids).map_err(GitError::Meta)?;
         self.ensure_no_lazy_fetch_remote()?;
         let _ = remote;
         self.repo
@@ -3766,9 +3857,7 @@ impl<'a> AttestStore<'a> {
                 .map(|e| e.to_string());
             fetched_err
         };
-        let fetched = self
-            .oids_in_new_packs(&all, &packs_before)
-            .unwrap_or(0);
+        let fetched = self.oids_in_new_packs(&all, &packs_before).unwrap_or(0);
         if !list.is_empty() {
             self.consolidate_packs();
         }
@@ -6281,10 +6370,39 @@ impl<'a> AttestStore<'a> {
 
     /// The metadata namespace (`meta.namespace`, default `meta`).
     fn namespace(&self) -> Result<String, GitError> {
-        Ok(self
+        let root = self.repo.root().to_owned();
+        let stamp = config_stamp(&self.repo);
+        if let Some(stamp) = stamp.as_ref()
+            && let Some(cached) = meta_cache()
+                .namespaces
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&root)
+            && cached.stamp == *stamp
+        {
+            return Ok(cached.value.clone());
+        }
+        let ns = self
             .config_get("meta.namespace")?
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "meta".to_owned()))
+            .unwrap_or_else(|| "meta".to_owned());
+        // Cache only when config stayed the same across the git read.
+        if let Some(before) = stamp
+            && config_stamp(&self.repo).as_ref() == Some(&before)
+        {
+            meta_cache()
+                .namespaces
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    root,
+                    CachedNamespace {
+                        stamp: before,
+                        value: ns.clone(),
+                    },
+                );
+        }
+        Ok(ns)
     }
 
     fn config_get(&self, key: &str) -> Result<Option<String>, GitError> {
@@ -6302,11 +6420,58 @@ impl<'a> AttestStore<'a> {
 
     fn config_set(&self, key: &str, value: &str) -> Result<(), GitError> {
         self.repo.git().args(["config", key, value]).run()?;
+        // The stamp check also drops a stale entry. Clearing here covers a
+        // write whose config files this process cannot fingerprint.
+        let root = self.repo.root();
+        let cache = meta_cache();
+        cache
+            .namespaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(root);
+        cache
+            .remotes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(root);
         Ok(())
     }
 
     /// `(name, url, meta, side)` for every configured remote.
     fn remotes(&self) -> Result<Vec<(String, String, bool, bool)>, GitError> {
+        let root = self.repo.root().to_owned();
+        let stamp = config_stamp(&self.repo);
+        if let Some(stamp) = stamp.as_ref()
+            && let Some(cached) = meta_cache()
+                .remotes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&root)
+            && cached.stamp == *stamp
+        {
+            return Ok(cached.value.clone());
+        }
+        let remotes = self.remotes_uncached()?;
+        // Cache only when config stayed the same across the git read.
+        if let Some(before) = stamp
+            && config_stamp(&self.repo).as_ref() == Some(&before)
+        {
+            meta_cache()
+                .remotes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    root,
+                    CachedRemotes {
+                        stamp: before,
+                        value: remotes.clone(),
+                    },
+                );
+        }
+        Ok(remotes)
+    }
+
+    fn remotes_uncached(&self) -> Result<Vec<(String, String, bool, bool)>, GitError> {
         let (describe, out) = self
             .repo
             .git()
@@ -6592,13 +6757,7 @@ impl<'a> AttestStore<'a> {
     /// target it cannot serialize fails every later serialization).
     /// The keys `commit`'s tree holds, from its paths (see [`KeySnapshot`]).
     fn snapshot_keys(&self, commit: &str) -> Result<KeySnapshot, GitError> {
-        let tree = self
-            .repo
-            .git()
-            .args(["rev-parse", "--verify"])
-            .arg(format!("{commit}^{{tree}}"))
-            .run()?;
-        let tree = parse_oid(&tree)?;
+        let tree = self.repo.tree_of(commit)?;
         // The listing of the tree listed last time, brought up to date by
         // the difference between the two (2.7.31: `ls-tree -r` of vex's
         // 50,000 entries took about a second on every fetch; the entries
