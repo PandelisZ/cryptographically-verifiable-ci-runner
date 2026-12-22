@@ -20,6 +20,7 @@ mod cmd;
 mod fetch_blob;
 pub mod gc;
 pub mod meta;
+mod pack_idx;
 mod repo;
 mod store;
 mod validate;

@@ -5893,7 +5893,21 @@ impl<'a> AttestStore<'a> {
     ) -> Result<usize, GitError> {
         let after = self.pack_idx_paths()?;
         let mut found = BTreeSet::new();
+        let hash_len = oids.iter().next().map(|o| o.len() / 2).unwrap_or(20);
+        let one_hash = oids.iter().all(|o| o.len() == hash_len * 2);
         for idx in after.difference(before) {
+            // The index already names every object this pack holds.
+            // `git verify-pack -v` walks the pack as well, about 8 ms per
+            // listing of the prefetch pack. An index this reader cannot
+            // parse still goes through git.
+            if one_hash && let Some(listed) = crate::pack_idx::oids(idx, hash_len) {
+                for oid in listed {
+                    if oids.contains(&oid) {
+                        found.insert(oid);
+                    }
+                }
+                continue;
+            }
             let listed = self
                 .repo
                 .git()
