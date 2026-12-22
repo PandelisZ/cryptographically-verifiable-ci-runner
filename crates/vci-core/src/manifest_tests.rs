@@ -1178,6 +1178,345 @@ fn case_collision_error_names_both_paths() {
     }
 }
 
+#[test]
+fn case_prefix_index_trie_edge_cases() {
+    // Leaf promoted to directory ("a/b" then "a/b/c") must not leak into root.
+    let base = manifest_of(&["a/b", "a/b/c", "x/y"]);
+    let idx = base.case_prefix_index();
+    assert!(!manifest_of(&["C", "a/b/d"]).prefixes_collide_with(0, &idx));
+    assert!(manifest_of(&["a/b/C"]).prefixes_collide_with(0, &idx));
+    assert!(manifest_of(&["a/B/d"]).prefixes_collide_with(0, &idx));
+    // Unsorted entries and Unicode special casing (Greek final sigma, sharp-s).
+    let uni = manifest_of(&[
+        "z/a",
+        "\u{039f}\u{0394}\u{03a5}\u{03a3}\u{03a3}\u{0395}\u{03a5}\u{03a3}/f",
+        "dir/stra\u{df}e/x",
+    ]);
+    let uidx = uni.case_prefix_index();
+    assert!(
+        manifest_of(&["\u{03bf}\u{03b4}\u{03c5}\u{03c3}\u{03c3}\u{03b5}\u{03c5}\u{03c2}/g"])
+            .prefixes_collide_with(0, &uidx)
+    );
+    assert!(manifest_of(&["dir/STRASSE/y"]).prefixes_collide_with(0, &uidx));
+    assert!(!manifest_of(&["dir/other/y"]).prefixes_collide_with(0, &uidx));
+    // Ambiguous harmless-absent spellings in base force fallback on matching prefix.
+    let mut amb = manifest_of(&["public/ACME/a", "public/acme/b"]);
+    for e in &mut amb.entries {
+        e.kind = EntryKind::Absent;
+    }
+    assert!(amb.check_case_collisions().is_ok());
+    let aidx = amb.case_prefix_index();
+    assert!(manifest_of(&["public/acme/c"]).prefixes_collide_with(0, &aidx));
+    // Leaf promoted to directory in check_case_collisions must not collide with root.
+    assert!(
+        manifest_of(&["a/b", "a/b/c", "C"])
+            .check_case_collisions()
+            .is_ok()
+    );
+    assert!(
+        manifest_of(&["a/b", "a/b/c", "a/b/C"])
+            .check_case_collisions()
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_cache_absent_ancestor_pruning_preserves_symlinks_and_files() {
+    let r = Repo::new();
+    r.write("real/nested/file.txt", "hello");
+    r.write("plain.txt", "not a dir");
+    std::os::unix::fs::symlink("real", r.root.join("link_dir")).unwrap();
+    std::os::unix::fs::symlink("does_not_exist", r.root.join("broken_link")).unwrap();
+
+    let cache = CheckoutCache::new(&r.root);
+    let shape_entries = vec![
+        ShapeEntry {
+            path: rp("missing/a/b/c.rb"),
+            kind: EntryKind::Absent,
+            exec: false,
+        },
+        ShapeEntry {
+            path: rp("missing/a/b/d.rb"),
+            kind: EntryKind::Absent,
+            exec: false,
+        },
+        ShapeEntry {
+            path: rp("link_dir/nested/file.txt"),
+            kind: EntryKind::File,
+            exec: false,
+        },
+        ShapeEntry {
+            path: rp("broken_link/child.rb"),
+            kind: EntryKind::Absent,
+            exec: false,
+        },
+        ShapeEntry {
+            path: rp("plain.txt/child.rb"),
+            kind: EntryKind::Absent,
+            exec: false,
+        },
+    ];
+    let seen = ShapeObservations::new(shape_entries.len());
+    let idx: Vec<usize> = (0..shape_entries.len()).collect();
+    let got = seen.observe(&shape_entries, &idx, &cache, &[]).unwrap();
+    assert_eq!(got[0].kind, EntryKind::Absent);
+    assert_eq!(got[1].kind, EntryKind::Absent);
+    assert_eq!(got[2].kind, EntryKind::File);
+    assert_eq!(got[2].size, 5);
+    assert_eq!(got[3].kind, EntryKind::Absent);
+    assert_eq!(got[4].kind, EntryKind::Absent);
+}
+
+#[test]
+fn observe_group_preserves_exclusions_and_file_to_dir_replacement() {
+    let r = Repo::new();
+    r.write("a.txt", "alpha");
+    // "was_file" is attested as File in the shape, but replaced by a directory
+    // on disk containing an excluded child: observe_group must leave it unset
+    // so observe() hashes its DirListing with the caller's exact exclusions.
+    r.write("was_file/keep.txt", "k");
+    r.write("was_file/ignored.tmp", "ign");
+    r.write("listed/one.txt", "1");
+    r.write("listed/skip.tmp", "s");
+
+    let entries = vec![
+        ShapeEntry {
+            path: rp("a.txt"),
+            kind: EntryKind::File,
+            exec: false,
+        },
+        ShapeEntry {
+            path: rp("missing/sub/x.rb"),
+            kind: EntryKind::Absent,
+            exec: false,
+        },
+        ShapeEntry {
+            path: rp("was_file"),
+            kind: EntryKind::File,
+            exec: false,
+        },
+        ShapeEntry {
+            path: rp("listed"),
+            kind: EntryKind::DirListing,
+            exec: false,
+        },
+    ];
+    let group = vec![0, 1, 2, 3];
+    let cache = CheckoutCache::new(&r.root);
+    let seen = ShapeObservations::new_with_groups(entries.len(), 1);
+    seen.observe_group(&entries, 0, &group, &cache);
+
+    let extra_a = [rp("was_file/ignored.tmp"), rp("listed/skip.tmp")];
+    let extra_b: [RepoPath; 0] = [];
+    let obs_a = seen.observe(&entries, &group, &cache, &extra_a).unwrap();
+    let obs_b = seen.observe(&entries, &group, &cache, &extra_b).unwrap();
+
+    // Fresh un-grouped observation must match byte-for-byte for both exclusion sets.
+    let plain_seen_a = ShapeObservations::new(entries.len());
+    let plain_a = plain_seen_a
+        .observe(&entries, &group, &cache, &extra_a)
+        .unwrap();
+    let plain_seen_b = ShapeObservations::new(entries.len());
+    let plain_b = plain_seen_b
+        .observe(&entries, &group, &cache, &extra_b)
+        .unwrap();
+    for i in 0..entries.len() {
+        assert_eq!(*obs_a[i], *plain_a[i], "mismatch with exclusions at {i}");
+        assert_eq!(*obs_b[i], *plain_b[i], "mismatch without exclusions at {i}");
+    }
+    assert_ne!(obs_a[2].hash, obs_b[2].hash);
+    assert_ne!(obs_a[3].hash, obs_b[3].hash);
+
+    // Zero-clone shape-entry case helpers match InputManifest methods.
+    let refs: Vec<&ShapeEntry> = entries.iter().collect();
+    let (idx, col) = InputManifest::case_prefix_index_and_collisions_of(&refs);
+    assert!(col.is_ok());
+    assert!(manifest_of(&["A.TXT"]).prefixes_collide_with(0, &idx));
+    assert!(!manifest_of(&["other.txt"]).prefixes_collide_with(0, &idx));
+
+    // Real file collision is detected via the single-pass helper.
+    let colliding = [
+        ShapeEntry {
+            path: rp("Dir/a.rb"),
+            kind: EntryKind::File,
+            exec: false,
+        },
+        ShapeEntry {
+            path: rp("dir/b.rb"),
+            kind: EntryKind::File,
+            exec: false,
+        },
+    ];
+    let col_refs: Vec<&ShapeEntry> = colliding.iter().collect();
+    let (_, col_err) = InputManifest::case_prefix_index_and_collisions_of(&col_refs);
+    assert!(matches!(
+        col_err,
+        Err(ManifestError::CaseCollision { ref a, ref b }) if a == "Dir" && b == "dir"
+    ));
+
+    // Harmless all-absent collision still succeeds via fallback.
+    let absent_pair = [
+        ShapeEntry {
+            path: rp("public/ACME"),
+            kind: EntryKind::Absent,
+            exec: false,
+        },
+        ShapeEntry {
+            path: rp("public/acme"),
+            kind: EntryKind::Absent,
+            exec: false,
+        },
+    ];
+    let abs_refs: Vec<&ShapeEntry> = absent_pair.iter().collect();
+    let (abs_idx, abs_ok) = InputManifest::case_prefix_index_and_collisions_of(&abs_refs);
+    assert!(abs_ok.is_ok());
+    assert!(manifest_of(&["public/Acme"]).prefixes_collide_with(0, &abs_idx));
+
+    // Unicode folding (German ß/SS and Greek final sigma ς/σ/Σ) and leaf-to-dir
+    // promotion through the single-pass helper.
+    let unicode_col = [
+        ShapeEntry {
+            path: rp("dir/straße/a.rb"),
+            kind: EntryKind::File,
+            exec: false,
+        },
+        ShapeEntry {
+            path: rp("dir/STRASSE/b.rb"),
+            kind: EntryKind::File,
+            exec: false,
+        },
+    ];
+    let u_refs: Vec<&ShapeEntry> = unicode_col.iter().collect();
+    let (_, u_err) = InputManifest::case_prefix_index_and_collisions_of(&u_refs);
+    assert!(matches!(u_err, Err(ManifestError::CaseCollision { .. })));
+
+    let greek_col = [
+        ShapeEntry {
+            path: rp("αος/a.rb"),
+            kind: EntryKind::File,
+            exec: false,
+        },
+        ShapeEntry {
+            path: rp("ΑΟΣ/b.rb"),
+            kind: EntryKind::File,
+            exec: false,
+        },
+    ];
+    let g_refs: Vec<&ShapeEntry> = greek_col.iter().collect();
+    let (_, g_err) = InputManifest::case_prefix_index_and_collisions_of(&g_refs);
+    assert!(matches!(g_err, Err(ManifestError::CaseCollision { .. })));
+
+    let leaf_promote = [
+        ShapeEntry {
+            path: rp("a/b"),
+            kind: EntryKind::File,
+            exec: false,
+        },
+        ShapeEntry {
+            path: rp("a/B/c"),
+            kind: EntryKind::File,
+            exec: false,
+        },
+    ];
+    let lp_refs: Vec<&ShapeEntry> = leaf_promote.iter().collect();
+    let (_, lp_err) = InputManifest::case_prefix_index_and_collisions_of(&lp_refs);
+    assert!(matches!(lp_err, Err(ManifestError::CaseCollision { .. })));
+}
+
+#[test]
+fn observe_group_deadlock_free_under_varied_rayon_pools() {
+    let r = Repo::new();
+    let mut entries = Vec::new();
+    for i in 0..80 {
+        let p = format!("g0/f{i}.txt");
+        if i % 4 == 0 {
+            r.write(&p, &format!("body-{i}"));
+            entries.push(ShapeEntry {
+                path: rp(&p),
+                kind: EntryKind::File,
+                exec: false,
+            });
+        } else {
+            entries.push(ShapeEntry {
+                path: rp(&p),
+                kind: EntryKind::Absent,
+                exec: false,
+            });
+        }
+    }
+    for i in 0..40 {
+        let p = format!("g1/x{i}.txt");
+        if i % 3 == 0 {
+            r.write(&p, &format!("g1-{i}"));
+            entries.push(ShapeEntry {
+                path: rp(&p),
+                kind: EntryKind::File,
+                exec: false,
+            });
+        } else {
+            entries.push(ShapeEntry {
+                path: rp(&p),
+                kind: EntryKind::Absent,
+                exec: false,
+            });
+        }
+    }
+    let g0: Vec<usize> = (0..80).collect();
+    let g1: Vec<usize> = (80..120).collect();
+
+    for threads in [1usize, 2, 8] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let cache = CheckoutCache::new(&r.root);
+        let seen = ShapeObservations::new_with_groups(entries.len(), 2);
+        let expected_g0: Vec<InputEntry> = {
+            let s = ShapeObservations::new(entries.len());
+            s.observe(&entries, &g0, &cache, &[])
+                .unwrap()
+                .into_iter()
+                .map(|e| (*e).clone())
+                .collect()
+        };
+        let expected_g1: Vec<InputEntry> = {
+            let s = ShapeObservations::new(entries.len());
+            s.observe(&entries, &g1, &cache, &[])
+                .unwrap()
+                .into_iter()
+                .map(|e| (*e).clone())
+                .collect()
+        };
+        pool.install(|| {
+            rayon::scope(|s| {
+                for w in 0..(threads * 2) {
+                    let entries = &entries;
+                    let cache = &cache;
+                    let seen = &seen;
+                    let g0 = &g0;
+                    let g1 = &g1;
+                    let expected_g0 = &expected_g0;
+                    let expected_g1 = &expected_g1;
+                    s.spawn(move |_| {
+                        let (gi, group, exp) = if w % 2 == 0 {
+                            (0, g0, expected_g0)
+                        } else {
+                            (1, g1, expected_g1)
+                        };
+                        seen.observe_group(entries, gi, group, cache);
+                        let got = seen.observe(entries, group, cache, &[]).unwrap();
+                        assert_eq!(got.len(), exp.len());
+                        for (a, b) in got.iter().zip(exp.iter()) {
+                            assert_eq!(**a, *b);
+                        }
+                    });
+                }
+            });
+        });
+    }
+}
+
 /// `realpath()` walking a directory observes only that it is a real
 /// directory: its contents are not inputs, but replacing it with a symlink
 /// (which changes what `realpath()` returns) is a mismatch.

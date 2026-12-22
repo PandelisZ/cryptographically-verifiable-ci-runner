@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use rayon::prelude::*;
@@ -622,9 +622,18 @@ pub struct CheckoutCache {
     root: Utf8PathBuf,
     hasher: std::hash::RandomState,
     shards: Vec<Mutex<HashMap<RepoPath, Arc<Slot>>>>,
+    dir_shards: Vec<RwLock<HashMap<String, DirState>>>,
+    absent: Arc<Node>,
 }
 
 const CACHE_SHARDS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirState {
+    Dir,
+    Absent,
+    NonDir,
+}
 
 /// A path's observation, made once (`None` until then, or after a failure).
 #[derive(Default)]
@@ -671,12 +680,87 @@ impl CheckoutCache {
             root: repo_root.to_owned(),
             hasher: std::hash::RandomState::new(),
             shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
+            dir_shards: (0..CACHE_SHARDS).map(|_| RwLock::default()).collect(),
+            absent: Arc::new(Node::Absent),
         }
     }
 
     /// The repository root the cache observes.
     pub fn root(&self) -> &Utf8Path {
         &self.root
+    }
+
+    fn dir_state_cached(&self, dir: &str) -> Option<DirState> {
+        use std::hash::BuildHasher as _;
+        let shard = &self.dir_shards[self.hasher.hash_one(dir) as usize % CACHE_SHARDS];
+        shard
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(dir)
+            .copied()
+    }
+
+    fn set_dir_state(&self, dir: &str, state: DirState) {
+        use std::hash::BuildHasher as _;
+        let shard = &self.dir_shards[self.hasher.hash_one(dir) as usize % CACHE_SHARDS];
+        shard
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(dir.to_owned(), state);
+    }
+
+    /// True when an ancestor directory of `path` is confirmed absent under real
+    /// directories (never crossing symlinks or non-absent I/O errors), so
+    /// `lstat(root / path)` is guaranteed to fail with `NotFound`/`NotADirectory`.
+    fn has_absent_ancestor(&self, path: &RepoPath) -> bool {
+        let s = path.as_str();
+        let Some(last_slash) = s.rfind('/') else {
+            return false;
+        };
+        let parent = &s[..last_slash];
+        match self.dir_state_cached(parent) {
+            Some(DirState::Absent) => return true,
+            Some(DirState::Dir | DirState::NonDir) => return false,
+            None => {}
+        }
+        let mut end = 0;
+        loop {
+            end = match parent[end..].find('/') {
+                Some(i) => end + i,
+                None => parent.len(),
+            };
+            let anc = &parent[..end];
+            match self.dir_state_cached(anc) {
+                Some(DirState::Dir) => {}
+                Some(DirState::Absent) => {
+                    self.set_dir_state(parent, DirState::Absent);
+                    return true;
+                }
+                Some(DirState::NonDir) => return false,
+                None => match fs::symlink_metadata(self.root.join(anc)) {
+                    Ok(md) if md.file_type().is_dir() => {
+                        self.set_dir_state(anc, DirState::Dir);
+                    }
+                    Ok(_) => {
+                        self.set_dir_state(anc, DirState::NonDir);
+                        return false;
+                    }
+                    Err(e) if is_absent_error(&e) => {
+                        self.set_dir_state(anc, DirState::Absent);
+                        if anc != parent {
+                            self.set_dir_state(parent, DirState::Absent);
+                        }
+                        return true;
+                    }
+                    Err(_) => return false,
+                },
+            }
+            if end == parent.len() {
+                break;
+            }
+            end += 1;
+        }
+        false
     }
 
     /// The names of `dir`'s children now, unsorted; empty when `dir` is not
@@ -695,6 +779,9 @@ impl CheckoutCache {
     }
 
     fn node(&self, path: &RepoPath) -> Result<Arc<Node>, ManifestError> {
+        if self.has_absent_ancestor(path) {
+            return Ok(self.absent.clone());
+        }
         use std::hash::BuildHasher as _;
         let shard = &self.shards[self.hasher.hash_one(path) as usize % CACHE_SHARDS];
         let slot = {
@@ -809,6 +896,9 @@ impl CheckoutCache {
         dir_type_only: bool,
         skip: Option<&BTreeSet<String>>,
     ) -> Result<InputEntry, ManifestError> {
+        if self.has_absent_ancestor(path) {
+            return Ok(InputEntry::absent(path.clone()));
+        }
         let node = self.node(path)?;
         let (kind, exec, size, hash) = match &*node {
             Node::Absent => return Ok(InputEntry::absent(path.clone())),
@@ -1020,10 +1110,10 @@ fn observe_from(
     let tctx = crate::trace::capture();
     set[from.min(set.len())..]
         .par_iter()
-        .map(|exp| {
-            let _e = tctx.enter();
-            observe_one(src, exp, &excl, &autoload_idx)
-        })
+        .map_init(
+            || tctx.enter(),
+            |_, exp| observe_one(src, exp, &excl, &autoload_idx),
+        )
         .collect()
 }
 
@@ -1078,16 +1168,65 @@ fn observe_one(
 /// every time, which nothing invalidates (the checkout does not change).
 pub struct ShapeObservations {
     seen: Vec<std::sync::OnceLock<InputEntry>>,
+    groups: Vec<std::sync::OnceLock<()>>,
     autoload: Mutex<HashMap<Vec<usize>, Arc<AutoloadIndex>>>,
 }
 
 impl ShapeObservations {
     /// For a shape of `len` entries.
     pub fn new(len: usize) -> Self {
+        Self::new_with_groups(len, 0)
+    }
+
+    /// For a shape of `len` entries and `groups` shared entry groups.
+    pub fn new_with_groups(len: usize, groups: usize) -> Self {
         ShapeObservations {
             seen: (0..len).map(|_| std::sync::OnceLock::new()).collect(),
+            groups: (0..groups).map(|_| std::sync::OnceLock::new()).collect(),
             autoload: Mutex::default(),
         }
+    }
+
+    /// Observe the set-independent entries of group `group_idx` once across
+    /// every unit sharing this shape, populating `self.seen` before per-unit
+    /// [`Self::observe`] runs. Entries whose observation depends on per-unit
+    /// exclusions or autoload directories (`DirListing`, `AutoloadMiss`), or
+    /// that fail to observe, are left unset so [`Self::observe`] handles them
+    /// with the caller's exact exclusions and error propagation.
+    pub fn observe_group(
+        &self,
+        entries: &[ShapeEntry],
+        group_idx: usize,
+        group: &[usize],
+        cache: &CheckoutCache,
+    ) {
+        let Some(gate) = self.groups.get(group_idx) else {
+            return;
+        };
+        gate.get_or_init(|| {
+            let src = Source::Cache(cache);
+            let empty_excl = Exclusions::new();
+            let empty_autoload = AutoloadIndex::new();
+            for &i in group {
+                let Some(entry) = entries.get(i) else {
+                    continue;
+                };
+                if matches!(entry.kind, EntryKind::DirListing | EntryKind::AutoloadMiss) {
+                    continue;
+                }
+                let Some(slot) = self.seen.get(i) else {
+                    continue;
+                };
+                if slot.get().is_some() {
+                    continue;
+                }
+                if let Ok(e) = observe_one(src, entry, &empty_excl, &empty_autoload)
+                    && !matches!(e.kind, EntryKind::DirListing | EntryKind::AutoloadMiss)
+                {
+                    let _ = slot.set(e);
+                }
+            }
+        });
     }
 
     /// [`InputManifest::observe`] of the set `idx` names in `entries` (the
@@ -1147,10 +1286,10 @@ impl ShapeObservations {
             let tctx = crate::trace::capture();
             let got: Vec<InputEntry> = missing
                 .par_iter()
-                .map(|&k| {
-                    let _e = tctx.enter();
-                    observe_one(src, &entries[idx[k]], &excl, &autoload_idx)
-                })
+                .map_init(
+                    || tctx.enter(),
+                    |_, &k| observe_one(src, &entries[idx[k]], &excl, &autoload_idx),
+                )
                 .collect::<Result<_, _>>()?;
             for (&k, e) in missing.iter().zip(got) {
                 if matches!(e.kind, EntryKind::DirListing | EntryKind::AutoloadMiss) {
@@ -1847,29 +1986,39 @@ impl InputManifest {
         )
     }
 
-    /// Every directory prefix and path of this manifest, case-folded, with
-    /// the spelling seen first: what [`Self::prefixes_collide_with`] checks
-    /// another manifest's entries against.
-    pub fn case_prefix_index(&self) -> BTreeMap<String, String> {
-        let mut seen: BTreeMap<String, String> = BTreeMap::new();
-        for e in &self.entries {
-            let p = e.path.as_str();
-            let mut end = 0;
-            loop {
-                end = match p[end..].find('/') {
-                    Some(i) => end + i,
-                    None => p.len(),
-                };
-                let prefix = &p[..end];
-                seen.entry(fold(prefix))
-                    .or_insert_with(|| prefix.to_owned());
-                if end == p.len() {
-                    break;
-                }
-                end += 1;
-            }
-        }
-        seen
+    /// Every directory prefix and path of this manifest, case-folded as a
+    /// directory trie: what [`Self::prefixes_collide_with`] checks another
+    /// manifest's entries against.
+    pub fn case_prefix_index(&self) -> CasePrefixIndex {
+        case_prefix_index_from_paths(
+            self.entries.len(),
+            self.entries.iter().map(|e| e.path.as_str()),
+        )
+        .0
+    }
+
+    /// [`Self::case_prefix_index`] over a slice of [`ShapeEntry`] references
+    /// without cloning them into an [`InputManifest`].
+    pub fn case_prefix_index_of(entries: &[&ShapeEntry]) -> CasePrefixIndex {
+        case_prefix_index_from_paths(entries.len(), entries.iter().map(|e| e.path.as_str())).0
+    }
+
+    /// Build [`CasePrefixIndex`] and check case collisions for `entries` in a
+    /// single trie pass when no folded segment has two raw spellings, falling
+    /// back to [`Self::check_case_collisions_of`] (which distinguishes harmless
+    /// all-absent pairs and formats the exact error) only when a segment is
+    /// ambiguous.
+    pub fn case_prefix_index_and_collisions_of(
+        entries: &[&ShapeEntry],
+    ) -> (CasePrefixIndex, Result<(), ManifestError>) {
+        let (index, any_ambiguous) =
+            case_prefix_index_from_paths(entries.len(), entries.iter().map(|e| e.path.as_str()));
+        let collisions = if any_ambiguous {
+            Self::check_case_collisions_of(entries)
+        } else {
+            Ok(())
+        };
+        (index, collisions)
     }
 
     /// Whether the entries from index `from` on might collide under case
@@ -1878,33 +2027,94 @@ impl InputManifest {
     /// caller to [`Self::check_case_collisions`] over everything, which also
     /// knows which collisions are harmless; `false` means that check would
     /// find none the base's own check did not.
-    pub fn prefixes_collide_with(&self, from: usize, index: &BTreeMap<String, String>) -> bool {
-        let mut own: BTreeMap<String, &str> = BTreeMap::new();
-        for e in &self.entries[from.min(self.entries.len())..] {
+    pub fn prefixes_collide_with(&self, from: usize, index: &CasePrefixIndex) -> bool {
+        let slice = &self.entries[from.min(self.entries.len())..];
+        let mut own: HashMap<(u32, String), (&str, u32)> =
+            HashMap::with_capacity(slice.len() + slice.len() / 8);
+        let mut own_next_id: u32 = 1;
+        let mut prev = "";
+        let mut has_prev = false;
+        let mut stack_ends: Vec<usize> = Vec::with_capacity(16);
+        let mut stack_own: Vec<u32> = Vec::with_capacity(16);
+        let mut stack_idx: Vec<Option<u32>> = Vec::with_capacity(16);
+
+        for e in slice {
             let p = e.path.as_str();
-            let mut end = 0;
-            loop {
-                end = match p[end..].find('/') {
-                    Some(i) => end + i,
-                    None => p.len(),
-                };
-                let prefix = &p[..end];
-                let folded = fold(prefix);
-                if index.get(&folded).is_some_and(|b| b != prefix) {
-                    return true;
-                }
-                match own.get(&folded) {
-                    Some(prev) if *prev != prefix => return true,
-                    Some(_) => {}
-                    None => {
-                        own.insert(folded, prefix);
-                    }
-                }
-                if end == p.len() {
+            if has_prev && p == prev {
+                continue;
+            }
+            let mut keep = 0;
+            for (idx, &end) in stack_ends.iter().enumerate() {
+                if p.len() > end
+                    && p.as_bytes()[end] == b'/'
+                    && p.as_bytes()[..end] == prev.as_bytes()[..end]
+                {
+                    keep = idx + 1;
+                } else {
                     break;
                 }
-                end += 1;
             }
+            stack_ends.truncate(keep);
+            stack_own.truncate(keep);
+            stack_idx.truncate(keep);
+
+            let mut own_node = if keep == 0 { 0 } else { stack_own[keep - 1] };
+            let mut idx_node = if keep == 0 {
+                Some(0)
+            } else {
+                stack_idx[keep - 1]
+            };
+            let start = if keep == 0 { 0 } else { stack_ends[keep - 1] + 1 };
+            let mut offset = start;
+            for seg in p[start..].split('/') {
+                let end = offset + seg.len();
+                let is_leaf = end == p.len();
+                let fseg = fold(seg);
+                if let Some(in_node) = idx_node {
+                    match index.edges.get(&(in_node, fseg.clone())) {
+                        Some((raw, cid, amb)) => {
+                            if *amb || raw != seg {
+                                return true;
+                            }
+                            idx_node = if *cid == 0 { None } else { Some(*cid) };
+                        }
+                        None => idx_node = None,
+                    }
+                }
+                use std::collections::hash_map::Entry;
+                match own.entry((own_node, fseg)) {
+                    Entry::Occupied(mut ent) => {
+                        let (raw, cid) = ent.get_mut();
+                        if *raw != seg {
+                            return true;
+                        }
+                        if !is_leaf && *cid == 0 {
+                            *cid = own_next_id;
+                            own_next_id += 1;
+                        }
+                        own_node = *cid;
+                    }
+                    Entry::Vacant(ent) => {
+                        let cid = if is_leaf {
+                            0
+                        } else {
+                            let id = own_next_id;
+                            own_next_id += 1;
+                            id
+                        };
+                        ent.insert((seg, cid));
+                        own_node = cid;
+                    }
+                }
+                if !is_leaf {
+                    stack_ends.push(end);
+                    stack_own.push(own_node);
+                    stack_idx.push(idx_node);
+                }
+                offset = end + 1;
+            }
+            prev = p;
+            has_prev = true;
         }
         false
     }
@@ -1917,10 +2127,9 @@ impl InputManifest {
     /// same one, and should either come to exist, on any filesystem at least
     /// one of the two probes finds it and the unit runs again.
     pub fn check_case_collisions(&self) -> Result<(), ManifestError> {
-        let mut seen: BTreeMap<String, String> = BTreeMap::new();
         let mut paths: Vec<&str> = self.entries.iter().map(|e| e.path.as_str()).collect();
         paths.sort_unstable();
-        let all_absent = |prefix: &str| {
+        check_case_collisions_sorted(&paths, |prefix| {
             self.entries
                 .iter()
                 .filter(|e| {
@@ -1931,35 +2140,188 @@ impl InputManifest {
                             .is_some_and(|r| r.starts_with('/'))
                 })
                 .all(|e| e.kind == EntryKind::Absent)
-        };
-        for p in paths {
-            let mut end = 0;
-            loop {
-                end = match p[end..].find('/') {
-                    Some(i) => end + i,
-                    None => p.len(),
-                };
-                let prefix = &p[..end];
-                let folded = fold(prefix);
-                match seen.get(&folded) {
-                    Some(prev) if prev != prefix && !(all_absent(prev) && all_absent(prefix)) => {
+        })
+    }
+
+    /// [`Self::check_case_collisions`] over a slice of [`ShapeEntry`] references
+    /// without cloning them into an [`InputManifest`].
+    pub fn check_case_collisions_of(entries: &[&ShapeEntry]) -> Result<(), ManifestError> {
+        let mut paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        paths.sort_unstable();
+        check_case_collisions_sorted(&paths, |prefix| {
+            entries
+                .iter()
+                .filter(|e| {
+                    e.path.as_str() == prefix
+                        || e.path
+                            .as_str()
+                            .strip_prefix(prefix)
+                            .is_some_and(|r| r.starts_with('/'))
+                })
+                .all(|e| e.kind == EntryKind::Absent)
+        })
+    }
+}
+
+fn case_prefix_index_from_paths<'a>(
+    len_hint: usize,
+    paths: impl Iterator<Item = &'a str>,
+) -> (CasePrefixIndex, bool) {
+    let mut edges: HashMap<(u32, String), (String, u32, bool)> =
+        HashMap::with_capacity(len_hint + len_hint / 8);
+    let mut next_id: u32 = 1;
+    let mut any_ambiguous = false;
+    let mut prev = "";
+    let mut has_prev = false;
+    let mut stack_ends: Vec<usize> = Vec::with_capacity(16);
+    let mut stack_nodes: Vec<u32> = Vec::with_capacity(16);
+
+    for p in paths {
+        if has_prev && p == prev {
+            continue;
+        }
+        let mut keep = 0;
+        for (idx, &end) in stack_ends.iter().enumerate() {
+            if p.len() > end
+                && p.as_bytes()[end] == b'/'
+                && p.as_bytes()[..end] == prev.as_bytes()[..end]
+            {
+                keep = idx + 1;
+            } else {
+                break;
+            }
+        }
+        stack_ends.truncate(keep);
+        stack_nodes.truncate(keep);
+
+        let mut node = if keep == 0 { 0 } else { stack_nodes[keep - 1] };
+        let start = if keep == 0 { 0 } else { stack_ends[keep - 1] + 1 };
+        let mut offset = start;
+        for seg in p[start..].split('/') {
+            let end = offset + seg.len();
+            let is_leaf = end == p.len();
+            let fseg = fold(seg);
+            use std::collections::hash_map::Entry;
+            match edges.entry((node, fseg)) {
+                Entry::Occupied(mut ent) => {
+                    let (raw, cid, amb) = ent.get_mut();
+                    if raw != seg {
+                        *amb = true;
+                        any_ambiguous = true;
+                    }
+                    if !is_leaf && *cid == 0 {
+                        *cid = next_id;
+                        next_id += 1;
+                    }
+                    node = *cid;
+                }
+                Entry::Vacant(ent) => {
+                    let cid = if is_leaf {
+                        0
+                    } else {
+                        let id = next_id;
+                        next_id += 1;
+                        id
+                    };
+                    ent.insert((seg.to_owned(), cid, false));
+                    node = cid;
+                }
+            }
+            if !is_leaf {
+                stack_ends.push(end);
+                stack_nodes.push(node);
+            }
+            offset = end + 1;
+        }
+        prev = p;
+        has_prev = true;
+    }
+    (CasePrefixIndex { edges }, any_ambiguous)
+}
+
+fn check_case_collisions_sorted(
+    paths: &[&str],
+    all_absent: impl Fn(&str) -> bool,
+) -> Result<(), ManifestError> {
+    let mut edges: HashMap<(u32, String), (&str, u32)> =
+        HashMap::with_capacity(paths.len() + paths.len() / 8);
+    let mut next_id: u32 = 1;
+    let mut prev = "";
+    let mut has_prev = false;
+    let mut stack_ends: Vec<usize> = Vec::with_capacity(16);
+    let mut stack_nodes: Vec<u32> = Vec::with_capacity(16);
+
+    for &p in paths {
+        if has_prev && p == prev {
+            continue;
+        }
+        let mut keep = 0;
+        for (idx, &end) in stack_ends.iter().enumerate() {
+            if p.len() > end
+                && p.as_bytes()[end] == b'/'
+                && p.as_bytes()[..end] == prev.as_bytes()[..end]
+            {
+                keep = idx + 1;
+            } else {
+                break;
+            }
+        }
+        stack_ends.truncate(keep);
+        stack_nodes.truncate(keep);
+
+        let mut node = if keep == 0 { 0 } else { stack_nodes[keep - 1] };
+        let start = if keep == 0 { 0 } else { stack_ends[keep - 1] + 1 };
+        let mut offset = start;
+        for seg in p[start..].split('/') {
+            let end = offset + seg.len();
+            let is_leaf = end == p.len();
+            let prefix = &p[..end];
+            let fseg = fold(seg);
+            use std::collections::hash_map::Entry;
+            match edges.entry((node, fseg)) {
+                Entry::Occupied(mut ent) => {
+                    let (prev_prefix, cid) = ent.get_mut();
+                    if *prev_prefix != prefix
+                        && !(all_absent(prev_prefix) && all_absent(prefix))
+                    {
                         return Err(ManifestError::CaseCollision {
-                            a: prev.clone(),
+                            a: (*prev_prefix).to_owned(),
                             b: prefix.to_owned(),
                         });
                     }
-                    Some(prev) if prev != prefix => {}
-                    Some(_) => {}
-                    None => {
-                        seen.insert(folded, prefix.to_owned());
+                    if !is_leaf && *cid == 0 {
+                        *cid = next_id;
+                        next_id += 1;
                     }
+                    node = *cid;
                 }
-                if end == p.len() {
-                    break;
+                Entry::Vacant(ent) => {
+                    let cid = if is_leaf {
+                        0
+                    } else {
+                        let id = next_id;
+                        next_id += 1;
+                        id
+                    };
+                    ent.insert((prefix, cid));
+                    node = cid;
                 }
-                end += 1;
             }
+            if !is_leaf {
+                stack_ends.push(end);
+                stack_nodes.push(node);
+            }
+            offset = end + 1;
         }
-        Ok(())
+        prev = p;
+        has_prev = true;
     }
+    Ok(())
+}
+
+/// Directory-trie index of case-folded path segments built by
+/// [`InputManifest::case_prefix_index`] for [`InputManifest::prefixes_collide_with`].
+pub struct CasePrefixIndex {
+    /// `(parent_node_id, folded_segment) -> (first_raw_segment, child_node_id, saw_multiple_spellings)`.
+    edges: HashMap<(u32, String), (String, u32, bool)>,
 }
