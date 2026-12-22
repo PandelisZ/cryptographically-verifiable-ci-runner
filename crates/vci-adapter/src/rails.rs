@@ -2531,6 +2531,108 @@ fn list_minitest(project_dir: &Utf8Path) -> Result<Vec<ListedFile>, AdapterError
     Ok(out)
 }
 
+/// The files RSpec runs by default, when that set is knowable without
+/// loading RSpec. `None` means the Ruby listing has to decide.
+///
+/// RSpec's default is `spec` and `**{,/*/**}/*_spec.rb`, with an empty
+/// exclude pattern. `.rspec` may only require `spec_helper`, and that
+/// helper may not load another file or name `pattern`, `exclude_pattern`,
+/// `default_path`, or the file list. A symlink or a dot entry under
+/// `spec` falls back, because the walk and RSpec's glob can disagree
+/// there. `SPEC_OPTS` falls back: it can change the same options as
+/// `.rspec`.
+fn default_rspec_files(project_dir: &Utf8Path, env: &ChildEnv) -> Option<Vec<ListedFile>> {
+    if child_env_set(env, "SPEC_OPTS") {
+        return None;
+    }
+    let options = project_dir.join(".rspec");
+    let mut requires_helper = false;
+    if options.is_file() {
+        let text = std::fs::read_to_string(&options).ok()?;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line == "--require spec_helper" || line == "-r spec_helper" {
+                requires_helper = true;
+                continue;
+            }
+            return None;
+        }
+    }
+    if requires_helper {
+        let helper = project_dir.join("spec/spec_helper.rb");
+        let text = std::fs::read_to_string(&helper).ok()?;
+        if !spec_helper_keeps_default_files(&text) {
+            return None;
+        }
+    }
+    let spec = project_dir.join("spec");
+    if !spec.is_dir() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![spec];
+    while let Some(dir) = stack.pop() {
+        for ent in dir.read_dir_utf8().ok()? {
+            let ent = ent.ok()?;
+            let name = ent.file_name();
+            if name.starts_with('.') {
+                return None;
+            }
+            let ft = ent.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            if ft.is_dir() {
+                stack.push(ent.path().to_owned());
+            } else if ft.is_file() && name.ends_with("_spec.rb") {
+                out.push(ListedFile {
+                    abs: ent.path().to_owned(),
+                    project: String::new(),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.abs.cmp(&b.abs));
+    Some(out)
+}
+
+fn child_env_set(env: &ChildEnv, key: &str) -> bool {
+    match env {
+        Some(vars) => vars.iter().any(|(k, v)| k == key && !v.is_empty()),
+        None => std::env::var_os(key).is_some_and(|v| !v.is_empty()),
+    }
+}
+
+fn spec_helper_keeps_default_files(text: &str) -> bool {
+    const BLOCKS: &[&str] = &[
+        "pattern",
+        "exclude_pattern",
+        "default_path",
+        "files_or_directories_to_run",
+        "requires",
+    ];
+    if BLOCKS.iter().any(|word| text.contains(word)) {
+        return false;
+    }
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("require ")
+            || line.starts_with("require(")
+            || line.starts_with("load ")
+            || line.starts_with("autoload ")
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Is a project-relative path one `bin/rails test` runs by default
 /// ([`list_minitest`]'s rule: `test/**/*_test.rb` outside
 /// `test/{system,dummy,fixtures}` and dot directories)?
@@ -2611,7 +2713,16 @@ impl RailsAdapter {
     /// configuration lists them: `.rspec` (only that options file, as in
     /// every run) and `SPEC_OPTS` decide `default_path`, `pattern` and
     /// `exclude_pattern`; files `.rspec` requires are loaded.
+    ///
+    /// When `.rspec` only requires `spec_helper`, that helper cannot change
+    /// the file set, and `SPEC_OPTS` is unset, the default pattern is a
+    /// walk of `spec/**/*_spec.rb`. That walk is the same list RSpec
+    /// prints, without starting Ruby beside the blob fetch. Anything else
+    /// still asks RSpec.
     fn list_rspec(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
+        if let Some(files) = default_rspec_files(&self.project_dir, env) {
+            return Ok(files);
+        }
         let collector = self.collector_file()?;
         let listing = collector.with_file_name(RSPEC_LIST_FILE);
         let loaded = if listing.is_file() {
@@ -3288,6 +3399,42 @@ mod tests {
         assert_eq!(got, ["spec/a_spec.rb", "spec/b_spec.rb"]);
         assert!(parse_rspec_list(r#"{"files":["/elsewhere/x_spec.rb"]}"#, &d).is_err());
         assert!(parse_rspec_list("nope", &d).is_err());
+    }
+
+    #[test]
+    fn default_rspec_walk_matches_the_default_pattern_and_falls_back() {
+        let t = tempfile::tempdir().unwrap();
+        let d = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        std::fs::create_dir_all(d.join("spec/models")).unwrap();
+        std::fs::write(d.join(".rspec"), "--require spec_helper\n").unwrap();
+        std::fs::write(
+            d.join("spec/spec_helper.rb"),
+            "RSpec.configure do |config|\n  config.order = :random\nend\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("spec/models/b_spec.rb"), "").unwrap();
+        std::fs::write(d.join("spec/a_spec.rb"), "").unwrap();
+        let got: Vec<String> = default_rspec_files(&d, &None)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.abs.strip_prefix(&d).unwrap().to_string())
+            .collect();
+        assert_eq!(got, ["spec/a_spec.rb", "spec/models/b_spec.rb"]);
+
+        std::fs::write(d.join(".rspec"), "--pattern spec/**/*_spec.rb\n").unwrap();
+        assert!(default_rspec_files(&d, &None).is_none());
+
+        std::fs::write(d.join(".rspec"), "--require spec_helper\n").unwrap();
+        std::fs::write(
+            d.join("spec/spec_helper.rb"),
+            "RSpec.configure { |c| c.pattern = \"spec/**/*_spec.rb\" }\n",
+        )
+        .unwrap();
+        assert!(default_rspec_files(&d, &None).is_none());
+
+        std::fs::write(d.join("spec/spec_helper.rb"), "RSpec.configure {}\n").unwrap();
+        let env = Some(vec![("SPEC_OPTS".into(), "--pattern foo".into())]);
+        assert!(default_rspec_files(&d, &env).is_none());
     }
 
     #[test]
