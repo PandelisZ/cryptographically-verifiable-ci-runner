@@ -2814,6 +2814,15 @@ fn plan_with(
     // Hydrate resolving promised rows beside the reads and verdicts, after
     // prefetch has already brought those blobs in.
     let mut hydrate_beside: Option<std::thread::JoinHandle<Option<String>>> = None;
+    let mut by_id: BTreeMap<String, Vec<StoredEnvelope>> = BTreeMap::new();
+    // The candidates read only for the units the first pass cannot skip
+    // (`hydrate_more`), by unit.
+    let mut set_aside = SetAside::new();
+    // The format-3 objects the candidates name, loaded once per plan.
+    let objects = ObjectLoader::default();
+    let load_timers = Timers::default();
+    // Set when the candidate read ran beside the probes still finishing.
+    let mut candidates_read = false;
     // Published once the trust files are read. Rails store flags wait for
     // it, so a run-all plan never reads the store from a probe thread.
     let store_reads = std::sync::OnceLock::<bool>::new();
@@ -3149,6 +3158,95 @@ fn plan_with(
                 }
             }
         }
+        // The pytest probe is the local last wait. Hydrate and the candidate
+        // read do not need its result, so they run before that probe is
+        // joined, beside whatever resolve is still finishing.
+        if fetch_joined && !res.projects.iter().all(|p| p.run_all.is_some()) {
+            if let Some(job) = hydrate_beside.take() {
+                hydrate_warning = job.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            }
+            if !hydrated {
+                hydrate_for_plan(store, &ctx.repo, &files, res);
+                hydrated = true;
+            }
+            let t_lookup = std::time::Instant::now();
+            let looked_up = (|| -> Result<BTreeMap<String, Vec<StoredEnvelope>>, StoreError> {
+                if let StoreStatus::Absent { advice } = store.status()? {
+                    let w = absent_warning(store, &advice);
+                    eprintln!("vci: warning: {w}");
+                    res.warnings.push(w);
+                }
+                let mut seen = BTreeSet::new();
+                let ids: Vec<&str> = files
+                    .iter()
+                    .map(|f| f.test_id.as_str())
+                    .filter(|id| seen.insert(*id))
+                    .collect();
+                let listed = store.list_units(&ids)?;
+                Ok(ids.into_iter().map(str::to_owned).zip(listed).collect())
+            })();
+            timing("look up the candidates", t_lookup);
+            let looked_up = looked_up.and_then(|mut m| {
+                let t = std::time::Instant::now();
+                let head = ctx.repo.head_tree().ok();
+                let base = res
+                    .base_commit
+                    .as_deref()
+                    .and_then(|b| ctx.repo.tree_of(b).ok());
+                let memos = passing_memos(store, head.as_deref(), base.as_deref());
+                let read_first = if store.caps().remote_reads {
+                    0
+                } else {
+                    READ_FIRST
+                };
+                let mut read: Vec<&mut StoredEnvelope> = Vec::new();
+                for (id, cands) in m.iter_mut() {
+                    let memo = cands
+                        .first()
+                        .and_then(|c| memos.get(&c.test_key))
+                        .map(String::as_str);
+                    let mut chosen: BTreeSet<usize> =
+                        choose_candidates(cands, head.as_deref(), base.as_deref(), memo)
+                            .into_iter()
+                            .collect();
+                    chosen.extend(newest_hinted_first(cands, read_first));
+                    for (i, c) in cands.iter_mut().enumerate() {
+                        if chosen.contains(&i) {
+                            read.push(c);
+                        } else {
+                            c.mark_not_fetched();
+                            set_aside
+                                .entry(id.clone())
+                                .or_default()
+                                .insert(c.key.clone());
+                        }
+                    }
+                }
+                store.read_values(&mut read)?;
+                timing("read the candidates", t);
+                let t = std::time::Instant::now();
+                preload_objects(
+                    store,
+                    &objects,
+                    &load_timers,
+                    m.values().flatten(),
+                    head.as_deref(),
+                );
+                timing("load the verdict objects", t);
+                Ok(m)
+            });
+            match looked_up {
+                Ok(m) => by_id = m,
+                Err(e) => {
+                    set_aside.clear();
+                    let e = format!("reading attestations from {}: {e:#}", store.kind());
+                    for p in res.projects.iter_mut() {
+                        p.run_all.get_or_insert_with(|| e.clone());
+                    }
+                }
+            }
+            candidates_read = true;
+        }
         let probed = handles
             .into_iter()
             .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
@@ -3216,27 +3314,15 @@ fn plan_with(
         }
     }
 
-    let mut by_id: BTreeMap<String, Vec<StoredEnvelope>> = BTreeMap::new();
-    // The candidates read only for the units the first pass cannot skip
-    // (`hydrate_more`), by unit.
-    let mut set_aside = SetAside::new();
-    // The format-3 objects the candidates name, loaded once per plan.
-    let objects = ObjectLoader::default();
-    let load_timers = Timers::default();
     if !fetch_joined {
         tell_ahead(fetch, store, &ctx.repo, &files, res);
         join_fetch(fetch, res);
     }
-    if !res.projects.iter().all(|p| p.run_all.is_some()) {
+    if !candidates_read && !res.projects.iter().all(|p| p.run_all.is_some()) {
         // A fetch downloads keys, not values: fetch the values this plan
         // reads (the candidates of the units it verifies, then the input
         // manifests they reference) in one batch each.
-        if hydrated {
-            if let Some(w) = hydrate_warning {
-                eprintln!("vci: warning: {w}");
-                res.warnings.push(w);
-            }
-        } else {
+        if !hydrated {
             hydrate_for_plan(store, &ctx.repo, &files, res);
         }
         let t_lookup = std::time::Instant::now();
@@ -3485,6 +3571,8 @@ fn plan_with(
     timing("verdicts (rehash inputs, check candidates)", t_verdicts);
     if let Some(job) = hydrate_beside.take() {
         hydrate_warning = job.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+    }
+    if hydrated {
         vci_git::meta::set_read_promised_blobs(ctx.repo.root(), false);
         if let Some(w) = hydrate_warning.take() {
             eprintln!("vci: warning: {w}");
