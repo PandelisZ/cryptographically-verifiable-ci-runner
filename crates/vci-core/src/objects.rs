@@ -1179,6 +1179,19 @@ impl Descriptor {
         Reader::new(bytes).hash("shape id")
     }
 
+    /// The shape id and optional shared group index of an encoded descriptor,
+    /// read without its tables object.
+    pub fn shape_and_group(bytes: &[u8]) -> Result<(ObjectId, Option<u8>), DecodeError> {
+        check_object_size("descriptor", bytes.len(), DESCRIPTOR_MAX)?;
+        let mut r = Reader::new(bytes);
+        let shape = r.hash("shape id")?;
+        let group = match r.u8("group")? {
+            NO_GROUP => None,
+            g => Some(g),
+        };
+        Ok((shape, group))
+    }
+
     /// The descriptor's bytes; the tables give the bitmaps their lengths.
     pub fn encode(&self, tables: &Tables) -> Result<Vec<u8>, EncodeError> {
         let _s = crate::span!(debug, "vci.object.encode", kind = "descriptor");

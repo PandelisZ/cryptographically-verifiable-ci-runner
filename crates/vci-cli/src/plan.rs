@@ -14,9 +14,10 @@ use vci_attest::keyless::{IDENTITIES_FILE, Identities, TRUSTED_ROOT_FILE, Truste
 use vci_attest::{AllowedSigners, Envelope, Frame, VerifyError, verify_envelope};
 use vci_core::objects::{hex32, parse_hex32};
 use vci_core::{
-    CheckoutCache, Descriptor, EntryKind, Hdr, InputEntry, InputManifest, Mismatch, ObjectKind,
-    Observation, PREDICATE_TYPE, PREDICATE_TYPE_V2, RepoPath, ResolvedPredicate, Shape, ShapeEntry,
-    ShapeObservations, State, Tables, VciPredicateV2, env_value_hash, object_id,
+    CasePrefixIndex, CheckoutCache, Descriptor, EntryKind, Hdr, InputEntry, InputManifest,
+    Mismatch, ObjectKind, Observation, PREDICATE_TYPE, PREDICATE_TYPE_V2, RepoPath,
+    ResolvedPredicate, Shape, ShapeEntry, ShapeObservations, State, Tables, VciPredicateV2,
+    env_value_hash, object_id,
 };
 use vci_git::Repo;
 use vci_store::{
@@ -999,6 +1000,17 @@ impl ObjectLoader {
         c.by_id.insert(id.to_owned(), decoded);
     }
 
+    /// Entry count of shared group `group` of shape `id` if already decoded in
+    /// this plan's cache; `None` if ungrouped or not loaded.
+    fn loaded_group_len(&self, id: &str, group: Option<u8>) -> Option<usize> {
+        let g = group? as usize;
+        let c = self.lock();
+        match c.by_id.get(id) {
+            Some(Ok(Object::Shape(s))) => s.groups.get(g).map(Vec::len),
+            _ => None,
+        }
+    }
+
     /// Load the objects of `wanted` not loaded yet, in one `get_objects`
     /// (after a `Prefetch::Objects` on a lazy store), keeping each in the
     /// order given: the caller orders them by candidate priority, so that
@@ -1767,7 +1779,10 @@ fn detail_of(m: Mismatch) -> Detail {
 /// child inside a submodule): a manifest that lists one is asked about as
 /// before, alone.
 #[derive(Default)]
-struct IgnoredChildren(Mutex<HashMap<RepoPath, Option<Arc<Vec<String>>>>>);
+struct IgnoredChildren {
+    known: Mutex<HashMap<RepoPath, Option<Arc<Vec<String>>>>>,
+    priming: (Mutex<bool>, std::sync::Condvar),
+}
 
 fn child_path(dir: &RepoPath, name: &str) -> String {
     if dir.is_root() {
@@ -1851,7 +1866,40 @@ impl IgnoredChildren {
             return;
         }
         let refs: Vec<&RepoPath> = dirs.iter().collect();
-        let _ = self.known_for(cache, &refs);
+        let _ = self.known_for_inner(cache, &refs);
+    }
+
+    /// Run [`Self::prime`] on a background thread while letting concurrent
+    /// [`Self::known_for`] callers wait for it so git is still invoked once.
+    fn prime_async(
+        self: &Arc<Self>,
+        cache: Arc<CheckoutCache>,
+        dirs: Vec<RepoPath>,
+    ) -> std::thread::JoinHandle<()> {
+        let mut g = self.priming.0.lock().unwrap_or_else(|p| p.into_inner());
+        *g = true;
+        drop(g);
+        let me = Arc::clone(self);
+        std::thread::spawn(move || {
+            struct Done<'a>(&'a IgnoredChildren);
+            impl Drop for Done<'_> {
+                fn drop(&mut self) {
+                    let mut g = self.0.priming.0.lock().unwrap_or_else(|p| p.into_inner());
+                    *g = false;
+                    self.0.priming.1.notify_all();
+                }
+            }
+            let _done = Done(&me);
+            me.prime(&cache, &dirs);
+        })
+    }
+
+    fn wait_priming(&self) {
+        let (lock, cv) = &self.priming;
+        let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while *g {
+            g = cv.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
     }
 
     /// The ignored children of `dirs`, asking git only about directories
@@ -1863,8 +1911,17 @@ impl IgnoredChildren {
         cache: &CheckoutCache,
         dirs: &[&RepoPath],
     ) -> Option<Vec<Arc<Vec<String>>>> {
+        self.wait_priming();
+        self.known_for_inner(cache, dirs)
+    }
+
+    fn known_for_inner(
+        &self,
+        cache: &CheckoutCache,
+        dirs: &[&RepoPath],
+    ) -> Option<Vec<Arc<Vec<String>>>> {
         let missing: Vec<RepoPath> = {
-            let known = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            let known = self.known.lock().unwrap_or_else(|p| p.into_inner());
             let mut missing: Vec<RepoPath> = dirs
                 .iter()
                 .copied()
@@ -1879,7 +1936,7 @@ impl IgnoredChildren {
             let refs: Vec<&RepoPath> = missing.iter().collect();
             match Self::ask(cache, &refs) {
                 Some(found) => {
-                    let mut known = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut known = self.known.lock().unwrap_or_else(|p| p.into_inner());
                     for (d, names) in missing.into_iter().zip(found) {
                         known.entry(d).or_insert(Some(Arc::new(names)));
                     }
@@ -1892,7 +1949,7 @@ impl IgnoredChildren {
                         let names = Self::ask(cache, &[&d])
                             .and_then(|f| f.into_iter().next())
                             .map(Arc::new);
-                        self.0
+                        self.known
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .entry(d)
@@ -1901,7 +1958,7 @@ impl IgnoredChildren {
                 }
             }
         }
-        let known = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let known = self.known.lock().unwrap_or_else(|p| p.into_inner());
         dirs.iter()
             .map(|d| known.get(*d).cloned().flatten())
             .collect()
@@ -2092,7 +2149,7 @@ struct BaseCheck {
     /// What git ignores under the base's listed directories.
     extra: Vec<RepoPath>,
     /// The base's case-folded prefixes ([`InputManifest::case_prefix_index`]).
-    prefixes: BTreeMap<String, String>,
+    prefixes: CasePrefixIndex,
     /// The base's own case collisions.
     collisions: Result<(), String>,
 }
@@ -2142,7 +2199,7 @@ impl Verifier<'_> {
 /// back to the full check over its whole set.
 struct GroupCase {
     /// The group's case-folded prefixes ([`InputManifest::case_prefix_index`]).
-    prefixes: BTreeMap<String, String>,
+    prefixes: CasePrefixIndex,
     /// The group's own case collisions.
     collisions: Result<(), String>,
 }
@@ -2161,18 +2218,14 @@ impl Verifier<'_> {
             return Some(c.clone());
         }
         let group = shape.groups.get(g as usize)?;
-        let paths = InputManifest {
-            entries: group
-                .iter()
-                .filter_map(|&i| shape.entries.get(i))
-                .map(path_entry)
-                .collect(),
-            externals: vec![],
-            env: vec![],
-        };
+        let entries: Vec<&ShapeEntry> = group
+            .iter()
+            .filter_map(|&i| shape.entries.get(i))
+            .collect();
+        let (prefixes, collisions) = InputManifest::case_prefix_index_and_collisions_of(&entries);
         let gc = Arc::new(GroupCase {
-            prefixes: paths.case_prefix_index(),
-            collisions: paths.check_case_collisions().map_err(|e| e.to_string()),
+            prefixes,
+            collisions: collisions.map_err(|e| e.to_string()),
         });
         self.group_cases
             .lock()
@@ -2921,6 +2974,12 @@ fn plan_with(
     if may_skip && fetch.is_none() && store.caps().lazy_values && !nothing_stored {
         store.begin_prefetch_advertisement();
     }
+    // The checkout does not change during a plan: each path is observed once
+    // for every candidate of every file (and every project).
+    let checkout = Arc::new(CheckoutCache::new(&ctx.root));
+    let ignored = Arc::new(IgnoredChildren::default());
+    let mut ignored_primed = false;
+    let mut prime_handle: Option<std::thread::JoinHandle<()>> = None;
     let (probed,): (Vec<Probed>,) = std::thread::scope(|s| {
         // A panic before the trust read must still release a Rails probe
         // waiting to learn whether the store may be read, and a Go listing
@@ -3236,7 +3295,14 @@ fn plan_with(
                 Ok(m)
             });
             match looked_up {
-                Ok(m) => by_id = m,
+                Ok(m) => {
+                    by_id = m;
+                    let dirs = listing_dirs_of(&objects, store, &load_timers, &by_id);
+                    if !dirs.is_empty() {
+                        prime_handle = Some(ignored.prime_async(Arc::clone(&checkout), dirs));
+                    }
+                    ignored_primed = true;
+                }
                 Err(e) => {
                     set_aside.clear();
                     let e = format!("reading attestations from {}: {e:#}", store.kind());
@@ -3425,14 +3491,12 @@ fn plan_with(
     }
     let hinted = start_native_boots(&ctx, res, &resolved, &boot_hint, &files, &by_id, &objects);
     let now = now_unix();
-    // The checkout does not change during a plan: each path is observed once
-    // for every candidate of every file (and every project).
-    let checkout = CheckoutCache::new(&ctx.root);
-    let ignored = IgnoredChildren::default();
-    ignored.prime(
-        &checkout,
-        &listing_dirs_of(&objects, store, &load_timers, &by_id),
-    );
+    if !ignored_primed {
+        let dirs = listing_dirs_of(&objects, store, &load_timers, &by_id);
+        if !dirs.is_empty() {
+            prime_handle = Some(ignored.prime_async(Arc::clone(&checkout), dirs));
+        }
+    }
     let head_tree = ctx.repo.head_tree().ok();
     let recheck = std::env::var_os("VCI_PLAN_RECHECK").is_some_and(|v| v == "1");
     let verifiers: Vec<Result<Verifier<'_>, String>> = ctx
@@ -3540,35 +3604,108 @@ fn plan_with(
     // (`VCI_JOBS` threads; the checks rehash the checkout through the cache
     // and may boot a Rails application, once per project, for the native
     // libraries a candidate records), collected in project and file order.
+    // Order runnable units so one representative of each large preloaded
+    // shape starts first (warming its shared group checks and observations
+    // while peer threads drain smaller units), followed by the rest.
     let t_verdicts = std::time::Instant::now();
     let tctx = vci_core::trace::capture();
-    let verdicts: Vec<Vec<FileVerdict>> = in_plan_pool(|| {
-        verifiers
-            .par_iter()
-            .enumerate()
-            .map(|(pi, verifier)| {
-                let mine: Vec<&TestFile> = files.iter().filter(|f| f.project == pi).collect();
-                match verifier {
-                    Err(r) => mine.iter().map(|f| verdict_run(f, r)).collect::<Vec<_>>(),
-                    Ok(v) => mine
-                        .par_iter()
-                        .map(|f| {
-                            let _e = tctx.enter();
-                            // A test id listed by two projects: both see the
-                            // same candidates (they are ambiguous and run
-                            // anyway).
-                            let cands = by_id
-                                .get(f.test_id.as_str())
-                                .map(Vec::as_slice)
-                                .unwrap_or_default();
-                            v.verdict(f, cands)
+    let head16: Option<String> = head_tree.as_deref().map(|t| t.chars().take(16).collect());
+    let mut verdicts: Vec<Vec<Option<FileVerdict>>> = Vec::with_capacity(verifiers.len());
+    let mut work: Vec<(u8, usize, usize, usize, &TestFile)> = Vec::new();
+    let mut seen_large_group: HashSet<(usize, String, u8)> = HashSet::new();
+    for (pi, verifier) in verifiers.iter().enumerate() {
+        let mine: Vec<&TestFile> = files.iter().filter(|f| f.project == pi).collect();
+        match verifier {
+            Err(r) => {
+                verdicts.push(mine.iter().map(|f| Some(verdict_run(f, r))).collect());
+            }
+            Ok(_) => {
+                verdicts.push((0..mine.len()).map(|_| None).collect());
+                for (fi, f) in mine.into_iter().enumerate() {
+                    let top_group = by_id
+                        .get(f.test_id.as_str())
+                        .and_then(|cands| {
+                            cands
+                                .iter()
+                                .filter(|s| s.error.is_none())
+                                .max_by_key(|s| {
+                                    let same_tree = s.tree.is_some() && s.tree == head16;
+                                    (same_tree, issued_hint(s))
+                                })
                         })
-                        .collect(),
+                        .and_then(|s| match decode_record(&s.bytes).ok()? {
+                            Record::FormatThree(frame) => {
+                                let (shape_id, group) =
+                                    Descriptor::shape_and_group(&frame.descriptor).ok()?;
+                                let g = group?;
+                                let id = hex32(&shape_id);
+                                let len = objects.loaded_group_len(&id, Some(g))?;
+                                Some((id, g, len))
+                            }
+                            Record::FormatOne(_) => None,
+                        });
+                    let (tier, group_len) = match top_group {
+                        Some((id, g, len)) if len >= 64 => {
+                            if seen_large_group.insert((pi, id, g)) {
+                                (0u8, len)
+                            } else {
+                                (2u8, len)
+                            }
+                        }
+                        Some((_, _, len)) => (1u8, len),
+                        None => (1u8, 0),
+                    };
+                    work.push((tier, group_len, pi, fi, f));
                 }
-            })
-            .collect()
+            }
+        }
+    }
+    work.sort_by_key(|&(tier, len, pi, fi, _)| (tier, std::cmp::Reverse(len), pi, fi));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<(usize, usize, FileVerdict)>>> =
+        (0..work.len()).map(|_| Mutex::new(None)).collect();
+    in_plan_pool(|| {
+        let n_workers = rayon::current_num_threads().max(1);
+        rayon::scope(|s| {
+            for _ in 0..n_workers {
+                s.spawn(|_| {
+                    let _e = tctx.enter();
+                    loop {
+                        let wi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if wi >= work.len() {
+                            break;
+                        }
+                        let (_, _, pi, fi, f) = work[wi];
+                        let Ok(v) = &verifiers[pi] else {
+                            continue;
+                        };
+                        // A test id listed by two projects: both see the same
+                        // candidates (they are ambiguous and run anyway).
+                        let cands = by_id
+                            .get(f.test_id.as_str())
+                            .map(Vec::as_slice)
+                            .unwrap_or_default();
+                        let out = v.verdict(f, cands);
+                        *results[wi].lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some((pi, fi, out));
+                    }
+                });
+            }
+        });
     });
+    for slot in results {
+        if let Some((pi, fi, out)) = slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            verdicts[pi][fi] = Some(out);
+        }
+    }
+    let verdicts: Vec<Vec<FileVerdict>> = verdicts
+        .into_iter()
+        .map(|row| row.into_iter().map(|v| v.expect("verdict computed")).collect())
+        .collect();
     timing("verdicts (rehash inputs, check candidates)", t_verdicts);
+    if let Some(h) = prime_handle.take() {
+        let _ = h.join();
+    }
     if let Some(job) = hydrate_beside.take() {
         hydrate_warning = job.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
     }
@@ -3584,10 +3721,16 @@ fn plan_with(
     let round_trips = vci_git::meta::value_round_trips();
     let mut verdicts = verdicts;
     let t = std::time::Instant::now();
-    // A plan that verifies no project reads nothing from the store (its
-    // memos would go unused), so it never connects, nor runs a [store]
-    // token_command.
-    let memos = if verifiers.iter().any(Result::is_ok) {
+    // A plan that verifies no project (or whose verified units all skipped /
+    // had no candidates) needs no second-round hydrate, so it skips the memo
+    // lookup (and on run-everything never connects or runs `token_command`).
+    let needs_hydrate_more = verifiers.iter().enumerate().any(|(pi, v)| {
+        v.is_ok()
+            && verdicts[pi]
+                .iter()
+                .any(|out| !out.skip && !out.candidates.is_empty())
+    });
+    let memos = if needs_hydrate_more {
         let base = res
             .base_commit
             .as_deref()
@@ -5117,17 +5260,22 @@ impl Verifier<'_> {
         g
     }
 
-    /// The observations of the shape `shape_id` (of `len` entries): new
-    /// ones for each candidate with `VCI_PLAN_RECHECK=1`.
-    fn shape_observations(&self, shape_id: &str, len: usize) -> Arc<ShapeObservations> {
+    /// The observations of the shape `shape_id` (of `len` entries and `groups`
+    /// shared groups): new ones for each candidate with `VCI_PLAN_RECHECK=1`.
+    fn shape_observations(
+        &self,
+        shape_id: &str,
+        len: usize,
+        groups: usize,
+    ) -> Arc<ShapeObservations> {
         if self.recheck {
-            return Arc::new(ShapeObservations::new(len));
+            return Arc::new(ShapeObservations::new_with_groups(len, groups));
         }
         self.shapes_seen
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(shape_id.to_owned())
-            .or_insert_with(|| Arc::new(ShapeObservations::new(len)))
+            .or_insert_with(|| Arc::new(ShapeObservations::new_with_groups(len, groups)))
             .clone()
     }
 
@@ -5399,8 +5547,9 @@ impl Verifier<'_> {
         tables_id: &str,
         tables: &Tables,
         input_root: &str,
+        check_foreign_shadows: bool,
         lasting: &mut bool,
-    ) -> Result<(Arc<InputManifest>, Vec<Mismatch>), Failure> {
+    ) -> Result<(Vec<vci_core::External>, Vec<vci_core::EnvEntry>, Vec<Mismatch>, Vec<Detail>), Failure> {
         let inputs = |what: String, expected: String, actual: String| {
             Failure::one("inputs", 15, what, expected, actual)
         };
@@ -5531,7 +5680,12 @@ impl Verifier<'_> {
         // through the shape's observations: what does not depend on the
         // rest of the set is observed once for every unit of the run
         // (2.10.1; see `ShapeObservations`).
-        let seen = self.shape_observations(&shape_id, shape.entries.len());
+        let seen = self.shape_observations(&shape_id, shape.entries.len(), shape.groups.len());
+        if let Some(g) = descriptor.group
+            && let Some(group) = shape.groups.get(g as usize)
+        {
+            seen.observe_group(&shape.entries, g as usize, group, self.checkout);
+        }
         let observed = seen
             .observe(&shape.entries, &resolved.set, self.checkout, &extra)
             .map_err(|e| {
@@ -5565,20 +5719,19 @@ impl Verifier<'_> {
             Timers::add(&self.timers.rehash, t);
             return Err(changed(kinds, &seen.root));
         }
-        // The manifest of the observation (`InputManifest::from_observed`):
-        // its entries sorted, the attested externals and env.
-        let m = InputManifest {
-            entries: sorted.into_iter().cloned().collect(),
-            externals: resolved.externals,
-            env: resolved.env,
+        let shadows = if check_foreign_shadows {
+            foreign_extension_shadows_entries(&self.ctx.root, sorted.iter().copied())
+        } else {
+            Vec::new()
         };
+        drop(sorted);
         drop(observed);
         Timers::add(&self.timers.rehash, t);
         let mut diff = Vec::new();
         // The attested env against the child environment, as the format-1
         // rehash compares it.
         let env = lookup(&self.child);
-        for e in &m.env {
+        for e in &resolved.env {
             let act = env_value_hash(env(&e.key).as_deref());
             if act != e.hash {
                 let show = |h: &str| {
@@ -5595,7 +5748,7 @@ impl Verifier<'_> {
                 });
             }
         }
-        Ok((Arc::new(m), diff))
+        Ok((resolved.externals, resolved.env, diff, shadows))
     }
 
     /// The `entry:` details of format-3 candidates' `inputs` failures made
@@ -6389,14 +6542,34 @@ impl Verifier<'_> {
         // Per-file inputs: the manifest inline or by reference (format 1),
         // or the descriptor resolved and observed at HEAD (format 3); then
         // the mismatches of its files and its env.
-        let (m, diff) = match (&owned, frame) {
-            (Owned::V1(p1), _) => self.inputs_v1(p1)?,
+        let is_pytest = adapter.name() == "pytest";
+        enum CheckedInputs {
+            V1(Arc<InputManifest>),
+            V2 {
+                externals: Vec<vci_core::External>,
+                env: Vec<vci_core::EnvEntry>,
+                shadows: Vec<Detail>,
+            },
+        }
+        let (checked, diff) = match (&owned, frame) {
+            (Owned::V1(p1), _) => {
+                let (m, diff) = self.inputs_v1(p1)?;
+                (CheckedInputs::V1(m), diff)
+            }
             (Owned::V2(p2, _, tables), Some(frame)) => {
-                self.inputs_v2(frame, &p2.tables, tables, &input_root, lasting)?
+                let (externals, env, diff, shadows) =
+                    self.inputs_v2(frame, &p2.tables, tables, &input_root, is_pytest, lasting)?;
+                (
+                    CheckedInputs::V2 {
+                        externals,
+                        env,
+                        shadows,
+                    },
+                    diff,
+                )
             }
             (Owned::V2(..), None) => unreachable!("a v2 predicate comes from a frame"),
         };
-        let m: &InputManifest = &m;
         let (env_diff, file_diff): (Vec<_>, Vec<_>) =
             diff.into_iter().partition(|m| m.what.starts_with("env:"));
         // An attestation made before 2.0.2 recorded reads of built-in ignore
@@ -6425,8 +6598,11 @@ impl Verifier<'_> {
                     .collect(),
             });
         }
-        if adapter.name() == "pytest" {
-            let shadows = foreign_extension_shadows(&self.ctx.root, m);
+        if is_pytest {
+            let shadows = match &checked {
+                CheckedInputs::V1(m) => foreign_extension_shadows(&self.ctx.root, m),
+                CheckedInputs::V2 { shadows, .. } => shadows.clone(),
+            };
             if !shadows.is_empty() {
                 return Err(Failure {
                     check: "inputs",
@@ -6435,11 +6611,15 @@ impl Verifier<'_> {
                 });
             }
         }
+        let (m_externals, m_env): (&[vci_core::External], &[vci_core::EnvEntry]) = match &checked {
+            CheckedInputs::V1(m) => (&m.externals, &m.env),
+            CheckedInputs::V2 { externals, env, .. } => (externals, env),
+        };
 
         // Externals: every attested package version must be what resolves now.
         let t_ext = std::time::Instant::now();
         let mut ext_diff = vec![];
-        for e in &m.externals {
+        for e in m_externals {
             if e.name == crate::ctx::CONFIG_EXTERNAL {
                 if e.version != self.project.config_hash {
                     ext_diff.push(Detail {
@@ -6536,7 +6716,7 @@ impl Verifier<'_> {
                     .collect(),
             });
         }
-        let attested_keys: BTreeSet<&str> = m.env.iter().map(|e| e.key.as_str()).collect();
+        let attested_keys: BTreeSet<&str> = m_env.iter().map(|e| e.key.as_str()).collect();
         let missing: Vec<String> = fenv
             .required_keys(&self.child)
             .into_iter()
@@ -6651,9 +6831,16 @@ const NATIVE_EXT: &[&str] = &[".so", ".pyd", ".dylib", ".sl"];
 /// directory named `<stem>.<anything>.so|.pyd` (or `<stem>.so|.pyd`) fails
 /// the check.
 pub fn foreign_extension_shadows(root: &camino::Utf8Path, m: &InputManifest) -> Vec<Detail> {
+    foreign_extension_shadows_entries(root, m.entries.iter())
+}
+
+fn foreign_extension_shadows_entries<'a>(
+    root: &camino::Utf8Path,
+    entries: impl Iterator<Item = &'a InputEntry>,
+) -> Vec<Detail> {
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     let mut out = Vec::new();
-    for e in &m.entries {
+    for e in entries {
         if e.kind != vci_core::EntryKind::Absent {
             continue;
         }

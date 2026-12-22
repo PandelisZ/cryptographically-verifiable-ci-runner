@@ -21,9 +21,9 @@ pub use frame::{
 };
 pub use hash::{ABSENT_HASH, blake3_hex};
 pub use manifest::{
-    AUTOLOAD_MARK, CheckoutCache, ENTRIES_ROOT_DOMAIN, EntryKind, EnvEntry, External, InputEntry,
-    InputManifest, ManifestError, Mismatch, Observation, ShapeObservations, autoload_name,
-    env_value_hash,
+    AUTOLOAD_MARK, CasePrefixIndex, CheckoutCache, ENTRIES_ROOT_DOMAIN, EntryKind, EnvEntry,
+    External, InputEntry, InputManifest, ManifestError, Mismatch, Observation, ShapeObservations,
+    autoload_name, env_value_hash,
 };
 pub use objects::{
     DecodeError, Descriptor, EncodeError, Encoded, Hdr, ObjectId, ObjectKind, ResolvedIndices,
