@@ -2424,6 +2424,7 @@ fn probe_project(
     repo_id: &Result<String, String>,
     early: bool,
     resolve_after_listing: bool,
+    store_reads: &std::sync::OnceLock<bool>,
     listed: &std::sync::mpsc::Sender<(usize, Result<Vec<TestFile>, String>)>,
 ) -> Probed {
     let _s = vci_core::span!(
@@ -2478,6 +2479,13 @@ fn probe_project(
                     "vci.plan.native_hint",
                     project = project.name.as_str()
                 );
+                // The flags are a store read (a token command on a server).
+                // A plan that already knows it will run everything never
+                // asks: the main thread publishes that once the trust files
+                // are read.
+                if !*store_reads.wait() {
+                    return false;
+                }
                 if store.flag(&natives_flag(&project.name)) {
                     project.adapter.start_native_externals(&env);
                     false
@@ -2528,8 +2536,10 @@ fn resolve_project(
     repo_id: &Result<String, String>,
 ) -> Result<Resolved, String> {
     (|| -> Result<Resolved> {
-        let repo_id = repo_id.clone().map_err(anyhow::Error::msg)?;
+        // The probe is the wait. The repository id is one `git rev-list`,
+        // read beside the probes rather than before they start.
         let versions = project.adapter.tool_versions_with_env(env)?;
+        let repo_id = repo_id.clone().map_err(anyhow::Error::msg)?;
         let max_ttl = project.policy.max_ttl_secs()?;
         let python_externals = if project.adapter.name() == "pytest" {
             Some((
@@ -2708,28 +2718,7 @@ fn plan_with(
     }
     res.base_ref = Some(base_ref);
     res.base_commit = Some(base.clone());
-    let policy = match repo.show_files(
-        &base,
-        &[
-            CONFIG_FILE,
-            IDENTITIES_FILE,
-            TRUSTED_ROOT_FILE,
-            ALLOWED_SIGNERS_FILE,
-        ],
-    ) {
-        Ok(files) => files,
-        Err(e) => {
-            res.run_all = Some(format!("reading the base commit's policy: {e}"));
-            return fallback_listing(opts, res, repo, root);
-        }
-    };
-    let [
-        config_file,
-        identities_file,
-        trusted_root_file,
-        allowed_file,
-    ]: [_; 4] = policy.try_into().expect("four policy files");
-    let config = match config_file {
+    let config = match repo.show_file(&base, CONFIG_FILE) {
         Ok(Some(bytes)) => match std::str::from_utf8(&bytes)
             .map_err(anyhow::Error::from)
             .and_then(Config::parse)
@@ -2757,46 +2746,15 @@ fn plan_with(
     // (their toolchains may be missing in this job).
     let mut config = config;
     config.select_projects(&opts.projects, &format!("{CONFIG_FILE} at the base commit"))?;
-    // Keyless trust (identities and the Sigstore trust root) from the base
-    // commit too; without identities.toml there is none.
-    let keyless = load_keyless(identities_file, trusted_root_file, &mut res.warnings);
-    let allowed = match allowed_file {
-        Ok(Some(bytes)) => match std::str::from_utf8(&bytes)
-            .map_err(|e| e.to_string())
-            .and_then(|t| AllowedSigners::parse(t).map_err(|e| e.to_string()))
-        {
-            Ok(a) => Some(a),
-            Err(e) => {
-                res.run_all = Some(format!("{ALLOWED_SIGNERS_FILE} at base is invalid: {e}"));
-                None
-            }
-        },
-        // Keyless signers only: no SSH key is trusted.
-        Ok(None) if keyless.as_ref().is_some_and(|k| k.identities.is_ok()) => None,
-        Ok(None) => {
-            res.run_all = Some(format!(
-                "{ALLOWED_SIGNERS_FILE} is missing at the base commit"
-            ));
-            None
-        }
-        Err(e) => {
-            res.run_all = Some(format!("reading {ALLOWED_SIGNERS_FILE} at base: {e}"));
-            None
-        }
-    };
-    let refs = current_refs(&repo);
     res.multi = config.is_multi();
-    res.allowed = allowed.clone();
-    // Someone is trusted: an SSH key or a CI identity.
-    let trusted = allowed.is_some() || keyless.as_ref().is_some_and(|k| k.identities.is_ok());
-    timing("read the base commit's policy and signers", t_base);
-    let no_ssh_signers = AllowedSigners::default();
-
     // 2. Projects (base config), their test files and, for the projects
     // whose files are verified, the toolchain and externals CI resolves now.
     // Listing and resolving shell out (uv, go, cargo, ruby): every project is
     // probed at once (listing and resolving at the same time), while
     // `--fetch` runs; what they print is printed in project order.
+    // The trust files, the refs and the repository id are read beside those
+    // processes. Verdicts still wait for the trust files. A plan whose base
+    // trusts nobody still skips nothing: the probes that ran are ignored.
     res.config = Some(config.clone());
     let ctx = match Ctx::new(repo, root.clone(), config) {
         Ok(c) => c,
@@ -2809,14 +2767,179 @@ fn plan_with(
     let starts: Vec<ProjectStart> = ctx
         .projects
         .iter()
-        .map(|p| {
-            let mut start = ProjectStart {
-                child: p.child_env(),
-                run_all: res.run_all.clone(),
-                no_skip_ref: None,
-                on_no_skip_ref: false,
-                notes: vec![],
-            };
+        .map(|p| ProjectStart {
+            child: p.child_env(),
+            run_all: res.run_all.clone(),
+            no_skip_ref: None,
+            on_no_skip_ref: false,
+            notes: vec![],
+        })
+        .collect();
+    // `--early`: a project the early plan cannot decide runs everything,
+    // and is not listed or probed (its toolchain is not installed yet).
+    let mut starts = starts;
+    let mut not_early: Vec<bool> = vec![false; ctx.projects.len()];
+    if opts.early {
+        for (i, (p, start)) in ctx.projects.iter().zip(starts.iter_mut()).enumerate() {
+            if let Some(why) = crate::early::undecidable(p.adapter.name(), p.policy.toolchain) {
+                start.run_all.get_or_insert(why);
+                not_early[i] = true;
+            }
+        }
+    }
+    let repo_id_slot = std::sync::OnceLock::<Result<String, String>>::new();
+    // Nothing stored and nothing being fetched: no unit can be skipped, so
+    // every unit runs whatever its toolchain is, and the toolchain probes
+    // (go, cargo, ruby, uv: seconds on a cold CI runner) are not needed.
+    // Listing still runs: a project whose listing fails runs everything
+    // with that reason. The verdict phase then reports every unit as having
+    // no attestation, where a failing probe used to make its project "run
+    // everything" with the probe's error.
+    // The store is asked only after the trust files are read: a plan whose
+    // base trusts nobody runs everything and must not connect, run a token
+    // command, or start the blob advertisement. Listing and resolving still
+    // start after vci.toml.
+    let probes = starts.iter().any(|s| s.run_all.is_none());
+    let mut files: Vec<TestFile> = Vec::new();
+    // Set when the stored values were fetched beside the resolves.
+    let mut hydrated = false;
+    let mut hydrate_warning: Option<String> = None;
+    let mut fetch_joined = false;
+    // Hydrate resolving promised rows beside the reads and verdicts, after
+    // prefetch has already brought those blobs in.
+    let mut hydrate_beside: Option<std::thread::JoinHandle<Option<String>>> = None;
+    // Published once the trust files are read. Rails store flags wait for
+    // it, so a run-all plan never reads the store from a probe thread.
+    let store_reads = std::sync::OnceLock::<bool>::new();
+    let (probed, keyless, allowed, trusted, nothing_stored): (
+        Vec<Probed>,
+        Option<KeylessTrust>,
+        Option<AllowedSigners>,
+        bool,
+        bool,
+    ) = std::thread::scope(|s| {
+        // A panic before the trust read must still release a Rails probe
+        // waiting to learn whether the store may be read, and a Go listing
+        // waiting to learn whether the other listings go first.
+        struct Release<'a>(&'a std::sync::OnceLock<bool>);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.set(false);
+            }
+        }
+        let _release = Release(&store_reads);
+        let (listed_tx, listed_rx) = std::sync::mpsc::channel();
+        let (go_ready_tx, go_ready_rx) = std::sync::mpsc::channel::<bool>();
+        let go_ready_rx = std::sync::Arc::new(std::sync::Mutex::new(go_ready_rx));
+        let (go_gate_tx, go_gate_rx) = std::sync::mpsc::channel::<()>();
+        let go_gate_rx = std::sync::Arc::new(std::sync::Mutex::new(go_gate_rx));
+        let handles: Vec<_> = ctx
+            .projects
+            .iter()
+            .zip(&starts)
+            .enumerate()
+            .map(|(i, (p, start))| {
+                let resolve = start.run_all.is_none();
+                let child = start.child.clone();
+                let (ctx, repo_id_slot, store_reads) = (&ctx, &repo_id_slot, &store_reads);
+                let (early, skip) = (opts.early, not_early[i]);
+                let listed_tx = listed_tx.clone();
+                let wait_go = p.adapter.name() == "go" && start.run_all.is_none() && !skip;
+                let go_ready_rx = std::sync::Arc::clone(&go_ready_rx);
+                let go_gate_rx = std::sync::Arc::clone(&go_gate_rx);
+                s.spawn(move || {
+                    if wait_go {
+                        let ready = go_ready_rx.lock().unwrap_or_else(|e| e.into_inner());
+                        let defer = ready.recv().unwrap_or(false);
+                        drop(ready);
+                        if defer {
+                            let rx = go_gate_rx.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = rx.recv();
+                        }
+                    }
+                    if skip {
+                        let _ = listed_tx.send((i, Ok(Vec::new())));
+                        return Probed {
+                            files: Ok(Vec::new()),
+                            warnings: Vec::new(),
+                            resolved: None,
+                            boot_hint: false,
+                        };
+                    }
+                    let repo_id = repo_id_slot
+                        .get_or_init(|| ctx.repo.repo_id().map_err(|e| format!("{e:#}")));
+                    probe_project(
+                        ctx,
+                        store,
+                        i,
+                        p,
+                        &child,
+                        resolve,
+                        repo_id,
+                        early,
+                        false,
+                        store_reads,
+                        &listed_tx,
+                    )
+                })
+            })
+            .collect();
+        drop(listed_tx);
+        // Trust, refs and the repository id, while the probes run. The
+        // listing wait below is longer than these reads.
+        let _ = repo_id_slot.get_or_init(|| ctx.repo.repo_id().map_err(|e| format!("{e:#}")));
+        let trust = ctx.repo.show_files(
+            &base,
+            &[IDENTITIES_FILE, TRUSTED_ROOT_FILE, ALLOWED_SIGNERS_FILE],
+        );
+        let (identities_file, trusted_root_file, allowed_file) = match trust {
+            Ok(files) => {
+                let [identities_file, trusted_root_file, allowed_file]: [_; 3] =
+                    files.try_into().expect("three trust files");
+                (identities_file, trusted_root_file, allowed_file)
+            }
+            Err(_) => (
+                ctx.repo.show_file(&base, IDENTITIES_FILE),
+                ctx.repo.show_file(&base, TRUSTED_ROOT_FILE),
+                ctx.repo.show_file(&base, ALLOWED_SIGNERS_FILE),
+            ),
+        };
+        let keyless = load_keyless(identities_file, trusted_root_file, &mut res.warnings);
+        let allowed = match allowed_file {
+            Ok(Some(bytes)) => match std::str::from_utf8(&bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|t| AllowedSigners::parse(t).map_err(|e| e.to_string()))
+            {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    res.run_all = Some(format!("{ALLOWED_SIGNERS_FILE} at base is invalid: {e}"));
+                    None
+                }
+            },
+            // Keyless signers only: no SSH key is trusted.
+            Ok(None) if keyless.as_ref().is_some_and(|k| k.identities.is_ok()) => None,
+            Ok(None) => {
+                res.run_all = Some(format!(
+                    "{ALLOWED_SIGNERS_FILE} is missing at the base commit"
+                ));
+                None
+            }
+            Err(e) => {
+                res.run_all = Some(format!("reading {ALLOWED_SIGNERS_FILE} at base: {e}"));
+                None
+            }
+        };
+        let refs = current_refs(&ctx.repo);
+        res.allowed = allowed.clone();
+        // Someone is trusted: an SSH key or a CI identity.
+        let trusted = allowed.is_some() || keyless.as_ref().is_some_and(|k| k.identities.is_ok());
+        timing("read the base commit's policy and signers", t_base);
+        if let Some(why) = res.run_all.clone() {
+            for start in &mut starts {
+                start.run_all.get_or_insert_with(|| why.clone());
+            }
+        }
+        for (p, start) in ctx.projects.iter().zip(starts.iter_mut()) {
             let matched = refs
                 .iter()
                 .find(|r| p.policy.no_skip_refs.iter().any(|g| glob_match(g, r)));
@@ -2839,64 +2962,35 @@ fn plan_with(
                     start.no_skip_ref = Some(r.clone());
                 }
             }
-            start
-        })
-        .collect();
-    // `--early`: a project the early plan cannot decide runs everything,
-    // and is not listed or probed (its toolchain is not installed yet).
-    let mut starts = starts;
-    let mut not_early: Vec<bool> = vec![false; ctx.projects.len()];
-    if opts.early {
-        for (i, (p, start)) in ctx.projects.iter().zip(starts.iter_mut()).enumerate() {
-            if let Some(why) = crate::early::undecidable(p.adapter.name(), p.policy.toolchain) {
-                start.run_all.get_or_insert(why);
-                not_early[i] = true;
-            }
         }
-    }
-    // Nothing stored and nothing being fetched: no unit can be skipped, so
-    // every unit runs whatever its toolchain is, and the toolchain probes
-    // (go, cargo, ruby, uv: seconds on a cold CI runner) are not needed.
-    // Listing still runs: a project whose listing fails runs everything
-    // with that reason. The verdict phase then reports every unit as having
-    // no attestation, where a failing probe used to make its project "run
-    // everything" with the probe's error.
-    // Asked only when a probe would run: a plan that verifies nothing reads
-    // nothing from the store (and never runs a token command).
-    let probes = trusted && starts.iter().any(|s| s.run_all.is_none());
-    let nothing_stored = probes
-        && fetch.is_none()
-        && matches!(store.status(), Ok(vci_store::StoreStatus::Absent { .. }));
-    let t_probe0 = std::time::Instant::now();
-    if nothing_stored {
-        timing(
-            "the store holds no attestation: toolchain probes skipped",
-            t_probe0,
-        );
-    }
-    // The blob fetch's advertisement does not need the object ids. Start it
-    // before the repository id and prefetch setup, and keep `git fetch` as
-    // the fallback. A plan that verifies nothing does not start it.
-    if probes && fetch.is_none() && store.caps().lazy_values && !nothing_stored {
-        store.begin_prefetch_advertisement();
-    }
-    let repo_id = ctx.repo.repo_id().map_err(|e| format!("{e:#}"));
-    let mut files: Vec<TestFile> = Vec::new();
-    // Set when the stored values were fetched beside the resolves.
-    let mut hydrated = false;
-    let mut hydrate_warning: Option<String> = None;
-    let mut fetch_joined = false;
-    // Hydrate resolving promised rows beside the reads and verdicts, after
-    // prefetch has already brought those blobs in.
-    let mut hydrate_beside: Option<std::thread::JoinHandle<Option<String>>> = None;
-    let probed: Vec<Probed> = std::thread::scope(|s| {
+        // A plan that already knows it will run everything reads nothing
+        // from the store and does not start the blob advertisement. The
+        // skip path asks now, beside the probes that started after vci.toml.
+        let may_skip = probes && trusted && starts.iter().any(|s| s.run_all.is_none());
+        let t_probe0 = std::time::Instant::now();
+        let nothing_stored = may_skip
+            && fetch.is_none()
+            && matches!(store.status(), Ok(vci_store::StoreStatus::Absent { .. }));
+        if nothing_stored {
+            timing(
+                "the store holds no attestation: stored values are not read",
+                t_probe0,
+            );
+        }
+        let _ = store_reads.set(may_skip && !nothing_stored);
+        // The blob fetch's advertisement does not need the object ids. Start
+        // it before prefetch setup, and keep `git fetch` as the fallback.
+        // A plan that verifies nothing does not start it.
+        if may_skip && fetch.is_none() && store.caps().lazy_values && !nothing_stored {
+            store.begin_prefetch_advertisement();
+        }
         // Keys are already local (`vci fetch`): download the hinted
         // envelopes, and on a small store the manifests and objects beside
         // them, while the projects list. Hydrate after listing then finds
         // those blobs here. `--fetch` is still bringing the keys, so that
         // plan keeps fetching values after listing.
         let (fetch_started_tx, fetch_started_rx) = std::sync::mpsc::channel();
-        let ahead = (probes && fetch.is_none() && store.caps().lazy_values && !nothing_stored)
+        let ahead = (may_skip && fetch.is_none() && store.caps().lazy_values && !nothing_stored)
             .then(|| {
                 let fetch_started_tx = fetch_started_tx.clone();
                 s.spawn(move || {
@@ -2909,15 +3003,7 @@ fn plan_with(
                 })
             });
         drop(fetch_started_tx);
-        // Prefetch setup is a few git and store reads. Beside listing and
-        // the probes those reads stretch, and `git fetch` starts later.
-        // Wait until the fetch is about to start, then list and probe
-        // beside the download. A prefetch that returns without fetching
-        // still signals, so listing is not left waiting.
-        if ahead.is_some() {
-            let _ = fetch_started_rx.recv();
-        }
-        let (listed_tx, listed_rx) = std::sync::mpsc::channel();
+        drop(fetch_started_rx);
         // `go list` is a burst of compiler work. Beside the blob fetch it
         // stretches that download, and on this plan the fetch is often the
         // last wait. The other projects list first; a Go project lists once
@@ -2931,51 +3017,8 @@ fn plan_with(
                 .iter()
                 .zip(&starts)
                 .any(|(p, start)| p.adapter.name() == "go" && start.run_all.is_none());
-        let (go_gate_tx, go_gate_rx) = std::sync::mpsc::channel::<()>();
-        let go_gate_rx = std::sync::Arc::new(std::sync::Mutex::new(go_gate_rx));
-        let handles: Vec<_> = ctx
-            .projects
-            .iter()
-            .zip(&starts)
-            .enumerate()
-            .map(|(i, (p, start))| {
-                let resolve = start.run_all.is_none() && trusted;
-                let (ctx, repo_id) = (&ctx, &repo_id);
-                let (early, skip) = (opts.early, not_early[i]);
-                let listed_tx = listed_tx.clone();
-                let wait_for_others =
-                    defer_go && p.adapter.name() == "go" && start.run_all.is_none();
-                let go_gate_rx = std::sync::Arc::clone(&go_gate_rx);
-                s.spawn(move || {
-                    if wait_for_others {
-                        let rx = go_gate_rx.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = rx.recv();
-                    }
-                    if skip {
-                        let _ = listed_tx.send((i, Ok(Vec::new())));
-                        return Probed {
-                            files: Ok(Vec::new()),
-                            warnings: Vec::new(),
-                            resolved: None,
-                            boot_hint: false,
-                        };
-                    }
-                    probe_project(
-                        ctx,
-                        store,
-                        i,
-                        p,
-                        &start.child,
-                        resolve,
-                        repo_id,
-                        early,
-                        nothing_stored,
-                        &listed_tx,
-                    )
-                })
-            })
-            .collect();
-        drop(listed_tx);
+        let _ = go_ready_tx.send(defer_go);
+        drop(go_ready_tx);
         // Every listing is in before any resolve has to finish: the stored
         // values a verdict reads can be fetched while the resolves run.
         // Hinted blobs may already be here from the prefetch beside listing.
@@ -2988,15 +3031,12 @@ fn plan_with(
             .projects
             .iter()
             .zip(&starts)
-            .filter(|(p, start)| {
-                defer_go && p.adapter.name() == "go" && start.run_all.is_none()
-            })
+            .filter(|(p, start)| defer_go && p.adapter.name() == "go" && start.run_all.is_none())
             .count();
         let mut go_gate_tx = Some(go_gate_tx);
         for _ in 0..ctx.projects.len() {
             if go_gate_tx.is_some()
-                && listed.iter().filter(|g| g.is_some()).count()
-                    >= ctx.projects.len() - go_waiting
+                && listed.iter().filter(|g| g.is_some()).count() >= ctx.projects.len() - go_waiting
             {
                 go_gate_tx = None;
             }
@@ -3109,11 +3149,16 @@ fn plan_with(
                 }
             }
         }
-        handles
+        let probed = handles
             .into_iter()
             .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-            .collect()
+            .collect();
+        (probed, keyless, allowed, trusted, nothing_stored)
     });
+    let repo_id = repo_id_slot
+        .into_inner()
+        .unwrap_or_else(|| ctx.repo.repo_id().map_err(|e| format!("{e:#}")));
+    let no_ssh_signers = AllowedSigners::default();
     let assembled = res.projects.len() == ctx.projects.len();
     let mut resolved: Vec<Option<Result<Resolved, String>>> = Vec::new();
     let mut boot_hint: Vec<bool> = Vec::new();
@@ -3139,8 +3184,15 @@ fn plan_with(
             eprintln!("vci: warning: {w}");
             res.warnings.push(w);
         }
-        resolved.push(probed.resolved);
-        boot_hint.push(probed.boot_hint);
+        // The probes started before the store was asked. An absent store
+        // still verifies nothing, so a resolve that already ran is unused.
+        if nothing_stored {
+            resolved.push(None);
+            boot_hint.push(false);
+        } else {
+            resolved.push(probed.resolved);
+            boot_hint.push(probed.boot_hint);
+        }
         if !assembled {
             res.projects.push(ProjectPlan {
                 name: p.name.clone(),
@@ -3432,9 +3484,7 @@ fn plan_with(
     });
     timing("verdicts (rehash inputs, check candidates)", t_verdicts);
     if let Some(job) = hydrate_beside.take() {
-        hydrate_warning = job
-            .join()
-            .unwrap_or_else(|p| std::panic::resume_unwind(p));
+        hydrate_warning = job.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
         vci_git::meta::set_read_promised_blobs(ctx.repo.root(), false);
         if let Some(w) = hydrate_warning.take() {
             eprintln!("vci: warning: {w}");
