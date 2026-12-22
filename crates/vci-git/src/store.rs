@@ -800,7 +800,17 @@ impl AttestationStore for GitMetaStore {
             } => st.hydrate_units(test_ids.iter().copied()),
             Prefetch::Manifests { roots } => st.hydrate_manifests(roots.iter().copied()),
             Prefetch::Attestations => st.hydrate_attestations(),
-            Prefetch::Objects { ids } => st.hydrate_objects(ids.iter().copied()),
+            Prefetch::Objects { ids } => {
+                // The plan is reading objects whose blobs prefetch already
+                // brought in. Hydrate is resolving those rows beside the
+                // verdicts; waiting for the exchange lock here would put
+                // that resolve back on the plan's critical path.
+                if crate::meta::reads_promised_blobs(self.repo.root()) {
+                    Ok(Hydration::default())
+                } else {
+                    st.hydrate_objects(ids.iter().copied())
+                }
+            }
             Prefetch::UnitsWithObjects {
                 test_ids,
                 choose,

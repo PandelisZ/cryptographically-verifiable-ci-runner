@@ -335,6 +335,71 @@ fn store_note(note: String) {
 
 static STORE_NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// The key snapshot prefetch built for a repository, reused by the hydrate
+/// that follows and by a plan that reads promised blobs before hydrate
+/// resolves the rows. Keyed by repository root and the local metadata commit.
+static KEY_SNAPSHOTS: std::sync::Mutex<
+    BTreeMap<Utf8PathBuf, (String, std::sync::Arc<KeySnapshot>)>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Repositories whose plan is reading promised rows whose blobs are already
+/// here, while hydrate resolves those rows beside the verdicts.
+static READ_PROMISED_BLOBS: std::sync::Mutex<BTreeSet<Utf8PathBuf>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+fn snapshot_lock(
+) -> std::sync::MutexGuard<'static, BTreeMap<Utf8PathBuf, (String, std::sync::Arc<KeySnapshot>)>> {
+    KEY_SNAPSHOTS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn promised_read_lock() -> std::sync::MutexGuard<'static, BTreeSet<Utf8PathBuf>> {
+    READ_PROMISED_BLOBS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// Let reads of `root` return a promised row's blob when that blob is
+/// already in the object database. With this off, a promised row still
+/// reads as not fetched. The plan turns this on after prefetch and off
+/// once hydrate has resolved the rows.
+pub fn set_read_promised_blobs(root: &Utf8Path, on: bool) {
+    let mut set = promised_read_lock();
+    if on {
+        set.insert(root.to_owned());
+    } else {
+        set.remove(root);
+    }
+}
+
+/// Whether [`set_read_promised_blobs`] is on for `root`.
+pub fn reads_promised_blobs(root: &Utf8Path) -> bool {
+    promised_read_lock().contains(root)
+}
+
+fn remember_snapshot(root: &Utf8Path, commit: &str, snap: &KeySnapshot) {
+    snapshot_lock().insert(
+        root.to_owned(),
+        (commit.to_owned(), std::sync::Arc::new(snap.clone())),
+    );
+}
+
+fn cached_snapshot(root: &Utf8Path, commit: &str) -> Option<KeySnapshot> {
+    let guard = snapshot_lock();
+    let (at, snap) = guard.get(root)?;
+    (at == commit).then(|| snap.as_ref().clone())
+}
+
+fn snapshot_blob(root: &Utf8Path, target: &Target, key: &str) -> Option<String> {
+    let guard = snapshot_lock();
+    let (_, snap) = guard.get(root)?;
+    let k = Key {
+        target_type: target.target_type().clone(),
+        target_value: target.value().unwrap_or("").to_owned(),
+        key: key.to_owned(),
+    };
+    snap.value_blobs.get(&k).cloned()
+}
+
 /// The notes this process printed about a linked worktree's store left by
 /// a vci before 2.7.33 (for tests).
 #[doc(hidden)]
@@ -919,6 +984,10 @@ pub struct Reader {
     /// objects, once per value, which made a plan or a push on a laptop
     /// run for tens of minutes).
     present: RefCell<Option<BTreeSet<String>>>,
+    /// Blobs of promised rows this reader has already asked the object
+    /// database about, while a plan reads those blobs before hydrate
+    /// resolves the rows.
+    promised_present: RefCell<Option<BTreeSet<String>>>,
 }
 
 impl std::fmt::Debug for Reader {
@@ -1052,6 +1121,7 @@ impl Reader {
             root: root.to_owned(),
             blobs: RefCell::new(None),
             present: RefCell::new(None),
+            promised_present: RefCell::new(None),
         };
         match std::fs::metadata(&db_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(empty(root)),
@@ -1111,6 +1181,7 @@ impl Reader {
                 root: root.to_owned(),
                 blobs: RefCell::new(None),
                 present: RefCell::new(None),
+                promised_present: RefCell::new(None),
             }),
             (_, false) => Ok(empty(root)),
         }
@@ -1198,8 +1269,15 @@ impl Reader {
     /// A string row's value, read the way git-meta's `get_value` does (a
     /// blob reference through `git cat-file`, a promised entry an error).
     fn value_bytes(&self, row: Row) -> Result<Vec<u8>, String> {
+        let promised_oid = row
+            .is_promised
+            .then(|| self.promised_blob(&row.target, &row.key))
+            .flatten();
         let raw = if row.is_promised {
-            Err(NOT_FETCHED.to_owned())
+            match promised_oid {
+                Some(oid) if self.promised_blob_here(&oid) => self.read_blob_text(&oid),
+                _ => Err(NOT_FETCHED.to_owned()),
+            }
         } else if row.is_git_ref {
             let oid = row.value.trim();
             if self
@@ -1233,6 +1311,47 @@ impl Reader {
             Ok(row.value)
         };
         raw.map(|s| unwrap_stored_string(s).into_bytes())
+    }
+
+    /// The blob id of a promised row, when this plan is reading blobs that
+    /// prefetch already brought in and hydrate has not resolved the row yet.
+    fn promised_blob(&self, target: &Target, key: &str) -> Option<String> {
+        if !reads_promised_blobs(&self.root) {
+            return None;
+        }
+        snapshot_blob(&self.root, target, key).filter(|o| is_oid(o))
+    }
+
+    /// Whether a promised row's blob is in the object database. Nothing is
+    /// fetched.
+    fn promised_blob_here(&self, oid: &str) -> bool {
+        if self.promised_present.borrow().is_none() {
+            let oids: Vec<String> = snapshot_lock()
+                .get(&self.root)
+                .map(|(_, snap)| snap.value_blobs.values().cloned().collect())
+                .unwrap_or_default();
+            let present = present_objects(&self.root, &oids).unwrap_or_default();
+            *self.promised_present.borrow_mut() = Some(present);
+        }
+        self.promised_present
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.contains(oid))
+    }
+
+    /// One blob's stored text, through this reader's `git cat-file`.
+    fn read_blob_text(&self, oid: &str) -> Result<String, String> {
+        let mut blobs = self.blobs.borrow_mut();
+        if blobs.is_none() {
+            match CatFile::start(&self.root) {
+                Ok(c) => *blobs = Some(c),
+                Err(e) => return Err(format!("reading blob {oid}: {e}")),
+            }
+        }
+        match blobs.as_mut().expect("started").blob(oid) {
+            Ok(b) => Ok(stored_blob_text(&b)),
+            Err((_, e)) => Err(e),
+        }
     }
 
     /// Fill [`Reader::present`] once: the store's fetched values the object
@@ -1633,7 +1752,21 @@ impl Reader {
                     continue;
                 }
                 found = Some(if promised {
-                    ObjectSizeRow::NotFetched
+                    match reads_promised_blobs(&self.root)
+                        .then(|| {
+                            snapshot_blob(
+                                &self.root,
+                                &Target::project(),
+                                &object_key(kind, id),
+                            )
+                        })
+                        .flatten()
+                    {
+                        Some(oid) if is_oid(&oid) && self.promised_blob_here(&oid) => {
+                            ObjectSizeRow::Blob(oid)
+                        }
+                        _ => ObjectSizeRow::NotFetched,
+                    }
                 } else if git_ref {
                     ObjectSizeRow::Blob(oid.trim().to_owned())
                 } else {
@@ -1813,6 +1946,7 @@ struct Snapshot {
 /// git-meta cannot read. No blob is read: parsing values ([`Snapshot`]) reads
 /// every attestation of the tree, which on a large store is most of the
 /// cost of a fetch or push.
+#[derive(Clone)]
 struct KeySnapshot {
     tree: String,
     values: BTreeSet<Key>,
@@ -2858,6 +2992,11 @@ impl<'a> AttestStore<'a> {
         // (is_git_ref, is_promised, value) by key, through the reader's
         // connection (read-only: a plan runs from a read-only .git too).
         let mut rows: BTreeMap<(String, String, String), (bool, bool, String)> = BTreeMap::new();
+        // Promised rows whose blobs this plan may read before hydrate
+        // resolves them: the blob id comes from the metadata tree, not from
+        // the row (a promised row's value is empty).
+        let mut promised_oids: BTreeMap<(String, String, String), String> = BTreeMap::new();
+        let read_promised = reads_promised_blobs(self.repo.root());
         // Attestation rows only: the input manifests are string rows too,
         // with their value inline (up to 150 KB each on vex), and a scan
         // that returned them read hundreds of megabytes (2.7.23).
@@ -2874,16 +3013,24 @@ impl<'a> AttestStore<'a> {
                 row.key.clone(),
             );
             if keys.contains(&key) {
+                if read_promised
+                    && row.is_promised
+                    && let Some(oid) = snapshot_blob(self.repo.root(), &row.target, &row.key)
+                    && is_oid(&oid)
+                {
+                    promised_oids.insert(key.clone(), oid);
+                }
                 rows.insert(key, (row.is_git_ref, row.is_promised, row.value));
             }
         }
         part("scan the store's rows");
-        let oids: BTreeSet<String> = rows
+        let mut oids: BTreeSet<String> = rows
             .values()
             .filter(|(is_ref, promised, _)| *is_ref && !*promised)
             .map(|(_, _, v)| v.trim().to_owned())
             .filter(|o| is_oid(o))
             .collect();
+        oids.extend(promised_oids.values().cloned());
         let blobs = self.read_blobs(&oids)?;
         part(&format!("read {} blobs", blobs.len()));
         for e in envs {
@@ -2895,7 +3042,10 @@ impl<'a> AttestStore<'a> {
             );
             let raw: Result<String, String> = match rows.get(&key) {
                 None => Err("the store no longer holds this key".to_owned()),
-                Some((_, true, _)) => Err(NOT_FETCHED.to_owned()),
+                Some((_, true, _)) => match promised_oids.get(&key).and_then(|o| blobs.get(o)) {
+                    Some(b) => Ok(stored_blob_text(b)),
+                    None => Err(NOT_FETCHED.to_owned()),
+                },
                 Some((true, _, v)) => match blobs.get(v.trim()) {
                     Some(b) => Ok(stored_blob_text(b)),
                     None => Err(format!(
@@ -3505,6 +3655,7 @@ impl<'a> AttestStore<'a> {
             });
         };
         let snap = self.snapshot_keys(&local)?;
+        remember_snapshot(self.repo.root(), &local, &snap);
         let oids: BTreeSet<String> = hinted
             .iter()
             .filter_map(|k| snap.value_blobs.get(k).cloned())
@@ -4266,7 +4417,14 @@ impl<'a> AttestStore<'a> {
                     Hydration::default(),
                 ));
             };
-            ctx.snap = Some(self.snapshot_keys(&local)?);
+            ctx.snap = Some(match cached_snapshot(self.repo.root(), &local) {
+                Some(snap) => snap,
+                None => {
+                    let snap = self.snapshot_keys(&local)?;
+                    remember_snapshot(self.repo.root(), &local, &snap);
+                    snap
+                }
+            });
         }
         let snap = ctx.snap.as_ref().expect("snapshot read above");
         let blobs_of = |keys: &[Key]| -> BTreeMap<Key, String> {
