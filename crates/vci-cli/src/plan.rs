@@ -2880,6 +2880,9 @@ fn plan_with(
     let mut hydrated = false;
     let mut hydrate_warning: Option<String> = None;
     let mut fetch_joined = false;
+    // Hydrate resolving promised rows beside the reads and verdicts, after
+    // prefetch has already brought those blobs in.
+    let mut hydrate_beside: Option<std::thread::JoinHandle<Option<String>>> = None;
     let probed: Vec<Probed> = std::thread::scope(|s| {
         // Keys are already local (`vci fetch`): download the hinted
         // envelopes, and on a small store the manifests and objects beside
@@ -2991,9 +2994,11 @@ fn plan_with(
             tell_ahead(fetch, store, &ctx.repo, &files, res);
             join_fetch(fetch, res);
             fetch_joined = true;
+            let mut prefetch_clean = false;
             if let Some(h) = ahead {
                 match h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)) {
                     Ok(done) => {
+                        prefetch_clean = done.error.is_none();
                         if let Some(e) = done.error {
                             let w = format!(
                                 "could not prefetch stored attestation values: {e}; the plan fetches what it reads"
@@ -3012,10 +3017,52 @@ fn plan_with(
                 }
             }
             if !res.projects.iter().all(|p| p.run_all.is_some()) {
-                // The main thread fetches the values while the probe
-                // threads finish resolving.
-                hydrate_warning = hydrate_plan_values(store, &ctx.repo, &files, res);
-                hydrated = true;
+                // Prefetch left the blobs here and the rows promised. The
+                // plan reads those blobs while hydrate resolves the rows,
+                // beside the probe threads that are still finishing.
+                if prefetch_clean && store.kind() == "git-meta" {
+                    vci_git::meta::set_read_promised_blobs(ctx.repo.root(), true);
+                    let ids: Vec<String> = verified_ids(&files, res)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    let choose = plan_chooser(store, &ctx.repo, res);
+                    let root = ctx.repo.root().to_owned();
+                    hydrate_beside = Some(std::thread::spawn(move || {
+                        let t = std::time::Instant::now();
+                        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                        let bg = match Repo::discover(&root) {
+                            Ok(repo) => vci_git::GitMetaStore::new(repo),
+                            Err(e) => {
+                                return Some(format!(
+                                    "could not fetch the stored attestation values this plan reads: {e}; units whose values were not fetched run"
+                                ));
+                            }
+                        };
+                        let warning = match bg.prefetch(Prefetch::Units {
+                            test_ids: &id_refs,
+                            choose: Some(&choose),
+                        }) {
+                            Ok(h) => h.error.map(|e| {
+                                format!(
+                                    "could not fetch {} stored attestation value(s): {e}; their units run",
+                                    h.unresolved
+                                )
+                            }),
+                            Err(e) => Some(format!(
+                                "could not fetch the stored attestation values this plan reads: {e:#}; units whose values were not fetched run"
+                            )),
+                        };
+                        timing("fetch the stored values the plan reads", t);
+                        warning
+                    }));
+                    hydrated = true;
+                } else {
+                    // The main thread fetches the values while the probe
+                    // threads finish resolving.
+                    hydrate_warning = hydrate_plan_values(store, &ctx.repo, &files, res);
+                    hydrated = true;
+                }
             }
         }
         handles
@@ -3340,6 +3387,16 @@ fn plan_with(
             .collect()
     });
     timing("verdicts (rehash inputs, check candidates)", t_verdicts);
+    if let Some(job) = hydrate_beside.take() {
+        hydrate_warning = job
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p));
+        vci_git::meta::set_read_promised_blobs(ctx.repo.root(), false);
+        if let Some(w) = hydrate_warning.take() {
+            eprintln!("vci: warning: {w}");
+            res.warnings.push(w);
+        }
+    }
     // The round trips to the remote for values from here on (2.10.1: a vex
     // plan made three, one after the other; see `round_two_objects`).
     let round_trips = vci_git::meta::value_round_trips();
