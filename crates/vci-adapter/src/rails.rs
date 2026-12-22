@@ -595,7 +595,7 @@ const RAILS_PROBE_PIPE_ENV: &str = "VCI_RAILS_PROBE_PIPE";
 
 /// The `-e` script of the probe that does not boot the application.
 fn light_script(rails_app: bool) -> String {
-    format!("require \"bundler/setup\"; VciCollector::Probe.light!({rails_app})")
+    format!("VciCollector::Probe.cached_light!({rails_app})")
 }
 
 /// The Rails adapter.
