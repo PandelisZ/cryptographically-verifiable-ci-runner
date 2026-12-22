@@ -7,7 +7,7 @@
 //! removed) and no `.env` file adds variables behind vci's back. Collection:
 //!
 //! ```text
-//! PYTHONPATH=<abs>/py/pytest-plugin VCI_OUT=<fresh dir> PYTHONPYCACHEPREFIX=<fresh dir> \
+//! PYTHONPATH=<abs>/py/pytest-plugin VCI_OUT=<fresh dir> PYTHONPYCACHEPREFIX=<cache dir> \
 //!   uv run --locked --exact --no-env-file pytest -p vci_pytest <tests/test_x.py>
 //! ```
 //!
@@ -15,8 +15,14 @@
 //! other entry); `-p vci_pytest` is the first `-p` on the command line so
 //! the plugin is imported before entry-point plugins, conftest files and
 //! test modules (a `-p` in `addopts` comes earlier and taints).
-//! `PYTHONPYCACHEPREFIX` points at a fresh directory so every module is
-//! compiled from the source that is hashed: bytecode in `__pycache__` can be
+//! `PYTHONPYCACHEPREFIX` points at a persistent cache directory outside the
+//! repository working tree (under `<git-common-dir>/vci/pycache/<key>`, or
+//! `$XDG_CACHE_HOME/vci/pycache/<key>`, falling back to a fresh temp dir),
+//! keyed by the interpreter and environment. Before spawning pytest workers,
+//! the repository subtree inside that cache is purged (keeping stdlib and
+//! virtualenv `site-packages` bytecode warm across runs), so every repository
+//! module is compiled from the source that is hashed while never writing
+//! `.pyc` files into the working tree: bytecode in `__pycache__` can be
 //! stale when a source was edited with its size and mtime preserved. (The
 //! environment probe, which imports only the standard library, reads the
 //! bytecode the interpreter ships instead: see `PytestAdapter::probe_cmd`.)
@@ -27,12 +33,14 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write as _;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -287,6 +295,10 @@ print("VCI-PROBE " + json.dumps({
     "dists": dists,
     "libs": ";".join(libs),
     "basePrefix": sys.base_prefix,
+    "prefix": sys.prefix,
+    "execPrefix": sys.exec_prefix,
+    "executable": os.path.realpath(sys.executable) if sys.executable else "",
+    "cacheTag": sys.implementation.cache_tag or "",
 }))
 "#;
 
@@ -300,12 +312,21 @@ struct EnvProbe {
     dists: InstalledExternals,
     /// `sys.base_prefix` of the interpreter.
     base_prefix: String,
+    /// `sys.prefix` (active virtualenv root, or `base_prefix` when none).
+    prefix: String,
+    /// `sys.exec_prefix`.
+    exec_prefix: String,
+    /// Canonicalized `sys.executable`.
+    executable: String,
+    /// `sys.implementation.cache_tag` (e.g. `cpython-314`).
+    cache_tag: String,
 }
 
 /// The pytest adapter.
 #[derive(Debug)]
 pub struct PytestAdapter {
     project_dir: Utf8PathBuf,
+    raw_project_dir: Utf8PathBuf,
     uv: OsString,
     plugin: Option<Utf8PathBuf>,
     probe: OnceLock<Result<EnvProbe, String>>,
@@ -394,14 +415,23 @@ pub fn pytest_jobs() -> usize {
 impl PytestAdapter {
     /// `project_dir` must be absolute (it is canonicalised if possible).
     pub fn new(project_dir: &Utf8Path) -> Self {
-        let project_dir = project_dir
+        let raw_project_dir = if project_dir.is_absolute() {
+            project_dir.to_owned()
+        } else {
+            std::env::current_dir()
+                .ok()
+                .and_then(|d| Utf8PathBuf::from_path_buf(d).ok())
+                .map_or_else(|| project_dir.to_owned(), |d| d.join(project_dir))
+        };
+        let project_dir = raw_project_dir
             .canonicalize_utf8()
-            .unwrap_or_else(|_| project_dir.to_owned());
+            .unwrap_or_else(|_| raw_project_dir.clone());
         let uv = std::env::var_os(UV_ENV)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "uv".into());
         Self {
             project_dir,
+            raw_project_dir,
             uv,
             plugin: None,
             probe: OnceLock::new(),
@@ -720,6 +750,12 @@ fn parse_probe(line: &str) -> Result<EnvProbe, AdapterError> {
         .flat_map(|(n, vs)| vs.iter().map(move |v| format!("{n}=={v}")))
         .collect();
     python_dists.sort();
+    let opt = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
     Ok(EnvProbe {
         versions: ToolVersions {
             runner: s("pytest")?,
@@ -730,12 +766,424 @@ fn parse_probe(line: &str) -> Result<EnvProbe, AdapterError> {
             ..Default::default()
         },
         dists,
-        base_prefix: v
-            .get("basePrefix")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        base_prefix: opt("basePrefix"),
+        prefix: opt("prefix"),
+        exec_prefix: opt("execPrefix"),
+        executable: opt("executable"),
+        cache_tag: opt("cacheTag"),
     })
+}
+
+/// Directory passed to Python as `PYTHONPYCACHEPREFIX` for one run.
+#[derive(Debug)]
+enum PycacheDir {
+    /// Persistent cache strictly outside the repo working tree (with the
+    /// repo subtree purged before workers start).
+    Persistent(Utf8PathBuf),
+    /// Ephemeral fallback when no persistent cache directory is usable.
+    Temp {
+        _guard: tempfile::TempDir,
+        path: Utf8PathBuf,
+    },
+}
+
+impl PycacheDir {
+    fn path(&self) -> &Utf8Path {
+        match self {
+            Self::Persistent(p) => p,
+            Self::Temp { path, .. } => path,
+        }
+    }
+
+    fn fresh_temp() -> Result<Self, AdapterError> {
+        let guard = tempfile::Builder::new().prefix("vci-pyc-").tempdir()?;
+        let path = utf8_tmp(&guard)?;
+        Ok(Self::Temp {
+            _guard: guard,
+            path,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitRepo {
+    /// Canonical working-tree root (ancestor containing `.git`).
+    root: Utf8PathBuf,
+    /// Uncanonicalized working-tree root as reached from `start`.
+    raw_root: Utf8PathBuf,
+    /// Resolved git common directory (e.g. `<root>/.git` or main repo's `.git`
+    /// for linked worktrees).
+    common_dir: Utf8PathBuf,
+}
+
+/// Locate the enclosing git repository's working-tree root and common git dir
+/// without spawning `git`.
+fn find_git_repo(start: &Utf8Path) -> Option<GitRepo> {
+    for dir in start.ancestors() {
+        let dot_git = dir.join(".git");
+        let git_dir = if dot_git.is_dir() {
+            dot_git
+        } else if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let raw = content
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("gitdir:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let p = Utf8Path::new(raw);
+            if p.is_absolute() {
+                p.to_owned()
+            } else {
+                dir.join(p)
+            }
+        } else {
+            continue;
+        };
+        let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
+            Ok(s) if !s.trim().is_empty() => {
+                let c = Utf8Path::new(s.trim());
+                if c.is_absolute() {
+                    c.to_owned()
+                } else {
+                    git_dir.join(c)
+                }
+            }
+            _ => git_dir,
+        };
+        let common_dir = common_dir.canonicalize_utf8().unwrap_or(common_dir);
+        if !common_dir.is_dir() {
+            return None;
+        }
+        let raw_root = dir.to_owned();
+        let root = dir.canonicalize_utf8().unwrap_or_else(|_| raw_root.clone());
+        return Some(GitRepo {
+            root,
+            raw_root,
+            common_dir,
+        });
+    }
+    None
+}
+
+fn env_var(env: &ChildEnv, key: &str) -> Option<OsString> {
+    match env {
+        Some(vars) => vars
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone()),
+        None => std::env::var_os(key),
+    }
+}
+
+/// User-level cache base directory (`$XDG_CACHE_HOME`, else `$HOME/.cache` on
+/// Unix or `$LOCALAPPDATA` on Windows). Relative paths are ignored per the XDG
+/// Base Directory Specification.
+fn xdg_cache_root(env: &ChildEnv) -> Option<Utf8PathBuf> {
+    if let Some(v) = env_var(env, "XDG_CACHE_HOME")
+        && let Ok(p) = Utf8PathBuf::from_path_buf(v.into())
+        && p.is_absolute()
+    {
+        return Some(p);
+    }
+    #[cfg(windows)]
+    if let Some(v) = env_var(env, "LOCALAPPDATA")
+        && let Ok(p) = Utf8PathBuf::from_path_buf(v.into())
+        && p.is_absolute()
+    {
+        return Some(p);
+    }
+    if let Some(v) = env_var(env, "HOME")
+        && let Ok(p) = Utf8PathBuf::from_path_buf(v.into())
+        && p.is_absolute()
+    {
+        return Some(p.join(".cache"));
+    }
+    None
+}
+
+/// Resolve `path` for containment checks even when its leaf components do not
+/// exist yet: canonicalize the deepest existing ancestor and lexically apply
+/// the remaining components.
+fn resolve_for_containment(path: &Utf8Path) -> Option<Utf8PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut existing = path.to_owned();
+    let mut tail: Vec<String> = Vec::new();
+    while !existing.exists() {
+        let name = existing.file_name()?.to_owned();
+        tail.push(name);
+        existing = existing.parent()?.to_owned();
+    }
+    let mut out = existing.canonicalize_utf8().ok()?;
+    for seg in tail.into_iter().rev() {
+        match seg.as_str() {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            _ => out.push(seg),
+        }
+    }
+    Some(out)
+}
+
+fn is_inside_any(path: &Utf8Path, roots: &[Utf8PathBuf]) -> bool {
+    let resolved = resolve_for_containment(path);
+    roots.iter().any(|root| {
+        path.starts_with(root) || resolved.as_deref().is_some_and(|r| r.starts_with(root))
+    })
+}
+
+fn sanitize_key_part(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Collision-free cache directory key for one interpreter + virtualenv.
+///
+/// Keying by implementation, Python version, cache tag, executable, base
+/// prefix, and virtualenv prefix guarantees that distinct interpreters never
+/// collide and distinct project virtualenvs in a monorepo never purge each
+/// other's bytecode.
+fn pycache_key(probe: &EnvProbe) -> String {
+    let mut h = Sha256::new();
+    for field in [
+        probe.versions.implementation.as_str(),
+        probe.versions.python.as_str(),
+        probe.cache_tag.as_str(),
+        probe.executable.as_str(),
+        probe.base_prefix.as_str(),
+        probe.prefix.as_str(),
+        probe.exec_prefix.as_str(),
+    ] {
+        h.update(field.as_bytes());
+        h.update(b"\0");
+    }
+    let digest = hex::encode(h.finalize());
+    let tag = if !probe.cache_tag.is_empty() {
+        sanitize_key_part(&probe.cache_tag)
+    } else {
+        sanitize_key_part(&format!(
+            "{}-{}",
+            probe.versions.implementation, probe.versions.python
+        ))
+    };
+    if tag.is_empty() {
+        digest[..16].to_owned()
+    } else {
+        format!("{tag}-{}", &digest[..16])
+    }
+}
+
+/// Mirror CPython's `importlib._bootstrap_external.cache_from_source` directory
+/// mapping under `PYTHONPYCACHEPREFIX`: strip any Windows verbatim prefix and
+/// drive letter, strip leading path separators, and join onto `pycache`.
+///
+/// Returns `None` if `abs_dir` maps to the empty relative path (e.g. `/` or
+/// `C:\`), so callers can never accidentally purge the whole cache root.
+fn pycache_subpath(pycache: &Utf8Path, abs_dir: &Utf8Path) -> Option<Utf8PathBuf> {
+    let mut s = abs_dir.as_str();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0] != b'/' && bytes[0] != b'\\' {
+        s = &s[2..];
+    }
+    let rel = s.trim_start_matches(['/', '\\']);
+    if rel.is_empty() {
+        return None;
+    }
+    let mut out = pycache.to_owned();
+    for seg in rel.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => return None,
+            _ => out.push(seg),
+        }
+    }
+    (out != pycache).then_some(out)
+}
+
+fn remove_file_ignoring_not_found(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_dir_all_ignoring_not_found(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove `path` and everything underneath it except any directory listed in
+/// `preserve` (and its ancestors along the path to it). Never follows symlinks.
+fn purge_except(path: &Path, preserve: &[std::path::PathBuf]) -> std::io::Result<()> {
+    if preserve.iter().any(|p| p == path) {
+        return Ok(());
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return remove_file_ignoring_not_found(path);
+    }
+    let has_preserved_descendant = preserve.iter().any(|p| p != path && p.starts_with(path));
+    if !has_preserved_descendant {
+        return remove_dir_all_ignoring_not_found(path);
+    }
+    for entry in std::fs::read_dir(path)? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        purge_except(&entry.path(), preserve)?;
+    }
+    Ok(())
+}
+
+fn push_unique(list: &mut Vec<Utf8PathBuf>, p: Utf8PathBuf) {
+    if !list.contains(&p) {
+        list.push(p);
+    }
+}
+
+/// Drop any path that is already a descendant of another path in `roots`.
+fn prune_descendants(roots: Vec<Utf8PathBuf>) -> Vec<Utf8PathBuf> {
+    roots
+        .iter()
+        .filter(|cand| {
+            !roots
+                .iter()
+                .any(|other| other != *cand && cand.starts_with(other))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Ensure `candidate` exists, is writable, and has every repository subtree in
+/// `purge_roots` purged (keeping `preserve_roots`, i.e. the active virtualenv,
+/// warm). Any I/O error fails the candidate so the caller falls back cleanly
+/// rather than risking stale repo bytecode.
+fn prepare_persistent_pycache(
+    candidate: &Utf8Path,
+    purge_roots: &[Utf8PathBuf],
+    preserve_roots: &[Utf8PathBuf],
+) -> std::io::Result<Utf8PathBuf> {
+    std::fs::create_dir_all(candidate)?;
+    let _write_probe = tempfile::NamedTempFile::new_in(candidate)?;
+    let pycache = candidate
+        .canonicalize_utf8()
+        .unwrap_or_else(|_| candidate.to_owned());
+    let preserve_subpaths: Vec<std::path::PathBuf> = preserve_roots
+        .iter()
+        .filter_map(|v| pycache_subpath(&pycache, v))
+        .map(Utf8PathBuf::into_std_path_buf)
+        .collect();
+    for root in purge_roots {
+        let sub = pycache_subpath(&pycache, root).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cannot map repo root {root} into pycache {pycache}"),
+            )
+        })?;
+        purge_except(sub.as_std_path(), &preserve_subpaths)?;
+    }
+    Ok(pycache)
+}
+
+impl PytestAdapter {
+    /// Prepare `PYTHONPYCACHEPREFIX` once before spawning pytest workers:
+    ///
+    /// 1. Prefer `<git-common-dir>/vci/pycache/<key>` when inside a git repo
+    ///    (outside the working tree, cleaned up automatically with the clone).
+    /// 2. Fall back to `$XDG_CACHE_HOME/vci/pycache/<key>` (or `$HOME/.cache`),
+    ///    only if strictly outside the repository working tree.
+    /// 3. Purge the repository subtree inside the cache (preserving stdlib and
+    ///    the active virtualenv's `site-packages`) so repo `.py` files can
+    ///    never execute stale `.pyc` bytecode across runs.
+    /// 4. If probing fails or no persistent directory is writable/purgeable,
+    ///    fall back to a fresh ephemeral temp dir.
+    fn prepare_pycache(&self, env: &ChildEnv) -> Result<PycacheDir, AdapterError> {
+        let Ok(probe) = self.probe(env) else {
+            return PycacheDir::fresh_temp();
+        };
+        let key = pycache_key(&probe);
+
+        let git_repo = find_git_repo(&self.project_dir);
+        let raw_git_repo = if self.raw_project_dir != self.project_dir {
+            find_git_repo(&self.raw_project_dir)
+        } else {
+            None
+        };
+
+        let mut working_tree_roots = Vec::new();
+        if let Some(ref g) = git_repo {
+            push_unique(&mut working_tree_roots, g.root.clone());
+            push_unique(&mut working_tree_roots, g.raw_root.clone());
+        }
+        if let Some(ref g) = raw_git_repo {
+            push_unique(&mut working_tree_roots, g.root.clone());
+            push_unique(&mut working_tree_roots, g.raw_root.clone());
+        }
+        push_unique(&mut working_tree_roots, self.project_dir.clone());
+        push_unique(&mut working_tree_roots, self.raw_project_dir.clone());
+        let purge_roots = prune_descendants(working_tree_roots.clone());
+
+        let mut preserve_roots = Vec::new();
+        for cand in [&probe.prefix, &probe.exec_prefix] {
+            if cand.is_empty() || cand == &probe.base_prefix {
+                continue;
+            }
+            let raw = Utf8PathBuf::from(cand);
+            if !raw.is_absolute() {
+                continue;
+            }
+            let canon = raw.canonicalize_utf8().unwrap_or_else(|_| raw.clone());
+            for v in [raw, canon] {
+                let is_root = working_tree_roots.iter().any(|r| r == &v);
+                if !is_root {
+                    push_unique(&mut preserve_roots, v);
+                }
+            }
+        }
+
+        let mut candidates = Vec::new();
+        if let Some(ref g) = git_repo {
+            candidates.push(g.common_dir.join("vci").join("pycache").join(&key));
+        }
+        if let Some(xdg) = xdg_cache_root(env) {
+            let dir = xdg.join("vci").join("pycache").join(&key);
+            if !is_inside_any(&dir, &working_tree_roots) {
+                candidates.push(dir);
+            }
+        }
+
+        for cand in candidates {
+            if let Ok(dir) = prepare_persistent_pycache(&cand, &purge_roots, &preserve_roots) {
+                return Ok(PycacheDir::Persistent(dir));
+            }
+        }
+        PycacheDir::fresh_temp()
+    }
 }
 
 impl Adapter for PytestAdapter {
@@ -836,14 +1284,14 @@ impl Adapter for PytestAdapter {
     }
 
     /// One `pytest` process per file, at most [`pytest_jobs`] at a time,
-    /// sharing one fresh bytecode directory. Each process's output is written
-    /// to stderr as one block when it ends. The exit code is
+    /// sharing one persistent external bytecode directory whose repository
+    /// subtree was purged before workers start. Each process's output is
+    /// written to stderr as one block when it ends. The exit code is
     /// [`per_file_pytest`]'s.
     fn run_collect(&self, files: &[String], env: &ChildEnv) -> Result<RunOutput, AdapterError> {
         let plugin = self.plugin_dir()?;
-        let pyc = tempfile::Builder::new().prefix("vci-pyc-").tempdir()?;
-        let pyc = utf8_tmp(&pyc)?;
-        per_file_pytest(files, |f| self.run_one(&plugin, f, env, &pyc))
+        let pyc = self.prepare_pycache(env)?;
+        per_file_pytest(files, |f| self.run_one(&plugin, f, env, pyc.path()))
     }
 
     /// With files: one `uv run pytest <file>` per file (in parallel, like
@@ -851,14 +1299,13 @@ impl Adapter for PytestAdapter {
     /// attestations were made with (one file's module-level side effects never
     /// reach another). Without files: the whole suite in one process.
     fn run_plain(&self, files: &[String], env: &ChildEnv) -> Result<Option<i32>, AdapterError> {
-        let pyc = tempfile::Builder::new().prefix("vci-pyc-").tempdir()?;
-        let pyc = utf8_tmp(&pyc)?;
+        let pyc = self.prepare_pycache(env)?;
         if files.is_empty() {
-            let mut cmd = self.uv_run(env, &pyc);
+            let mut cmd = self.uv_run(env, pyc.path());
             cmd.arg("pytest").stdout(std::io::stderr());
             return Ok(cmd.status().map_err(|e| self.not_installed(e))?.code());
         }
-        Ok(per_file_pytest(files, |f| self.run_one_plain(f, env, &pyc))?.exit_code)
+        Ok(per_file_pytest(files, |f| self.run_one_plain(f, env, pyc.path()))?.exit_code)
     }
 }
 
@@ -1030,5 +1477,226 @@ mod tests {
         std::fs::create_dir(d.join("vci_pytest")).unwrap();
         std::fs::write(d.join("vci_pytest/__init__.py"), "").unwrap();
         assert!(a.plugin_dir().is_ok());
+    }
+
+    #[test]
+    fn pycache_subpath_mirrors_cpython_and_rejects_roots() {
+        let base = Utf8Path::new("/cache/pyc");
+        assert_eq!(
+            pycache_subpath(base, Utf8Path::new("/repo/demo/pytest-app")),
+            Some(Utf8PathBuf::from("/cache/pyc/repo/demo/pytest-app"))
+        );
+        assert_eq!(
+            pycache_subpath(base, Utf8Path::new(r"C:\Users\dev\repo")),
+            Some(Utf8PathBuf::from("/cache/pyc/Users/dev/repo"))
+        );
+        assert_eq!(
+            pycache_subpath(base, Utf8Path::new(r"\\?\D:\work\repo")),
+            Some(Utf8PathBuf::from("/cache/pyc/work/repo"))
+        );
+        assert_eq!(pycache_subpath(base, Utf8Path::new("/")), None);
+        assert_eq!(pycache_subpath(base, Utf8Path::new(r"C:\")), None);
+        assert_eq!(
+            pycache_subpath(base, Utf8Path::new("/repo/../escape")),
+            None
+        );
+    }
+
+    #[test]
+    fn pycache_key_separates_interpreters_and_venvs() {
+        let make = |python: &str, impl_name: &str, tag: &str, exe: &str, venv: &str| EnvProbe {
+            versions: ToolVersions {
+                runner: "9.1.1".into(),
+                python: python.into(),
+                implementation: impl_name.into(),
+                ..Default::default()
+            },
+            dists: BTreeMap::new(),
+            base_prefix: "/uv/py".into(),
+            prefix: venv.into(),
+            exec_prefix: venv.into(),
+            executable: exe.into(),
+            cache_tag: tag.into(),
+        };
+        let k1 = pycache_key(&make(
+            "3.14.4",
+            "cpython",
+            "cpython-314",
+            "/uv/py/bin/python3.14",
+            "/repo/.venv",
+        ));
+        let k2 = pycache_key(&make(
+            "3.14.5",
+            "cpython",
+            "cpython-314",
+            "/uv/py/bin/python3.14",
+            "/repo/.venv",
+        ));
+        let k3 = pycache_key(&make(
+            "3.14.4",
+            "pypy",
+            "pypy314",
+            "/uv/py/bin/python3.14",
+            "/repo/.venv",
+        ));
+        let k4 = pycache_key(&make(
+            "3.14.4",
+            "cpython",
+            "cpython-314",
+            "/other/bin/python3.14",
+            "/repo/.venv",
+        ));
+        let k5 = pycache_key(&make(
+            "3.14.4",
+            "cpython",
+            "cpython-314",
+            "/uv/py/bin/python3.14",
+            "/repo/sub/.venv",
+        ));
+        assert!(k1.starts_with("cpython-314-"), "{k1}");
+        for other in [&k2, &k3, &k4, &k5] {
+            assert_ne!(&k1, other);
+        }
+    }
+
+    #[test]
+    fn find_git_repo_handles_normal_nested_and_worktree_layouts() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let repo = base.join("main-repo");
+        let sub = repo.join("demo/pytest-app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let found = find_git_repo(&sub).unwrap();
+        assert_eq!(found.root, repo);
+        assert_eq!(found.common_dir, repo.join(".git"));
+
+        // Linked worktree: `.git` is a file pointing to `main-repo/.git/worktrees/wt1`
+        // whose `commondir` points back to `../..`.
+        let wt_git = repo.join(".git/worktrees/wt1");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        let wt = base.join("wt1");
+        std::fs::create_dir_all(wt.join("pkg")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {wt_git}\n")).unwrap();
+
+        let wt_found = find_git_repo(&wt.join("pkg")).unwrap();
+        assert_eq!(wt_found.root, wt);
+        assert_eq!(wt_found.common_dir, repo.join(".git"));
+    }
+
+    #[test]
+    fn purge_except_removes_repo_bytecode_while_preserving_venv_and_stdlib() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let pyc = base.join("pycache");
+        let repo = Utf8PathBuf::from("/workspace/repo");
+        let venv = repo.join("demo/.venv");
+
+        let write_pyc = |rel: &str| {
+            let p = pyc.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"pyc").unwrap();
+            p
+        };
+
+        let stdlib_pyc = write_pyc("uv/python/lib/os.cpython-314.pyc");
+        let venv_pyc = write_pyc("workspace/repo/demo/.venv/lib/pytest.cpython-314.pyc");
+        let sibling_venv_pyc = write_pyc("workspace/repo/demo/.venv-other/evil.cpython-314.pyc");
+        let root_pyc = write_pyc("workspace/repo/conftest.cpython-314.pyc");
+        let src_pyc = write_pyc("workspace/repo/demo/src/a.cpython-314.pyc");
+        let test_pyc = write_pyc("workspace/repo/demo/tests/test_a.cpython-314-pytest-9.1.1.pyc");
+
+        let got = prepare_persistent_pycache(&pyc, &[repo], &[venv]).unwrap();
+        assert_eq!(got, pyc);
+        assert!(stdlib_pyc.exists(), "stdlib bytecode must stay warm");
+        assert!(venv_pyc.exists(), "active venv bytecode must stay warm");
+        assert!(
+            !sibling_venv_pyc.exists(),
+            "similarly-named sibling must be purged"
+        );
+        assert!(
+            !root_pyc.exists(),
+            "root-level repo bytecode must be purged"
+        );
+        assert!(!src_pyc.exists(), "src repo bytecode must be purged");
+        assert!(!test_pyc.exists(), "test repo bytecode must be purged");
+    }
+
+    #[test]
+    fn prepare_pycache_rejects_in_tree_xdg_and_falls_back_when_unwritable() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        let adapter = PytestAdapter::new(&repo);
+        let probe = EnvProbe {
+            versions: ToolVersions {
+                runner: "9.1.1".into(),
+                python: "3.14.4".into(),
+                implementation: "cpython".into(),
+                ..Default::default()
+            },
+            dists: BTreeMap::new(),
+            base_prefix: "/uv/py".into(),
+            prefix: repo.join(".venv").to_string(),
+            exec_prefix: repo.join(".venv").to_string(),
+            executable: "/uv/py/bin/python3.14".into(),
+            cache_tag: "cpython-314".into(),
+        };
+        let _ = adapter.probe.set(Ok(probe));
+
+        // 1. Inside a git repo: uses `<repo>/.git/vci/pycache/<key>`.
+        let p1 = adapter.prepare_pycache(&Some(vec![])).unwrap();
+        assert!(
+            matches!(&p1, PycacheDir::Persistent(p) if p.starts_with(repo.join(".git/vci/pycache"))),
+            "{p1:?}"
+        );
+
+        // 2. Block `.git/vci` with a regular file so git-dir cache is unwritable
+        // (works identically under root and non-root) and point XDG_CACHE_HOME
+        // inside the working tree: must reject in-tree XDG and fall back to Temp.
+        std::fs::remove_dir_all(repo.join(".git/vci")).unwrap();
+        std::fs::write(repo.join(".git/vci"), b"not-a-dir").unwrap();
+
+        let in_tree_env = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            repo.join(".cache").into_os_string(),
+        )]);
+        let p2 = adapter.prepare_pycache(&in_tree_env).unwrap();
+        assert!(
+            matches!(&p2, PycacheDir::Temp { .. }),
+            "must reject in-tree XDG_CACHE_HOME and fall back to temp: {p2:?}"
+        );
+        assert!(!repo.join(".cache").exists());
+
+        // 3. With an external XDG_CACHE_HOME outside the working tree: uses XDG.
+        let ext_xdg = base.join("xdg");
+        let ext_env = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            ext_xdg.clone().into_os_string(),
+        )]);
+        let p3 = adapter.prepare_pycache(&ext_env).unwrap();
+        assert!(
+            matches!(&p3, PycacheDir::Persistent(p) if p.starts_with(ext_xdg.join("vci/pycache"))),
+            "{p3:?}"
+        );
+
+        // 4. With an unwritable external XDG_CACHE_HOME (blocked by regular file):
+        // falls back cleanly to Temp.
+        let blocked_xdg = base.join("blocked-xdg");
+        std::fs::write(&blocked_xdg, b"not-a-dir").unwrap();
+        let blocked_env = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            blocked_xdg.into_os_string(),
+        )]);
+        let p4 = adapter.prepare_pycache(&blocked_env).unwrap();
+        assert!(
+            matches!(&p4, PycacheDir::Temp { .. }),
+            "must fall back to temp when all persistent candidates fail: {p4:?}"
+        );
     }
 }

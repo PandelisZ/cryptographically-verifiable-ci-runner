@@ -389,3 +389,213 @@ fn plain_runs_isolate_files_like_the_attestations() {
         .unwrap();
     assert!(!st.status.success(), "control: shared process must fail");
 }
+
+fn find_files_with_suffix(dir: &std::path::Path, suffix: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.to_string_lossy().ends_with(suffix) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Persistent `PYTHONPYCACHEPREFIX` keeps stdlib + `.venv` bytecode warm in
+/// `.git/vci/pycache/<key>` without touching the working tree, purges repo
+/// `.pyc` files before every run (so same-second `.py` edits with preserved
+/// size and mtime cannot execute stale bytecode), and records `.py` source
+/// paths (never `.pyc`) in collector observations.
+#[test]
+fn persistent_pycache_keeps_tree_clean_purges_repo_bytecode_and_catches_same_second_edits() {
+    if !uv_available() {
+        return;
+    }
+    let Some((_t, dir)) = copy_fixture() else {
+        return;
+    };
+    std::fs::create_dir(dir.join(".git")).unwrap();
+
+    let src_mtime = std::fs::metadata(dir.join("src"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let tests_mtime = std::fs::metadata(dir.join("tests"))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let a = adapter(&dir);
+    let out1 = a
+        .run_collect(&["tests/test_a.py".into(), "tests/test_b.py".into()], &None)
+        .unwrap();
+    assert_eq!(out1.exit_code, Some(0));
+
+    // Cache lives under `.git/vci/pycache/<key>`, populated with `.venv` + stdlib `.pyc`.
+    let pycache_root = dir.join(".git/vci/pycache");
+    assert!(
+        pycache_root.is_dir(),
+        "expected persistent cache at {pycache_root}"
+    );
+    let cached_pycs = find_files_with_suffix(pycache_root.as_std_path(), ".pyc");
+    assert!(
+        cached_pycs
+            .iter()
+            .any(|p| p.to_string_lossy().contains(".venv")),
+        "expected .venv bytecode in persistent cache: {cached_pycs:?}"
+    );
+
+    // Working tree must remain untouched: no `__pycache__`, no `.pyc`, unchanged dir mtimes.
+    assert!(!dir.join("src/__pycache__").exists());
+    assert!(!dir.join("tests/__pycache__").exists());
+    assert!(find_files_with_suffix(dir.join("src").as_std_path(), ".pyc").is_empty());
+    assert!(find_files_with_suffix(dir.join("tests").as_std_path(), ".pyc").is_empty());
+    assert_eq!(
+        std::fs::metadata(dir.join("src"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        src_mtime,
+        "src/ directory mtime must not change"
+    );
+    assert_eq!(
+        std::fs::metadata(dir.join("tests"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        tests_mtime,
+        "tests/ directory mtime must not change"
+    );
+
+    // Warm second run: still records `.py` source paths (never `.pyc`), zero taints.
+    let out2 = a
+        .run_collect(&["tests/test_a.py".into(), "tests/test_b.py".into()], &None)
+        .unwrap();
+    assert_eq!(out2.exit_code, Some(0));
+    for obs in &out2.files {
+        assert!(obs.taints.is_empty(), "{:?}", obs.taints);
+        for p in obs
+            .modules
+            .iter()
+            .chain(obs.reads.iter())
+            .chain(obs.writes.iter())
+        {
+            assert!(
+                !p.as_str().ends_with(".pyc"),
+                "collector must record .py sources, not .pyc: {p}"
+            );
+        }
+        for p in &obs.probes {
+            assert!(
+                !p.starts_with(&pycache_root),
+                "pycache paths must never leak into probes: {p}"
+            );
+        }
+    }
+    let obs_a = out2
+        .files
+        .iter()
+        .find(|o| o.test_id == "tests/test_a.py")
+        .unwrap();
+    assert!(obs_a.modules.contains(&dir.join("src/a.py")));
+    assert!(obs_a.modules.contains(&dir.join("tests/test_a.py")));
+
+    // Edit `src/a.py` with identical byte length and identical mtime (same-second edit).
+    let src_a = dir.join("src/a.py");
+    let before_a = std::fs::metadata(&src_a).unwrap().modified().unwrap();
+    let orig_a = std::fs::read_to_string(&src_a).unwrap();
+    assert!(orig_a.contains("x + y"));
+    let edited_a = orig_a.replace("x + y", "x - y");
+    assert_eq!(edited_a.len(), orig_a.len());
+    std::fs::write(&src_a, &edited_a).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&src_a)
+        .unwrap()
+        .set_modified(before_a)
+        .unwrap();
+
+    let out3 = a.run_collect(&["tests/test_a.py".into()], &None).unwrap();
+    let r3 = out3.files[0].result.as_ref().unwrap();
+    assert!(
+        !r3.is_pass(),
+        "same-second edit to src/a.py must not execute cached repo bytecode: {r3:?}"
+    );
+    // `.venv` bytecode survived the repo-subtree purge.
+    assert!(
+        find_files_with_suffix(pycache_root.as_std_path(), ".pyc")
+            .iter()
+            .any(|p| p.to_string_lossy().contains(".venv")),
+        ".venv bytecode must survive repo-subtree purge"
+    );
+
+    // Restore `src/a.py` and make a same-second, same-size edit to `tests/test_a.py`
+    // (verifying pytest's assertion-rewritten `.pyc` is also purged).
+    std::fs::write(&src_a, &orig_a).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&src_a)
+        .unwrap()
+        .set_modified(before_a)
+        .unwrap();
+    let test_a = dir.join("tests/test_a.py");
+    let before_t = std::fs::metadata(&test_a).unwrap().modified().unwrap();
+    let orig_t = std::fs::read_to_string(&test_a).unwrap();
+    assert!(orig_t.contains("== 3"));
+    let edited_t = orig_t.replace("== 3", "== 4");
+    assert_eq!(edited_t.len(), orig_t.len());
+    std::fs::write(&test_a, &edited_t).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&test_a)
+        .unwrap()
+        .set_modified(before_t)
+        .unwrap();
+
+    let out4 = a.run_collect(&["tests/test_a.py".into()], &None).unwrap();
+    let r4 = out4.files[0].result.as_ref().unwrap();
+    assert!(
+        !r4.is_pass(),
+        "same-second edit to tests/test_a.py must not execute cached assertion-rewritten bytecode: {r4:?}"
+    );
+}
+
+#[test]
+fn persistent_pycache_falls_back_cleanly_when_cache_dirs_are_unwritable() {
+    if !uv_available() {
+        return;
+    }
+    let Some((_t, dir)) = copy_fixture() else {
+        return;
+    };
+    // Block `.git/vci` and `$XDG_CACHE_HOME/vci` with regular files so vci's
+    // persistent cache paths fail creation (while `$XDG_CACHE_HOME/uv` remains
+    // writable for `uv` itself) and verify the tempdir fallback works cleanly.
+    std::fs::create_dir(dir.join(".git")).unwrap();
+    std::fs::write(dir.join(".git/vci"), b"not-a-dir").unwrap();
+    let xdg = dir.parent().unwrap().join("xdg");
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::write(xdg.join("vci"), b"not-a-dir").unwrap();
+
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| k != "VIRTUAL_ENV" && k != "XDG_CACHE_HOME")
+        .collect();
+    vars.push(("XDG_CACHE_HOME".into(), xdg.into_os_string()));
+    let env = Some(vars);
+
+    let a = adapter(&dir);
+    let out = a.run_collect(&["tests/test_a.py".into()], &env).unwrap();
+    assert_eq!(out.exit_code, Some(0));
+    assert!(out.files[0].taints.is_empty(), "{:?}", out.files[0].taints);
+    assert!(out.files[0].result.as_ref().unwrap().is_pass());
+    assert!(!dir.join("src/__pycache__").exists());
+    assert!(!dir.join("tests/__pycache__").exists());
+}
