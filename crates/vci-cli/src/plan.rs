@@ -2909,6 +2909,21 @@ fn plan_with(
             let _ = fetch_started_rx.recv();
         }
         let (listed_tx, listed_rx) = std::sync::mpsc::channel();
+        // `go list` is a burst of compiler work. Beside the blob fetch it
+        // stretches that download, and on this plan the fetch is often the
+        // last wait. The other projects list first; a Go project lists once
+        // those listings are in, still beside the fetch. The listing itself
+        // is unchanged. A plan that is not prefetching keeps starting every
+        // project together. Dropping the gate releases a Go listing if the
+        // other listings never arrive.
+        let defer_go = ahead.is_some()
+            && ctx
+                .projects
+                .iter()
+                .zip(&starts)
+                .any(|(p, start)| p.adapter.name() == "go" && start.run_all.is_none());
+        let (go_gate_tx, go_gate_rx) = std::sync::mpsc::channel::<()>();
+        let go_gate_rx = std::sync::Arc::new(std::sync::Mutex::new(go_gate_rx));
         let handles: Vec<_> = ctx
             .projects
             .iter()
@@ -2919,7 +2934,14 @@ fn plan_with(
                 let (ctx, repo_id) = (&ctx, &repo_id);
                 let (early, skip) = (opts.early, not_early[i]);
                 let listed_tx = listed_tx.clone();
+                let wait_for_others =
+                    defer_go && p.adapter.name() == "go" && start.run_all.is_none();
+                let go_gate_rx = std::sync::Arc::clone(&go_gate_rx);
                 s.spawn(move || {
+                    if wait_for_others {
+                        let rx = go_gate_rx.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = rx.recv();
+                    }
                     if skip {
                         let _ = listed_tx.send((i, Ok(Vec::new())));
                         return Probed {
@@ -2953,12 +2975,28 @@ fn plan_with(
         // partial listing.
         let mut listed: Vec<Option<Result<Vec<TestFile>, String>>> =
             (0..ctx.projects.len()).map(|_| None).collect();
+        let go_waiting = ctx
+            .projects
+            .iter()
+            .zip(&starts)
+            .filter(|(p, start)| {
+                defer_go && p.adapter.name() == "go" && start.run_all.is_none()
+            })
+            .count();
+        let mut go_gate_tx = Some(go_gate_tx);
         for _ in 0..ctx.projects.len() {
+            if go_gate_tx.is_some()
+                && listed.iter().filter(|g| g.is_some()).count()
+                    >= ctx.projects.len() - go_waiting
+            {
+                go_gate_tx = None;
+            }
             match listed_rx.recv() {
                 Ok((i, got)) => listed[i] = Some(got),
                 Err(_) => break,
             }
         }
+        drop(go_gate_tx);
         if listed.iter().all(Option::is_some) {
             for ((p, start), got) in ctx.projects.iter().zip(&starts).zip(listed) {
                 let mut run_all = start.run_all.clone();
