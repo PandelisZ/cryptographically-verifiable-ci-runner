@@ -1933,11 +1933,28 @@ mod tests {
         );
     }
 
+    /// Write an executable shell script from a child process so this
+    /// multi-threaded test binary never holds a write fd on the script's inode
+    /// across a sibling thread's `fork()` (which otherwise races with `execve`
+    /// and triggers `ETXTBSY` / "Text file busy" on Linux).
+    #[cfg(unix)]
+    fn write_executable_script(path: &Utf8Path, body: &str) {
+        let st = Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#,
+                "_",
+                path.as_str(),
+                body,
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success(), "failed to create test script {path}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn multi_package_workspace_warms_once_reuses_artifacts_and_isolates_depinfo() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         if Command::new("cargo").arg("--version").output().is_err() {
             return;
         }
@@ -1995,14 +2012,12 @@ mod tests {
         let real_cargo = String::from_utf8_lossy(&real_cargo).trim().to_owned();
         let log = root.join("cargo.log");
         let wrapper = root.join("cargo-wrap");
-        std::fs::write(
+        write_executable_script(
             &wrapper,
-            format!(
+            &format!(
                 "#!/bin/sh\nif [ \"$1\" = \"test\" ]; then echo \"$*\" >> {log}; fi\nexec {real_cargo} \"$@\"\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let adapter = CargoAdapter {
             project_dir: ws.clone(),
@@ -2096,8 +2111,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn conflicting_feature_packages_warm_up_separately_and_reuse_artifacts() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         if Command::new("cargo").arg("--version").output().is_err() {
             return;
         }
@@ -2154,14 +2167,12 @@ mod tests {
         let real_cargo = String::from_utf8_lossy(&real_cargo).trim().to_owned();
         let log = root.join("cargo.log");
         let wrapper = root.join("cargo-wrap");
-        std::fs::write(
+        write_executable_script(
             &wrapper,
-            format!(
+            &format!(
                 "#!/bin/sh\nif [ \"$1\" = \"test\" ]; then echo \"$*\" >> {log}; fi\nexec {real_cargo} \"$@\"\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let adapter = CargoAdapter {
             project_dir: ws.clone(),
