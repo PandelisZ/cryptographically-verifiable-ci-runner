@@ -406,7 +406,10 @@ project dir, and sends Vitest's stdout to stderr so the CLI's stdout stays machi
 
 All commands run with cwd = project dir through `uv run --locked --exact --no-env-file` (`$VCI_UV`, default `uv`;
 `UV_RUN_ARGS`), with the child env applied, `UV_ENV_FILE` removed, `UV_NO_ENV_FILE=1`,
-`PYTHONPYCACHEPREFIX=<fresh temp dir>` (bytecode is always compiled from the hashed sources) and `PYTHONPATH` removed
+`PYTHONPYCACHEPREFIX=<persistent external cache dir>` (under `<git-common-dir>/vci/pycache/<key>` or
+`$XDG_CACHE_HOME/vci/pycache/<key>`, falling back to a fresh temp dir; repository bytecode is purged before each run so
+repo modules are always compiled from the hashed sources while stdlib and virtualenv bytecode stay warm) and
+`PYTHONPATH` removed
 unless set below:
 
 - `list_test_files`: no process. pytest's collection rules applied in Rust (`crates/vci-adapter/src/pytest_list.rs`):

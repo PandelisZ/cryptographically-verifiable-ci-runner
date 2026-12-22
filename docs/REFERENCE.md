@@ -305,12 +305,13 @@ vci plan --base-ref origin/main                    # SKIP tests/test_b.py, RUN t
 vci push
 ```
 
-`vci run` runs `PYTHONPATH=<py/pytest-plugin> VCI_OUT=<tmp> PYTHONPYCACHEPREFIX=<tmp> uv run --locked --exact
+`vci run` runs `PYTHONPATH=<py/pytest-plugin> VCI_OUT=<tmp> PYTHONPYCACHEPREFIX=<cache> uv run --locked --exact
 --no-env-file pytest -p vci_pytest <file>` once per test file (in parallel, `$VCI_JOBS` at a time, default: CPUs up to
 8), so each file's inputs are recorded in isolation. Every `uv run` of vci (listing, probing, `vci ci`) is `--exact`
 (packages not in `uv.lock` are removed from the environment first, so pytest must be in the project's default
-dependency groups) and `--no-env-file` (`UV_ENV_FILE` is ignored), and bytecode is compiled into a fresh
-`PYTHONPYCACHEPREFIX` (a stale `__pycache__` can never run in place of the hashed source). `vci ci` runs each remaining
+dependency groups) and `--no-env-file` (`UV_ENV_FILE` is ignored), and bytecode is kept in a persistent
+`PYTHONPYCACHEPREFIX` outside the working tree whose repository subtree is purged before every run (keeping stdlib and
+virtualenv bytecode warm while ensuring a stale `__pycache__` can never run in place of the hashed source). `vci ci` runs each remaining
 file in its own `uv run pytest <file>` process, the same isolation the attestations were made with, and exits
 non-zero if any fails. **An attestation vouches for the file run on its own**: a module-level side effect of one test
 file that breaks another only when both share a process is not reproduced by `vci run` or `vci ci` (it would be by a
