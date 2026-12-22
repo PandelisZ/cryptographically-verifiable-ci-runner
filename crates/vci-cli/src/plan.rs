@@ -2798,8 +2798,14 @@ fn plan_with(
     // The store is asked only after the trust files are read: a plan whose
     // base trusts nobody runs everything and must not connect, run a token
     // command, or start the blob advertisement. Listing and resolving still
-    // start after vci.toml.
+    // start after vci.toml. The trust files do not need the repository id,
+    // so they are read first and a skip-all plan starts the blob
+    // advertisement before that walk.
     let probes = starts.iter().any(|s| s.run_all.is_none());
+    // Resolve flags stay as they were after vci.toml. A later run-all
+    // reason still lists and resolves, as it did when those probes started
+    // before the trust files were read.
+    let resolve_now: Vec<bool> = starts.iter().map(|s| s.run_all.is_none()).collect();
     let mut files: Vec<TestFile> = Vec::new();
     // Set when the stored values were fetched beside the resolves.
     let mut hydrated = false;
@@ -2811,13 +2817,102 @@ fn plan_with(
     // Published once the trust files are read. Rails store flags wait for
     // it, so a run-all plan never reads the store from a probe thread.
     let store_reads = std::sync::OnceLock::<bool>::new();
-    let (probed, keyless, allowed, trusted, nothing_stored): (
-        Vec<Probed>,
-        Option<KeylessTrust>,
-        Option<AllowedSigners>,
-        bool,
-        bool,
-    ) = std::thread::scope(|s| {
+    let trust = ctx.repo.show_files(
+        &base,
+        &[IDENTITIES_FILE, TRUSTED_ROOT_FILE, ALLOWED_SIGNERS_FILE],
+    );
+    let (identities_file, trusted_root_file, allowed_file) = match trust {
+        Ok(files) => {
+            let [identities_file, trusted_root_file, allowed_file]: [_; 3] =
+                files.try_into().expect("three trust files");
+            (identities_file, trusted_root_file, allowed_file)
+        }
+        Err(_) => (
+            ctx.repo.show_file(&base, IDENTITIES_FILE),
+            ctx.repo.show_file(&base, TRUSTED_ROOT_FILE),
+            ctx.repo.show_file(&base, ALLOWED_SIGNERS_FILE),
+        ),
+    };
+    let keyless = load_keyless(identities_file, trusted_root_file, &mut res.warnings);
+    let allowed = match allowed_file {
+        Ok(Some(bytes)) => match std::str::from_utf8(&bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|t| AllowedSigners::parse(t).map_err(|e| e.to_string()))
+        {
+            Ok(a) => Some(a),
+            Err(e) => {
+                res.run_all = Some(format!("{ALLOWED_SIGNERS_FILE} at base is invalid: {e}"));
+                None
+            }
+        },
+        // Keyless signers only: no SSH key is trusted.
+        Ok(None) if keyless.as_ref().is_some_and(|k| k.identities.is_ok()) => None,
+        Ok(None) => {
+            res.run_all = Some(format!(
+                "{ALLOWED_SIGNERS_FILE} is missing at the base commit"
+            ));
+            None
+        }
+        Err(e) => {
+            res.run_all = Some(format!("reading {ALLOWED_SIGNERS_FILE} at base: {e}"));
+            None
+        }
+    };
+    let refs = current_refs(&ctx.repo);
+    res.allowed = allowed.clone();
+    // Someone is trusted: an SSH key or a CI identity.
+    let trusted = allowed.is_some() || keyless.as_ref().is_some_and(|k| k.identities.is_ok());
+    timing("read the base commit's policy and signers", t_base);
+    if let Some(why) = res.run_all.clone() {
+        for start in &mut starts {
+            start.run_all.get_or_insert_with(|| why.clone());
+        }
+    }
+    for (p, start) in ctx.projects.iter().zip(starts.iter_mut()) {
+        let matched = refs
+            .iter()
+            .find(|r| p.policy.no_skip_refs.iter().any(|g| glob_match(g, r)));
+        start.on_no_skip_ref = matched.is_some();
+        if start.run_all.is_none()
+            && let Some(r) = matched
+        {
+            if p.policy.no_skip_refs_except.is_empty() {
+                start.run_all = Some(format!("policy.no_skip_refs matches {r}"));
+            } else {
+                start.notes.push(format!(
+                    "vci: note: {}policy.no_skip_refs matches {r}: only attestations by {} (policy.no_skip_refs_except) can skip",
+                    if multi_project {
+                        format!("{}: ", p.label())
+                    } else {
+                        String::new()
+                    },
+                    p.policy.no_skip_refs_except.join(", ")
+                ));
+                start.no_skip_ref = Some(r.clone());
+            }
+        }
+    }
+    // A plan that already knows it will run everything reads nothing
+    // from the store and does not start the blob advertisement.
+    let may_skip = probes && trusted && starts.iter().any(|s| s.run_all.is_none());
+    let t_probe0 = std::time::Instant::now();
+    let nothing_stored = may_skip
+        && fetch.is_none()
+        && matches!(store.status(), Ok(vci_store::StoreStatus::Absent { .. }));
+    if nothing_stored {
+        timing(
+            "the store holds no attestation: stored values are not read",
+            t_probe0,
+        );
+    }
+    let _ = store_reads.set(may_skip && !nothing_stored);
+    // The blob fetch's advertisement does not need the object ids. Start
+    // it before the repository id and prefetch setup, and keep `git fetch`
+    // as the fallback. A plan that verifies nothing does not start it.
+    if may_skip && fetch.is_none() && store.caps().lazy_values && !nothing_stored {
+        store.begin_prefetch_advertisement();
+    }
+    let (probed,): (Vec<Probed>,) = std::thread::scope(|s| {
         // A panic before the trust read must still release a Rails probe
         // waiting to learn whether the store may be read, and a Go listing
         // waiting to learn whether the other listings go first.
@@ -2839,12 +2934,12 @@ fn plan_with(
             .zip(&starts)
             .enumerate()
             .map(|(i, (p, start))| {
-                let resolve = start.run_all.is_none();
+                let resolve = resolve_now[i];
                 let child = start.child.clone();
                 let (ctx, repo_id_slot, store_reads) = (&ctx, &repo_id_slot, &store_reads);
                 let (early, skip) = (opts.early, not_early[i]);
                 let listed_tx = listed_tx.clone();
-                let wait_go = p.adapter.name() == "go" && start.run_all.is_none() && !skip;
+                let wait_go = p.adapter.name() == "go" && resolve_now[i] && !skip;
                 let go_ready_rx = std::sync::Arc::clone(&go_ready_rx);
                 let go_gate_rx = std::sync::Arc::clone(&go_gate_rx);
                 s.spawn(move || {
@@ -2885,105 +2980,10 @@ fn plan_with(
             })
             .collect();
         drop(listed_tx);
-        // Trust, refs and the repository id, while the probes run. The
-        // listing wait below is longer than these reads.
+        // The repository id, while the probes run. Trust and the blob
+        // advertisement already ran, so this walk no longer delays the
+        // advertisement. The listing wait below is longer than this read.
         let _ = repo_id_slot.get_or_init(|| ctx.repo.repo_id().map_err(|e| format!("{e:#}")));
-        let trust = ctx.repo.show_files(
-            &base,
-            &[IDENTITIES_FILE, TRUSTED_ROOT_FILE, ALLOWED_SIGNERS_FILE],
-        );
-        let (identities_file, trusted_root_file, allowed_file) = match trust {
-            Ok(files) => {
-                let [identities_file, trusted_root_file, allowed_file]: [_; 3] =
-                    files.try_into().expect("three trust files");
-                (identities_file, trusted_root_file, allowed_file)
-            }
-            Err(_) => (
-                ctx.repo.show_file(&base, IDENTITIES_FILE),
-                ctx.repo.show_file(&base, TRUSTED_ROOT_FILE),
-                ctx.repo.show_file(&base, ALLOWED_SIGNERS_FILE),
-            ),
-        };
-        let keyless = load_keyless(identities_file, trusted_root_file, &mut res.warnings);
-        let allowed = match allowed_file {
-            Ok(Some(bytes)) => match std::str::from_utf8(&bytes)
-                .map_err(|e| e.to_string())
-                .and_then(|t| AllowedSigners::parse(t).map_err(|e| e.to_string()))
-            {
-                Ok(a) => Some(a),
-                Err(e) => {
-                    res.run_all = Some(format!("{ALLOWED_SIGNERS_FILE} at base is invalid: {e}"));
-                    None
-                }
-            },
-            // Keyless signers only: no SSH key is trusted.
-            Ok(None) if keyless.as_ref().is_some_and(|k| k.identities.is_ok()) => None,
-            Ok(None) => {
-                res.run_all = Some(format!(
-                    "{ALLOWED_SIGNERS_FILE} is missing at the base commit"
-                ));
-                None
-            }
-            Err(e) => {
-                res.run_all = Some(format!("reading {ALLOWED_SIGNERS_FILE} at base: {e}"));
-                None
-            }
-        };
-        let refs = current_refs(&ctx.repo);
-        res.allowed = allowed.clone();
-        // Someone is trusted: an SSH key or a CI identity.
-        let trusted = allowed.is_some() || keyless.as_ref().is_some_and(|k| k.identities.is_ok());
-        timing("read the base commit's policy and signers", t_base);
-        if let Some(why) = res.run_all.clone() {
-            for start in &mut starts {
-                start.run_all.get_or_insert_with(|| why.clone());
-            }
-        }
-        for (p, start) in ctx.projects.iter().zip(starts.iter_mut()) {
-            let matched = refs
-                .iter()
-                .find(|r| p.policy.no_skip_refs.iter().any(|g| glob_match(g, r)));
-            start.on_no_skip_ref = matched.is_some();
-            if start.run_all.is_none()
-                && let Some(r) = matched
-            {
-                if p.policy.no_skip_refs_except.is_empty() {
-                    start.run_all = Some(format!("policy.no_skip_refs matches {r}"));
-                } else {
-                    start.notes.push(format!(
-                        "vci: note: {}policy.no_skip_refs matches {r}: only attestations by {} (policy.no_skip_refs_except) can skip",
-                        if multi_project {
-                            format!("{}: ", p.label())
-                        } else {
-                            String::new()
-                        },
-                        p.policy.no_skip_refs_except.join(", ")
-                    ));
-                    start.no_skip_ref = Some(r.clone());
-                }
-            }
-        }
-        // A plan that already knows it will run everything reads nothing
-        // from the store and does not start the blob advertisement. The
-        // skip path asks now, beside the probes that started after vci.toml.
-        let may_skip = probes && trusted && starts.iter().any(|s| s.run_all.is_none());
-        let t_probe0 = std::time::Instant::now();
-        let nothing_stored = may_skip
-            && fetch.is_none()
-            && matches!(store.status(), Ok(vci_store::StoreStatus::Absent { .. }));
-        if nothing_stored {
-            timing(
-                "the store holds no attestation: stored values are not read",
-                t_probe0,
-            );
-        }
-        let _ = store_reads.set(may_skip && !nothing_stored);
-        // The blob fetch's advertisement does not need the object ids. Start
-        // it before prefetch setup, and keep `git fetch` as the fallback.
-        // A plan that verifies nothing does not start it.
-        if may_skip && fetch.is_none() && store.caps().lazy_values && !nothing_stored {
-            store.begin_prefetch_advertisement();
-        }
         // Keys are already local (`vci fetch`): download the hinted
         // envelopes, and on a small store the manifests and objects beside
         // them, while the projects list. Hydrate after listing then finds
@@ -3153,7 +3153,7 @@ fn plan_with(
             .into_iter()
             .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
             .collect();
-        (probed, keyless, allowed, trusted, nothing_stored)
+        (probed,)
     });
     let repo_id = repo_id_slot
         .into_inner()
