@@ -134,6 +134,21 @@ use crate::cmd::{IDENTITY, command_error};
 use crate::repo::{Repo, is_oid, parse_oid};
 use crate::validate;
 
+/// Namespace and remote lists a plan reads again after prefetch. Cleared
+/// when this process writes git config, so a later read sees the write.
+struct MetaCache {
+    namespaces: std::sync::Mutex<BTreeMap<Utf8PathBuf, String>>,
+    remotes: std::sync::Mutex<BTreeMap<Utf8PathBuf, Vec<(String, String, bool, bool)>>>,
+}
+
+fn meta_cache() -> &'static MetaCache {
+    static CACHE: std::sync::OnceLock<MetaCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| MetaCache {
+        namespaces: std::sync::Mutex::new(BTreeMap::new()),
+        remotes: std::sync::Mutex::new(BTreeMap::new()),
+    })
+}
+
 // The key format, the records and the exchange outcomes live in vci-store
 // (every backend shares them); re-exported here so every import path still
 // compiles.
@@ -6281,10 +6296,26 @@ impl<'a> AttestStore<'a> {
 
     /// The metadata namespace (`meta.namespace`, default `meta`).
     fn namespace(&self) -> Result<String, GitError> {
-        Ok(self
+        let root = self.repo.root().to_owned();
+        if let Some(ns) = meta_cache()
+            .namespaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&root)
+            .cloned()
+        {
+            return Ok(ns);
+        }
+        let ns = self
             .config_get("meta.namespace")?
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "meta".to_owned()))
+            .unwrap_or_else(|| "meta".to_owned());
+        meta_cache()
+            .namespaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(root, ns.clone());
+        Ok(ns)
     }
 
     fn config_get(&self, key: &str) -> Result<Option<String>, GitError> {
@@ -6302,11 +6333,44 @@ impl<'a> AttestStore<'a> {
 
     fn config_set(&self, key: &str, value: &str) -> Result<(), GitError> {
         self.repo.git().args(["config", key, value]).run()?;
+        // The next namespace or remote read asks git again.
+        let root = self.repo.root();
+        let cache = meta_cache();
+        cache
+            .namespaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(root);
+        cache
+            .remotes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(root);
         Ok(())
     }
 
     /// `(name, url, meta, side)` for every configured remote.
     fn remotes(&self) -> Result<Vec<(String, String, bool, bool)>, GitError> {
+        let root = self.repo.root().to_owned();
+        if let Some(remotes) = meta_cache()
+            .remotes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&root)
+            .cloned()
+        {
+            return Ok(remotes);
+        }
+        let remotes = self.remotes_uncached()?;
+        meta_cache()
+            .remotes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(root, remotes.clone());
+        Ok(remotes)
+    }
+
+    fn remotes_uncached(&self) -> Result<Vec<(String, String, bool, bool)>, GitError> {
         let (describe, out) = self
             .repo
             .git()
@@ -6592,13 +6656,7 @@ impl<'a> AttestStore<'a> {
     /// target it cannot serialize fails every later serialization).
     /// The keys `commit`'s tree holds, from its paths (see [`KeySnapshot`]).
     fn snapshot_keys(&self, commit: &str) -> Result<KeySnapshot, GitError> {
-        let tree = self
-            .repo
-            .git()
-            .args(["rev-parse", "--verify"])
-            .arg(format!("{commit}^{{tree}}"))
-            .run()?;
-        let tree = parse_oid(&tree)?;
+        let tree = self.repo.tree_of(commit)?;
         // The listing of the tree listed last time, brought up to date by
         // the difference between the two (2.7.31: `ls-tree -r` of vex's
         // 50,000 entries took about a second on every fetch; the entries
