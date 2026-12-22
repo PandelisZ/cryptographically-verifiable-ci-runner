@@ -318,10 +318,7 @@ impl Repo {
         // every time: the name can move.
         let cacheable = rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit());
         if cacheable {
-            let trees = self
-                .commit_trees
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let trees = self.commit_trees.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(tree) = trees.get(rev) {
                 return Ok(tree.clone());
             }
