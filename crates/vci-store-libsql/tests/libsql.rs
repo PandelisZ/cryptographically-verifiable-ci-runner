@@ -4801,7 +4801,9 @@ fn a_stalled_server_latches_a_handle_written_by_six_threads_with_its_reason() {
 /// delayed transactions), not a fixed 7.5 s: a slower host stretches both
 /// the bound and the unbounded run, and a 7.738 s finish on an Azure
 /// westus2 runner failed a 7.500 s ceiling while the bound had still cut
-/// the batch.
+/// the batch. The lower bound is six timeouts minus one delayed
+/// transaction timed on this runner: the last transaction that still
+/// fitted can finish just under six seconds.
 #[test]
 fn a_process_writes_for_a_bounded_time_in_all() {
     let Some((server, token)) = proxied_server() else {
@@ -4851,8 +4853,14 @@ fn a_process_writes_for_a_bounded_time_in_all() {
         "bound did not cut the batch: {writes} writes"
     );
     let unbounded = baseline.saturating_mul(40);
+    // The bound stops before the next transaction once the writes have
+    // taken six timeouts. The last transaction that still fitted can
+    // finish just under six seconds: a run on Azure eastus2 ubuntu-26.04
+    // took 5.987 s while the bound had already cut the batch. One delayed
+    // transaction timed on this runner is the slack under that budget.
+    let floor = Duration::from_secs(6).saturating_sub(baseline);
     assert!(
-        took >= Duration::from_secs(6) && took < unbounded.mul_f64(0.85),
+        took >= floor && took < unbounded.mul_f64(0.85),
         "{took:?} (baseline {baseline:?}, unbounded about {unbounded:?})"
     );
     let why = f.into_error().unwrap().to_string();
