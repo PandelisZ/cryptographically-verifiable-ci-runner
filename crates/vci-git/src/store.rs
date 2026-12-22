@@ -855,6 +855,10 @@ impl AttestationStore for GitMetaStore {
         Ok(out)
     }
 
+    fn begin_prefetch_advertisement(&self) {
+        self.attest_store().begin_prefetch_advertisement();
+    }
+
     /// Reads the store file ([`AttestStore::store_path`]) through once on a
     /// thread.
     fn warm(&self) {

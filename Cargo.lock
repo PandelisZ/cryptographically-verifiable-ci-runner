@@ -4128,15 +4128,22 @@ name = "vci-git"
 version = "2.12.0"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "camino",
  "git-meta-lib",
  "gix",
+ "h2 0.4.21",
+ "http 1.6.0",
  "rusqlite",
+ "rustls",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
  "vci-core",
  "vci-store",
+ "webpki-roots",
 ]
 
 [[package]]
