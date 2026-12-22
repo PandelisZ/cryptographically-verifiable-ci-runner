@@ -251,6 +251,12 @@ const PUSH_ATTEMPTS: u32 = 10;
 /// Rounds a push may merge again because the remote moved since its fetch
 /// before it pushes regardless (2.7.3; they do not count as attempts).
 const MOVED_SKIPS: u32 = 30;
+/// Minimum elapsed time since this round last observed the remote tip before
+/// paying another `git ls-remote` round trip in [`AttestStore::push_impl`].
+/// Fast pushes rely on `git push`'s atomic non-FF / lease rejection and retry
+/// loop; slow rounds (large-repo materialize or missing-blob fetch) still
+/// pre-check before uploading a pack.
+const MOVE_CHECK_MIN_ELAPSED: std::time::Duration = std::time::Duration::from_secs(1);
 /// How many times [`AttestStore::complete_tree`] asks for the subtrees a
 /// fetch of a tree's id left out.
 const COMPLETE_TREE_ROUNDS: usize = 5;
@@ -2405,6 +2411,8 @@ enum Rewrite {
 /// What one fetch-and-merge round found.
 struct Round {
     found: bool,
+    /// When this round's `git fetch` finished observing the remote ref.
+    fetched_at: std::time::Instant,
     /// Keys with a local deletion record before the merge: the only keys a
     /// push may drop from the remote tip.
     deleted_here: BTreeSet<Key>,
@@ -7378,6 +7386,12 @@ impl<'a> AttestStore<'a> {
         {
             return Ok(());
         }
+        // Cold clone with no local metadata commit yet and an empty SQLite
+        // store: nothing to serialize, so skip creating a scratch git dir and
+        // running git-meta's serializer.
+        if !full && prev.is_none() && self.store_is_empty()? {
+            return Ok(());
+        }
         let deleted = self.deletion_records(session)?;
         let promised = self.promised_keys()?;
         // Incremental: only the targets with rows modified since the last
@@ -7786,6 +7800,23 @@ impl<'a> AttestStore<'a> {
         Ok(true)
     }
 
+    /// Whether the local SQLite store holds neither metadata rows nor
+    /// deletion records (cold clone before any local writes or materialize).
+    fn store_is_empty(&self) -> Result<bool, GitError> {
+        let Some((db_path, db)) = self.db_rw()? else {
+            return Ok(true);
+        };
+        let empty: bool = db
+            .query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM metadata) \
+                 AND NOT EXISTS (SELECT 1 FROM tombstones)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| sql_err(&db_path, e))?;
+        Ok(empty)
+    }
+
     /// git-meta's incremental serialization, for the entries vci writes,
     /// without rebuilding every changed target: the local metadata commit's
     /// tree with only the keys modified since the last serialization
@@ -7826,52 +7857,9 @@ impl<'a> AttestStore<'a> {
         // As git-meta does: the marker is the time before the store is
         // read, so a row stored meanwhile stays newer than it.
         let now = now_ms();
-        let keys: BTreeSet<(TargetType, String, String)> = if prev.is_some() {
-            let Some(since) = guarded("reading the store", || store.get_last_materialized())?
-            else {
-                return Ok(None);
-            };
-            let modified = guarded("reading the store", || store.get_modified_since(since))?;
-            modified
-                .into_iter()
-                .map(|m| (m.target_type, m.target_value, m.key))
-                .collect()
-        } else {
-            // No commit yet: the whole store, rows and deletion records.
-            let Some((db_path, db)) = self.db_rw()? else {
-                return Ok(None);
-            };
-            let mut keys = BTreeSet::new();
-            let mut stmt = db
-                .prepare("SELECT target_type, target_value, key FROM metadata")
-                .map_err(|e| sql_err(&db_path, e))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(|e| sql_err(&db_path, e))?;
-            for row in rows {
-                let (tt, tv, key) = row.map_err(|e| sql_err(&db_path, e))?;
-                let Ok(tt) = TargetType::from_str(&tt) else {
-                    return Ok(None);
-                };
-                keys.insert((tt, tv, key));
-            }
-            drop(stmt);
-            drop(db);
-            for t in guarded("reading the store", || store.get_all_tombstones())? {
-                keys.insert((t.target_type, t.target_value, t.key));
-            }
-            if keys.is_empty() {
-                return Ok(None);
-            }
-            keys
-        };
-        let deleted: BTreeMap<(TargetType, String, String), Tombstone> =
+        type MetaKey = (TargetType, String, String);
+        type MetaRow = (String, String, i64, i64);
+        let deleted: BTreeMap<MetaKey, Tombstone> =
             guarded("reading the store", || store.get_all_tombstones())?
                 .into_iter()
                 .map(|t| {
@@ -7887,18 +7875,117 @@ impl<'a> AttestStore<'a> {
         let Some((db_path, db)) = self.db_rw()? else {
             return Ok(None);
         };
-        let mut stmt = db
-            .prepare(
-                "SELECT value, value_type, is_git_ref, is_promised FROM metadata
-                 WHERE target_type = ?1 AND target_value = ?2 AND key = ?3",
-            )
-            .map_err(|e| sql_err(&db_path, e))?;
+        let mut rows_map: BTreeMap<MetaKey, MetaRow> = BTreeMap::new();
+        let keys: BTreeSet<MetaKey> = if prev.is_some() {
+            let Some(since) = guarded("reading the store", || store.get_last_materialized())?
+            else {
+                return Ok(None);
+            };
+            let modified = guarded("reading the store", || store.get_modified_since(since))?;
+            let keys: BTreeSet<MetaKey> = modified
+                .into_iter()
+                .map(|m| (m.target_type, m.target_value, m.key))
+                .collect();
+            if keys.is_empty() {
+                drop(db);
+                Self::mark_serialized(store, now);
+                return Ok(Some(0));
+            }
+            // Fetch the modified rows in bulk (chunks of 250 tuples = 750 bind
+            // parameters) rather than one `query_row` per key.
+            let key_list: Vec<&MetaKey> = keys.iter().collect();
+            for chunk in key_list.chunks(250) {
+                let mut sql = String::from(
+                    "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised \
+                     FROM metadata WHERE (target_type, target_value, key) IN (VALUES ",
+                );
+                for i in 0..chunk.len() {
+                    if i > 0 {
+                        sql.push(',');
+                    }
+                    sql.push_str("(?,?,?)");
+                }
+                sql.push(')');
+                let owned_tt: Vec<&str> = chunk.iter().map(|(tt, _, _)| tt.as_str()).collect();
+                let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 3);
+                for (i, (_, tv, key)) in chunk.iter().enumerate() {
+                    params.push(&owned_tt[i]);
+                    params.push(tv);
+                    params.push(key);
+                }
+                let mut stmt = db.prepare(&sql).map_err(|e| sql_err(&db_path, e))?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(params), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, i64>(6)?,
+                        ))
+                    })
+                    .map_err(|e| sql_err(&db_path, e))?;
+                for row in rows {
+                    let (tt, tv, key, value, vt, git_ref, promised) =
+                        row.map_err(|e| sql_err(&db_path, e))?;
+                    let Ok(tt) = TargetType::from_str(&tt) else {
+                        return Ok(None);
+                    };
+                    rows_map.insert((tt, tv, key), (value, vt, git_ref, promised));
+                }
+            }
+            keys
+        } else {
+            // No commit yet: scan the whole metadata table once.
+            let mut keys = BTreeSet::new();
+            let mut stmt = db
+                .prepare(
+                    "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised \
+                     FROM metadata",
+                )
+                .map_err(|e| sql_err(&db_path, e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                    ))
+                })
+                .map_err(|e| sql_err(&db_path, e))?;
+            for row in rows {
+                let (tt, tv, key, value, vt, git_ref, promised) =
+                    row.map_err(|e| sql_err(&db_path, e))?;
+                let Ok(tt) = TargetType::from_str(&tt) else {
+                    return Ok(None);
+                };
+                let k = (tt, tv, key);
+                keys.insert(k.clone());
+                rows_map.insert(k, (value, vt, git_ref, promised));
+            }
+            drop(stmt);
+            for k in deleted.keys() {
+                keys.insert(k.clone());
+            }
+            if keys.is_empty() {
+                return Ok(None);
+            }
+            keys
+        };
+        drop(db);
         // Paths and their blob (an object id, or bytes to write), and the
         // paths to remove.
         let mut by_oid: Vec<(String, String)> = Vec::new();
         let mut by_bytes: Vec<(String, Vec<u8>)> = Vec::new();
         let mut removed: Vec<String> = Vec::new();
-        for (tt, tv, key) in &keys {
+        for k in &keys {
+            let (tt, tv, key) = k;
             let target = if *tt == TargetType::Project {
                 Target::project()
             } else {
@@ -7913,17 +8000,7 @@ impl<'a> AttestStore<'a> {
             ) else {
                 return Ok(None);
             };
-            let row: Option<(String, String, i64, i64)> = stmt
-                .query_row(rusqlite::params![tt.as_str(), tv, key], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })
-                .map(Some)
-                .or_else(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    e => Err(e),
-                })
-                .map_err(|e| sql_err(&db_path, e))?;
-            match row {
+            match rows_map.remove(k) {
                 Some((value, vt, git_ref, promised)) => {
                     if vt != "string" || promised != 0 {
                         return Ok(None);
@@ -7940,23 +8017,31 @@ impl<'a> AttestStore<'a> {
                 }
                 // A row gone without a deletion record (purged): git-meta
                 // serializes, and the check after it decides.
-                None if !deleted.contains_key(&(tt.clone(), tv.clone(), key.clone())) => {
+                None if !deleted.contains_key(k) => {
                     return Ok(None);
                 }
-                None => removed.push(vpath),
+                None => {
+                    // On a brand-new root commit (`prev.is_none()`), the tree
+                    // starts empty so deleting a path is a pure no-op.
+                    if prev.is_some() {
+                        removed.push(vpath);
+                    }
+                }
             }
-            match deleted.get(&(tt.clone(), tv.clone(), key.clone())) {
+            match deleted.get(k) {
                 Some(t) => {
                     let Ok(bytes) = serde_json::to_vec(t) else {
                         return Ok(None);
                     };
                     by_bytes.push((dpath, bytes));
                 }
-                None => removed.push(dpath),
+                None => {
+                    if prev.is_some() {
+                        removed.push(dpath);
+                    }
+                }
             }
         }
-        drop(stmt);
-        drop(db);
         let n = by_oid.len() + by_bytes.len() + removed.len();
         // One `git fast-import` writes the blobs, the trees on their paths
         // and the commit as a single pack (2.7.28: through gix each was a
@@ -8124,61 +8209,93 @@ impl<'a> AttestStore<'a> {
         };
         let when = now_ms() / 1000;
         let msg = format!("vci: serialize {n} change(s)");
-        let mut input: Vec<u8> = Vec::with_capacity(
-            by_bytes.iter().map(|(_, b)| b.len() + 80).sum::<usize>()
-                + 128 * (by_oid.len() + removed.len())
-                + 256,
-        );
-        let _ = write!(
-            input,
-            "commit {tmp_ref}\ncommitter {name} <{email}> {when} +0000\ndata {}\n{msg}\n",
-            msg.len()
-        );
-        if let Some(prev) = prev {
-            let _ = writeln!(input, "from {prev}");
-        }
-        for path in removed {
-            let _ = writeln!(input, "D {}", quote(path));
-        }
-        for (path, oid) in by_oid {
-            let _ = writeln!(input, "M 100644 {oid} {}", quote(path));
-        }
-        for (path, bytes) in by_bytes {
-            let _ = write!(
-                input,
-                "M 100644 inline {}\ndata {}\n",
-                quote(path),
-                bytes.len()
+        let (status, stderr) = {
+            use std::io::Read as _;
+            let _s = vci_core::span!(
+                info,
+                "vci.git.spawn",
+                subcommand = "fast-import",
+                entries = n
             );
-            input.extend_from_slice(bytes);
-            input.push(b'\n');
-        }
-        input.extend_from_slice(b"done\n");
-        let mut child = std::process::Command::new("git")
-            .args(["-c", "gc.auto=0", "fast-import", "--quiet", "--done"])
-            .current_dir(self.repo.root())
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| GitError::Meta(format!("starting git fast-import: {e}")))?;
-        {
-            let mut stdin = child
+            let mut child = std::process::Command::new("git")
+                .args(["-c", "gc.auto=0", "fast-import", "--quiet", "--done"])
+                .current_dir(self.repo.root())
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| GitError::Meta(format!("starting git fast-import: {e}")))?;
+            let mut out_pipe = child
+                .stdout
+                .take()
+                .ok_or_else(|| GitError::Meta("git fast-import: no stdout".to_owned()))?;
+            let mut err_pipe = child
+                .stderr
+                .take()
+                .ok_or_else(|| GitError::Meta("git fast-import: no stderr".to_owned()))?;
+            let stdin = child
                 .stdin
                 .take()
                 .ok_or_else(|| GitError::Meta("git fast-import: no stdin".to_owned()))?;
-            stdin
-                .write_all(&input)
-                .map_err(|e| GitError::Meta(format!("feeding git fast-import: {e}")))?;
-        }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| GitError::Meta(format!("waiting for git fast-import: {e}")))?;
-        if !out.status.success() {
+            let (write_res, stderr) = std::thread::scope(|s| {
+                let out_t = s.spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = out_pipe.read_to_end(&mut buf);
+                });
+                let err_t = s.spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = err_pipe.read_to_end(&mut buf);
+                    buf
+                });
+                let mut w = std::io::BufWriter::with_capacity(64 * 1024, stdin);
+                let write_res: std::io::Result<()> = (|| {
+                    write!(
+                        w,
+                        "commit {tmp_ref}\ncommitter {name} <{email}> {when} +0000\ndata {}\n{msg}\n",
+                        msg.len()
+                    )?;
+                    if let Some(prev) = prev {
+                        writeln!(w, "from {prev}")?;
+                    }
+                    for path in removed {
+                        writeln!(w, "D {}", quote(path))?;
+                    }
+                    for (path, oid) in by_oid {
+                        writeln!(w, "M 100644 {oid} {}", quote(path))?;
+                    }
+                    for (path, bytes) in by_bytes {
+                        write!(
+                            w,
+                            "M 100644 inline {}\ndata {}\n",
+                            quote(path),
+                            bytes.len()
+                        )?;
+                        w.write_all(bytes)?;
+                        w.write_all(b"\n")?;
+                    }
+                    w.write_all(b"done\n")?;
+                    w.flush()
+                })();
+                drop(w);
+                let _ = out_t.join();
+                let stderr = err_t.join().unwrap_or_default();
+                (write_res, stderr)
+            });
+            let status = child
+                .wait()
+                .map_err(|e| GitError::Meta(format!("waiting for git fast-import: {e}")))?;
+            if let Err(e) = write_res
+                && status.success()
+            {
+                return Err(GitError::Meta(format!("feeding git fast-import: {e}")));
+            }
+            (status, stderr)
+        };
+        if !status.success() {
             return Err(GitError::Meta(format!(
                 "git fast-import failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                String::from_utf8_lossy(&stderr).trim()
             )));
         }
         let commit = self.read_ref(&tmp_ref)?;
@@ -8714,7 +8831,15 @@ impl<'a> AttestStore<'a> {
             Err(e) if is_missing_remote_ref(&e) => false,
             Err(e) => return Err(e),
         };
+        let fetched_at = std::time::Instant::now();
         step("git fetch (commits and trees)", t);
+        // When the remote definitively confirmed its ref does not exist (never
+        // on a transient network error), prune any stale local tracking ref so
+        // later push rounds do not mistake the absent remote ref for a moved
+        // tip and loop `MOVED_SKIPS` times.
+        if !found && let Some(stale) = fetched_before.as_deref() {
+            self.cas_ref(&tracking, None, stale, "vci: remote metadata ref absent")?;
+        }
         failpoint("fetch-after-git-fetch");
         if found && let Some(tip) = self.read_ref(&tracking)? {
             let t = std::time::Instant::now();
@@ -9096,6 +9221,7 @@ impl<'a> AttestStore<'a> {
         step("settings warnings", t);
         Ok(Round {
             found,
+            fetched_at,
             deleted_here,
         })
     }
@@ -11506,7 +11632,12 @@ impl<'a> AttestStore<'a> {
             let Some(local) = self.read_ref(&local_ref)? else {
                 return Ok(done(PushStatus::NothingStored, report, false));
             };
-            let tip = self.read_ref(&tracking)?;
+            let tip = if round.found {
+                self.read_ref(&tracking)?
+            } else {
+                None
+            };
+            let mut last_remote_check = round.fetched_at;
             // Whether this round publishes one commit without parents:
             // decided on the history this round fetched (2.10), so that a
             // clone that last fetched before another one rewrote the
@@ -11528,7 +11659,9 @@ impl<'a> AttestStore<'a> {
             };
             // Checked before the checks and the fetch of what the pack needs
             // (2.7.17: about 18 s on vex, wasted on every round that then
-            // found the tip moved).
+            // found the tip moved), only when `fetch_named` spent real time
+            // after `git fetch` finished so fast pushes skip the extra
+            // `ls-remote` round trip.
             //
             // 2.7.1: a push onto a tip the remote has moved past is rejected,
             // but only after git sent the whole metadata history: git takes
@@ -11542,21 +11675,23 @@ impl<'a> AttestStore<'a> {
             // pushed faster than a round's fetch and merge, 40 to 75 s, and
             // a job gave up after ten rounds without one rejected push);
             // after MOVED_SKIPS of them it pushes anyway.
-            if moved_skips < MOVED_SKIPS
-                && self
+            if moved_skips < MOVED_SKIPS && last_remote_check.elapsed() >= MOVE_CHECK_MIN_ELAPSED {
+                let moved = self
                     .remote_tip_moved(&name, &remote_ref, tip.as_deref())
-                    .unwrap_or(false)
-            {
-                moved_skips += 1;
-                attempt -= 1;
-                last = format!("{name}'s {remote_ref} moved since this round's fetch");
-                if timing {
-                    vci_core::timing_line!(
-                        "push: {remote_ref} moved since the fetch ({moved_skips} of {MOVED_SKIPS}); merging again before pushing"
-                    );
+                    .unwrap_or(false);
+                last_remote_check = std::time::Instant::now();
+                if moved {
+                    moved_skips += 1;
+                    attempt -= 1;
+                    last = format!("{name}'s {remote_ref} moved since this round's fetch");
+                    if timing {
+                        vci_core::timing_line!(
+                            "push: {remote_ref} moved since the fetch ({moved_skips} of {MOVED_SKIPS}); merging again before pushing"
+                        );
+                    }
+                    carried = std::mem::take(&mut report.notes);
+                    continue;
                 }
-                carried = std::mem::take(&mut report.notes);
-                continue;
             }
             // Only the records whose deletion the tip just fetched already
             // has (see `drop_deletion_records`): this push publishes the
@@ -11772,8 +11907,10 @@ impl<'a> AttestStore<'a> {
             // Again right before pushing (2.7.18): the checks and the fetch
             // above take about 18 s on vex, long enough for a run's other
             // job to push in between, and a push that is then rejected has
-            // already sent its pack.
+            // already sent its pack. Skip the extra `ls-remote` round trip
+            // when the round has been fast and no missing blobs were fetched.
             if moved_skips < MOVED_SKIPS
+                && (!missing.is_empty() || last_remote_check.elapsed() >= MOVE_CHECK_MIN_ELAPSED)
                 && self
                     .remote_tip_moved(&name, &remote_ref, tip.as_deref())
                     .unwrap_or(false)
