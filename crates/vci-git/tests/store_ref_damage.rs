@@ -231,3 +231,123 @@ fn a_local_ref_naming_a_missing_commit_does_not_stick_the_clone() {
         );
     }
 }
+
+/// Deleting `refs/meta/main` on the remote leaves a stale local tracking ref
+/// (`refs/meta/remotes/main`). `fetch` must prune the stale tracking ref once
+/// the remote definitively reports it absent, and `push` must succeed on its
+/// first attempt without looping `MOVED_SKIPS` times. Conversely, a transport
+/// error must never prune the local tracking ref.
+#[test]
+fn stale_tracking_ref_pruned_when_remote_ref_absent_and_push_does_not_loop() {
+    let w = world(2);
+    let (ra, rb) = (repo(&w.clones[0]), repo(&w.clones[1]));
+    let (sa, sb) = (AttestStore::new(&ra), AttestStore::new(&rb));
+    sa.put(A, S1, &hex64(1), b"a1").unwrap();
+    assert_eq!(sa.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+    assert!(sb.fetch(Some("origin")).unwrap().found);
+
+    let has_tracking = |dir: &Utf8Path| {
+        std::process::Command::new("git")
+            .args([
+                "-C",
+                dir.as_str(),
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/meta/remotes/main",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(has_tracking(&w.clones[0]));
+    assert!(has_tracking(&w.clones[1]));
+
+    // A transport error (unreachable remote URL) must NOT prune the tracking ref.
+    let orig_url = git(&w.clones[1], &["remote", "get-url", "origin"])
+        .trim()
+        .to_owned();
+    git(
+        &w.clones[1],
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "/nonexistent/vci-missing-remote.git",
+        ],
+    );
+    assert!(sb.fetch(Some("origin")).is_err());
+    assert!(
+        has_tracking(&w.clones[1]),
+        "transport error must never prune refs/meta/remotes/main"
+    );
+    git(&w.clones[1], &["remote", "set-url", "origin", &orig_url]);
+
+    // Now definitively delete `refs/meta/main` on the remote.
+    git(&w.remote, &["update-ref", "-d", "refs/meta/main"]);
+
+    // Standalone `fetch` observes the absent ref and prunes the stale tracking ref.
+    let fetched = sb.fetch(Some("origin")).unwrap();
+    assert!(!fetched.found);
+    assert!(
+        !has_tracking(&w.clones[1]),
+        "fetch must prune stale refs/meta/remotes/main when remote ref is absent"
+    );
+
+    // Direct `push` from clone A (which STILL has the stale tracking ref) must
+    // prune it, push cleanly on attempt 1 without spinning `MOVED_SKIPS` times,
+    // and publish both the old and new attestations.
+    assert!(has_tracking(&w.clones[0]));
+    sa.put(B, S1, &hex64(2), b"b2").unwrap();
+    let mut attempts = Vec::new();
+    let out = sa
+        .push_with_hook(Some("origin"), |attempt| attempts.push(attempt))
+        .unwrap();
+    assert_eq!(out.status, PushStatus::Pushed);
+    assert_eq!(attempts, vec![1], "expected clean first-attempt push");
+    assert!(has_tracking(&w.clones[0]));
+    let keys = remote_keys(&w);
+    assert!(keys.contains(&hex64(1)), "missing key 1: {keys:?}");
+    assert!(keys.contains(&hex64(2)), "missing key 2: {keys:?}");
+    assert_eq!(
+        sa.push(Some("origin")).unwrap().status,
+        PushStatus::UpToDate
+    );
+}
+
+/// Bulk first serialization (`prev == None`) with values and deletion records
+/// produces a valid tree and round-trips into a cold empty clone (whose
+/// pre-merge `serialize_checked` short-circuits on an empty store).
+#[test]
+fn first_push_bulk_serialize_and_cold_empty_fetch_round_trip() {
+    let w = world(2);
+    let (ra, rb) = (repo(&w.clones[0]), repo(&w.clones[1]));
+    let (sa, sb) = (AttestStore::new(&ra), AttestStore::new(&rb));
+    for i in 1..=30u8 {
+        sa.put(A, S1, &hex64(i), format!("env-{i}").as_bytes())
+            .unwrap();
+    }
+    // Create a deletion record before any commit exists (`prev == None`) to
+    // cover both value entries and tombstone entries on a root commit.
+    let first = sa
+        .list(Some(A))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.storage_key == hex64(1))
+        .unwrap();
+    assert!(sa.remove(&first).unwrap());
+    assert_eq!(sa.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+
+    // Clone B has no local metadata commit and an empty SQLite store.
+    assert!(sb.fetch(Some("origin")).unwrap().found);
+    let got: BTreeSet<String> = sb
+        .list(Some(A))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.storage_key)
+        .collect();
+    assert!(!got.contains(&hex64(1)), "deleted key 1 reappeared");
+    for i in 2..=30u8 {
+        assert!(got.contains(&hex64(i)), "missing key {i}");
+    }
+}
