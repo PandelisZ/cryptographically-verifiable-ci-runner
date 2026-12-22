@@ -2653,23 +2653,18 @@ class CollectorTest < Minitest::Test
     end
   end
 
-  # 2.11.0: a gem file loaded after the fork is compared with the gem's
-  # archive as before (a file that differs is a taint), the archive read
-  # once for the batch: its index is kept under the batch's output
-  # directory for the other files' processes.
-  def test_gem_files_are_compared_with_the_archive_once_per_batch
-    root = File.join(@tmp, "gemroot")
-    src = File.join(@tmp, "gemsrc")
-    files = { "lib/verifyfake.rb" => "$verifyfake = 1\n", "lib/verifyfake/extra.rb" => "$verifyfake_extra = 1\n" }
+  def build_fake_gem(root, name: "verifyfake", version: "1.0", files: nil)
+    files ||= { "lib/#{name}.rb" => "$#{name} = 1\n", "lib/#{name}/extra.rb" => "$#{name}_extra = 1\n" }
+    src = Dir.mktmpdir("gemsrc-", @tmp)
     files.each do |rel, body|
       FileUtils.mkdir_p(File.dirname(File.join(src, rel)))
       File.write(File.join(src, rel), body)
-      FileUtils.mkdir_p(File.dirname(File.join(root, "gems/verifyfake-1.0", rel)))
-      File.write(File.join(root, "gems/verifyfake-1.0", rel), body)
+      FileUtils.mkdir_p(File.dirname(File.join(root, "gems/#{name}-#{version}", rel)))
+      File.write(File.join(root, "gems/#{name}-#{version}", rel), body)
     end
     spec = Gem::Specification.new do |s|
-      s.name = "verifyfake"
-      s.version = "1.0"
+      s.name = name
+      s.version = version
       s.summary = "x"
       s.authors = ["x"]
       s.files = files.keys
@@ -2678,16 +2673,36 @@ class CollectorTest < Minitest::Test
     require "rubygems/package"
     built = Dir.chdir(src) { Gem::Package.build(spec) }
     FileUtils.mkdir_p(File.join(root, "cache"))
-    FileUtils.mv(File.join(src, built), File.join(root, "cache", built))
+    archive = File.join(root, "cache", built)
+    FileUtils.mv(File.join(src, built), archive)
     FileUtils.mkdir_p(File.join(root, "specifications"))
-    File.write(File.join(root, "specifications/verifyfake-1.0.gemspec"), spec.to_ruby)
+    File.write(File.join(root, "specifications/#{name}-#{version}.gemspec"), spec.to_ruby)
+    archive
+  end
+
+  # A gem file loaded after the fork is compared with the gem's archive as
+  # before (a file that differs is a taint), and the archive index is cached
+  # across runs under `$XDG_CACHE_HOME/vci/gem-index` keyed strictly by the
+  # `.gem` file's SHA-256.
+  def test_gem_files_are_compared_with_the_archive_once_per_batch
+    root = File.join(@tmp, "gemroot")
+    archive = build_fake_gem(root)
+    sha = Digest::SHA256.file(archive).hexdigest
+    cache = File.join(@tmp, "xdg-cache")
     # Installed, then changed.
     File.write(File.join(root, "gems/verifyfake-1.0/lib/verifyfake/extra.rb"), "$verifyfake_extra = 2\n")
-    env = { "GEM_PATH" => ([root] + Gem.path).join(File::PATH_SEPARATOR) }
+    env = {
+      "GEM_PATH" => ([root] + Gem.path).join(File::PATH_SEPARATOR),
+      "XDG_CACHE_HOME" => cache
+    }
     changed = "ruby:gem-modified:verifyfake-1.0:lib/verifyfake/extra.rb (differs from verifyfake-1.0.gem)"
     recs = collect("require \"verifyfake\"\nrequire \"verifyfake/extra\"\n", env: env)
     assert_includes taints(recs), changed
     refute(taints(recs).any? { |t| t.include?("lib/verifyfake.rb") }, taints(recs).inspect)
+    idx_path = File.join(cache, "vci", "gem-index", "#{sha}.idx")
+    assert File.file?(idx_path), "expected persistent index at #{idx_path}"
+    first_stat = File.stat(idx_path)
+
     put("test/test_helper.rb", "require \"minitest\"\nrequire \"verifyfake\"\n")
     ids = %w[test/a_test.rb test/b_test.rb test/c_test.rb]
     ids.each do |id|
@@ -2699,15 +2714,121 @@ class CollectorTest < Minitest::Test
         assert_includes taints(out[id]), changed, "#{id}: #{out[:said]}"
         refute(taints(out[id]).any? { |t| t.include?("lib/verifyfake.rb") }, id)
       end
-      # One index of the gem's archive (named by its path, size and
-      # modification time), whose files three processes loaded.
-      st = File.stat(File.join(root, "cache", built))
-      assert_equal 1, Dir[File.join(@out, "batch", "gem-index", "*-#{st.size}-#{st.mtime.to_i}#{st.mtime.nsec}.idx")].size,
-                   Dir[File.join(@out, "batch", "gem-index", "*")].inspect
+      # The persistent cache entry was reused (never rewritten) across runs and slots.
+      assert_equal [first_stat.ino, first_stat.mtime], [File.stat(idx_path).ino, File.stat(idx_path).mtime]
+      assert_empty Dir[File.join(@out, "batch", "gem-index", "*")]
     end
     File.write(File.join(root, "gems/verifyfake-1.0/lib/verifyfake/extra.rb"), "$verifyfake_extra = 1\n")
     out = batch(ids, env: env)
     ids.each { |id| refute(taints(out[id]).any? { |t| t.include?("verifyfake") }, "#{id}: #{taints(out[id])}") }
+    assert_equal [first_stat.ino, first_stat.mtime], [File.stat(idx_path).ino, File.stat(idx_path).mtime]
+  end
+
+  # Persistent GemVerify cache soundness:
+  # - warm cache hit still detects tampered and added installed gem files,
+  # - truncated/corrupted/mismatched cache files recover and rewrite cleanly,
+  # - replacing a .gem archive with different content (even same size+mtime)
+  #   never reuses the stale index,
+  # - unwritable or in-repo cache paths fall back to `$VCI_OUT/batch/gem-index`.
+  def test_gem_index_cache_soundness_corruption_and_fallback
+    root = File.join(@tmp, "gemroot")
+    archive = build_fake_gem(root)
+    sha = Digest::SHA256.file(archive).hexdigest
+    cache = File.join(@tmp, "xdg-cache")
+    env = {
+      "GEM_PATH" => ([root] + Gem.path).join(File::PATH_SEPARATOR),
+      "XDG_CACHE_HOME" => cache
+    }
+    idx_path = File.join(cache, "vci", "gem-index", "#{sha}.idx")
+    changed = "ruby:gem-modified:verifyfake-1.0:lib/verifyfake/extra.rb (differs from verifyfake-1.0.gem)"
+    added = "ruby:gem-modified:verifyfake-1.0:lib/verifyfake/added.rb (not in verifyfake-1.0.gem)"
+
+    # 1. Cold run populates cache cleanly.
+    recs = collect("require \"verifyfake\"\nrequire \"verifyfake/extra\"\n", env: env)
+    refute(taints(recs).any? { |t| t.include?("verifyfake") }, taints(recs).inspect)
+    assert File.file?(idx_path)
+    valid_bytes = File.binread(idx_path)
+    good_stat = File.stat(idx_path)
+
+    # 2. Tampering with an installed gem file on disk is STILL caught on a warm cache hit.
+    extra_installed = File.join(root, "gems/verifyfake-1.0/lib/verifyfake/extra.rb")
+    File.write(extra_installed, "$verifyfake_extra = 999\n")
+    recs = collect("require \"verifyfake\"\nrequire \"verifyfake/extra\"\n", env: env)
+    assert_includes taints(recs), changed
+    assert_equal [good_stat.ino, good_stat.mtime], [File.stat(idx_path).ino, File.stat(idx_path).mtime]
+
+    # Added file inside installed gem dir is also caught on a warm cache hit.
+    added_installed = File.join(root, "gems/verifyfake-1.0/lib/verifyfake/added.rb")
+    File.write(added_installed, "$verifyfake_added = 1\n")
+    recs = collect("require \"verifyfake\"\nrequire \"verifyfake/added\"\n", env: env)
+    assert_includes taints(recs), added
+    File.unlink(added_installed)
+
+    # 3. Corrupted / truncated / bit-flipped / wrong-archive cache files recover cleanly.
+    corrupted_variants = [
+      valid_bytes.byteslice(0, 10),                                            # truncated
+      "not a valid gem index\n",                                               # garbage
+      valid_bytes.dup.tap { |b| b.setbyte(-1, b.getbyte(-1) ^ 0xff) },         # bit flip in digest payload
+      valid_bytes.sub(sha, "0" * 64)                                           # mismatched archive sha in header
+    ]
+    corrupted_variants.each do |bad|
+      File.binwrite(idx_path, bad)
+      recs = collect("require \"verifyfake\"\nrequire \"verifyfake/extra\"\n", env: env)
+      assert_includes taints(recs), changed
+      assert_equal valid_bytes, File.binread(idx_path), "expected corrupted index to be repaired"
+    end
+
+    # Restore clean installed file -> passes cleanly on repaired cache.
+    File.write(extra_installed, "$verifyfake_extra = 1\n")
+    recs = collect("require \"verifyfake\"\nrequire \"verifyfake/extra\"\n", env: env)
+    refute(taints(recs).any? { |t| t.include?("verifyfake") }, taints(recs).inspect)
+
+    # 4. Unwritable persistent cache falls back to `$VCI_OUT/batch/gem-index`.
+    blocker = File.join(@tmp, "not-a-dir")
+    File.write(blocker, "x")
+    put("test/test_helper.rb", "require \"minitest\"\nrequire \"verifyfake\"\n")
+    ids = %w[test/a_test.rb test/b_test.rb]
+    ids.each do |id|
+      put(id, "require \"test_helper\"\nrequire \"verifyfake/extra\"\nclass #{File.basename(id, ".rb").capitalize.delete("_")} < Minitest::Test\n  def test_x = assert(true)\nend\n")
+    end
+    File.write(extra_installed, "$verifyfake_extra = 2\n")
+    fallback_env = {
+      "GEM_PATH" => ([root] + Gem.path).join(File::PATH_SEPARATOR),
+      "XDG_CACHE_HOME" => File.join(blocker, "cache"),
+      "HOME" => File.join(blocker, "home")
+    }
+    out = batch(ids, env: fallback_env)
+    ids.each { |id| assert_includes taints(out[id]), changed, "#{id}: #{out[:said]}" }
+    assert File.file?(File.join(@out, "batch", "gem-index", "#{sha}.idx")),
+           Dir[File.join(@out, "batch", "gem-index", "*")].inspect
+
+    # 5. Cache path pointing inside `@repo` is refused and falls back without dirtying `@repo`.
+    repo_cache = File.join(@repo, ".xdg-cache")
+    in_repo_env = {
+      "GEM_PATH" => ([root] + Gem.path).join(File::PATH_SEPARATOR),
+      "XDG_CACHE_HOME" => repo_cache,
+      "HOME" => @repo
+    }
+    out = batch(ids, env: in_repo_env)
+    ids.each { |id| assert_includes taints(out[id]), changed, "#{id}: #{out[:said]}" }
+    refute File.exist?(repo_cache), "must not create cache inside repository working tree"
+    assert File.file?(File.join(@out, "batch", "gem-index", "#{sha}.idx"))
+
+    # 6. Replacing `.gem` archive content (even preserving size and mtime) computes a new key.
+    old_st = File.stat(archive)
+    other_root = File.join(@tmp, "gemroot2")
+    other_archive = build_fake_gem(
+      other_root,
+      files: { "lib/verifyfake.rb" => "$verifyfake = 1\n", "lib/verifyfake/extra.rb" => "$verifyfake_extra = 2\n" }
+    )
+    FileUtils.cp(other_archive, archive)
+    File.utime(old_st.atime, old_st.mtime, archive)
+    new_sha = Digest::SHA256.file(archive).hexdigest
+    refute_equal sha, new_sha
+    # Now installed extra.rb ($verifyfake_extra = 2) matches the replaced archive -> no taint!
+    recs = collect("require \"verifyfake\"\nrequire \"verifyfake/extra\"\n", env: env)
+    refute(taints(recs).any? { |t| t.include?("verifyfake") }, taints(recs).inspect)
+    assert File.file?(File.join(cache, "vci", "gem-index", "#{new_sha}.idx"))
   end
 
   # Run the files `ids` with the collector in batch mode, the loader asking

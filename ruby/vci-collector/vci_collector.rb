@@ -7252,8 +7252,6 @@ module VciCollector
 
     def check(specs, files_by_gem)
       return [] if specs.empty?
-      require "rubygems/package"
-      require "zlib"
       require "digest/sha2"
       out = []
       specs.each do |s|
@@ -7293,10 +7291,17 @@ module VciCollector
         return ["ruby:gem-unverifiable:#{s.full_name} (no #{s.full_name}.gem in the RubyGems cache to check its installed files against; reinstall it with `gem install --local` or `bundle install --redownload`)"]
       end
       want = lock_checksums[s.full_name]
-      if want && Digest::SHA256.file(archive).hexdigest != want
+      if want && archive_sha256(archive) != want
         return ["ruby:gem-checksum:#{s.full_name} (#{archive} does not have the sha256 Gemfile.lock records)"]
       end
       []
+    end
+
+    # SHA-256 hex digest of a `.gem` archive, computed once per archive per
+    # process and reused both to verify `Gemfile.lock`'s `CHECKSUMS` entry and
+    # as the content-addressed cache key for `archive_index`.
+    def archive_sha256(archive)
+      (@archive_sha256 ||= {})[archive] ||= VciCollector.quiet { Digest::SHA256.file(archive).hexdigest }
     end
 
     # Each of `files` => [taint or nil, its place in the archive or nil].
@@ -7333,29 +7338,41 @@ module VciCollector
       res
     end
 
-    # What a gem's archive holds, read once per process and, in a batch,
-    # once per batch: each entry of its data (data.tar.gz) by name => [[its
-    # place (1 for the first entry), whether it is a file, its content's
-    # SHA-256 (a file's)], ...], in the archive's order. Before 2.11.0 each
-    # file's process of a batch decompressed the archive of every gem whose
-    # files it loaded after the fork (on vex-api, a twentieth of a file's
-    # process). In a batch the index is kept under vci's output directory
-    # of the run ($VCI_OUT/batch/gem-index), named by the archive's path,
-    # size and modification time, for the batch's other processes; vci
-    # makes that directory empty for each run.
+    INDEX_MAGIC = "VCI-GEM-INDEX-V1\n"
+
+    # What a gem's archive holds, read once per archive content across runs:
+    # each entry of its data (data.tar.gz) by name => [[its place (1 for the
+    # first entry), whether it is a file, its content's SHA-256 (a file's)],
+    # ...], in the archive's order.
+    #
+    # Cache entries are strictly content-addressed by the `.gem` archive's
+    # SHA-256 (no reliance on mutable filesystem mtimes) and self-checksummed,
+    # persisted outside the repository working tree under
+    # `$XDG_CACHE_HOME/vci/gem-index` (or `$HOME/.cache/vci/gem-index`),
+    # falling back to `$VCI_OUT/batch/gem-index` when the persistent cache
+    # path is unavailable or unwritable. Installed gem files on disk are still
+    # hashed and checked against the cached digest map on every run.
     def archive_index(archive)
       (@indexes ||= {})[archive] ||= begin
-        cached = index_file(archive)
-        idx = cached && VciCollector.quiet { Real.exist?(cached) } ? load_index(cached) : nil
+        sha = archive_sha256(archive)
+        idx = nil
+        cache_dirs.each do |dir|
+          path = Real.join(dir, "#{sha}.idx")
+          next unless VciCollector.quiet { Real.exist?(path) }
+          idx = load_index(path, sha)
+          break unless idx.nil?
+        end
         if idx.nil?
           idx = read_archive(archive)
-          save_index(cached, idx) if cached
+          save_index(sha, idx)
         end
         idx
       end
     end
 
     def read_archive(archive)
+      require "rubygems/package"
+      require "zlib"
       idx = {}
       at = 0
       File.open(archive, "rb") do |io|
@@ -7377,34 +7394,160 @@ module VciCollector
       idx
     end
 
-    # Where a batch keeps the index of `archive`, or nil (not a batch, or
-    # the archive cannot be read).
-    def index_file(archive)
+    # Ordered list of index cache directories to probe and write:
+    # persistent cache outside the repo working tree first, then the per-run
+    # batch fallback (`$VCI_OUT/batch/gem-index`).
+    def cache_dirs
+      [persistent_cache_dir, batch_cache_dir].compact.uniq
+    end
+
+    def persistent_cache_dir
+      return @persistent_cache_dir if defined?(@persistent_cache_dir) && @persistent_cache_dir != :unset
+      @persistent_cache_dir = resolve_persistent_cache_dir
+    end
+
+    def resolve_persistent_cache_dir
+      return nil if VciCollector.quiet { ENV["VCI_RAILS_GEM_INDEX_CACHE"] } == "0"
+      base = VciCollector.quiet do
+        xdg = ENV["XDG_CACHE_HOME"].to_s
+        if !xdg.empty? && xdg.start_with?("/")
+          xdg
+        else
+          home = ENV["HOME"].to_s
+          !home.empty? && home.start_with?("/") ? Real.join(home, ".cache") : nil
+        end
+      end
+      return nil unless base
+      dir = canonical_path(Real.join(base, "vci", "gem-index"))
+      return nil if VciCollector.inside?(dir, VciCollector.repo)
+      return nil if TMP_ROOT && !TMP_ROOT.empty? && VciCollector.inside?(dir, canonical_path(TMP_ROOT))
+      return nil if OUT && !OUT.empty? && VciCollector.inside?(dir, canonical_path(OUT))
+      dir
+    rescue StandardError
+      nil
+    end
+
+    def batch_cache_dir
       return nil unless Batch.on? && OUT && !OUT.empty?
-      st = VciCollector.quiet { Real.stat(archive) }
-      File.join(OUT, "batch", "gem-index",
-                "#{IseqCache.fnv(archive)}-#{st.size}-#{st.mtime.to_i}#{st.mtime.nsec}.idx")
-    rescue StandardError
-      nil
+      Real.join(OUT, "batch", "gem-index")
     end
 
-    def load_index(path)
-      idx = Marshal.load(VciCollector.quiet { Real.binread(path) }) # rubocop:disable Security/MarshalLoad
-      idx.is_a?(Hash) ? idx : nil
-    rescue StandardError
-      nil
-    end
-
-    def save_index(path, idx)
+    def canonical_path(path)
       VciCollector.quiet do
-        dir = File.dirname(path)
-        Dir.mkdir(dir) unless Real.directory?(dir)
-        tmp = "#{path}.#{Process.pid}"
-        File.binwrite(tmp, Marshal.dump(idx))
-        File.rename(tmp, path)
+        abs = Real.expand_path(path)
+        tail = []
+        cur = abs
+        until Real.exist?(cur)
+          parent = Real.dirname(cur)
+          break if parent == cur
+          tail.unshift(Real.basename(cur))
+          cur = parent
+        end
+        base = Real.exist?(cur) ? Real.realpath(cur) : cur
+        tail.empty? ? base : Real.join(base, *tail)
       end
     rescue StandardError
+      VciCollector.quiet { Real.expand_path(path) }
+    end
+
+    def mkdir_p(dir)
+      return if Real.directory?(dir)
+      parent = Real.dirname(dir)
+      mkdir_p(parent) unless parent == dir
+      Dir.mkdir(dir)
+    rescue Errno::EEXIST
+      raise unless Real.directory?(dir)
+    end
+
+    def encode_index(archive_sha, idx)
+      body = String.new(encoding: Encoding::BINARY)
+      idx.each do |name, entries|
+        name_bin = name.b
+        return nil if name_bin.bytesize > 0xffffffff
+        entries.each do |at, file, digest|
+          return nil if at < 1 || at > 0xffffffff
+          if file
+            return nil unless digest.is_a?(String) && digest.bytesize == 32
+            body << [name_bin.bytesize, at, 1].pack("NNC") << name_bin << digest.b
+          else
+            body << [name_bin.bytesize, at, 0].pack("NNC") << name_bin
+          end
+        end
+      end
+      body_sha = Digest::SHA256.hexdigest(body)
+      "#{INDEX_MAGIC}#{archive_sha}\n#{body_sha}\n".b << body
+    end
+
+    def decode_index(raw, expected_sha)
+      return nil unless raw.is_a?(String)
+      bin = raw.b
+      header_len = INDEX_MAGIC.bytesize + 65 + 65
+      return nil if bin.bytesize < header_len
+      return nil unless bin.start_with?(INDEX_MAGIC.b)
+      return nil unless bin.byteslice(INDEX_MAGIC.bytesize, 65) == "#{expected_sha}\n".b
+      body_sha_line = bin.byteslice(INDEX_MAGIC.bytesize + 65, 65)
+      return nil unless body_sha_line.end_with?("\n".b)
+      body = bin.byteslice(header_len, bin.bytesize - header_len)
+      return nil unless Digest::SHA256.hexdigest(body).b == body_sha_line.byteslice(0, 64)
+
+      idx = {}
+      pos = 0
+      len = body.bytesize
+      while pos < len
+        return nil if pos + 9 > len
+        name_len, at, flag = body.unpack("NNC", offset: pos)
+        pos += 9
+        return nil if at < 1 || (flag != 0 && flag != 1)
+        return nil if pos + name_len > len
+        name = body.byteslice(pos, name_len).force_encoding(Encoding::UTF_8)
+        name.force_encoding(Encoding::BINARY) unless name.valid_encoding?
+        pos += name_len
+        if flag == 1
+          return nil if pos + 32 > len
+          digest = body.byteslice(pos, 32)
+          pos += 32
+          (idx[name] ||= []) << [at, true, digest]
+        else
+          (idx[name] ||= []) << [at, false, nil]
+        end
+      end
+      idx
+    rescue StandardError
       nil
+    end
+
+    def load_index(path, expected_sha)
+      raw = VciCollector.quiet { Real.binread(path) }
+      decode_index(raw, expected_sha)
+    rescue StandardError
+      nil
+    end
+
+    def save_index(archive_sha, idx)
+      payload = encode_index(archive_sha, idx)
+      return false unless payload
+      cache_dirs.each do |dir|
+        return true if write_index(Real.join(dir, "#{archive_sha}.idx"), payload)
+      end
+      false
+    rescue StandardError
+      false
+    end
+
+    def write_index(path, payload)
+      tmp = nil
+      VciCollector.quiet do
+        mkdir_p(Real.dirname(path))
+        nonce = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+        tmp = "#{path}.tmp.#{Process.pid}.#{Thread.current.object_id}.#{nonce}"
+        File.binwrite(tmp, payload)
+        File.rename(tmp, path)
+        tmp = nil
+        true
+      end
+    rescue StandardError
+      VciCollector.quiet { File.unlink(tmp) if tmp && Real.exist?(tmp) } rescue nil
+      false
     end
   end
 
