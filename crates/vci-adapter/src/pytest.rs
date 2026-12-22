@@ -125,7 +125,7 @@ pub const UV_RUN_ARGS: &[&str] = &["run", "--locked", "--exact", "--no-env-file"
 
 /// Written to a temp dir and run with the project's interpreter: versions
 /// and installed distributions, the same way the collector sees them
-/// (`platform.python_version()`, `sys.implementation.name`, PEP 503 names).
+/// (the Python version, `sys.implementation.name`, PEP 503 names).
 /// pytest's version is its distribution's (`METADATA` / `PKG-INFO`), which is
 /// what `pytest.__version__` reports (setuptools-scm writes both from one
 /// version) without importing pytest: importing it compiled pytest and its
@@ -136,11 +136,25 @@ pub const UV_RUN_ARGS: &[&str] = &["run", "--locked", "--exact", "--no-env-file"
 /// The probe reads those metadata files from `sys.path` itself. Importing
 /// `importlib.metadata` loaded `zipfile`, `typing` and the metadata parser
 /// on every plan (about 0.2 s here) to list the same distributions.
-const PROBE_SCRIPT: &str = r#"import json, os, platform, re, sys
-from email.parser import BytesHeaderParser
+/// uv's CPython builds ship almost no standard-library bytecode, and the
+/// probe writes none, so each extra import is compiled from source on a
+/// fresh interpreter. Name and Version are read from the metadata headers
+/// directly, and the Python version from `sys.version`, so the probe does
+/// not compile `email`, `platform` or `re`.
+const PROBE_SCRIPT: &str = r#"import json, os, sys
 
 def _norm(name):
-    return re.sub(r"[-_.]+", "-", name).lower()
+    out = []
+    dash = False
+    for ch in str(name).lower():
+        if ch in "-_.":
+            if not dash:
+                out.append("-")
+                dash = True
+        else:
+            out.append(ch)
+            dash = False
+    return "".join(out)
 
 def _add(dists, name, ver):
     if not name or not ver:
@@ -151,8 +165,22 @@ def _add(dists, name, ver):
         vs.append(ver)
 
 def _read_meta(fp):
-    msg = BytesHeaderParser().parse(fp)
-    return msg.get("Name"), msg.get("Version")
+    name = ver = None
+    for raw in fp:
+        if raw in (b"\n", b"\r\n", b""):
+            break
+        if raw[:1] in (b" ", b"\t"):
+            continue
+        line = raw.decode("utf-8", "replace")
+        key, _, val = line.partition(":")
+        low = key.strip().lower()
+        if low == "name" and name is None:
+            name = val.strip()
+        elif low == "version" and ver is None:
+            ver = val.strip()
+        if name and ver:
+            break
+    return name, ver
 
 def _from_dir(dists, path, name):
     low = name.lower()
@@ -253,7 +281,7 @@ pytest_vers = dists.get("pytest")
 if not pytest_vers:
     raise SystemExit("pytest is not installed")
 print("VCI-PROBE " + json.dumps({
-    "python": platform.python_version(),
+    "python": sys.version.split()[0],
     "implementation": sys.implementation.name,
     "pytest": pytest_vers[0],
     "dists": dists,
@@ -910,6 +938,9 @@ mod tests {
             !PROBE_SCRIPT.contains("importlib.metadata"),
             "{PROBE_SCRIPT}"
         );
+        assert!(!PROBE_SCRIPT.contains("email.parser"), "{PROBE_SCRIPT}");
+        assert!(!PROBE_SCRIPT.contains("import platform"), "{PROBE_SCRIPT}");
+        assert!(!PROBE_SCRIPT.contains("import re"), "{PROBE_SCRIPT}");
         assert!(PROBE_SCRIPT.contains(r#""pytest": pytest_vers[0]"#));
         let a = PytestAdapter::new(Utf8Path::new("/nonexistent/proj"));
         let env = Some(vec![("PYTHONPYCACHEPREFIX".into(), "/user/pyc".into())]);
