@@ -757,13 +757,31 @@ jobs:
           channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' demo/cargo-app/rust-toolchain.toml)
           test -n "$channel"
           rustup toolchain install "$channel" --profile minimal --no-self-update
+      # Keep third-party release dependencies in Swatinem/rust-cache (immutable
+      # per Cargo.lock) and cache the 10 workspace crates in a separate lean
+      # source-keyed overlay below with content-hashed mtime restoration so
+      # unchanged crates stay Fresh across commits and actions/checkout.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
           cache-on-failure: true
-          # Default rust-cache drops workspace crate artifacts, so every run
-          # recompiled vci in release (~90 s) even on a cache hit. Cargo still
-          # rebuilds a crate whose sources changed.
-          cache-workspace-crates: true
+      - name: Prepare OpenTelemetry workspace cache key
+        id: otel-ws-key
+        run: scripts/ci-otel-build.sh prepare-cache >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: otel-ws-cache
+        with:
+          path: |
+            target/release/vci
+            target/release/vci.d
+            target/release/build/vci-*
+            target/release/deps/vci-*
+            target/release/deps/vci_*
+            target/release/deps/libvci_*
+            target/release/.fingerprint/vci-*
+            target/release/.vci-ci-src-manifest.tsv
+          key: ${{ steps.otel-ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.otel-ws-key.outputs.restore_key }}
       - name: Start the OpenTelemetry release build
         run: scripts/ci-otel-build.sh start
 
@@ -897,6 +915,20 @@ jobs:
             ${{ runner.temp }}/otel/vci-plan.txt
           if-no-files-found: ignore
           retention-days: 14
+      - uses: actions/cache/save@v4
+        if: success() && steps.otel-ws-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            target/release/vci
+            target/release/vci.d
+            target/release/build/vci-*
+            target/release/deps/vci-*
+            target/release/deps/vci_*
+            target/release/deps/libvci_*
+            target/release/.fingerprint/vci-*
+            target/release/.vci-ci-src-manifest.tsv
+          key: ${{ steps.otel-ws-key.outputs.key }}
 
   # The command line on each store, end to end (crates/vci-cli/tests/
   # store_select.rs, store_backends.rs and store_credential.rs): selection,
