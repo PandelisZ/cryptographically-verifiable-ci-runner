@@ -143,6 +143,7 @@ use crate::validate;
 struct MetaCache {
     namespaces: std::sync::Mutex<BTreeMap<Utf8PathBuf, CachedNamespace>>,
     remotes: std::sync::Mutex<BTreeMap<Utf8PathBuf, CachedRemotes>>,
+    no_lazy_fetch: std::sync::Mutex<BTreeMap<Utf8PathBuf, CachedBool>>,
 }
 
 struct CachedNamespace {
@@ -155,11 +156,17 @@ struct CachedRemotes {
     value: Vec<(String, String, bool, bool)>,
 }
 
+struct CachedBool {
+    stamp: Vec<u8>,
+    value: bool,
+}
+
 fn meta_cache() -> &'static MetaCache {
     static CACHE: std::sync::OnceLock<MetaCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| MetaCache {
         namespaces: std::sync::Mutex::new(BTreeMap::new()),
         remotes: std::sync::Mutex::new(BTreeMap::new()),
+        no_lazy_fetch: std::sync::Mutex::new(BTreeMap::new()),
     })
 }
 
@@ -167,9 +174,11 @@ fn meta_cache() -> &'static MetaCache {
 /// `None` when a file exists and cannot be read, or the git directory is
 /// unknown: the caller then asks git instead of trusting a cache.
 fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
-    let (git_dir, common) = match crate::gix_read::git_dirs(repo.root()) {
-        Some(dirs) => dirs,
-        None => (repo.git_dir().ok()?, repo.common_git_dir().ok()?),
+    // Prefer `Repo`'s OnceLock-cached git dir paths over reopening a fresh
+    // `gix` repository handle on every cache probe.
+    let (git_dir, common) = match (repo.git_dir().ok(), repo.common_git_dir().ok()) {
+        (Some(g), Some(c)) => (g, c),
+        _ => crate::gix_read::git_dirs(repo.root())?,
     };
     let mut paths = vec![common.join("config")];
     if git_dir != common {
@@ -213,13 +222,47 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
         }
         stamp.push(0xff);
     }
-    // Command-line config overrides are not in those files.
-    if std::env::var_os("GIT_CONFIG_COUNT").is_some()
-        || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
-    {
-        return None;
-    }
+    // Include environment-supplied config overrides in the stamp so common
+    // shell defaults (e.g. `GIT_CONFIG_COUNT=1` for `core.quotePath=false`)
+    // still hit the cache while any override change invalidates it.
+    push_config_env_overrides(&mut stamp, |name| std::env::var_os(name))?;
     Some(stamp)
+}
+
+fn push_config_env_overrides(
+    stamp: &mut Vec<u8>,
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<()> {
+    let push_env = |stamp: &mut Vec<u8>, name: &str| {
+        match get(name) {
+            Some(v) => {
+                let b = v.as_encoded_bytes();
+                stamp.push(1);
+                stamp.extend_from_slice(&(b.len() as u64).to_le_bytes());
+                stamp.extend_from_slice(b);
+            }
+            None => stamp.push(0),
+        }
+        stamp.push(0xfe);
+    };
+    push_env(stamp, "GIT_CONFIG_NOSYSTEM");
+    push_env(stamp, "GIT_CONFIG_PARAMETERS");
+    match get("GIT_CONFIG_COUNT") {
+        None => stamp.push(0),
+        Some(raw) => {
+            let count: usize = raw.to_str()?.trim().parse().ok()?;
+            if count > 256 {
+                return None;
+            }
+            stamp.push(1);
+            stamp.extend_from_slice(&(count as u64).to_le_bytes());
+            for i in 0..count {
+                push_env(stamp, &format!("GIT_CONFIG_KEY_{i}"));
+                push_env(stamp, &format!("GIT_CONFIG_VALUE_{i}"));
+            }
+        }
+    }
+    Some(())
 }
 
 fn config_has_include(bytes: &[u8]) -> bool {
@@ -703,6 +746,40 @@ pub struct BatchGuard {
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
+/// Local metadata ref update deferred until the enclosing write batch commits.
+pub struct PendingLocalRef {
+    _lock: std::fs::File,
+    local_ref: String,
+    old: String,
+    new: String,
+}
+
+impl PendingLocalRef {
+    /// Apply the compare-and-swap update after the batch transaction has
+    /// committed, while still holding the exchange lock.
+    pub fn commit(self, store: &AttestStore<'_>) -> Result<(), GitError> {
+        store.cas_ref(
+            &self.local_ref,
+            Some(&self.new),
+            &self.old,
+            "vci: drop old deletion records",
+        )
+    }
+}
+
+/// Result of committing a write batch together with WAL truncation and
+/// optional incremental compaction on the same SQLite connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchCompactOutcome {
+    /// The WAL was truncated cleanly and any needed incremental vacuum ran
+    /// (`Some((before, after))` when pages were freed).
+    Done(Option<(u64, u64)>),
+    /// A full `VACUUM` is needed (which requires dropping pooled readers
+    /// first) or another reader kept the WAL from truncating. Carries any
+    /// bytes already freed by incremental vacuum.
+    NeedsStoreCompact(Option<(u64, u64)>),
+}
+
 impl BatchGuard {
     /// End the batch: commit its writes (the outermost batch only), then
     /// Commit the batch's writes as one transaction, stamp them before
@@ -718,6 +795,114 @@ impl BatchGuard {
     /// writes and a final `compact_store` checkpoint (such as `vci prune`).
     pub fn finish_without_checkpoint(mut self) -> Result<Vec<String>, GitError> {
         self.end(false)
+    }
+
+    /// Commit the batch's writes, stamp them before `COMMIT`, run incremental
+    /// vacuum when due, and truncate the WAL once on the same RW connection so
+    /// callers like `vci prune` avoid opening a second RW connection and
+    /// paying a second WAL close-checkpoint.
+    pub fn finish_and_compact(mut self) -> Result<(Vec<String>, BatchCompactOutcome), GitError> {
+        let Some(root) = self.root.take() else {
+            return Ok((Vec::new(), BatchCompactOutcome::NeedsStoreCompact(None)));
+        };
+        let conns = BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            match b.as_mut() {
+                Some(c) if c.root == root && c.depth > 1 => {
+                    c.depth -= 1;
+                    None
+                }
+                Some(c) if c.root == root => b.take(),
+                _ => None,
+            }
+        });
+        let Some(BatchConns {
+            db: Some((path, db)),
+            open,
+            stamps,
+            broken,
+            ..
+        }) = conns
+        else {
+            return Ok((Vec::new(), BatchCompactOutcome::NeedsStoreCompact(None)));
+        };
+        if let Some(why) = broken {
+            return Err(GitError::Store(why));
+        }
+        if !open {
+            return Ok((Vec::new(), BatchCompactOutcome::NeedsStoreCompact(None)));
+        }
+        let _s = vci_core::span!(
+            info,
+            "vci.git_meta",
+            op = "batch_finish",
+            stamps = stamps.len()
+        );
+        let dedup = AttestStore::dedup_batch_stamps(&stamps);
+        let stamp_ts = now_ms();
+        let mut warnings = Vec::new();
+        if !dedup.is_empty()
+            && let Err(e) = AttestStore::stamp_batch_in_tx(&path, &db, &dedup, stamp_ts)
+        {
+            warnings.push(format!(
+                "stamping the {} write(s) of the batch after its commit: {e}; they are stored, but a push that ran during the batch may have left them out",
+                stamps.len()
+            ));
+        }
+        if let Err(e) = db.execute_batch("COMMIT") {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(write_err(e));
+        }
+        let _ = db.busy_timeout(Duration::from_millis(100));
+        let outcome = match sqlite_vacuum_plan(&db) {
+            Ok(Some((before, true))) => {
+                // Incremental mode: vacuum in-place, then truncate the WAL once.
+                let vacuumed = (|| -> rusqlite::Result<(u64, u64)> {
+                    let mut stmt = db.prepare("PRAGMA incremental_vacuum")?;
+                    let mut rows = stmt.query([])?;
+                    while rows.next()?.is_some() {}
+                    let page = db
+                        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))?
+                        .max(0) as u64;
+                    let pages = db
+                        .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))?
+                        .max(0) as u64;
+                    Ok((before, pages * page))
+                })();
+                let busy = db
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .unwrap_or(1);
+                match vacuumed {
+                    Ok(sizes) if busy == 0 => BatchCompactOutcome::Done(Some(sizes)),
+                    Ok(sizes) => BatchCompactOutcome::NeedsStoreCompact(Some(sizes)),
+                    Err(_) => BatchCompactOutcome::NeedsStoreCompact(None),
+                }
+            }
+            Ok(Some((_, false))) => {
+                // Non-incremental DB above threshold needs full `VACUUM` after
+                // dropping any pooled readers; leave WAL checkpoint to it.
+                BatchCompactOutcome::NeedsStoreCompact(None)
+            }
+            Ok(None) => {
+                let busy = db
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .unwrap_or(1);
+                if busy == 0 {
+                    BatchCompactOutcome::Done(None)
+                } else {
+                    BatchCompactOutcome::NeedsStoreCompact(None)
+                }
+            }
+            Err(_) => {
+                let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+                BatchCompactOutcome::NeedsStoreCompact(None)
+            }
+        };
+        Ok((warnings, outcome))
     }
 
     fn end(&mut self, checkpoint: bool) -> Result<Vec<String>, GitError> {
@@ -2416,17 +2601,6 @@ impl Reader {
         .ok()
     }
 
-    /// Read recorded complete commits (`vci_complete`) on a read-only connection,
-    /// newest first. Returns `None` when the store or table does not exist.
-    fn complete_commits_ro(&self) -> Option<Vec<String>> {
-        let (_, db) = self.db.as_ref()?;
-        let mut stmt = db
-            .prepare("SELECT commit_id FROM vci_complete ORDER BY at DESC")
-            .ok()?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?;
-        Some(rows.flatten().filter(|c| is_oid(c)).collect())
-    }
-
     /// Run `choose` across all `wanted` `(target_type, target_value, test_key)`
     /// units using a single read-only SQLite scan (without reading `value`),
     /// returning the chosen `(target_type, target_value, key)` tuples.
@@ -2851,7 +3025,10 @@ pub struct Compacted {
 /// incremental mode, else the one `VACUUM` that puts it there (later ones
 /// are then incremental). Returns the file's size in bytes before and after
 /// when it freed anything.
-pub(crate) fn compact_sqlite(db: &rusqlite::Connection) -> rusqlite::Result<Option<(u64, u64)>> {
+/// Inspect freelist statistics on `db`. Returns `Some((before_bytes,
+/// is_incremental))` when the database meets the vacuum threshold (>= 16 MiB
+/// and >= 25% of total pages), or `None` when no vacuum is needed.
+fn sqlite_vacuum_plan(db: &rusqlite::Connection) -> rusqlite::Result<Option<(u64, bool)>> {
     let pragma = |name: &str| -> rusqlite::Result<i64> {
         db.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
     };
@@ -2861,7 +3038,14 @@ pub(crate) fn compact_sqlite(db: &rusqlite::Connection) -> rusqlite::Result<Opti
     if free * page < 16 * 1024 * 1024 || free * 4 < pages {
         return Ok(None);
     }
-    if pragma("auto_vacuum")? == 2 {
+    Ok(Some((pages * page, pragma("auto_vacuum")? == 2)))
+}
+
+pub(crate) fn compact_sqlite(db: &rusqlite::Connection) -> rusqlite::Result<Option<(u64, u64)>> {
+    let Some((before, incremental)) = sqlite_vacuum_plan(db)? else {
+        return Ok(None);
+    };
+    if incremental {
         // It frees a page a step: stepped to the end, not run once.
         let mut stmt = db.prepare("PRAGMA incremental_vacuum")?;
         let mut rows = stmt.query([])?;
@@ -2870,8 +3054,14 @@ pub(crate) fn compact_sqlite(db: &rusqlite::Connection) -> rusqlite::Result<Opti
         db.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
     }
     let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-    let after = pragma("page_count")?.max(0) as u64 * page;
-    Ok(Some((pages * page, after)))
+    let page = db
+        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))?
+        .max(0) as u64;
+    let after = db
+        .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))?
+        .max(0) as u64
+        * page;
+    Ok(Some((before, after)))
 }
 
 /// Nanoseconds `put_manifest` spent in each of its parts.
@@ -5724,12 +5914,87 @@ impl<'a> AttestStore<'a> {
         Ok((tables > 0).then_some((path, db)))
     }
 
+    /// A read-only connection to the store, `None` when there is none yet.
+    fn db_ro(&self) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
+        let path = self.db_path()?;
+        match std::fs::metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
+            Ok(m) if m.len() == 0 => return Ok(None),
+            Ok(_) => {}
+        }
+        use rusqlite::OpenFlags;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        let has_table = |c: &rusqlite::Connection| -> rusqlite::Result<bool> {
+            c.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'metadata'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+        };
+        let try_open = |spec: &str| -> rusqlite::Result<(rusqlite::Connection, bool)> {
+            let c = rusqlite::Connection::open_with_flags(spec, flags)?;
+            c.busy_timeout(Duration::from_secs(5))?;
+            let t = has_table(&c)?;
+            Ok((c, t))
+        };
+        let uri = |immutable: bool| {
+            let mut p = String::from("file:");
+            for ch in path.as_str().chars() {
+                match ch {
+                    '%' => p.push_str("%25"),
+                    '?' => p.push_str("%3f"),
+                    '#' => p.push_str("%23"),
+                    c => p.push(c),
+                }
+            }
+            if immutable {
+                p.push_str("?immutable=1");
+            }
+            p
+        };
+        let (db, exists) = match try_open(&uri(false)) {
+            Ok(o) => o,
+            Err(first) => try_open(&uri(true)).map_err(|second| {
+                GitError::Store(format!(
+                    "cannot open {path} read-only: {first} (and as an immutable file: {second})"
+                ))
+            })?,
+        };
+        Ok(exists.then_some((path, db)))
+    }
+
     /// The local commit the store is known to cover (2.7.5): every value of
     /// it is a row or a deletion record here. Recorded in the store itself,
     /// so a new or replaced store has none, and cleared by triggers on any
     /// deletion of a row or a deletion record (the only ways the store stops
     /// covering a commit it covered). `None` when unknown.
     fn covered_commit(&self) -> Option<String> {
+        // Fast path: check `vci_cover` and `vci_cover_gone` read-only so we do
+        // not open a read-write connection or run DDL when nothing was deleted.
+        match self.db_ro() {
+            Ok(None) => return None,
+            Ok(Some((_, ro))) => {
+                let local = ro
+                    .query_row("SELECT local FROM vci_cover LIMIT 1", [], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .ok()
+                    .filter(|o| is_oid(o))?;
+                let has_gone: bool = ro
+                    .query_row("SELECT EXISTS (SELECT 1 FROM vci_cover_gone)", [], |r| {
+                        r.get(0)
+                    })
+                    .ok()?;
+                if !has_gone {
+                    return Some(local);
+                }
+            }
+            Err(_) => {}
+        }
         let (_, db) = self.db_rw().ok()??;
         Self::covered_commit_on(&db)
     }
@@ -5789,7 +6054,7 @@ impl<'a> AttestStore<'a> {
     /// only; every candidate is verified as before.
     pub fn passing_on(&self, tree16: &str) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        let Ok(Some((_, db))) = self.db_rw() else {
+        let Ok(Some((_, db))) = self.db_ro() else {
             return out;
         };
         // Reading must not create the table (a write, an fsync: about 60 ms
@@ -5904,6 +6169,23 @@ impl<'a> AttestStore<'a> {
         Self::record_post_materialize_meta_on(&mut db, complete, covered);
     }
 
+    fn record_post_materialize_meta_in_tx(
+        tx: &rusqlite::Connection,
+        complete: Option<&str>,
+        covered: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        if let Some(c) = complete {
+            Self::mark_complete_in_tx(tx, c)?;
+        }
+        if let Some(c) = covered {
+            Self::cover_schema(tx)?;
+            tx.execute("DELETE FROM vci_cover", [])?;
+            tx.execute("DELETE FROM vci_cover_gone", [])?;
+            tx.execute("INSERT INTO vci_cover (local) VALUES (?1)", [c])?;
+        }
+        Ok(())
+    }
+
     fn record_post_materialize_meta_on(
         db: &mut rusqlite::Connection,
         complete: Option<&str>,
@@ -5912,32 +6194,12 @@ impl<'a> AttestStore<'a> {
         if complete.is_none() && covered.is_none() {
             return;
         }
-        if complete.is_some() && Self::complete_schema(db).is_err() {
-            return;
-        }
-        if covered.is_some() && Self::cover_schema(db).is_err() {
-            return;
-        }
-        let Ok(tx) = db.transaction() else {
+        let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
             return;
         };
-        if let Some(c) = complete {
-            let _ = tx.execute(
-                "INSERT OR REPLACE INTO vci_complete (commit_id, at) VALUES (?1, ?2)",
-                rusqlite::params![c, now_ms()],
-            );
-            let _ = tx.execute(
-                "DELETE FROM vci_complete WHERE commit_id NOT IN \
-                 (SELECT commit_id FROM vci_complete ORDER BY at DESC LIMIT 64)",
-                [],
-            );
+        if Self::record_post_materialize_meta_in_tx(&tx, complete, covered).is_ok() {
+            let _ = tx.commit();
         }
-        if let Some(c) = covered {
-            let _ = tx.execute("DELETE FROM vci_cover", []);
-            let _ = tx.execute("DELETE FROM vci_cover_gone", []);
-            let _ = tx.execute("INSERT INTO vci_cover (local) VALUES (?1)", [c]);
-        }
-        let _ = tx.commit();
     }
 
     /// Record that the store covers `commit` (see
@@ -7621,8 +7883,36 @@ impl<'a> AttestStore<'a> {
     /// Configure [`NO_LAZY_FETCH_REMOTE`] as the repository's promisor
     /// remote unless it is (see the module docs).
     fn ensure_no_lazy_fetch_remote(&self) -> Result<(), GitError> {
+        let root = self.repo.root().to_owned();
+        let stamp = config_stamp(self.repo);
+        if let Some(stamp) = stamp.as_ref()
+            && let Some(cached) = meta_cache()
+                .no_lazy_fetch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&root)
+            && cached.stamp == *stamp
+            && cached.value
+        {
+            return Ok(());
+        }
         let section = format!("remote.{NO_LAZY_FETCH_REMOTE}");
         if self.config_get(&format!("{section}.promisor"))?.as_deref() == Some("true") {
+            if let Some(before) = stamp
+                && config_stamp(self.repo).as_ref() == Some(&before)
+            {
+                meta_cache()
+                    .no_lazy_fetch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        root,
+                        CachedBool {
+                            stamp: before,
+                            value: true,
+                        },
+                    );
+            }
             return Ok(());
         }
         self.config_set_entries(&[
@@ -7634,7 +7924,21 @@ impl<'a> AttestStore<'a> {
                 "true",
             ),
             ("remote", Some(NO_LAZY_FETCH_REMOTE), "promisor", "true"),
-        ])
+        ])?;
+        if let Some(after) = config_stamp(self.repo) {
+            meta_cache()
+                .no_lazy_fetch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    root,
+                    CachedBool {
+                        stamp: after,
+                        value: true,
+                    },
+                );
+        }
+        Ok(())
     }
 
     /// Make `commit`'s whole tree present (not its values): a commit fetched
@@ -7643,24 +7947,45 @@ impl<'a> AttestStore<'a> {
     /// trees this clone never fetched, gets its tree and subtrees in one
     /// fetch of the tree's id. Nothing is fetched when they are here.
     fn complete_tree(&self, remote: &str, commit: &str) -> Result<(), GitError> {
+        if self.complete_tree_deferred(remote, commit)? {
+            self.mark_complete(commit);
+        }
+        Ok(())
+    }
+
+    /// Verify (and if necessary fetch) `commit`'s whole tree without writing
+    /// to SQLite. Returns `Ok(true)` when `commit` was just verified complete
+    /// and is not yet recorded in `vci_complete` so the caller may either
+    /// coalesce the `vci_complete` write into a later transaction or persist
+    /// it via [`Self::mark_complete`].
+    fn complete_tree_deferred(&self, remote: &str, commit: &str) -> Result<bool, GitError> {
         // Checked complete before (2.7.19): trees the refs reach stay.
         // Read `vci_complete` once on a read-only connection to answer both
-        // `known_complete` and `complete_by_diff` without two RW SQLite opens.
-        let complete = self
-            .reader()
-            .ok()
-            .and_then(|r| r.complete_commits_ro())
-            .unwrap_or_default();
+        // `known_complete` and `complete_by_diff` without opening a RW DB.
+        let complete = self.complete_commits_ro();
         if complete.iter().any(|c| c == commit) {
-            return Ok(());
+            return Ok(false);
         }
         if !complete.is_empty() && self.complete_by_diff_with(commit, &complete) {
-            self.mark_complete(commit);
-            return Ok(());
+            return Ok(true);
         }
         self.complete_tree_walk(remote, commit)?;
-        self.mark_complete(commit);
-        Ok(())
+        Ok(true)
+    }
+
+    /// Commits recorded complete in `vci_complete` on a read-only connection,
+    /// without creating tables or touching the WAL.
+    fn complete_commits_ro(&self) -> Vec<String> {
+        let Ok(Some((_, db))) = self.db_ro() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = db.prepare("SELECT commit_id FROM vci_complete") else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .ok()
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
     }
 
     /// Whether `commit`'s tree is complete, from a walk of the objects it
@@ -7730,16 +8055,9 @@ impl<'a> AttestStore<'a> {
 
     /// Whether this store recorded `commit`'s tree as complete.
     fn known_complete(&self, commit: &str) -> bool {
-        let Ok(Some((_, db))) = self.db_rw() else {
+        let Ok(Some((_, db))) = self.db_ro() else {
             return false;
         };
-        Self::known_complete_on(&db, commit)
-    }
-
-    fn known_complete_on(db: &rusqlite::Connection, commit: &str) -> bool {
-        if Self::complete_schema(db).is_err() {
-            return false;
-        }
         db.query_row(
             "SELECT 1 FROM vci_complete WHERE commit_id = ?1",
             [commit],
@@ -7748,23 +8066,43 @@ impl<'a> AttestStore<'a> {
         .is_ok()
     }
 
-    fn mark_complete(&self, commit: &str) {
-        let Ok(Some((_, db))) = self.db_rw() else {
-            return;
-        };
-        if Self::complete_schema(&db).is_err() {
-            return;
-        }
-        let _ = db.execute(
+    fn known_complete_on(db: &rusqlite::Connection, commit: &str) -> bool {
+        db.query_row(
+            "SELECT 1 FROM vci_complete WHERE commit_id = ?1",
+            [commit],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
+    fn mark_complete_in_tx(tx: &rusqlite::Connection, commit: &str) -> rusqlite::Result<()> {
+        Self::complete_schema(tx)?;
+        tx.execute(
             "INSERT OR REPLACE INTO vci_complete (commit_id, at) VALUES (?1, ?2)",
             rusqlite::params![commit, now_ms()],
-        );
-        // The newest few are what later fetches ask about.
-        let _ = db.execute(
-            "DELETE FROM vci_complete WHERE commit_id NOT IN \
-             (SELECT commit_id FROM vci_complete ORDER BY at DESC LIMIT 64)",
-            [],
-        );
+        )?;
+        let count: i64 = tx.query_row("SELECT count(*) FROM vci_complete", [], |r| r.get(0))?;
+        if count > 64 {
+            // The newest few are what later fetches ask about.
+            tx.execute(
+                "DELETE FROM vci_complete WHERE commit_id NOT IN \
+                 (SELECT commit_id FROM vci_complete ORDER BY at DESC LIMIT 64)",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn mark_complete(&self, commit: &str) {
+        let Ok(Some((_, mut db))) = self.db_rw() else {
+            return;
+        };
+        let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+            return;
+        };
+        if Self::mark_complete_in_tx(&tx, commit).is_ok() {
+            let _ = tx.commit();
+        }
     }
 
     fn complete_schema(db: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -8075,6 +8413,11 @@ impl<'a> AttestStore<'a> {
             .remove(root);
         cache
             .remotes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(root);
+        cache
+            .no_lazy_fetch
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(root);
@@ -9188,24 +9531,35 @@ impl<'a> AttestStore<'a> {
     /// checked, so a process killed at any instant, or a step that fails,
     /// leaves it at the previous commit or at a checked one (see
     /// [`AttestStore::serialize_with_git_meta`]).
-    fn serialize_checked(&self, session: &Session, local_ref: &str) -> Result<(), GitError> {
+    fn serialize_checked(
+        &self,
+        session: &Session,
+        local_ref: &str,
+        local_complete_hint: Option<&str>,
+    ) -> Result<bool, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "serialize_checked");
         self.recover_serialize_journal()?;
         let prev = self.read_ref(local_ref)?;
-        let r = self.serialize_checked_inner(session, local_ref, prev.clone());
+        let used_fast = self.serialize_checked_inner(session, local_ref, prev.clone())?;
         // A commit built from a store that covered the previous one (its
         // values from the store's rows, the subtrees it reuses from that
-        // commit) is covered too (2.7.5). Only query/update `vci_covered` when
-        // serialization actually moved `local_ref` to a new commit.
-        if r.is_ok()
-            && let Some(prev_oid) = prev.as_deref()
+        // commit) is covered too (2.7.5); likewise, an incremental tree built
+        // on a known-complete previous commit is complete. Coalesce both
+        // metadata updates into one SQLite transaction when `local_ref` moved.
+        if let Some(prev_oid) = prev.as_deref()
             && let Ok(Some(now)) = self.read_ref(local_ref)
             && now != prev_oid
-            && self.covered_commit().as_deref() == Some(prev_oid)
         {
-            self.set_covered_commit(&now);
+            let mark_complete = used_fast
+                && (local_complete_hint == Some(prev_oid) || self.known_complete(prev_oid));
+            let mark_covered = self.covered_commit().as_deref() == Some(prev_oid);
+            self.record_post_materialize_meta(
+                mark_complete.then_some(now.as_str()),
+                mark_covered.then_some(now.as_str()),
+            );
+            return Ok(true);
         }
-        r
+        Ok(false)
     }
 
     fn serialize_checked_inner(
@@ -9213,7 +9567,7 @@ impl<'a> AttestStore<'a> {
         session: &Session,
         local_ref: &str,
         prev: Option<String>,
-    ) -> Result<(), GitError> {
+    ) -> Result<bool, GitError> {
         // With filter rules (meta:filter, local:meta:filter), git-meta's
         // incremental serialization keeps the untouched targets' subtrees as
         // they are, so a rule that excludes vci's keys would leave the
@@ -9237,13 +9591,13 @@ impl<'a> AttestStore<'a> {
             })?
             .is_empty()
         {
-            return Ok(());
+            return Ok(false);
         }
         // Cold clone with no local metadata commit yet and an empty SQLite
         // store: nothing to serialize, so skip creating a scratch git dir and
         // running git-meta's serializer.
         if !full && prev.is_none() && self.store_is_empty()? {
-            return Ok(());
+            return Ok(false);
         }
         // Incremental: only the targets with rows modified since the last
         // materialization are rebuilt (the rest of the tree is reused by
@@ -9268,7 +9622,7 @@ impl<'a> AttestStore<'a> {
                 // Only keys with a row or a deletion record were written:
                 // no value was dropped without one, and no value not fetched
                 // fell out (the check below is for git-meta's rebuild).
-                return Ok(());
+                return Ok(true);
             }
             other => {
                 if let Err(e) = other
@@ -9289,7 +9643,8 @@ impl<'a> AttestStore<'a> {
             full,
             &deleted,
             &promised,
-        )
+        )?;
+        Ok(false)
     }
 
     /// git-meta's serialization of the store (`full`: every target, its
@@ -9923,9 +10278,6 @@ impl<'a> AttestStore<'a> {
                         prev.as_deref().unwrap_or(ABSENT_REF),
                         "vci: serialize",
                     )?;
-                    if prev.as_deref().is_some_and(|p| self.known_complete(p)) {
-                        self.mark_complete(&commit);
-                    }
                 }
                 Self::mark_serialized(store, now);
                 return Ok(Some(n));
@@ -9956,12 +10308,6 @@ impl<'a> AttestStore<'a> {
                     prev.as_deref().unwrap_or(ABSENT_REF),
                     "vci: serialize",
                 )?;
-                // A first commit is not marked complete: completeness is
-                // inherited from a previous commit this process checked,
-                // and a cache can lose trees of a commit that was pushed.
-                if prev.as_deref().is_some_and(|p| self.known_complete(p)) {
-                    self.mark_complete(&commit);
-                }
                 Self::mark_serialized(store, now);
                 return Ok(Some(n));
             }
@@ -10020,12 +10366,6 @@ impl<'a> AttestStore<'a> {
             }
             let commit = parse_oid(&git.run()?)?;
             self.cas_ref(local_ref, Some(&commit), &prev, "vci: serialize")?;
-            // Its tree is the previous commit's with blobs written here:
-            // complete when that one was (2.7.23: the next fetch checked it
-            // by its difference, 0.7-2 s on vex).
-            if self.known_complete(&prev) {
-                self.mark_complete(&commit);
-            }
         }
         Self::mark_serialized(store, now);
         Ok(Some(n))
@@ -10569,7 +10909,10 @@ impl<'a> AttestStore<'a> {
         }
         let _close = Close(ahead);
         let _lock = self.exchange_lock()?;
-        let name = self.ensure_remote(remote)?;
+        let name = {
+            let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.ensure_remote");
+            self.ensure_remote(remote)?
+        };
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -10627,14 +10970,21 @@ impl<'a> AttestStore<'a> {
         let ns = self.namespace()?;
         let remote_ref = format!("refs/{ns}/main");
         let local_ref = format!("refs/{ns}/local/main");
-        let tracking = self.tracking_ref(name, &ns)?;
+        let remotes = self.remotes()?;
+        let tracking = if remotes.iter().any(|r| r.0 == name && r.2 && r.3) {
+            format!("refs/{ns}/remotes/{name}/main")
+        } else {
+            format!("refs/{ns}/remotes/main")
+        };
         // A ref naming a commit this clone lacks fails every `git fetch`
         // (see [`AttestStore::drop_unreadable_refs`]).
-        self.drop_unreadable_refs(&[&local_ref, &tracking], report)?;
+        {
+            let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.drop_unreadable_refs");
+            self.drop_unreadable_refs(&[&local_ref, &tracking], report)?;
+        }
         // git-meta imports a side remote's values as rows of their own
         // (never serialized, the local ref left alone), not as a merge.
-        let side = self
-            .remotes()?
+        let side = remotes
             .iter()
             .any(|r| r.3 && tracking == format!("refs/{ns}/remotes/{}/main", r.0));
         // Commits and trees only (a tree's paths are its keys): values are
@@ -10723,12 +11073,16 @@ impl<'a> AttestStore<'a> {
         // its trees are fetched by id like the tip's, before the fetch
         // (git 2.56's fetch itself dies on them: `should_include_obj should
         // only be called on existing objects`).
+        let mut deferred_local_complete: Option<String> = None;
         if let Some(local) = self.read_ref(&local_ref)? {
+            let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.complete_local_tree");
             let t = std::time::Instant::now();
-            if let Err(e) = self.complete_tree(name, &local) {
-                report.warn(format!(
+            match self.complete_tree_deferred(name, &local) {
+                Ok(true) => deferred_local_complete = Some(local),
+                Ok(false) => {}
+                Err(e) => report.warn(format!(
                     "the local metadata commit {local} names trees this clone lacks and {name} did not serve: {e}"
-                ));
+                )),
             }
             step("complete the local commit's tree", t);
         }
@@ -10803,7 +11157,8 @@ impl<'a> AttestStore<'a> {
         {
             let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.complete_tip_tree");
             let t = std::time::Instant::now();
-            if self.known_complete(&tip) {
+            if deferred_local_complete.as_deref() == Some(tip.as_str()) || self.known_complete(&tip)
+            {
                 tip_complete = true;
             } else if let Some((tree, listing)) =
                 crate::gix_read::commit_ls_tree_recursive(self.repo.root(), &tip)
@@ -10964,8 +11319,10 @@ impl<'a> AttestStore<'a> {
         // Taken before the serialization reads the store (see below).
         let serialized_as_of = now_ms();
         let t = std::time::Instant::now();
-        if !store_empty {
-            self.serialize_checked(&session, &local_ref)?;
+        if !store_empty
+            && self.serialize_checked(&session, &local_ref, deferred_local_complete.as_deref())?
+        {
+            deferred_local_complete = None;
         }
         step("serialize the local metadata", t);
         // Materializing a side remote's tip is skipped when it is the one
@@ -11080,6 +11437,7 @@ impl<'a> AttestStore<'a> {
                         tip,
                         snap,
                         tip_complete,
+                        deferred_local_complete.as_deref(),
                         store_empty,
                         listing_ref,
                         &last_fetched,
@@ -11231,8 +11589,14 @@ impl<'a> AttestStore<'a> {
                         .is_ok_and(|r| r.is_empty())
                 };
             let t = std::time::Instant::now();
-            if !skip_post_serialize {
-                self.serialize_checked(&session, &local_ref)?;
+            if !skip_post_serialize
+                && self.serialize_checked(
+                    &session,
+                    &local_ref,
+                    deferred_local_complete.as_deref(),
+                )?
+            {
+                deferred_local_complete = None;
             }
             step("serialize after the merge", t);
             let t = std::time::Instant::now();
@@ -11271,6 +11635,7 @@ impl<'a> AttestStore<'a> {
             if let Some(m) = lazy {
                 cold_lazy_done = store_empty && !m.merged && restored_refs == 0;
                 lazy_to_commit = Some(m.to_commit);
+                deferred_local_complete = None;
             }
         } else {
             if let Some((c, tree, listing)) = deferred_listing.take() {
@@ -11346,6 +11711,9 @@ impl<'a> AttestStore<'a> {
         } else {
             None
         };
+        if let Some(c) = deferred_local_complete.take() {
+            self.mark_complete(&c);
+        }
         Ok(Round {
             found,
             fetched_at,
@@ -11550,7 +11918,7 @@ impl<'a> AttestStore<'a> {
             window_secs: window_ms / 1000,
             ..DeletionRecords::default()
         };
-        let Some((path, db)) = self.db_rw()? else {
+        let Some((path, db)) = self.db_ro()? else {
             return Ok(out);
         };
         let total: i64 = db
@@ -11601,6 +11969,173 @@ impl<'a> AttestStore<'a> {
         let (out, _) =
             self.drop_old_deletion_records(&local_ref, local.as_deref(), tip.as_deref(), Some(1))?;
         Ok(out)
+    }
+
+    /// Drop old published deletion records inside this thread's already-open
+    /// write batch transaction (`vci prune`), returning `Ok(None)` when no
+    /// batch is open or when the rare `git-meta` `Session` tree-edit fallback
+    /// is required (the caller then runs [`Self::drop_deletion_records`] after
+    /// committing the batch).
+    ///
+    /// When the local metadata tree changes, the compare-and-swap ref update
+    /// is returned as [`PendingLocalRef`] (holding the exchange lock) so the
+    /// caller applies it immediately after the batch commits.
+    pub fn drop_deletion_records_in_batch(
+        &self,
+    ) -> Result<Option<(DeletionRecords, Option<PendingLocalRef>)>, GitError> {
+        let already_open = BATCH.with(|b| {
+            b.borrow()
+                .as_ref()
+                .is_some_and(|c| c.root == self.repo.root() && c.open && c.broken.is_none())
+        });
+        if !already_open {
+            return Ok(None);
+        }
+        let lock = self.exchange_lock()?;
+        let ns = self.namespace()?;
+        let local_ref = format!("refs/{ns}/local/main");
+        let local = self.read_ref(&local_ref)?;
+        let tip = self.read_ref(&format!("refs/{ns}/remotes/main"))?;
+        let window_ms = deletion_records_keep_ms();
+        let cutoff = now_ms() - window_ms;
+        let path = self.db_path()?;
+
+        // Sentinel error used solely to roll back the `vci_write` savepoint
+        // cleanly when `gix_read::write_tree_and_commit` returns `None`.
+        const FALLBACK_SENTINEL: &str = "__vci_drop_deletion_records_fallback__";
+
+        let res = self.in_batch(|db, _, _, _| {
+            let e = |err| sql_err(&path, err);
+            let mut out = DeletionRecords {
+                window_secs: window_ms / 1000,
+                ..DeletionRecords::default()
+            };
+            let total: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM tombstones WHERE tombstone_type = 'metadata'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(e)?;
+            out.total = usize::try_from(total).unwrap_or(0);
+            if out.total == 0 {
+                return Ok((out, None));
+            }
+            let (old, had_unparseable) = Self::old_deletion_records(&path, db, cutoff)?;
+            out.old = old.len();
+            if old.is_empty() {
+                return Ok((out, None));
+            }
+            let PublishedDeletions {
+                published: old,
+                unpublished,
+                remove_paths,
+            } = self.published_deletions_on(
+                Some(db),
+                old,
+                local.as_deref(),
+                tip.as_deref(),
+                local.is_some(),
+            )?;
+            out.unpublished = unpublished;
+            if old.is_empty() {
+                return Ok((out, None));
+            }
+            let _ = Self::cover_schema(db);
+            // Check coverage inside the open write transaction. Earlier
+            // removals in the same batch wrote tombstones alongside every
+            // metadata delete, so `covered_commit_on` sees `lost == false`
+            // and clears `vci_cover_gone`; any trigger rows added by the
+            // deletes below belong solely to these intentional drops.
+            let was_covered =
+                local.is_some() && Self::covered_commit_on(db).as_deref() == local.as_deref();
+            let was_complete = local
+                .as_deref()
+                .is_some_and(|l| Self::known_complete_on(db, l));
+            if unpublished == 0 && !had_unparseable {
+                out.dropped = db
+                    .execute(
+                        "DELETE FROM tombstones WHERE tombstone_type = 'metadata' AND timestamp < ?1",
+                        [cutoff],
+                    )
+                    .map_err(e)?;
+            } else {
+                let mut del = db
+                    .prepare_cached(
+                        "DELETE FROM tombstones WHERE tombstone_type = 'metadata' \
+                         AND target_type = ?1 AND target_value = ?2 AND key = ?3 AND timestamp < ?4",
+                    )
+                    .map_err(e)?;
+                for k in &old {
+                    out.dropped += del
+                        .execute(rusqlite::params![
+                            k.target_type.as_str(),
+                            k.target_value,
+                            k.key,
+                            cutoff
+                        ])
+                        .map_err(e)?;
+                }
+            }
+            // Dropped on purpose: not a loss of coverage (see
+            // `delete_deletion_records`).
+            db.execute("DELETE FROM vci_cover_gone", []).map_err(e)?;
+            let Some(local_oid) = local.as_deref() else {
+                return Ok((out, None));
+            };
+            if remove_paths.is_empty() {
+                if was_covered {
+                    let _ = Self::record_post_materialize_meta_in_tx(db, None, Some(local_oid));
+                }
+                return Ok((out, None));
+            }
+            let msg = format!(
+                "vci: drop {} deletion record(s) older than the retention window",
+                out.dropped
+            );
+            match crate::gix_read::write_tree_and_commit(
+                self.repo.root(),
+                Some(local_oid),
+                &[],
+                &[],
+                &remove_paths,
+                &msg,
+                now_ms() / 1000,
+            ) {
+                Some(Some(commit)) => {
+                    let _ = Self::record_post_materialize_meta_in_tx(
+                        db,
+                        was_complete.then_some(commit.as_str()),
+                        was_covered.then_some(commit.as_str()),
+                    );
+                    Ok((out, Some(commit)))
+                }
+                Some(None) => {
+                    if was_covered {
+                        let _ = Self::record_post_materialize_meta_in_tx(db, None, Some(local_oid));
+                    }
+                    Ok((out, None))
+                }
+                None => Err(GitError::Store(FALLBACK_SENTINEL.to_owned())),
+            }
+        });
+        match res {
+            None => Ok(None),
+            Some(Err(GitError::Store(msg))) if msg == FALLBACK_SENTINEL => Ok(None),
+            Some(Err(e)) => Err(e),
+            Some(Ok((out, new_commit))) => {
+                let pending = match (local, new_commit) {
+                    (Some(old), Some(new)) => Some(PendingLocalRef {
+                        _lock: lock,
+                        local_ref,
+                        old,
+                        new,
+                    }),
+                    _ => None,
+                };
+                Ok(Some((out, pending)))
+            }
+        }
     }
 
     /// The keys of the store's deletion records stamped before `cutoff`, and
@@ -11875,26 +12410,36 @@ impl<'a> AttestStore<'a> {
     pub fn compact_store(&self) -> Result<Compacted, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "compact_store");
         let mut out = Compacted::default();
-        let Some((path, mut db)) = self.db_rw()? else {
+        // Fast path on a read-only connection: skip opening a RW connection
+        // (and its WAL close-checkpoint) when no `metadata_log` rows qualify,
+        // the freelist is below the vacuum threshold, and the WAL is already
+        // empty.
+        let Some((path, ro)) = self.db_ro()? else {
             return Ok(out);
         };
-        let e = |err| sql_err(&path, err);
-        // Read-only pre-check avoids opening an `IMMEDIATE` write transaction
-        // and triggering a WAL close-checkpoint when no `metadata_log` rows
-        // qualify for removal (the common case after coalesced prune or on a
-        // steady-state store). When rows do qualify, re-read the marker and
-        // serialization journal atomically inside `BEGIN IMMEDIATE`.
-        let has_old_log = if let Some(m) = Self::compact_log_floor(&path, &db)? {
+        let e_ro = |err| sql_err(&path, err);
+        let has_old_log = if let Some(m) = Self::compact_log_floor(&path, &ro)? {
             let cutoff = m.min(now_ms() - 24 * 60 * 60 * 1000);
-            db.query_row(
+            ro.query_row(
                 "SELECT EXISTS (SELECT 1 FROM metadata_log WHERE timestamp < ?1)",
                 [cutoff],
                 |r| r.get::<_, bool>(0),
             )
-            .map_err(e)?
+            .map_err(e_ro)?
         } else {
             false
         };
+        let needs_vacuum = sqlite_vacuum_plan(&ro).map_err(e_ro)?.is_some();
+        let wal_empty = std::fs::metadata(format!("{path}-wal")).is_ok_and(|m| m.len() == 0)
+            || !std::path::Path::new(&format!("{path}-wal")).exists();
+        drop(ro);
+        if !has_old_log && !needs_vacuum && wal_empty {
+            return Ok(out);
+        }
+        let Some((path, mut db)) = self.db_rw()? else {
+            return Ok(out);
+        };
+        let e = |err| sql_err(&path, err);
         if has_old_log {
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -11950,22 +12495,25 @@ impl<'a> AttestStore<'a> {
             ..DeletionRecords::default()
         };
         let cutoff = now_ms() - window_ms;
-        let Some((path, mut db)) = self.db_rw()? else {
+        // Read-only pre-check: steady-state stores and prunes/pushes below
+        // `at` (or with no published old tombstones) return without opening a
+        // read-write connection or triggering a WAL close-checkpoint.
+        let Some((path, ro)) = self.db_ro()? else {
             return Ok((out, None));
         };
-        let e = |err| sql_err(&path, err);
-        let total: i64 = db
+        let e_ro = |err| sql_err(&path, err);
+        let total: i64 = ro
             .query_row(
                 "SELECT count(*) FROM tombstones WHERE tombstone_type = 'metadata'",
                 [],
                 |r| r.get(0),
             )
-            .map_err(e)?;
+            .map_err(e_ro)?;
         out.total = usize::try_from(total).unwrap_or(0);
         if out.total < at {
             return Ok((out, None));
         }
-        let (old, had_unparseable) = Self::old_deletion_records(&path, &db, cutoff)?;
+        let (old, had_unparseable) = Self::old_deletion_records(&path, &ro, cutoff)?;
         out.old = old.len();
         if old.len() < at {
             return Ok((out, None));
@@ -11974,11 +12522,16 @@ impl<'a> AttestStore<'a> {
             published: old,
             unpublished,
             remove_paths,
-        } = self.published_deletions_on(Some(&db), old, local, tip, local.is_some())?;
+        } = self.published_deletions_on(Some(&ro), old, local, tip, local.is_some())?;
         out.unpublished = unpublished;
+        drop(ro);
         if old.is_empty() {
             return Ok((out, None));
         }
+        let Some((path, mut db)) = self.db_rw()? else {
+            return Ok((out, None));
+        };
+        let e = |err| sql_err(&path, err);
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(e)?;
@@ -12018,14 +12571,15 @@ impl<'a> AttestStore<'a> {
         // `delete_deletion_records`). Because `covered_commit_on` emptied
         // `vci_cover_gone` above, one bulk clear removes every trigger row.
         tx.execute("DELETE FROM vci_cover_gone", []).map_err(e)?;
-        tx.commit().map_err(e)?;
         let Some(local) = local else {
+            tx.commit().map_err(e)?;
             return Ok((out, None));
         };
         if remove_paths.is_empty() {
             if was_covered {
-                Self::record_post_materialize_meta_on(&mut db, None, Some(local));
+                let _ = Self::record_post_materialize_meta_in_tx(&tx, None, Some(local));
             }
+            tx.commit().map_err(e)?;
             return Ok((out, None));
         }
         let msg = format!(
@@ -12034,7 +12588,8 @@ impl<'a> AttestStore<'a> {
         );
         // Fast path: rewrite only the affected subtrees and commit in-process
         // (avoids opening a `git-meta` `Session`, loose `edit_tree` writes,
-        // and spawning `git commit-tree`).
+        // and spawning `git commit-tree`), and record `vci_complete` /
+        // `vci_cover` inside the same SQLite transaction before one `COMMIT`.
         let commit = match crate::gix_read::write_tree_and_commit(
             self.repo.root(),
             Some(local),
@@ -12047,11 +12602,13 @@ impl<'a> AttestStore<'a> {
             Some(Some(c)) => c,
             Some(None) => {
                 if was_covered {
-                    Self::record_post_materialize_meta_on(&mut db, None, Some(local));
+                    let _ = Self::record_post_materialize_meta_in_tx(&tx, None, Some(local));
                 }
+                tx.commit().map_err(e)?;
                 return Ok((out, None));
             }
             None => {
+                tx.commit().map_err(e)?;
                 drop(db);
                 let session = self.session()?;
                 let repo = session.repo();
@@ -12102,18 +12659,20 @@ impl<'a> AttestStore<'a> {
                 return Ok((out, Some(commit)));
             }
         };
+        // Built from a complete tree, so complete: checked by its difference
+        // from an older commit, it would list every record dropped (25 s for
+        // vex's 360,000). Commit the SQLite transaction first so `local_ref`
+        // never advances ahead of SQLite on a commit failure.
+        let mark_complete = was_complete.then_some(commit.as_str());
+        let covered = was_covered.then_some(commit.as_str());
+        let _ = Self::record_post_materialize_meta_in_tx(&tx, mark_complete, covered);
+        tx.commit().map_err(e)?;
         self.cas_ref(
             local_ref,
             Some(&commit),
             local,
             "vci: drop old deletion records",
         )?;
-        // Built from a complete tree, so complete: checked by its difference
-        // from an older commit, it would list every record dropped (25 s for
-        // vex's 360,000).
-        let mark_complete = was_complete.then_some(commit.as_str());
-        let covered = was_covered.then_some(commit.as_str());
-        Self::record_post_materialize_meta_on(&mut db, mark_complete, covered);
         Ok((out, Some(commit)))
     }
 
@@ -12178,6 +12737,7 @@ impl<'a> AttestStore<'a> {
         tip: &str,
         tip_snap: &KeySnapshot,
         tip_complete: bool,
+        local_complete_hint: Option<&str>,
         store_empty_hint: bool,
         deferred_listing: Option<(&str, &str, &[u8])>,
         last_fetched: &[String],
@@ -12450,7 +13010,9 @@ impl<'a> AttestStore<'a> {
             .filter(|k| !(merged && to_snap.tombstones.contains(*k)))
             .collect();
         let mark_complete_oid = if (tip_complete || self.known_complete(tip))
-            && local.as_deref().is_none_or(|l| self.known_complete(l))
+            && local
+                .as_deref()
+                .is_none_or(|l| local_complete_hint == Some(l) || self.known_complete(l))
         {
             Some(to_commit.as_str())
         } else {
@@ -16168,5 +16730,38 @@ mod tests {
         );
         std::fs::write(&p, "depth: 5\n").unwrap();
         assert!(read_setup_url(&p).is_err());
+    }
+
+    #[test]
+    fn config_env_overrides_fingerprint_and_invalidate() {
+        let stamp_of = |pairs: &[(&str, &str)]| -> Option<Vec<u8>> {
+            let mut out = Vec::new();
+            push_config_env_overrides(&mut out, |k| {
+                pairs
+                    .iter()
+                    .find(|(ek, _)| *ek == k)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            })?;
+            Some(out)
+        };
+        let empty = stamp_of(&[]).unwrap();
+        let quote_false = stamp_of(&[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.quotePath"),
+            ("GIT_CONFIG_VALUE_0", "false"),
+        ])
+        .unwrap();
+        let quote_true = stamp_of(&[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.quotePath"),
+            ("GIT_CONFIG_VALUE_0", "true"),
+        ])
+        .unwrap();
+        let with_params = stamp_of(&[("GIT_CONFIG_PARAMETERS", "'remote.meta.url=x'")]).unwrap();
+        assert_ne!(empty, quote_false);
+        assert_ne!(quote_false, quote_true);
+        assert_ne!(empty, with_params);
+        assert_eq!(stamp_of(&[("GIT_CONFIG_COUNT", "bad")]), None);
+        assert_eq!(stamp_of(&[("GIT_CONFIG_COUNT", "257")]), None);
     }
 }

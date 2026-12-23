@@ -739,3 +739,97 @@ fn git_meta_prune_dry_run_preserves_sqlite_mtime_and_superseded_leaves_clean_wal
     let run_out = String::from_utf8_lossy(&run.stdout);
     assert_eq!(dry_out, run_out);
 }
+
+#[test]
+fn git_meta_prune_superseded_coalesces_old_tombstones_and_steady_state_is_ro() {
+    let now = jiff::Timestamp::now().as_second();
+    let w = world();
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "--bare", "-q"]);
+    git(
+        &w.root,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    git(&w.root, &["push", "-q", "-u", "origin", "HEAD"]);
+
+    let root_u8 = camino::Utf8Path::from_path(&w.root).unwrap();
+    let r = Repo::discover(root_u8).unwrap();
+    let gm = GitMetaStore::new(r.clone());
+    fill_m(&gm, &w, now, true);
+    drop(gm);
+
+    // Push once, prune once, and push again so published tombstones exist on
+    // both `refs/meta/local/main` and `refs/meta/remotes/main`.
+    let push1 = vci(&w.root, &["push"], &[]);
+    assert!(
+        push1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&push1.stderr)
+    );
+    let prune1 = vci(&w.root, &["prune", "--superseded"], &[]);
+    assert!(
+        prune1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prune1.stderr)
+    );
+    let push2 = vci(&w.root, &["push"], &[]);
+    assert!(
+        push2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&push2.stderr)
+    );
+
+    // Add another superseded attestation AND backdate the already-published
+    // tombstones past 6h so the next `vci prune --superseded` has both batch
+    // removals and old published tombstones to drop in one coalesced batch.
+    {
+        let gm = GitMetaStore::new(Repo::discover(root_u8).unwrap());
+        let old_bytes = format1(&statement_m(A, now - 4 * DAY, now + 30 * DAY, None, None));
+        let sk = "aa".repeat(32);
+        let old_att = vci_store::NewAttestation::for_test(A, SIGNER, &sk, None, &old_bytes);
+        gm.put(&old_att).unwrap();
+    }
+    let db_path = w.root.join(".git/git-meta.sqlite");
+    let local_before = git(&w.root, &["rev-parse", "refs/meta/local/main"]);
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let old_ms = (now - 2 * DAY) * 1000;
+        db.execute(
+            "UPDATE tombstones SET timestamp = ?1 WHERE tombstone_type = 'metadata'",
+            [old_ms],
+        )
+        .unwrap();
+    }
+
+    let prune2 = vci(&w.root, &["prune", "--superseded"], &[]);
+    assert!(
+        prune2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prune2.stderr)
+    );
+    let stderr2 = String::from_utf8_lossy(&prune2.stderr);
+    assert!(
+        stderr2.contains("deletion record(s) older than") && !stderr2.contains("vci prune: 0 of "),
+        "expected old published deletion records to be dropped in batch: {stderr2}"
+    );
+    let wal = w.root.join(".git/git-meta.sqlite-wal");
+    assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+    let local_after = git(&w.root, &["rev-parse", "refs/meta/local/main"]);
+    assert_ne!(local_after, local_before);
+
+    // Steady-state prune: nothing left to remove and no old published
+    // tombstones -> read-only fast paths must preserve git-meta.sqlite mtime.
+    let mtime_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let steady = vci(&w.root, &["prune", "--superseded"], &[]);
+    assert!(
+        steady.status.success(),
+        "{}",
+        String::from_utf8_lossy(&steady.stderr)
+    );
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+        mtime_before,
+        "steady-state `vci prune --superseded` must not mutate git-meta.sqlite"
+    );
+}
