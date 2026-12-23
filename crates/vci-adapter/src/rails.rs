@@ -215,6 +215,10 @@ fn shard_counts(
 /// project (`1`: one file at a time).
 pub const RAILS_JOBS_ENV: &str = "VCI_RAILS_JOBS";
 
+/// Env var (of the Ruby process) naming the per-gem verification cache
+/// directory (outside the repository, `TMPDIR`, and `VCI_OUT`).
+const RAILS_GEM_VERIFY_CACHE_DIR_ENV: &str = "VCI_RAILS_GEM_VERIFY_CACHE_DIR";
+
 /// Env vars (of the Ruby process): the slots of a batch run (see
 /// [`RAILS_JOBS_ENV`]), and what asked for them ([`rails_slots`]).
 const RAILS_SLOTS_ENV: &str = "VCI_RAILS_SLOTS";
@@ -242,6 +246,7 @@ fn output_within(cmd: &mut Command, secs: u64) -> std::io::Result<(std::process:
         .stderr(Stdio::piped())
         .process_group(0);
     let mut child = cmd.spawn()?;
+    let child_id = child.id();
     let pipe = |r: Option<Box<dyn std::io::Read + Send>>| {
         std::thread::spawn(move || {
             let mut b = Vec::new();
@@ -253,27 +258,44 @@ fn output_within(cmd: &mut Command, secs: u64) -> std::io::Result<(std::process:
     };
     let out = pipe(child.stdout.take().map(|r| Box::new(r) as _));
     let err = pipe(child.stderr.take().map(|r| Box::new(r) as _));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-    let mut stopped = false;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = tx.send(child.wait());
+    });
+    let (status, stopped) = match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+        Ok(res) => (res?, false),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            if let Ok(res) = rx.try_recv() {
+                (res?, false)
+            } else {
+                // The group: a test's own children would keep the pipes open.
+                // After `--`, as POSIX asks of a negative operand: without it
+                // procps' `kill` (Linux) misreads `-<pgid>`, and may kill vci's
+                // own process group, or not the file's (see the credential
+                // module's `stop`, in vci-store).
+                let _ = Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{child_id}")])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = Command::new("kill")
+                    .args(["-KILL", &child_id.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let res = rx.recv().map_err(|_| {
+                    std::io::Error::other("waiter thread exited without child status")
+                })?;
+                (res?, true)
+            }
         }
-        if std::time::Instant::now() >= deadline {
-            stopped = true;
-            // The group: a test's own children would keep the pipes open.
-            // After `--`, as POSIX asks of a negative operand: without it
-            // procps' `kill` (Linux) misreads `-<pgid>`, and may kill vci's
-            // own process group, or not the file's (see the credential
-            // module's `stop`, in vci-store).
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{}", child.id())])
-                .status();
-            let _ = child.kill();
-            break child.wait()?;
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(std::io::Error::other(
+                "waiter thread exited without child status",
+            ));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     };
+    let _ = waiter.join();
     Ok((
         std::process::Output {
             status,
@@ -952,6 +974,15 @@ impl RailsAdapter {
         if mode == "collect" && AUTOLOAD_LOOKUPS.load(std::sync::atomic::Ordering::Relaxed) {
             c.env(RAILS_AUTOLOAD_ENV, "1");
         }
+        if mode == "collect"
+            && env_var_pub(env, RAILS_GEM_VERIFY_CACHE_DIR_ENV)
+                .is_none_or(|v| v.to_string_lossy().trim().is_empty())
+            && !probe_cache_disabled(env, "VCI_RAILS_GEM_VERIFY_CACHE")
+            && !probe_cache_disabled(env, "VCI_RAILS_GEM_INDEX_CACHE")
+            && let Some(dir) = self.gem_verify_cache_dir(env, dirs)
+        {
+            c.env(RAILS_GEM_VERIFY_CACHE_DIR_ENV, dir.as_str());
+        }
         c.env("RUBYOPT", format!("-r{collector}"))
             .env("VCI_RAILS_MODE", mode)
             .env("VCI_RAILS_RUNNER", runner.as_str())
@@ -965,6 +996,23 @@ impl RailsAdapter {
             .env("DISABLE_BOOTSNAP", "1")
             .env("BUNDLE_GEMFILE", self.gemfile().as_str());
         c
+    }
+
+    fn gem_verify_cache_dir(&self, env: &ChildEnv, dirs: &RunDirs) -> Option<Utf8PathBuf> {
+        let repo_root = self.repo_root();
+        let forbidden = [
+            repo_root.as_std_path(),
+            self.project_dir.as_std_path(),
+            self.raw_project_dir.as_std_path(),
+            dirs.tmpdir.as_std_path(),
+            dirs.out.as_std_path(),
+        ];
+        probe_cache_dirs(&self.project_dir, &self.raw_project_dir, env, "gem-verify")
+            .into_iter()
+            .find(|dir| {
+                let p = dir.as_std_path();
+                p.is_absolute() && !forbidden.iter().any(|root| p.starts_with(root))
+            })
     }
 
     fn not_installed(&self, e: std::io::Error) -> AdapterError {
@@ -3788,6 +3836,71 @@ mod tests {
         assert!(stopped);
         assert!(!out.status.success());
         assert!(took < std::time::Duration::from_secs(60), "{took:?}");
+    }
+
+    #[test]
+    fn output_within_returns_promptly_without_polling_delay() {
+        let mut cmd = Command::new("true");
+        let started = std::time::Instant::now();
+        let (out, stopped) = output_within(&mut cmd, 10).unwrap();
+        let took = started.elapsed();
+        assert!(!stopped);
+        assert!(out.status.success());
+        // Previously slept 100 ms per try_wait poll; event-driven wait wakes immediately.
+        assert!(took < std::time::Duration::from_millis(90), "{took:?}");
+    }
+
+    #[test]
+    fn gem_verify_cache_dir_excludes_repo_and_respects_env() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+
+        let adapter = RailsAdapter::new(&repo);
+        let dirs = RunDirs::new().unwrap();
+
+        // Explicit XDG outside repo is selected.
+        let env: ChildEnv = Some(vec![("XDG_CACHE_HOME".into(), xdg.as_str().into())]);
+        assert_eq!(
+            adapter.gem_verify_cache_dir(&env, &dirs),
+            Some(xdg.join("vci").join("gem-verify"))
+        );
+
+        // XDG inside repo is rejected (must never write inside working tree).
+        let in_repo_xdg = repo.join("cache");
+        std::fs::create_dir_all(&in_repo_xdg).unwrap();
+        let env_in_repo: ChildEnv =
+            Some(vec![("XDG_CACHE_HOME".into(), in_repo_xdg.as_str().into())]);
+        if let Some(dir) = adapter.gem_verify_cache_dir(&env_in_repo, &dirs) {
+            assert!(
+                !dir.as_std_path().starts_with(repo.as_std_path()),
+                "must not choose cache dir inside repo: {dir}"
+            );
+        }
+
+        // Disable flag prevents passing VCI_RAILS_GEM_VERIFY_CACHE_DIR to Ruby.
+        let collector = repo.join("vci_collector.rb");
+        let env_disabled: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+            ("VCI_RAILS_GEM_VERIFY_CACHE".into(), "0".into()),
+        ]);
+        let cmd = adapter.ruby_cmd_for(
+            &env_disabled,
+            "collect",
+            &dirs,
+            &collector,
+            RailsRunner::Minitest,
+        );
+        let has_var = cmd
+            .get_envs()
+            .any(|(k, v)| k == RAILS_GEM_VERIFY_CACHE_DIR_ENV && v.is_some());
+        assert!(
+            !has_var,
+            "disable flag must omit VCI_RAILS_GEM_VERIFY_CACHE_DIR"
+        );
     }
 
     /// A boot started ahead of time that no probe took is killed and reaped

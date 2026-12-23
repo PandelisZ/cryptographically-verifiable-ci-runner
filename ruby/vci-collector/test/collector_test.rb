@@ -2832,6 +2832,119 @@ class CollectorTest < Minitest::Test
     assert File.file?(File.join(cache, "vci", "gem-index", "#{new_sha}.idx"))
   end
 
+  # Fail-closed per-gem on-disk verification cache (VCI-GEM-VERIFY-V1):
+  # - warm hit bypasses `.gem` archive hashing and `.idx` unpacking,
+  # - in-place same-size edit with backdated mtime still invalidates via ctime,
+  # - replacing a gem file with a symlink or adding an unlisted file fails closed,
+  # - corrupted `.vfy` cache files are rejected and repaired on clean runs,
+  # - in-repo cache directories are refused and `VCI_RAILS_GEM_VERIFY_CACHE=0` disables it,
+  # - replacing the `.gem` archive (even preserving size and mtime) invalidates via ctime.
+  def test_gem_verify_disk_cache_hit_invalidation_and_tamper_fail_closed
+    root = File.join(@tmp, "vfyroot")
+    archive = build_fake_gem(
+      root,
+      name: "vfycache",
+      files: {
+        "lib/vfycache.rb" => "$vfycache = 1\n",
+        "lib/vfycache/extra.rb" => "$vfycache_extra = 1\n"
+      }
+    )
+    sha = Digest::SHA256.file(archive).hexdigest
+    extra = File.join(root, "gems/vfycache-1.0/lib/vfycache/extra.rb")
+    # Sleep past the 50 ms nanosecond racy-clean guard so clean files are cacheable.
+    sleep 0.08
+
+    xdg = File.join(@tmp, "vfy-xdg")
+    vfy_dir = File.join(@tmp, "vfy-explicit")
+    idx_path = File.join(xdg, "vci", "gem-index", "#{sha}.idx")
+    env = {
+      "GEM_PATH" => ([root] + Gem.path).join(File::PATH_SEPARATOR),
+      "XDG_CACHE_HOME" => xdg,
+      "VCI_RAILS_GEM_VERIFY_CACHE_DIR" => vfy_dir
+    }
+    script = "require \"vfycache\"\nrequire \"vfycache/extra\"\n"
+
+    # 1. Cold run populates both gem-index and gem-verify caches.
+    recs = collect(script, env: env)
+    refute(taints(recs).any? { |t| t.include?("vfycache") }, taints(recs).inspect)
+    assert File.file?(idx_path), "expected cold gem-index entry"
+    vfy_files = Dir.glob(File.join(vfy_dir, "*.vfy"))
+    assert_equal 1, vfy_files.size, "expected one .vfy cache file, got #{vfy_files.inspect}"
+    vfy_path = vfy_files.first
+
+    # 2. Warm run hits `.vfy` cache without needing or recreating `.idx`.
+    File.unlink(idx_path)
+    recs = collect(script, env: env)
+    refute(taints(recs).any? { |t| t.include?("vfycache") }, taints(recs).inspect)
+    refute File.exist?(idx_path), "warm .vfy cache hit should not unpack/recreate .idx"
+
+    # 3. Same-size in-place tamper with backdated mtime still invalidates (via ctime + racy-clean).
+    orig_st = File.stat(extra)
+    File.write(extra, "$vfycache_extra = 9\n")
+    assert_equal orig_st.size, File.size(extra)
+    File.utime(orig_st.atime, orig_st.mtime, extra)
+    changed = "ruby:gem-modified:vfycache-1.0:lib/vfycache/extra.rb (differs from vfycache-1.0.gem)"
+    recs = collect(script, env: env)
+    assert_includes taints(recs), changed
+
+    # 4. Symlink replacing a gem file never hits `.vfy` cache and fails closed when tampered.
+    outside = File.join(@tmp, "outside_extra.rb")
+    File.write(outside, "$vfycache_extra = 7\n")
+    File.unlink(extra)
+    File.symlink(outside, extra)
+    recs = collect("require \"vfycache\"\nFile.read(#{extra.inspect})\n", env: env)
+    assert_includes taints(recs), changed
+
+    # Restore clean file and wait past racy-clean window.
+    File.unlink(extra)
+    File.write(extra, "$vfycache_extra = 1\n")
+    sleep 0.08
+    recs = collect(script, env: env)
+    refute(taints(recs).any? { |t| t.include?("vfycache") }, taints(recs).inspect)
+
+    # 5. Added unlisted file under gem root misses `.vfy` and fails closed.
+    added = File.join(root, "gems/vfycache-1.0/lib/vfycache/added.rb")
+    File.write(added, "$vfycache_added = 1\n")
+    recs = collect("#{script}require \"vfycache/added\"\n", env: env)
+    assert_includes taints(recs), "ruby:gem-modified:vfycache-1.0:lib/vfycache/added.rb (not in vfycache-1.0.gem)"
+    File.unlink(added)
+
+    # 6. Corrupted `.vfy` cache file is rejected and repaired on a clean run.
+    File.binwrite(vfy_path, "VCI-GEM-VERIFY-V1\ncorrupted-payload\n")
+    recs = collect(script, env: env)
+    refute(taints(recs).any? { |t| t.include?("vfycache") }, taints(recs).inspect)
+    assert File.binread(vfy_path).start_with?("VCI-GEM-VERIFY-V1\n"), "expected .vfy to be repaired"
+    refute_equal "VCI-GEM-VERIFY-V1\ncorrupted-payload\n", File.binread(vfy_path)
+
+    # 7. In-repo verify cache directory is refused; disable flag skips creating `.vfy`.
+    in_repo_vfy = File.join(@repo, ".vci-bad-vfy")
+    recs = collect(script, env: env.merge("VCI_RAILS_GEM_VERIFY_CACHE_DIR" => in_repo_vfy))
+    refute(taints(recs).any? { |t| t.include?("vfycache") }, taints(recs).inspect)
+    refute File.exist?(in_repo_vfy), "must not create verify cache inside repository working tree"
+
+    disabled_vfy = File.join(@tmp, "vfy-disabled")
+    recs = collect(script, env: env.merge("VCI_RAILS_GEM_VERIFY_CACHE_DIR" => disabled_vfy,
+                                          "VCI_RAILS_GEM_VERIFY_CACHE" => "0"))
+    refute(taints(recs).any? { |t| t.include?("vfycache") }, taints(recs).inspect)
+    refute File.exist?(disabled_vfy), "must not write .vfy when VCI_RAILS_GEM_VERIFY_CACHE=0"
+
+    # 8. Replacing `.gem` archive content (even preserving size and mtime) invalidates `.vfy` via ctime.
+    old_st = File.stat(archive)
+    other_root = File.join(@tmp, "vfyroot2")
+    other_archive = build_fake_gem(
+      other_root,
+      name: "vfycache",
+      files: {
+        "lib/vfycache.rb" => "$vfycache = 1\n",
+        "lib/vfycache/extra.rb" => "$vfycache_extra = 2\n"
+      }
+    )
+    FileUtils.cp(other_archive, archive)
+    File.utime(old_st.atime, old_st.mtime, archive)
+    recs = collect(script, env: env)
+    assert_includes taints(recs), changed
+  end
+
   # Parallel GemVerify hashing and cold archive unpacking:
   # - multiple cold gems unpack in parallel via `Batch.fork_own` with zero
   #   `process:fork` taints and identical cache entries,
