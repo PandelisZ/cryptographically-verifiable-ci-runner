@@ -2645,6 +2645,9 @@ for a in "$@"; do
       exec '{ruby}' -e 'require "bundler/setup"; VciCollector::Probe.light!(true)'
     fi
   fi
+  if [ "$a" = "bin/rails" ] && [ -e '{fails}' ]; then
+    exec '{ruby}' -e 'raise LoadError, "simulated: bigdecimal.bundle is not a valid extension"'
+  fi
 done
 exec '{ruby}' "$@"
 "#,
@@ -2921,6 +2924,97 @@ fn rails_native_libraries_boot_the_application_only_when_attested() {
         stderr.contains("simulated: bigdecimal.bundle is not a valid extension"),
         "{stderr}"
     );
+}
+
+/// `vci run` verifies the booted application against the light probe during
+/// the test runner's own boot (0 standalone `config/environment` probes for
+/// both single-file and batch runs), and refuses — failing fast before
+/// running tests in batch mode — when the booted application disagrees with
+/// the light probe (e.g. a non-UTF-8 `config.encoding`).
+#[test]
+fn rails_run_boots_the_application_once_and_refuses_mismatch() {
+    let Some(w) = World::new() else { return };
+    let work = w.work.clone();
+    let ruby = logging_ruby(&w);
+    let ruby = ruby.to_str().unwrap();
+    let env = [("VCI_RUBY", ruby)];
+
+    // Single-file `vci run`: 0 standalone boot probes.
+    let out = w.vci_env(
+        &work,
+        &["run", B, "--key", w.trusted.to_str().unwrap()],
+        &env,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("vci: 1 attested, 0 not attested"),
+        "{stderr}"
+    );
+    let log = std::fs::read_to_string(w.base.join("ruby.log")).unwrap();
+    assert_eq!(
+        log.matches("config/environment").count(),
+        0,
+        "single-file vci run must not spawn a separate boot probe: {log}"
+    );
+
+    // Batch `vci run`: 0 standalone boot probes.
+    std::fs::remove_file(w.base.join("ruby.log")).unwrap();
+    let mut args = vec!["run"];
+    args.extend(ALL);
+    args.extend(["--key", w.trusted.to_str().unwrap()]);
+    let out = w.vci_env(&work, &args, &env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("vci: 4 attested, 0 not attested"),
+        "{stderr}"
+    );
+    let log = std::fs::read_to_string(w.base.join("ruby.log")).unwrap();
+    assert_eq!(
+        log.matches("config/environment").count(),
+        0,
+        "batch vci run must not spawn a separate boot probe: {log}"
+    );
+
+    // Mutate config.encoding so the booted app disagrees with the light probe.
+    let app_rb = work.join("config/application.rb");
+    let orig = std::fs::read_to_string(&app_rb).unwrap();
+    let mutated = orig.replacen(
+        "class Application < Rails::Application",
+        "class Application < Rails::Application\n    config.encoding = \"iso-8859-1\"",
+        1,
+    );
+    assert_ne!(mutated, orig);
+    std::fs::write(&app_rb, &mutated).unwrap();
+
+    // Batch refuses and aborts right after boot without running test files.
+    let out = w.vci_env(&work, &args, &env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("the booted application reports another toolchain"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("vci: 0 attested"), "{stderr}");
+    assert!(
+        !stderr.contains("# Running:"),
+        "batch should abort before running tests on boot probe mismatch: {stderr}"
+    );
+
+    // Single-file run also refuses with the exact mismatch message.
+    let out = w.vci_env(
+        &work,
+        &["run", B, "--key", w.trusted.to_str().unwrap()],
+        &env,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("the booted application reports another toolchain"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("vci: 0 attested"), "{stderr}");
 }
 
 /// The `[env]` lists end to end (tests/env_common): a `set` variable reaches

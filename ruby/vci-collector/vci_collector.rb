@@ -94,6 +94,13 @@ module VciCollector
   # Bundler may switch to the locked version, 2.7.20): not an input.
   SCRIPT = ENV["VCI_SCRIPT"].to_s.freeze
   TEST_ID = ENV["VCI_TEST_ID"]
+  # Fused boot-probe handoff (collect mode): path where the collector writes
+  # the booted application's VCI-PROBE line once Rails::Application#initialize!
+  # completes, and (for batch mode) the light probe's expected fields so a
+  # mismatch or boot taint aborts before running test files. Read here before
+  # any ENV hook is installed.
+  BOOT_PROBE_FILE = ENV["VCI_BOOT_PROBE_FILE"]
+  LIGHT_PROBE_FILE = ENV["VCI_LIGHT_PROBE_FILE"]
   # Batch mode (collect mode with VCI_RAILS_BATCH): one process for several
   # test files (`bin/rails test <files>`, `rspec <files>`); the variable names
   # a file listing their test ids, one per line. Read here, before any hook
@@ -1582,8 +1589,13 @@ module VciCollector
         if why.nil? && (w = slots_for(files, boot)) > 1
           return run_slots(files, w)
         end
-        share!(write: true) if why.nil? && files.size > 1
-        collect_garbage! if why.nil? && files.size > 1
+        if why.nil? && files.size > 1
+          if share!(write: true) == :boot_probe_failed
+            flush
+            Process.exit!(1)
+          end
+          collect_garbage!
+        end
         first = 0
         files.each do |f|
           if why
@@ -1746,7 +1758,10 @@ module VciCollector
         # What the boot recorded, classified once for every slot (each
         # slot's own shared output then only classifies what its setup
         # recorded).
-        share!(write: false)
+        if share!(write: false) == :boot_probe_failed
+          flush
+          Process.exit!(1)
+        end
         disconnect
         shared = shared_tmp_entries
         pids = []
@@ -2663,6 +2678,7 @@ module VciCollector
               "RSpec's load_spec_files)"
         BATCH_IDS.uniq.each { |f| status(id: f, why: why) }
         status(done: true)
+        Probe.write_boot_probe! if Probe.boot_captured?
       end
 
       # --- the boot -----------------------------------------------------------
@@ -2818,6 +2834,7 @@ module VciCollector
         _, st = Process.wait2(pid)
         raise "its process ended (#{st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"})" unless st.success?
         data = Marshal.load(blob) # rubocop:disable Security/MarshalLoad
+        return :boot_probe_failed if data[:boot_probe_failed]
         Output.learn(data[:classified])
         Output.learn_ignored(data[:ignored])
         GemVerify.learn(data[:gems])
@@ -2851,6 +2868,9 @@ module VciCollector
         DB.schema_files.each { |f| vc.schema_input(f) }
         lines = Output.lines_of(0, shared: true)
         out = { classified: Output.classified, gems: GemVerify.done, ignored: Output.ignore_memo }
+        if Probe.boot_captured? && !Probe.write_boot_probe!
+          return out.merge(boot_probe_failed: true)
+        end
         return out unless name
         require "digest/sha2"
         text = lines.map { |l| "#{Json.dump(l)}\n" }.join
@@ -4170,7 +4190,8 @@ module VciCollector
         RSpecSupport.install_simplecov_git(::SimpleCov::Formatter::JSONFormatter::ResultHashFormatter, :git_commit)
     },
     code_stats: -> { defined?(::Rails::CodeStatistics) && ::Rails::CodeStatistics.respond_to?(:directories) && install_code_stats },
-    rails_config: -> { defined?(::Rails::Application::Configuration) && install_rails_config },
+    rails_config: -> { defined?(::Rails::Application) && ::Rails::Application.const_defined?(:Configuration, false) && defined?(::Rails::Application::Configuration) && install_rails_config },
+    rails_app: -> { defined?(::Rails::Application) && ::Rails::Application.method_defined?(:initialize!) && install_rails_app },
     parallelize: -> { Batch.install_parallelize },
     socket: -> { defined?(::BasicSocket) && install_socket },
     pty: -> { defined?(::PTY) && install_pty },
@@ -4329,6 +4350,12 @@ module VciCollector
 
     def install_rails_config
       ::Rails::Application::Configuration.prepend(RailsConfigHooks)
+      true
+    end
+
+    def install_rails_app
+      return true unless collect? && BOOT_PROBE_FILE
+      ::Rails::Application.prepend(RailsAppBootHook)
       true
     end
 
@@ -5340,6 +5367,22 @@ module VciCollector
 
     def generate_local_secret
       VciCollector::DB.local_secret
+    end
+  end
+
+  # Captures the booted application's probe snapshot right after
+  # Rails::Application#initialize! finishes (collect mode, when
+  # VCI_BOOT_PROBE_FILE is set), matching the timing of a standalone
+  # `require "config/environment"` probe without requiring any extra library
+  # inside the live test process.
+  module RailsAppBootHook
+    def initialize!(*args, **kw, &blk)
+      res = super
+      if VciCollector.collect? && VciCollector::BOOT_PROBE_FILE && defined?(::Rails) &&
+         ::Rails.respond_to?(:application) && self == ::Rails.application
+        VciCollector::Probe.capture_boot!
+      end
+      res
     end
   end
 
@@ -6651,6 +6694,7 @@ module VciCollector
       ensure
         ::GC.enable if regc
       end
+      Probe.write_boot_probe! if Probe.boot_captured?
     end
 
     # A record under a gem root (classify: :outside_bundle) that is not an
@@ -8046,6 +8090,95 @@ module VciCollector
         out[:dbError] = @light_db_error if @light && @light_db.nil?
         $stdout.puts "VCI-PROBE #{Json.dump(out)}"
       end
+    end
+
+    # Snapshot boot-time state right after Rails.application.initialize! with
+    # zero extra requires so no test's $LOADED_FEATURES or records change.
+    def capture_boot!
+      return if @boot_probe
+      VciCollector.quiet do
+        @boot_probe = {
+          rails: rails_version,
+          sqlite: defined?(::SQLite3::SQLITE_LOADED_VERSION) ? ::SQLite3::SQLITE_LOADED_VERSION.to_s : nil,
+          yaml: defined?(::Psych::LIBYAML_VERSION) ? ::Psych::LIBYAML_VERSION.to_s : nil,
+          tz_loaded: !!defined?(::TZInfo::DataSource),
+          encoding: "#{Encoding.default_external}/#{Encoding.default_internal || "none"}",
+          taints: Checks.run,
+          natives: Native.libs.dup
+        }
+      end
+    end
+
+    def boot_captured?
+      !@boot_probe.nil?
+    end
+
+    # Write the booted application's VCI-PROBE line to VCI_BOOT_PROBE_FILE
+    # from a side-effect-free point (Batch.shared_output child or post-write
+    # Output.write!). Returns true when the probe matches VCI_LIGHT_PROBE_FILE
+    # (or no light-probe file was given), false when it disagrees or is tainted
+    # so a batch can abort before running any test file.
+    def write_boot_probe!
+      path = VciCollector::BOOT_PROBE_FILE
+      snap = @boot_probe
+      return true unless path && !path.empty? && snap
+      return true if VciCollector.quiet { Real.file?(path) }
+      VciCollector.quiet do
+        begin
+          require "minitest"
+        rescue LoadError
+          nil
+        end
+        require "digest/sha2"
+        gems = Gems.bundle.map do |s|
+          { name: s.name, version: Gems.version_of(s), platform: s.platform.to_s, source: Gems.source_of(s) }
+        end
+        l = []
+        l << "sqlite=#{snap[:sqlite]}" if snap[:sqlite]
+        l << "yaml=#{snap[:yaml]}" if snap[:yaml]
+        l << "tz=#{snap[:tz_loaded] ? Tz.source : ""}"
+        l << "encoding=#{snap[:encoding]}"
+        l << "collector=#{VERSION}"
+        natives = snap[:natives].map do |name, real|
+          v = real && Real.file?(real) ? "sha256:#{Digest::SHA256.file(real).hexdigest}" : "unresolved"
+          { name: name, version: v }
+        end
+        out = {
+          ruby: ruby_version, engine: engine, rails: snap[:rails], bundler: bundler_version,
+          runner: runner_version, platform: RUBY_PLATFORM, libs: l.join(";"),
+          db: DB.adapters(load: true),
+          gems: gems, gemfile: (::Bundler.default_gemfile.to_s rescue ""), taints: snap[:taints],
+          natives: natives
+        }
+        tmp = "#{path}.#{Process.pid}.tmp"
+        File.binwrite(tmp, "VCI-PROBE #{Json.dump(out)}\n")
+        File.rename(tmp, path)
+        matches_light_probe?(out)
+      end
+    rescue StandardError
+      true
+    end
+
+    def matches_light_probe?(out)
+      return false unless out[:taints].empty?
+      lp = VciCollector::LIGHT_PROBE_FILE
+      return true if lp.nil? || lp.empty? || !Real.file?(lp)
+      expected = {}
+      expected_gems = []
+      File.binread(lp).each_line do |line|
+        k, v = line.chomp.split("\t", 2)
+        next unless k && v
+        if k == "gem"
+          expected_gems << v
+        else
+          expected[k] = v
+        end
+      end
+      %w[ruby engine rails bundler runner libs db gemfile].each do |k|
+        return false if expected.key?(k) && expected[k] != out[k.to_sym].to_s
+      end
+      actual_gems = out[:gems].map { |g| "#{g[:name]}==#{g[:version]}" }.uniq.sort
+      actual_gems == expected_gems
     end
   end
 end
