@@ -2349,6 +2349,20 @@ fn record_format(bytes: &[u8]) -> Option<u8> {
     }
 }
 
+/// Object references collected during a full-store scan in [`prune_by_values`].
+#[derive(Default)]
+enum ScannedObjects {
+    /// No full-store attestation scan ran (column store, `--objects`, or
+    /// prefetch failed).
+    #[default]
+    NotScanned,
+    /// Every attestation in the store was read: `Some(ids)` when every
+    /// record's object references were known, `None` when any record was
+    /// unreadable, unfetched, or had unknown object references (keep every
+    /// object).
+    Known(Option<BTreeSet<String>>),
+}
+
 /// What a prune of the attestations found and did.
 #[derive(Default)]
 struct Pruned {
@@ -2368,6 +2382,12 @@ struct Pruned {
     /// Manifests the remaining attestations reference; `None` once one of
     /// them cannot be read.
     referenced: Option<BTreeSet<String>>,
+    /// Format-3 object ids referenced by the attestations that remain after
+    /// `doomed` are removed (populated by [`prune_by_values`]).
+    kept_objects: ScannedObjects,
+    /// Same, for the `doomed` attestations (merged into `kept_objects` on
+    /// `--dry-run`, where `doomed` stay in the store).
+    doomed_objects: ScannedObjects,
     /// What to remove, in one batch at the end: the record and what to
     /// print after its key.
     doomed: Vec<(StoredEnvelope, &'static str)>,
@@ -2479,6 +2499,7 @@ pub fn prune(args: PruneArgs) -> Result<i32> {
             .is_none_or(|s| s.record_format.value != 1),
     };
     let mut removed = 0usize;
+    let mut scanned_objects = ScannedObjects::NotScanned;
     if !objects_only {
         let mut p = if store.caps().columns {
             prune_by_columns(&*store, &policy, now)?
@@ -2551,6 +2572,18 @@ pub fn prune(args: PruneArgs) -> Result<i32> {
             );
         }
         removed += p.expired + p.older + p.aged + p.format_one + manifests;
+        scanned_objects = if dry_run {
+            match (p.kept_objects, p.doomed_objects) {
+                (ScannedObjects::Known(Some(mut kept)), ScannedObjects::Known(Some(doomed))) => {
+                    kept.extend(doomed);
+                    ScannedObjects::Known(Some(kept))
+                }
+                (ScannedObjects::Known(_), ScannedObjects::Known(_)) => ScannedObjects::Known(None),
+                _ => ScannedObjects::NotScanned,
+            }
+        } else {
+            p.kept_objects
+        };
     }
     if store.caps().objects {
         let days = older_than.unwrap_or_else(|| {
@@ -2559,7 +2592,7 @@ pub fn prune(args: PruneArgs) -> Result<i32> {
                 .map(|s| s.explain_hashes_days.value)
                 .unwrap_or(vci_store::select::DEFAULT_EXPLAIN_HASHES_DAYS)
         });
-        removed += prune_objects(&*store, dry_run, days)?;
+        removed += prune_objects(&repo, &*store, dry_run, days, scanned_objects)?;
     } else if objects_only {
         eprintln!(
             "vci prune: the {} store keeps no objects of store format 3; nothing to do",
@@ -2809,8 +2842,29 @@ fn rewrite_long_history(
     }
 }
 
+fn record_object_ref(
+    target: &mut Option<BTreeSet<String>>,
+    has_error: bool,
+    refs: vci_store::key::ObjectRefs,
+) {
+    let Some(set) = target.as_mut() else {
+        return;
+    };
+    if has_error {
+        *target = None;
+        return;
+    }
+    match refs {
+        vci_store::key::ObjectRefs::Named(ids) => set.extend(ids),
+        vci_store::key::ObjectRefs::FormatOne => {}
+        vci_store::key::ObjectRefs::Unknown => *target = None,
+    }
+}
+
 /// The attestations pass over every value (a store without listing
-/// columns, git-meta): every value is read, as vci 2.0 to 2.8 did.
+/// columns, git-meta): every value is read once, collecting both manifest
+/// references and format-3 object references so [`prune_objects`] does not
+/// re-scan the entire store.
 fn prune_by_values(store: &dyn AttestationStore, policy: &Policy, now: i64) -> Result<Pruned> {
     let _s = vci_core::span!(info, "vci.prune.by_values");
     let mut p = Pruned {
@@ -2820,28 +2874,45 @@ fn prune_by_values(store: &dyn AttestationStore, policy: &Policy, now: i64) -> R
     // Every attestation's payload is read: fetch the ones not fetched yet
     // (on a large store, what a fetch downloaded before vci 2.0). One that
     // cannot be fetched is unreadable, and left alone.
-    match store.prefetch(Prefetch::Attestations) {
-        Ok(h) if h.unresolved > 0 => eprintln!(
-            "vci prune: warning: {} attestation value(s) could not be fetched{}",
-            h.unresolved,
-            h.error.map(|e| format!(": {e}")).unwrap_or_default()
-        ),
-        Ok(_) => {}
-        Err(e) => eprintln!("vci prune: warning: could not fetch the attestations' values: {e:#}"),
-    }
+    let prefetch_ok = match store.prefetch(Prefetch::Attestations) {
+        Ok(h) => {
+            if h.unresolved > 0 {
+                eprintln!(
+                    "vci prune: warning: {} attestation value(s) could not be fetched{}",
+                    h.unresolved,
+                    h.error.map(|e| format!(": {e}")).unwrap_or_default()
+                );
+            }
+            true
+        }
+        Err(e) => {
+            eprintln!("vci prune: warning: could not fetch the attestations' values: {e:#}");
+            false
+        }
+    };
+    let mut obj_buckets = ObjectRefBuckets::new();
     let mut current: Vec<Current> = Vec::new();
     for e in store.read_all()? {
+        let has_error = e.error.is_some() || e.not_fetched();
         if e.error.is_some() {
             p.referenced = None;
         }
-        match record_meta(&e.bytes) {
-            Some(m) if m.expires_at <= now => p.expire(e),
-            Some(m) => {
+        let (info, obj_refs) = if has_error {
+            (None, vci_store::key::ObjectRefs::Unknown)
+        } else {
+            prune_record_info(&e.bytes)
+        };
+        match info {
+            Some((m, _)) if m.expires_at <= now => {
+                record_object_ref(&mut obj_buckets.doomed, has_error, obj_refs);
+                p.expire(e);
+            }
+            Some((m, format)) => {
                 p.kept += 1;
-                let format = record_format(&e.bytes).unwrap_or(1);
-                current.push((m, e, format));
+                current.push((m, e, format, Some(obj_refs)));
             }
             None => {
+                record_object_ref(&mut obj_buckets.kept, has_error, obj_refs);
                 p.unreadable += 1;
                 p.format_one_left += 1;
                 // Left alone, so whatever it references stays: the
@@ -2858,33 +2929,65 @@ fn prune_by_values(store: &dyn AttestationStore, policy: &Policy, now: i64) -> R
             }
         }
     }
-    apply_rules(&mut p, current, policy, |m, e| {
-        (m.test_id.clone(), e.signer.clone())
-    });
+    apply_rules(
+        &mut p,
+        current,
+        policy,
+        |m, e| (m.test_id.clone(), e.signer.clone()),
+        Some(&mut obj_buckets),
+    );
+    if prefetch_ok {
+        p.kept_objects = ScannedObjects::Known(obj_buckets.kept);
+        p.doomed_objects = ScannedObjects::Known(obj_buckets.doomed);
+    }
     Ok(p)
 }
 
 /// A current attestation as read: what its statement says, the record,
-/// and its format (1 or 3).
-type Current = (EnvelopeMeta, StoredEnvelope, u8);
+/// its format (1 or 3), and (on a full-value scan) the format-3 object ids
+/// it references.
+type Current = (
+    EnvelopeMeta,
+    StoredEnvelope,
+    u8,
+    Option<vci_store::key::ObjectRefs>,
+);
+
+struct ObjectRefBuckets {
+    kept: Option<BTreeSet<String>>,
+    doomed: Option<BTreeSet<String>>,
+}
+
+impl ObjectRefBuckets {
+    fn new() -> Self {
+        Self {
+            kept: Some(BTreeSet::new()),
+            doomed: Some(BTreeSet::new()),
+        }
+    }
+}
 
 /// Group the current attestations by unit and signer (`group_of`), apply
 /// [`decide`] to each group, queue what it removes and note the manifests
-/// the rest reference.
+/// (and, when supplied, format-3 objects) the rest reference.
 fn apply_rules(
     p: &mut Pruned,
     current: Vec<Current>,
     policy: &Policy,
     group_of: impl Fn(&EnvelopeMeta, &StoredEnvelope) -> (String, String),
+    mut objects: Option<&mut ObjectRefBuckets>,
 ) {
     let mut groups: BTreeMap<(String, String), Vec<Current>> = BTreeMap::new();
-    for (m, e, f) in current {
-        groups.entry(group_of(&m, &e)).or_default().push((m, e, f));
+    for (m, e, f, refs) in current {
+        groups
+            .entry(group_of(&m, &e))
+            .or_default()
+            .push((m, e, f, refs));
     }
     for (_, group) in groups {
         let cands: Vec<Cand> = group
             .iter()
-            .map(|(m, e, f)| Cand {
+            .map(|(m, e, f, _)| Cand {
                 key: e.key.clone(),
                 issued: m.issued_at,
                 tree: m.tree.clone(),
@@ -2892,10 +2995,18 @@ fn apply_rules(
             })
             .collect();
         let doomed: BTreeMap<usize, Why> = decide(&cands, policy).into_iter().collect();
-        for (i, (m, e, f)) in group.into_iter().enumerate() {
+        for (i, (m, e, f, refs)) in group.into_iter().enumerate() {
             match doomed.get(&i) {
-                Some(why) => p.doom(e, *why),
+                Some(why) => {
+                    if let (Some(refs), Some(buckets)) = (refs, objects.as_mut()) {
+                        record_object_ref(&mut buckets.doomed, false, refs);
+                    }
+                    p.doom(e, *why);
+                }
                 None => {
+                    if let (Some(refs), Some(buckets)) = (refs, objects.as_mut()) {
+                        record_object_ref(&mut buckets.kept, false, refs);
+                    }
                     if f == 1 {
                         p.format_one_left += 1;
                     }
@@ -3070,18 +3181,22 @@ fn prune_by_columns(store: &dyn AttestationStore, policy: &Policy, now: i64) -> 
             Some(m) => {
                 p.kept += 1;
                 let format = record_format(&e.bytes).unwrap_or(1);
-                current.push((m, e, format));
+                current.push((m, e, format, None));
             }
             None => unreadable(&mut p, &e),
         }
     }
     // The signed statements decide; a current record the hints doomed
     // that they keep is said so.
-    let current_keys: BTreeSet<String> = current.iter().map(|(_, e, _)| e.key.clone()).collect();
+    let current_keys: BTreeSet<String> = current.iter().map(|(_, e, _, _)| e.key.clone()).collect();
     let before = p.doomed.len();
-    apply_rules(&mut p, current, policy, |_, e| {
-        (e.test_key.clone(), e.signer.clone())
-    });
+    apply_rules(
+        &mut p,
+        current,
+        policy,
+        |_, e| (e.test_key.clone(), e.signer.clone()),
+        None,
+    );
     let removed: BTreeSet<&String> = p.doomed[before..].iter().map(|(e, _)| &e.key).collect();
     for (k, target) in &hint_doomed {
         if current_keys.contains(k) && !removed.contains(k) {
@@ -3177,28 +3292,61 @@ fn prune_manifests(
             set.extend(bases);
         }
     }
+    /// Maximum number of manifest roots sent in one `remove_manifests` call
+    /// so very large stores stay well under remote SQL statement limits.
+    const MANIFEST_REMOVE_BATCH: usize = 500;
+
     let mut manifests = 0usize;
     match &referenced {
         Some(set) => {
-            for root in store.manifest_roots()? {
-                if set.contains(&root) {
-                    continue;
-                }
-                let key = vci_git::manifest_key(&root);
-                if dry_run {
+            let mut seen = BTreeSet::new();
+            let unreferenced: Vec<String> = store
+                .manifest_roots()?
+                .into_iter()
+                .filter(|root| !set.contains(root) && seen.insert(root.clone()))
+                .collect();
+            if dry_run {
+                for root in &unreferenced {
+                    let key = vci_git::manifest_key(root);
                     manifests += 1;
                     println!("would remove project {key} (unreferenced manifest)");
-                } else if store.remove_manifests(&[root.as_str()])? == 1 {
-                    manifests += 1;
-                    println!("removed project {key} (unreferenced manifest)");
-                } else {
-                    // The backend's own rule kept it: a referrer it knows
-                    // of (a writer that stored one since the listing), or
-                    // its grace period on a shared store.
-                    eprintln!(
-                        "vci prune: project {key}: kept by the {} store (referenced, or put within its grace period)",
-                        store.kind()
-                    );
+                }
+            } else {
+                for chunk in unreferenced.chunks(MANIFEST_REMOVE_BATCH) {
+                    let root_refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                    let removed = store.remove_manifests(&root_refs)?;
+                    manifests += removed;
+                    if removed == chunk.len() {
+                        for root in chunk {
+                            let key = vci_git::manifest_key(root);
+                            println!("removed project {key} (unreferenced manifest)");
+                        }
+                    } else if removed == 0 {
+                        for root in chunk {
+                            let key = vci_git::manifest_key(root);
+                            // The backend's own rule kept it: a referrer it knows
+                            // of (a writer that stored one since the listing), or
+                            // its grace period on a shared store.
+                            eprintln!(
+                                "vci prune: project {key}: kept by the {} store (referenced, or put within its grace period)",
+                                store.kind()
+                            );
+                        }
+                    } else {
+                        let remaining: BTreeSet<String> =
+                            store.manifest_roots()?.into_iter().collect();
+                        for root in chunk {
+                            let key = vci_git::manifest_key(root);
+                            if remaining.contains(root) {
+                                eprintln!(
+                                    "vci prune: project {key}: kept by the {} store (referenced, or put within its grace period)",
+                                    store.kind()
+                                );
+                            } else {
+                                println!("removed project {key} (unreferenced manifest)");
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3214,14 +3362,43 @@ fn prune_manifests(
 /// orphan rule, applied again at the delete), then every state object put
 /// more than `days` days ago, referenced or not (the records stay valid;
 /// `vci explain` then prints the observed value without the attested
-/// hash). On git-meta both scans read every value, once each. Returns how
-/// many objects went.
-fn prune_objects(store: &dyn AttestationStore, dry_run: bool, days: u32) -> Result<usize> {
+/// hash). On git-meta, when `prune_by_values` just scanned every
+/// attestation value, `scanned` supplies the referenced object set so the
+/// store is not read a second time. Returns how many objects went.
+fn prune_objects(
+    repo: &vci_git::Repo,
+    store: &dyn AttestationStore,
+    dry_run: bool,
+    days: u32,
+    scanned: ScannedObjects,
+) -> Result<usize> {
     let _s = vci_core::span!(info, "vci.prune.objects");
-    let orphans = match store.orphan_objects() {
-        Ok(ids) => ids,
-        Err(StoreError::Unsupported { .. }) => return Ok(0),
-        Err(e) => return Err(e.into()),
+    let is_git_meta = store.exchange().is_some() && store.kind() == "git-meta";
+    let (orphans, removed) = if is_git_meta {
+        match scanned {
+            ScannedObjects::Known(None) => (Vec::new(), 0),
+            ScannedObjects::Known(Some(referenced)) => {
+                let gm = vci_git::GitMetaStore::new(repo.clone());
+                gm.prune_orphan_objects_with_referenced(&referenced, dry_run)?
+            }
+            ScannedObjects::NotScanned => {
+                let gm = vci_git::GitMetaStore::new(repo.clone());
+                gm.prune_orphan_objects(dry_run)?
+            }
+        }
+    } else {
+        let orphans = match store.orphan_objects() {
+            Ok(ids) => ids,
+            Err(StoreError::Unsupported { .. }) => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let removed = if dry_run || orphans.is_empty() {
+            0
+        } else {
+            let ids: Vec<&str> = orphans.iter().map(String::as_str).collect();
+            store.remove_objects(&ids)?
+        };
+        (orphans, removed)
     };
     for id in &orphans {
         println!(
@@ -3229,12 +3406,6 @@ fn prune_objects(store: &dyn AttestationStore, dry_run: bool, days: u32) -> Resu
             if dry_run { "would remove" } else { "removed" }
         );
     }
-    let removed = if dry_run || orphans.is_empty() {
-        0
-    } else {
-        let ids: Vec<&str> = orphans.iter().map(String::as_str).collect();
-        store.remove_objects(&ids)?
-    };
     eprintln!(
         "vci prune: {} unreferenced object(s){}",
         if dry_run { orphans.len() } else { removed },
@@ -3292,21 +3463,150 @@ pub(crate) fn envelope_inline_manifest(bytes: &[u8]) -> Option<vci_core::InputMa
     serde_json::from_value(v["predicate"]["manifest"].take()).ok()
 }
 
-pub(crate) fn envelope_meta(bytes: &[u8]) -> Option<EnvelopeMeta> {
-    let v = envelope_statement(bytes)?;
-    let p = &v["predicate"];
-    let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BorrowedEnvelope<'a> {
+    #[serde(borrow)]
+    #[allow(dead_code)]
+    payload_type: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    payload: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    signatures: Vec<BorrowedSignature<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct BorrowedSignature<'a> {
+    #[serde(borrow)]
+    #[allow(dead_code)]
+    keyid: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    #[allow(dead_code)]
+    sig: std::borrow::Cow<'a, str>,
+}
+
+/// Narrow projection of an in-toto statement so metadata extraction skips
+/// large format-1 fields (`manifest`, `subject`) without allocating a DOM.
+#[derive(serde::Deserialize)]
+struct MetaStatement {
+    #[serde(default)]
+    predicate: Option<MetaPredicate>,
+}
+
+#[derive(serde::Deserialize)]
+struct MetaPredicate {
+    #[serde(rename = "testId", default)]
+    test_id: Option<serde_json::Value>,
+    #[serde(rename = "issuedAt", default)]
+    issued_at: Option<serde_json::Value>,
+    #[serde(rename = "expiresAt", default)]
+    expires_at: Option<serde_json::Value>,
+    #[serde(default)]
+    commit: Option<serde_json::Value>,
+    #[serde(default)]
+    toolchain: Option<serde_json::Value>,
+    #[serde(rename = "manifestRef", default)]
+    manifest_ref: Option<serde_json::Value>,
+    #[serde(default)]
+    result: Option<serde_json::Value>,
+    #[serde(default)]
+    tree: Option<serde_json::Value>,
+    #[serde(default)]
+    hdr: Option<serde_json::Value>,
+    #[serde(default)]
+    tables: Option<serde_json::Value>,
+}
+
+fn predicate_meta(p: &MetaPredicate, format_one: bool) -> Option<EnvelopeMeta> {
+    fn str_opt(v: &Option<serde_json::Value>) -> Option<&str> {
+        v.as_ref().and_then(serde_json::Value::as_str)
+    }
+    let test_id = str_opt(&p.test_id)?.to_owned();
+    let issued_at = parse_rfc3339(str_opt(&p.issued_at)?).ok()?;
+    let expires_at = parse_rfc3339(str_opt(&p.expires_at)?).ok()?;
+    let commit = str_opt(&p.commit).unwrap_or_default().to_owned();
+    let (os, arch, manifest_ref) = if format_one {
+        let os = p
+            .toolchain
+            .as_ref()
+            .and_then(|t| t["os"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let arch = p
+            .toolchain
+            .as_ref()
+            .and_then(|t| t["arch"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let manifest_ref = str_opt(&p.manifest_ref).map(str::to_owned);
+        (os, arch, manifest_ref)
+    } else {
+        (String::new(), String::new(), None)
+    };
+    let duration_ms = p.result.as_ref().and_then(|r| r["durationMs"].as_u64());
+    let tree = str_opt(&p.tree).map(str::to_owned);
     Some(EnvelopeMeta {
-        test_id: p["testId"].as_str()?.to_owned(),
-        issued_at: parse_rfc3339(p["issuedAt"].as_str()?).ok()?,
-        expires_at: parse_rfc3339(p["expiresAt"].as_str()?).ok()?,
-        commit: s(&p["commit"]),
-        os: s(&p["toolchain"]["os"]),
-        arch: s(&p["toolchain"]["arch"]),
-        manifest_ref: p["manifestRef"].as_str().map(str::to_owned),
-        duration_ms: p["result"]["durationMs"].as_u64(),
-        tree: p["tree"].as_str().map(str::to_owned),
+        test_id,
+        issued_at,
+        expires_at,
+        commit,
+        os,
+        arch,
+        manifest_ref,
+        duration_ms,
+        tree,
     })
+}
+
+fn frame_object_refs(st: &MetaStatement, descriptor: &[u8]) -> vci_store::key::ObjectRefs {
+    let Some(p) = st.predicate.as_ref() else {
+        return vci_store::key::ObjectRefs::Unknown;
+    };
+    let mut ids = Vec::with_capacity(3);
+    for field in [&p.hdr, &p.tables] {
+        match field.as_ref().and_then(serde_json::Value::as_str) {
+            Some(id) if vci_store::key::is_object_id(id) => ids.push(id.to_owned()),
+            _ => return vci_store::key::ObjectRefs::Unknown,
+        }
+    }
+    match vci_core::Descriptor::shape_id(descriptor) {
+        Ok(shape) => ids.push(vci_core::objects::hex32(&shape)),
+        Err(_) => return vci_store::key::ObjectRefs::Unknown,
+    }
+    ids.sort();
+    ids.dedup();
+    vci_store::key::ObjectRefs::Named(ids)
+}
+
+/// Decode a stored record once for [`prune_by_values`], returning both its
+/// metadata/format and its format-3 object references.
+fn prune_record_info(bytes: &[u8]) -> (Option<(EnvelopeMeta, u8)>, vci_store::key::ObjectRefs) {
+    match decode_record(bytes) {
+        Ok(Record::FormatOne(b)) => (
+            envelope_meta(b).map(|m| (m, 1)),
+            vci_store::key::ObjectRefs::FormatOne,
+        ),
+        Ok(Record::FormatThree(frame)) => {
+            let Ok(st) = serde_json::from_slice::<MetaStatement>(&frame.statement) else {
+                return (None, vci_store::key::ObjectRefs::Unknown);
+            };
+            let refs = frame_object_refs(&st, &frame.descriptor);
+            let meta = st.predicate.as_ref().and_then(|p| predicate_meta(p, false));
+            (meta.map(|m| (m, 3)), refs)
+        }
+        Err(_) => (None, vci_store::key::ObjectRefs::Unknown),
+    }
+}
+
+pub(crate) fn envelope_meta(bytes: &[u8]) -> Option<EnvelopeMeta> {
+    use base64::Engine as _;
+    let env: BorrowedEnvelope<'_> = serde_json::from_slice(bytes).ok()?;
+    let payload = base64::engine::general_purpose::STANDARD
+        .decode(env.payload.as_bytes())
+        .ok()?;
+    let st: MetaStatement = serde_json::from_slice(&payload).ok()?;
+    predicate_meta(st.predicate.as_ref()?, true)
 }
 
 /// [`envelope_meta`] of a stored record of either format, told apart by
@@ -3324,19 +3624,8 @@ pub(crate) fn record_meta(bytes: &[u8]) -> Option<EnvelopeMeta> {
 }
 
 fn frame_meta(frame: &vci_core::Frame) -> Option<EnvelopeMeta> {
-    let v: serde_json::Value = serde_json::from_slice(&frame.statement).ok()?;
-    let p = &v["predicate"];
-    Some(EnvelopeMeta {
-        test_id: p["testId"].as_str()?.to_owned(),
-        issued_at: parse_rfc3339(p["issuedAt"].as_str()?).ok()?,
-        expires_at: parse_rfc3339(p["expiresAt"].as_str()?).ok()?,
-        commit: p["commit"].as_str().unwrap_or_default().to_owned(),
-        os: String::new(),
-        arch: String::new(),
-        manifest_ref: None,
-        duration_ms: p["result"]["durationMs"].as_u64(),
-        tree: p["tree"].as_str().map(str::to_owned),
-    })
+    let st: MetaStatement = serde_json::from_slice(&frame.statement).ok()?;
+    predicate_meta(st.predicate.as_ref()?, false)
 }
 
 /// What a backend's `upgrade_finish` came to ([`store_upgrade`]), in one
@@ -4144,5 +4433,278 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prune_manifests_batches_remove_manifests_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStore {
+            inner: crate::store::mem::MemStore,
+            keep: BTreeSet<String>,
+            calls: AtomicUsize,
+            batch_sizes: std::sync::Mutex<Vec<usize>>,
+        }
+
+        impl AttestationStore for CountingStore {
+            fn kind(&self) -> &'static str {
+                self.inner.kind()
+            }
+            fn location(&self) -> String {
+                self.inner.location()
+            }
+            fn caps(&self) -> vci_store::Caps {
+                self.inner.caps()
+            }
+            fn status(&self) -> Result<vci_store::StoreStatus, vci_store::StoreError> {
+                self.inner.status()
+            }
+            fn list_units(
+                &self,
+                test_ids: &[&str],
+            ) -> Result<Vec<Vec<StoredEnvelope>>, vci_store::StoreError> {
+                self.inner.list_units(test_ids)
+            }
+            fn list_all(&self) -> Result<Vec<StoredEnvelope>, vci_store::StoreError> {
+                self.inner.list_all()
+            }
+            fn read_values(
+                &self,
+                envs: &mut [&mut StoredEnvelope],
+            ) -> Result<(), vci_store::StoreError> {
+                self.inner.read_values(envs)
+            }
+            fn manifest(
+                &self,
+                root: &str,
+            ) -> Result<Option<vci_store::StoredManifest>, vci_store::StoreError> {
+                self.inner.manifest(root)
+            }
+            fn manifest_roots(&self) -> Result<Vec<String>, vci_store::StoreError> {
+                self.inner.manifest_roots()
+            }
+            fn put(
+                &self,
+                att: &vci_store::NewAttestation<'_>,
+            ) -> Result<StoredEnvelope, vci_store::StoreError> {
+                self.inner.put(att)
+            }
+            fn put_manifest(
+                &self,
+                root: &str,
+                bytes: &[u8],
+            ) -> Result<bool, vci_store::StoreError> {
+                self.inner.put_manifest(root, bytes)
+            }
+            fn remove(
+                &self,
+                doomed: Vec<StoredEnvelope>,
+            ) -> Result<Vec<StoredEnvelope>, vci_store::StoreError> {
+                self.inner.remove(doomed)
+            }
+            fn remove_manifests(&self, roots: &[&str]) -> Result<usize, vci_store::StoreError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.batch_sizes.lock().unwrap().push(roots.len());
+                let removable: Vec<&str> = roots
+                    .iter()
+                    .copied()
+                    .filter(|r| !self.keep.contains(*r))
+                    .collect();
+                if removable.is_empty() {
+                    return Ok(0);
+                }
+                self.inner.remove_manifests(&removable)
+            }
+        }
+
+        let roots: Vec<String> = (1u8..=10).map(|i| format!("{i:02x}").repeat(32)).collect();
+        let make = |keep: &[String]| {
+            let inner = crate::store::mem::MemStore::new();
+            for r in &roots {
+                inner.put_manifest(r, br#"{"v":2}"#).unwrap();
+            }
+            CountingStore {
+                inner,
+                keep: keep.iter().cloned().collect(),
+                calls: AtomicUsize::new(0),
+                batch_sizes: std::sync::Mutex::new(Vec::new()),
+            }
+        };
+
+        // Dry run: zero remove_manifests calls.
+        let s = make(&[]);
+        let kept_ref: BTreeSet<String> = [roots[0].clone()].into_iter().collect();
+        let n = prune_manifests(&s, true, Some(kept_ref.clone()), "").unwrap();
+        assert_eq!(n, 9);
+        assert_eq!(s.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(s.manifest_roots().unwrap().len(), 10);
+
+        // Full batch: all 9 unreferenced manifests removed in 1 call.
+        let n = prune_manifests(&s, false, Some(kept_ref.clone()), "").unwrap();
+        assert_eq!(n, 9);
+        assert_eq!(s.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*s.batch_sizes.lock().unwrap(), vec![9]);
+        assert_eq!(s.manifest_roots().unwrap(), vec![roots[0].clone()]);
+
+        // Partial keep (grace period): 1 batched call removes 7, keeps 2.
+        let s = make(&[roots[1].clone(), roots[2].clone()]);
+        let n = prune_manifests(&s, false, Some(kept_ref.clone()), "").unwrap();
+        assert_eq!(n, 7);
+        assert_eq!(s.calls.load(Ordering::SeqCst), 1);
+        let mut left = s.manifest_roots().unwrap();
+        left.sort();
+        let mut want = vec![roots[0].clone(), roots[1].clone(), roots[2].clone()];
+        want.sort();
+        assert_eq!(left, want);
+
+        // All kept by backend rule: 1 batched call, 0 removed.
+        let s = make(&roots[1..]);
+        let n = prune_manifests(&s, false, Some(kept_ref), "").unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(s.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(s.manifest_roots().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn prune_by_values_tracks_kept_and_doomed_object_refs() {
+        let now = 100 * 86_400;
+        let day = 86_400;
+        let signer = "2".repeat(16);
+
+        let make_frame = |unit: &str, issued: i64, expires: i64, tag: u8| {
+            let hdr = format!("{:02x}", tag).repeat(32);
+            let tables = format!("{:02x}", tag + 1).repeat(32);
+            let shape_bytes = [tag + 2; 32];
+            let shape = vci_core::objects::hex32(&shape_bytes);
+            let mut desc = shape_bytes.to_vec();
+            desc.push(0);
+            let st = serde_json::to_vec(&serde_json::json!({
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [{"name": unit, "digest": {"blake3": "0".repeat(64)}}],
+                "predicateType": vci_core::PREDICATE_TYPE,
+                "predicate": {
+                    "testId": unit,
+                    "issuedAt": rfc3339(issued),
+                    "expiresAt": rfc3339(expires),
+                    "commit": "c".repeat(40),
+                    "hdr": hdr,
+                    "tables": tables,
+                    "result": {"state": "passed", "tests": 1, "failed": 0, "skipped": 0, "durationMs": 7}
+                }
+            }))
+            .unwrap();
+            let frame = vci_core::Frame {
+                statement: st,
+                keyid: "SHA256:test".into(),
+                sig: vci_core::FrameSig::SshSig(vec![1, 2, 3]),
+                descriptor: desc,
+            }
+            .encode()
+            .unwrap()
+            .into_bytes();
+            (frame, [hdr, tables, shape])
+        };
+
+        let s = crate::store::mem::MemStore::new();
+        let (kept_f, kept_ids) = make_frame("src/a.test.ts", now - day, now + 30 * day, 0x10);
+        let (sup_f, sup_ids) = make_frame("src/a.test.ts", now - 5 * day, now + 30 * day, 0x20);
+        let (exp_f, exp_ids) = make_frame("src/b.test.ts", now - 40 * day, now - day, 0x30);
+        let (f1_env, _) = both_formats(&statement(now - 2 * day, now + 30 * day, None));
+
+        for (i, (unit, val)) in [
+            ("src/a.test.ts", kept_f),
+            ("src/a.test.ts", sup_f),
+            ("src/b.test.ts", exp_f),
+            ("src/a.test.ts", f1_env),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sk = format!("{:02x}", i + 1).repeat(32);
+            let att = vci_store::NewAttestation::for_test(unit, &signer, &sk, None, &val);
+            s.put(&att).unwrap();
+        }
+
+        let policy = Policy {
+            keep: 1,
+            format_rule: true,
+            ..Policy::default()
+        };
+        let p = prune_by_values(&s, &policy, now).unwrap();
+        let ScannedObjects::Known(Some(kept_set)) = p.kept_objects else {
+            panic!("expected known kept objects");
+        };
+        let ScannedObjects::Known(Some(doomed_set)) = p.doomed_objects else {
+            panic!("expected known doomed objects");
+        };
+        let want_kept: BTreeSet<String> = kept_ids.into_iter().collect();
+        let want_doomed: BTreeSet<String> = sup_ids.into_iter().chain(exp_ids).collect();
+        assert_eq!(kept_set, want_kept);
+        assert_eq!(doomed_set, want_doomed);
+
+        // An expired frame with missing hdr/tables poisons doomed_objects
+        // (so --dry-run keeps every object) without poisoning kept_objects
+        // (so a real run after removing it can still prune orphans).
+        let (_, bad_exp) = both_formats(&statement(now - 40 * day, now - day, None));
+        let sk = "99".repeat(32);
+        s.put(&vci_store::NewAttestation::for_test(
+            "src/d.test.ts",
+            &signer,
+            &sk,
+            None,
+            &bad_exp,
+        ))
+        .unwrap();
+        let p = prune_by_values(&s, &policy, now).unwrap();
+        assert!(matches!(p.kept_objects, ScannedObjects::Known(Some(_))));
+        assert!(matches!(p.doomed_objects, ScannedObjects::Known(None)));
+
+        // An unreadable remaining record poisons kept_objects to Known(None).
+        let sk = "aa".repeat(32);
+        s.put(&vci_store::NewAttestation::for_test(
+            "src/e.test.ts",
+            &signer,
+            &sk,
+            None,
+            b"vci3\ngarbage\n",
+        ))
+        .unwrap();
+        let p = prune_by_values(&s, &policy, now).unwrap();
+        assert!(matches!(p.kept_objects, ScannedObjects::Known(None)));
+    }
+
+    #[test]
+    fn envelope_meta_skips_inline_manifest_and_tolerates_non_string_optionals() {
+        use base64::Engine as _;
+
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "_type": "https://in-toto.io/Statement/v1",
+            "predicate": {
+                "testId": "src/a.test.ts",
+                "issuedAt": rfc3339(1_000),
+                "expiresAt": rfc3339(2_000),
+                "commit": 12345,
+                "toolchain": "not-an-object",
+                "manifestRef": 42,
+                "result": {"durationMs": "bad"},
+                "tree": false,
+                "manifest": {"inputs": [{"path": "a.rs", "hash": "0".repeat(64)}]}
+            }
+        }))
+        .unwrap();
+        let env = serde_json::to_vec(&serde_json::json!({
+            "payloadType": vci_attest::PAYLOAD_TYPE,
+            "payload": base64::engine::general_purpose::STANDARD.encode(&payload),
+            "signatures": [{"keyid": "", "sig": "AA=="}]
+        }))
+        .unwrap();
+        let m = envelope_meta(&env).expect("parses despite wrong optional field types");
+        assert_eq!(m.test_id, "src/a.test.ts");
+        assert_eq!((m.issued_at, m.expires_at), (1_000, 2_000));
+        assert_eq!(
+            (m.commit.as_str(), m.os.as_str(), m.arch.as_str()),
+            ("", "", "")
+        );
+        assert_eq!((m.manifest_ref, m.duration_ms, m.tree), (None, None, None));
     }
 }

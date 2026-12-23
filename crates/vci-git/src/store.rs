@@ -178,6 +178,17 @@ impl GitMetaStore {
         let Some(referenced) = st.referenced_objects(false)? else {
             return Ok(Vec::new());
         };
+        self.orphans_with_referenced(&referenced, among)
+    }
+
+    /// Filter the store's current object rows against an already-computed set
+    /// of `referenced` object ids, applying the non-state and [`OBJECT_GRACE`]
+    /// rules without re-reading every attestation value.
+    fn orphans_with_referenced(
+        &self,
+        referenced: &BTreeSet<String>,
+        among: Option<&BTreeSet<&str>>,
+    ) -> Result<Vec<ObjectRow>, StoreError> {
         let cutoff = now_ms().saturating_sub(millis(OBJECT_GRACE));
         Ok(self
             .with_reader(Reader::object_rows)?
@@ -187,6 +198,48 @@ impl GitMetaStore {
             .filter(|r| !referenced.contains(&r.id))
             .filter(|r| among.is_none_or(|a| a.contains(r.id.as_str())))
             .collect())
+    }
+
+    /// List (and when `!dry_run`, remove in one write session) the orphan
+    /// objects given an already-computed set of `referenced` object ids from
+    /// a full-store attestation scan in this process. Queries the store's
+    /// current object rows and applies [`OBJECT_GRACE`] and the non-state
+    /// filter, avoiding a redundant second `reader.all` scan during
+    /// `vci prune`.
+    ///
+    /// Returns `(orphan_ids, removed_count)` where `orphan_ids` is sorted
+    /// and deduplicated and `removed_count` is `0` when `dry_run` is true.
+    pub fn prune_orphan_objects_with_referenced(
+        &self,
+        referenced: &BTreeSet<String>,
+        dry_run: bool,
+    ) -> Result<(Vec<String>, usize), StoreError> {
+        let rows = self.orphans_with_referenced(referenced, None)?;
+        self.finish_orphan_prune(rows, dry_run)
+    }
+
+    /// List (and when `!dry_run`, remove in one write session) the orphan
+    /// objects using a single full-store scan (`vci prune --objects`),
+    /// avoiding a second scan inside [`AttestationStore::remove_objects`].
+    pub fn prune_orphan_objects(&self, dry_run: bool) -> Result<(Vec<String>, usize), StoreError> {
+        let rows = self.orphans(None)?;
+        self.finish_orphan_prune(rows, dry_run)
+    }
+
+    fn finish_orphan_prune(
+        &self,
+        rows: Vec<ObjectRow>,
+        dry_run: bool,
+    ) -> Result<(Vec<String>, usize), StoreError> {
+        let mut ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        if dry_run || rows.is_empty() {
+            return Ok((ids, 0));
+        }
+        let keys: Vec<String> = rows.iter().map(|r| object_key(r.kind, &r.id)).collect();
+        let removed = self.attest_store().remove_object_keys(keys)?;
+        Ok((ids, removed))
     }
 
     /// Remove the run-state links ([`vci_store::key::run_state_key`]) of
