@@ -477,3 +477,167 @@ fn top_file_at_ref_tips_rejects_symlink_and_collects_distinct() {
     got = repo.top_file_at_ref_tips("missing.txt").unwrap();
     assert_eq!(got, vec![None]);
 }
+
+#[test]
+fn repo_reused_gix_handle_sees_loose_packed_ref_and_head_mutations() {
+    let (_t, root) = init_repo();
+    let repo = Repo::discover(&root).unwrap();
+    let root_oid = git(&root, &["rev-parse", "HEAD"]);
+
+    // Warm the cached ThreadSafeRepository and both repo_id caches.
+    assert_eq!(repo.head_commit().unwrap(), root_oid);
+    assert_eq!(repo.repo_id().unwrap(), root_oid);
+    assert_eq!(
+        repo.show_file("HEAD", "a.txt").unwrap().unwrap(),
+        b"alpha\n"
+    );
+
+    // 1. Loose commit + ref update on the same Repo instance.
+    write(&root, "a.txt", "loose-v2\n");
+    write(&root, "extra.txt", "extra\n");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "loose"]);
+    let c2 = git(&root, &["rev-parse", "HEAD"]);
+    assert_eq!(repo.head_commit().unwrap(), c2);
+    assert_eq!(repo.resolve("HEAD").unwrap(), c2);
+    assert!(repo.has_object(&c2).unwrap());
+    assert_eq!(
+        repo.show_file("HEAD", "extra.txt").unwrap().unwrap(),
+        b"extra\n"
+    );
+    assert_eq!(repo.repo_id().unwrap(), root_oid);
+
+    // 2. New commit packed via `git repack -ad` (no loose objects remain) on the same Repo.
+    write(&root, "packed.txt", "only-in-pack\n");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "packed"]);
+    let c3 = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["repack", "-a", "-d", "-q"]);
+    assert_eq!(repo.head_commit().unwrap(), c3);
+    assert!(repo.has_object(&c3).unwrap());
+    assert_eq!(
+        repo.show_file(&c3, "packed.txt").unwrap().unwrap(),
+        b"only-in-pack\n"
+    );
+    assert_eq!(repo.repo_id().unwrap(), root_oid);
+
+    // 3. Packed refs + branch/tag updates on the same Repo.
+    git(&root, &["branch", "side", &c2]);
+    git(&root, &["tag", "-a", "-m", "t", "v-packed", &c3]);
+    git(&root, &["pack-refs", "--all"]);
+    assert_eq!(repo.resolve("side").unwrap(), c2);
+    assert_eq!(repo.resolve("v-packed").unwrap(), c3);
+    let trees = repo.live_trees().unwrap();
+    assert!(trees.contains(&repo.tree_of(&c2).unwrap()));
+    assert!(trees.contains(&repo.tree_of(&c3).unwrap()));
+
+    // 4. Switching HEAD to an orphan branch on the SAME Repo updates repo_id (no stale in-memory hit).
+    git(&root, &["checkout", "-q", "--orphan", "orphan-line"]);
+    git(&root, &["rm", "-rfq", "."]);
+    write(&root, "orphan.txt", "orphan\n");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "orphan root"]);
+    let orphan_root = git(&root, &["rev-parse", "HEAD"]);
+    assert_ne!(orphan_root, root_oid);
+    assert_eq!(repo.repo_id().unwrap(), orphan_root);
+
+    // Merging the two unrelated histories on the SAME Repo returns min(root_oid, orphan_root).
+    git(&root, &["checkout", "-q", "main"]);
+    git(
+        &root,
+        &[
+            "merge",
+            "-q",
+            "--allow-unrelated-histories",
+            "-m",
+            "join",
+            "orphan-line",
+        ],
+    );
+    let expected_min = std::cmp::min(root_oid.clone(), orphan_root);
+    assert_eq!(repo.repo_id().unwrap(), expected_min);
+
+    // 5. Multi-threaded queries using &Repo and Repo::clone() work cleanly.
+    std::thread::scope(|s| {
+        let r_ref = &repo;
+        let r_clone = repo.clone();
+        let h1 = s.spawn(move || (r_ref.repo_id().unwrap(), r_ref.head_commit().unwrap()));
+        let h2 = s.spawn(move || (r_clone.repo_id().unwrap(), r_clone.resolve("HEAD").unwrap()));
+        let (id1, head1) = h1.join().unwrap();
+        let (id2, head2) = h2.join().unwrap();
+        assert_eq!(id1, expected_min);
+        assert_eq!(id2, expected_min);
+        assert_eq!(head1, head2);
+    });
+}
+
+#[test]
+fn repo_id_shallow_bypass_and_worktree_shared_cache() {
+    let w = world(1);
+    let main_dir = &w.clones[0];
+    let main_repo = Repo::discover(main_dir).unwrap();
+    let expected_root = main_repo.repo_id().unwrap();
+    let cache_file = main_repo.common_git_dir().unwrap().join("vci/repo-id");
+    assert!(cache_file.exists());
+
+    // Linked worktree shares `<common-dir>/vci/repo-id`.
+    let wt_dir = main_dir.parent().unwrap().join("wt-shared-cache");
+    git(
+        main_dir,
+        &["worktree", "add", "-q", "-b", "wt-branch", wt_dir.as_str()],
+    );
+    let wt_repo = Repo::discover(&wt_dir).unwrap();
+    assert_eq!(wt_repo.repo_id().unwrap(), expected_root);
+    write(&wt_dir, "wt.txt", "wt\n");
+    git(&wt_dir, &["add", "-A"]);
+    git(&wt_dir, &["commit", "-q", "-m", "wt commit"]);
+    let wt_head = git(&wt_dir, &["rev-parse", "HEAD"]);
+    assert_eq!(wt_repo.repo_id().unwrap(), expected_root);
+    let cache_text = std::fs::read_to_string(&cache_file).unwrap();
+    assert!(
+        cache_text.contains(&wt_head),
+        "linked worktree must update shared common_dir cache"
+    );
+
+    // Shallow clone must NOT read or write `<common-dir>/vci/repo-id`.
+    let base = w.remote.parent().unwrap();
+    let shallow_dir = base.join("shallow-repo-id");
+    git(
+        base,
+        &[
+            "clone",
+            "-q",
+            "--depth",
+            "1",
+            &format!("file://{}", w.remote),
+            shallow_dir.as_str(),
+        ],
+    );
+    let shallow_repo = Repo::discover(&shallow_dir).unwrap();
+    let shallow_head = git(&shallow_dir, &["rev-parse", "HEAD"]);
+    let shallow_cache = shallow_repo.common_git_dir().unwrap().join("vci/repo-id");
+    assert!(!shallow_cache.exists());
+    // Seed a bogus cache file; shallow repo must ignore it completely.
+    std::fs::create_dir_all(shallow_cache.parent().unwrap()).unwrap();
+    std::fs::write(
+        &shallow_cache,
+        format!("v1\n{shallow_head} {}\n", "0".repeat(40)),
+    )
+    .unwrap();
+    assert_eq!(shallow_repo.repo_id().unwrap(), shallow_head);
+    std::fs::remove_file(&shallow_cache).unwrap();
+    assert_eq!(shallow_repo.repo_id().unwrap(), shallow_head);
+    assert!(
+        !shallow_cache.exists(),
+        "shallow repo must not write repo-id cache"
+    );
+
+    // Read-only / blocked `<common-dir>/vci` (regular file instead of directory) still succeeds.
+    let (_t2, blocked_root) = init_repo();
+    std::fs::write(blocked_root.join(".git/vci"), b"not-a-dir").unwrap();
+    let blocked_repo = Repo::discover(&blocked_root).unwrap();
+    assert_eq!(
+        blocked_repo.repo_id().unwrap(),
+        git(&blocked_root, &["rev-parse", "HEAD"])
+    );
+}
