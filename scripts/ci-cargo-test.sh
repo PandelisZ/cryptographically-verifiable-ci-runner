@@ -50,28 +50,8 @@ mapfile -t bins < <(
   # Only test artifacts: cargo test also builds the package binary, which
   # integration tests invoke, and that binary is not a test harness.
   # profile.test is the harness; target.test is true for bins too.
-  # Long files start first so the job wall is the longest file, not the
-  # sum of whatever happened to be queued ahead of it.
   grep '"reason":"compiler-artifact"' "$json" | grep '"overflow_checks":true,"test":true' \
-    | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' \
-    | awk '{
-        name=$0
-        sub(/.*\//, "", name)
-        pri=9
-        if (name ~ /^store_lazy/) pri=0
-        else if (name ~ /^store_drop_cost/) pri=1
-        else if (name ~ /^conformance/) pri=2
-        else if (name ~ /^store_worktrees/) pri=2
-        else if (name ~ /^store_gix_and_coalesce/) pri=2
-        else if (name ~ /^store_deletion_records-/) pri=2
-        else if (name ~ /^store-/) pri=3
-        else if (name ~ /^sqlite/) pri=3
-        else if (name ~ /^store_rewrite/) pri=4
-        else if (name ~ /^store_robustness/) pri=5
-        else if (name ~ /^store_ref_damage/) pri=6
-        else if (name ~ /^store_backends/) pri=0
-        print pri "\t" $0
-      }' | sort -n -k1,1 | cut -f2-
+    | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++'
 )
 
 # cargo test sets CARGO_BIN_EXE_<name> for each package binary; running the
@@ -82,22 +62,77 @@ if [ -x "$target_dir/debug/vci" ]; then
   export CARGO_BIN_EXE_vci
 fi
 
+# cargo test runs through rustup's toolchain proxy, which exports
+# RUSTUP_TOOLCHAIN so unit tests that override HOME to a TempDir can still
+# invoke `cargo`/`rustc`. Mirror that when invoking test binaries directly.
+if [ -z "${RUSTUP_HOME:-}" ] && [ -d "${HOME:-}/.rustup" ]; then
+  export RUSTUP_HOME="$HOME/.rustup"
+fi
+if [ -z "${CARGO_HOME:-}" ] && [ -d "${HOME:-}/.cargo" ]; then
+  export CARGO_HOME="$HOME/.cargo"
+fi
+if [ -z "${RUSTUP_TOOLCHAIN:-}" ] && command -v rustup >/dev/null 2>&1; then
+  active_tc=$(rustup show active-toolchain 2>/dev/null | awk '{print $1}' || true)
+  if [ -n "$active_tc" ]; then
+    export RUSTUP_TOOLCHAIN="$active_tc"
+  fi
+fi
+
 if [ "${#bins[@]}" -eq 0 ]; then
   echo "ci-cargo-test: cargo test --no-run produced no test binaries" >&2
   exit 1
 fi
 
-echo "ci-cargo-test: running ${#bins[@]} binaries, ${jobs} at a time"
+# Build prioritized work items (priority<TAB>binary<TAB>mode<TAB>filter).
+# Long binaries and known solo straggler tests start first (LPT scheduling) so
+# the job wall is the longest single test rather than a late tail.
+split_store_trait="drop_deletion_records_in_batch_and_finish_and_compact_preserve_coverage_and_ro_fast_path"
+work_items=()
+for bin in "${bins[@]}"; do
+  name=$(basename "$bin")
+  if [ "${#test_args[@]}" -eq 0 ] && [[ "$name" == store_trait-* ]] \
+    && "$bin" --list 2>/dev/null | grep -qx "${split_store_trait}: test"; then
+    work_items+=("0	${bin}	exact	${split_store_trait}")
+    work_items+=("2	${bin}	skip	${split_store_trait}")
+    continue
+  fi
+  pri=9
+  case "$name" in
+    store_lazy-*|store_backends-*|store_trait-*|vci_adapter-*) pri=0 ;;
+    store_drop_cost-*|store-*|vci_core-*) pri=1 ;;
+    conformance-*|vci_git-*) pri=2 ;;
+    store_objects-*|store_crash_safety-*|store_worktrees-*|sqlite*) pri=3 ;;
+    store_deletion_records_unpublished-*|store_deletion_records-*|store_gix_and_coalesce-*|store_rewrite*) pri=4 ;;
+    store_robustness-*|repo-*) pri=5 ;;
+    store_ref_damage-*|measure_run_state-*) pri=6 ;;
+  esac
+  work_items+=("${pri}	${bin}	all	")
+done
+
+mapfile -t sorted_items < <(
+  printf '%s\n' "${work_items[@]}" | sort -n -t $'\t' -k1,1 | cut -f2-
+)
+
+echo "ci-cargo-test: running ${#sorted_items[@]} work item(s) across ${#bins[@]} binaries, ${jobs} at a time"
 
 run_bin() {
-  local bin=$1
+  local item=$1
   local args_path=$2
-  local name start status
+  local bin mode filter name label start status
+  IFS=$'\t' read -r bin mode filter <<<"$item"
   name=$(basename "$bin")
+  label=$name
+  if [ "$mode" != "all" ]; then
+    label="${name} (${mode})"
+  fi
   start=$(date +%s)
-  echo "ci-cargo-test: start $name"
+  echo "ci-cargo-test: start $label"
   local extra=()
-  if [ -s "$args_path" ]; then
+  if [ "$mode" = "exact" ]; then
+    extra=(--exact "$filter")
+  elif [ "$mode" = "skip" ]; then
+    extra=(--skip "$filter")
+  elif [ -s "$args_path" ]; then
     mapfile -d '' extra <"$args_path"
   fi
   set +e
@@ -108,13 +143,13 @@ run_bin() {
   fi
   status=$?
   set -e
-  echo "ci-cargo-test: finish $name status=$status $(( $(date +%s) - start ))s"
+  echo "ci-cargo-test: finish $label status=$status $(( $(date +%s) - start ))s"
   return "$status"
 }
 export -f run_bin
 
 fail=0
-printf '%s\0' "${bins[@]}" | xargs -0 -n1 -P "$jobs" bash -c 'run_bin "$2" "$1"' _ "$args_file" || fail=1
+printf '%s\0' "${sorted_items[@]}" | xargs -0 -n1 -P "$jobs" bash -c 'run_bin "$2" "$1"' _ "$args_file" || fail=1
 
 if [ "$run_doc" -eq 1 ]; then
   echo "ci-cargo-test: doctests"

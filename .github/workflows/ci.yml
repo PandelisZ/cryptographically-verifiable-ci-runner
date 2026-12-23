@@ -324,12 +324,58 @@ jobs:
       # zstd caches this job already saved. Install the packages first so
       # restore and save use the same version. Keep the v1 key: those
       # saved entries are zstd caches of that key.
-      - name: Stock git and packages
+      # Cache the downloaded Ubuntu 24.04 .deb packages keyed on the base
+      # image's /var/lib/dpkg/status so all four store-stock-git* jobs skip
+      # `apt-get update` and network fetches on warm runs while auto-rotating
+      # when Canonical refreshes ubuntu:24.04. Both restore and save run before
+      # zstd is installed so actions/cache uses matching gzip compression.
+      - name: Compute stock git apt cache key
+        id: apt-key
+        shell: bash
         run: |
+          set -euo pipefail
+          status_hash=$(sha256sum /var/lib/dpkg/status | cut -c1-16)
+          echo "key=store-stock-git-apt-ubuntu2404-${status_hash}-v1" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: apt-cache
+        with:
+          path: /var/cache/apt/archives
+          key: ${{ steps.apt-key.outputs.key }}
+      - name: Download stock git packages
+        if: steps.apt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f /etc/apt/apt.conf.d/docker-clean
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            -o Dpkg::Options::="--force-unsafe-io" \
-            git ca-certificates curl gcc libc6-dev python3 zstd
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --download-only --no-install-recommends \
+            git ca-certificates gcc libc6-dev python3 zstd
+          rm -rf /var/cache/apt/archives/partial /var/cache/apt/archives/lock
+      - uses: actions/cache/save@v4
+        if: steps.apt-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: /var/cache/apt/archives
+          key: ${{ steps.apt-key.outputs.key }}
+      - name: Stock git and packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /var/cache/apt/archives/partial
+          dpkg_opts=(-o Dpkg::Options::="--force-unsafe-io")
+          if compgen -G '/var/cache/apt/archives/*.deb' >/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-download --no-install-recommends \
+              "${dpkg_opts[@]}" /var/cache/apt/archives/*.deb || {
+                apt-get update -qq
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                  "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
+              }
+          else
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
+          fi
+          rm -f /var/cache/apt/archives/*.deb
           git --version
           zstd --version
       - uses: actions/cache/restore@v4
@@ -344,6 +390,8 @@ jobs:
       - name: A Rust toolchain
         run: |
           if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl
             curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           fi
           # GITHUB_PATH applies to later steps only; this step still needs cargo.
@@ -460,12 +508,53 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - name: Stock git and packages
+      - name: Compute stock git apt cache key
+        id: apt-key
+        shell: bash
         run: |
+          set -euo pipefail
+          status_hash=$(sha256sum /var/lib/dpkg/status | cut -c1-16)
+          echo "key=store-stock-git-apt-ubuntu2404-${status_hash}-v1" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: apt-cache
+        with:
+          path: /var/cache/apt/archives
+          key: ${{ steps.apt-key.outputs.key }}
+      - name: Download stock git packages
+        if: steps.apt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f /etc/apt/apt.conf.d/docker-clean
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            -o Dpkg::Options::="--force-unsafe-io" \
-            git ca-certificates curl gcc libc6-dev python3 zstd
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --download-only --no-install-recommends \
+            git ca-certificates gcc libc6-dev python3 zstd
+          rm -rf /var/cache/apt/archives/partial /var/cache/apt/archives/lock
+      - uses: actions/cache/save@v4
+        if: steps.apt-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: /var/cache/apt/archives
+          key: ${{ steps.apt-key.outputs.key }}
+      - name: Stock git and packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /var/cache/apt/archives/partial
+          dpkg_opts=(-o Dpkg::Options::="--force-unsafe-io")
+          if compgen -G '/var/cache/apt/archives/*.deb' >/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-download --no-install-recommends \
+              "${dpkg_opts[@]}" /var/cache/apt/archives/*.deb || {
+                apt-get update -qq
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                  "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
+              }
+          else
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
+          fi
+          rm -f /var/cache/apt/archives/*.deb
           git --version
           zstd --version
       - uses: actions/cache/restore@v4
@@ -480,6 +569,8 @@ jobs:
       - name: A Rust toolchain
         run: |
           if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl
             curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           fi
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -553,12 +644,53 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - name: Stock git and packages
+      - name: Compute stock git apt cache key
+        id: apt-key
+        shell: bash
         run: |
+          set -euo pipefail
+          status_hash=$(sha256sum /var/lib/dpkg/status | cut -c1-16)
+          echo "key=store-stock-git-apt-ubuntu2404-${status_hash}-v1" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: apt-cache
+        with:
+          path: /var/cache/apt/archives
+          key: ${{ steps.apt-key.outputs.key }}
+      - name: Download stock git packages
+        if: steps.apt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f /etc/apt/apt.conf.d/docker-clean
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            -o Dpkg::Options::="--force-unsafe-io" \
-            git ca-certificates curl gcc libc6-dev python3 zstd
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --download-only --no-install-recommends \
+            git ca-certificates gcc libc6-dev python3 zstd
+          rm -rf /var/cache/apt/archives/partial /var/cache/apt/archives/lock
+      - uses: actions/cache/save@v4
+        if: steps.apt-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: /var/cache/apt/archives
+          key: ${{ steps.apt-key.outputs.key }}
+      - name: Stock git and packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /var/cache/apt/archives/partial
+          dpkg_opts=(-o Dpkg::Options::="--force-unsafe-io")
+          if compgen -G '/var/cache/apt/archives/*.deb' >/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-download --no-install-recommends \
+              "${dpkg_opts[@]}" /var/cache/apt/archives/*.deb || {
+                apt-get update -qq
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                  "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
+              }
+          else
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
+          fi
+          rm -f /var/cache/apt/archives/*.deb
           git --version
           zstd --version
       - uses: actions/cache/restore@v4
@@ -573,6 +705,8 @@ jobs:
       - name: A Rust toolchain
         run: |
           if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl
             curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           fi
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -654,24 +788,24 @@ jobs:
           test -x "$robust_bin"
           (
             rc=0
-            "$killed_bin" killed_after || rc=1
-            "$stale_bin" restore || rc=1
+            "$killed_bin" killed_after --test-threads=2 || rc=1
+            "$stale_bin" restore --test-threads=2 || rc=1
             exit "$rc"
           ) &
           p1=$!
           (
             rc=0
-            "$killed_bin" --skip killed_after || rc=1
-            "$stale_bin" --skip restore || rc=1
+            "$killed_bin" --skip killed_after --test-threads=2 || rc=1
+            "$stale_bin" --skip restore --test-threads=2 || rc=1
             exit "$rc"
           ) &
           p2=$!
-          "$robust_bin" &
+          "$robust_bin" --test-threads=2 &
           p3=$!
           (
             rc=0
-            "$ref_bin" || rc=1
-            "$hist_bin" || rc=1
+            "$ref_bin" --test-threads=2 || rc=1
+            "$hist_bin" --test-threads=2 || rc=1
             exit "$rc"
           ) &
           p4=$!
@@ -697,12 +831,53 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - name: Stock git and packages
+      - name: Compute stock git apt cache key
+        id: apt-key
+        shell: bash
         run: |
+          set -euo pipefail
+          status_hash=$(sha256sum /var/lib/dpkg/status | cut -c1-16)
+          echo "key=store-stock-git-apt-ubuntu2404-${status_hash}-v1" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: apt-cache
+        with:
+          path: /var/cache/apt/archives
+          key: ${{ steps.apt-key.outputs.key }}
+      - name: Download stock git packages
+        if: steps.apt-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f /etc/apt/apt.conf.d/docker-clean
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            -o Dpkg::Options::="--force-unsafe-io" \
-            git ca-certificates curl gcc libc6-dev python3 zstd
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --download-only --no-install-recommends \
+            git ca-certificates gcc libc6-dev python3 zstd
+          rm -rf /var/cache/apt/archives/partial /var/cache/apt/archives/lock
+      - uses: actions/cache/save@v4
+        if: steps.apt-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: /var/cache/apt/archives
+          key: ${{ steps.apt-key.outputs.key }}
+      - name: Stock git and packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /var/cache/apt/archives/partial
+          dpkg_opts=(-o Dpkg::Options::="--force-unsafe-io")
+          if compgen -G '/var/cache/apt/archives/*.deb' >/dev/null; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-download --no-install-recommends \
+              "${dpkg_opts[@]}" /var/cache/apt/archives/*.deb || {
+                apt-get update -qq
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                  "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
+              }
+          else
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
+          fi
+          rm -f /var/cache/apt/archives/*.deb
           git --version
           zstd --version
       - uses: actions/cache/restore@v4
@@ -717,6 +892,8 @@ jobs:
       - name: A Rust toolchain
         run: |
           if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl
             curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           fi
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -787,9 +964,9 @@ jobs:
           test -x "$drop_bin"
           "$lazy_bin" --exact many_values_are_fetched_in_parallel &
           p_many=$!
-          "$drop_bin" &
+          nice -n 10 "$drop_bin" &
           p_drop=$!
-          "$lazy_bin" --skip many_values_are_fetched_in_parallel --test-threads=2 &
+          nice -n 10 "$lazy_bin" --skip many_values_are_fetched_in_parallel --test-threads=2 &
           p_rest=$!
           fail=0
           wait "$p_many" || fail=1
@@ -994,11 +1171,51 @@ jobs:
   unit-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        id: rust-cache
+        with:
+          key: unit-linux-v1
+          cache-on-failure: true
+      - name: Prepare unit-linux workspace cache key
+        id: ws-key
+        run: scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v1 >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: ws-cache
+        with:
+          path: |
+            target/debug/build/vci-*
+            target/debug/deps/libvci_*
+            target/debug/deps/vci_*
+            target/debug/.fingerprint/vci-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
       - name: Unit tests of vci-adapter and vci-core
-        run: cargo test --locked -p vci-adapter -p vci-core --lib
+        run: |
+          set -euo pipefail
+          scripts/ci-ws-cache.sh restore-mtimes
+          scripts/ci-cargo-test.sh --locked -p vci-adapter -p vci-core --lib
+          scripts/ci-ws-cache.sh save-manifest
+      # Only save the workspace overlay when rust-cache was a hit so workspace
+      # fingerprints match the cached third-party dependency mtimes rather than
+      # an ephemeral cold build.
+      - uses: actions/cache/save@v4
+        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/build/vci-*
+            target/debug/deps/libvci_*
+            target/debug/deps/vci_*
+            target/debug/.fingerprint/vci-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
 
   # Optional OpenTelemetry feature graph (docs/OPENTELEMETRY.md): default
   # binaries stay slim; this job proves `otel` compiles and then plans the
@@ -1276,10 +1493,28 @@ jobs:
           scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_backends
       # Use the runner's preinstalled Go (>=1.25.0) instead of downloading
       # exact 1.25.0 from fixtures/go-abcd/go.mod (~18-24 s toolcache copy).
+      # Manage GOCACHE + GOMODCACHE explicitly below keyed on the Go overlay
+      # sources so warm runs skip the phase-1 serial overlay warmup without
+      # triggering a concurrent stdlib rebuild stampede.
       - uses: actions/setup-go@v5
         with:
           go-version: "^1.25.0"
-          cache-dependency-path: fixtures/go-abcd/go.sum
+          cache: false
+      - name: Prepare Go overlay cache key
+        id: go-overlay-key
+        run: |
+          set -euo pipefail
+          go_ver=$(go env GOVERSION)
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "key=store-cli-go-overlay-v1-${RUNNER_OS}-${go_ver}-${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: go-overlay-cache
+        with:
+          path: |
+            ${{ steps.go-overlay-key.outputs.gocache }}
+            ${{ steps.go-overlay-key.outputs.gomodcache }}
+          key: ${{ steps.go-overlay-key.outputs.key }}
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the store CLI test compile
@@ -1296,6 +1531,8 @@ jobs:
         # store_select in parallel so every test lands in exactly one job.
         # Run the 11 s TCP-timeout sleep test in its own process from t=0 so
         # it does not hold a worker thread beside the 22 other tests.
+        env:
+          VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           json=$(mktemp)
@@ -1307,22 +1544,30 @@ jobs:
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
           fail=0
-          # Run one short Go-backed test alone first so the vci-overlaid Go
-          # stdlib (internal/testlog + os/time hooks) is compiled once into
-          # GOCACHE instead of colliding with the timeout test or 6 parallel
-          # test threads; the 10-11 s timeout test then stays hidden behind
-          # the remaining 21 tests.
-          "$bin" --exact nothing_configured_is_git_meta_and_pushes || fail=1
+          rest_skip=(--skip libsql --skip a_postgres_server_that_never_answers_fails_open_in_time)
+          if [ "${VCI_GO_OVERLAY_WARM:-0}" != "1" ]; then
+            # Run one short Go-backed test alone first so the vci-overlaid Go
+            # stdlib (internal/testlog + os/time hooks) is compiled once into
+            # GOCACHE instead of colliding with the timeout test or 6 parallel
+            # test threads.
+            "$bin" --exact nothing_configured_is_git_meta_and_pushes || fail=1
+            rest_skip+=(--skip nothing_configured_is_git_meta_and_pushes)
+          fi
           "$bin" --exact a_postgres_server_that_never_answers_fails_open_in_time &
           p_timeout=$!
-          "$bin" --skip libsql \
-            --skip a_postgres_server_that_never_answers_fails_open_in_time \
-            --skip nothing_configured_is_git_meta_and_pushes \
-            --test-threads=6 &
+          "$bin" "${rest_skip[@]}" --test-threads=6 &
           p_rest=$!
           wait "$p_timeout" || fail=1
           wait "$p_rest" || fail=1
           exit "$fail"
+      - uses: actions/cache/save@v4
+        if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            ${{ steps.go-overlay-key.outputs.gocache }}
+            ${{ steps.go-overlay-key.outputs.gomodcache }}
+          key: ${{ steps.go-overlay-key.outputs.key }}
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
@@ -1387,7 +1632,22 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "^1.25.0"
-          cache-dependency-path: fixtures/go-abcd/go.sum
+          cache: false
+      - name: Prepare Go overlay cache key
+        id: go-overlay-key
+        run: |
+          set -euo pipefail
+          go_ver=$(go env GOVERSION)
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "key=store-cli-go-overlay-v1-${RUNNER_OS}-${go_ver}-${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: go-overlay-cache
+        with:
+          path: |
+            ${{ steps.go-overlay-key.outputs.gocache }}
+            ${{ steps.go-overlay-key.outputs.gomodcache }}
+          key: ${{ steps.go-overlay-key.outputs.key }}
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the libSQL store CLI test compile
@@ -1397,6 +1657,8 @@ jobs:
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
       - name: libSQL store end to end
+        env:
+          VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           json=$(mktemp)
@@ -1408,21 +1670,29 @@ jobs:
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
           fail=0
-          # Run one short libSQL test alone first so the vci-overlaid Go stdlib
-          # is compiled once into GOCACHE instead of colliding with the timeout
-          # test or 5 parallel test threads; the ~13 s timeout test then stays
-          # hidden behind the remaining 17 tests.
-          "$bin" --exact libsql_has_nothing_to_fetch_or_push || fail=1
+          rest_args=(libsql --skip a_libsql_server_that_never_answers_fails_open_in_time)
+          if [ "${VCI_GO_OVERLAY_WARM:-0}" != "1" ]; then
+            # Run one short libSQL test alone first so the vci-overlaid Go stdlib
+            # is compiled once into GOCACHE instead of colliding with the timeout
+            # test or 5 parallel test threads.
+            "$bin" --exact libsql_has_nothing_to_fetch_or_push || fail=1
+            rest_args+=(--skip libsql_has_nothing_to_fetch_or_push)
+          fi
           "$bin" --exact a_libsql_server_that_never_answers_fails_open_in_time &
           p_timeout=$!
-          "$bin" libsql \
-            --skip a_libsql_server_that_never_answers_fails_open_in_time \
-            --skip libsql_has_nothing_to_fetch_or_push \
-            --test-threads=5 &
+          "$bin" "${rest_args[@]}" --test-threads=5 &
           p_rest=$!
           wait "$p_timeout" || fail=1
           wait "$p_rest" || fail=1
           exit "$fail"
+      - uses: actions/cache/save@v4
+        if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            ${{ steps.go-overlay-key.outputs.gocache }}
+            ${{ steps.go-overlay-key.outputs.gomodcache }}
+          key: ${{ steps.go-overlay-key.outputs.key }}
 
   # The credential and store-selection halves of the command-line store tests,
   # on their own job beside store-cli. These tests start a sqld that checks
@@ -1486,7 +1756,22 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "^1.25.0"
-          cache-dependency-path: fixtures/go-abcd/go.sum
+          cache: false
+      - name: Prepare Go overlay cache key
+        id: go-overlay-key
+        run: |
+          set -euo pipefail
+          go_ver=$(go env GOVERSION)
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "key=store-cli-go-overlay-v1-${RUNNER_OS}-${go_ver}-${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: go-overlay-cache
+        with:
+          path: |
+            ${{ steps.go-overlay-key.outputs.gocache }}
+            ${{ steps.go-overlay-key.outputs.gomodcache }}
+          key: ${{ steps.go-overlay-key.outputs.key }}
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the credential test compile
@@ -1498,7 +1783,17 @@ jobs:
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
       - name: Store selection and libSQL tokens against a server that checks them
+        env:
+          VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: scripts/ci-credential-tests.sh
+      - uses: actions/cache/save@v4
+        if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            ${{ steps.go-overlay-key.outputs.gocache }}
+            ${{ steps.go-overlay-key.outputs.gomodcache }}
+          key: ${{ steps.go-overlay-key.outputs.key }}
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
