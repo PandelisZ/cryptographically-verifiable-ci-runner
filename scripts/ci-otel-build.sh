@@ -73,7 +73,7 @@ src_inputs = git_files([
 src_hash = hash_files(src_inputs)
 
 runner_os = os.environ.get("RUNNER_OS", "Linux")
-restore_key = f"otel-ws-v3-{runner_os}-{rustc_hash}-{lock_hash}-"
+restore_key = f"otel-ws-v4-{runner_os}-{rustc_hash}-{lock_hash}-"
 key = f"{restore_key}{src_hash}"
 print(f"key={key}")
 print(f"restore_key={restore_key}")
@@ -294,18 +294,40 @@ start() {
   # Keep third-party dependencies and core hashing/store crates at release
   # opt-level=3 (preserving Swatinem/rust-cache reuse and near-release
   # vci.plan OTel span timings) while lowering LLVM optimization on the three
-  # large, frequently edited workspace crates so 2-crate incremental builds
-  # finish while demo toolchains install.
-  nohup bash -c 'set +e; cargo build --locked --release -p vci-cli --features otel \
-    --config '\''profile.release.package.vci-cli.opt-level=0'\'' \
-    --config '\''profile.release.package.vci-adapter.opt-level=0'\'' \
-    --config '\''profile.release.package.vci-git.opt-level=1'\''; echo $? >"$1"' \
-    _ "$dir/build.status" >"$dir/build.log" 2>&1 &
+  # large, frequently edited workspace crates (vci-cli, vci-adapter, vci-git)
+  # so incremental builds finish while demo toolchains install. Pass --offline
+  # when rust-cache hit to avoid crates.io index stalls, falling back online if
+  # the cached registry is incomplete.
+  nohup bash -c '
+    set +e
+    status_file=$1
+    log_file=$2
+    offline=$3
+    args=(
+      build --locked --release -p vci-cli --features otel
+      --config profile.release.package.vci-cli.opt-level=0
+      --config profile.release.package.vci-adapter.opt-level=0
+      --config profile.release.package.vci-git.opt-level=0
+    )
+    if [ "$offline" = "1" ]; then
+      cargo "${args[@]}" --offline
+      rc=$?
+      if [ "$rc" -ne 0 ] && grep -qiE "offline|no matching package named|not cached locally" "$log_file"; then
+        echo "ci-otel-build: --offline missed local registry; retrying online"
+        cargo "${args[@]}"
+        rc=$?
+      fi
+    else
+      cargo "${args[@]}"
+      rc=$?
+    fi
+    echo "$rc" >"$status_file"
+  ' _ "$dir/build.status" "$dir/build.log" "${VCI_CARGO_OFFLINE:-0}" >"$dir/build.log" 2>&1 &
   echo $! >"$dir/build.pid"
   nohup bash -c 'set +e; docker pull otel/opentelemetry-collector-contrib:0.116.1; echo $? >"$1"' \
     _ "$dir/pull.status" >"$dir/pull.log" 2>&1 &
   echo $! >"$dir/pull.pid"
-  echo "ci-otel-build: started release build pid $(cat "$dir/build.pid")"
+  echo "ci-otel-build: started release build pid $(cat "$dir/build.pid") (offline=${VCI_CARGO_OFFLINE:-0})"
 }
 
 wait_file() {

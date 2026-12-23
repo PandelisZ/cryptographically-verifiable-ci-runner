@@ -985,6 +985,7 @@ jobs:
     env:
       VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres
       VCI_TEST_POSTGRES: require
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - name: Start PostgreSQL 16
@@ -997,28 +998,224 @@ jobs:
               -p 5432:5432 \
               postgres:16 \
               -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=300 >/dev/null
-            for _ in $(seq 60); do
+            for _ in $(seq 240); do
               if docker exec vci-store-postgres pg_isready -h 127.0.0.1 -p 5432 -U postgres >/dev/null 2>&1; then
                 echo "postgres:16 ready on localhost:5432"
                 exit 0
               fi
-              sleep 1
+              sleep 0.25
             done
             echo "postgres:16 did not become ready" >&2
             docker logs vci-store-postgres >&2 || true
             exit 1
           '
       - uses: dtolnay/rust-toolchain@stable
+      # Keep third-party debug dependencies in Swatinem/rust-cache (immutable
+      # per Cargo.lock) and cache the workspace crates + test binaries in a
+      # single-generation overlay below with content-hashed mtime restoration
+      # so unchanged crates stay Fresh across commits.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        id: rust-cache
         with:
+          key: store-sqlite-postgres-v1
           cache-on-failure: true
-          cache-workspace-crates: true
-      - name: Compile store tests
-        run: cargo test --locked --no-run -p vci-store --features vci-store/conformance -p vci-store-sqlite -p vci-store-postgres
-      - name: Wait for PostgreSQL 16
-        run: scripts/ci-bg.sh wait store-pg
+      - name: Prepare store-sqlite-postgres workspace cache key
+        id: ws-key
+        run: scripts/ci-ws-cache.sh prepare-cache store-sqlite-postgres-ws-v1 >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: ws-cache
+        with:
+          path: |
+            target/debug/build/vci-*
+            target/debug/deps/libvci_*
+            target/debug/deps/vci_*
+            target/debug/deps/conformance-*
+            target/debug/deps/credential-*
+            target/debug/deps/keys-*
+            target/debug/deps/pg-*
+            target/debug/deps/records-*
+            target/debug/deps/select-*
+            target/debug/deps/sqlite-*
+            target/debug/deps/testkit-*
+            target/debug/deps/token_command-*
+            target/debug/.fingerprint/vci-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
       - name: Store tests (vci-store, SQLite, PostgreSQL)
-        run: scripts/ci-cargo-test.sh --locked -p vci-store --features vci-store/conformance -p vci-store-sqlite -p vci-store-postgres
+        env:
+          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          scripts/ci-ws-cache.sh restore-mtimes
+          json=$(mktemp)
+          err_log=$(mktemp)
+          trap 'rm -f "$json" "$err_log"' EXIT
+          cargo_args=(
+            --locked -p vci-store --features vci-store/conformance
+            -p vci-store-sqlite -p vci-store-postgres
+          )
+          offline_args=()
+          if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ]; then
+            offline_args=(--offline)
+            rc=0
+            cargo test --no-run --message-format=json "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
+            cat "$err_log" >&2
+            if [ "$rc" -ne 0 ]; then
+              if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
+                echo "store-sqlite-postgres: --offline compile missed local registry; retrying online" >&2
+                offline_args=()
+                cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+              else
+                exit "$rc"
+              fi
+            fi
+          else
+            cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+          fi
+          scripts/ci-ws-cache.sh save-manifest
+
+          mapfile -t parsed < <(
+            python3 - "$json" <<'PY'
+          import json, sys
+
+          seen = set()
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              for line in f:
+                  try:
+                      obj = json.loads(line)
+                  except ValueError:
+                      continue
+                  if obj.get("reason") != "compiler-artifact":
+                      continue
+                  if not (obj.get("profile") or {}).get("test"):
+                      continue
+                  exe = obj.get("executable")
+                  if not exe or exe in seen:
+                      continue
+                  seen.add(exe)
+                  manifest = obj.get("manifest_path") or ""
+                  target_name = (obj.get("target") or {}).get("name") or ""
+                  group = "pg" if manifest.endswith("/crates/vci-store-postgres/Cargo.toml") else "non_pg"
+                  print(f"{group}\t{target_name}\t{exe}")
+          PY
+          )
+
+          sqlite_bin=""
+          sqlite_conf_bin=""
+          non_pg_other=()
+          pg_bin=""
+          pg_conf_bin=""
+          pg_other=()
+          for entry in "${parsed[@]}"; do
+            IFS=$'\t' read -r group target_name exe <<<"$entry"
+            test -x "$exe"
+            if [ "$group" = "non_pg" ]; then
+              if [ "$target_name" = "sqlite" ]; then
+                sqlite_bin="$exe"
+              elif [ "$target_name" = "conformance" ]; then
+                sqlite_conf_bin="$exe"
+              else
+                non_pg_other+=("$exe")
+              fi
+            else
+              if [ "$target_name" = "pg" ]; then
+                pg_bin="$exe"
+              elif [ "$target_name" = "conformance" ]; then
+                pg_conf_bin="$exe"
+              else
+                pg_other+=("$exe")
+              fi
+            fi
+          done
+          test -x "$sqlite_bin"
+          test -x "$pg_bin"
+
+          # Launch SQLite and vci-store tests immediately while PostgreSQL 16
+          # finishes pulling/booting in the background, splitting sqlite's
+          # 24 MiB fsync-heavy compaction test into its own process from t=0.
+          pids=()
+          sqlite_slow="compact_frees_the_pages_of_a_large_removal"
+          if "$sqlite_bin" --list 2>/dev/null | grep -qx "${sqlite_slow}: test"; then
+            "$sqlite_bin" --exact "$sqlite_slow" &
+            pids+=($!)
+            "$sqlite_bin" --skip "$sqlite_slow" --test-threads=2 &
+            pids+=($!)
+          else
+            "$sqlite_bin" --test-threads=2 &
+            pids+=($!)
+          fi
+          if [ -n "$sqlite_conf_bin" ]; then
+            "$sqlite_conf_bin" --test-threads=2 &
+            pids+=($!)
+          fi
+          (
+            rc=0
+            for b in "${non_pg_other[@]}"; do
+              "$b" --test-threads=2 || rc=1
+            done
+            exit "$rc"
+          ) &
+          pids+=($!)
+
+          scripts/ci-bg.sh wait store-pg
+
+          # Launch PostgreSQL tests as soon as the container is ready,
+          # splitting the 10 s advisory-lock timeout test into its own process
+          # from t=0 so pg finishes right alongside sqlite compaction.
+          pg_slow="a_schema_lock_timeout_names_the_key_and_the_holder"
+          if "$pg_bin" --list 2>/dev/null | grep -qx "${pg_slow}: test"; then
+            "$pg_bin" --exact "$pg_slow" &
+            pids+=($!)
+            "$pg_bin" --skip "$pg_slow" --test-threads=2 &
+            pids+=($!)
+          else
+            "$pg_bin" --test-threads=2 &
+            pids+=($!)
+          fi
+          if [ -n "$pg_conf_bin" ]; then
+            "$pg_conf_bin" --test-threads=2 &
+            pids+=($!)
+          fi
+          (
+            rc=0
+            for b in "${pg_other[@]}"; do
+              "$b" --test-threads=2 || rc=1
+            done
+            cargo test --doc "${cargo_args[@]}" "${offline_args[@]}" || rc=1
+            exit "$rc"
+          ) &
+          pids+=($!)
+
+          fail=0
+          for p in "${pids[@]}"; do
+            wait "$p" || fail=1
+          done
+          exit "$fail"
+      # Only save the workspace overlay when rust-cache was a hit so workspace
+      # fingerprints match the cached third-party dependency mtimes rather than
+      # an ephemeral cold build.
+      - uses: actions/cache/save@v4
+        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/build/vci-*
+            target/debug/deps/libvci_*
+            target/debug/deps/vci_*
+            target/debug/deps/conformance-*
+            target/debug/deps/credential-*
+            target/debug/deps/keys-*
+            target/debug/deps/pg-*
+            target/debug/deps/records-*
+            target/debug/deps/select-*
+            target/debug/deps/sqlite-*
+            target/debug/deps/testkit-*
+            target/debug/deps/token_command-*
+            target/debug/.fingerprint/vci-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
 
   # The libSQL crate's tests, on their own job so they do not sit on the
   # critical path next to the git, SQLite and PostgreSQL tests. These tests
@@ -1277,6 +1474,8 @@ jobs:
           restore-keys: |
             ${{ steps.otel-ws-key.outputs.restore_key }}
       - name: Start the OpenTelemetry release build
+        env:
+          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: scripts/ci-otel-build.sh start
 
       # Same demo toolchains as `.github/actions/demo-setup`, so this job's
@@ -1488,9 +1687,34 @@ jobs:
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling the store CLI tests
+        env:
+          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           scripts/ci-ws-cache.sh restore-mtimes
-          scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_backends
+          scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
+            offline=$1
+            shift
+            if [ "$offline" = "1" ]; then
+              err=$(mktemp)
+              rc=0
+              cargo "$@" --offline 2>"$err" || rc=$?
+              cat "$err" >&2
+              if [ "$rc" -ne 0 ]; then
+                if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
+                  rm -f "$err"
+                  echo "store-cli: --offline compile missed local registry; retrying online" >&2
+                  cargo "$@"
+                else
+                  rm -f "$err"
+                  exit "$rc"
+                fi
+              else
+                rm -f "$err"
+              fi
+            else
+              cargo "$@"
+            fi
+          ' _ "${VCI_CARGO_OFFLINE:-0}" test --locked --no-run -p vci-cli --test store_backends
       # Use the runner's preinstalled Go (>=1.25.0) instead of downloading
       # exact 1.25.0 from fixtures/go-abcd/go.mod (~18-24 s toolcache copy).
       # Manage GOCACHE + GOMODCACHE explicitly below keyed on the Go overlay
@@ -1529,35 +1753,58 @@ jobs:
         # Run the non-libsql half of store_backends; store-cli-libsql runs
         # the complementary libsql filter and store-cli-credential runs
         # store_select in parallel so every test lands in exactly one job.
-        # Run the 11 s TCP-timeout sleep test in its own process from t=0 so
-        # it does not hold a worker thread beside the 22 other tests.
+        # Split the 23 non-libsql tests into complementary parallel pools from
+        # t=0: the 13 s TCP-timeout test alone, the 6 Postgres tests together,
+        # the 3 heaviest late-alphabetical SQLite tests together, and the
+        # remaining SQLite/git-meta tests together.
         env:
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           json=$(mktemp)
           trap 'rm -f "$json"' EXIT
-          cargo test --locked --no-run --message-format=json -p vci-cli --test store_backends >"$json"
+          cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
           bin=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
           fail=0
-          rest_skip=(--skip libsql --skip a_postgres_server_that_never_answers_fails_open_in_time)
+          sqlite_rest_skip=(--skip libsql --skip postgres)
           if [ "${VCI_GO_OVERLAY_WARM:-0}" != "1" ]; then
             # Run one short Go-backed test alone first so the vci-overlaid Go
             # stdlib (internal/testlog + os/time hooks) is compiled once into
-            # GOCACHE instead of colliding with the timeout test or 6 parallel
-            # test threads.
+            # GOCACHE instead of colliding with the parallel pools.
             "$bin" --exact nothing_configured_is_git_meta_and_pushes || fail=1
-            rest_skip+=(--skip nothing_configured_is_git_meta_and_pushes)
+            sqlite_rest_skip+=(--skip nothing_configured_is_git_meta_and_pushes)
           fi
+          listed=$("$bin" --list 2>/dev/null || true)
+          heavy_sqlite=()
+          for t in \
+            sqlite_supersedes_and_prunes \
+            sqlite_runs_plans_and_explains \
+            sqlite_reads_the_candidates_it_set_aside; do
+            if printf '%s\n' "$listed" | grep -qx "${t}: test"; then
+              heavy_sqlite+=("$t")
+              sqlite_rest_skip+=(--skip "$t")
+            fi
+          done
           "$bin" --exact a_postgres_server_that_never_answers_fails_open_in_time &
           p_timeout=$!
-          "$bin" "${rest_skip[@]}" --test-threads=6 &
+          "$bin" postgres --skip libsql --skip a_postgres_server_that_never_answers_fails_open_in_time --test-threads=3 &
+          p_pg=$!
+          p_heavy=""
+          if [ "${#heavy_sqlite[@]}" -gt 0 ]; then
+            "$bin" --exact "${heavy_sqlite[@]}" --test-threads=3 &
+            p_heavy=$!
+          fi
+          "$bin" "${sqlite_rest_skip[@]}" --test-threads=3 &
           p_rest=$!
           wait "$p_timeout" || fail=1
+          wait "$p_pg" || fail=1
+          if [ -n "$p_heavy" ]; then
+            wait "$p_heavy" || fail=1
+          fi
           wait "$p_rest" || fail=1
           exit "$fail"
       - uses: actions/cache/save@v4
@@ -1603,6 +1850,7 @@ jobs:
       # fingerprints match the store-cli-ws-v2 workspace overlay saved by
       # store-cli (both run the identical store_backends compile).
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        id: rust-cache
         with:
           shared-key: store-cli-v3-store-cli
           cache-on-failure: true
@@ -1626,9 +1874,34 @@ jobs:
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling the libSQL store CLI tests
+        env:
+          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           scripts/ci-ws-cache.sh restore-mtimes
-          scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_backends
+          scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
+            offline=$1
+            shift
+            if [ "$offline" = "1" ]; then
+              err=$(mktemp)
+              rc=0
+              cargo "$@" --offline 2>"$err" || rc=$?
+              cat "$err" >&2
+              if [ "$rc" -ne 0 ]; then
+                if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
+                  rm -f "$err"
+                  echo "store-cli-libsql: --offline compile missed local registry; retrying online" >&2
+                  cargo "$@"
+                else
+                  rm -f "$err"
+                  exit "$rc"
+                fi
+              else
+                rm -f "$err"
+              fi
+            else
+              cargo "$@"
+            fi
+          ' _ "${VCI_CARGO_OFFLINE:-0}" test --locked --no-run -p vci-cli --test store_backends
       - uses: actions/setup-go@v5
         with:
           go-version: "^1.25.0"
@@ -1663,7 +1936,7 @@ jobs:
           set -euo pipefail
           json=$(mktemp)
           trap 'rm -f "$json"' EXIT
-          cargo test --locked --no-run --message-format=json -p vci-cli --test store_backends >"$json"
+          cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
           bin=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
@@ -1750,9 +2023,34 @@ jobs:
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling the credential and store-selection tests
+        env:
+          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           scripts/ci-ws-cache.sh restore-mtimes
-          scripts/ci-bg.sh start credential-compile -- cargo test --locked --no-run -p vci-store-libsql --test libsql -p vci-cli --test store_credential --test store_select
+          scripts/ci-bg.sh start credential-compile -- bash -euo pipefail -c '
+            offline=$1
+            shift
+            if [ "$offline" = "1" ]; then
+              err=$(mktemp)
+              rc=0
+              cargo "$@" --offline 2>"$err" || rc=$?
+              cat "$err" >&2
+              if [ "$rc" -ne 0 ]; then
+                if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
+                  rm -f "$err"
+                  echo "store-cli-credential: --offline compile missed local registry; retrying online" >&2
+                  cargo "$@"
+                else
+                  rm -f "$err"
+                  exit "$rc"
+                fi
+              else
+                rm -f "$err"
+              fi
+            else
+              cargo "$@"
+            fi
+          ' _ "${VCI_CARGO_OFFLINE:-0}" test --locked --no-run -p vci-store-libsql --test libsql -p vci-cli --test store_credential --test store_select
       - uses: actions/setup-go@v5
         with:
           go-version: "^1.25.0"

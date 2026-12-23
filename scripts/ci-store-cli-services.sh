@@ -23,12 +23,12 @@ docker run -d --name "$postgres_name" \
 
 wait "$sqld_pid"
 
-for _ in $(seq 60); do
+for _ in $(seq 240); do
   if docker exec "$postgres_name" pg_isready -h 127.0.0.1 -p 5432 -U postgres >/dev/null 2>&1; then
     echo "store-cli services ready: postgres:16 on localhost:5432, $(sqld --version)"
     exit 0
   fi
-  sleep 1
+  sleep 0.25
 done
 
 echo "store-cli services did not become ready" >&2
