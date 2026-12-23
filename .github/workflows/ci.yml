@@ -367,6 +367,7 @@ jobs:
       # single-generation workspace overlay below with content-hashed mtime
       # restoration so unchanged crates stay Fresh across commits.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        id: rust-cache
         with:
           key: vci-git-v3
           cache-on-failure: true
@@ -376,7 +377,7 @@ jobs:
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v1 --vci-git >> "$GITHUB_OUTPUT"
+          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v2 --vci-git >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -424,8 +425,11 @@ jobs:
           scripts/ci-cargo-test.sh --locked -p vci-git "${test_args[@]}"
           cargo test --locked --doc -p vci-git
           scripts/ci-ws-cache.sh save-manifest --vci-git
+      # Only save the workspace overlay when rust-cache was a hit so workspace
+      # fingerprints match the cached third-party dependency mtimes rather than
+      # an ephemeral cold build that another sibling job may overwrite.
       - uses: actions/cache/save@v4
-        if: success() && steps.ws-cache.outputs.cache-hit != 'true'
+        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         with:
           path: |
@@ -503,7 +507,7 @@ jobs:
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v1 --vci-git >> "$GITHUB_OUTPUT"
+          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v2 --vci-git >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -596,7 +600,7 @@ jobs:
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v1 --vci-git >> "$GITHUB_OUTPUT"
+          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v2 --vci-git >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -740,7 +744,7 @@ jobs:
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v1 --vci-git >> "$GITHUB_OUTPUT"
+          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v2 --vci-git >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -983,6 +987,7 @@ jobs:
       # source-keyed overlay below with content-hashed mtime restoration so
       # unchanged crates stay Fresh across commits and actions/checkout.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        id: rust-cache
         with:
           cache-on-failure: true
       - name: Prepare OpenTelemetry workspace cache key
@@ -1147,7 +1152,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - uses: actions/cache/save@v4
-        if: success() && steps.otel-ws-cache.outputs.cache-hit != 'true'
+        if: success() && steps.otel-ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         with:
           path: |
@@ -1191,6 +1196,7 @@ jobs:
       # source-keyed overlay below with content-hashed mtime restoration so
       # unchanged crates stay Fresh across commits and actions/checkout.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        id: rust-cache
         with:
           key: store-cli-v3
           cache-on-failure: true
@@ -1258,7 +1264,7 @@ jobs:
           wait "$p_rest" || fail=1
           exit "$fail"
       - uses: actions/cache/save@v4
-        if: success() && steps.ws-cache.outputs.cache-hit != 'true'
+        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         with:
           path: |
@@ -1370,6 +1376,7 @@ jobs:
       # crates) so restore stays ~350 MB, and restore the workspace + dev-dep
       # crypto overlay below so unchanged crates stay Fresh across commits.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        id: rust-cache
         with:
           shared-key: store-cli-v3-store-cli
           cache-on-failure: true
@@ -1425,7 +1432,7 @@ jobs:
       - name: Store selection and libSQL tokens against a server that checks them
         run: scripts/ci-credential-tests.sh
       - uses: actions/cache/save@v4
-        if: success() && steps.ws-cache.outputs.cache-hit != 'true'
+        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         with:
           path: |
