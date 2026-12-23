@@ -1,13 +1,22 @@
 // Main-process side: project setup (setup file, preload, attestability checks), module-graph
 // collection at onTestModuleEnd, and merging of worker parts into one JSONL file per test file.
 
-import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { getState } from "./state.js";
-import { PACKAGE_DIR, WORKER_ENV, candidateKind, idToFsPath, isOwnPath, packageOf, sha256, toSlash } from "./util.js";
+import {
+  PACKAGE_DIR,
+  WORKER_ENV,
+  candidateKind,
+  idToFsPath,
+  isOwnPath,
+  origFs,
+  packageOf,
+  sha256,
+  toSlash,
+} from "./util.js";
 import { currentMain } from "./worker/collector.js";
 
 export const SETUP_FILE = fileURLToPath(new URL("./worker/setup.js", import.meta.url));
@@ -18,11 +27,64 @@ export const SCAN_PLUGIN_NAME = "vci:scan";
 
 const PKG_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(PACKAGE_DIR, "package.json"), "utf8")).version;
+    return JSON.parse(origFs.readFileSync(path.join(PACKAGE_DIR, "package.json"), "utf8")).version;
   } catch {
     return "unknown";
   }
 })();
+
+/** @type {Map<string, {vite: string, vitestEntryUrl: string | null}>} */
+const vitestInfoCache = new Map();
+
+/**
+ * Resolve Vitest's ESM entry URL and Vite's version once per project root, avoiding repeated
+ * `createRequire` / `fs.readFileSync` across reporter init and every worker startup.
+ * @param {string | undefined} root
+ */
+function resolveVitestInfo(root) {
+  const key = root || process.cwd();
+  const cached = vitestInfoCache.get(key);
+  if (cached) return cached;
+  let vite = "unknown";
+  /** @type {string | null} */
+  let vitestEntryUrl = null;
+  const tries = [];
+  if (root) tries.push(path.join(root, "package.json"));
+  const main = currentMain();
+  const wasBusy = main ? main.busy : false;
+  if (main) main.busy = true;
+  try {
+    try {
+      const r = createRequire(path.join(key, "package.json"));
+      const vitestPj = r.resolve("vitest/package.json");
+      tries.push(vitestPj);
+      const pkg = JSON.parse(origFs.readFileSync(vitestPj, "utf8"));
+      const dot = pkg.exports && pkg.exports["."];
+      const entry =
+        (dot && dot.import && (typeof dot.import === "string" ? dot.import : dot.import.default)) ||
+        pkg.module ||
+        "./dist/index.js";
+      vitestEntryUrl = pathToFileURL(path.join(path.dirname(vitestPj), entry)).href;
+    } catch {
+      // ignore
+    }
+    for (const from of tries) {
+      try {
+        const req = createRequire(from);
+        const pj = req.resolve("vite/package.json");
+        vite = JSON.parse(origFs.readFileSync(pj, "utf8")).version;
+        break;
+      } catch {
+        // try next
+      }
+    }
+  } finally {
+    if (main) main.busy = wasBusy;
+  }
+  const info = { vite, vitestEntryUrl };
+  vitestInfoCache.set(key, info);
+  return info;
+}
 
 const KIND_ORDER = /** @type {Record<string, number>} */ ({
   module: 1,
@@ -87,7 +149,7 @@ export function setupProject(project, vitest, state) {
     if (typeof d === "string" && d) {
       state.ignoreDirs.add(toSlash(d));
       try {
-        state.ignoreDirs.add(toSlash(fs.realpathSync(d)));
+        state.ignoreDirs.add(toSlash(origFs.realpathSync(d)));
       } catch {
         // may not exist yet
       }
@@ -106,10 +168,15 @@ export function setupProject(project, vitest, state) {
   } catch {
     taint("vci:env-files-unknown");
   }
+  const root = (vitest && vitest.config ? vitest.config.root : cfg.root) || process.cwd();
+  const info = resolveVitestInfo(root);
+  const main = currentMain();
+  if (main) main.userLoaded = true;
   process.env[WORKER_ENV] = JSON.stringify({
     partsDir: state.partsDir,
     ignoreDirs: [...state.ignoreDirs],
-    root: vitest && vitest.config ? vitest.config.root : cfg.root,
+    root,
+    vitestEntryUrl: info.vitestEntryUrl,
   });
   state.projects.set(project, recs);
 }
@@ -127,7 +194,7 @@ function listDirs(dir, add) {
     const d = /** @type {string} */ (stack.pop());
     let entries;
     try {
-      entries = fs.readdirSync(d, { withFileTypes: true });
+      entries = origFs.readdirSync(d, { withFileTypes: true });
     } catch (e) {
       const code = /** @type {any} */ (e).code;
       add(code === "ENOENT" || code === "ENOTDIR" ? "probe" : "readdir", d);
@@ -162,6 +229,8 @@ export class VciReporter {
     this.vitest = null;
     /** @type {Map<string, FileEntry>} */
     this.files = new Map();
+    /** @type {Map<string, {kind: string, path: string}>} */
+    this.dirCache = new Map();
     this.meta = { vitest: "unknown", vite: "unknown" };
     this.snapshotUnobservable = false;
   }
@@ -172,14 +241,14 @@ export class VciReporter {
     const st = this.state;
     if (!st.outDir) return;
     try {
-      fs.rmSync(/** @type {string} */ (st.partsDir), { recursive: true, force: true });
-      fs.mkdirSync(/** @type {string} */ (st.partsDir), { recursive: true });
+      origFs.rmSync(/** @type {string} */ (st.partsDir), { recursive: true, force: true });
+      origFs.mkdirSync(/** @type {string} */ (st.partsDir), { recursive: true });
     } catch {
       // the reporter taints files that end up without worker data
     }
     for (const project of vitest.projects || []) setupProject(project, vitest, st);
     this.meta.vitest = vitest.version || "unknown";
-    this.meta.vite = viteVersion(vitest.config && vitest.config.root);
+    this.meta.vite = resolveVitestInfo(vitest.config && vitest.config.root).vite;
     // Snapshot writes make a file non-attestable.
     try {
       const snap = vitest.snapshot;
@@ -207,8 +276,19 @@ export class VciReporter {
 
   onTestRunStart() {
     this.files.clear();
+    this.dirCache.clear();
     this.state.snapshotWrites.clear();
     this.state.snapshotWriteUnattributed = false;
+  }
+
+  /** @param {string} p */
+  cachedDirRecord(p) {
+    let rec = this.dirCache.get(p);
+    if (!rec) {
+      rec = dirRecord(p);
+      this.dirCache.set(p, rec);
+    }
+    return rec;
   }
 
   /** @param {any} testModule */
@@ -248,7 +328,7 @@ export class VciReporter {
       addRecord(entry, { kind: "taint", reason: "vci:result-unavailable" });
     }
     const projectRecs = this.state.projects.get(testModule.project) || [{ kind: "taint", reason: "vci:project-not-set-up" }];
-    for (const r of projectRecs) addRecord(entry, r.kind === "path" ? dirRecord(r.path) : r);
+    for (const r of projectRecs) addRecord(entry, r.kind === "path" ? this.cachedDirRecord(r.path) : r);
     try {
       const pool = testModule.task && testModule.task.pool;
       if (typeof pool === "string" && pool !== "forks" && pool !== "threads") {
@@ -360,8 +440,15 @@ export class VciReporter {
     const st = this.state;
     if (!st.outDir) return;
     const parts = readParts(/** @type {string} */ (st.partsDir));
-    fs.mkdirSync(st.outDir, { recursive: true });
+    origFs.mkdirSync(st.outDir, { recursive: true });
     const root = (this.vitest && this.vitest.config && this.vitest.config.root) || process.cwd();
+    const main = currentMain();
+    /** @type {Map<string, "probe" | "read" | null>} */
+    const candCache = new Map();
+    /** @type {Map<string, Array<{kind: string, path?: string, reason?: string}>>} */
+    const listDirsCache = new Map();
+    /** @type {Map<string, {kind: string, path: string}>} */
+    const endDirCache = new Map();
     for (const entry of this.files.values()) {
       const fileParts = parts.get(sha256(entry.moduleId)) || [];
       let sawWorker = false;
@@ -382,7 +469,6 @@ export class VciReporter {
       }
       if (!sawWorker) addRecord(entry, { kind: "taint", reason: "vci:worker-collector-missing" });
       // Main-process activity (config, plugins, globalSetup) belongs to every test file.
-      const main = currentMain();
       if (!main) addRecord(entry, { kind: "taint", reason: "vci:main-collector-missing" });
       else {
         for (const rec of main.mainRecords.values()) {
@@ -390,12 +476,26 @@ export class VciReporter {
         }
       }
       // Directory listings behind glob / computed imports, and failed resolutions.
-      for (const mp of [...entry.modulePaths]) {
+      for (const mp of entry.modulePaths) {
         const scan = st.scans.get(mp);
         if (scan) {
           for (const d of scan.dirs) {
-            if (d.recursive) listDirs(d.dir, (kind, p) => addRecord(entry, kind === "taint" ? { kind, reason: p } : { kind, path: p }));
-            else addRecord(entry, dirRecord(d.dir));
+            if (d.recursive) {
+              let recs = listDirsCache.get(d.dir);
+              if (!recs) {
+                recs = [];
+                listDirs(d.dir, (kind, p) => recs.push(kind === "taint" ? { kind, reason: p } : { kind, path: p }));
+                listDirsCache.set(d.dir, recs);
+              }
+              for (const rec of recs) addRecord(entry, rec);
+            } else {
+              let rec = endDirCache.get(d.dir);
+              if (!rec) {
+                rec = dirRecord(d.dir);
+                endDirCache.set(d.dir, rec);
+              }
+              addRecord(entry, rec);
+            }
           }
           for (const t of scan.taints) addRecord(entry, { kind: "taint", reason: t });
         }
@@ -404,7 +504,11 @@ export class VciReporter {
         const cands = st.resolves.get(mp);
         if (cands) {
           for (const c of cands) {
-            const kind = candidateKind(c);
+            let kind = candCache.get(c);
+            if (kind === undefined) {
+              kind = candidateKind(c);
+              candCache.set(c, kind);
+            }
             if (kind) addRecord(entry, { kind, path: c });
           }
         }
@@ -419,7 +523,7 @@ export class VciReporter {
     }
     // Unattributed snapshot writes (path we could not map) taint every file above; clean up parts.
     try {
-      fs.rmSync(/** @type {string} */ (st.partsDir), { recursive: true, force: true });
+      origFs.rmSync(/** @type {string} */ (st.partsDir), { recursive: true, force: true });
     } catch {
       // ignore
     }
@@ -437,7 +541,7 @@ function toArray(v) {
  */
 function dirRecord(dir) {
   try {
-    const s = fs.statSync(dir);
+    const s = origFs.statSync(dir);
     return s.isDirectory() ? { kind: "readdir", path: dir } : { kind: "read", path: dir };
   } catch {
     return { kind: "probe", path: dir };
@@ -488,7 +592,7 @@ function readParts(partsDir) {
   const out = new Map();
   let names = [];
   try {
-    names = fs.readdirSync(partsDir);
+    names = origFs.readdirSync(partsDir);
   } catch {
     return out;
   }
@@ -497,7 +601,7 @@ function readParts(partsDir) {
     if (!m) continue;
     let text = "";
     try {
-      text = fs.readFileSync(path.join(partsDir, name), "utf8");
+      text = origFs.readFileSync(path.join(partsDir, name), "utf8");
     } catch {
       continue;
     }
@@ -526,6 +630,29 @@ function readParts(partsDir) {
  */
 function writeEntry(outDir, root, entry, meta) {
   const testId = toSlash(path.relative(root, entry.moduleId));
+  const recs = [...entry.records.entries()].sort((a, b) => {
+    const ka = KIND_ORDER[/** @type {any} */ (a[1]).kind] || 99;
+    const kb = KIND_ORDER[/** @type {any} */ (b[1]).kind] || 99;
+    return ka - kb || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  });
+  // One module record per path; prefer the Vite graph as `via`, then the runner, then Node hooks.
+  const VIA_ORDER = ["vite-graph", "runner", "node-hooks"];
+  /** @type {Map<string, any>} */
+  const modules = new Map();
+  /** @type {string[]} */
+  const nonModuleLines = [];
+  for (const [line, rec] of recs) {
+    const r = /** @type {any} */ (rec);
+    if (r.kind !== "module") {
+      nonModuleLines.push(line);
+      continue;
+    }
+    const prev = modules.get(r.path);
+    if (!prev || VIA_ORDER.indexOf(r.via) < VIA_ORDER.indexOf(prev.via)) modules.set(r.path, r);
+  }
+  const moduleLines = [...modules.values()]
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .map((r) => JSON.stringify({ kind: "module", path: r.path, via: r.via }));
   const lines = [
     JSON.stringify({
       v: 1,
@@ -538,56 +665,12 @@ function writeEntry(outDir, root, entry, meta) {
       root,
       collector: `@vci/vitest@${PKG_VERSION}`,
     }),
-  ];
-  const recs = [...entry.records.entries()].sort((a, b) => {
-    const ka = KIND_ORDER[/** @type {any} */ (a[1]).kind] || 99;
-    const kb = KIND_ORDER[/** @type {any} */ (b[1]).kind] || 99;
-    return ka - kb || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
-  });
-  // One module record per path; prefer the Vite graph as `via`, then the runner, then Node hooks.
-  const VIA_ORDER = ["vite-graph", "runner", "node-hooks"];
-  /** @type {Map<string, any>} */
-  const modules = new Map();
-  for (const [line, rec] of recs) {
-    const r = /** @type {any} */ (rec);
-    if (r.kind !== "module") {
-      lines.push(line);
-      continue;
-    }
-    const prev = modules.get(r.path);
-    if (!prev || VIA_ORDER.indexOf(r.via) < VIA_ORDER.indexOf(prev.via)) modules.set(r.path, r);
-  }
-  const moduleLines = [...modules.values()]
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-    .map((r) => JSON.stringify({ kind: "module", path: r.path, via: r.via }));
-  lines.splice(1, 0, ...moduleLines);
-  lines.push(
+    ...moduleLines,
+    ...nonModuleLines,
     JSON.stringify(entry.result || { kind: "result", state: "failed", tests: 0, failed: 0, skipped: 0, durationMs: 0 }),
-  );
+  ];
   const file = path.join(outDir, `${sha256(testId)}.jsonl`);
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, lines.join("\n") + "\n");
-  fs.renameSync(tmp, file);
-}
-
-/** @param {string | undefined} root */
-function viteVersion(root) {
-  const tries = [];
-  if (root) tries.push(path.join(root, "package.json"));
-  try {
-    const r = createRequire(path.join(root || process.cwd(), "package.json"));
-    tries.push(r.resolve("vitest/package.json"));
-  } catch {
-    // ignore
-  }
-  for (const from of tries) {
-    try {
-      const req = createRequire(from);
-      const pj = req.resolve("vite/package.json");
-      return JSON.parse(fs.readFileSync(pj, "utf8")).version;
-    } catch {
-      // try next
-    }
-  }
-  return "unknown";
+  origFs.writeFileSync(tmp, lines.join("\n") + "\n");
+  origFs.renameSync(tmp, file);
 }

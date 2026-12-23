@@ -7,7 +7,14 @@ import * as path from "node:path";
 import { SCAN_PLUGIN_NAME, VciReporter, setupProject } from "./reporter.js";
 import { scanSource } from "./scan.js";
 import { getState } from "./state.js";
-import { idToFsPath, isInNodeModules, isOwnPath, resolutionCandidates, toSlash } from "./util.js";
+import {
+  idToFsPath,
+  isInNodeModules,
+  isOwnPath,
+  resolutionCandidates,
+  stripQuery,
+  toSlash,
+} from "./util.js";
 
 export { VciReporter, setupProject, MAIN_PRELOAD_URL } from "./reporter.js";
 export { writeWrapperConfig, findUserConfig } from "./wrapper.js";
@@ -18,13 +25,27 @@ export { writeWrapperConfig, findUserConfig } from "./wrapper.js";
  */
 
 /**
+ * Quick check whether a specifier can possibly resolve to a relative, root-absolute, or `file://`
+ * filesystem base path (skips `node:` builtins, bare package names, virtual modules, etc.).
+ * @param {string} source
+ */
+function isPathLikeSpec(source) {
+  if (!source) return false;
+  const c0 = source.charCodeAt(0);
+  if (c0 === 46 /* '.' */) return source.startsWith("./") || source.startsWith("../");
+  if (c0 === 47 /* '/' */) return true;
+  if (c0 === 102 /* 'f' */) return source.startsWith("file://");
+  return false;
+}
+
+/**
  * Absolute base path of a relative, root-absolute or file: specifier, or null (bare, virtual).
  * @param {string} source
  * @param {string} importerFile
  * @param {string} root
  */
 function specBase(source, importerFile, root) {
-  const spec = source.replace(/[?#].*$/, "");
+  const spec = stripQuery(source);
   if (spec.startsWith("./") || spec.startsWith("../")) return path.resolve(path.dirname(importerFile), spec);
   if (spec.startsWith("/")) return spec.startsWith(root + "/") ? spec : path.join(root, spec);
   if (spec.startsWith("file://")) return idToFsPath(spec);
@@ -48,6 +69,8 @@ export default function vci(options = {}) {
   let aliases = [];
   /** @type {string[]} */
   let extensions = [];
+  /** @type {Map<string, string | null>} */
+  const scanImporterCache = new Map();
 
   return [
     {
@@ -66,11 +89,19 @@ export default function vci(options = {}) {
       resolveId(source, importer) {
         // Observes only; resolution continues with the other plugins.
         if (!state.outDir || !importer || typeof source !== "string") return null;
-        if (source.includes("\0") || source.startsWith("virtual:")) return null;
-        const importerFile = idToFsPath(importer);
+        if (!isPathLikeSpec(source) || source.includes("\0")) return null;
+        let importerFile = scanImporterCache.get(importer);
+        if (importerFile === undefined) {
+          const f = idToFsPath(importer);
+          if (!f) {
+            importerFile = null;
+          } else {
+            const imp = toSlash(f);
+            importerFile = isInNodeModules(imp) || isOwnPath(imp) ? null : f;
+          }
+          scanImporterCache.set(importer, importerFile);
+        }
         if (!importerFile) return null;
-        const imp = toSlash(importerFile);
-        if (isInNodeModules(imp) || isOwnPath(imp)) return null;
         const base = specBase(source, importerFile, root);
         if (!base) return null;
         let set = state.resolves.get(importerFile);
@@ -87,7 +118,7 @@ export default function vci(options = {}) {
       transform(code, id) {
         if (!state.outDir || typeof code !== "string") return null;
         const file = idToFsPath(id);
-        if (!file || file.includes("/node_modules/")) return null;
+        if (!file || file.includes("/node_modules/") || isOwnPath(file)) return null;
         try {
           const res = scanSource(code, file, root, aliases);
           if (res) state.scans.set(file, res);
@@ -104,18 +135,17 @@ export default function vci(options = {}) {
       resolveId(source, importer) {
         // Only reached when every other resolver returned null.
         if (!state.outDir || !importer || typeof source !== "string") return null;
-        if (source.includes("\0") || source.startsWith("virtual:")) return null;
+        if (!isPathLikeSpec(source) || source.includes("\0")) return null;
         const importerFile = idToFsPath(importer);
         if (!importerFile) return null;
         const base = specBase(source, importerFile, root);
-        const bases = base ? [base] : [];
-        if (!bases.length) return null;
+        if (!base) return null;
         let set = state.misses.get(importerFile);
         if (!set) {
           set = new Set();
           state.misses.set(importerFile, set);
         }
-        for (const b of bases) for (const c of resolutionCandidates(b)) set.add(c);
+        for (const c of resolutionCandidates(base)) set.add(c);
         return null;
       },
     },

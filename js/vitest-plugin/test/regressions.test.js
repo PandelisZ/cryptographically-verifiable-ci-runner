@@ -319,3 +319,74 @@ exports[\`custom snapshot path 1\`] = \`
     assert.deepEqual(taints(r), []);
   });
 });
+
+describe("lazy taint patching and setup.js fallback", () => {
+  const root = makeProject({
+    files: {
+      "src/lazy/http.test.ts": `import { expect, test } from "vitest";
+import http from "node:http";
+test("http.get taints", async () => {
+  await new Promise<void>((res) => {
+    const req = http.get("http://127.0.0.1:1", () => res());
+    req.on("error", () => res());
+  });
+  expect(true).toBe(true);
+});
+`,
+      "src/lazy/dns.test.ts": `import { expect, test } from "vitest";
+import { lookup } from "node:dns/promises";
+test("dns/promises lookup taints", async () => {
+  const r = await lookup("localhost");
+  expect(typeof r.address).toBe("string");
+});
+`,
+      "src/lazy/builtin.test.ts": `import { expect, test } from "vitest";
+test("process.getBuiltinModule child_process taints", () => {
+  const cp = process.getBuiltinModule("node:child_process") as typeof import("node:child_process");
+  expect(cp.execFileSync(process.execPath, ["-e", "process.stdout.write('ok')"]).toString()).toBe("ok");
+});
+`,
+      "src/lazy/ws.test.ts": `import { expect, test } from "vitest";
+test("WebSocket taints on first call", async () => {
+  const ws = new WebSocket("ws://127.0.0.1:59999");
+  await new Promise<void>((res) => {
+    ws.addEventListener("error", () => res());
+    ws.addEventListener("close", () => res());
+    setTimeout(res, 500);
+  });
+  expect(true).toBe(true);
+});
+`,
+    },
+  });
+  const run = runVitest(root, { args: ["src/lazy"] });
+
+  test("lazy-patched http, dns/promises, getBuiltinModule(child_process) and WebSocket all taint", () => {
+    assert.equal(run.status, 0, run.output);
+    assert.ok(taints(recordsOf(run, "src/lazy/http.test.ts")).includes("http.get"), dump(recordsOf(run, "src/lazy/http.test.ts")));
+    assert.ok(taints(recordsOf(run, "src/lazy/dns.test.ts")).includes("dns.promises.lookup"), dump(recordsOf(run, "src/lazy/dns.test.ts")));
+    assert.ok(
+      taints(recordsOf(run, "src/lazy/builtin.test.ts")).includes("child_process.execFileSync"),
+      dump(recordsOf(run, "src/lazy/builtin.test.ts")),
+    );
+    assert.ok(taints(recordsOf(run, "src/lazy/ws.test.ts")).includes("WebSocket"), dump(recordsOf(run, "src/lazy/ws.test.ts")));
+  });
+
+  test("setup.js dynamically loads collector.js when execArgv preload is inactive", () => {
+    const frozenRoot = makeProject({
+      config: `import { defineConfig } from "vitest/config";
+export default defineConfig({
+  test: {
+    include: ["src/b.test.ts"],
+    execArgv: Object.freeze([]) as unknown as string[],
+  },
+});
+`,
+    });
+    const r = runVitest(frozenRoot);
+    assert.equal(r.status, 0, r.output);
+    const recs = recordsOf(r, "src/b.test.ts");
+    assert.ok(has(recs, "read", path.join(frozenRoot, "fixtures/b.json")), dump(recs));
+    assert.deepEqual(taints(recs), [], dump(recs));
+  });
+});

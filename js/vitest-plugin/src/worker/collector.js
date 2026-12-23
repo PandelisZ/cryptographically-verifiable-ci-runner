@@ -22,18 +22,11 @@
 // modules reached through a linked workspace package (node_modules symlink into the repository)
 // to their real path, so in-repository code is never identified by a package version.
 
+import dc from "node:diagnostics_channel";
 import fs from "node:fs";
 import module from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import childProcess from "node:child_process";
-import net from "node:net";
-import http from "node:http";
-import https from "node:https";
-import http2 from "node:http2";
-import tls from "node:tls";
-import dgram from "node:dgram";
-import dns from "node:dns";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import workerThreads from "node:worker_threads";
 
 import {
@@ -41,6 +34,7 @@ import {
   candidateKind,
   PACKAGE_DIRS,
   WORKER_ENV,
+  cachedFileURLToPath,
   idToFsPath,
   isInNodeModules,
   isInternalPath,
@@ -52,9 +46,11 @@ import {
   linkedPackagePath,
   localCopyPackage,
   nodeOptionsProblems,
+  origFs,
   packageOf,
   resolutionCandidates,
   sha256,
+  stripQuery,
   toSlash,
 } from "../util.js";
 
@@ -64,13 +60,25 @@ const MAIN_KEY = Symbol.for("vci.vitest.main-collector");
 const CONFIG_BUNDLE_RE = /\.timestamp-\d+(?:-[0-9a-f]+)?\.[cm]?js$/;
 /** Largest directory tree recorded for one `fs.cp` source. */
 const MAX_TREE_ENTRIES = 10000;
+const STACK_FAST_LIMIT = 64;
 const STACK_LIMIT = 400;
+
+const FRAME_OWN = 0;
+const FRAME_INTERNAL = 1;
+const FRAME_USER = 2;
+const FRAME_NODE = 3;
+const FRAME_NODE_LOADER = 4;
+const FRAME_NODE_CP = 5;
+
+/** @param {any} _e @param {any[]} s */
+const returnSites = (_e, s) => s;
 
 // Originals captured before any patching.
 const orig = {
-  appendFileSync: fs.appendFileSync,
-  mkdirSync: fs.mkdirSync,
-  lstatSync: fs.lstatSync,
+  appendFileSync: origFs.appendFileSync,
+  mkdirSync: origFs.mkdirSync,
+  lstatSync: origFs.lstatSync,
+  readFileSync: origFs.readFileSync,
 };
 
 /** @typedef {"read" | "stat" | "readdir" | "exists" | "open"} FsKind */
@@ -81,6 +89,7 @@ const orig = {
  * @property {string[]} ignoreDirs
  * @property {string} root
  * @property {string} [file] node-test mode: the absolute path of the one test file
+ * @property {string | null} [vitestEntryUrl] pre-resolved Vitest ESM entry URL
  */
 
 class Collector {
@@ -94,9 +103,25 @@ class Collector {
     /** Main mode: records (JSON line -> record) attributed to every test file. */
     /** @type {Map<string, object>} */
     this.mainRecords = new Map();
+    /** @type {Set<string>} */
+    this.mainEnvSeen = new Set();
     this.busy = false;
+    /** Whether any non-internal user code has been loaded in this process yet. */
+    this.userLoaded = true;
+    /** Builtin taint modules already patched in this process. */
+    /** @type {Set<string>} */
+    this.patchedTaints = new Set();
+    /** @type {Map<string, number>} raw CallSite filename -> FRAME_* */
+    this._frameCache = new Map();
     /** @type {Map<string, Set<string>>} */
     this.seen = new Map();
+    /** @type {Map<string, string>} test file -> worker part path */
+    this.partPaths = new Map();
+    this._batchDepth = 0;
+    /** @type {string | null} */
+    this._batchFile = null;
+    /** @type {string[]} */
+    this._batchLines = [];
     /** @type {string[]} */
     this.pending = [];
     this.pendingSet = new Set();
@@ -126,11 +151,52 @@ class Collector {
     return typeof f === "string" && f ? f : null;
   }
 
+  /** @param {string} file */
+  partPathOf(file) {
+    let part = this.partPaths.get(file);
+    if (!part) {
+      part = path.join(this.partsDir, `${sha256(file)}.${process.pid}-${workerThreads.threadId}.jsonl`);
+      this.partPaths.set(file, part);
+    }
+    return part;
+  }
+
+  beginBatch() {
+    this._batchDepth++;
+  }
+
+  endBatch() {
+    if (this._batchDepth > 0) this._batchDepth--;
+    if (this._batchDepth === 0) this.flushBatch();
+  }
+
+  flushBatch() {
+    if (!this._batchLines.length || !this._batchFile) {
+      this._batchLines.length = 0;
+      this._batchFile = null;
+      return;
+    }
+    const part = this.partPathOf(this._batchFile);
+    const chunk = this._batchLines.join("\n") + "\n";
+    this._batchLines.length = 0;
+    this._batchFile = null;
+    const wasBusy = this.busy;
+    this.busy = true;
+    try {
+      orig.appendFileSync(part, chunk);
+    } finally {
+      this.busy = wasBusy;
+    }
+  }
+
   /** @param {object} rec */
   emit(rec) {
     const line = JSON.stringify(rec);
     if (this.mode === "main") {
-      if (!this.mainRecords.has(line)) this.mainRecords.set(line, rec);
+      if (!this.mainRecords.has(line)) {
+        this.mainRecords.set(line, rec);
+        if (/** @type {any} */ (rec).kind === "env") this.mainEnvSeen.add(/** @type {any} */ (rec).key);
+      }
       return;
     }
     const file = this.currentFile();
@@ -147,7 +213,14 @@ class Collector {
       const lines = this.pending;
       this.pending = [];
       this.pendingSet.clear();
-      for (const l of lines) this.writeLine(file, l);
+      this.beginBatch();
+      try {
+        for (const l of lines) this.writeLine(file, l);
+        this.writeLine(file, line);
+      } finally {
+        this.endBatch();
+      }
+      return;
     }
     this.writeLine(file, line);
   }
@@ -161,10 +234,13 @@ class Collector {
     }
     if (set.has(line)) return;
     set.add(line);
-    const part = path.join(
-      this.partsDir,
-      `${sha256(file)}.${process.pid}-${workerThreads.threadId}.jsonl`,
-    );
+    if (this._batchDepth > 0) {
+      if (this._batchFile && this._batchFile !== file) this.flushBatch();
+      this._batchFile = file;
+      this._batchLines.push(line);
+      return;
+    }
+    const part = this.partPathOf(file);
     const wasBusy = this.busy;
     this.busy = true;
     try {
@@ -172,6 +248,157 @@ class Collector {
     } finally {
       this.busy = wasBusy;
     }
+  }
+
+  /**
+   * Called by `src/worker/setup.js` once Vitest's worker state exists for a test file.
+   */
+  async onSetup() {
+    this.userLoaded = true;
+    const st = /** @type {any} */ (globalThis).__vitest_worker__;
+    this.beginBatch();
+    try {
+      this.emit({
+        kind: "vci-worker",
+        preload: this.preload,
+        hooks: this.hooks,
+        isolate: st && st.config ? st.config.isolate !== false : null,
+        pool: st && st.ctx ? st.ctx.pool ?? null : null,
+      });
+      if (st && st.config && st.config.isolate === false) {
+        this.emit({ kind: "taint", reason: "isolate:false" });
+      }
+      this.attachRunner();
+      this.attachRpc();
+    } finally {
+      this.endBatch();
+    }
+
+    // Final snapshot of the runner's modules after all tests of the file (best effort).
+    try {
+      let entryUrl = this.cfg.vitestEntryUrl || null;
+      if (!entryUrl) {
+        const root = (st && st.config && st.config.root) || process.cwd();
+        const wasBusy = this.busy;
+        this.busy = true;
+        try {
+          const req = module.createRequire(path.join(root, "package.json"));
+          const pkgJsonPath = req.resolve("vitest/package.json");
+          const pkg = JSON.parse(orig.readFileSync(pkgJsonPath, "utf8"));
+          const dot = pkg.exports && pkg.exports["."];
+          const entry =
+            (dot && dot.import && (typeof dot.import === "string" ? dot.import : dot.import.default)) ||
+            pkg.module ||
+            "./dist/index.js";
+          entryUrl = pathToFileURL(path.join(path.dirname(pkgJsonPath), entry)).href;
+        } finally {
+          this.busy = wasBusy;
+        }
+      }
+      const vitest = await import(entryUrl);
+      if (typeof vitest.afterAll === "function") {
+        vitest.afterAll(() => {
+          this.snapshotRunner();
+        });
+      }
+    } catch {
+      // The live ensureModule hook already covers the runner; nothing else to do.
+    }
+  }
+
+  /**
+   * Capture V8 CallSites, trying a fast 64-frame limit first and falling back to STACK_LIMIT.
+   * @returns {any[] | null}
+   */
+  captureSites() {
+    const E = /** @type {any} */ (Error);
+    const prevLimit = E.stackTraceLimit;
+    const prevPrep = E.prepareStackTrace;
+    try {
+      E.prepareStackTrace = returnSites;
+      E.stackTraceLimit = STACK_FAST_LIMIT;
+      let holder = /** @type {any} */ ({});
+      E.captureStackTrace(holder);
+      let sites = holder.stack;
+      if (Array.isArray(sites) && sites.length >= STACK_FAST_LIMIT) {
+        E.stackTraceLimit = STACK_LIMIT;
+        holder = /** @type {any} */ ({});
+        E.captureStackTrace(holder);
+        sites = holder.stack;
+      }
+      return Array.isArray(sites) ? sites : null;
+    } catch {
+      return null;
+    } finally {
+      E.stackTraceLimit = prevLimit;
+      E.prepareStackTrace = prevPrep;
+    }
+  }
+
+  /**
+   * Classify a raw CallSite filename (memoized per collector instance).
+   * @param {string} raw
+   * @returns {number}
+   */
+  classifyFrame(raw) {
+    let cls = this._frameCache.get(raw);
+    if (cls !== undefined) return cls;
+    if (raw.startsWith("node:")) {
+      if (raw.startsWith("node:internal/fs/cp/")) cls = FRAME_NODE_CP;
+      else if (raw.startsWith("node:internal/modules/")) cls = FRAME_NODE_LOADER;
+      else cls = FRAME_NODE;
+    } else {
+      let f = raw;
+      if (f.startsWith("file://")) f = cachedFileURLToPath(f) || f;
+      f = toSlash(f);
+      if (isUnder(f, PACKAGE_DIRS)) cls = FRAME_OWN;
+      else if (this.isInternalFrame(f)) cls = FRAME_INTERNAL;
+      else cls = FRAME_USER;
+    }
+    if (this._frameCache.size < 4096) this._frameCache.set(raw, cls);
+    return cls;
+  }
+
+  /**
+   * Fast stack check when only `syncUser || asyncUser` (plus optional `loader`/`cp` guards) matters.
+   * Skips `getFunctionName`/`getMethodName`/`isAsync` and exits on the first user frame.
+   * @param {boolean} rejectLoader return false if the nearest non-own frame is Node's module loader
+   * @param {boolean} rejectCp return false if any frame above user code is Node's `fs.cp`
+   * @returns {boolean}
+   */
+  hasUserFrame(rejectLoader, rejectCp) {
+    const sites = this.captureSites();
+    if (!sites) return true;
+    let nearest = true;
+    for (let i = 0; i < sites.length; i++) {
+      const cs = sites[i];
+      let f;
+      try {
+        f = cs.getFileName() || cs.getScriptNameOrSourceURL?.();
+      } catch {
+        f = undefined;
+      }
+      if (!f) continue;
+      const cls = this.classifyFrame(f);
+      if (cls === FRAME_OWN) continue;
+      if (cls === FRAME_NODE_CP) {
+        if (rejectCp) return false;
+        nearest = false;
+        continue;
+      }
+      if (cls === FRAME_NODE_LOADER) {
+        if (nearest && rejectLoader) return false;
+        nearest = false;
+        continue;
+      }
+      if (cls === FRAME_NODE) {
+        nearest = false;
+        continue;
+      }
+      nearest = false;
+      if (cls === FRAME_USER) return true;
+    }
+    return sites.length >= STACK_LIMIT;
   }
 
   /**
@@ -186,22 +413,9 @@ class Collector {
    * @returns {{syncUser: boolean, asyncUser: boolean, internal: boolean, snapshot: boolean, cp: boolean, loader: boolean}}
    */
   stack() {
-    const E = /** @type {any} */ (Error);
-    const prevLimit = E.stackTraceLimit;
-    const prevPrep = E.prepareStackTrace;
-    /** @type {any[]} */
-    let sites = [];
-    try {
-      E.stackTraceLimit = STACK_LIMIT;
-      E.prepareStackTrace = (/** @type {any} */ _e, /** @type {any[]} */ s) => s;
-      const holder = /** @type {any} */ ({});
-      E.captureStackTrace(holder);
-      sites = holder.stack;
-    } catch {
-      sites = [];
-    } finally {
-      E.stackTraceLimit = prevLimit;
-      E.prepareStackTrace = prevPrep;
+    const sites = this.captureSites();
+    if (!sites) {
+      return { syncUser: true, asyncUser: false, internal: false, snapshot: false, cp: false, loader: false };
     }
     let syncUser = false;
     let asyncUser = false;
@@ -209,37 +423,43 @@ class Collector {
     let snapshot = false;
     let cp = false;
     let loader = false;
-    if (!Array.isArray(sites)) {
-      return { syncUser: true, asyncUser: false, internal: false, snapshot: false, cp: false, loader: false };
-    }
+    const checkSnapshot = this.mode === "worker";
     let nearest = true;
-    for (const cs of sites) {
+    for (let i = 0; i < sites.length; i++) {
+      const cs = sites[i];
       let f;
       try {
         f = cs.getFileName() || cs.getScriptNameOrSourceURL?.();
-        const fn = cs.getFunctionName?.() || cs.getMethodName?.();
-        if (fn === "readSnapshotFile") snapshot = true;
       } catch {
         f = undefined;
       }
       if (!f) continue;
-      if (f.startsWith("node:")) {
-        if (f.startsWith("node:internal/fs/cp/")) cp = true;
-        if (nearest && f.startsWith("node:internal/modules/")) loader = true;
+      const cls = this.classifyFrame(f);
+      if (cls === FRAME_OWN) continue;
+      if (cls === FRAME_NODE_CP) {
+        cp = true;
         nearest = false;
         continue;
       }
-      if (f.startsWith("file://")) {
+      if (cls === FRAME_NODE_LOADER) {
+        if (nearest) loader = true;
+        nearest = false;
+        continue;
+      }
+      if (cls === FRAME_NODE) {
+        nearest = false;
+        continue;
+      }
+      nearest = false;
+      if (checkSnapshot && !snapshot) {
         try {
-          f = fileURLToPath(f);
+          const fn = cs.getFunctionName?.() || cs.getMethodName?.();
+          if (fn === "readSnapshotFile") snapshot = true;
         } catch {
-          // keep the URL string
+          // ignore
         }
       }
-      f = toSlash(f);
-      if (isUnder(f, PACKAGE_DIRS)) continue; // our own frames
-      nearest = false;
-      if (this.isInternalFrame(f)) {
+      if (cls === FRAME_INTERNAL) {
         internal = true;
         continue;
       }
@@ -297,18 +517,28 @@ class Collector {
    * @param {FsKind} [kind]
    */
   shouldRecordFs(abs, kind) {
+    if (this.mode === "main") {
+      if (!this.userLoaded) return false;
+      if (this.isSelfProduced(abs)) return false;
+      if (kind !== "readdir" && this.isSelfDirAncestor(abs)) return false;
+      if (isOwnPath(abs)) return false;
+      return this.hasUserFrame(true, true);
+    }
     if (this.isSelfProduced(abs)) return false;
     // node-test: Node's loader reading vci's own preloads.
     if (this.mode === "node-test" && isOwnPath(abs)) return false;
     if (kind !== "readdir" && this.isSelfDirAncestor(abs)) return false;
+    if (!this.userLoaded) {
+      if (this.currentFile()) {
+        this.userLoaded = true;
+      } else {
+        const sp = toSlash(abs);
+        if (isInNodeModules(sp) || isUnder(sp, this.ignoreDirs)) return false;
+      }
+    }
     const s = this.stack();
     // Node's fs.cp stats and reads while copying; the patched cp records the source tree.
     if (s.cp) return false;
-    if (this.mode === "main") {
-      if (s.loader) return false;
-      if (isOwnPath(abs)) return false;
-      return s.syncUser || s.asyncUser;
-    }
     if (s.snapshot) return true;
     if (s.syncUser) return true;
     const sp = toSlash(abs);
@@ -485,11 +715,16 @@ class Collector {
   /** @param {string} reason */
   taint(reason) {
     if (this.busy) return;
+    if (this.mode === "main" && !this.userLoaded) return;
     this.busy = true;
     try {
-      const s = this.stack();
-      const user = s.syncUser || s.asyncUser;
-      if (user || (this.mode !== "main" && !s.internal)) this.emit({ kind: "taint", reason });
+      if (this.mode === "main") {
+        if (this.hasUserFrame(false, false)) this.emit({ kind: "taint", reason });
+      } else {
+        const s = this.stack();
+        const user = s.syncUser || s.asyncUser;
+        if (user || !s.internal) this.emit({ kind: "taint", reason });
+      }
     } finally {
       this.busy = false;
     }
@@ -498,12 +733,24 @@ class Collector {
   /** @param {string} key */
   onEnv(key) {
     if (this.busy || OWN_ENV_KEYS.has(key)) return;
+    if (!this.userLoaded) {
+      if (this.mode === "main") return;
+      if (!this.currentFile()) return;
+      this.userLoaded = true;
+    }
+    if (this.mode === "main") {
+      if (this.mainEnvSeen.has(key)) return;
+    } else {
+      const file = this.currentFile();
+      if (file) {
+        const set = this.seen.get(file);
+        if (set && set.has(JSON.stringify({ kind: "env", key }))) return;
+      }
+    }
     this.busy = true;
     try {
-      const s = this.stack();
       // Main process: Node's module loader reads its own settings while loading user code.
-      if (this.mode === "main" && s.loader) return;
-      if (s.syncUser || s.asyncUser) this.emit({ kind: "env", key });
+      if (this.hasUserFrame(this.mode === "main", false)) this.emit({ kind: "env", key });
     } finally {
       this.busy = false;
     }
@@ -511,10 +758,14 @@ class Collector {
 
   onEnvEnumerate() {
     if (this.busy) return;
+    if (!this.userLoaded) {
+      if (this.mode === "main") return;
+      if (!this.currentFile()) return;
+      this.userLoaded = true;
+    }
     this.busy = true;
     try {
-      const s = this.stack();
-      if (s.syncUser || s.asyncUser) this.emit({ kind: "taint", reason: "process.env.enumerate" });
+      if (this.hasUserFrame(false, false)) this.emit({ kind: "taint", reason: "process.env.enumerate" });
     } finally {
       this.busy = false;
     }
@@ -528,6 +779,7 @@ class Collector {
    */
   pre(kind, arg, flags) {
     if (this.busy) return null;
+    if (this.mode === "main" && !this.userLoaded) return null;
     if (kind === "readdir" && flags && typeof flags === "object" && flags.recursive) {
       this.taint("fs.readdir.recursive");
       return null;
@@ -627,6 +879,7 @@ class Collector {
   recordTree(root) {
     const wasBusy = this.busy;
     this.busy = true;
+    this.beginBatch();
     try {
       /** @type {string[]} */
       const stack = [root];
@@ -654,6 +907,7 @@ class Collector {
     } catch (e) {
       this.emit({ kind: "taint", reason: `fs.cp:unreadable-source:${String(/** @type {any} */ (e)?.code || e)}` });
     } finally {
+      this.endBatch();
       this.busy = wasBusy;
     }
   }
@@ -666,6 +920,7 @@ class Collector {
    */
   onCopySource(src, how) {
     if (this.busy) return;
+    if (this.mode === "main" && !this.userLoaded) return;
     const abs = argPath(src);
     if (!abs) return;
     this.busy = true;
@@ -691,6 +946,7 @@ class Collector {
   recordCandidates(base) {
     const wasBusy = this.busy;
     this.busy = true;
+    this.beginBatch();
     try {
       for (const cand of resolutionCandidates(base)) {
         const sp = toSlash(cand);
@@ -699,6 +955,7 @@ class Collector {
         if (kind) this.emit({ kind, path: cand });
       }
     } finally {
+      this.endBatch();
       this.busy = wasBusy;
     }
   }
@@ -728,11 +985,9 @@ class Collector {
     if (!parentURL) return false;
     let p = parentURL;
     if (p.startsWith("file://")) {
-      try {
-        p = fileURLToPath(p);
-      } catch {
-        return false;
-      }
+      const decoded = cachedFileURLToPath(p);
+      if (!decoded) return false;
+      p = decoded;
     }
     p = toSlash(p);
     return isOwnPath(p) || isInternalPath(p);
@@ -742,25 +997,23 @@ class Collector {
   onResolved(url, parentURL, spec) {
     if (this.busy || !url || !url.startsWith("file:")) return;
     if (this.parentIsInternal(parentURL)) return;
+    let p = cachedFileURLToPath(url);
+    if (!p) return;
+    p = this.unlinked(p);
+    const sp = toSlash(p);
+    if (!this.userLoaded && !isOwnPath(sp) && !isInternalPath(sp)) this.userLoaded = true;
     if (typeof spec === "string" && parentURL && parentURL.startsWith("file:") && !isInNodeModules(toSlash(parentURL))) {
       let base = null;
       try {
         if (spec.startsWith("./") || spec.startsWith("../")) base = path.resolve(parentDir(parentURL), spec);
-        else if (spec.startsWith("file:")) base = fileURLToPath(spec);
+        else if (spec.startsWith("file:")) base = cachedFileURLToPath(spec);
         else if (path.isAbsolute(spec)) base = spec;
       } catch {
         base = null;
       }
       if (base) this.recordCandidates(base);
     }
-    let p;
-    try {
-      p = this.unlinked(fileURLToPath(url));
-    } catch {
-      return;
-    }
     if (this.isSelfProduced(p)) return;
-    const sp = toSlash(p);
     if (isOwnPath(sp) || isInternalPath(sp)) return;
     this.busy = true;
     try {
@@ -795,7 +1048,7 @@ class Collector {
     if (this.parentIsInternal(parentURL)) return;
     let base = null;
     try {
-      if (spec.startsWith("file:")) base = fileURLToPath(spec);
+      if (spec.startsWith("file:")) base = cachedFileURLToPath(spec);
       else if (path.isAbsolute(spec)) base = spec;
       else if (spec.startsWith("./") || spec.startsWith("../") || spec === "." || spec === "..") {
         base = path.resolve(parentURL && parentURL.startsWith("file:") ? parentDir(parentURL) : process.cwd(), spec);
@@ -805,6 +1058,7 @@ class Collector {
     }
     if (!base) return; // bare specifiers: covered by the lockfile / package.json global inputs
     this.busy = true;
+    this.beginBatch();
     try {
       // A candidate that exists although this resolution failed (a hook retrying with a suffix,
       // Node not trying extensions) is recorded as a read, not a probe. One inside an installed
@@ -818,6 +1072,7 @@ class Collector {
         if (kind) this.recordPath(kind, c);
       }
     } finally {
+      this.endBatch();
       this.busy = false;
     }
   }
@@ -907,7 +1162,7 @@ class Collector {
    */
   onRunnerMiss(id, importer, root) {
     if (typeof id !== "string") return;
-    let spec = id.replace(/[?#].*$/, "");
+    let spec = stripQuery(id);
     /** @type {string[]} */
     const bases = [];
     if (spec.startsWith("/@fs/")) spec = spec.slice(4);
@@ -924,6 +1179,7 @@ class Collector {
     }
     const wasBusy = this.busy;
     this.busy = true;
+    this.beginBatch();
     try {
       for (const b of bases) {
         const sp = toSlash(b);
@@ -931,6 +1187,7 @@ class Collector {
         for (const c of resolutionCandidates(b)) this.emit({ kind: "probe", path: c });
       }
     } finally {
+      this.endBatch();
       this.busy = wasBusy;
     }
   }
@@ -939,8 +1196,13 @@ class Collector {
     const st = /** @type {any} */ (globalThis).__vitest_worker__;
     const em = st && st.evaluatedModules;
     if (!em || !em.idToModuleMap) return;
-    for (const [id, node] of em.idToModuleMap) {
-      if (node && (node.evaluated || node.promise || node.exports)) this.onRunnerModule(node.file || id);
+    this.beginBatch();
+    try {
+      for (const [id, node] of em.idToModuleMap) {
+        if (node && (node.evaluated || node.promise || node.exports)) this.onRunnerModule(node.file || id);
+      }
+    } finally {
+      this.endBatch();
     }
   }
 }
@@ -952,7 +1214,7 @@ class Collector {
  * @param {string} parentURL a file: URL
  */
 function parentDir(parentURL) {
-  const p = fileURLToPath(parentURL);
+  const p = cachedFileURLToPath(parentURL) || fileURLToPath(parentURL);
   return parentURL.endsWith("/") ? p : path.dirname(p);
 }
 
@@ -1409,11 +1671,14 @@ function patchNativeReaders(c) {
       },
     );
   }
-  // node:sqlite is patched when it is first loaded (loading it early would print its
-  // experimental warning on older Node versions): see registerResolveHooks and getBuiltinModule.
+  // node:sqlite and taint builtins are patched lazily on first load (see registerResolveHooks,
+  // registerMainHooks, and getBuiltinModule).
   patch(process, "getBuiltinModule", (o) =>
     function (/** @type {any[]} */ ...args) {
-      if (typeof args[0] === "string" && /^(node:)?sqlite$/.test(args[0])) patchSqlite(c);
+      if (typeof args[0] === "string") {
+        if (args[0] === "node:sqlite" || args[0] === "sqlite") patchSqlite(c);
+        else maybePatchTaint(c, args[0]);
+      }
       return Reflect.apply(o, this, args);
     },
   );
@@ -1573,36 +1838,220 @@ function taintOn(c, obj, name, reason) {
   });
 }
 
+const DNS_FNS = [
+  "lookup", "lookupService", "resolve", "resolve4", "resolve6", "resolveAny", "resolveCname",
+  "resolveMx", "resolveNs", "resolveTxt", "resolveSrv", "resolvePtr", "resolveNaptr", "resolveSoa", "reverse",
+];
+
+/**
+ * Transitive closure of taint-tracked Node builtins so loading e.g. `node:https` also patches
+ * `http`, `tls`, and `net` even though Node loads them internally without hitting user hooks.
+ */
+const TAINT_DEPS = /** @type {Record<string, string[]>} */ ({
+  child_process: ["child_process"],
+  net: ["net"],
+  dgram: ["dgram"],
+  dns: ["dns"],
+  "dns/promises": ["dns"],
+  tls: ["tls", "net"],
+  http: ["http", "net"],
+  https: ["https", "http", "tls", "net"],
+  http2: ["http2", "http", "https", "tls", "net"],
+});
+
+const ALL_TAINT_BUILTINS = ["child_process", "net", "dgram", "dns", "tls", "http", "https", "http2"];
+
 /** @param {Collector} c */
-function patchTaints(c) {
-  for (const n of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
-    taintOn(c, childProcess, n, `child_process.${n}`);
-  }
-  for (const n of ["connect", "createConnection", "createServer"]) taintOn(c, net, n, `net.${n}`);
-  // `new net.Socket().connect()` (and net.Stream, its alias; database drivers do this) never
-  // goes through net.connect.
-  for (const n of ["connect"]) taintOn(c, net.Socket && net.Socket.prototype, n, `net.Socket.${n}`);
-  for (const n of ["bind", "send", "connect"]) taintOn(c, dgram.Socket && dgram.Socket.prototype, n, `dgram.Socket.${n}`);
-  for (const n of ["request", "get", "createServer"]) {
-    taintOn(c, http, n, `http.${n}`);
-    taintOn(c, https, n, `https.${n}`);
-  }
-  for (const n of ["connect", "createServer", "createSecureServer"]) taintOn(c, http2, n, `http2.${n}`);
-  for (const n of ["connect", "createServer"]) taintOn(c, tls, n, `tls.${n}`);
-  taintOn(c, dgram, "createSocket", "dgram.createSocket");
-  const dnsFns = [
-    "lookup", "lookupService", "resolve", "resolve4", "resolve6", "resolveAny", "resolveCname",
-    "resolveMx", "resolveNs", "resolveTxt", "resolveSrv", "resolvePtr", "resolveNaptr", "resolveSoa", "reverse",
-  ];
-  for (const n of dnsFns) {
-    taintOn(c, dns, n, `dns.${n}`);
-    taintOn(c, dns.promises, n, `dns.promises.${n}`);
-  }
+function patchGlobalTaints(c) {
   taintOn(c, workerThreads, "Worker", "worker_threads.Worker");
   const g = /** @type {any} */ (globalThis);
-  for (const n of ["fetch", "WebSocket", "EventSource"]) {
+  // Touching `globalThis.WebSocket` triggers Node 22's V8 lazy property loader for undici
+  // (~20 ms per process). Defer patching it until undici actually initializes, while subscribing
+  // to undici's diagnostics channels so even the very first `new WebSocket(...)` taints.
+  for (const n of ["fetch", "EventSource"]) {
     if (typeof g[n] === "function") taintOn(c, g, n, n);
   }
+  if ("WebSocket" in g) {
+    let wsPatched = false;
+    patch(dc, "channel", (o) =>
+      function (/** @type {any[]} */ ...args) {
+        if (args[0] === "undici:websocket:open" && !wsPatched) {
+          wsPatched = true;
+          queueMicrotask(() => {
+            try {
+              if (typeof g.WebSocket === "function") taintOn(c, g, "WebSocket", "WebSocket");
+            } catch {
+              // ignore
+            }
+          });
+        }
+        return Reflect.apply(o, this, args);
+      },
+    );
+    const onWs = () => c.taint("WebSocket");
+    const onReq = (/** @type {any} */ msg) => {
+      const hdrs = msg && msg.request && msg.request.headers;
+      if (Array.isArray(hdrs)) {
+        for (let i = 0; i < hdrs.length; i += 2) {
+          if (typeof hdrs[i] === "string" && hdrs[i].toLowerCase() === "sec-websocket-key") {
+            c.taint("WebSocket");
+            return;
+          }
+        }
+      }
+    };
+    try {
+      dc.subscribe("undici:websocket:open", onWs);
+      dc.subscribe("undici:websocket:socket_error", onWs);
+      dc.subscribe("undici:request:create", onReq);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Patch a single taint-tracked builtin module in place.
+ * @param {Collector} c
+ * @param {string} name bare builtin name (e.g. "http", "net", "child_process")
+ * @param {Function} getBuiltin unpatched `process.getBuiltinModule`
+ */
+function patchOneTaintBuiltin(c, name, getBuiltin) {
+  const mod = getBuiltin(`node:${name}`);
+  if (!mod) return;
+  if (name === "child_process") {
+    for (const n of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
+      taintOn(c, mod, n, `child_process.${n}`);
+    }
+  } else if (name === "net") {
+    for (const n of ["connect", "createConnection", "createServer"]) taintOn(c, mod, n, `net.${n}`);
+    // `new net.Socket().connect()` (and net.Stream, its alias; database drivers do this) never
+    // goes through net.connect.
+    for (const n of ["connect"]) taintOn(c, mod.Socket && mod.Socket.prototype, n, `net.Socket.${n}`);
+  } else if (name === "dgram") {
+    taintOn(c, mod, "createSocket", "dgram.createSocket");
+    for (const n of ["bind", "send", "connect"]) taintOn(c, mod.Socket && mod.Socket.prototype, n, `dgram.Socket.${n}`);
+  } else if (name === "http" || name === "https") {
+    for (const n of ["request", "get", "createServer"]) taintOn(c, mod, n, `${name}.${n}`);
+  } else if (name === "http2") {
+    for (const n of ["connect", "createServer", "createSecureServer"]) taintOn(c, mod, n, `http2.${n}`);
+  } else if (name === "tls") {
+    for (const n of ["connect", "createServer"]) taintOn(c, mod, n, `tls.${n}`);
+  } else if (name === "dns") {
+    const dnsPromises = getBuiltin("node:dns/promises");
+    for (const n of DNS_FNS) {
+      taintOn(c, mod, n, `dns.${n}`);
+      taintOn(c, mod.promises, n, `dns.promises.${n}`);
+      if (dnsPromises && dnsPromises !== mod.promises) taintOn(c, dnsPromises, n, `dns.promises.${n}`);
+    }
+  }
+}
+
+/**
+ * Patch a taint builtin (and its transitive builtin deps) if not already patched.
+ * @param {Collector} c
+ * @param {string} key key in TAINT_DEPS
+ */
+function patchTaintGroup(c, key) {
+  const deps = TAINT_DEPS[key];
+  if (!deps) return;
+  let need = false;
+  for (let i = 0; i < deps.length; i++) {
+    if (!c.patchedTaints.has(deps[i])) {
+      need = true;
+      break;
+    }
+  }
+  if (!need) return;
+  const getBuiltinFn = /** @type {any} */ (process).getBuiltinModule;
+  const getBuiltin = getBuiltinFn && (getBuiltinFn.__vciOrig || getBuiltinFn);
+  const loadBuiltin = typeof getBuiltin === "function" ? getBuiltin : createRequire(import.meta.url);
+  const wasBusy = c.busy;
+  c.busy = true;
+  try {
+    for (let i = 0; i < deps.length; i++) {
+      const name = deps[i];
+      if (c.patchedTaints.has(name)) continue;
+      c.patchedTaints.add(name);
+      patchOneTaintBuiltin(c, name, loadBuiltin);
+    }
+    module.syncBuiltinESMExports();
+  } finally {
+    c.busy = wasBusy;
+  }
+}
+
+/**
+ * If `spec` names a taint-tracked Node builtin, patch it lazily before returning to caller.
+ * @param {Collector} c
+ * @param {string} spec
+ */
+function maybePatchTaint(c, spec) {
+  if (typeof spec !== "string" || !spec) return;
+  const bare = spec.startsWith("node:") ? spec.slice(5) : spec;
+  if (Object.prototype.hasOwnProperty.call(TAINT_DEPS, bare)) patchTaintGroup(c, bare);
+}
+
+/**
+ * Eagerly patch every taint-tracked builtin (fallback when resolve hooks are unavailable or
+ * when another preload / late setup may already have imported them).
+ * @param {Collector} c
+ */
+function patchAllTaints(c) {
+  const g = /** @type {any} */ (globalThis);
+  if (typeof g.WebSocket === "function") taintOn(c, g, "WebSocket", "WebSocket");
+  const getBuiltinFn = /** @type {any} */ (process).getBuiltinModule;
+  const getBuiltin = getBuiltinFn && (getBuiltinFn.__vciOrig || getBuiltinFn);
+  const loadBuiltin = typeof getBuiltin === "function" ? getBuiltin : createRequire(import.meta.url);
+  let any = false;
+  for (const name of ALL_TAINT_BUILTINS) {
+    if (c.patchedTaints.has(name)) continue;
+    c.patchedTaints.add(name);
+    patchOneTaintBuiltin(c, name, loadBuiltin);
+    any = true;
+  }
+  if (any) module.syncBuiltinESMExports();
+}
+
+/**
+ * Whether `process.execArgv` or `NODE_OPTIONS` contains any preload or eval flag other than vci's
+ * own `--import` preload. When true, user code may already be loaded before our preload runs.
+ */
+function hasOtherPreload() {
+  if (nodeOptionsProblems(process.env.NODE_OPTIONS).length > 0) return true;
+  const argv = process.execArgv || [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (
+      a === "--import" ||
+      a.startsWith("--import=") ||
+      a === "--require" ||
+      a.startsWith("--require=") ||
+      a === "-r"
+    ) {
+      const eq = a.indexOf("=");
+      const val = eq >= 0 ? a.slice(eq + 1) : argv[++i];
+      if (!val) return true;
+      const p = val.startsWith("file://") ? cachedFileURLToPath(val) : path.resolve(val);
+      if (!p || !isUnder(toSlash(p), PACKAGE_DIRS)) return true;
+      continue;
+    }
+    if (
+      a === "--loader" ||
+      a.startsWith("--loader=") ||
+      a === "--experimental-loader" ||
+      a.startsWith("--experimental-loader=") ||
+      a === "-e" ||
+      a === "--eval" ||
+      a.startsWith("--eval=") ||
+      a === "-p" ||
+      a === "--print" ||
+      a.startsWith("--print=")
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** @param {Collector} c */
@@ -1672,6 +2121,7 @@ function registerResolveHooks(c, opts = {}) {
       ...extra,
       resolve(/** @type {string} */ spec, /** @type {any} */ ctx, /** @type {Function} */ next) {
         if (spec === "node:sqlite" || spec === "sqlite") patchSqlite(c);
+        else maybePatchTaint(c, spec);
         let r;
         try {
           r = next(spec, ctx);
@@ -1687,6 +2137,38 @@ function registerResolveHooks(c, opts = {}) {
           c.onResolved(r && r.url, ctx && ctx.parentURL, spec);
         } catch {
           // ignore
+        }
+        return r;
+      },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Lightweight resolve hook for Vitest's main process: lazily patches taint builtins on first load
+ * and flips `c.userLoaded = true` as soon as any config bundle or non-node_modules module resolves.
+ * @param {Collector} c
+ */
+function registerMainHooks(c) {
+  const reg = /** @type {any} */ (module).registerHooks;
+  if (typeof reg !== "function") return false;
+  try {
+    reg({
+      resolve(/** @type {string} */ spec, /** @type {any} */ ctx, /** @type {Function} */ next) {
+        if (spec === "node:sqlite" || spec === "sqlite") patchSqlite(c);
+        else maybePatchTaint(c, spec);
+        const r = next(spec, ctx);
+        if (!c.userLoaded && r && typeof r.url === "string" && r.url.startsWith("file:")) {
+          const p = cachedFileURLToPath(r.url);
+          if (p) {
+            const sp = toSlash(p);
+            if (!isUnder(sp, PACKAGE_DIRS) && (!isInNodeModules(sp) || CONFIG_BUNDLE_RE.test(sp) || sp.includes("/.vci/"))) {
+              c.userLoaded = true;
+            }
+          }
         }
         return r;
       },
@@ -1722,10 +2204,17 @@ export function install(opts = {}) {
   g[KEY] = c;
   c.busy = true;
   try {
+    const otherPreload = hasOtherPreload();
     patchFs(c);
     patchNativeReaders(c);
-    patchTaints(c);
+    patchGlobalTaints(c);
     c.hooks = registerResolveHooks(c);
+    if (!c.hooks || !opts.preload || otherPreload) {
+      patchAllTaints(c);
+      c.userLoaded = true;
+    } else {
+      c.userLoaded = false;
+    }
     module.syncBuiltinESMExports();
     proxyEnv(c);
   } finally {
@@ -1751,9 +2240,17 @@ export function installMain() {
   g[MAIN_KEY] = c;
   c.busy = true;
   try {
+    const otherPreload = hasOtherPreload();
     patchFs(c);
     patchNativeReaders(c);
-    patchTaints(c);
+    patchGlobalTaints(c);
+    c.hooks = registerMainHooks(c);
+    if (!c.hooks || otherPreload) {
+      patchAllTaints(c);
+      c.userLoaded = true;
+    } else {
+      c.userLoaded = false;
+    }
     module.syncBuiltinESMExports();
     proxyEnv(c);
   } finally {
@@ -1916,9 +2413,10 @@ export function installNodeTest() {
     patchFs(c);
     patchWrites(c);
     patchNativeReaders(c);
-    patchTaints(c);
+    patchGlobalTaints(c);
     patchNodeTest(c);
     c.hooks = registerResolveHooks(c);
+    if (!c.hooks) patchAllTaints(c);
     module.syncBuiltinESMExports();
     proxyEnv(c);
   } finally {
@@ -1989,9 +2487,10 @@ export function installNodeTestParent() {
   try {
     patchFs(c);
     patchNativeReaders(c);
-    patchTaints(c);
+    patchGlobalTaints(c);
     // Every module the user's preloads load here (a computed `require(path.join(...))` too).
     c.hooks = registerResolveHooks(c, { load: true });
+    if (!c.hooks) patchAllTaints(c);
     module.syncBuiltinESMExports();
     proxyEnv(c);
   } finally {
