@@ -1147,30 +1147,13 @@ jobs:
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the libSQL store CLI test compile
-        run: |
-          scripts/ci-bg.sh wait store-cli-compile
-          scripts/ci-ws-cache.sh save-manifest
+        run: scripts/ci-bg.sh wait store-cli-compile
       - name: Warm the Go build cache
         run: scripts/ci-warm-gocache.sh
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
       - name: libSQL store end to end
         run: cargo test --locked -p vci-cli --test store_backends -- libsql
-      - uses: actions/cache/save@v4
-        if: success() && steps.ws-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        with:
-          path: |
-            target/debug/vci
-            target/debug/vci.d
-            target/debug/build/vci-*
-            target/debug/deps/vci-*
-            target/debug/deps/vci_*
-            target/debug/deps/libvci_*
-            target/debug/deps/store_backends-*
-            target/debug/.fingerprint/vci-*
-            target/debug/.vci-ci-src-manifest.tsv
-          key: ${{ steps.ws-key.outputs.key }}
 
   # The credential and store-selection halves of the command-line store tests,
   # on their own job beside store-cli. These tests start a sqld that checks
