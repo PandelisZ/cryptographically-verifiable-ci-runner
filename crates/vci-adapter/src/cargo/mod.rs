@@ -952,31 +952,23 @@ fn rustc_id(vv: &str) -> Option<String> {
     ))
 }
 
-/// The rustc cargo used for builds in `target_dir`, from the `rustc -vV`
-/// output it caches in `.rustc_info.json` (rewritten whenever the rustc
-/// binary changes). `None` when the cache is absent or unreadable
-/// (`CARGO_CACHE_RUSTC_INFO=0`).
-fn rustc_used(target_dir: &Utf8Path) -> Option<String> {
-    let text = std::fs::read_to_string(target_dir.join(".rustc_info.json")).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    v.get("outputs")?
-        .as_object()?
+/// Parse `.rustc_info.json` once and extract both `(rustc_used, rustc_sysroot)`.
+fn rustc_info(target_dir: &Utf8Path) -> (Option<String>, Option<Utf8PathBuf>) {
+    let Ok(text) = std::fs::read_to_string(target_dir.join(".rustc_info.json")) else {
+        return (None, None);
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return (None, None);
+    };
+    let Some(outputs) = v.get("outputs").and_then(Value::as_object) else {
+        return (None, None);
+    };
+    let used = outputs
         .values()
         .filter_map(|o| o.get("stdout")?.as_str())
         .find(|out| out.contains("\nrelease: "))
-        .and_then(rustc_id)
-}
-
-/// The sysroot of the rustc cargo used for builds in `target_dir`, from the
-/// `--print=sysroot` output it caches in `.rustc_info.json`: the one
-/// absolute line naming a directory with a `lib/rustlib`. `None` when the
-/// cache is absent or unreadable, or names several.
-fn rustc_sysroot(target_dir: &Utf8Path) -> Option<Utf8PathBuf> {
-    let text = std::fs::read_to_string(target_dir.join(".rustc_info.json")).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    let found: BTreeSet<Utf8PathBuf> = v
-        .get("outputs")?
-        .as_object()?
+        .and_then(rustc_id);
+    let found: BTreeSet<Utf8PathBuf> = outputs
         .values()
         .filter_map(|o| o.get("stdout")?.as_str())
         .flat_map(str::lines)
@@ -985,10 +977,28 @@ fn rustc_sysroot(target_dir: &Utf8Path) -> Option<Utf8PathBuf> {
         .map(canonical)
         .collect();
     let mut it = found.into_iter();
-    match (it.next(), it.next()) {
+    let sysroot = match (it.next(), it.next()) {
         (Some(s), None) => Some(s),
         _ => None,
-    }
+    };
+    (used, sysroot)
+}
+
+/// The rustc cargo used for builds in `target_dir`, from the `rustc -vV`
+/// output it caches in `.rustc_info.json` (rewritten whenever the rustc
+/// binary changes). `None` when the cache is absent or unreadable
+/// (`CARGO_CACHE_RUSTC_INFO=0`).
+#[cfg(test)]
+fn rustc_used(target_dir: &Utf8Path) -> Option<String> {
+    rustc_info(target_dir).0
+}
+
+/// The sysroot of the rustc cargo used for builds in `target_dir`, from the
+/// `--print=sysroot` output it caches in `.rustc_info.json`: the one
+/// absolute line naming a directory with a `lib/rustlib`. `None` when the
+/// cache is absent or unreadable, or names several.
+fn rustc_sysroot(target_dir: &Utf8Path) -> Option<Utf8PathBuf> {
+    rustc_info(target_dir).1
 }
 
 fn canonical(p: &Utf8Path) -> Utf8PathBuf {
@@ -2266,7 +2276,7 @@ impl<K: Eq + Hash, V: Clone> Memo<K, V> {
 struct Caches {
     canonical: Memo<Utf8PathBuf, Utf8PathBuf>,
     walks: Memo<Utf8PathBuf, Arc<Walked>>,
-    dir_digests: Memo<Utf8PathBuf, Option<String>>,
+    dir_digests: Memo<Utf8PathBuf, Option<receipt::DirDigest>>,
     dep_info: Memo<Utf8PathBuf, Arc<Result<depinfo::DepInfo, String>>>,
     sources: Memo<(Utf8PathBuf, scan::Roles, Utf8PathBuf), Arc<SourceScan>>,
     manifests: Memo<Utf8PathBuf, Arc<Result<scan::Findings, String>>>,
@@ -2333,12 +2343,18 @@ impl RunCtx {
         })
     }
 
-    /// Cryptographic directory-tree digest of `dir` (memoized across receipts
-    /// in the same run).
-    fn dir_digest(&self, dir: &Utf8Path) -> Option<String> {
+    /// Cryptographic directory-tree content + stat digests of `dir` (memoized
+    /// across receipts in the same run).
+    fn dir_digest_full(&self, dir: &Utf8Path) -> Option<receipt::DirDigest> {
         self.caches.dir_digests.get(dir, || {
-            receipt::dir_tree_digest(dir, &self.repo_root, &self.excluded)
+            receipt::dir_tree_digest_with_stat(dir, &self.repo_root, &self.excluded)
         })
+    }
+
+    /// Cryptographic directory-tree content digest of `dir` (memoized across
+    /// receipts in the same run).
+    fn dir_digest(&self, dir: &Utf8Path) -> Option<String> {
+        self.dir_digest_full(dir).map(|d| d.content)
     }
 
     /// The dep-info file `d`, parsed once.
@@ -3226,22 +3242,19 @@ impl Adapter for CargoAdapter {
         let pkgs = lane::clean_packages_for_units(files, &self.project_dir, &ctx);
         let mut pre_warmed = None;
         let mut verified_pkgs = BTreeSet::new();
+        let mut dirty_to_clean = BTreeSet::new();
         if !ctx.target_dir.exists() && !ctx.has_build_dir {
             lock(&ctx.cleaned).extend(pkgs.iter().cloned());
         } else if let Some(plan) = receipt::plan_receipts(self, files, env, &ctx, &pkgs) {
             for key in &plan.stale_keys {
                 receipt::remove_receipt(&ctx.target_dir, key);
             }
-            if !plan.dirty_pkgs.is_empty() {
-                let block = self.clean(&plan.dirty_pkgs, env, &ctx)?;
-                let _ = std::io::stderr().write_all(&block);
-            }
             lock(&ctx.cleaned).extend(plan.verified_pkgs.iter().cloned());
             verified_pkgs = plan.verified_pkgs;
+            dirty_to_clean = plan.dirty_pkgs;
             pre_warmed = Some(plan.verified_warmed);
         } else {
-            let block = self.clean(&pkgs, env, &ctx)?;
-            let _ = std::io::stderr().write_all(&block);
+            dirty_to_clean = pkgs;
         }
         let mut fresh_records = Vec::new();
         let results = self.run_units(
@@ -3251,6 +3264,7 @@ impl Adapter for CargoAdapter {
             true,
             pre_warmed,
             &verified_pkgs,
+            &dirty_to_clean,
             Some(&mut fresh_records),
         )?;
         if !fresh_records.is_empty() {
@@ -3280,6 +3294,7 @@ impl Adapter for CargoAdapter {
                 &fresh_records,
                 &clean_pkg_dirs,
                 &failed_pkg_dirs,
+                &verified_pkgs,
             );
         }
         let exit = fold_exit(results.iter().map(|(c, _)| *c));
@@ -3311,7 +3326,7 @@ impl Adapter for CargoAdapter {
             }
         };
         let empty = BTreeSet::new();
-        let results = self.run_units(files, env, &ctx, false, None, &empty, None)?;
+        let results = self.run_units(files, env, &ctx, false, None, &empty, &empty, None)?;
         Ok(fold_exit(results.iter().map(|(c, _)| *c)))
     }
 
