@@ -283,10 +283,16 @@ jobs:
   # yet downloaded died only on the older one (fixed in 2.0.1). Self-hosted
   # runners (vex's) run the stock one.
   #
-  # The suite runs across four parallel jobs so none sits alone on the
+  # The suite runs across five parallel jobs so none sits alone on the
   # workflow critical path:
   # - store-stock-git: vci-git unit tests, doctests, and every integration
-  #   test except store_lazy and store_drop_cost (stock Ubuntu 24.04 git 2.43).
+  #   test except the rewrite and lazy suites (stock Ubuntu 24.04 git 2.43).
+  # - store-stock-git-rewrite: vci-git's history-rewrite, ref-damage, and
+  #   robustness suites (store_rewrite_killed, store_rewrite_stale_cache,
+  #   store_ref_damage, store_history_rewrite, store_robustness) on stock
+  #   Ubuntu 24.04 git 2.43, with store_rewrite_killed and
+  #   store_rewrite_stale_cache split across separate processes so their
+  #   process-wide WINDOW mutexes run side by side.
   # - store-stock-git-lazy: vci-git's store_lazy (28 tests) and
   #   store_drop_cost (1 test) on stock Ubuntu 24.04 git 2.43, running
   #   many_values_are_fetched_in_parallel, store_drop_cost, and the remaining
@@ -361,19 +367,128 @@ jobs:
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           # Run every vci-git unit test, doctest, and integration test except
-          # store_lazy and store_drop_cost (which run in store-stock-git-lazy
-          # beside this job). Discover tests/*.rs dynamically so new test files
-          # are picked up automatically.
+          # the rewrite suite (store-stock-git-rewrite) and store_lazy /
+          # store_drop_cost (store-stock-git-lazy) running beside this job.
+          # Discover tests/*.rs dynamically so new test files are picked up
+          # automatically.
           test_args=(--lib)
           for f in crates/vci-git/tests/*.rs; do
             name=$(basename "$f" .rs)
             case "$name" in
-              store_lazy|store_drop_cost) continue ;;
+              store_lazy|store_drop_cost|store_rewrite_killed|store_rewrite_stale_cache|store_ref_damage|store_history_rewrite|store_robustness) continue ;;
             esac
             test_args+=(--test "$name")
           done
           scripts/ci-cargo-test.sh --locked -p vci-git "${test_args[@]}"
           cargo test --locked --doc -p vci-git
+
+  # The history-rewrite and ref-damage suites of vci-git on stock Ubuntu 24.04
+  # git 2.43, in their own job beside store-stock-git. Both
+  # store_rewrite_killed and store_rewrite_stale_cache serialize tests behind
+  # a process-wide WINDOW mutex around set_deletion_records_keep; splitting
+  # each binary across two OS processes via complementary filters runs their
+  # halves concurrently while keeping every test isolated in its own TempDir.
+  store-stock-git-rewrite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: ubuntu:24.04
+    steps:
+      - name: Stock git and packages
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash git ca-certificates curl build-essential pkg-config libssl-dev zstd
+          git --version
+          zstd --version
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
+        with:
+          path: |
+            /github/home/.rustup
+            /github/home/.cargo/bin
+            /github/home/.cargo/registry
+            /github/home/.cargo/git
+          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
+      - name: A Rust toolchain
+        run: |
+          if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo --version
+          rustc --version
+      - uses: actions/cache/save@v4
+        if: steps.rustup-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            /github/home/.rustup
+            /github/home/.cargo/bin
+            /github/home/.cargo/registry
+            /github/home/.cargo/git
+          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          key: vci-git-rewrite-v1
+          cache-on-failure: true
+      - name: Rewrite git store tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global user.email ci@vci.invalid
+          git config --global user.name vci
+          json=$(mktemp)
+          trap 'rm -f "$json"' EXIT
+          cargo test --locked --no-run --message-format=json -p vci-git \
+            --test store_rewrite_killed \
+            --test store_rewrite_stale_cache \
+            --test store_ref_damage \
+            --test store_history_rewrite \
+            --test store_robustness >"$json"
+          bins=$(grep '"reason":"compiler-artifact"' "$json" \
+            | grep '"overflow_checks":true,"test":true' \
+            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++')
+          killed_bin=$(printf '%s\n' "$bins" | grep '/store_rewrite_killed-')
+          stale_bin=$(printf '%s\n' "$bins" | grep '/store_rewrite_stale_cache-')
+          ref_bin=$(printf '%s\n' "$bins" | grep '/store_ref_damage-')
+          hist_bin=$(printf '%s\n' "$bins" | grep '/store_history_rewrite-')
+          robust_bin=$(printf '%s\n' "$bins" | grep '/store_robustness-')
+          test -x "$killed_bin"
+          test -x "$stale_bin"
+          test -x "$ref_bin"
+          test -x "$hist_bin"
+          test -x "$robust_bin"
+          (
+            rc=0
+            "$killed_bin" killed_after || rc=1
+            "$stale_bin" restore || rc=1
+            exit "$rc"
+          ) &
+          p1=$!
+          (
+            rc=0
+            "$killed_bin" --skip killed_after || rc=1
+            "$stale_bin" --skip restore || rc=1
+            exit "$rc"
+          ) &
+          p2=$!
+          "$robust_bin" &
+          p3=$!
+          (
+            rc=0
+            "$ref_bin" || rc=1
+            "$hist_bin" || rc=1
+            exit "$rc"
+          ) &
+          p4=$!
+          fail=0
+          wait "$p1" || fail=1
+          wait "$p2" || fail=1
+          wait "$p3" || fail=1
+          wait "$p4" || fail=1
+          exit "$fail"
 
   # The heaviest git-meta integration suites (store_lazy and store_drop_cost)
   # on stock Ubuntu 24.04 git 2.43, in their own job beside store-stock-git.
@@ -508,7 +623,9 @@ jobs:
   # never invoke git, so the job uses the runner image (not the stock-git
   # container of store-stock-git). Each test thread starts its own sqld
   # 0.24.32: one shared server has one write lock, and parallel writers on
-  # it time out.
+  # it time out. Running tests/libsql.rs (mostly mock-proxy timeout/delay
+  # tests) with 8 threads alongside the other binaries keeps all 4 vCPUs
+  # busy without starving timing assertions.
   store-stock-git-libsql:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -516,15 +633,53 @@ jobs:
       VCI_TEST_LIBSQL: require
     steps:
       - uses: actions/checkout@v4
+      - name: Start installing sqld 0.24.32
+        run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
       - uses: dtolnay/rust-toolchain@stable
+      # Omit cache-workspace-crates: actions/checkout refreshes source mtimes
+      # so Cargo always recompiles the workspace crates, while caching debug
+      # test binaries bloated the archive to ~398 MB.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
+          key: store-libsql-v2
           cache-on-failure: true
-          cache-workspace-crates: true
-      - name: sqld 0.24.32
-        run: scripts/ci-install-sqld.sh
       - name: libSQL store tests
-        run: cargo test --locked -p vci-store-libsql
+        run: |
+          set -euo pipefail
+          json=$(mktemp)
+          trap 'rm -f "$json"' EXIT
+          cargo test --locked --no-run --message-format=json -p vci-store-libsql >"$json"
+          scripts/ci-bg.sh wait libsql-sqld
+          mapfile -t bins < <(
+            grep '"reason":"compiler-artifact"' "$json" \
+              | grep '"overflow_checks":true,"test":true' \
+              | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++'
+          )
+          libsql_bin=""
+          other_bins=()
+          for b in "${bins[@]}"; do
+            if [[ "$(basename "$b")" == libsql-* ]]; then
+              libsql_bin="$b"
+            else
+              other_bins+=("$b")
+            fi
+          done
+          test -x "$libsql_bin"
+          "$libsql_bin" --test-threads=8 &
+          p_libsql=$!
+          (
+            rc=0
+            for b in "${other_bins[@]}"; do
+              "$b" --test-threads=2 || rc=1
+            done
+            exit "$rc"
+          ) &
+          p_other=$!
+          fail=0
+          wait "$p_libsql" || fail=1
+          wait "$p_other" || fail=1
+          cargo test --locked --doc -p vci-store-libsql || fail=1
+          exit "$fail"
 
   # The store crates' rustdoc: vci-store is the contract a backend implements
   # (its rustdoc is authoritative), and every public item is documented.
@@ -754,10 +909,13 @@ jobs:
       - name: Start PostgreSQL and the libSQL server
         run: scripts/ci-bg.sh start store-cli-services -- scripts/ci-store-cli-services.sh
       - uses: dtolnay/rust-toolchain@stable
+      # Omit cache-workspace-crates: actions/checkout refreshes source mtimes
+      # so Cargo always recompiles the workspace crates, while caching debug
+      # test binaries bloated the archive to ~553 MB (~20 s restore).
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
+          key: store-cli-v2
           cache-on-failure: true
-          cache-workspace-crates: true
       - name: Start compiling the store CLI tests
         run: scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_select --test store_backends
       # setup-go restores the module cache and the Go build cache main
@@ -775,10 +933,70 @@ jobs:
         run: cd fixtures/go-abcd && go mod download
       - name: Store selection and the stores end to end
         run: |
+          set -euo pipefail
           for i in $(seq 30); do curl -sf "$VCI_TEST_LIBSQL_URL/health" >/dev/null && break; sleep 1; done
-          # cargo test runs store_backends then store_select; the files share
-          # no process state, so the two binaries run together.
-          scripts/ci-cargo-test.sh --locked -p vci-cli --test store_select --test store_backends
+          # Run store_select (unfiltered) beside the non-libsql half of
+          # store_backends; store-cli-libsql runs the complementary libsql
+          # filter in parallel so every test lands in exactly one job.
+          json=$(mktemp)
+          trap 'rm -f "$json"' EXIT
+          cargo test --locked --no-run --message-format=json -p vci-cli --test store_select --test store_backends >"$json"
+          bins=$(grep '"reason":"compiler-artifact"' "$json" \
+            | grep '"overflow_checks":true,"test":true' \
+            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++')
+          select_bin=$(printf '%s\n' "$bins" | grep '/store_select-')
+          backends_bin=$(printf '%s\n' "$bins" | grep '/store_backends-')
+          target_dir=${CARGO_TARGET_DIR:-target}
+          CARGO_BIN_EXE_vci=$(cd "$target_dir/debug" && pwd)/vci
+          export CARGO_BIN_EXE_vci
+          test -x "$CARGO_BIN_EXE_vci"
+          test -x "$select_bin"
+          test -x "$backends_bin"
+          "$select_bin" &
+          p_select=$!
+          "$backends_bin" --skip libsql &
+          p_backends=$!
+          fail=0
+          wait "$p_select" || fail=1
+          wait "$p_backends" || fail=1
+          exit "$fail"
+
+  # The libSQL half of store_backends, on its own job beside store-cli so the
+  # 42 end-to-end store tests split across two runners (~23 + 19) using exact
+  # complementary filters (--skip libsql vs libsql).
+  store-cli-libsql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres
+      VCI_TEST_POSTGRES: require
+      VCI_TEST_LIBSQL_URL: http://localhost:8080
+      VCI_TEST_LIBSQL: require
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL and the libSQL server
+        run: scripts/ci-bg.sh start store-cli-services -- scripts/ci-store-cli-services.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          key: store-cli-libsql-v1
+          cache-on-failure: true
+      - name: Start compiling the libSQL store CLI tests
+        run: scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_backends
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: fixtures/go-abcd/go.mod
+          cache-dependency-path: fixtures/go-abcd/go.sum
+      - name: Wait for the libSQL store CLI test compile
+        run: scripts/ci-bg.sh wait store-cli-compile
+      - name: Wait for PostgreSQL and the libSQL server
+        run: scripts/ci-bg.sh wait store-cli-services
+      - name: The fixture's Go modules
+        run: cd fixtures/go-abcd && go mod download
+      - name: libSQL store end to end
+        run: |
+          for i in $(seq 30); do curl -sf "$VCI_TEST_LIBSQL_URL/health" >/dev/null && break; sleep 1; done
+          cargo test --locked -p vci-cli --test store_backends -- libsql
 
   # The credential half of the command-line store tests, on its own job so
   # the two halves of store-cli run side by side. These tests start a sqld
