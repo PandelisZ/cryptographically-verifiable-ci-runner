@@ -1113,9 +1113,12 @@ jobs:
       - name: Start installing sqld 0.24.32
         run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
       - uses: dtolnay/rust-toolchain@stable
+      # Share store-cli's third-party dependency cache so its dependency
+      # fingerprints match the store-cli-ws-v1 workspace overlay saved by
+      # store-cli (both run the identical store_backends compile).
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
-          key: store-cli-libsql-v1
+          shared-key: store-cli-v2-store-cli
           cache-on-failure: true
       - name: Prepare store-cli workspace cache key
         id: ws-key
