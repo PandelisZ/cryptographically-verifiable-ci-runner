@@ -239,6 +239,51 @@ impl GitMetaStore {
             .collect())
     }
 
+    /// Plan orphan object removals given an already-computed set of
+    /// `referenced` object ids, returning `(sorted_dedup_ids, keys_to_remove)`.
+    pub fn plan_orphan_object_keys_with_referenced(
+        &self,
+        referenced: &BTreeSet<String>,
+    ) -> Result<(Vec<String>, Vec<String>), StoreError> {
+        let rows = self.orphans_with_referenced(referenced, None)?;
+        Ok(Self::split_orphan_rows(rows))
+    }
+
+    /// Plan orphan object removals using a single full-store scan
+    /// (`vci prune --objects`), returning `(sorted_dedup_ids, keys_to_remove)`.
+    pub fn plan_orphan_object_keys(&self) -> Result<(Vec<String>, Vec<String>), StoreError> {
+        let rows = self.orphans(None)?;
+        Ok(Self::split_orphan_rows(rows))
+    }
+
+    /// Remove previously planned object keys, joining any outer write batch
+    /// open on this thread.
+    pub fn remove_planned_object_keys(&self, keys: Vec<String>) -> Result<usize, StoreError> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        if keys.len() > 1 {
+            self.with_batch(|st| st.remove_object_keys(keys))
+        } else {
+            Ok(self.attest_store().remove_object_keys(keys)?)
+        }
+    }
+
+    /// Prune expired `metadata_log` rows inside the thread's already-open
+    /// write batch transaction, avoiding a second write transaction and WAL
+    /// close-checkpoint in [`Self::compact`].
+    pub fn compact_log_in_batch(&self) -> Result<usize, StoreError> {
+        Ok(self.attest_store().compact_log_in_batch()?)
+    }
+
+    fn split_orphan_rows(rows: Vec<ObjectRow>) -> (Vec<String>, Vec<String>) {
+        let mut ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        let keys: Vec<String> = rows.iter().map(|r| object_key(r.kind, &r.id)).collect();
+        (ids, keys)
+    }
+
     /// List (and when `!dry_run`, remove in one write session) the orphan
     /// objects given an already-computed set of `referenced` object ids from
     /// a full-store attestation scan in this process. Queries the store's
@@ -270,18 +315,11 @@ impl GitMetaStore {
         rows: Vec<ObjectRow>,
         dry_run: bool,
     ) -> Result<(Vec<String>, usize), StoreError> {
-        let mut ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-        ids.sort();
-        ids.dedup();
-        if dry_run || rows.is_empty() {
+        let (ids, keys) = Self::split_orphan_rows(rows);
+        if dry_run || keys.is_empty() {
             return Ok((ids, 0));
         }
-        let keys: Vec<String> = rows.iter().map(|r| object_key(r.kind, &r.id)).collect();
-        let removed = if keys.len() > 1 {
-            self.with_batch(|st| st.remove_object_keys(keys))?
-        } else {
-            self.attest_store().remove_object_keys(keys)?
-        };
+        let removed = self.remove_planned_object_keys(keys)?;
         Ok((ids, removed))
     }
 
@@ -333,14 +371,14 @@ impl GitMetaStore {
     }
 
     /// Like [`Self::scan_all_with`], but caches per-blob decoded results keyed
-    /// by immutable git blob OID in `.git/git-meta.sqlite`'s `vci_blob_ref`
-    /// table under `cache_kind`.
+    /// by immutable git blob OID in the rebuildable sidecar cache
+    /// (`<store_dir>/vci-blob-ref-<cache_kind>.v1`).
     ///
     /// Before accepting any cached entry for a blob OID, verifies via
     /// `odb.exists(&id)` (pack-index lookup without zlib decompression or
     /// delta-chain traversal) that the object is still present in the local
     /// git ODB; because git SHA-1 hashes the `"blob <len>\0"` header and only
-    /// verified blobs are written to `vci_blob_ref`, a present cached OID is
+    /// verified blobs are written to the cache, a present cached OID is
     /// guaranteed to be the exact same blob. Missing objects fall through to
     /// the full read path so errors match [`Self::scan_all_with`] identically.
     /// Promised and inline rows are never served from the blob cache.
@@ -440,7 +478,8 @@ impl GitMetaStore {
     }
 
     /// Load attestation metadata rows from SQLite (plus optional cached
-    /// `vci_blob_ref` payloads for `cache_kind`) without reading git blobs.
+    /// blob payloads for `cache_kind` from the sidecar cache) without reading
+    /// git blobs.
     #[allow(clippy::type_complexity)]
     fn load_all_rows_cached(
         &self,
@@ -453,7 +492,8 @@ impl GitMetaStore {
         {
             return Ok(None);
         }
-        let db_path = self.attest_store().store_path()?;
+        let st = self.attest_store();
+        let db_path = st.store_path()?;
         let Some(opened) = open_sqlite_readonly(&db_path) else {
             return Ok(None);
         };
@@ -462,68 +502,34 @@ impl GitMetaStore {
         };
         let prefix = format!("{}:", key::KEY_PREFIX);
         let upper = format!("{};", key::KEY_PREFIX);
-        let raw_rows: Vec<(String, String, String, String, bool, bool, Option<String>)> =
-            if let Some(kind) = cache_kind
-                && let Ok(mut stmt) = db.prepare(
-                    "SELECT m.target_type, m.target_value, m.key, m.value, m.is_git_ref, m.is_promised, b.ref
-                     FROM metadata m
-                     LEFT JOIN vci_blob_ref b
-                       ON m.is_git_ref = 1 AND m.is_promised = 0 AND b.kind = ?3 AND b.oid = trim(m.value)
-                     WHERE m.key >= ?1 AND m.key < ?2 AND m.value_type = 'string'",
-                )
-            {
-                let Ok(rows) = stmt.query_map(rusqlite::params![prefix, upper, kind], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, bool>(4)?,
-                        r.get::<_, bool>(5)?,
-                        r.get::<_, Option<String>>(6)?,
-                    ))
-                }) else {
-                    return Ok(None);
-                };
-                let mut collected = Vec::new();
-                for row in rows {
-                    let Ok(tuple) = row else {
-                        return Ok(None);
-                    };
-                    collected.push(tuple);
-                }
-                collected
-            } else {
-                let Ok(mut stmt) = db.prepare(
-                    "SELECT target_type, target_value, key, value, is_git_ref, is_promised
-                     FROM metadata WHERE key >= ?1 AND key < ?2 AND value_type = 'string'",
-                ) else {
-                    return Ok(None);
-                };
-                let Ok(rows) = stmt.query_map(rusqlite::params![prefix, upper], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, bool>(4)?,
-                        r.get::<_, bool>(5)?,
-                        None,
-                    ))
-                }) else {
-                    return Ok(None);
-                };
-                let mut collected = Vec::new();
-                for row in rows {
-                    let Ok(tuple) = row else {
-                        return Ok(None);
-                    };
-                    collected.push(tuple);
-                }
-                collected
+        let Ok(mut stmt) = db.prepare(
+            "SELECT target_type, target_value, key, value, is_git_ref, is_promised
+             FROM metadata WHERE key >= ?1 AND key < ?2 AND value_type = 'string'",
+        ) else {
+            return Ok(None);
+        };
+        let Ok(rows) = stmt.query_map(rusqlite::params![prefix, upper], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, bool>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
+        }) else {
+            return Ok(None);
+        };
+        let mut raw_rows = Vec::new();
+        for row in rows {
+            let Ok(tuple) = row else {
+                return Ok(None);
             };
+            raw_rows.push(tuple);
+        }
+        let cached_map = cache_kind.map(|kind| st.blob_ref_map(kind));
         let mut out = Vec::with_capacity(raw_rows.len());
-        for (ty, target_value, row_key, value, is_git_ref, is_promised, cached) in raw_rows {
+        for (ty, target_value, row_key, value, is_git_ref, is_promised) in raw_rows {
             if let Some(filter) = wanted
                 && !filter.contains(row_key.as_str())
             {
@@ -555,12 +561,16 @@ impl GitMetaStore {
                 bytes: Vec::new(),
                 error: None,
             };
-            let raw = if is_promised {
-                RawValue::Promised
+            let (raw, cached) = if is_promised {
+                (RawValue::Promised, None)
             } else if is_git_ref {
-                RawValue::Blob(value.trim().to_owned())
+                let oid = value.trim().to_owned();
+                let hit = cached_map
+                    .as_ref()
+                    .and_then(|m| m.get(oid.as_str()).cloned());
+                (RawValue::Blob(oid), hit)
             } else {
-                RawValue::Inline(value)
+                (RawValue::Inline(value), None)
             };
             out.push((env, raw, cached));
         }
@@ -1150,18 +1160,18 @@ impl AttestationStore for GitMetaStore {
     fn prune_state_objects(&self, older_than: Duration) -> Result<usize, StoreError> {
         let cutoff = now_ms().saturating_sub(millis(older_than));
         let all_links_prefix = format!("{}:", vci_store::RUN_STATE_PREFIX);
-        let (keys, stale_links) = self.with_reader(|r| {
-            let keys: Vec<String> = r
-                .object_rows()?
+        let st = self.attest_store();
+        let (keys, stale_links) = match st.query_in_open_batch(|path, db| {
+            let keys: Vec<String> = crate::meta::object_rows_on(path, db)?
                 .iter()
                 .filter(|row| row.kind == ObjectKind::State && row.put_at < cutoff)
                 .map(|row| object_key(row.kind, &row.id))
                 .collect();
-            let links = r.run_state_keys(&all_links_prefix)?;
+            let links = crate::meta::run_state_keys_on(path, db, &all_links_prefix)?;
             let stale_links = if links.is_empty() {
                 Vec::new()
             } else {
-                let runs = r.attestation_hints()?;
+                let runs = crate::meta::attestation_hints_on(path, db)?;
                 links
                     .into_iter()
                     .filter(|k| {
@@ -1171,26 +1181,57 @@ impl AttestationStore for GitMetaStore {
                     .collect()
             };
             Ok((keys, stale_links))
-        })?;
-        let removed = if keys.is_empty() {
-            0
-        } else if keys.len() > 1 {
-            self.with_batch(|st| st.remove_object_keys(keys))?
-        } else {
-            self.attest_store().remove_object_keys(keys)?
+        }) {
+            Some(res) => res?,
+            None => self.with_reader(|r| {
+                let keys: Vec<String> = r
+                    .object_rows()?
+                    .iter()
+                    .filter(|row| row.kind == ObjectKind::State && row.put_at < cutoff)
+                    .map(|row| object_key(row.kind, &row.id))
+                    .collect();
+                let links = r.run_state_keys(&all_links_prefix)?;
+                let stale_links = if links.is_empty() {
+                    Vec::new()
+                } else {
+                    let runs = r.attestation_hints()?;
+                    links
+                        .into_iter()
+                        .filter(|k| {
+                            vci_store::parse_run_state_key(k).is_some_and(|(_, h, _)| {
+                                !runs.contains(&vci_store::hint_segment(&h))
+                            })
+                        })
+                        .collect()
+                };
+                Ok((keys, stale_links))
+            })?,
         };
-        // Housekeeping: a link left behind costs a key, never a verdict, so
-        // a failure here is not the prune's.
-        if !stale_links.is_empty() {
-            let _ = if stale_links.len() > 1 {
-                self.with_batch(|st| st.remove_run_state_keys(stale_links))
-            } else {
-                self.attest_store()
-                    .remove_run_state_keys(stale_links)
-                    .map_err(StoreError::from)
-            };
+        let total_writes = keys.len() + stale_links.len();
+        if total_writes == 0 {
+            return Ok(0);
         }
-        Ok(removed)
+        if total_writes > 1 {
+            self.with_batch(|st| {
+                let removed = if keys.is_empty() {
+                    0
+                } else {
+                    st.remove_object_keys(keys)?
+                };
+                // Housekeeping: a link left behind costs a key, never a verdict,
+                // so a failure here is not the prune's (each call runs inside
+                // its own savepoint).
+                if !stale_links.is_empty() {
+                    let _ = st.remove_run_state_keys(stale_links);
+                }
+                Ok(removed)
+            })
+        } else if !keys.is_empty() {
+            Ok(st.remove_object_keys(keys)?)
+        } else {
+            let _ = st.remove_run_state_keys(stale_links);
+            Ok(0)
+        }
     }
 
     /// The state object of each record's run from the run-state links

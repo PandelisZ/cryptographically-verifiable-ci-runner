@@ -654,6 +654,14 @@ struct BatchStamp {
     log_ts: Option<i64>,
 }
 
+struct DedupStamp<'s> {
+    ty: &'s str,
+    val: &'s str,
+    key: &'s str,
+    log_rowid: Option<i64>,
+    log_ts: Option<i64>,
+}
+
 /// The session and store connection a batch of writes on this thread
 /// shares ([`AttestStore::batch`], 2.7.15), for the repository whose root
 /// is the first field.
@@ -697,14 +705,22 @@ pub struct BatchGuard {
 
 impl BatchGuard {
     /// End the batch: commit its writes (the outermost batch only), then
-    /// stamp them. After an `Err`, none of its writes is stored. Stamping
-    /// comes after the commit and loses no write when it fails: that is a
-    /// warning in `Ok`.
+    /// Commit the batch's writes as one transaction, stamp them before
+    /// `COMMIT`, and truncate the WAL. After an `Err`, none of its writes is
+    /// stored. Stamping loses no write when it fails: that is a warning in
+    /// `Ok`.
     pub fn finish(mut self) -> Result<Vec<String>, GitError> {
-        self.end()
+        self.end(true)
     }
 
-    fn end(&mut self) -> Result<Vec<String>, GitError> {
+    /// Commit the batch's writes and stamp them before `COMMIT`, leaving WAL
+    /// checkpointing to a caller that will immediately follow with additional
+    /// writes and a final `compact_store` checkpoint (such as `vci prune`).
+    pub fn finish_without_checkpoint(mut self) -> Result<Vec<String>, GitError> {
+        self.end(false)
+    }
+
+    fn end(&mut self, checkpoint: bool) -> Result<Vec<String>, GitError> {
         let Some(root) = self.root.take() else {
             return Ok(Vec::new());
         };
@@ -720,7 +736,7 @@ impl BatchGuard {
             }
         });
         let Some(BatchConns {
-            db: Some((path, mut db)),
+            db: Some((path, db)),
             open,
             stamps,
             broken,
@@ -741,32 +757,38 @@ impl BatchGuard {
             op = "batch_finish",
             stamps = stamps.len()
         );
+        let dedup = AttestStore::dedup_batch_stamps(&stamps);
+        let stamp_ts = now_ms();
+        let mut warnings = Vec::new();
+        if !dedup.is_empty()
+            && let Err(e) = AttestStore::stamp_batch_in_tx(&path, &db, &dedup, stamp_ts)
+        {
+            warnings.push(format!(
+                "stamping the {} write(s) of the batch after its commit: {e}; they are stored, but a push that ran during the batch may have left them out",
+                stamps.len()
+            ));
+        }
         if let Err(e) = db.execute_batch("COMMIT") {
             let _ = db.execute_batch("ROLLBACK");
             return Err(write_err(e));
         }
-        let warnings = match AttestStore::stamp_batch(&path, &mut db, &stamps) {
-            Ok(()) => Vec::new(),
-            Err(e) => vec![format!(
-                "stamping the {} write(s) of the batch after its commit: {e}; they are stored, but a push that ran during the batch may have left them out",
-                stamps.len()
-            )],
-        };
-        // Empty the write-ahead log (best effort, waiting briefly for
-        // readers), as the SQLite store does when it closes: the one
-        // transaction wrote every page it changed there (20 MB for 1,200
-        // units), and a read-only connection still open (the trait store's
-        // pooled reader) cannot checkpoint when it closes last, so the log
-        // stayed, and the next vci to open the store read all of it first.
-        let _ = db.busy_timeout(Duration::from_millis(100));
-        let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        if checkpoint {
+            // Empty the write-ahead log (best effort, waiting briefly for
+            // readers), as the SQLite store does when it closes: the one
+            // transaction wrote every page it changed there (20 MB for 1,200
+            // units), and a read-only connection still open (the trait store's
+            // pooled reader) cannot checkpoint when it closes last, so the log
+            // stayed, and the next vci to open the store read all of it first.
+            let _ = db.busy_timeout(Duration::from_millis(100));
+            let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        }
         Ok(warnings)
     }
 }
 
 impl Drop for BatchGuard {
     fn drop(&mut self) {
-        let _ = self.end();
+        let _ = self.end(true);
     }
 }
 
@@ -888,26 +910,36 @@ fn remove_key_sql(
     use rusqlite::OptionalExtension as _;
     let ty = target.target_type().as_str();
     let value = target.value().unwrap_or("");
-    let id: Option<i64> = db
+    if tables.has_list_values || tables.has_set_values {
+        let id: Option<i64> = db
+            .prepare_cached(
+                "SELECT rowid FROM metadata WHERE target_type = ?1 AND target_value = ?2 AND key = ?3",
+            )?
+            .query_row(rusqlite::params![ty, value, key], |r| r.get(0))
+            .optional()?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        if tables.has_list_values {
+            db.prepare_cached("DELETE FROM list_values WHERE metadata_id = ?1")?
+                .execute([id])?;
+        }
+        if tables.has_set_values {
+            db.prepare_cached("DELETE FROM set_values WHERE metadata_id = ?1")?
+                .execute([id])?;
+        }
+        if db
+            .prepare_cached("DELETE FROM metadata WHERE rowid = ?1")?
+            .execute([id])?
+            == 0
+        {
+            return Ok(None);
+        }
+    } else if db
         .prepare_cached(
-            "SELECT rowid FROM metadata WHERE target_type = ?1 AND target_value = ?2 AND key = ?3",
+            "DELETE FROM metadata WHERE target_type = ?1 AND target_value = ?2 AND key = ?3",
         )?
-        .query_row(rusqlite::params![ty, value, key], |r| r.get(0))
-        .optional()?;
-    let Some(id) = id else {
-        return Ok(None);
-    };
-    if tables.has_list_values {
-        db.prepare_cached("DELETE FROM list_values WHERE metadata_id = ?1")?
-            .execute([id])?;
-    }
-    if tables.has_set_values {
-        db.prepare_cached("DELETE FROM set_values WHERE metadata_id = ?1")?
-            .execute([id])?;
-    }
-    if db
-        .prepare_cached("DELETE FROM metadata WHERE rowid = ?1")?
-        .execute([id])?
+        .execute(rusqlite::params![ty, value, key])?
         == 0
     {
         return Ok(None);
@@ -984,6 +1016,148 @@ fn remove_key(
 ) -> Result<Option<i64>, GitError> {
     git_meta_lib::types::validate_key(key).map_err(meta_err)?;
     remove_key_sql(db, tables, target, key, email, timestamp).map_err(write_err)
+}
+
+/// Bulk-remove `(target, key)` pairs inside an active batch savepoint,
+/// returning `(original_index, metadata_log_rowid)` for every pair that
+/// existed in `metadata`, preserving exact input order and trigger/tombstone
+/// semantics of [`remove_key`].
+fn remove_keys_batch(
+    db: &rusqlite::Connection,
+    tables: BatchTables,
+    items: &[(&Target, &str)],
+    email: &str,
+    timestamp: i64,
+) -> Result<Vec<(usize, i64)>, GitError> {
+    use std::fmt::Write as _;
+
+    for &(_, key) in items {
+        git_meta_lib::types::validate_key(key).map_err(meta_err)?;
+    }
+    if tables.has_list_values
+        || tables.has_set_values
+        || tables.has_list_tombstones
+        || items.len() <= 2
+    {
+        let mut out = Vec::with_capacity(items.len());
+        for (idx, &(target, key)) in items.iter().enumerate() {
+            if let Some(rowid) =
+                remove_key_sql(db, tables, target, key, email, timestamp).map_err(write_err)?
+            {
+                out.push((idx, rowid));
+            }
+        }
+        return Ok(out);
+    }
+
+    const CHUNK: usize = 64;
+    let mut out = Vec::with_capacity(items.len());
+    for (chunk_idx, chunk) in items.chunks(CHUNK).enumerate() {
+        let base = chunk_idx * CHUNK;
+        let mut del_sql = String::with_capacity(96 + chunk.len() * 12);
+        del_sql.push_str("DELETE FROM metadata WHERE (target_type, target_value, key) IN (VALUES ");
+        let mut del_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 3);
+        let triples: Vec<(&str, &str, &str)> = chunk
+            .iter()
+            .map(|&(t, k)| (t.target_type().as_str(), t.value().unwrap_or(""), k))
+            .collect();
+        for (i, (ty, val, key)) in triples.iter().enumerate() {
+            if i > 0 {
+                del_sql.push(',');
+            }
+            let p = i * 3 + 1;
+            let _ = write!(del_sql, "(?{p},?{},?{})", p + 1, p + 2);
+            del_params.push(ty);
+            del_params.push(val);
+            del_params.push(key);
+        }
+        del_sql.push_str(") RETURNING target_type, target_value, key");
+        let mut deleted: HashSet<(String, String, String)> = {
+            let mut stmt = db.prepare(&del_sql).map_err(write_err)?;
+            let rows = stmt
+                .query_map(del_params.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(write_err)?;
+            let mut set = HashSet::with_capacity(chunk.len());
+            for row in rows {
+                set.insert(row.map_err(write_err)?);
+            }
+            set
+        };
+        if deleted.is_empty() {
+            continue;
+        }
+        let mut hits: Vec<(usize, &str, &str, &str)> = Vec::with_capacity(deleted.len());
+        for (offset, &(ty, val, key)) in triples.iter().enumerate() {
+            if deleted.remove(&(ty.to_owned(), val.to_owned(), key.to_owned())) {
+                hits.push((base + offset, ty, val, key));
+            }
+        }
+        if hits.is_empty() {
+            continue;
+        }
+
+        let mut tomb_sql = String::with_capacity(240 + hits.len() * 32);
+        tomb_sql.push_str(
+            "INSERT INTO tombstones (tombstone_type, target_type, target_value, key, entry_id, value, timestamp, email) VALUES ",
+        );
+        let mut tomb_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + hits.len() * 3);
+        tomb_params.push(&timestamp);
+        tomb_params.push(&email);
+        for (i, (_, ty, val, key)) in hits.iter().enumerate() {
+            if i > 0 {
+                tomb_sql.push(',');
+            }
+            let p = 3 + i * 3;
+            let _ = write!(
+                tomb_sql,
+                "('metadata',?{p},?{},?{},'','',?1,?2)",
+                p + 1,
+                p + 2
+            );
+            tomb_params.push(ty);
+            tomb_params.push(val);
+            tomb_params.push(key);
+        }
+        tomb_sql.push_str(
+            " ON CONFLICT(tombstone_type, target_type, target_value, key, entry_id) DO UPDATE \
+             SET timestamp = excluded.timestamp, email = excluded.email",
+        );
+        db.execute(&tomb_sql, tomb_params.as_slice())
+            .map_err(write_err)?;
+
+        let mut log_sql = String::with_capacity(140 + hits.len() * 28);
+        log_sql.push_str(
+            "INSERT INTO metadata_log (target_type, target_value, key, value, value_type, operation, email, timestamp) VALUES ",
+        );
+        let mut log_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + hits.len() * 3);
+        log_params.push(&email);
+        log_params.push(&timestamp);
+        for (i, (_, ty, val, key)) in hits.iter().enumerate() {
+            if i > 0 {
+                log_sql.push(',');
+            }
+            let p = 3 + i * 3;
+            let _ = write!(log_sql, "(?{p},?{},?{},'','','rm',?1,?2)", p + 1, p + 2);
+            log_params.push(ty);
+            log_params.push(val);
+            log_params.push(key);
+        }
+        log_sql.push_str(" RETURNING rowid");
+        let mut stmt = db.prepare(&log_sql).map_err(write_err)?;
+        let rowids = stmt
+            .query_map(log_params.as_slice(), |r| r.get::<_, i64>(0))
+            .map_err(write_err)?;
+        for (hit, rowid) in hits.iter().zip(rowids) {
+            out.push((hit.0, rowid.map_err(write_err)?));
+        }
+    }
+    Ok(out)
 }
 
 /// [`AttestStore::put_keyed`] inside a batch: the same inputs' keys found
@@ -1851,39 +2025,7 @@ impl Reader {
             return Ok(Vec::new());
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
-        let prefix = format!("{OBJECT_PREFIX}:");
-        let upper = format!("{OBJECT_PREFIX};");
-        let ty = TargetType::Project.as_str();
-        let mut stmt = db
-            .prepare(
-                "SELECT key, last_timestamp, is_promised FROM metadata
-                 WHERE target_type = ?1 AND target_value = '' AND key >= ?2 AND key < ?3
-                   AND value_type = 'string'",
-            )
-            .map_err(|e| sql_err(path, e))?;
-        let rows = stmt
-            .query_map(rusqlite::params![ty, prefix, upper], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, bool>(2)?,
-                ))
-            })
-            .map_err(|e| sql_err(path, e))?;
-        let mut out = Vec::new();
-        for r in rows {
-            let (key, put_at, promised) = r.map_err(|e| sql_err(path, e))?;
-            if let Some((kind, id)) = parse_object_key(&key) {
-                out.push(ObjectRow {
-                    kind,
-                    id: id.to_owned(),
-                    put_at,
-                    fetched: !promised,
-                });
-            }
-        }
-        out.sort_by(|a, b| (a.kind as u8, &a.id).cmp(&(b.kind as u8, &b.id)));
-        Ok(out)
+        object_rows_on(path, db)
     }
 
     /// The keys of the run-state links on the `project` target that start
@@ -1900,33 +2042,7 @@ impl Reader {
             return Ok(Vec::new());
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
-        let ty = TargetType::Project.as_str();
-        // Every prefix vci asks for ends in `:`, whose successor is `;`; one
-        // without a successor (empty) is every key from it on.
-        let upper = prefix_upper(prefix);
-        let mut stmt = db
-            .prepare_cached(if upper.is_some() {
-                RUN_STATE_KEYS_SQL
-            } else {
-                "SELECT key FROM metadata
-                 WHERE target_type = ?1 AND target_value = '' AND key >= ?2 AND ?3 IS NULL
-                   AND value_type = 'string'
-                 ORDER BY key"
-            })
-            .map_err(|e| sql_err(path, e))?;
-        let rows = stmt
-            .query_map(rusqlite::params![ty, prefix, upper], |r| {
-                r.get::<_, String>(0)
-            })
-            .map_err(|e| sql_err(path, e))?;
-        let mut out = Vec::new();
-        for r in rows {
-            let key = r.map_err(|e| sql_err(path, e))?;
-            if key.starts_with(prefix) && vci_store::parse_run_state_key(&key).is_some() {
-                out.push(key);
-            }
-        }
-        Ok(out)
+        run_state_keys_on(path, db, prefix)
     }
 
     /// The run-object links on the `project` target
@@ -2018,26 +2134,7 @@ impl Reader {
             return Ok(BTreeSet::new());
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
-        let prefix = format!("{KEY_PREFIX}:");
-        let upper = format!("{KEY_PREFIX};");
-        let mut stmt = db
-            .prepare_cached(
-                "SELECT key FROM metadata WHERE key >= ?1 AND key < ?2 AND value_type = 'string'",
-            )
-            .map_err(|e| sql_err(path, e))?;
-        let rows = stmt
-            .query_map(rusqlite::params![prefix, upper], |r| r.get::<_, String>(0))
-            .map_err(|e| sql_err(path, e))?;
-        let mut out = BTreeSet::new();
-        for r in rows {
-            let key = r.map_err(|e| sql_err(path, e))?;
-            if parse_key(&key).is_some()
-                && let Some(h) = vci_store::parse_key_hint(&key)
-            {
-                out.insert(vci_store::hint_segment(&h));
-            }
-        }
-        Ok(out)
+        attestation_hints_on(path, db)
     }
 
     /// The stored object of this kind and id, as stored (its base64 text):
@@ -2974,6 +3071,163 @@ fn is_ref_race(e: &GitError) -> bool {
         || matches!(e, GitError::Meta(m) if m.contains("lock"))
 }
 
+pub(crate) fn object_rows_on(
+    path: &Utf8Path,
+    db: &rusqlite::Connection,
+) -> Result<Vec<ObjectRow>, GitError> {
+    let prefix = format!("{OBJECT_PREFIX}:");
+    let upper = format!("{OBJECT_PREFIX};");
+    let ty = TargetType::Project.as_str();
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT key, last_timestamp, is_promised FROM metadata
+             WHERE target_type = ?1 AND target_value = '' AND key >= ?2 AND key < ?3
+               AND value_type = 'string'",
+        )
+        .map_err(|e| sql_err(path, e))?;
+    let rows = stmt
+        .query_map(rusqlite::params![ty, prefix, upper], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
+        })
+        .map_err(|e| sql_err(path, e))?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (key, put_at, promised) = r.map_err(|e| sql_err(path, e))?;
+        if let Some((kind, id)) = parse_object_key(&key) {
+            out.push(ObjectRow {
+                kind,
+                id: id.to_owned(),
+                put_at,
+                fetched: !promised,
+            });
+        }
+    }
+    out.sort_by(|a, b| (a.kind as u8, &a.id).cmp(&(b.kind as u8, &b.id)));
+    Ok(out)
+}
+
+pub(crate) fn run_state_keys_on(
+    path: &Utf8Path,
+    db: &rusqlite::Connection,
+    prefix: &str,
+) -> Result<Vec<String>, GitError> {
+    let ty = TargetType::Project.as_str();
+    // Every prefix vci asks for ends in `:`, whose successor is `;`; one
+    // without a successor (empty) is every key from it on.
+    let upper = prefix_upper(prefix);
+    let mut stmt = db
+        .prepare_cached(if upper.is_some() {
+            RUN_STATE_KEYS_SQL
+        } else {
+            "SELECT key FROM metadata
+             WHERE target_type = ?1 AND target_value = '' AND key >= ?2 AND ?3 IS NULL
+               AND value_type = 'string'
+             ORDER BY key"
+        })
+        .map_err(|e| sql_err(path, e))?;
+    let rows = stmt
+        .query_map(rusqlite::params![ty, prefix, upper], |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(|e| sql_err(path, e))?;
+    let mut out = Vec::new();
+    for r in rows {
+        let key = r.map_err(|e| sql_err(path, e))?;
+        if key.starts_with(prefix) && vci_store::parse_run_state_key(&key).is_some() {
+            out.push(key);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn attestation_hints_on(
+    path: &Utf8Path,
+    db: &rusqlite::Connection,
+) -> Result<BTreeSet<String>, GitError> {
+    let prefix = format!("{KEY_PREFIX}:");
+    let upper = format!("{KEY_PREFIX};");
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT key FROM metadata WHERE key >= ?1 AND key < ?2 AND value_type = 'string'",
+        )
+        .map_err(|e| sql_err(path, e))?;
+    let rows = stmt
+        .query_map(rusqlite::params![prefix, upper], |r| r.get::<_, String>(0))
+        .map_err(|e| sql_err(path, e))?;
+    let mut out = BTreeSet::new();
+    for r in rows {
+        let key = r.map_err(|e| sql_err(path, e))?;
+        if parse_key(&key).is_some()
+            && let Some(h) = vci_store::parse_key_hint(&key)
+        {
+            out.insert(vci_store::hint_segment(&h));
+        }
+    }
+    Ok(out)
+}
+
+const BLOB_REF_MAGIC: &[u8; 8] = b"VCIBR1\0\0";
+const MAX_BLOB_REF_ENTRIES: usize = 100_000;
+static BLOB_REF_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn parse_blob_ref_cache(data: &[u8]) -> HashMap<String, String> {
+    if data.len() < 20 || &data[..8] != BLOB_REF_MAGIC {
+        return HashMap::new();
+    }
+    let body_end = data.len() - 8;
+    let stored_hash = u64::from_le_bytes(data[body_end..].try_into().unwrap_or([0; 8]));
+    if fnv1a_64(&data[..body_end]) != stored_hash {
+        return HashMap::new();
+    }
+    let count = u32::from_le_bytes(data[8..12].try_into().unwrap_or([0; 4])) as usize;
+    if count > MAX_BLOB_REF_ENTRIES {
+        return HashMap::new();
+    }
+    let mut out = HashMap::with_capacity(count);
+    let mut pos = 12;
+    for _ in 0..count {
+        if pos + 2 > body_end {
+            return HashMap::new();
+        }
+        let oid_len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2;
+        if pos + oid_len + 4 > body_end {
+            return HashMap::new();
+        }
+        let Ok(oid) = std::str::from_utf8(&data[pos..pos + oid_len]) else {
+            return HashMap::new();
+        };
+        pos += oid_len;
+        let val_len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap_or([0; 4])) as usize;
+        pos += 4;
+        if pos + val_len > body_end {
+            return HashMap::new();
+        }
+        let Ok(val) = std::str::from_utf8(&data[pos..pos + val_len]) else {
+            return HashMap::new();
+        };
+        pos += val_len;
+        out.insert(oid.to_owned(), val.to_owned());
+    }
+    if pos != body_end {
+        return HashMap::new();
+    }
+    out
+}
+
 impl<'a> AttestStore<'a> {
     pub fn new(repo: &'a Repo) -> Self {
         AttestStore { repo }
@@ -3109,6 +3363,50 @@ impl<'a> AttestStore<'a> {
             }
             Some(out)
         })
+    }
+
+    /// Run a read query on this thread's open write batch connection for this
+    /// repository when the batch already has an active transaction, so the
+    /// query sees uncommitted writes from earlier phases of the same batch.
+    pub(crate) fn query_in_open_batch<T>(
+        &self,
+        f: impl FnOnce(&Utf8Path, &rusqlite::Connection) -> Result<T, GitError>,
+    ) -> Option<Result<T, GitError>> {
+        BATCH.with(|b| {
+            let b = b.borrow();
+            let c = b
+                .as_ref()
+                .filter(|c| c.root == self.repo.root() && c.open && c.broken.is_none())?;
+            let (path, db) = c.db.as_ref()?;
+            Some(f(path, db))
+        })
+    }
+
+    /// Prune `metadata_log` rows older than both the safe materialization
+    /// floor and 24 hours inside this thread's already-open write batch
+    /// transaction (if one is active). Avoids a separate write transaction
+    /// and WAL close-checkpoint in [`Self::compact_store`].
+    pub fn compact_log_in_batch(&self) -> Result<usize, GitError> {
+        let already_open = BATCH.with(|b| {
+            b.borrow()
+                .as_ref()
+                .is_some_and(|c| c.root == self.repo.root() && c.open && c.broken.is_none())
+        });
+        if !already_open {
+            return Ok(0);
+        }
+        let path = self.db_path()?;
+        match self.in_batch(|db, _, _, _| {
+            let Some(m) = Self::compact_log_floor(&path, db)? else {
+                return Ok(0);
+            };
+            let cutoff = m.min(now_ms() - 24 * 60 * 60 * 1000);
+            db.execute("DELETE FROM metadata_log WHERE timestamp < ?1", [cutoff])
+                .map_err(|e| sql_err(&path, e))
+        }) {
+            Some(r) => r,
+            None => Ok(0),
+        }
     }
 
     /// The batch's session (this repository's, on this thread), or a new
@@ -3754,11 +4052,23 @@ impl<'a> AttestStore<'a> {
         let mut doomed = Some(doomed);
         let batched = self.in_batch(|db, tables, session, written| {
             let now = now_ms();
-            let mut removed = Vec::new();
-            for e in doomed.take().unwrap_or_default() {
-                let target = Target::parse(&e.target).map_err(meta_err)?;
-                if let Some(rowid) = remove_key(db, tables, &target, &e.key, session.email(), now)?
-                {
+            let batch_doomed = doomed.take().unwrap_or_default();
+            let mut targets = Vec::with_capacity(batch_doomed.len());
+            for e in &batch_doomed {
+                targets.push(Target::parse(&e.target).map_err(meta_err)?);
+            }
+            let items: Vec<(&Target, &str)> = targets
+                .iter()
+                .zip(&batch_doomed)
+                .map(|(t, e)| (t, e.key.as_str()))
+                .collect();
+            let hits = remove_keys_batch(db, tables, &items, session.email(), now)?;
+            let mut slots: Vec<Option<StoredEnvelope>> =
+                batch_doomed.into_iter().map(Some).collect();
+            let mut target_slots: Vec<Option<Target>> = targets.into_iter().map(Some).collect();
+            let mut removed = Vec::with_capacity(hits.len());
+            for (idx, rowid) in hits {
+                if let (Some(e), Some(target)) = (slots[idx].take(), target_slots[idx].take()) {
                     written.push(BatchStamp {
                         target,
                         key: e.key.clone(),
@@ -3952,19 +4262,17 @@ impl<'a> AttestStore<'a> {
         let batched = self.in_batch(|db, tables, session, written| {
             let project = Target::project();
             let now = now_ms();
-            let mut n = 0;
-            for key in &keys {
-                if let Some(rowid) = remove_key(db, tables, &project, key, session.email(), now)? {
-                    written.push(BatchStamp {
-                        target: project.clone(),
-                        key: key.clone(),
-                        log_rowid: Some(rowid),
-                        log_ts: Some(now),
-                    });
-                    n += 1;
-                }
+            let items: Vec<(&Target, &str)> = keys.iter().map(|k| (&project, k.as_str())).collect();
+            let hits = remove_keys_batch(db, tables, &items, session.email(), now)?;
+            for &(idx, rowid) in &hits {
+                written.push(BatchStamp {
+                    target: project.clone(),
+                    key: keys[idx].clone(),
+                    log_rowid: Some(rowid),
+                    log_ts: Some(now),
+                });
             }
-            Ok(n)
+            Ok(hits.len())
         });
         if let Some(r) = batched {
             return r;
@@ -5678,6 +5986,32 @@ impl<'a> AttestStore<'a> {
         out
     }
 
+    fn blob_ref_cache_path(&self, kind: &str) -> Option<Utf8PathBuf> {
+        if kind.is_empty()
+            || !kind
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        let dir = self.store_dir().ok()?;
+        Some(dir.join(format!("vci-blob-ref-{kind}.v1")))
+    }
+
+    /// Load the rebuildable per-kind content-addressed blob cache from
+    /// `<store_dir>/vci-blob-ref-<kind>.v1`. Kept outside `git-meta.sqlite`
+    /// so read-only commands (such as `vci prune --dry-run`) never mutate or
+    /// fsync the authoritative SQLite store.
+    pub(crate) fn blob_ref_map(&self, kind: &str) -> HashMap<String, String> {
+        let Some(path) = self.blob_ref_cache_path(kind) else {
+            return HashMap::new();
+        };
+        let Ok(data) = std::fs::read(&path) else {
+            return HashMap::new();
+        };
+        parse_blob_ref_cache(&data)
+    }
+
     /// What blobs name, remembered by blob id (2.7.19): `kind` "manifest"
     /// maps an attestation's blob to its input manifest's root, "base" a
     /// manifest's blob to its base manifest's root ("" for none). A blob
@@ -5685,26 +6019,13 @@ impl<'a> AttestStore<'a> {
     /// envelopes and 2,000 manifests only for these (6 s on vex's runners).
     fn blob_refs(&self, kind: &str, oids: &BTreeSet<String>) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        let Ok(Some((_, db))) = self.db_rw() else {
-            return out;
-        };
-        if Self::blob_ref_schema(&db).is_err() {
-            return out;
-        }
         if oids.is_empty() {
             return out;
         }
-        let Ok(mut stmt) = db.prepare("SELECT oid, ref FROM vci_blob_ref WHERE kind = ?1") else {
-            return out;
-        };
-        let Ok(rows) = stmt.query_map([kind], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) else {
-            return out;
-        };
-        for (o, r) in rows.flatten() {
-            if oids.contains(&o) {
-                out.insert(o, r);
+        let cached = self.blob_ref_map(kind);
+        for oid in oids {
+            if let Some(r) = cached.get(oid) {
+                out.insert(oid.clone(), r.clone());
             }
         }
         out
@@ -5714,29 +6035,64 @@ impl<'a> AttestStore<'a> {
         if refs.is_empty() {
             return;
         }
-        let Ok(Some((_, mut db))) = self.db_rw() else {
+        let Some(path) = self.blob_ref_cache_path(kind) else {
             return;
         };
-        if Self::blob_ref_schema(&db).is_err() {
+        let Some(dir) = path.parent() else {
             return;
-        }
-        let Ok(tx) = db.transaction() else { return };
-        if let Ok(mut stmt) = tx.prepare_cached(
-            "INSERT OR REPLACE INTO vci_blob_ref (oid, kind, ref) VALUES (?1, ?2, ?3)",
-        ) {
-            for (o, r) in refs {
-                let _ = stmt.execute(rusqlite::params![o, kind, r]);
+        };
+        let mut merged = self.blob_ref_map(kind);
+        let mut changed = false;
+        for (o, r) in refs {
+            if merged.get(o) != Some(r) {
+                changed = true;
+                break;
             }
         }
-        let _ = tx.commit();
-    }
-
-    fn blob_ref_schema(db: &rusqlite::Connection) -> rusqlite::Result<()> {
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS vci_blob_ref (
-               oid TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL,
-               PRIMARY KEY (oid, kind));",
-        )
+        if !changed {
+            return;
+        }
+        if merged.len() + refs.len() > MAX_BLOB_REF_ENTRIES {
+            let keep_old = MAX_BLOB_REF_ENTRIES.saturating_sub(refs.len());
+            let mut bounded =
+                HashMap::with_capacity(refs.len().min(MAX_BLOB_REF_ENTRIES) + keep_old);
+            for (o, r) in merged.into_iter().take(keep_old) {
+                bounded.insert(o, r);
+            }
+            merged = bounded;
+        }
+        for (o, r) in refs {
+            if merged.len() >= MAX_BLOB_REF_ENTRIES && !merged.contains_key(o) {
+                break;
+            }
+            if o.len() <= u16::MAX as usize && r.len() <= u32::MAX as usize {
+                merged.insert(o.clone(), r.clone());
+            }
+        }
+        let est_bytes: usize = 20
+            + merged
+                .iter()
+                .map(|(o, r)| 6 + o.len() + r.len())
+                .sum::<usize>();
+        let mut buf = Vec::with_capacity(est_bytes);
+        buf.extend_from_slice(BLOB_REF_MAGIC);
+        buf.extend_from_slice(&(merged.len() as u32).to_le_bytes());
+        for (o, r) in &merged {
+            buf.extend_from_slice(&(o.len() as u16).to_le_bytes());
+            buf.extend_from_slice(o.as_bytes());
+            buf.extend_from_slice(&(r.len() as u32).to_le_bytes());
+            buf.extend_from_slice(r.as_bytes());
+        }
+        let hash = fnv1a_64(&buf);
+        buf.extend_from_slice(&hash.to_le_bytes());
+        let seq = BLOB_REF_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            ".vci-blob-ref-{kind}.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        if std::fs::write(&tmp, &buf).is_err() || std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     /// 2.7.20: a deleted row or deletion record is noted in `vci_cover_gone`
@@ -5747,13 +6103,21 @@ impl<'a> AttestStore<'a> {
     /// checking it again. The cover holds while every noted key still has a
     /// row or a deletion record (see [`AttestStore::covered_commit`]).
     fn cover_schema(db: &rusqlite::Connection) -> rusqlite::Result<()> {
-        let old: i64 = db.query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' \
-             AND name IN ('vci_cover_rows', 'vci_cover_tombstones')",
+        let state: i64 = db.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN name IN ('vci_cover_rows', 'vci_cover_tombstones') THEN 100 ELSE 1 END), 0)
+             FROM sqlite_master
+             WHERE name IN (
+               'vci_cover', 'vci_cover_gone', 'vci_cover_gone_rows',
+               'vci_cover_gone_records', 'vci_cover_other_records',
+               'vci_cover_gone_key', 'vci_cover_rows', 'vci_cover_tombstones'
+             )",
             [],
             |r| r.get(0),
         )?;
-        if old > 0 {
+        if state == 6 {
+            return Ok(());
+        }
+        if state >= 100 {
             db.execute_batch(
                 "DROP TRIGGER IF EXISTS vci_cover_rows;
                  DROP TRIGGER IF EXISTS vci_cover_tombstones;",
@@ -6146,84 +6510,125 @@ impl<'a> AttestStore<'a> {
         Self::stamp_on(&path, &mut db, &written)
     }
 
-    /// Stamp a finished batch's `metadata_log` rows directly by recorded
-    /// `rowid` (`INTEGER PRIMARY KEY`), avoiding per-key temp-B-tree
-    /// subqueries on `metadata_log`, and skipping the transaction entirely
-    /// when every write's recorded timestamp is already `>= now`.
-    fn stamp_batch(
-        path: &Utf8Path,
-        db: &mut rusqlite::Connection,
-        stamps: &[BatchStamp],
-    ) -> Result<(), GitError> {
+    /// Deduplicate a batch's stamps to the latest write per `(target, key)`,
+    /// preserving the semantics of `ORDER BY timestamp DESC, rowid DESC LIMIT 1`.
+    fn dedup_batch_stamps<'s>(stamps: &'s [BatchStamp]) -> Vec<DedupStamp<'s>> {
         if stamps.is_empty() {
-            return Ok(());
+            return Vec::new();
         }
-        let now = now_ms();
-        // Keep only the latest write per (target, key), preserving the
-        // semantics of `ORDER BY timestamp DESC, rowid DESC LIMIT 1`.
-        #[derive(Clone, Copy)]
-        struct StampEntry {
-            log_rowid: Option<i64>,
-            log_ts: Option<i64>,
-        }
-        let mut dedup: HashMap<(&str, &str, &str), StampEntry> =
+        let mut dedup: HashMap<(&'s str, &'s str, &'s str), usize> =
             HashMap::with_capacity(stamps.len());
-        for s in stamps {
+        for (i, s) in stamps.iter().enumerate() {
             let k = (
                 s.target.target_type().as_str(),
                 s.target.value().unwrap_or(""),
                 s.key.as_str(),
             );
-            dedup.insert(
-                k,
-                StampEntry {
-                    log_rowid: s.log_rowid,
-                    log_ts: s.log_ts,
-                },
-            );
+            dedup.insert(k, i);
         }
+        dedup
+            .into_iter()
+            .map(|((ty, val, key), i)| DedupStamp {
+                ty,
+                val,
+                key,
+                log_rowid: stamps[i].log_rowid,
+                log_ts: stamps[i].log_ts,
+            })
+            .collect()
+    }
+
+    fn apply_batch_stamps(
+        path: &Utf8Path,
+        db: &rusqlite::Connection,
+        dedup: &[DedupStamp<'_>],
+        now: i64,
+    ) -> Result<(), GitError> {
+        use std::fmt::Write as _;
+
+        let mut rowids: Vec<i64> = Vec::with_capacity(dedup.len());
+        let mut by_key: Option<rusqlite::CachedStatement<'_>> = None;
+        for s in dedup {
+            if let Some(id) = s.log_rowid {
+                if s.log_ts.is_none_or(|t| t < now) {
+                    rowids.push(id);
+                }
+            } else {
+                let stmt = match by_key.as_mut() {
+                    Some(s) => s,
+                    None => by_key.insert(
+                        db.prepare_cached(
+                            "UPDATE metadata_log SET timestamp = ?1
+                             WHERE rowid = (
+                                 SELECT rowid FROM metadata_log
+                                 WHERE target_type = ?2 AND target_value = ?3 AND key = ?4
+                                 ORDER BY timestamp DESC, rowid DESC LIMIT 1
+                             ) AND timestamp < ?1",
+                        )
+                        .map_err(|e| sql_err(path, e))?,
+                    ),
+                };
+                stmt.execute(rusqlite::params![now, s.ty, s.val, s.key])
+                    .map_err(|e| sql_err(path, e))?;
+            }
+        }
+        if rowids.len() == 1 {
+            db.prepare_cached(
+                "UPDATE metadata_log SET timestamp = ?1 WHERE rowid = ?2 AND timestamp < ?1",
+            )
+            .map_err(|e| sql_err(path, e))?
+            .execute(rusqlite::params![now, rowids[0]])
+            .map_err(|e| sql_err(path, e))?;
+        } else if !rowids.is_empty() {
+            const CHUNK: usize = 250;
+            for chunk in rowids.chunks(CHUNK) {
+                let mut sql = String::with_capacity(72 + chunk.len() * 5);
+                sql.push_str("UPDATE metadata_log SET timestamp = ?1 WHERE rowid IN (");
+                let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
+                params.push(&now);
+                for (i, id) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        sql.push(',');
+                    }
+                    let _ = write!(sql, "?{}", i + 2);
+                    params.push(id);
+                }
+                sql.push_str(") AND timestamp < ?1");
+                db.execute(&sql, params.as_slice())
+                    .map_err(|e| sql_err(path, e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stamp a batch's `metadata_log` rows inside the still-open batch write
+    /// transaction before `COMMIT`, protected by a savepoint so a refused
+    /// stamp rolls back only the timestamp updates while allowing the batch's
+    /// writes to commit.
+    fn stamp_batch_in_tx(
+        path: &Utf8Path,
+        db: &rusqlite::Connection,
+        dedup: &[DedupStamp<'_>],
+        now: i64,
+    ) -> Result<(), GitError> {
         let needs_update = dedup
-            .values()
-            .any(|e| e.log_rowid.is_none() || e.log_ts.is_none_or(|t| t < now));
+            .iter()
+            .any(|s| s.log_rowid.is_none() || s.log_ts.is_none_or(|t| t < now));
         if !needs_update {
             return Ok(());
         }
-        let tx = db.transaction().map_err(|e| sql_err(path, e))?;
-        {
-            let mut by_rowid = tx
-                .prepare(
-                    "UPDATE metadata_log SET timestamp = ?1 WHERE rowid = ?2 AND timestamp < ?1",
-                )
-                .map_err(|e| sql_err(path, e))?;
-            let mut by_key: Option<rusqlite::Statement<'_>> = None;
-            for ((ty, val, key), entry) in dedup {
-                if let Some(id) = entry.log_rowid {
-                    if entry.log_ts.is_none_or(|t| t < now) {
-                        by_rowid
-                            .execute(rusqlite::params![now, id])
-                            .map_err(|e| sql_err(path, e))?;
-                    }
-                } else {
-                    let stmt = match by_key.as_mut() {
-                        Some(s) => s,
-                        None => by_key.insert(
-                            tx.prepare(
-                                "UPDATE metadata_log SET timestamp = ?1
-                                 WHERE rowid = (
-                                     SELECT rowid FROM metadata_log
-                                     WHERE target_type = ?2 AND target_value = ?3 AND key = ?4
-                                     ORDER BY timestamp DESC, rowid DESC LIMIT 1
-                                 ) AND timestamp < ?1",
-                            )
-                            .map_err(|e| sql_err(path, e))?,
-                        ),
-                    };
-                    stmt.execute(rusqlite::params![now, ty, val, key])
-                        .map_err(|e| sql_err(path, e))?;
-                }
+        db.execute_batch("SAVEPOINT vci_stamp")
+            .map_err(|e| sql_err(path, e))?;
+        let res = Self::apply_batch_stamps(path, db, dedup, now);
+        match res {
+            Ok(()) => db
+                .execute_batch("RELEASE vci_stamp")
+                .map_err(|e| sql_err(path, e)),
+            Err(e) => {
+                let _ = db.execute_batch("ROLLBACK TO vci_stamp; RELEASE vci_stamp");
+                Err(e)
             }
         }
-        tx.commit().map_err(|e| sql_err(path, e))
     }
 
     fn stamp_on(
@@ -11423,17 +11828,15 @@ impl<'a> AttestStore<'a> {
     /// still be here then; a journal that recorded no marker keeps every
     /// row. The marker, the journal and the removal are one write
     /// transaction.
-    pub fn compact_store(&self) -> Result<Compacted, GitError> {
-        let _s = vci_core::span!(info, "vci.git_meta", op = "compact_store");
-        let mut out = Compacted::default();
-        let Some((path, mut db)) = self.db_rw()? else {
-            return Ok(out);
-        };
-        let e = |err| sql_err(&path, err);
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(e)?;
-        let marker: Option<i64> = tx
+    /// Safe `metadata_log` retention floor (`min(last_materialized,
+    /// pending_journal_marker)`): `None` when no materialization marker
+    /// exists or an active journal recorded no marker.
+    fn compact_log_floor(
+        path: &Utf8Path,
+        db: &rusqlite::Connection,
+    ) -> Result<Option<i64>, GitError> {
+        let e = |err| sql_err(path, err);
+        let marker: Option<i64> = db
             .query_row(
                 "SELECT last_materialized FROM sync_state WHERE id = 1",
                 [],
@@ -11441,7 +11844,7 @@ impl<'a> AttestStore<'a> {
             )
             .ok()
             .flatten();
-        let journal: i64 = tx
+        let journal: i64 = db
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'vci_serialize_pending'",
                 [],
@@ -11452,7 +11855,7 @@ impl<'a> AttestStore<'a> {
         let pending: Option<Option<i64>> = if journal == 0 {
             None
         } else {
-            match tx.query_row(
+            match db.query_row(
                 "SELECT marker FROM vci_serialize_pending WHERE id = 1",
                 [],
                 |r| r.get::<_, Option<i64>>(0),
@@ -11462,18 +11865,48 @@ impl<'a> AttestStore<'a> {
                 Err(err) => return Err(e(err)),
             }
         };
-        let floor = match (marker, pending) {
+        Ok(match (marker, pending) {
             (Some(m), None) => Some(m),
             (Some(m), Some(Some(p))) => Some(m.min(p)),
             (None, _) | (_, Some(None)) => None,
+        })
+    }
+
+    pub fn compact_store(&self) -> Result<Compacted, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "compact_store");
+        let mut out = Compacted::default();
+        let Some((path, mut db)) = self.db_rw()? else {
+            return Ok(out);
         };
-        if let Some(m) = floor {
+        let e = |err| sql_err(&path, err);
+        // Read-only pre-check avoids opening an `IMMEDIATE` write transaction
+        // and triggering a WAL close-checkpoint when no `metadata_log` rows
+        // qualify for removal (the common case after coalesced prune or on a
+        // steady-state store). When rows do qualify, re-read the marker and
+        // serialization journal atomically inside `BEGIN IMMEDIATE`.
+        let has_old_log = if let Some(m) = Self::compact_log_floor(&path, &db)? {
             let cutoff = m.min(now_ms() - 24 * 60 * 60 * 1000);
-            out.log_rows = tx
-                .execute("DELETE FROM metadata_log WHERE timestamp < ?1", [cutoff])
+            db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM metadata_log WHERE timestamp < ?1)",
+                [cutoff],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(e)?
+        } else {
+            false
+        };
+        if has_old_log {
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(e)?;
+            if let Some(m) = Self::compact_log_floor(&path, &tx)? {
+                let cutoff = m.min(now_ms() - 24 * 60 * 60 * 1000);
+                out.log_rows = tx
+                    .execute("DELETE FROM metadata_log WHERE timestamp < ?1", [cutoff])
+                    .map_err(e)?;
+            }
+            tx.commit().map_err(e)?;
         }
-        tx.commit().map_err(e)?;
         out.vacuumed = compact_sqlite(&db).map_err(e)?;
         Ok(out)
     }
@@ -13454,13 +13887,11 @@ impl<'a> AttestStore<'a> {
         let mut unread: BTreeSet<K> = BTreeSet::new();
         let mut blob_of: BTreeMap<K, String> = BTreeMap::new();
         if let Some((path, db)) = self.db_rw()? {
-            let _ = Self::blob_ref_schema(&db);
+            let cached = self.blob_ref_map("manifest");
             let mut stmt = db
                 .prepare(
-                    "SELECT m.target_type, m.target_value, m.key, m.value, m.is_git_ref, m.is_promised, b.ref \
-                     FROM metadata m LEFT JOIN vci_blob_ref b \
-                       ON m.is_git_ref = 1 AND b.kind = 'manifest' AND b.oid = trim(m.value) \
-                     WHERE m.key >= ?1 AND m.key < ?2 AND m.value_type = 'string'",
+                    "SELECT target_type, target_value, key, value, is_git_ref, is_promised \
+                     FROM metadata WHERE key >= ?1 AND key < ?2 AND value_type = 'string'",
                 )
                 .map_err(|e| sql_err(&path, e))?;
             let rows = stmt
@@ -13472,20 +13903,23 @@ impl<'a> AttestStore<'a> {
                         r.get::<_, String>(3)?,
                         r.get::<_, bool>(4)?,
                         r.get::<_, bool>(5)?,
-                        r.get::<_, Option<String>>(6)?,
                     ))
                 })
                 .map_err(|e| sql_err(&path, e))?;
             for row in rows {
-                let (t, v, k, value, is_ref, promised, named) =
-                    row.map_err(|e| sql_err(&path, e))?;
+                let (t, v, k, value, is_ref, promised) = row.map_err(|e| sql_err(&path, e))?;
                 if parse_key(&k).is_none() {
                     continue;
                 }
+                let named = if is_ref {
+                    cached.get(value.trim())
+                } else {
+                    None
+                };
                 match named {
                     Some(r) if r.is_empty() => {}
                     Some(r) => {
-                        referenced.insert(r);
+                        referenced.insert(r.clone());
                     }
                     None if promised => {}
                     None => {

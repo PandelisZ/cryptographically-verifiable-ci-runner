@@ -1237,3 +1237,297 @@ fn batch_rowid_stamping_deduplicates_repeated_writes_to_same_key() {
         "latest log row should be stamped at finish: {entries:?} vs {finish_start}"
     );
 }
+
+/// Cold `scan_all_cached` persists blob-ref mappings to the rebuildable sidecar
+/// cache without writing to `git-meta.sqlite`, serves warm hits without
+/// re-decoding, and automatically recovers if the sidecar is corrupted.
+#[test]
+fn blob_ref_sidecar_does_not_mutate_sqlite_and_recovers_from_corruption() {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_t, root) = init_repo();
+    let gs = GitMetaStore::new(repo(&root));
+    let big_body = format!(r#"{{"payload":"{}"}}"#, "x".repeat(20_000));
+    gs.put_for_test(A, S1, &hex64(1), None, big_body.as_bytes())
+        .unwrap();
+    let blob_oid = {
+        let mut child = std::process::Command::new("git")
+            .args(["hash-object", "-w", "--stdin"])
+            .current_dir(root.as_std_path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(big_body.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let db_path = root.join(".git/git-meta.sqlite");
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "UPDATE metadata SET value = ?1, is_git_ref = 1 WHERE key LIKE 'vci:attestation:%'",
+            rusqlite::params![blob_oid],
+        )
+        .unwrap();
+    }
+    let gs = GitMetaStore::new(repo(&root));
+    let kind = "sidecar_test_v1";
+    let sidecar = root.join(format!(".git/vci-blob-ref-{kind}.v1"));
+    let _ = std::fs::remove_file(&sidecar);
+    let mtime_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+
+    // Sleep briefly so any unexpected SQLite write would visibly change mtime.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let run_scan = |calls: &AtomicUsize| {
+        gs.scan_all_cached(
+            kind,
+            || (),
+            |_, _env, bytes| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                bytes.len()
+            },
+            |len| Some(len.to_string()),
+            |s| s.parse::<usize>().ok(),
+        )
+        .unwrap()
+    };
+
+    let decode_calls = AtomicUsize::new(0);
+    let cold = run_scan(&decode_calls);
+    assert_eq!(cold.len(), 1);
+    assert_eq!(cold[0].1, big_body.len());
+    assert_eq!(decode_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+        mtime_before,
+        "cold scan_all_cached must not write to git-meta.sqlite"
+    );
+    assert!(sidecar.exists(), "sidecar cache should be written");
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let has_table: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'vci_blob_ref'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            has_table, 0,
+            "vci_blob_ref SQLite table must not be created"
+        );
+    }
+
+    // Warm scan hits sidecar without decoding again.
+    decode_calls.store(0, Ordering::Relaxed);
+    let warm = run_scan(&decode_calls);
+    assert_eq!(warm.len(), 1);
+    assert_eq!(warm[0].1, big_body.len());
+    assert_eq!(decode_calls.load(Ordering::Relaxed), 0);
+
+    // Corrupt the sidecar and confirm scan_all_cached recovers and rebuilds it
+    // without touching git-meta.sqlite.
+    std::fs::write(&sidecar, b"VCIBR1\0\0corrupted-bytes").unwrap();
+    decode_calls.store(0, Ordering::Relaxed);
+    let recovered = run_scan(&decode_calls);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].1, big_body.len());
+    assert_eq!(decode_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+        mtime_before,
+        "recovering from corrupt sidecar must still not mutate git-meta.sqlite"
+    );
+
+    // Subsequent warm scan serves from the rebuilt sidecar.
+    decode_calls.store(0, Ordering::Relaxed);
+    let warm2 = run_scan(&decode_calls);
+    assert_eq!(warm2.len(), 1);
+    assert_eq!(warm2[0].1, big_body.len());
+    assert_eq!(decode_calls.load(Ordering::Relaxed), 0);
+}
+
+/// Bulk removals across the 64-row SQLite chunk boundary preserve exact input
+/// ordering in `metadata_log`, deduplicate repeated items, skip missing items,
+/// upsert `tombstones`, and still fire `vci_cover_gone_rows`.
+#[test]
+fn bulk_remove_envelopes_and_project_keys_preserve_order_duplicates_and_triggers() {
+    let (_t, root) = init_repo();
+    let gs = GitMetaStore::new(repo(&root));
+    let mut envs = Vec::new();
+    let batch = gs.batch().unwrap();
+    for i in 0..75u8 {
+        let e = gs
+            .put_for_test(
+                &format!("src/u{i:03}.test.ts"),
+                S1,
+                &hex64(i + 1),
+                None,
+                format!("body-{i}").as_bytes(),
+            )
+            .unwrap();
+        envs.push(e);
+    }
+    let mut roots = Vec::new();
+    for i in 0..70u8 {
+        let r = hex64(100 + i);
+        gs.put_manifest(&r, &manifest(&format!("m-{i}"))).unwrap();
+        roots.push(r);
+    }
+    assert!(batch.finish().unwrap().is_empty());
+
+    // Build a removal list with reversed order, a duplicate, and a missing row.
+    let mut to_remove: Vec<StoredEnvelope> = envs[..70].iter().rev().cloned().collect();
+    to_remove.push(envs[0].clone()); // duplicate of already-removed item
+    let mut missing = envs[70].clone();
+    missing.key = format!("{}-missing", missing.key);
+    to_remove.push(missing);
+
+    let removed = gs.remove(to_remove).unwrap();
+    assert_eq!(removed.len(), 70);
+    // Exact input order (reversed 69..=0).
+    for (pos, e) in removed.iter().enumerate() {
+        assert_eq!(e.key, envs[69 - pos].key);
+    }
+    assert_eq!(gs.count().unwrap(), 5);
+
+    // Check `metadata_log` insertion order matches returned removal order.
+    let db = rusqlite::Connection::open(root.join(".git/git-meta.sqlite")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT key FROM metadata_log WHERE operation = 'rm' AND key LIKE 'vci:attestation:%' ORDER BY rowid ASC")
+        .unwrap();
+    let log_keys: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(log_keys.len(), 70);
+    for (pos, k) in log_keys.iter().enumerate() {
+        assert_eq!(*k, envs[69 - pos].key);
+    }
+    let tomb_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM tombstones WHERE tombstone_type = 'metadata' AND key LIKE 'vci:attestation:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tomb_count, 70);
+
+    // Bulk manifest removal over the chunk boundary also removes exact count.
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let removed_manifests = gs.remove_manifests(&root_refs).unwrap();
+    assert_eq!(removed_manifests, 70);
+    assert!(gs.manifest_roots().unwrap().is_empty());
+}
+
+/// Chunked `apply_batch_stamps` (>250 rowids) stamps every row inside the
+/// transaction before `COMMIT` and leaves a 0-byte WAL.
+#[test]
+fn batch_stamps_over_chunk_boundary_in_tx_before_commit() {
+    let (_t, root) = init_repo();
+    let gs = GitMetaStore::new(repo(&root));
+    gs.put_manifest(&hex64(0xf0), &manifest("seed")).unwrap();
+
+    let batch = gs.batch().unwrap();
+    for i in 0..260u16 {
+        let mut h = [0u8; 32];
+        h[0] = (i >> 8) as u8;
+        h[1] = (i & 0xff) as u8;
+        h[31] = 0xab;
+        let root_hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+        gs.put_manifest(&root_hex, &manifest(&format!("m-{i}")))
+            .unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let finish_start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(batch.finish().unwrap().is_empty());
+
+    let wal = root.join(".git/git-meta.sqlite-wal");
+    assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+
+    let db = rusqlite::Connection::open(root.join(".git/git-meta.sqlite")).unwrap();
+    let stamped: i64 = db
+        .query_row(
+            "SELECT count(*) FROM metadata_log WHERE key LIKE 'vci:manifest:%' AND timestamp >= ?1",
+            [finish_start],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stamped, 260);
+}
+
+/// `finish_without_checkpoint` commits writes visibly so a subsequent
+/// `compact()` call checkpoints the WAL once, removes `-wal`, and leaves
+/// steady-state `compact_store` as a read-only fast path.
+#[test]
+fn finish_without_checkpoint_commits_and_compact_store_fast_path_cleans_wal() {
+    let (_t, root) = init_repo();
+    let gs = GitMetaStore::new(repo(&root));
+    let e1 = gs
+        .put_for_test(A, S1, &hex64(1), None, &env("a", &hex64(0xe1)))
+        .unwrap();
+    let e2 = gs
+        .put_for_test(B, S1, &hex64(2), None, &env("b", &hex64(0xe2)))
+        .unwrap();
+    // Seed an old materialized log row (>2 days old) and sync_state marker.
+    {
+        let db = rusqlite::Connection::open(root.join(".git/git-meta.sqlite")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let old = now - 3 * 86_400 * 1000;
+        db.execute(
+            "INSERT OR REPLACE INTO sync_state (id, last_materialized) VALUES (1, ?1)",
+            [now - 1000],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE metadata_log SET timestamp = ?1 WHERE key = ?2",
+            rusqlite::params![old, e2.key],
+        )
+        .unwrap();
+    }
+
+    let r = repo(&root);
+    let batch = AttestStore::new(&r).batch().unwrap();
+    gs.remove(vec![e1]).unwrap();
+    let compacted_in_batch = gs.compact_log_in_batch().unwrap();
+    assert_eq!(compacted_in_batch, 1);
+    assert!(batch.finish_without_checkpoint().unwrap().is_empty());
+
+    // Immediately visible to a fresh reader.
+    let left = GitMetaStore::new(repo(&root)).read_all().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].key, e2.key);
+
+    // `compact()` drops pooled readers and checkpoints cleanly, leaving no WAL.
+    assert!(gs.compact().unwrap().is_none());
+    let wal = root.join(".git/git-meta.sqlite-wal");
+    assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+
+    // Second `compact_store()` hits the read-only fast path without mutating SQLite.
+    let db_path = root.join(".git/git-meta.sqlite");
+    let mtime_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let c2 = AttestStore::new(&r).compact_store().unwrap();
+    assert_eq!(c2.log_rows, 0);
+    assert!(c2.vacuumed.is_none());
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+        mtime_before,
+        "steady-state compact_store should not mutate git-meta.sqlite"
+    );
+}

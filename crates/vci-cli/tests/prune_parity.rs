@@ -697,3 +697,45 @@ fn prune_objects_and_batched_manifests_match_across_git_meta_and_sqlite() {
             .contains("vci prune: 6 unreferenced object(s) removed")
     );
 }
+
+#[test]
+fn git_meta_prune_dry_run_preserves_sqlite_mtime_and_superseded_leaves_clean_wal() {
+    let now = jiff::Timestamp::now().as_second();
+    let w = world();
+    let root_u8 = camino::Utf8Path::from_path(&w.root).unwrap();
+    let gm = GitMetaStore::new(Repo::discover(root_u8).unwrap());
+    fill_m(&gm, &w, now, true);
+    drop(gm);
+
+    let db_path = w.root.join(".git/git-meta.sqlite");
+    let mtime_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let dry = vci(&w.root, &["prune", "--dry-run", "--superseded"], &[]);
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+        mtime_before,
+        "vci prune --dry-run must not mutate git-meta.sqlite"
+    );
+
+    let run = vci(&w.root, &["prune", "--superseded"], &[]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let wal = w.root.join(".git/git-meta.sqlite-wal");
+    assert_eq!(
+        std::fs::metadata(&wal).map_or(0, |m| m.len()),
+        0,
+        "vci prune --superseded must leave 0-byte or absent WAL"
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stdout).replace("would remove ", "removed ");
+    let run_out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(dry_out, run_out);
+}
