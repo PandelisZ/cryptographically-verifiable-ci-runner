@@ -1031,16 +1031,36 @@ impl RailsAdapter {
             return Ok(p);
         }
 
-        let (mut p, raw_line, raw_deps) =
-            self.run_probe_script_with_raw(env, &light_script(rails_app), rails_app, &loaded)?;
+        let (mut p, raw_line, direct_deps, raw_deps) = if let Some(direct) =
+            crate::rails_probe::try_direct_ruby_light_probe(&crate::rails_probe::DirectProbeInput {
+                ruby: &self.ruby,
+                project_dir: &self.project_dir,
+                repo_root: &self.repo_root(),
+                gemfile: &self.gemfile(),
+                loaded: &loaded,
+                rails_app,
+                env,
+            })
+            && let Ok(probe) = parse_probe(&direct.probe_line, &self.gemfile(), rails_app)
+        {
+            (probe, direct.probe_line, Some(direct.deps), None)
+        } else {
+            let (probe, raw_line, raw_deps) =
+                self.run_probe_script_with_raw(env, &light_script(rails_app), rails_app, &loaded)?;
+            (probe, raw_line, None, raw_deps)
+        };
         if p.db_error.is_none()
             && p.natives.is_empty()
             && let Some(key) = cache_key.as_deref()
             && !cache_dirs.is_empty()
-            && let Some(deps_line) = raw_deps.as_deref()
-            && let Ok(deps) = serde_json::from_str::<RailsLightDeps>(deps_line)
         {
-            write_rails_light_cache(&cache_dirs, key, &raw_line, &deps);
+            if let Some(deps) = direct_deps.as_ref() {
+                write_rails_light_cache(&cache_dirs, key, &raw_line, deps);
+            } else if let Some(deps_line) = raw_deps.as_deref()
+                && let Ok(deps) = serde_json::from_str::<RailsLightDeps>(deps_line)
+            {
+                write_rails_light_cache(&cache_dirs, key, &raw_line, &deps);
+            }
         }
         if let Some(why) = p.db_error.take() {
             let booted = self.probe(env).map_err(|e| AdapterError::NotFound(format!(
@@ -2892,12 +2912,12 @@ const RAILS_LIGHT_CACHE_BUCKET: &str = "rails-light-v2";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RailsLightDeps {
-    has_path_gem: bool,
-    gem_paths: Vec<String>,
-    spec_files: Vec<String>,
-    ext_files: Vec<String>,
-    zoneinfo_files: Vec<String>,
+pub(crate) struct RailsLightDeps {
+    pub(crate) has_path_gem: bool,
+    pub(crate) gem_paths: Vec<String>,
+    pub(crate) spec_files: Vec<String>,
+    pub(crate) ext_files: Vec<String>,
+    pub(crate) zoneinfo_files: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2914,7 +2934,7 @@ struct RailsLightCacheEntry {
 /// read environment variables, external files, or arbitrary runtime state not
 /// covered by the light-probe cache key. Any dynamic construct causes the
 /// cache to be bypassed and the live probe to run.
-fn gemfile_is_dynamic(content: &str) -> bool {
+pub(crate) fn gemfile_is_dynamic(content: &str) -> bool {
     const DYNAMIC_IDENTS: &[&str] = &[
         "ENV",
         "eval_gemfile",

@@ -3407,6 +3407,25 @@ class CollectorTest < Minitest::Test
     assert_empty Dir.glob(File.join(@out, "batch", "share-data-*.bin"))
   end
 
+  def test_after_require_does_not_pollute_autoload_lookups_while_real_const_defined_records
+    put("lib/loaded_mod.rb", "module LoadedMod; end\n")
+    put("lib/auto_mod.rb", "module AutoMod; end\n")
+    lines = collect(<<~RUBY, env: { "VCI_RAILS_AUTOLOAD_LOOKUPS" => "1" })
+      require_relative "lib/loaded_mod"
+      autoload :AutoMod, File.expand_path("lib/auto_mod")
+      raise "unexpected" if Object.const_defined?(:UserMissingConst, false)
+      raise "unexpected" unless Object.const_defined?(:LoadedMod, false)
+      raise "unexpected" unless Object.const_defined?(:AutoMod, false)
+    RUBY
+    misses = lines.select { |r| r["kind"] == "autoload_miss" }.map { |r| r["name"] }
+    assert_includes misses, "UserMissingConst"
+    assert_includes misses, "AutoMod"
+    refute_includes misses, "LoadedMod"
+    %w[FFI Vips SimpleCov PG Mysql2 Trilogy PTY Fiddle].each do |hook_const|
+      refute_includes misses, hook_const, "after_require should not record #{hook_const} as an autoload_miss"
+    end
+  end
+
   # A batch file's output lines as vci reads them (rails.rs, read_batch):
   # when they name the lines the files of their boot share, those lines
   # (their content as named, but those dropped), then the file's own.

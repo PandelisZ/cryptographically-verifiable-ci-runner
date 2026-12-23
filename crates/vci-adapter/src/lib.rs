@@ -16,6 +16,7 @@ mod nodetest;
 mod pytest;
 mod pytest_list;
 mod rails;
+mod rails_probe;
 mod vitest;
 
 use std::collections::BTreeMap;
