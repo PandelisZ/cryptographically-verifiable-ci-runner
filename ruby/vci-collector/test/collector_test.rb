@@ -3756,6 +3756,28 @@ class CollectorTest < Minitest::Test
     assert_includes err2, "VCI_UNHANDLED_BOOM"
   end
 
+  def test_probe_emits_boot_deps_json
+    put("boot_dep_helper.rb", "BOOT_DEP_HELPER_LOADED = true\n")
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "probe",
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo, "TMPDIR" => @tmpdir,
+      "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    out, err, st = Open3.capture3(env, RbConfig.ruby, "-e", "require_relative 'boot_dep_helper'", chdir: @repo)
+    assert st.success?, err
+    probe_line = out.lines.find { |l| l.start_with?("VCI-PROBE ") }
+    deps_line = out.lines.find { |l| l.start_with?("VCI-PROBE-BOOT-DEPS ") }
+    assert probe_line, "expected VCI-PROBE line: #{out}"
+    assert deps_line, "expected VCI-PROBE-BOOT-DEPS line: #{out}"
+    deps = JSON.parse(deps_line.sub(/\AVCI-PROBE-BOOT-DEPS /, ""))
+    assert_equal false, deps["hasPathGem"]
+    assert_includes deps["loadedFiles"], File.realpath(File.join(@repo, "boot_dep_helper.rb"))
+    assert_kind_of Array, deps["gemPaths"]
+    assert_kind_of Array, deps["specFiles"]
+    assert_kind_of Array, deps["extFiles"]
+    assert_kind_of Array, deps["zoneinfoFiles"]
+  end
+
   # A batch file's output lines as vci reads them (rails.rs, read_batch):
   # when they name the lines the files of their boot share, those lines
   # (their content as named, but those dropped), then the file's own.

@@ -35,7 +35,7 @@
 //! setup, and both when both are present (each file runs with its own
 //! runner, as long as RSpec's file pattern lists no Minitest file).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -48,8 +48,12 @@ use sha2::{Digest as _, Sha256};
 
 use crate::pytest::{
     OneRun, StatFingerprint, env_var_pub, hash_env_matching, hash_optional_file,
-    hash_required_file, per_file_jobs, probe_cache_dirs, probe_cache_disabled, read_checked_cache,
+    hash_required_file, per_file_jobs, probe_cache_disabled, read_checked_cache,
     resolve_native_executable, stat_fingerprint, write_checked_cache,
+};
+use crate::rails_probe::{
+    TrackedFileEntry, collect_tracked_file, current_unix_secs, rails_xdg_cache_dirs,
+    verify_tracked_file,
 };
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -1007,7 +1011,7 @@ impl RailsAdapter {
             dirs.tmpdir.as_std_path(),
             dirs.out.as_std_path(),
         ];
-        probe_cache_dirs(&self.project_dir, &self.raw_project_dir, env, "gem-verify")
+        rails_xdg_cache_dirs(&self.project_dir, &self.raw_project_dir, env, "gem-verify")
             .into_iter()
             .find(|dir| {
                 let p = dir.as_std_path();
@@ -1064,7 +1068,7 @@ impl RailsAdapter {
         let loaded = self.light_probe_file()?;
         let cache_key = self.light_probe_cache_key(env, rails_app, &loaded);
         let cache_dirs = if cache_key.is_some() {
-            probe_cache_dirs(
+            rails_xdg_cache_dirs(
                 &self.project_dir,
                 &self.raw_project_dir,
                 env,
@@ -1083,6 +1087,7 @@ impl RailsAdapter {
             crate::rails_probe::try_direct_ruby_light_probe(&crate::rails_probe::DirectProbeInput {
                 ruby: &self.ruby,
                 project_dir: &self.project_dir,
+                raw_project_dir: &self.raw_project_dir,
                 repo_root: &self.repo_root(),
                 gemfile: &self.gemfile(),
                 loaded: &loaded,
@@ -1093,7 +1098,7 @@ impl RailsAdapter {
         {
             (probe, direct.probe_line, Some(direct.deps), None)
         } else {
-            let (probe, raw_line, raw_deps) =
+            let (probe, raw_line, raw_deps, _) =
                 self.run_probe_script_with_raw(env, &light_script(rails_app), rails_app, &loaded)?;
             (probe, raw_line, None, raw_deps)
         };
@@ -1358,8 +1363,27 @@ impl RailsAdapter {
         rails_app: bool,
         loaded: &Utf8Path,
     ) -> Result<Probe, AdapterError> {
-        let (probe, _, _) = self.run_probe_script_with_raw(env, script, rails_app, loaded)?;
+        let (probe, _, _, _) = self.run_probe_script_with_raw(env, script, rails_app, loaded)?;
         Ok(probe)
+    }
+
+    fn run_probe_with_deps(
+        &self,
+        env: &ChildEnv,
+    ) -> Result<(Probe, Option<RailsBootDeps>), AdapterError> {
+        let rails_app = !self.plain_ruby();
+        let script = if rails_app {
+            BOOT_SCRIPT
+        } else {
+            "require \"bundler/setup\""
+        };
+        let collector = self.collector_file()?;
+        let (probe, _, _, boot_deps_raw) =
+            self.run_probe_script_with_raw(env, script, rails_app, &collector)?;
+        let boot_deps = boot_deps_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<RailsBootDeps>(s).ok());
+        Ok((probe, boot_deps))
     }
 
     fn run_probe_script_with_raw(
@@ -1368,7 +1392,7 @@ impl RailsAdapter {
         script: &str,
         rails_app: bool,
         loaded: &Utf8Path,
-    ) -> Result<(Probe, String, Option<String>), AdapterError> {
+    ) -> Result<(Probe, String, Option<String>, Option<String>), AdapterError> {
         let _s = vci_core::span!(
             info,
             "vci.adapter.tool",
@@ -1433,8 +1457,13 @@ impl RailsAdapter {
             .rev()
             .find_map(|l| l.strip_prefix("VCI-PROBE-DEPS "))
             .map(str::to_owned);
+        let boot_deps = stdout
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("VCI-PROBE-BOOT-DEPS "))
+            .map(str::to_owned);
         let probe = parse_probe(line, &self.gemfile(), rails_app)?;
-        Ok((probe, line.to_owned(), deps))
+        Ok((probe, line.to_owned(), deps, boot_deps))
     }
 
     /// The toolchain of the booted application, as [`Adapter::tool_versions`]
@@ -1502,6 +1531,15 @@ impl RailsAdapter {
         env: &ChildEnv,
         booted: Result<Probe, AdapterError>,
     ) -> Result<(), AdapterError> {
+        self.verify_booted_probe_with_deps(env, booted, None)
+    }
+
+    fn verify_booted_probe_with_deps(
+        &self,
+        env: &ChildEnv,
+        booted: Result<Probe, AdapterError>,
+        boot_deps: Option<&RailsBootDeps>,
+    ) -> Result<(), AdapterError> {
         if let Some(res) = self.boot_checked.get() {
             return res.clone().map_err(AdapterError::NotFound);
         }
@@ -1516,6 +1554,12 @@ impl RailsAdapter {
                 let diffs = probe_differences(&light, &booted);
                 if diffs.is_empty() {
                     let _ = self.boot_checked.set(Ok(()));
+                    if booted.natives.is_empty()
+                        && booted.db_error.is_none()
+                        && let Some(deps) = boot_deps
+                    {
+                        self.maybe_write_boot_check_cache(env, &light, deps);
+                    }
                     Ok(())
                 } else {
                     let msg = format!(
@@ -1546,8 +1590,13 @@ impl RailsAdapter {
                 what: "Rails application probe".into(),
                 detail: format!("no VCI-PROBE line in boot probe {path}"),
             })?;
+        let boot_deps = text
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("VCI-PROBE-BOOT-DEPS "))
+            .and_then(|s| serde_json::from_str::<RailsBootDeps>(s).ok());
         let parsed = parse_probe(line, &self.gemfile(), true);
-        self.verify_booted_probe(env, parsed)?;
+        self.verify_booted_probe_with_deps(env, parsed, boot_deps.as_ref())?;
         Ok(true)
     }
 
@@ -1557,11 +1606,99 @@ impl RailsAdapter {
         std::fs::write(path, format_light_probe(&light, &self.gemfile())).ok()
     }
 
+    fn boot_check_cache_key(&self, env: &ChildEnv, light: &Probe) -> Option<String> {
+        if self.plain_ruby()
+            || probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE")
+            || probe_cache_disabled(env, RAILS_BOOT_CHECK_CACHE_ENV)
+        {
+            return None;
+        }
+        let loaded = self.light_probe_file().ok()?;
+        let light_key = self.light_probe_cache_key(env, true, &loaded)?;
+        let collector = self.collector_file().ok()?;
+
+        let mut h = Sha256::new();
+        h.update(b"vci-rails-boot-check-v1\0");
+        h.update(light_key.as_bytes());
+        h.update(b"\0");
+        hash_required_file(&mut h, "vci_collector.rb", collector.as_std_path()).ok()?;
+        let light_summary = format_light_probe(light, &self.gemfile());
+        h.update(b"light_summary\0");
+        h.update((light_summary.len() as u64).to_le_bytes());
+        h.update(light_summary.as_bytes());
+        h.update(b"\0");
+        hash_env_matching(&mut h, env, |k| !is_boot_check_ignored_env(k));
+
+        for rel in [
+            "spec/rails_helper.rb",
+            "spec/spec_helper.rb",
+            "test/test_helper.rb",
+            ".rspec",
+            "config.ru",
+            "Rakefile",
+            "db/schema.rb",
+            "db/structure.sql",
+        ] {
+            hash_optional_regular_file(&mut h, rel, self.project_dir.join(rel).as_std_path())?;
+        }
+        hash_tree_contents_and_names(
+            &mut h,
+            "config",
+            self.project_dir.join("config").as_std_path(),
+        )?;
+        Some(hex::encode(h.finalize()))
+    }
+
+    fn boot_check_cache_dirs(&self, env: &ChildEnv) -> Vec<Utf8PathBuf> {
+        rails_xdg_cache_dirs(
+            &self.project_dir,
+            &self.raw_project_dir,
+            env,
+            RAILS_BOOT_CHECK_CACHE_BUCKET,
+        )
+    }
+
+    fn try_cached_boot_check(&self, env: &ChildEnv) -> bool {
+        let Ok(light) = self.light_probe(env) else {
+            return false;
+        };
+        let Some(key) = self.boot_check_cache_key(env, &light) else {
+            return false;
+        };
+        let dirs = self.boot_check_cache_dirs(env);
+        if dirs.is_empty() {
+            return false;
+        }
+        if read_boot_check_cache(&dirs, &key, &self.project_dir, &self.repo_root()) {
+            let _ = self.boot_checked.set(Ok(()));
+            return true;
+        }
+        false
+    }
+
+    fn maybe_write_boot_check_cache(&self, env: &ChildEnv, light: &Probe, deps: &RailsBootDeps) {
+        if deps.has_path_gem {
+            return;
+        }
+        let Some(key) = self.boot_check_cache_key(env, light) else {
+            return;
+        };
+        let dirs = self.boot_check_cache_dirs(env);
+        if dirs.is_empty() {
+            return;
+        }
+        if read_boot_check_cache(&dirs, &key, &self.project_dir, &self.repo_root()) {
+            return;
+        }
+        write_boot_check_cache(&dirs, &key, &self.project_dir, &self.repo_root(), deps);
+    }
+
     /// Ensure the booted application has been verified before `run_collect_timed`
     /// returns. When no test process booted Rails (e.g., only a plain
     /// `spec_helper` spec ran in a Rails project) and the run could otherwise
-    /// attest or exit cleanly, fall back to booting the application once via
-    /// [`RailsAdapter::probe`].
+    /// attest or exit cleanly, reuse a fail-closed cached boot check when
+    /// nothing affecting Rails boot changed, or fall back to booting the
+    /// application once via [`RailsAdapter::run_probe_with_deps`].
     fn finish_boot_check(
         &self,
         env: &ChildEnv,
@@ -1580,8 +1717,17 @@ impl RailsAdapter {
                 .is_some_and(|r| r.state == "passed" && r.failed == 0)
         });
         if has_passing || exit == Some(0) {
-            let booted = self.probe(env);
-            self.verify_booted_probe(env, booted)?;
+            if self.try_cached_boot_check(env) {
+                return Ok(());
+            }
+            match self.run_probe_with_deps(env) {
+                Ok((booted, boot_deps)) => {
+                    self.verify_booted_probe_with_deps(env, Ok(booted), boot_deps.as_ref())?;
+                }
+                Err(e) => {
+                    self.verify_booted_probe_with_deps(env, Err(e), None)?;
+                }
+            }
         }
         Ok(())
     }
@@ -3151,6 +3297,370 @@ fn write_rails_light_cache(
         gem_paths,
         spec_files,
         ext_files,
+        zoneinfo_files,
+    };
+    write_checked_cache(dirs, key, &entry);
+}
+
+const RAILS_BOOT_CHECK_CACHE_BUCKET: &str = "rails-boot-check-v1";
+const RAILS_BOOT_CHECK_CACHE_ENV: &str = "VCI_RAILS_BOOT_CHECK_CACHE";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RailsBootDeps {
+    has_path_gem: bool,
+    loaded_files: Vec<String>,
+    gem_paths: Vec<String>,
+    spec_files: Vec<String>,
+    ext_files: Vec<String>,
+    zoneinfo_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DirSnapshot {
+    path: String,
+    exists: bool,
+    is_db_tree: bool,
+    entries: Vec<(String, bool)>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RailsBootCheckCacheEntry {
+    written_at_sec: i64,
+    dir_snapshots: Vec<DirSnapshot>,
+    tracked_files: Vec<TrackedFileEntry>,
+    gem_paths: Vec<(String, StatFingerprint)>,
+    spec_and_ext_files: Vec<TrackedFileEntry>,
+    zoneinfo_files: Vec<(String, Option<TrackedFileEntry>)>,
+}
+
+fn is_boot_check_ignored_env(k: &str) -> bool {
+    matches!(
+        k,
+        "RUBYLIB"
+            | "RUBYOPT"
+            | "TMPDIR"
+            | "RAILS_ENV"
+            | "RACK_ENV"
+            | "PARALLEL_WORKERS"
+            | "DISABLE_SPRING"
+            | "DISABLE_BOOTSNAP"
+            | "BUNDLE_GEMFILE"
+            | "SPRING_SERVER_COMMAND"
+            | "SHLVL"
+            | "_"
+            | "PWD"
+            | "OLDPWD"
+            | "TERM"
+            | "COLORTERM"
+            | "RUST_LOG"
+            | "VCI_OUT"
+            | "VCI_TEST_ID"
+            | "VCI_ROOT"
+            | "VCI_REPO"
+            | "VCI_TIMING"
+            | "VCI_PROFILE"
+            | "VCI_PROBE_CACHE"
+            | "VCI_SIGNING_KEY"
+            | "VCI_STORE_URL"
+            | "VCI_STORE_TOKEN"
+            | "VCI_OTEL_ENDPOINT"
+    ) || k.starts_with("VCI_RAILS_")
+        || k.starts_with("OTEL_")
+}
+
+fn hash_optional_regular_file(h: &mut Sha256, label: &str, path: &Path) -> Option<()> {
+    h.update(label.as_bytes());
+    h.update(b"\0");
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            h.update(b"A\0");
+            Some(())
+        }
+        Ok(meta) if meta.file_type().is_file() => {
+            let bytes = std::fs::read(path).ok()?;
+            h.update(b"F");
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+            h.update(b"\0");
+            Some(())
+        }
+        // Symlink, directory, special file, or IO error -> fail closed.
+        _ => None,
+    }
+}
+
+fn hash_tree_contents_and_names(h: &mut Sha256, label: &str, root: &Path) -> Option<()> {
+    h.update(label.as_bytes());
+    h.update(b"\0");
+    match std::fs::symlink_metadata(root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            h.update(b"A\0");
+            return Some(());
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            h.update(b"D\0");
+        }
+        _ => return None,
+    }
+    hash_dir_recursive(h, root)
+}
+
+fn hash_dir_recursive(h: &mut Sha256, dir: &Path) -> Option<()> {
+    let mut names: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        names.push((name, entry.path()));
+    }
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    h.update((names.len() as u64).to_le_bytes());
+    for (name, path) in names {
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return None;
+        }
+        if ft.is_dir() {
+            h.update(b"D");
+            h.update((name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+            h.update(b"\0");
+            hash_dir_recursive(h, &path)?;
+        } else if ft.is_file() {
+            let bytes = std::fs::read(&path).ok()?;
+            h.update(b"F");
+            h.update((name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+            h.update(b"\0");
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+            h.update(b"\0");
+        } else {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn is_runtime_sqlite_db_entry(name: &str) -> bool {
+    name.ends_with(".sqlite3")
+        || name.ends_with(".sqlite3-wal")
+        || name.ends_with(".sqlite3-shm")
+        || name.ends_with(".sqlite3-journal")
+}
+
+fn read_dir_snapshot_entries(dir: &Path, is_db_tree: bool) -> Option<Vec<(String, bool)>> {
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        if is_db_tree && is_runtime_sqlite_db_entry(&name) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return None;
+        }
+        if ft.is_dir() {
+            entries.push((name, true));
+        } else if ft.is_file() {
+            entries.push((name, false));
+        } else {
+            return None;
+        }
+    }
+    entries.sort();
+    Some(entries)
+}
+
+fn walk_boot_check_dir(
+    dir: &Path,
+    is_db_tree: bool,
+    snapshots: &mut Vec<DirSnapshot>,
+    files: &mut BTreeSet<PathBuf>,
+) -> Option<()> {
+    let entries = read_dir_snapshot_entries(dir, is_db_tree)?;
+    let subdirs: Vec<PathBuf> = entries
+        .iter()
+        .filter_map(|(name, is_dir)| is_dir.then(|| dir.join(name)))
+        .collect();
+    for (name, is_dir) in &entries {
+        if !*is_dir {
+            files.insert(dir.join(name));
+        }
+    }
+    snapshots.push(DirSnapshot {
+        path: dir.to_string_lossy().into_owned(),
+        exists: true,
+        is_db_tree,
+        entries,
+    });
+    for sub in subdirs {
+        walk_boot_check_dir(&sub, is_db_tree, snapshots, files)?;
+    }
+    Some(())
+}
+
+fn walk_boot_check_trees(project_dir: &Utf8Path) -> Option<(Vec<DirSnapshot>, BTreeSet<PathBuf>)> {
+    let mut snapshots = Vec::new();
+    let mut files = BTreeSet::new();
+    for (rel, is_db_tree) in [("app", false), ("lib", false), ("db", true)] {
+        let root = project_dir.join(rel);
+        let root_p = root.as_std_path();
+        match std::fs::symlink_metadata(root_p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                snapshots.push(DirSnapshot {
+                    path: root.as_str().to_owned(),
+                    exists: false,
+                    is_db_tree,
+                    entries: Vec::new(),
+                });
+            }
+            Ok(meta) if meta.file_type().is_dir() => {
+                walk_boot_check_dir(root_p, is_db_tree, &mut snapshots, &mut files)?;
+            }
+            _ => return None,
+        }
+    }
+    Some((snapshots, files))
+}
+
+fn is_inside_project_or_repo(path: &Path, project_dir: &Utf8Path, repo_root: &Utf8Path) -> bool {
+    path.starts_with(project_dir.as_std_path()) || path.starts_with(repo_root.as_std_path())
+}
+
+fn read_boot_check_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+) -> bool {
+    let Some(entry) = read_checked_cache::<RailsBootCheckCacheEntry>(dirs, key) else {
+        return false;
+    };
+    for snap in &entry.dir_snapshots {
+        let p = Path::new(&snap.path);
+        if !snap.exists {
+            match std::fs::symlink_metadata(p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return false,
+            }
+        }
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
+            return false;
+        };
+        if !meta.file_type().is_dir() {
+            return false;
+        }
+        let Some(entries) = read_dir_snapshot_entries(p, snap.is_db_tree) else {
+            return false;
+        };
+        if entries != snap.entries {
+            return false;
+        }
+    }
+    for f in &entry.tracked_files {
+        let reject_symlinks = is_inside_project_or_repo(Path::new(&f.path), project_dir, repo_root);
+        if !verify_tracked_file(f, entry.written_at_sec, reject_symlinks) {
+            return false;
+        }
+    }
+    for (path, expected) in &entry.gem_paths {
+        if stat_fingerprint(Path::new(path)).as_ref() != Some(expected) {
+            return false;
+        }
+    }
+    for f in &entry.spec_and_ext_files {
+        if !verify_tracked_file(f, entry.written_at_sec, false) {
+            return false;
+        }
+    }
+    for (path, expected) in &entry.zoneinfo_files {
+        match expected {
+            None => {
+                if Path::new(path).exists() {
+                    return false;
+                }
+            }
+            Some(tracked) => {
+                if !verify_tracked_file(tracked, entry.written_at_sec, false) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn write_boot_check_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    deps: &RailsBootDeps,
+) {
+    if deps.has_path_gem {
+        return;
+    }
+    let Some((dir_snapshots, mut file_paths)) = walk_boot_check_trees(project_dir) else {
+        return;
+    };
+    for p in &deps.loaded_files {
+        file_paths.insert(PathBuf::from(p));
+    }
+    let mut tracked_files = Vec::with_capacity(file_paths.len());
+    for p in &file_paths {
+        let reject_symlinks = is_inside_project_or_repo(p, project_dir, repo_root);
+        let Some(entry) = collect_tracked_file(p, reject_symlinks) else {
+            return;
+        };
+        tracked_files.push(entry);
+    }
+
+    let mut gem_paths = Vec::with_capacity(deps.gem_paths.len());
+    for p in &deps.gem_paths {
+        let Some(st) = stat_fingerprint(Path::new(p)) else {
+            return;
+        };
+        gem_paths.push((p.clone(), st));
+    }
+
+    let mut spec_and_ext_set = BTreeSet::new();
+    for p in deps.spec_files.iter().chain(deps.ext_files.iter()) {
+        spec_and_ext_set.insert(p.clone());
+    }
+    let mut spec_and_ext_files = Vec::with_capacity(spec_and_ext_set.len());
+    for p in &spec_and_ext_set {
+        let Some(entry) = collect_tracked_file(Path::new(p), false) else {
+            return;
+        };
+        spec_and_ext_files.push(entry);
+    }
+
+    let mut zoneinfo_files = Vec::with_capacity(deps.zoneinfo_files.len());
+    for p in &deps.zoneinfo_files {
+        match std::fs::metadata(p) {
+            Ok(_) => {
+                let Some(tracked) = collect_tracked_file(Path::new(p), false) else {
+                    return;
+                };
+                zoneinfo_files.push((p.clone(), Some(tracked)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                zoneinfo_files.push((p.clone(), None));
+            }
+            Err(_) => return,
+        }
+    }
+
+    let entry = RailsBootCheckCacheEntry {
+        written_at_sec: current_unix_secs(),
+        dir_snapshots,
+        tracked_files,
+        gem_paths,
+        spec_and_ext_files,
         zoneinfo_files,
     };
     write_checked_cache(dirs, key, &entry);
@@ -4841,5 +5351,289 @@ end
         };
         write_rails_light_cache(&dirs, "rk-path", line, &path_deps);
         assert!(read_rails_light_cache(&dirs, "rk-path", gf, true).is_none());
+    }
+
+    #[test]
+    fn rails_boot_check_cache_key_invalidates_on_config_helper_lockfile_env_and_symlink() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let proj = base.join("app");
+        let collector_dir = base.join("collector");
+        std::fs::create_dir_all(proj.join("config/initializers")).unwrap();
+        std::fs::create_dir_all(proj.join("spec")).unwrap();
+        std::fs::create_dir_all(proj.join("db")).unwrap();
+        std::fs::create_dir_all(&collector_dir).unwrap();
+
+        std::fs::write(proj.join("Gemfile"), "source \"https://rubygems.org\"\ngem \"railties\"\n")
+            .unwrap();
+        std::fs::write(
+            proj.join("Gemfile.lock"),
+            "GEM\n  specs:\n    railties (8.1.3)\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("config/environment.rb"), "# env\n").unwrap();
+        std::fs::write(proj.join("config/application.rb"), "# app v1\n").unwrap();
+        std::fs::write(proj.join("config/database.yml"), "test:\n  adapter: sqlite3\n").unwrap();
+        std::fs::write(proj.join("spec/rails_helper.rb"), "require 'spec_helper'\n").unwrap();
+        std::fs::write(proj.join("spec/spec_helper.rb"), "# spec helper\n").unwrap();
+        std::fs::write(proj.join("db/schema.rb"), "# schema v1\n").unwrap();
+        std::fs::write(collector_dir.join("vci_probe.rb"), "# probe v1\n").unwrap();
+        std::fs::write(collector_dir.join("vci_collector.rb"), "# collector v1\n").unwrap();
+
+        let native_bin = std::env::current_exe().unwrap();
+        let mut a = RailsAdapter::new(&proj);
+        a.ruby = native_bin.into_os_string();
+        a.collector = Some(collector_dir.clone());
+
+        let light = parse_probe(
+            &format!(
+                r#"{{"ruby":"3.4.9p82","engine":"ruby 3.4.9","rails":"8.1.3","bundler":"4.0.9","runner":"rspec-core 3.13.6","libs":"yaml=0.2.5;tz=tzinfo-data;encoding=UTF-8/UTF-8;collector=0.5.0","db":"sqlite3","gems":[{{"name":"railties","version":"8.1.3"}}],"gemfile":"{}","taints":[],"natives":[]}}"#,
+                proj.join("Gemfile")
+            ),
+            &proj.join("Gemfile"),
+            true,
+        )
+        .unwrap();
+
+        let env0: ChildEnv = Some(vec![("HOME".into(), base.as_str().into())]);
+        let k0 = a
+            .boot_check_cache_key(&env0, &light)
+            .expect("valid boot check cache key");
+
+        // Disabled via either env var.
+        for var in [RAILS_BOOT_CHECK_CACHE_ENV, "VCI_RAILS_PROBE_CACHE", "VCI_PROBE_CACHE"] {
+            let env_off: ChildEnv = Some(vec![
+                ("HOME".into(), base.as_str().into()),
+                (var.into(), "0".into()),
+            ]);
+            assert!(
+                a.boot_check_cache_key(&env_off, &light).is_none(),
+                "expected {var}=0 to disable boot check cache"
+            );
+        }
+
+        // Ignored VCI/OTel env vars do not perturb key.
+        let env_ign: ChildEnv = Some(vec![
+            ("HOME".into(), base.as_str().into()),
+            ("VCI_SIGNING_KEY".into(), "/tmp/other.key".into()),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT".into(), "http://127.0.0.1:4318".into()),
+            ("VCI_RAILS_BATCH".into(), "/tmp/batch".into()),
+        ]);
+        assert_eq!(a.boot_check_cache_key(&env_ign, &light).unwrap(), k0);
+
+        // Arbitrary app env var invalidates key.
+        let env_custom: ChildEnv = Some(vec![
+            ("HOME".into(), base.as_str().into()),
+            ("MY_APP_BOOT_MODE".into(), "custom".into()),
+        ]);
+        assert_ne!(a.boot_check_cache_key(&env_custom, &light).unwrap(), k0);
+
+        // Editing config/application.rb invalidates key.
+        std::fs::write(proj.join("config/application.rb"), "# app v2\n").unwrap();
+        let k_app = a.boot_check_cache_key(&env0, &light).unwrap();
+        assert_ne!(k_app, k0);
+
+        // Adding a new initializer under config/initializers invalidates key.
+        std::fs::write(proj.join("config/initializers/new.rb"), "# init\n").unwrap();
+        let k_init = a.boot_check_cache_key(&env0, &light).unwrap();
+        assert_ne!(k_init, k_app);
+
+        // Editing spec/rails_helper.rb invalidates key.
+        std::fs::write(proj.join("spec/rails_helper.rb"), "require 'spec_helper'\n# v2\n")
+            .unwrap();
+        let k_rh = a.boot_check_cache_key(&env0, &light).unwrap();
+        assert_ne!(k_rh, k_init);
+
+        // Editing spec/spec_helper.rb invalidates key.
+        std::fs::write(proj.join("spec/spec_helper.rb"), "# spec helper v2\n").unwrap();
+        let k_sh = a.boot_check_cache_key(&env0, &light).unwrap();
+        assert_ne!(k_sh, k_rh);
+
+        // Editing db/schema.rb invalidates key.
+        std::fs::write(proj.join("db/schema.rb"), "# schema v2\n").unwrap();
+        let k_schema = a.boot_check_cache_key(&env0, &light).unwrap();
+        assert_ne!(k_schema, k_sh);
+
+        // Editing Gemfile.lock invalidates key.
+        std::fs::write(
+            proj.join("Gemfile.lock"),
+            "GEM\n  specs:\n    railties (8.1.4)\n",
+        )
+        .unwrap();
+        let k_lock = a.boot_check_cache_key(&env0, &light).unwrap();
+        assert_ne!(k_lock, k_schema);
+
+        // Symlink inside config/ fails closed.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                proj.join("config/application.rb"),
+                proj.join("config/initializers/link.rb"),
+            )
+            .unwrap();
+            assert!(a.boot_check_cache_key(&env0, &light).is_none());
+        }
+    }
+
+    #[test]
+    fn rails_boot_check_cache_entry_hit_invalidation_racy_clean_and_tamper() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let proj = base.join("proj");
+        let cache_dir = base.join("cache");
+        let dirs = vec![cache_dir.clone()];
+
+        std::fs::create_dir_all(proj.join("app/models")).unwrap();
+        std::fs::create_dir_all(proj.join("db")).unwrap();
+        let user_rb = proj.join("app/models/user.rb");
+        std::fs::write(&user_rb, "class User; end #1\n").unwrap();
+        std::fs::write(proj.join("db/schema.rb"), "# schema\n").unwrap();
+
+        let extra_loaded = base.join("vendor_extra.rb");
+        std::fs::write(&extra_loaded, "EXTRA = 1\n").unwrap();
+        let gem_dir = base.join("gems/rack-3.2.7");
+        std::fs::create_dir_all(&gem_dir).unwrap();
+        let spec_file = base.join("specs/rack-3.2.7.gemspec");
+        std::fs::create_dir_all(spec_file.parent().unwrap()).unwrap();
+        std::fs::write(&spec_file, "spec v1").unwrap();
+        let ext_file = base.join("psych.so");
+        std::fs::write(&ext_file, b"so v1").unwrap();
+        let tz_file = base.join("zoneinfo/+VERSION");
+        std::fs::create_dir_all(tz_file.parent().unwrap()).unwrap();
+        std::fs::write(&tz_file, "2026a\n").unwrap();
+
+        let deps = RailsBootDeps {
+            has_path_gem: false,
+            loaded_files: vec![extra_loaded.to_string()],
+            gem_paths: vec![gem_dir.to_string()],
+            spec_files: vec![spec_file.to_string()],
+            ext_files: vec![ext_file.to_string()],
+            zoneinfo_files: vec![tz_file.to_string()],
+        };
+
+        write_boot_check_cache(&dirs, "bc1", &proj, &base, &deps);
+        assert!(read_boot_check_cache(&dirs, "bc1", &proj, &base));
+
+        // Runtime SQLite test database files under db/ do not invalidate cache.
+        std::fs::write(proj.join("db/test.sqlite3"), b"sqlite-bytes").unwrap();
+        std::fs::write(proj.join("db/test.sqlite3-wal"), b"wal-bytes").unwrap();
+        assert!(read_boot_check_cache(&dirs, "bc1", &proj, &base));
+
+        // Same-size / same-second (racy-clean) edit under app/ invalidates immediately.
+        std::fs::write(&user_rb, "class User; end #2\n").unwrap();
+        assert!(!read_boot_check_cache(&dirs, "bc1", &proj, &base));
+        std::fs::write(&user_rb, "class User; end #1\n").unwrap();
+        write_boot_check_cache(&dirs, "bc1", &proj, &base, &deps);
+        assert!(read_boot_check_cache(&dirs, "bc1", &proj, &base));
+
+        // Adding a new file under app/models invalidates via dir_snapshots.
+        let new_model = proj.join("app/models/post.rb");
+        std::fs::write(&new_model, "class Post; end\n").unwrap();
+        assert!(!read_boot_check_cache(&dirs, "bc1", &proj, &base));
+        std::fs::remove_file(&new_model).unwrap();
+        assert!(read_boot_check_cache(&dirs, "bc1", &proj, &base));
+
+        // Creating previously absent lib/ directory invalidates.
+        std::fs::create_dir_all(proj.join("lib")).unwrap();
+        assert!(!read_boot_check_cache(&dirs, "bc1", &proj, &base));
+        std::fs::remove_dir(proj.join("lib")).unwrap();
+        assert!(read_boot_check_cache(&dirs, "bc1", &proj, &base));
+
+        // Editing an extra loaded file invalidates.
+        std::fs::write(&extra_loaded, "EXTRA = 2\n").unwrap();
+        assert!(!read_boot_check_cache(&dirs, "bc1", &proj, &base));
+        std::fs::write(&extra_loaded, "EXTRA = 1\n").unwrap();
+        write_boot_check_cache(&dirs, "bc1", &proj, &base, &deps);
+        assert!(read_boot_check_cache(&dirs, "bc1", &proj, &base));
+
+        // Editing ext_file invalidates.
+        std::fs::write(&ext_file, b"so v2").unwrap();
+        assert!(!read_boot_check_cache(&dirs, "bc1", &proj, &base));
+        std::fs::write(&ext_file, b"so v1").unwrap();
+        write_boot_check_cache(&dirs, "bc1", &proj, &base, &deps);
+        assert!(read_boot_check_cache(&dirs, "bc1", &proj, &base));
+
+        // Changing zoneinfo invalidates.
+        std::fs::write(&tz_file, "2026b\n").unwrap();
+        assert!(!read_boot_check_cache(&dirs, "bc1", &proj, &base));
+        std::fs::write(&tz_file, "2026a\n").unwrap();
+        write_boot_check_cache(&dirs, "bc1", &proj, &base, &deps);
+        assert!(read_boot_check_cache(&dirs, "bc1", &proj, &base));
+
+        // Tampering with cache file fails closed (CheckedCacheEnvelope SHA-256).
+        let cache_file = cache_dir.join("bc1.json");
+        let raw = std::fs::read_to_string(&cache_file).unwrap();
+        let tampered = raw.replacen("written_at_sec", "written_at_seX", 1);
+        assert_ne!(tampered, raw);
+        std::fs::write(&cache_file, tampered).unwrap();
+        assert!(!read_boot_check_cache(&dirs, "bc1", &proj, &base));
+
+        // Path gems are never cached.
+        let path_deps = RailsBootDeps {
+            has_path_gem: true,
+            ..deps
+        };
+        write_boot_check_cache(&dirs, "bc-path", &proj, &base, &path_deps);
+        assert!(!read_boot_check_cache(&dirs, "bc-path", &proj, &base));
+    }
+
+    #[test]
+    fn rails_boot_check_cache_skips_live_boot_on_spec_helper_demo() {
+        let repo_root = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let proj = repo_root.join("demo/rspec-app");
+        if !proj.join("Gemfile.lock").is_file() {
+            return;
+        }
+        let xdg = tempfile::tempdir().unwrap();
+        let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.to_str(),
+                    Some("XDG_CACHE_HOME" | "VCI_PROBE_CACHE" | "VCI_RAILS_PROBE_CACHE" | "VCI_RAILS_BOOT_CHECK_CACHE")
+                )
+            })
+            .collect();
+        vars.push(("XDG_CACHE_HOME".into(), xdg.path().as_os_str().to_owned()));
+        let env: ChildEnv = Some(vars);
+
+        let a1 = RailsAdapter::new(&proj);
+        if a1.tool_versions_with_env(&env).is_err() {
+            // Ruby or demo bundle not installed in this environment.
+            return;
+        }
+        // Cold run: populates rails-boot-check-v1 under XDG_CACHE_HOME.
+        a1.finish_boot_check(&env, Some(0), &[])
+            .expect("cold finish_boot_check succeeds");
+        assert!(a1.probe.get().is_some(), "cold run booted Rails live");
+
+        let bucket_dir = xdg.path().join("vci").join(RAILS_BOOT_CHECK_CACHE_BUCKET);
+        let cache_files: Vec<PathBuf> = std::fs::read_dir(&bucket_dir)
+            .expect("boot-check cache dir created under XDG_CACHE_HOME")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        assert_eq!(cache_files.len(), 1, "expected 1 boot-check cache entry");
+
+        // Warm run on a fresh adapter: hits cache without booting Rails.
+        let a2 = RailsAdapter::new(&proj);
+        a2.finish_boot_check(&env, Some(0), &[])
+            .expect("warm finish_boot_check hits cache");
+        assert!(
+            a2.probe.get().is_none(),
+            "warm finish_boot_check must skip live Rails boot"
+        );
+
+        // Tamper the cache file -> try_cached_boot_check fails closed.
+        let raw = std::fs::read_to_string(&cache_files[0]).unwrap();
+        std::fs::write(&cache_files[0], format!("{raw}tampered")).unwrap();
+        let a3 = RailsAdapter::new(&proj);
+        assert!(
+            !a3.try_cached_boot_check(&env),
+            "tampered cache file must fail closed"
+        );
     }
 }

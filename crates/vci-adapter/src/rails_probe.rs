@@ -17,17 +17,24 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::ChildEnv;
-use crate::pytest::{env_var_pub, resolve_native_executable};
+use crate::pytest::{
+    NativeBinaryIdentity, StatFingerprint, env_var_pub, hash_env_matching, probe_cache_dirs,
+    probe_cache_disabled, read_checked_cache, resolve_native_executable, stat_fingerprint,
+    write_checked_cache,
+};
 use crate::rails::{RailsLightDeps, gemfile_is_dynamic};
 use crate::vitest::apply_env;
 
 const DIRECT_PROBE_ENV: &str = "VCI_RAILS_DIRECT_PROBE";
+const RAILS_DIRECT_PROBE_CACHE_BUCKET: &str = "rails-direct-probe-v1";
 const RUBY_PROBE_FILE: &str = "vci_probe.rb";
 const RSPEC_GEMS: &[&str] = &[
     "rspec-core",
@@ -427,6 +434,7 @@ $stdout.puts "VCI-DP-OK #{dp_json(out)}"
 pub(crate) struct DirectProbeInput<'a> {
     pub ruby: &'a OsStr,
     pub project_dir: &'a Utf8Path,
+    pub raw_project_dir: &'a Utf8Path,
     pub repo_root: &'a Utf8Path,
     pub gemfile: &'a Utf8Path,
     pub loaded: &'a Utf8Path,
@@ -439,7 +447,7 @@ pub(crate) struct DirectProbeOutput {
     pub deps: RailsLightDeps,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DirectRubyOutput {
     ruby_version: String,
@@ -516,7 +524,7 @@ pub(crate) fn try_direct_ruby_light_probe(
     if input.loaded.file_name() != Some(RUBY_PROBE_FILE) {
         return None;
     }
-    resolve_native_executable(input.ruby, input.env)?;
+    let ruby_bin = resolve_native_executable(input.ruby, input.env)?;
 
     let collector_version = read_probe_collector_version(input.loaded.as_std_path())?;
 
@@ -548,18 +556,21 @@ pub(crate) fn try_direct_ruby_light_probe(
     }
 
     // Reject ERB in config/database.yml (falls back to full probe / boot probe).
-    if input.rails_app {
+    let db_yml_bytes = if input.rails_app {
         let db_yml = input.project_dir.join("config").join("database.yml");
         match std::fs::read(&db_yml) {
             Ok(bytes) => {
                 if bytes.windows(2).any(|w| w == b"<%") {
                     return None;
                 }
+                Some(bytes)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return None,
         }
-    }
+    } else {
+        None
+    };
 
     let sqlite_autoreq = input.rails_app && gemfile_autorequires(&static_gemfile, "sqlite3");
     let sqlite_candidates = if sqlite_autoreq {
@@ -607,10 +618,14 @@ pub(crate) fn try_direct_ruby_light_probe(
         .map(|s| s.version.as_str())
         .unwrap_or("");
 
-    // Run single `ruby --disable-gems` invocation.
-    let ruby_out = run_direct_ruby(
+    // Reuse XDG-first cached direct Ruby probe across fresh clones/worktrees
+    // when ruby/env/database.yml/sqlite3 and loaded shared libs match fail-closed,
+    // otherwise run a single `ruby --disable-gems` invocation.
+    let ruby_out = run_direct_ruby_cached(
         input,
+        &ruby_bin,
         &bundle_cfg,
+        db_yml_bytes.as_deref(),
         sqlite_autoreq,
         &sqlite_candidates,
         ar_ver,
@@ -1945,6 +1960,521 @@ fn run_direct_ruby(
     serde_json::from_str::<DirectRubyOutput>(line).ok()
 }
 
+pub(crate) fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TrackedFileEntry {
+    pub(crate) path: String,
+    pub(crate) stat: StatFingerprint,
+    pub(crate) sha256: String,
+}
+
+pub(crate) fn collect_tracked_file(path: &Path, reject_symlinks: bool) -> Option<TrackedFileEntry> {
+    if reject_symlinks {
+        let lmeta = std::fs::symlink_metadata(path).ok()?;
+        if !lmeta.file_type().is_file() {
+            return None;
+        }
+    }
+    let stat = stat_fingerprint(path)?;
+    let bytes = std::fs::read(path).ok()?;
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    Some(TrackedFileEntry {
+        path: path.to_string_lossy().into_owned(),
+        stat,
+        sha256,
+    })
+}
+
+pub(crate) fn verify_tracked_file(
+    entry: &TrackedFileEntry,
+    written_at_sec: i64,
+    reject_symlinks: bool,
+) -> bool {
+    let path = Path::new(&entry.path);
+    if reject_symlinks {
+        let Ok(lmeta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !lmeta.file_type().is_file() {
+            return false;
+        }
+    }
+    let Some(st) = stat_fingerprint(path) else {
+        return false;
+    };
+    if st != entry.stat {
+        return false;
+    }
+    let racy = st.mtime_sec >= written_at_sec
+        || st.ctime_sec >= written_at_sec
+        || (st.mtime_nsec == 0 && st.mtime_sec.saturating_add(1) >= written_at_sec)
+        || (st.ctime_nsec == 0 && st.ctime_sec.saturating_add(1) >= written_at_sec);
+    if racy {
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        if hex::encode(Sha256::digest(&bytes)) != entry.sha256 {
+            return false;
+        }
+    }
+    true
+}
+
+/// XDG-first cache directories for Rails/RSpec adapter caches:
+/// 1. Explicit `$XDG_CACHE_HOME/vci/<bucket>` (when set and outside working tree),
+///    OR `$HOME/.cache/vci/<bucket>` (`$LOCALAPPDATA/vci/<bucket>` on Windows)
+///    when `XDG_CACHE_HOME` is unset and outside working tree.
+/// 2. `<git-common-dir>/vci/<bucket>` fallback.
+///
+/// Unlike [`probe_cache_dirs`], user XDG cache always precedes `<git-common-dir>`
+/// so fresh clones and separate checkouts share verified probe/gem caches.
+pub(crate) fn rails_xdg_cache_dirs(
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    env: &ChildEnv,
+    bucket: &str,
+) -> Vec<Utf8PathBuf> {
+    let mut dirs = probe_cache_dirs(project_dir, raw_project_dir, env, bucket);
+    let explicit_xdg_dir = env_var_pub(env, "XDG_CACHE_HOME")
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+        .and_then(|v| {
+            let p = PathBuf::from(v);
+            if p.is_absolute() {
+                Utf8PathBuf::from_path_buf(p)
+                    .ok()
+                    .map(|u| u.join("vci").join(bucket))
+            } else {
+                None
+            }
+        });
+    let default_user_dir = {
+        #[cfg(windows)]
+        let base = env_var_pub(env, "LOCALAPPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .map(PathBuf::from);
+        #[cfg(not(windows))]
+        let base = env_var_pub(env, "HOME")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(|h| PathBuf::from(h).join(".cache"));
+        base.filter(|p| p.is_absolute())
+            .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
+            .map(|u| u.join("vci").join(bucket))
+    };
+
+    if let Some(xdg) = explicit_xdg_dir
+        && dirs.first() == Some(&xdg)
+    {
+        if let Some(def) = default_user_dir
+            && def != xdg
+        {
+            dirs.retain(|d| d != &def);
+        }
+        return dirs;
+    }
+
+    if let Some(def) = default_user_dir
+        && let Some(pos) = dirs.iter().position(|d| d == &def)
+        && pos > 0
+    {
+        let user_cache = dirs.remove(pos);
+        dirs.insert(0, user_cache);
+    }
+    dirs
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedSqliteGem {
+    full_name: String,
+    gemspec_sha256: String,
+    sqlite3_rb_sha256: String,
+    rel_ext_files: Vec<(String, String)>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DirectRubyCacheEntry {
+    written_at_sec: i64,
+    output: DirectRubyOutput,
+    abs_ext_files: Vec<TrackedFileEntry>,
+    sqlite_gem: Option<CachedSqliteGem>,
+}
+
+fn direct_ruby_cache_key(
+    input: &DirectProbeInput<'_>,
+    ruby_bin: &NativeBinaryIdentity,
+    db_yml_bytes: Option<&[u8]>,
+    sqlite_autoreq: bool,
+    sqlite_candidates: &str,
+    ar_ver: &str,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"vci-rails-direct-ruby-v1\0");
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(b"\0");
+    h.update(std::env::consts::ARCH.as_bytes());
+    h.update(b"\0");
+    h.update(if input.rails_app { b"rails\0" } else { b"plain\0" });
+    ruby_bin.hash_into(&mut h);
+    h.update(Sha256::digest(DIRECT_RUBY_SCRIPT.as_bytes()));
+    h.update(ar_ver.as_bytes());
+    h.update(b"\0");
+    match db_yml_bytes {
+        Some(bytes) => {
+            h.update(b"F");
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+            h.update(b"\0");
+        }
+        None => h.update(b"A\0"),
+    }
+    h.update(if sqlite_autoreq { b"1\0" } else { b"0\0" });
+    h.update(sqlite_candidates.as_bytes());
+    h.update(b"\0");
+    hash_env_matching(&mut h, input.env, |k| {
+        matches!(
+            k,
+            "DATABASE_URL"
+                | "LANG"
+                | "LC_ALL"
+                | "LC_CTYPE"
+                | "LD_LIBRARY_PATH"
+                | "LD_PRELOAD"
+                | "DYLD_LIBRARY_PATH"
+                | "DYLD_FALLBACK_LIBRARY_PATH"
+                | "DYLD_INSERT_LIBRARIES"
+        ) || k.ends_with("_DATABASE_URL")
+            || (k.starts_with("RUBY") && !matches!(k, "RUBYOPT" | "RUBYLIB"))
+    });
+    hex::encode(h.finalize())
+}
+
+fn sqlite_gem_search_roots(
+    bundle_cfg: &BundleConfig,
+    api_ver: &str,
+    default_gem_dir: &str,
+    env: &ChildEnv,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let push_unique = |vec: &mut Vec<PathBuf>, p: PathBuf| {
+        if !vec.contains(&p) {
+            vec.push(p);
+        }
+    };
+    if let Some(bp) = bundle_cfg.path.as_ref()
+        && !api_ver.is_empty()
+    {
+        push_unique(&mut roots, bp.join("ruby").join(api_ver));
+    }
+    if !(bundle_cfg.isolated && bundle_cfg.path.is_some()) {
+        if let Some(gh) = env_var_pub(env, "GEM_HOME")
+            && !gh.is_empty()
+        {
+            push_unique(&mut roots, PathBuf::from(gh));
+        }
+        if let Some(gp) = env_var_pub(env, "GEM_PATH")
+            && !gp.is_empty()
+        {
+            for entry in std::env::split_paths(&gp) {
+                if !entry.as_os_str().is_empty() {
+                    push_unique(&mut roots, entry);
+                }
+            }
+        }
+        if !default_gem_dir.is_empty() {
+            push_unique(&mut roots, PathBuf::from(default_gem_dir));
+        }
+        if let Some(xdg) = env_var_pub(env, "XDG_DATA_HOME")
+            && !xdg.is_empty()
+            && !api_ver.is_empty()
+        {
+            push_unique(
+                &mut roots,
+                PathBuf::from(xdg).join("gem").join("ruby").join(api_ver),
+            );
+        } else if let Some(home) = env_var_pub(env, "HOME")
+            && !home.is_empty()
+            && !api_ver.is_empty()
+        {
+            let h = PathBuf::from(home);
+            push_unique(
+                &mut roots,
+                h.join(".local")
+                    .join("share")
+                    .join("gem")
+                    .join("ruby")
+                    .join(api_ver),
+            );
+            push_unique(&mut roots, h.join(".gem").join("ruby").join(api_ver));
+        }
+    }
+    roots
+}
+
+fn locate_sqlite_gem_root(
+    bundle_cfg: &BundleConfig,
+    api_ver: &str,
+    default_gem_dir: &str,
+    sqlite_candidates: &str,
+    env: &ChildEnv,
+) -> Option<(PathBuf, String)> {
+    let roots = sqlite_gem_search_roots(bundle_cfg, api_ver, default_gem_dir, env);
+    for fn_name in sqlite_candidates.split(',').filter(|s| !s.is_empty()) {
+        for r in &roots {
+            let spec = r.join("specifications").join(format!("{fn_name}.gemspec"));
+            let rb = r.join("gems").join(fn_name).join("lib").join("sqlite3.rb");
+            if spec.is_file() && rb.is_file() {
+                return Some((r.clone(), fn_name.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+fn strip_prefix_flexible(path: &Path, root: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return Some(rel.to_path_buf());
+    }
+    let canon_p = std::fs::canonicalize(path).ok()?;
+    let canon_r = std::fs::canonicalize(root).ok()?;
+    canon_p.strip_prefix(&canon_r).ok().map(Path::to_path_buf)
+}
+
+fn path_inside_any(path: &Path, roots: &[&Path]) -> bool {
+    let canon_p = std::fs::canonicalize(path).ok();
+    for root in roots {
+        if path.starts_with(root) {
+            return true;
+        }
+        if let Some(cp) = canon_p.as_deref()
+            && let Ok(cr) = std::fs::canonicalize(root)
+            && cp.starts_with(&cr)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(hex::encode(Sha256::digest(&bytes)))
+}
+
+fn read_direct_ruby_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    bundle_cfg: &BundleConfig,
+    sqlite_autoreq: bool,
+    sqlite_candidates: &str,
+    env: &ChildEnv,
+) -> Option<DirectRubyOutput> {
+    let entry: DirectRubyCacheEntry = read_checked_cache(dirs, key)?;
+    for f in &entry.abs_ext_files {
+        if !verify_tracked_file(f, entry.written_at_sec, false) {
+            return None;
+        }
+    }
+    let mut output = entry.output;
+    if sqlite_autoreq {
+        let sg = entry.sqlite_gem.as_ref()?;
+        let (root, found_fn) = locate_sqlite_gem_root(
+            bundle_cfg,
+            &output.ruby_api_version,
+            &output.default_gem_dir,
+            sqlite_candidates,
+            env,
+        )?;
+        if found_fn != sg.full_name
+            || output.sqlite_loaded_full_name.as_deref() != Some(sg.full_name.as_str())
+        {
+            return None;
+        }
+        let spec_path = root
+            .join("specifications")
+            .join(format!("{}.gemspec", sg.full_name));
+        let rb_path = root
+            .join("gems")
+            .join(&sg.full_name)
+            .join("lib")
+            .join("sqlite3.rb");
+        if sha256_file_hex(&spec_path).as_deref() != Some(sg.gemspec_sha256.as_str()) {
+            return None;
+        }
+        if sha256_file_hex(&rb_path).as_deref() != Some(sg.sqlite3_rb_sha256.as_str()) {
+            return None;
+        }
+        let mut ext_set: BTreeSet<String> = entry
+            .abs_ext_files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        for (rel, expected_sha) in &sg.rel_ext_files {
+            let p = root.join(rel);
+            if !p.is_file() {
+                return None;
+            }
+            if sha256_file_hex(&p).as_deref() != Some(expected_sha.as_str()) {
+                return None;
+            }
+            let canon = std::fs::canonicalize(&p).unwrap_or(p);
+            ext_set.insert(canon.to_string_lossy().into_owned());
+        }
+        output.ext_files = ext_set.into_iter().collect();
+    } else if entry.sqlite_gem.is_some() {
+        return None;
+    }
+    Some(output)
+}
+
+fn write_direct_ruby_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    output: &DirectRubyOutput,
+    input: &DirectProbeInput<'_>,
+    bundle_cfg: &BundleConfig,
+    sqlite_autoreq: bool,
+    sqlite_candidates: &str,
+) {
+    let sqlite_root_and_fn = if sqlite_autoreq {
+        let Some((root, found_fn)) = locate_sqlite_gem_root(
+            bundle_cfg,
+            &output.ruby_api_version,
+            &output.default_gem_dir,
+            sqlite_candidates,
+            input.env,
+        ) else {
+            return;
+        };
+        if output.sqlite_loaded_full_name.as_deref() != Some(found_fn.as_str()) {
+            return;
+        }
+        Some((root, found_fn))
+    } else {
+        None
+    };
+
+    let project_roots = [
+        input.project_dir.as_std_path(),
+        input.raw_project_dir.as_std_path(),
+        input.repo_root.as_std_path(),
+    ];
+
+    let mut abs_ext_files = Vec::new();
+    let mut sqlite_rel_ext_files = Vec::new();
+    for ext in &output.ext_files {
+        let p = Path::new(ext);
+        if let Some((sqlite_root, _)) = sqlite_root_and_fn.as_ref()
+            && let Some(rel) = strip_prefix_flexible(p, sqlite_root)
+        {
+            let Some(sha) = sha256_file_hex(p) else {
+                return;
+            };
+            sqlite_rel_ext_files.push((rel.to_string_lossy().into_owned(), sha));
+            continue;
+        }
+        // Refuse to cache if an external shared library lives inside the repo
+        // outside the sqlite3 gem root (would not be portable across clones).
+        if path_inside_any(p, &project_roots) {
+            return;
+        }
+        let Some(tracked) = collect_tracked_file(p, false) else {
+            return;
+        };
+        abs_ext_files.push(tracked);
+    }
+
+    let sqlite_gem = if let Some((sqlite_root, found_fn)) = sqlite_root_and_fn {
+        let spec_path = sqlite_root
+            .join("specifications")
+            .join(format!("{found_fn}.gemspec"));
+        let rb_path = sqlite_root
+            .join("gems")
+            .join(&found_fn)
+            .join("lib")
+            .join("sqlite3.rb");
+        let (Some(gemspec_sha256), Some(sqlite3_rb_sha256)) =
+            (sha256_file_hex(&spec_path), sha256_file_hex(&rb_path))
+        else {
+            return;
+        };
+        sqlite_rel_ext_files.sort();
+        sqlite_rel_ext_files.dedup();
+        Some(CachedSqliteGem {
+            full_name: found_fn,
+            gemspec_sha256,
+            sqlite3_rb_sha256,
+            rel_ext_files: sqlite_rel_ext_files,
+        })
+    } else {
+        None
+    };
+
+    let entry = DirectRubyCacheEntry {
+        written_at_sec: current_unix_secs(),
+        output: output.clone(),
+        abs_ext_files,
+        sqlite_gem,
+    };
+    write_checked_cache(dirs, key, &entry);
+}
+
+fn run_direct_ruby_cached(
+    input: &DirectProbeInput<'_>,
+    ruby_bin: &NativeBinaryIdentity,
+    bundle_cfg: &BundleConfig,
+    db_yml_bytes: Option<&[u8]>,
+    sqlite_autoreq: bool,
+    sqlite_candidates: &str,
+    ar_ver: &str,
+) -> Option<DirectRubyOutput> {
+    if probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE") {
+        return run_direct_ruby(input, bundle_cfg, sqlite_autoreq, sqlite_candidates, ar_ver);
+    }
+    let key = direct_ruby_cache_key(
+        input,
+        ruby_bin,
+        db_yml_bytes,
+        sqlite_autoreq,
+        sqlite_candidates,
+        ar_ver,
+    );
+    let cache_dirs = rails_xdg_cache_dirs(
+        input.project_dir,
+        input.raw_project_dir,
+        input.env,
+        RAILS_DIRECT_PROBE_CACHE_BUCKET,
+    );
+    if let Some(hit) = read_direct_ruby_cache(
+        &cache_dirs,
+        &key,
+        bundle_cfg,
+        sqlite_autoreq,
+        sqlite_candidates,
+        input.env,
+    ) {
+        return Some(hit);
+    }
+    let out = run_direct_ruby(input, bundle_cfg, sqlite_autoreq, sqlite_candidates, ar_ver)?;
+    if !cache_dirs.is_empty() {
+        write_direct_ruby_cache(
+            &cache_dirs,
+            &key,
+            &out,
+            input,
+            bundle_cfg,
+            sqlite_autoreq,
+            sqlite_candidates,
+        );
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2146,6 +2676,7 @@ BUNDLED WITH
             let direct = try_direct_ruby_light_probe(&DirectProbeInput {
                 ruby: OsStr::new("ruby"),
                 project_dir: &proj,
+                raw_project_dir: &proj,
                 repo_root: &repo_root,
                 gemfile: &gemfile,
                 loaded: &probe_file,
@@ -2158,6 +2689,7 @@ BUNDLED WITH
                 try_direct_ruby_light_probe(&DirectProbeInput {
                     ruby: OsStr::new("ruby"),
                     project_dir: &proj,
+                    raw_project_dir: &proj,
                     repo_root: &repo_root,
                     gemfile: &gemfile,
                     loaded: &probe_file,
@@ -2175,5 +2707,182 @@ BUNDLED WITH
             assert!(!direct.deps.spec_files.is_empty());
             assert!(!direct.deps.ext_files.is_empty());
         }
+    }
+
+    #[test]
+    fn rails_xdg_cache_dirs_prefers_xdg_and_home_over_git_common_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let repo = base.join("repo");
+        let home = base.join("home");
+        let xdg = base.join("custom-xdg");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // Without XDG_CACHE_HOME: $HOME/.cache/vci/<bucket> comes BEFORE .git/vci/<bucket>.
+        let env_home: ChildEnv = Some(vec![("HOME".into(), home.as_str().into())]);
+        let dirs_home = rails_xdg_cache_dirs(&repo, &repo, &env_home, "rails-direct-probe-v1");
+        assert_eq!(
+            dirs_home.first().unwrap(),
+            &home.join(".cache/vci/rails-direct-probe-v1")
+        );
+        assert!(
+            dirs_home.len() >= 2 && dirs_home[1] == repo.join(".git/vci/rails-direct-probe-v1"),
+            "expected git-common-dir fallback after user cache: {dirs_home:?}"
+        );
+
+        // With explicit XDG_CACHE_HOME: XDG comes first, git-common-dir second,
+        // and $HOME/.cache is omitted per XDG spec.
+        let env_xdg: ChildEnv = Some(vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+        ]);
+        let dirs_xdg = rails_xdg_cache_dirs(&repo, &repo, &env_xdg, "rails-direct-probe-v1");
+        assert_eq!(
+            dirs_xdg.first().unwrap(),
+            &xdg.join("vci/rails-direct-probe-v1")
+        );
+        assert_eq!(
+            dirs_xdg.get(1).unwrap(),
+            &repo.join(".git/vci/rails-direct-probe-v1")
+        );
+        assert!(
+            !dirs_xdg.contains(&home.join(".cache/vci/rails-direct-probe-v1")),
+            "explicit XDG_CACHE_HOME must supersede $HOME/.cache: {dirs_xdg:?}"
+        );
+
+        // XDG_CACHE_HOME inside working tree is rejected and falls back to $HOME/.cache first.
+        let env_inside: ChildEnv = Some(vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), repo.join("inside-xdg").as_str().into()),
+        ]);
+        let dirs_inside = rails_xdg_cache_dirs(&repo, &repo, &env_inside, "rails-direct-probe-v1");
+        assert_eq!(
+            dirs_inside.first().unwrap(),
+            &home.join(".cache/vci/rails-direct-probe-v1")
+        );
+    }
+
+    #[test]
+    fn direct_ruby_cache_hits_across_fresh_clone_and_invalidates_on_tamper() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let cache_dir = base.join("xdg/vci/rails-direct-probe-v1");
+        let dirs = vec![cache_dir.clone()];
+
+        let ext_sys = base.join("syslib/libpsych.so");
+        std::fs::create_dir_all(ext_sys.parent().unwrap()).unwrap();
+        std::fs::write(&ext_sys, b"psych-so-v1").unwrap();
+
+        let make_clone = |name: &str| {
+            let root = base.join(name);
+            let gem_root = root.join("vendor/bundle/ruby/3.4.0");
+            let spec_dir = gem_root.join("specifications");
+            let lib_dir = gem_root.join("gems/sqlite3-2.9.0-x86_64-linux-gnu/lib");
+            let so_dir = lib_dir.join("sqlite3/3.4");
+            std::fs::create_dir_all(&spec_dir).unwrap();
+            std::fs::create_dir_all(&so_dir).unwrap();
+            std::fs::write(spec_dir.join("sqlite3-2.9.0-x86_64-linux-gnu.gemspec"), "spec v1")
+                .unwrap();
+            std::fs::write(lib_dir.join("sqlite3.rb"), "require 'sqlite3/sqlite3_native'\n")
+                .unwrap();
+            let sqlite_so = so_dir.join("sqlite3_native.so");
+            std::fs::write(&sqlite_so, b"sqlite3-native-bytes").unwrap();
+            let bundle_cfg = BundleConfig {
+                path: Some(root.join("vendor/bundle").into_std_path_buf()),
+                isolated: true,
+            };
+            (root, bundle_cfg, sqlite_so)
+        };
+
+        let (clone_a, cfg_a, so_a) = make_clone("clone-a");
+        let (_clone_b, cfg_b, so_b) = make_clone("clone-b");
+        let env: ChildEnv = Some(vec![("HOME".into(), base.as_str().into())]);
+
+        let out_a = DirectRubyOutput {
+            ruby_version: "3.4.9".into(),
+            ruby_patchlevel: 82,
+            ruby_engine: "ruby".into(),
+            ruby_engine_version: "3.4.9".into(),
+            platform: "x86_64-linux".into(),
+            arch: "x86_64-linux".into(),
+            host_cpu: "x86_64".into(),
+            host_os: "linux".into(),
+            ruby_api_version: "3.4.0".into(),
+            default_gem_dir: "/opt/ruby/lib/ruby/gems/3.4.0".into(),
+            encoding: "UTF-8/UTF-8".into(),
+            yaml_version: Some("0.2.5".into()),
+            sqlite_version: Some("3.51.0".into()),
+            sqlite_loaded_full_name: Some("sqlite3-2.9.0-x86_64-linux-gnu".into()),
+            db_adapters: "sqlite3".into(),
+            ext_files: vec![ext_sys.to_string(), so_a.to_string()],
+        };
+
+        let gemfile_a = clone_a.join("Gemfile");
+        let loaded = base.join("vci_probe.rb");
+        let input_a = DirectProbeInput {
+            ruby: OsStr::new("ruby"),
+            project_dir: &clone_a,
+            raw_project_dir: &clone_a,
+            repo_root: &clone_a,
+            gemfile: &gemfile_a,
+            loaded: &loaded,
+            rails_app: true,
+            env: &env,
+        };
+
+        let cands = "sqlite3-2.9.0-x86_64-linux-gnu,sqlite3-2.9.0";
+        write_direct_ruby_cache(&dirs, "dp-key-1", &out_a, &input_a, &cfg_a, true, cands);
+
+        // Fresh clone B hits the same cache entry and remaps sqlite3_native.so to clone B!
+        let hit_b = read_direct_ruby_cache(&dirs, "dp-key-1", &cfg_b, true, cands, &env)
+            .expect("fresh clone B should hit XDG direct ruby cache");
+        assert_eq!(hit_b.sqlite_version.as_deref(), Some("3.51.0"));
+        assert!(
+            hit_b.ext_files.contains(&so_b.to_string()),
+            "expected remapped clone-b sqlite3_native.so in {:?}",
+            hit_b.ext_files
+        );
+        assert!(
+            !hit_b.ext_files.contains(&so_a.to_string()),
+            "clone-a path must not leak into clone-b: {:?}",
+            hit_b.ext_files
+        );
+
+        // Modifying sqlite3_native.so in clone B invalidates cache fail-closed.
+        std::fs::write(&so_b, b"tampered-native-byte").unwrap();
+        assert!(read_direct_ruby_cache(&dirs, "dp-key-1", &cfg_b, true, cands, &env).is_none());
+        std::fs::write(&so_b, b"sqlite3-native-bytes").unwrap();
+        assert!(read_direct_ruby_cache(&dirs, "dp-key-1", &cfg_b, true, cands, &env).is_some());
+
+        // Same-size / same-second racy-clean edit to abs_ext_files invalidates cache.
+        std::fs::write(&ext_sys, b"psych-so-v2").unwrap();
+        assert!(read_direct_ruby_cache(&dirs, "dp-key-1", &cfg_b, true, cands, &env).is_none());
+        std::fs::write(&ext_sys, b"psych-so-v1").unwrap();
+        write_direct_ruby_cache(&dirs, "dp-key-1", &out_a, &input_a, &cfg_a, true, cands);
+        assert!(read_direct_ruby_cache(&dirs, "dp-key-1", &cfg_b, true, cands, &env).is_some());
+
+        // Tampering with cache JSON envelope fails closed.
+        let cache_file = cache_dir.join("dp-key-1.json");
+        let raw = std::fs::read_to_string(&cache_file).unwrap();
+        std::fs::write(&cache_file, raw.replace("3.51.0", "3.99.0")).unwrap();
+        assert!(read_direct_ruby_cache(&dirs, "dp-key-1", &cfg_b, true, cands, &env).is_none());
+
+        // An ext_file inside repo_root outside the sqlite3 gem root is never cached.
+        let repo_local_so = clone_a.join("lib/local_ext.so");
+        std::fs::create_dir_all(repo_local_so.parent().unwrap()).unwrap();
+        std::fs::write(&repo_local_so, b"local").unwrap();
+        let mut out_local = out_a.clone();
+        out_local.ext_files.push(repo_local_so.to_string());
+        write_direct_ruby_cache(&dirs, "dp-local", &out_local, &input_a, &cfg_a, true, cands);
+        assert!(read_direct_ruby_cache(&dirs, "dp-local", &cfg_a, true, cands, &env).is_none());
     }
 }
