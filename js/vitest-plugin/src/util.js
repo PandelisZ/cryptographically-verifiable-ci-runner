@@ -6,10 +6,22 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Captured at module load, before the worker collector patches `fs`.
+// Captured at module load, before the worker/main collector patches `fs`.
 const readFileSync = fs.readFileSync;
 const lstatSync = fs.lstatSync;
 const realpathSync = fs.realpathSync;
+export const origFs = {
+  readFileSync,
+  lstatSync,
+  realpathSync,
+  statSync: fs.statSync,
+  readdirSync: fs.readdirSync,
+  writeFileSync: fs.writeFileSync,
+  renameSync: fs.renameSync,
+  mkdirSync: fs.mkdirSync,
+  rmSync: fs.rmSync,
+  appendFileSync: fs.appendFileSync,
+};
 
 /** Directory of this package (…/vitest-plugin), used to recognise our own stack frames. */
 export const PACKAGE_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -84,7 +96,19 @@ export function sha256(s) {
  * @param {string} p
  */
 export function toSlash(p) {
-  return p.replace(/\\/g, "/");
+  return p.indexOf("\\") < 0 ? p : p.replace(/\\/g, "/");
+}
+
+/**
+ * Strip `?query` or `#hash` suffix without allocating a RegExp when neither is present.
+ * @param {string} s
+ */
+export function stripQuery(s) {
+  const q = s.indexOf("?");
+  const h = s.indexOf("#");
+  if (q < 0) return h < 0 ? s : s.slice(0, h);
+  if (h < 0) return s.slice(0, q);
+  return s.slice(0, q < h ? q : h);
 }
 
 /**
@@ -98,7 +122,7 @@ export const INTERNAL_PKG_RE =
  * @param {string} p '/'-normalised absolute path
  */
 export function isInternalPath(p) {
-  return INTERNAL_PKG_RE.test(p);
+  return p.includes("/node_modules/") && INTERNAL_PKG_RE.test(p);
 }
 
 /**
@@ -108,6 +132,27 @@ export function isInNodeModules(p) {
   return p.includes("/node_modules/");
 }
 
+/** @type {Map<string, string | null>} */
+const fileUrlCache = new Map();
+
+/**
+ * Cached `fileURLToPath` for `file://` URLs (query/hash already stripped or stripped here).
+ * @param {string} url
+ * @returns {string | null}
+ */
+export function cachedFileURLToPath(url) {
+  const hit = fileUrlCache.get(url);
+  if (hit !== undefined) return hit;
+  let out = null;
+  try {
+    out = fileURLToPath(url);
+  } catch {
+    out = null;
+  }
+  if (fileUrlCache.size < 4096) fileUrlCache.set(url, out);
+  return out;
+}
+
 /**
  * Turn a Vite module id / file / URL into an absolute filesystem path, or null for virtual ids.
  * @param {string | null | undefined} id
@@ -115,17 +160,16 @@ export function isInNodeModules(p) {
  */
 export function idToFsPath(id) {
   if (!id || typeof id !== "string") return null;
-  if (id.startsWith("\0") || id.startsWith("virtual:")) return null;
+  if (id.charCodeAt(0) === 0 || id.startsWith("virtual:")) return null;
   let p = id;
   if (p.startsWith("file://")) {
-    try {
-      p = fileURLToPath(p.replace(/[?#].*$/, ""));
-    } catch {
-      return null;
-    }
+    const clean = stripQuery(p);
+    p = cachedFileURLToPath(clean);
+    if (!p) return null;
+  } else {
+    if (p.startsWith("/@fs/")) p = p.slice(4);
+    p = stripQuery(p);
   }
-  if (p.startsWith("/@fs/")) p = p.slice(4);
-  p = p.replace(/[?#].*$/, "");
   if (!path.isAbsolute(p)) return null;
   return p;
 }
@@ -147,16 +191,39 @@ export function packageOf(file) {
   const marker = "/node_modules/";
   const idx = p.lastIndexOf(marker);
   if (idx < 0) return undefined;
-  const rest = p.slice(idx + marker.length).split("/");
-  if (!rest[0]) return null;
-  const nameParts = rest[0].startsWith("@") ? rest.slice(0, 2) : rest.slice(0, 1);
-  const pkgRoot = p.slice(0, idx + marker.length) + nameParts.join("/");
-  const cached = pkgCache.get(pkgRoot + "|" + path.dirname(p));
+  const start = idx + marker.length;
+  const slash1 = p.indexOf("/", start);
+  const seg0 = slash1 < 0 ? p.slice(start) : p.slice(start, slash1);
+  if (!seg0) return null;
+  let pkgRoot;
+  if (seg0.charCodeAt(0) === 64 /* '@' */) {
+    if (slash1 < 0) {
+      pkgRoot = p;
+    } else {
+      const slash2 = p.indexOf("/", slash1 + 1);
+      pkgRoot = slash2 < 0 ? p : p.slice(0, slash2);
+    }
+  } else {
+    pkgRoot = slash1 < 0 ? p : p.slice(0, slash1);
+  }
+  const fileDir = path.dirname(p);
+  const cacheKey = pkgRoot + "|" + fileDir;
+  const cached = pkgCache.get(cacheKey);
   if (cached !== undefined) return cached;
-  let dir = path.dirname(p);
+  let dir = fileDir;
+  /** @type {{name: string, version: string, dir: string} | null} */
   let result = null;
+  /** @type {string[]} */
+  const visited = [];
   // Walk from the file's directory up to pkgRoot (inclusive).
   while (dir.length >= pkgRoot.length) {
+    const stepKey = pkgRoot + "|" + dir;
+    const stepHit = pkgCache.get(stepKey);
+    if (stepHit !== undefined) {
+      result = stepHit;
+      break;
+    }
+    visited.push(stepKey);
     try {
       const json = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
       if (json && typeof json.name === "string" && typeof json.version === "string") {
@@ -170,7 +237,7 @@ export function packageOf(file) {
     if (parent === dir) break;
     dir = parent;
   }
-  pkgCache.set(pkgRoot + "|" + path.dirname(p), result);
+  for (const k of visited) pkgCache.set(k, result);
   return result;
 }
 
@@ -249,6 +316,9 @@ export function installedPackageRoot(file) {
   return p.slice(0, idx + marker.length) + rest.slice(0, n).join("/");
 }
 
+/** @type {Map<string, string | null>} */
+const linkedRealCache = new Map();
+
 /**
  * For a path below `node_modules/<pkg>` where `<pkg>` is a link to a directory outside every
  * `node_modules` (a linked workspace package: pnpm, npm and yarn workspaces link them), the same
@@ -267,13 +337,17 @@ export function linkedPackagePath(file) {
   const n = rest[0].startsWith("@") ? 2 : 1;
   if (rest.length < n) return null;
   const pkgRoot = p.slice(0, idx + marker.length) + rest.slice(0, n).join("/");
-  let real;
-  try {
-    real = toSlash(realpathSync(pkgRoot));
-  } catch {
-    return null;
+  let real = linkedRealCache.get(pkgRoot);
+  if (real === undefined) {
+    try {
+      const r = toSlash(realpathSync(pkgRoot));
+      real = r === pkgRoot || r.includes(marker) ? null : r;
+    } catch {
+      real = null;
+    }
+    linkedRealCache.set(pkgRoot, real);
   }
-  if (real === pkgRoot || real.includes(marker)) return null;
+  if (real === null) return null;
   const tail = rest.slice(n).join("/");
   return tail ? `${real}/${tail}` : real;
 }
@@ -364,6 +438,20 @@ export function nodeOptionsProblems(value) {
   return out;
 }
 
+const DEFAULT_CANDIDATE_EXTS = [".js", ".mjs", ".cjs", ".json", ".node", ".ts", ".mts", ".cts", ".tsx", ".jsx"];
+const DEFAULT_INDEX_FILES = [
+  "index.js",
+  "index.json",
+  "index.node",
+  "index.mjs",
+  "index.cjs",
+  "index.ts",
+  "index.tsx",
+  "index.jsx",
+  "index.mts",
+  "index.cts",
+];
+
 /**
  * Candidate files Node/Vite might look at for a relative/absolute specifier (a superset of
  * Node's and Vite's default `resolve.extensions` order, plus `extraExts`).
@@ -372,12 +460,21 @@ export function nodeOptionsProblems(value) {
  * @returns {string[]}
  */
 export function resolutionCandidates(base, extraExts = []) {
-  const exts = [".js", ".mjs", ".cjs", ".json", ".node", ".ts", ".mts", ".cts", ".tsx", ".jsx"];
-  for (const e of extraExts) if (typeof e === "string" && e.startsWith(".") && !exts.includes(e)) exts.push(e);
   const out = [base];
-  for (const e of exts) out.push(base + e);
-  for (const e of [".js", ".json", ".node", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"]) out.push(path.join(base, "index" + e));
-  for (const e of extraExts) if (typeof e === "string" && e.startsWith(".")) out.push(path.join(base, "index" + e));
+  for (let i = 0; i < DEFAULT_CANDIDATE_EXTS.length; i++) out.push(base + DEFAULT_CANDIDATE_EXTS[i]);
+  if (extraExts.length) {
+    for (let i = 0; i < extraExts.length; i++) {
+      const e = extraExts[i];
+      if (typeof e === "string" && e.startsWith(".") && !DEFAULT_CANDIDATE_EXTS.includes(e)) out.push(base + e);
+    }
+  }
+  for (let i = 0; i < DEFAULT_INDEX_FILES.length; i++) out.push(path.join(base, DEFAULT_INDEX_FILES[i]));
+  if (extraExts.length) {
+    for (let i = 0; i < extraExts.length; i++) {
+      const e = extraExts[i];
+      if (typeof e === "string" && e.startsWith(".")) out.push(path.join(base, "index" + e));
+    }
+  }
   out.push(path.join(base, "package.json"));
   return out;
 }
@@ -406,9 +503,12 @@ export function candidateKind(p) {
  */
 export function isUnder(p, dirs) {
   const s = toSlash(p);
-  for (const d of dirs) {
+  for (let i = 0; i < dirs.length; i++) {
+    const d = dirs[i];
     if (!d) continue;
-    if (s === d || s.startsWith(d.endsWith("/") ? d : d + "/")) return true;
+    if (s === d) return true;
+    const len = d.length;
+    if (s.length > len && s.startsWith(d) && (d.charCodeAt(len - 1) === 47 || s.charCodeAt(len) === 47)) return true;
   }
   return false;
 }
