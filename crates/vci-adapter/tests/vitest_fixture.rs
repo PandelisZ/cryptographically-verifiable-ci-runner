@@ -255,7 +255,7 @@ fn list_and_tools_caches_hit_and_invalidate_fail_closed() {
             "src/d.test.ts"
         ]
     );
-    let list_bucket = xdg.join("vci/vitest-list-v1");
+    let list_bucket = xdg.join("vci/vitest-list-v2");
     assert_eq!(
         count_json_files(&list_bucket),
         1,
@@ -265,7 +265,7 @@ fn list_and_tools_caches_hit_and_invalidate_fail_closed() {
     let v1 = a.tool_versions_with_env(&env).unwrap();
     assert_eq!(v1.runner, "5.0.2");
     assert_eq!(count_json_files(&xdg.join("vci/vitest-node-v1")), 1);
-    assert_eq!(count_json_files(&xdg.join("vci/vitest-tools-v1")), 1);
+    assert_eq!(count_json_files(&xdg.join("vci/vitest-tools-v2")), 1);
 
     // 2. Warm hit: editing an existing test file's body or churning `.git/`
     // must NOT invalidate `list_test_files`.
@@ -280,19 +280,20 @@ fn list_and_tools_caches_hit_and_invalidate_fail_closed() {
     std::thread::sleep(std::time::Duration::from_millis(30));
     let warm = sorted_rel(&dir, a.list_test_files(&env).unwrap());
     assert_eq!(warm, initial);
-    // Note: adding `.git` changes `stop_root` once, so let's populate once more after `.git` exists
-    // and then verify `.git` churn does not invalidate.
-    let list_mtime_after_git = std::fs::metadata(&list_entry).unwrap().modified().unwrap();
+    assert_eq!(
+        std::fs::metadata(&list_entry).unwrap().modified().unwrap(),
+        list_mtime_before,
+        "creating .git and editing test body must not bust vitest-list-v2 cache"
+    );
     std::thread::sleep(std::time::Duration::from_millis(30));
     std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let warm2 = sorted_rel(&dir, a.list_test_files(&env).unwrap());
     assert_eq!(warm2, initial);
     assert_eq!(
         std::fs::metadata(&list_entry).unwrap().modified().unwrap(),
-        list_mtime_after_git,
-        ".git churn must not bust vitest-list-v1 cache"
+        list_mtime_before,
+        ".git churn must not bust vitest-list-v2 cache"
     );
-    let _ = list_mtime_before;
 
     // 3. Adding a test file invalidates immediately (no sleep required).
     std::fs::write(
@@ -393,16 +394,14 @@ fn list_and_tools_caches_hit_and_invalidate_fail_closed() {
     assert_eq!(sorted_rel(&dir, a.list_test_files(&env).unwrap()), initial);
 
     // 9. Lockfile mutation (`package-lock.json` or adding `pnpm-lock.yaml`) invalidates tool & list caches.
-    let tools_bucket = xdg.join("vci/vitest-tools-v1");
-    let tools_entry = first_json_file(&tools_bucket);
+    let tools_bucket = xdg.join("vci/vitest-tools-v2");
     let _ = a.tool_versions_with_env(&env).unwrap();
-    let tools_mtime_before = std::fs::metadata(&tools_entry).unwrap().modified().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    let tools_count_before = count_json_files(&tools_bucket);
     std::fs::write(dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
     let _ = a.tool_versions_with_env(&env).unwrap();
     assert!(
-        std::fs::metadata(&tools_entry).unwrap().modified().unwrap() > tools_mtime_before,
-        "adding pnpm-lock.yaml must invalidate vitest-tools-v1 cache"
+        count_json_files(&tools_bucket) > tools_count_before,
+        "adding pnpm-lock.yaml must invalidate vitest-tools-v2 cache with a distinct content key"
     );
 
     // 10. Changing vitest package.json version invalidates `tool_versions_with_env`.
@@ -417,16 +416,30 @@ fn list_and_tools_caches_hit_and_invalidate_fail_closed() {
     assert_eq!(v3.runner, "5.0.2");
 
     // 11. Corrupt / tampered cache files fall back cleanly to live discovery.
-    std::fs::write(&list_entry, "{corrupt json").unwrap();
+    let corrupt_all = |bucket: &Utf8Path, body: &[u8]| {
+        for ent in std::fs::read_dir(bucket).unwrap() {
+            let p = ent.unwrap().path();
+            if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                std::fs::write(p, body).unwrap();
+            }
+        }
+    };
+    corrupt_all(&list_bucket, b"{corrupt json");
     assert_eq!(sorted_rel(&dir, a.list_test_files(&env).unwrap()), initial);
-    // Tamper envelope payload sha256.
-    let valid_text = std::fs::read_to_string(&list_entry).unwrap();
-    let mut env_json: serde_json::Value = serde_json::from_str(&valid_text).unwrap();
-    env_json["sha256"] = serde_json::Value::String("0".repeat(64));
-    std::fs::write(&list_entry, serde_json::to_vec(&env_json).unwrap()).unwrap();
+    // Tamper envelope payload sha256 on every entry in `list_bucket`.
+    for ent in std::fs::read_dir(&list_bucket).unwrap() {
+        let p = ent.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) == Some("json")
+            && let Ok(valid_text) = std::fs::read_to_string(&p)
+            && let Ok(mut env_json) = serde_json::from_str::<serde_json::Value>(&valid_text)
+        {
+            env_json["sha256"] = serde_json::Value::String("0".repeat(64));
+            std::fs::write(p, serde_json::to_vec(&env_json).unwrap()).unwrap();
+        }
+    }
     assert_eq!(sorted_rel(&dir, a.list_test_files(&env).unwrap()), initial);
 
-    std::fs::write(&tools_entry, "not json at all").unwrap();
+    corrupt_all(&tools_bucket, b"not json at all");
     assert_eq!(a.tool_versions_with_env(&env).unwrap(), v1);
 
     let node_entry = first_json_file(&xdg.join("vci/vitest-node-v1"));
@@ -449,13 +462,12 @@ fn list_and_tools_caches_hit_and_invalidate_fail_closed() {
     assert_eq!(a.tool_versions_with_env(&nocache_env).unwrap(), v1);
 
     // 14. `tsconfig.json` creation/modification invalidates list cache.
-    let list_mtime_pre_ts = std::fs::metadata(&list_entry).unwrap().modified().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    let list_count_pre_ts = count_json_files(&list_bucket);
     std::fs::write(dir.join("tsconfig.json"), "{ \"compilerOptions\": {} }\n").unwrap();
     assert_eq!(sorted_rel(&dir, a.list_test_files(&env).unwrap()), initial);
     assert!(
-        std::fs::metadata(&list_entry).unwrap().modified().unwrap() > list_mtime_pre_ts,
-        "creating tsconfig.json must invalidate vitest-list-v1 cache"
+        count_json_files(&list_bucket) > list_count_pre_ts,
+        "creating tsconfig.json must invalidate vitest-list-v2 cache with a distinct content key"
     );
 
     // 15. Adding a shadowing higher-priority config (`vitest.config.ts` over `vite.config.ts`) invalidates.
@@ -508,7 +520,7 @@ fn uncacheable_config_or_symlinked_dir_fails_closed() {
     let listed = a.list_test_files(&env).unwrap();
     assert!(!listed.is_empty());
     assert_eq!(
-        count_json_files(&xdg.join("vci/vitest-list-v1")),
+        count_json_files(&xdg.join("vci/vitest-list-v2")),
         0,
         "includeSource config must fail closed and refuse to cache"
     );
@@ -525,8 +537,421 @@ fn uncacheable_config_or_symlinked_dir_fails_closed() {
     let listed2 = a.list_test_files(&env).unwrap();
     assert!(!listed2.is_empty());
     assert_eq!(
-        count_json_files(&xdg.join("vci/vitest-list-v1")),
+        count_json_files(&xdg.join("vci/vitest-list-v2")),
         0,
         "symlinked directory inside project tree must fail closed and refuse to cache"
+    );
+}
+
+fn env_with_xdg_home_pwd(xdg: Option<&Utf8Path>, home: &Utf8Path, pwd: &Utf8Path) -> ChildEnv {
+    let path = std::env::var_os("PATH").unwrap();
+    let mut vars = vec![
+        ("PATH".into(), path),
+        ("HOME".into(), home.as_str().into()),
+        ("PWD".into(), pwd.as_str().into()),
+    ];
+    if let Some(x) = xdg {
+        vars.push(("XDG_CACHE_HOME".into(), x.as_str().into()));
+    }
+    Some(vars)
+}
+
+#[test]
+fn cross_clone_portable_xdg_caches_hit_with_zero_spawns_and_invalidate_fail_closed() {
+    let (_t_a, clone_a) = copy_fixture();
+    let (_t_b, clone_b) = copy_fixture();
+    assert_ne!(clone_a, clone_b);
+    std::fs::create_dir_all(clone_a.join(".git")).unwrap();
+    std::fs::create_dir_all(clone_b.join(".git")).unwrap();
+    // Ensure neither clone starts with Vitest's ephemeral `.vite-temp` dir.
+    let _ = std::fs::remove_dir_all(clone_a.join("node_modules/.vite-temp"));
+    let _ = std::fs::remove_dir_all(clone_b.join("node_modules/.vite-temp"));
+
+    let xdg_tmp = tempfile::tempdir().unwrap();
+    let xdg_base = Utf8PathBuf::from_path_buf(xdg_tmp.path().canonicalize().unwrap()).unwrap();
+    let xdg = xdg_base.join("xdg");
+    let home = xdg_base.join("home");
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Seed old v1 cache entries to confirm schema bump cleanly ignores v1 files.
+    std::fs::create_dir_all(xdg.join("vci/vitest-list-v1")).unwrap();
+    std::fs::write(xdg.join("vci/vitest-list-v1/stale.json"), "{stale v1").unwrap();
+    std::fs::create_dir_all(xdg.join("vci/vitest-tools-v1")).unwrap();
+    std::fs::write(xdg.join("vci/vitest-tools-v1/stale.json"), "{stale v1").unwrap();
+
+    let env_a = env_with_xdg_home_pwd(Some(&xdg), &home, &clone_a);
+    let env_b = env_with_xdg_home_pwd(Some(&xdg), &home, &clone_b);
+    let plugin = workspace_root().join("js/vitest-plugin");
+    let a = VitestAdapter::new(&clone_a).with_js_plugin(&plugin);
+    let b = VitestAdapter::new(&clone_b).with_js_plugin(&plugin);
+
+    // 1. Cold run on clone_a populates portable XDG caches (vitest-node-v1, vitest-tools-v2, vitest-list-v2).
+    let tools_a = a.tool_versions_with_env(&env_a).unwrap();
+    let files_a = a.list_test_files(&env_a).unwrap();
+    assert_eq!(count_json_files(&xdg.join("vci/vitest-node-v1")), 1);
+    assert_eq!(count_json_files(&xdg.join("vci/vitest-tools-v2")), 1);
+    assert_eq!(count_json_files(&xdg.join("vci/vitest-list-v2")), 1);
+    assert!(
+        clone_a.join("node_modules/.vite-temp").exists(),
+        "cold vitest list on clone_a should create node_modules/.vite-temp"
+    );
+    assert!(
+        !clone_a.join(".git/vci").exists(),
+        "XDG-first portable cache must not write into clone_a/.git/vci"
+    );
+
+    // Verify portable XDG cache JSON files contain ZERO clone_a absolute paths.
+    for bucket in ["vitest-tools-v2", "vitest-list-v2"] {
+        let entry_path = first_json_file(&xdg.join("vci").join(bucket));
+        let json = std::fs::read_to_string(&entry_path).unwrap();
+        assert!(
+            !json.contains(clone_a.as_str()),
+            "portable cache {entry_path} must not leak clone_a path: {json}"
+        );
+    }
+
+    // 2. Fresh clone_b (distinct path, distinct inodes/mtimes, empty .git/vci,
+    //    no node_modules/.vite-temp, different PWD) hits BOTH caches with 0 spawns!
+    // Remove vitest-node-v1 so any tools-cache miss would re-spawn `node --version`
+    // and recreate it; similarly, any list-cache miss would spawn `vitest list` and
+    // create `clone_b/node_modules/.vite-temp`.
+    std::fs::remove_dir_all(xdg.join("vci/vitest-node-v1")).unwrap();
+    let tools_entry = first_json_file(&xdg.join("vci/vitest-tools-v2"));
+    let list_entry = first_json_file(&xdg.join("vci/vitest-list-v2"));
+    let tools_mtime = std::fs::metadata(&tools_entry).unwrap().modified().unwrap();
+    let list_mtime = std::fs::metadata(&list_entry).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let tools_b = b.tool_versions_with_env(&env_b).unwrap();
+    let files_b = b.list_test_files(&env_b).unwrap();
+    assert_eq!(
+        count_json_files(&xdg.join("vci/vitest-node-v1")),
+        0,
+        "clone_b must hit vitest-tools-v2 without spawning node --version"
+    );
+    assert!(
+        !clone_b.join("node_modules/.vite-temp").exists(),
+        "clone_b must hit vitest-list-v2 with 0 vitest list spawns"
+    );
+    assert_eq!(count_json_files(&xdg.join("vci/vitest-tools-v2")), 1);
+    assert_eq!(count_json_files(&xdg.join("vci/vitest-list-v2")), 1);
+    assert_eq!(
+        std::fs::metadata(&tools_entry).unwrap().modified().unwrap(),
+        tools_mtime
+    );
+    assert_eq!(
+        std::fs::metadata(&list_entry).unwrap().modified().unwrap(),
+        list_mtime
+    );
+    assert!(!clone_b.join(".git/vci").exists());
+    assert_eq!(tools_b, tools_a);
+    assert_eq!(
+        sorted_rel(&clone_b, files_b.clone()),
+        sorted_rel(&clone_a, files_a.clone())
+    );
+    for f in &files_b {
+        assert!(
+            f.abs.starts_with(&clone_b),
+            "materialized ListedFile must point inside clone_b, got {}",
+            f.abs
+        );
+    }
+
+    // Verify byte-identical Merkle roots across clone_a (cold) and clone_b (portable XDG hit).
+    let build_root = |root: &Utf8Path,
+                      files: &[vci_adapter::ListedFile],
+                      tools: &vci_adapter::ToolVersions|
+     -> String {
+        let mut obs: Vec<(vci_core::RepoPath, vci_core::Observation)> = files
+            .iter()
+            .map(|f| {
+                (
+                    vci_core::RepoPath::from_abs(root, &f.abs).unwrap(),
+                    vci_core::Observation::Read,
+                )
+            })
+            .collect();
+        obs.push((
+            vci_core::RepoPath::new("vitest.config.ts").unwrap(),
+            vci_core::Observation::Read,
+        ));
+        let externals = vec![
+            vci_core::External {
+                name: "node".into(),
+                version: tools.node.clone(),
+            },
+            vci_core::External {
+                name: "vitest".into(),
+                version: tools.runner.clone(),
+            },
+            vci_core::External {
+                name: "vite".into(),
+                version: tools.bundler.clone(),
+            },
+        ];
+        vci_core::InputManifest::capture(root, &obs, externals, &[])
+            .unwrap()
+            .root()
+    };
+    assert_eq!(
+        build_root(&clone_a, &files_a, &tools_a),
+        build_root(&clone_b, &files_b, &tools_b),
+        "Merkle root must match identically between clone_a (cold) and clone_b (portable XDG hit)"
+    );
+
+    // 3. Fail-closed invalidation on clone_b:
+    // 3a. vitest.config.ts edit
+    let cfg_b = clone_b.join("vitest.config.ts");
+    let orig_cfg = std::fs::read_to_string(&cfg_b).unwrap();
+    std::fs::write(
+        &cfg_b,
+        "import { defineConfig } from 'vitest/config';\n\
+         export default defineConfig({ test: { include: ['src/a.test.ts', 'src/b.test.ts'] } });\n",
+    )
+    .unwrap();
+    assert_eq!(
+        sorted_rel(&clone_b, b.list_test_files(&env_b).unwrap()),
+        ["src/a.test.ts", "src/b.test.ts"]
+    );
+    assert!(
+        clone_b.join("node_modules/.vite-temp").exists(),
+        "config edit must miss cache and spawn vitest list"
+    );
+    std::fs::write(&cfg_b, &orig_cfg).unwrap();
+
+    // 3b. Test file add / rename / remove
+    std::fs::write(
+        clone_b.join("src/e.test.ts"),
+        "import { expect, test } from 'vitest'; test('e', () => expect(1).toBe(1));\n",
+    )
+    .unwrap();
+    assert_eq!(
+        sorted_rel(&clone_b, b.list_test_files(&env_b).unwrap()),
+        [
+            "src/a.test.ts",
+            "src/b.test.ts",
+            "src/c.test.ts",
+            "src/d.test.ts",
+            "src/e.test.ts",
+        ]
+    );
+    std::fs::rename(clone_b.join("src/e.test.ts"), clone_b.join("src/z.test.ts")).unwrap();
+    assert_eq!(
+        sorted_rel(&clone_b, b.list_test_files(&env_b).unwrap()),
+        [
+            "src/a.test.ts",
+            "src/b.test.ts",
+            "src/c.test.ts",
+            "src/d.test.ts",
+            "src/z.test.ts",
+        ]
+    );
+    std::fs::remove_file(clone_b.join("src/z.test.ts")).unwrap();
+    // Back to original state -> hits clone_a's cached entry with 0 vitest list spawns!
+    std::fs::remove_dir_all(clone_b.join("node_modules/.vite-temp")).unwrap();
+    assert_eq!(
+        sorted_rel(&clone_b, b.list_test_files(&env_b).unwrap()),
+        [
+            "src/a.test.ts",
+            "src/b.test.ts",
+            "src/c.test.ts",
+            "src/d.test.ts",
+        ]
+    );
+    assert!(
+        !clone_b.join("node_modules/.vite-temp").exists(),
+        "restored state must hit original portable list cache entry with 0 spawns"
+    );
+
+    // 3c. package.json edit & vitest package.json version edit
+    let pj_b = clone_b.join("package.json");
+    let orig_pj = std::fs::read_to_string(&pj_b).unwrap();
+    let tools_count_before = count_json_files(&xdg.join("vci/vitest-tools-v2"));
+    std::fs::write(
+        &pj_b,
+        orig_pj.replace("\"vitest-abcd\"", "\"vitest-abcd-edited\""),
+    )
+    .unwrap();
+    let _ = b.tool_versions_with_env(&env_b).unwrap();
+    assert!(
+        count_json_files(&xdg.join("vci/vitest-tools-v2")) > tools_count_before,
+        "package.json edit must invalidate tools cache key"
+    );
+    std::fs::write(&pj_b, &orig_pj).unwrap();
+
+    let vpj_b = clone_b.join("node_modules/vitest/package.json");
+    let orig_vpj = std::fs::read_to_string(&vpj_b).unwrap();
+    std::fs::write(&vpj_b, orig_vpj.replacen("\"5.0.2\"", "\"5.0.88\"", 1)).unwrap();
+    assert_eq!(b.tool_versions_with_env(&env_b).unwrap().runner, "5.0.88");
+    std::fs::write(&vpj_b, &orig_vpj).unwrap();
+
+    // 3d. Relevant env var change invalidates across clones and hits when identical
+    let env_cfg = "import { defineConfig } from 'vitest/config';\n\
+        export default defineConfig({\n\
+          test: { include: process.env.MY_VITEST_FILTER ? [process.env.MY_VITEST_FILTER] : ['src/**/*.test.ts'] },\n\
+        });\n";
+    std::fs::write(clone_a.join("vitest.config.ts"), env_cfg).unwrap();
+    std::fs::write(&cfg_b, env_cfg).unwrap();
+
+    let mut env_a_c = env_a.clone().unwrap();
+    env_a_c.push(("MY_VITEST_FILTER".into(), "src/c.test.ts".into()));
+    let mut env_b_c = env_b.clone().unwrap();
+    env_b_c.push(("MY_VITEST_FILTER".into(), "src/c.test.ts".into()));
+    let mut env_b_d = env_b.clone().unwrap();
+    env_b_d.push(("MY_VITEST_FILTER".into(), "src/d.test.ts".into()));
+
+    assert_eq!(
+        sorted_rel(&clone_a, a.list_test_files(&Some(env_a_c)).unwrap()),
+        ["src/c.test.ts"]
+    );
+    let _ = std::fs::remove_dir_all(clone_b.join("node_modules/.vite-temp"));
+    assert_eq!(
+        sorted_rel(&clone_b, b.list_test_files(&Some(env_b_c)).unwrap()),
+        ["src/c.test.ts"]
+    );
+    assert!(
+        !clone_b.join("node_modules/.vite-temp").exists(),
+        "identical MY_VITEST_FILTER across clones must hit portable cache with 0 spawns"
+    );
+    assert_eq!(
+        sorted_rel(&clone_b, b.list_test_files(&Some(env_b_d)).unwrap()),
+        ["src/d.test.ts"]
+    );
+    assert!(
+        clone_b.join("node_modules/.vite-temp").exists(),
+        "changing MY_VITEST_FILTER must invalidate portable list cache"
+    );
+
+    // 4. Default `$HOME/.cache` (XDG_CACHE_HOME unset) also hits across clones with 0 spawns!
+    std::fs::write(clone_a.join("vitest.config.ts"), &orig_cfg).unwrap();
+    std::fs::write(&cfg_b, &orig_cfg).unwrap();
+    let _ = std::fs::remove_dir_all(clone_b.join("node_modules/.vite-temp"));
+    let home2 = xdg_base.join("home-default-cache");
+    std::fs::create_dir_all(&home2).unwrap();
+    if std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .is_none()
+    {
+        let env_a_home = env_with_xdg_home_pwd(None, &home2, &clone_a);
+        let env_b_home = env_with_xdg_home_pwd(None, &home2, &clone_b);
+        let _ = a.tool_versions_with_env(&env_a_home).unwrap();
+        let _ = a.list_test_files(&env_a_home).unwrap();
+        assert_eq!(
+            count_json_files(&home2.join(".cache/vci/vitest-list-v2")),
+            1
+        );
+        assert_eq!(
+            count_json_files(&home2.join(".cache/vci/vitest-tools-v2")),
+            1
+        );
+        std::fs::remove_dir_all(home2.join(".cache/vci/vitest-node-v1")).unwrap();
+        let _ = b.tool_versions_with_env(&env_b_home).unwrap();
+        let _ = b.list_test_files(&env_b_home).unwrap();
+        assert_eq!(
+            count_json_files(&home2.join(".cache/vci/vitest-node-v1")),
+            0
+        );
+        assert!(
+            !clone_b.join("node_modules/.vite-temp").exists(),
+            "clone_b must hit default $HOME/.cache portable cache with 0 spawns"
+        );
+    }
+}
+
+#[test]
+fn path_sensitive_and_unsafe_env_configs_fail_closed_across_clones() {
+    let (_t_a, clone_a) = copy_fixture();
+    let (_t_b, clone_b) = copy_fixture();
+    std::fs::create_dir_all(clone_a.join(".git")).unwrap();
+    std::fs::create_dir_all(clone_b.join(".git")).unwrap();
+
+    let xdg_tmp = tempfile::tempdir().unwrap();
+    let xdg = Utf8PathBuf::from_path_buf(xdg_tmp.path().canonicalize().unwrap()).unwrap();
+    let env_a = env_with_xdg(&xdg);
+    let env_b = env_with_xdg(&xdg);
+    let plugin = workspace_root().join("js/vitest-plugin");
+    let a = VitestAdapter::new(&clone_a).with_js_plugin(&plugin);
+    let b = VitestAdapter::new(&clone_b).with_js_plugin(&plugin);
+
+    // 1. Config branching on `process.cwd()` must fail closed and return distinct per-clone lists.
+    let cwd_cfg = format!(
+        "import {{ defineConfig }} from 'vitest/config';\n\
+         export default defineConfig({{ test: {{ include: process.cwd() === {} ? ['src/b.test.ts'] : ['src/a.test.ts'] }} }});\n",
+        serde_json::to_string(clone_b.as_str()).unwrap()
+    );
+    std::fs::write(clone_a.join("vitest.config.ts"), &cwd_cfg).unwrap();
+    std::fs::write(clone_b.join("vitest.config.ts"), &cwd_cfg).unwrap();
+    assert_eq!(
+        sorted_rel(&clone_a, a.list_test_files(&env_a).unwrap()),
+        ["src/a.test.ts"]
+    );
+    assert_eq!(
+        sorted_rel(&clone_b, b.list_test_files(&env_b).unwrap()),
+        ["src/b.test.ts"]
+    );
+    assert_eq!(
+        count_json_files(&xdg.join("vci/vitest-list-v2")),
+        0,
+        "process.cwd() config must fail closed and write 0 cache entries"
+    );
+
+    // 2. Config referencing `__dirname` or `import.meta.url` must fail closed.
+    for (label, cfg) in [
+        (
+            "__dirname",
+            "import { defineConfig } from 'vitest/config';\n\
+             const _d = typeof __dirname;\n\
+             export default defineConfig({ test: { include: ['src/a.test.ts'] } });\n",
+        ),
+        (
+            "import.meta.url",
+            "import { defineConfig } from 'vitest/config';\n\
+             const _u = import.meta.url;\n\
+             export default defineConfig({ test: { include: ['src/a.test.ts'] } });\n",
+        ),
+        (
+            "process.env.PWD",
+            "import { defineConfig } from 'vitest/config';\n\
+             const _p = process.env.PWD;\n\
+             export default defineConfig({ test: { include: ['src/a.test.ts'] } });\n",
+        ),
+        (
+            "dynamic process.env[k]",
+            "import { defineConfig } from 'vitest/config';\n\
+             const k = 'PWD'; const _p = process.env[k];\n\
+             export default defineConfig({ test: { include: ['src/a.test.ts'] } });\n",
+        ),
+    ] {
+        std::fs::write(clone_a.join("vitest.config.ts"), cfg).unwrap();
+        assert_eq!(
+            sorted_rel(&clone_a, a.list_test_files(&env_a).unwrap()),
+            ["src/a.test.ts"]
+        );
+        assert_eq!(
+            count_json_files(&xdg.join("vci/vitest-list-v2")),
+            0,
+            "{label} config must fail closed and write 0 cache entries"
+        );
+    }
+
+    // 3. Config importing a helper outside the repository (`../outside-helper.ts`) must fail closed.
+    let outside = clone_a.parent().unwrap().join("outside-helper.ts");
+    std::fs::write(&outside, "export const include = ['src/d.test.ts'];\n").unwrap();
+    std::fs::write(
+        clone_a.join("vitest.config.ts"),
+        "import { defineConfig } from 'vitest/config';\n\
+         import { include } from '../outside-helper';\n\
+         export default defineConfig({ test: { include } });\n",
+    )
+    .unwrap();
+    assert_eq!(
+        sorted_rel(&clone_a, a.list_test_files(&env_a).unwrap()),
+        ["src/d.test.ts"]
+    );
+    assert_eq!(
+        count_json_files(&xdg.join("vci/vitest-list-v2")),
+        0,
+        "outside-repo config import must fail closed and write 0 cache entries"
     );
 }

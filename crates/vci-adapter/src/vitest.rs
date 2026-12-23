@@ -13,8 +13,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::pytest::{
     NativeBinaryIdentity, StatFingerprint, env_var_pub, hash_env_matching, probe_cache_dirs,
-    probe_cache_disabled, read_checked_cache, resolve_native_executable, stat_fingerprint,
-    write_checked_cache,
+    probe_cache_disabled, read_checked_cache, resolve_native_executable, write_checked_cache,
 };
 use crate::{
     Adapter, AdapterError, ChildEnv, ListedFile, RunOutput, ToolVersions, parse_jsonl_dir,
@@ -49,11 +48,24 @@ const JS_PACKAGE_NAME: &str = "@vci/vitest";
 
 const VITEST_PROBE_CACHE_ENV: &str = "VCI_VITEST_PROBE_CACHE";
 const VITEST_NODE_CACHE_BUCKET: &str = "vitest-node-v1";
-const VITEST_TOOLS_CACHE_BUCKET: &str = "vitest-tools-v1";
-const VITEST_LIST_CACHE_BUCKET: &str = "vitest-list-v1";
+const VITEST_TOOLS_CACHE_BUCKET: &str = "vitest-tools-v2";
+const VITEST_LIST_CACHE_BUCKET: &str = "vitest-list-v2";
 const MAX_WALKED_DIRS: usize = 4096;
 const MAX_RACY_HASH_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CONFIG_IMPORT_DEPTH: usize = 8;
+
+/// Ephemeral tool cache directories inside `node_modules/` created by Vite /
+/// Vitest / VCI during `vitest list` or `vitest run`. Ignoring them in the
+/// `node_modules` directory digest keeps seed clones (which have run Vitest)
+/// and fresh clones (which have not) producing identical portable keys.
+const EPHEMERAL_NODE_MODULES_ENTRIES: &[&str] =
+    &[".vite", ".vite-temp", ".vitest", ".cache", ".vci"];
+
+/// Top-level / tree directory entries excluded from `dir_entries_digest`
+/// because Vitest never discovers tests inside them and their presence or
+/// file-vs-dir type (e.g. git worktree `.git` file vs clone `.git` dir, or
+/// `.vci/` state) varies across clones without affecting test discovery.
+const IGNORED_PROJECT_DIR_ENTRIES: &[&str] = &[".git", ".vci"];
 
 /// Config file names Vitest considers when loading a single project config
 /// (matching `findUserConfig` in `js/vitest-plugin/src/wrapper.js`).
@@ -379,25 +391,40 @@ pub(crate) fn describe(cmd: &Command) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Fail-closed stat-keyed caching for `tool_versions` and `list_test_files`.
+// Cross-clone portable, fail-closed caching for `tool_versions` and
+// `list_test_files`.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct ResolvedFileCheck {
-    canonical_path: String,
-    link_stat: Option<StatFingerprint>,
-    target_stat: StatFingerprint,
-    stable_at_write: bool,
-    content_sha256: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+enum PortablePath {
+    /// Path relative to `project_dir` (`""` for `project_dir` itself).
+    ProjectRel(String),
+    /// Path relative to `stop_root` (git repo root), for ancestor manifests or
+    /// monorepo config helpers inside the repo but outside `project_dir`.
+    RepoRel(String),
+    /// External absolute path strictly outside `stop_root`, `project_dir`, and
+    /// `raw_project_dir`.
+    External(String),
 }
 
-type FileProbeList = Vec<(String, Option<ResolvedFileCheck>)>;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum PortableFileCheck {
+    Absent,
+    File {
+        symlink_target: Option<PortablePath>,
+        sha256: String,
+    },
+    Dir {
+        symlink_target: Option<PortablePath>,
+        entries_sha256: String,
+    },
+}
+
+type PortableProbeList = Vec<(PortablePath, PortableFileCheck)>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct DirCheck {
-    path: String,
-    stat: StatFingerprint,
-    stable_at_write: bool,
+struct PortableDirCheck {
+    rel_path: String,
     entries_sha256: String,
 }
 
@@ -410,34 +437,54 @@ struct NodeVersionCacheEntry {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct VitestToolsCacheEntry {
-    stop_root: String,
+    portable: bool,
     node_bin: NativeBinaryIdentity,
     node_stable_at_write: bool,
-    vitest_pj_probes: Vec<(String, Option<ResolvedFileCheck>)>,
-    vite_pj_probes: Vec<(String, Option<ResolvedFileCheck>)>,
-    manifest_checks: Vec<(String, Option<ResolvedFileCheck>)>,
+    vitest_pj_probes: PortableProbeList,
+    vite_pj_probes: PortableProbeList,
+    manifest_checks: PortableProbeList,
     node: String,
     runner: String,
     bundler: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct CachedListedFile {
-    abs: String,
+struct PortableListedFile {
+    rel: String,
     project: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct VitestListCacheEntry {
-    stop_root: String,
+    portable: bool,
     node_bin: NativeBinaryIdentity,
     node_stable_at_write: bool,
-    vitest_bin_probes: Vec<(String, Option<ResolvedFileCheck>)>,
-    vitest_pj_probes: Vec<(String, Option<ResolvedFileCheck>)>,
-    vite_pj_probes: Vec<(String, Option<ResolvedFileCheck>)>,
-    file_checks: Vec<(String, Option<ResolvedFileCheck>)>,
-    dir_checks: Vec<DirCheck>,
-    files: Vec<CachedListedFile>,
+    vitest_bin_probes: PortableProbeList,
+    vitest_pj_probes: PortableProbeList,
+    vite_pj_probes: PortableProbeList,
+    file_checks: PortableProbeList,
+    dir_checks: Vec<PortableDirCheck>,
+    files: Vec<PortableListedFile>,
+}
+
+struct VitestToolsSnapshot {
+    key: String,
+    portable: bool,
+    node_bin: NativeBinaryIdentity,
+    vitest_pj_probes: PortableProbeList,
+    vite_pj_probes: PortableProbeList,
+    manifest_checks: PortableProbeList,
+}
+
+struct VitestListSnapshot {
+    key: String,
+    portable: bool,
+    node_bin: NativeBinaryIdentity,
+    vitest_bin_probes: PortableProbeList,
+    vitest_pj_probes: PortableProbeList,
+    vite_pj_probes: PortableProbeList,
+    file_checks: PortableProbeList,
+    dir_checks: Vec<PortableDirCheck>,
 }
 
 fn current_unix_time() -> Option<(i64, u32)> {
@@ -471,42 +518,6 @@ fn stat_is_stable_for_cache(st: &StatFingerprint, now: (i64, u32)) -> bool {
     now.1.saturating_sub(latest.1) >= 20_000_000
 }
 
-fn lstat_fingerprint(path: &Path) -> Option<StatFingerprint> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        Some(StatFingerprint {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.len(),
-            mtime_sec: meta.mtime(),
-            mtime_nsec: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
-            ctime_sec: meta.ctime(),
-            ctime_nsec: u32::try_from(meta.ctime_nsec()).unwrap_or(0),
-            mode: meta.mode(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .unwrap_or_default();
-        Some(StatFingerprint {
-            dev: 0,
-            ino: 0,
-            size: meta.len(),
-            mtime_sec: i64::try_from(mtime.as_secs()).unwrap_or(0),
-            mtime_nsec: mtime.subsec_nanos(),
-            ctime_sec: 0,
-            ctime_nsec: 0,
-            mode: 0,
-        })
-    }
-}
-
 fn sha256_file_hex(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_RACY_HASH_BYTES {
@@ -516,11 +527,17 @@ fn sha256_file_hex(path: &Path) -> Option<String> {
     Some(hex::encode(Sha256::digest(&bytes)))
 }
 
-fn dir_entries_digest(dir: &Path) -> Option<String> {
+fn dir_entries_digest_excluding(dir: &Path, tag: &[u8], excluded: &[&str]) -> Option<String> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut rows: Vec<(Vec<u8>, u8)> = Vec::new();
     for ent in entries {
         let ent = ent.ok()?;
+        let fname = ent.file_name();
+        if let Some(s) = fname.to_str()
+            && excluded.contains(&s)
+        {
+            continue;
+        }
         let ft = ent.file_type().ok()?;
         let kind = if ft.is_symlink() {
             b'L'
@@ -531,11 +548,11 @@ fn dir_entries_digest(dir: &Path) -> Option<String> {
         } else {
             b'O'
         };
-        rows.push((os_name_bytes(&ent.file_name()), kind));
+        rows.push((os_name_bytes(&fname), kind));
     }
     rows.sort();
     let mut h = Sha256::new();
-    h.update(b"vitest-dir-v1\0");
+    h.update(tag);
     h.update((rows.len() as u64).to_le_bytes());
     for (name, kind) in rows {
         h.update([kind]);
@@ -544,6 +561,14 @@ fn dir_entries_digest(dir: &Path) -> Option<String> {
         h.update(b"\0");
     }
     Some(hex::encode(h.finalize()))
+}
+
+fn project_dir_entries_digest(dir: &Path) -> Option<String> {
+    dir_entries_digest_excluding(dir, b"vitest-dir-v2\0", IGNORED_PROJECT_DIR_ENTRIES)
+}
+
+fn node_modules_entries_digest(dir: &Path) -> Option<String> {
+    dir_entries_digest_excluding(dir, b"vitest-nm-v2\0", EPHEMERAL_NODE_MODULES_ENTRIES)
 }
 
 fn os_name_bytes(s: &OsStr) -> Vec<u8> {
@@ -583,7 +608,102 @@ fn ancestors_up_to<'a>(project_dir: &'a Utf8Path, stop_root: &Utf8Path) -> Vec<&
     out
 }
 
-fn capture_file_check(path: &Path, now: (i64, u32)) -> Option<Option<ResolvedFileCheck>> {
+fn is_safe_rel_path(rel: &str) -> bool {
+    if rel.is_empty() {
+        return false;
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return false;
+    }
+    p.components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+fn is_safe_rel_dir_path(rel: &str) -> bool {
+    rel.is_empty() || is_safe_rel_path(rel)
+}
+
+/// Lexically normalize an absolute UTF-8 path (resolving `.` and `..`) without
+/// touching the filesystem. Returns `None` if `..` would escape root or if the
+/// path is not absolute.
+fn normalize_lexical_path(path: &Utf8Path) -> Option<Utf8PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut out = Utf8PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            camino::Utf8Component::Prefix(p) => out.push(p.as_str()),
+            camino::Utf8Component::RootDir => out.push(comp.as_str()),
+            camino::Utf8Component::CurDir => {}
+            camino::Utf8Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            camino::Utf8Component::Normal(seg) => out.push(seg),
+        }
+    }
+    Some(out)
+}
+
+fn is_inside_clone(
+    path: &Path,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    stop_root: &Utf8Path,
+) -> bool {
+    let roots = [
+        project_dir.as_std_path(),
+        raw_project_dir.as_std_path(),
+        stop_root.as_std_path(),
+    ];
+    if roots.iter().any(|r| path.starts_with(r)) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path)
+        && roots.iter().any(|r| canon.starts_with(r))
+    {
+        return true;
+    }
+    false
+}
+
+fn classify_portable_path(
+    path: &Utf8Path,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    stop_root: &Utf8Path,
+) -> Option<PortablePath> {
+    let norm = normalize_lexical_path(path)?;
+    if norm == project_dir {
+        return Some(PortablePath::ProjectRel(String::new()));
+    }
+    if let Ok(rel) = norm.strip_prefix(project_dir) {
+        let s = rel.as_str();
+        return is_safe_rel_path(s).then(|| PortablePath::ProjectRel(s.to_owned()));
+    }
+    if norm == stop_root {
+        return Some(PortablePath::RepoRel(String::new()));
+    }
+    if let Ok(rel) = norm.strip_prefix(stop_root) {
+        let s = rel.as_str();
+        return is_safe_rel_path(s).then(|| PortablePath::RepoRel(s.to_owned()));
+    }
+    if raw_project_dir != project_dir && norm.starts_with(raw_project_dir) {
+        return None;
+    }
+    Some(PortablePath::External(norm.into_string()))
+}
+
+fn capture_portable_file_check(
+    path: &Path,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    stop_root: &Utf8Path,
+    disallow_external_symlink: bool,
+) -> Option<PortableFileCheck> {
     let lmeta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e)
@@ -592,186 +712,333 @@ fn capture_file_check(path: &Path, now: (i64, u32)) -> Option<Option<ResolvedFil
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Some(None);
+            return Some(PortableFileCheck::Absent);
         }
         Err(_) => return None,
     };
-    let (link_stat, canon) = if lmeta.file_type().is_symlink() {
-        let ls = lstat_fingerprint(path)?;
-        let c = std::fs::canonicalize(path).ok()?;
-        (Some(ls), c)
+    let (symlink_target, check_path) = if lmeta.file_type().is_symlink() {
+        let canon = std::fs::canonicalize(path).ok()?;
+        let canon_utf8 = Utf8PathBuf::from_path_buf(canon.clone()).ok()?;
+        let classified =
+            classify_portable_path(&canon_utf8, project_dir, raw_project_dir, stop_root)?;
+        if disallow_external_symlink && matches!(classified, PortablePath::External(_)) {
+            return None;
+        }
+        (Some(classified), canon)
     } else {
         (None, path.to_path_buf())
     };
-    let target_meta = std::fs::metadata(&canon).ok()?;
-    let target_stat = stat_fingerprint(&canon)?;
-    let stable_at_write = stat_is_stable_for_cache(&target_stat, now)
-        && link_stat
-            .as_ref()
-            .is_none_or(|ls| stat_is_stable_for_cache(ls, now));
-    let content_sha256 = if !stable_at_write {
-        if target_meta.is_dir() {
-            Some(dir_entries_digest(&canon)?)
-        } else if target_meta.is_file() {
-            Some(sha256_file_hex(&canon)?)
-        } else {
-            return None;
-        }
+    let tmeta = std::fs::metadata(&check_path).ok()?;
+    if tmeta.is_file() {
+        let sha256 = sha256_file_hex(&check_path)?;
+        Some(PortableFileCheck::File {
+            symlink_target,
+            sha256,
+        })
+    } else if tmeta.is_dir() {
+        let entries_sha256 = project_dir_entries_digest(&check_path)?;
+        Some(PortableFileCheck::Dir {
+            symlink_target,
+            entries_sha256,
+        })
     } else {
         None
-    };
-    Some(Some(ResolvedFileCheck {
-        canonical_path: canon.to_string_lossy().into_owned(),
-        link_stat,
-        target_stat,
-        stable_at_write,
-        content_sha256,
-    }))
+    }
 }
 
-fn verify_file_check(path: &Path, expected: Option<&ResolvedFileCheck>, now: (i64, u32)) -> bool {
-    let Some(exp) = expected else {
-        return matches!(
-            std::fs::symlink_metadata(path),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                )
-        );
+fn capture_node_modules_dir_check(
+    path: &Path,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    stop_root: &Utf8Path,
+) -> Option<PortableFileCheck> {
+    let lmeta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Some(PortableFileCheck::Absent);
+        }
+        Err(_) => return None,
     };
-    let Ok(lmeta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    let check_path: PathBuf = if let Some(ref exp_link_stat) = exp.link_stat {
-        if !lmeta.file_type().is_symlink() {
-            return false;
-        }
-        if lstat_fingerprint(path).as_ref() != Some(exp_link_stat) {
-            return false;
-        }
-        let Ok(canon) = std::fs::canonicalize(path) else {
-            return false;
-        };
-        if canon.to_string_lossy() != exp.canonical_path {
-            return false;
-        }
-        canon
+    let (symlink_target, check_path) = if lmeta.file_type().is_symlink() {
+        let canon = std::fs::canonicalize(path).ok()?;
+        let canon_utf8 = Utf8PathBuf::from_path_buf(canon.clone()).ok()?;
+        let classified =
+            classify_portable_path(&canon_utf8, project_dir, raw_project_dir, stop_root)?;
+        (Some(classified), canon)
     } else {
-        if lmeta.file_type().is_symlink() {
-            return false;
-        }
-        path.to_path_buf()
+        (None, path.to_path_buf())
     };
-    let Some(cur_stat) = stat_fingerprint(&check_path) else {
-        return false;
-    };
-    if cur_stat != exp.target_stat {
-        return false;
+    let tmeta = std::fs::metadata(&check_path).ok()?;
+    if !tmeta.is_dir() {
+        return None;
     }
-    if exp.stable_at_write && stat_is_stable_for_cache(&cur_stat, now) {
-        return true;
-    }
-    let Some(ref exp_sha) = exp.content_sha256 else {
-        return false;
-    };
-    let Ok(tmeta) = std::fs::metadata(&check_path) else {
-        return false;
-    };
-    let cur_sha = if tmeta.is_dir() {
-        dir_entries_digest(&check_path)
-    } else if tmeta.is_file() {
-        sha256_file_hex(&check_path)
-    } else {
-        None
-    };
-    cur_sha.as_deref() == Some(exp_sha.as_str())
+    let entries_sha256 = node_modules_entries_digest(&check_path)?;
+    Some(PortableFileCheck::Dir {
+        symlink_target,
+        entries_sha256,
+    })
 }
 
-fn verify_dir_check(check: &DirCheck, now: (i64, u32)) -> bool {
-    let p = Path::new(&check.path);
-    let Ok(lmeta) = std::fs::symlink_metadata(p) else {
-        return false;
-    };
-    if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
-        return false;
-    }
-    let Some(cur_stat) = stat_fingerprint(p) else {
-        return false;
-    };
-    if cur_stat != check.stat {
-        return false;
-    }
-    if check.stable_at_write && stat_is_stable_for_cache(&cur_stat, now) {
-        return true;
-    }
-    dir_entries_digest(p).as_deref() == Some(check.entries_sha256.as_str())
-}
-
-fn capture_walk_up_probes(
-    start: &Utf8Path,
+fn capture_walk_up_portable(
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    stop_root: &Utf8Path,
     rel: &str,
-    now: (i64, u32),
-) -> Option<(Utf8PathBuf, FileProbeList)> {
+) -> Option<(Utf8PathBuf, PortableProbeList, bool)> {
     let mut probes = Vec::new();
-    for dir in start.ancestors() {
+    let mut portable = true;
+    for dir in project_dir.ancestors() {
         let p = dir.join(rel);
-        let check = capture_file_check(p.as_std_path(), now)?;
-        let hit = check.is_some();
-        probes.push((p.to_string(), check));
+        let in_repo = dir.starts_with(stop_root);
+        let check = capture_portable_file_check(
+            p.as_std_path(),
+            project_dir,
+            raw_project_dir,
+            stop_root,
+            false,
+        )?;
+        let hit = !matches!(check, PortableFileCheck::Absent);
+        let pp = classify_portable_path(&p, project_dir, raw_project_dir, stop_root)?;
+        if !in_repo || matches!(pp, PortablePath::External(_)) {
+            portable = false;
+        }
+        probes.push((pp, check));
         if hit {
-            return Some((p, probes));
+            return Some((p, probes, portable));
         }
     }
     None
 }
 
-fn capture_vite_pj_probes(
+fn capture_vite_pj_portable(
     project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    stop_root: &Utf8Path,
     vitest_pj: &Utf8Path,
-    now: (i64, u32),
-) -> Option<(Utf8PathBuf, FileProbeList)> {
-    let mut probes = Vec::new();
+) -> Option<(Utf8PathBuf, PortableProbeList, bool)> {
+    let mut in_repo_probes = Vec::new();
+    let mut all_probes = Vec::new();
     for dir in project_dir.ancestors() {
         let p = dir.join("node_modules/vite/package.json");
-        let check = capture_file_check(p.as_std_path(), now)?;
-        let hit = check.is_some();
-        probes.push((p.to_string(), check));
+        let in_repo = dir.starts_with(stop_root);
+        let check = capture_portable_file_check(
+            p.as_std_path(),
+            project_dir,
+            raw_project_dir,
+            stop_root,
+            false,
+        )?;
+        let hit = !matches!(check, PortableFileCheck::Absent);
+        let pp = classify_portable_path(&p, project_dir, raw_project_dir, stop_root)?;
+        if in_repo && !matches!(pp, PortablePath::External(_)) {
+            in_repo_probes.push((pp.clone(), check.clone()));
+        }
+        all_probes.push((pp, check));
         if hit {
-            return Some((p, probes));
+            if in_repo && all_probes.len() == in_repo_probes.len() {
+                return Some((p, in_repo_probes, true));
+            }
+            return Some((p, all_probes, false));
         }
     }
+
+    // Not found in any ancestor of `project_dir` (including above `stop_root`).
+    // Mirror Vitest/collector fallback: walk up from `vitest`'s canonical dir.
     let real = vitest_pj.parent()?.canonicalize_utf8().ok()?;
+    let mut fallback_probes = Vec::new();
+    let mut portable = true;
     for dir in real.ancestors() {
         let p = dir.join("node_modules/vite/package.json");
-        let check = capture_file_check(p.as_std_path(), now)?;
-        let hit = check.is_some();
-        probes.push((p.to_string(), check));
+        let in_repo = dir.starts_with(stop_root);
+        let check = capture_portable_file_check(
+            p.as_std_path(),
+            project_dir,
+            raw_project_dir,
+            stop_root,
+            false,
+        )?;
+        let hit = !matches!(check, PortableFileCheck::Absent);
+        let pp = classify_portable_path(&p, project_dir, raw_project_dir, stop_root)?;
+        if !in_repo || matches!(pp, PortablePath::External(_)) {
+            portable = false;
+        }
+        fallback_probes.push((pp, check));
         if hit {
-            return Some((p, probes));
+            let mut combined = if portable { in_repo_probes } else { all_probes };
+            combined.extend(fallback_probes);
+            return Some((p, combined, portable));
         }
     }
     None
-}
-
-fn verify_probe_list(probes: &[(String, Option<ResolvedFileCheck>)], now: (i64, u32)) -> bool {
-    probes
-        .iter()
-        .all(|(p, exp)| verify_file_check(Path::new(p), exp.as_ref(), now))
 }
 
 fn node_options_non_empty(env: &ChildEnv) -> bool {
     env_var_pub(env, "NODE_OPTIONS").is_some_and(|v| !v.is_empty())
 }
 
+fn node_options_loads_code(env: &ChildEnv) -> bool {
+    let Some(raw) = env_var_pub(env, "NODE_OPTIONS") else {
+        return false;
+    };
+    let s = raw.to_string_lossy();
+    if s.trim().is_empty() {
+        return false;
+    }
+    for tok in s.split_whitespace() {
+        if matches!(tok, "-r" | "-C")
+            || tok.starts_with("--require")
+            || tok.starts_with("--import")
+            || tok.starts_with("--loader")
+            || tok.starts_with("--experimental-loader")
+            || tok.starts_with("--conditions")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn list_env_relevant(key: &str) -> bool {
-    if key.starts_with("VCI_") {
+    if key.starts_with("VCI_") || key.starts_with("OTEL_") {
         return false;
     }
     !matches!(
         key,
-        "XDG_CACHE_HOME" | "TMPDIR" | "TEMP" | "TMP" | "OLDPWD" | "SHLVL" | "_"
+        "XDG_CACHE_HOME" | "TMPDIR" | "TEMP" | "TMP" | "PWD" | "OLDPWD" | "SHLVL" | "_"
     )
+}
+
+fn hash_len_str(h: &mut Sha256, s: &str) {
+    h.update((s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+    h.update(b"\0");
+}
+
+fn hash_portable_path(h: &mut Sha256, p: &PortablePath) {
+    match p {
+        PortablePath::ProjectRel(s) => {
+            h.update(b"P\0");
+            hash_len_str(h, s);
+        }
+        PortablePath::RepoRel(s) => {
+            h.update(b"R\0");
+            hash_len_str(h, s);
+        }
+        PortablePath::External(s) => {
+            h.update(b"E\0");
+            hash_len_str(h, s);
+        }
+    }
+}
+
+fn hash_portable_file_check(h: &mut Sha256, check: &PortableFileCheck) {
+    match check {
+        PortableFileCheck::Absent => h.update(b"A\0"),
+        PortableFileCheck::File {
+            symlink_target,
+            sha256,
+        } => {
+            h.update(b"F\0");
+            match symlink_target {
+                Some(t) => {
+                    h.update(b"L");
+                    hash_portable_path(h, t);
+                }
+                None => h.update(b"N"),
+            }
+            hash_len_str(h, sha256);
+        }
+        PortableFileCheck::Dir {
+            symlink_target,
+            entries_sha256,
+        } => {
+            h.update(b"D\0");
+            match symlink_target {
+                Some(t) => {
+                    h.update(b"L");
+                    hash_portable_path(h, t);
+                }
+                None => h.update(b"N"),
+            }
+            hash_len_str(h, entries_sha256);
+        }
+    }
+}
+
+fn hash_portable_probes(h: &mut Sha256, tag: &str, probes: &[(PortablePath, PortableFileCheck)]) {
+    hash_len_str(h, tag);
+    h.update((probes.len() as u64).to_le_bytes());
+    for (p, c) in probes {
+        hash_portable_path(h, p);
+        hash_portable_file_check(h, c);
+    }
+}
+
+fn hash_portable_dir_checks(h: &mut Sha256, dirs: &[PortableDirCheck]) {
+    hash_len_str(h, "dirs");
+    h.update((dirs.len() as u64).to_le_bytes());
+    for d in dirs {
+        hash_len_str(h, &d.rel_path);
+        hash_len_str(h, &d.entries_sha256);
+    }
+}
+
+/// XDG-first cache directories for cross-clone portable Vitest caches:
+/// 1. Explicit `$XDG_CACHE_HOME/vci/<bucket>` (when set and outside working tree),
+///    OR `$HOME/.cache/vci/<bucket>` (`$LOCALAPPDATA/vci/<bucket>` on Windows)
+///    when `XDG_CACHE_HOME` is unset or inside the working tree.
+/// 2. `<git-common-dir>/vci/<bucket>` fallback.
+fn vitest_xdg_cache_dirs_for_env(
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    env: &ChildEnv,
+    bucket: &str,
+) -> Vec<Utf8PathBuf> {
+    let mut dirs = probe_cache_dirs(project_dir, raw_project_dir, env, bucket);
+    let explicit_xdg_dir = env_var_pub(env, "XDG_CACHE_HOME").and_then(|v| {
+        let p = PathBuf::from(v);
+        if p.is_absolute() {
+            Utf8PathBuf::from_path_buf(p)
+                .ok()
+                .map(|u| u.join("vci").join(bucket))
+        } else {
+            None
+        }
+    });
+    let default_user_dir = {
+        #[cfg(windows)]
+        let base = env_var_pub(env, "LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(not(windows))]
+        let base = env_var_pub(env, "HOME").map(|h| PathBuf::from(h).join(".cache"));
+        base.filter(|p| p.is_absolute())
+            .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
+            .map(|u| u.join("vci").join(bucket))
+    };
+
+    if let Some(xdg) = explicit_xdg_dir
+        && dirs.first() == Some(&xdg)
+    {
+        if let Some(def) = default_user_dir
+            && def != xdg
+        {
+            dirs.retain(|d| d != &def);
+        }
+        return dirs;
+    }
+
+    if let Some(def) = default_user_dir
+        && let Some(pos) = dirs.iter().position(|d| d == &def)
+        && pos > 0
+    {
+        let user_cache = dirs.remove(pos);
+        dirs.insert(0, user_cache);
+    }
+    dirs
 }
 
 fn node_cache_key(node_bin: &NativeBinaryIdentity) -> String {
@@ -785,30 +1052,72 @@ fn node_cache_key(node_bin: &NativeBinaryIdentity) -> String {
     hex::encode(h.finalize())
 }
 
-fn tools_cache_key(project_dir: &Utf8Path, node: &OsStr) -> String {
+#[allow(clippy::too_many_arguments)]
+fn tools_cache_key(
+    portable: bool,
+    project_dir: &Utf8Path,
+    stop_root: &Utf8Path,
+    project_rel: &str,
+    node_bin: &NativeBinaryIdentity,
+    vitest_pj_probes: &[(PortablePath, PortableFileCheck)],
+    vite_pj_probes: &[(PortablePath, PortableFileCheck)],
+    manifest_checks: &[(PortablePath, PortableFileCheck)],
+) -> String {
     let mut h = Sha256::new();
-    h.update(b"vci-vitest-tools-v1\0");
+    h.update(b"vci-vitest-tools-v2\0");
     h.update(std::env::consts::OS.as_bytes());
     h.update(b"\0");
     h.update(std::env::consts::ARCH.as_bytes());
     h.update(b"\0");
-    h.update(project_dir.as_str().as_bytes());
-    h.update(b"\0");
-    h.update(os_name_bytes(node));
+    node_bin.hash_into(&mut h);
+    hash_len_str(&mut h, project_rel);
+    if portable {
+        h.update(b"scope\0portable\0");
+    } else {
+        h.update(b"scope\0local\0");
+        hash_len_str(&mut h, project_dir.as_str());
+        hash_len_str(&mut h, stop_root.as_str());
+    }
+    hash_portable_probes(&mut h, "vitest_pj", vitest_pj_probes);
+    hash_portable_probes(&mut h, "vite_pj", vite_pj_probes);
+    hash_portable_probes(&mut h, "manifests", manifest_checks);
     hex::encode(h.finalize())
 }
 
-fn list_cache_key(project_dir: &Utf8Path, node: &OsStr, env: &ChildEnv) -> String {
+#[allow(clippy::too_many_arguments)]
+fn list_cache_key(
+    portable: bool,
+    project_dir: &Utf8Path,
+    stop_root: &Utf8Path,
+    project_rel: &str,
+    node_bin: &NativeBinaryIdentity,
+    vitest_bin_probes: &[(PortablePath, PortableFileCheck)],
+    vitest_pj_probes: &[(PortablePath, PortableFileCheck)],
+    vite_pj_probes: &[(PortablePath, PortableFileCheck)],
+    file_checks: &[(PortablePath, PortableFileCheck)],
+    dir_checks: &[PortableDirCheck],
+    env: &ChildEnv,
+) -> String {
     let mut h = Sha256::new();
-    h.update(b"vci-vitest-list-v1\0");
+    h.update(b"vci-vitest-list-v2\0");
     h.update(std::env::consts::OS.as_bytes());
     h.update(b"\0");
     h.update(std::env::consts::ARCH.as_bytes());
     h.update(b"\0");
-    h.update(project_dir.as_str().as_bytes());
-    h.update(b"\0");
-    h.update(os_name_bytes(node));
-    h.update(b"\0");
+    node_bin.hash_into(&mut h);
+    hash_len_str(&mut h, project_rel);
+    if portable {
+        h.update(b"scope\0portable\0");
+    } else {
+        h.update(b"scope\0local\0");
+        hash_len_str(&mut h, project_dir.as_str());
+        hash_len_str(&mut h, stop_root.as_str());
+    }
+    hash_portable_probes(&mut h, "vitest_bin", vitest_bin_probes);
+    hash_portable_probes(&mut h, "vitest_pj", vitest_pj_probes);
+    hash_portable_probes(&mut h, "vite_pj", vite_pj_probes);
+    hash_portable_probes(&mut h, "files", file_checks);
+    hash_portable_dir_checks(&mut h, dir_checks);
     hash_env_matching(&mut h, env, list_env_relevant);
     hex::encode(h.finalize())
 }
@@ -889,15 +1198,199 @@ fn read_quoted_literal(bytes: &[u8], start: usize) -> Option<(String, usize)> {
     None
 }
 
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn read_ident(src: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = src.as_bytes();
+    if start >= bytes.len() || !is_ident_byte(bytes[start]) {
+        return None;
+    }
+    let mut end = start;
+    while end < bytes.len() && is_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    Some((&src[start..end], end))
+}
+
+/// Validate a property access after `process.env` or `import.meta.env`.
+/// Only static lookups of hashed/deterministic keys are permitted; anything
+/// dynamic (computed indexing, destructuring, passing the env object around,
+/// or reading unhashed keys like `PWD`/`TMPDIR`/`XDG_CACHE_HOME`/`VCI_*`)
+/// fails closed.
+fn validate_static_env_key_access(
+    src: &str,
+    mut pos: usize,
+    allow_vite_builtin: bool,
+) -> Option<usize> {
+    let bytes = src.as_bytes();
+    pos = skip_ws(bytes, pos);
+    let key_is_ok = |key: &str| -> bool {
+        if matches!(
+            key,
+            "hasOwnProperty" | "toString" | "valueOf" | "constructor" | "__proto__"
+        ) {
+            return false;
+        }
+        if allow_vite_builtin && matches!(key, "MODE" | "DEV" | "PROD" | "SSR" | "BASE_URL") {
+            return true;
+        }
+        list_env_relevant(key)
+    };
+    if pos + 1 < bytes.len() && bytes[pos] == b'?' && bytes[pos + 1] == b'.' {
+        pos = skip_ws(bytes, pos + 2);
+        let (key, end) = read_ident(src, pos)?;
+        return key_is_ok(key).then_some(end);
+    }
+    if pos < bytes.len() && bytes[pos] == b'.' {
+        pos = skip_ws(bytes, pos + 1);
+        let (key, end) = read_ident(src, pos)?;
+        return key_is_ok(key).then_some(end);
+    }
+    if pos < bytes.len() && bytes[pos] == b'[' {
+        pos = skip_ws(bytes, pos + 1);
+        let (key, end) = read_quoted_literal(bytes, pos)?;
+        let close = skip_ws(bytes, end);
+        if bytes.get(close) != Some(&b']') {
+            return None;
+        }
+        return key_is_ok(&key).then_some(close + 1);
+    }
+    None
+}
+
+/// Fail closed on any path-sensitive or unsafe `process.*` / `import.meta.*`
+/// access (including inside template literal `${...}` expressions).
+fn validate_process_and_import_meta(clean: &str) -> bool {
+    let bytes = clean.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Skip single- and double-quoted string literals, but intentionally
+        // DO NOT skip backtick template literals so `${process.cwd()}` and
+        // `${process.env.PWD}` are always inspected.
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if is_ident_byte(bytes[i]) {
+            let word_start = i;
+            let (word, end) = read_ident(clean, i).unwrap();
+            i = end;
+            if word == "process" {
+                let j = skip_ws(bytes, i);
+                let dot_after = if j + 1 < bytes.len() && bytes[j] == b'?' && bytes[j + 1] == b'.' {
+                    Some(j + 2)
+                } else if j < bytes.len() && bytes[j] == b'.' {
+                    Some(j + 1)
+                } else {
+                    None
+                };
+                let Some(prop_start) = dot_after.map(|p| skip_ws(bytes, p)) else {
+                    // Reject bare `process` aliasing (`const p = process`) and
+                    // computed `process["env"]` / `process["cwd"]`.
+                    return false;
+                };
+                let Some((prop, prop_end)) = read_ident(clean, prop_start) else {
+                    return false;
+                };
+                if prop == "env" {
+                    let Some(next) = validate_static_env_key_access(clean, prop_end, false) else {
+                        return false;
+                    };
+                    i = next;
+                } else if matches!(
+                    prop,
+                    "cwd"
+                        | "chdir"
+                        | "argv"
+                        | "argv0"
+                        | "execPath"
+                        | "execArgv"
+                        | "pid"
+                        | "ppid"
+                        | "hrtime"
+                        | "mainModule"
+                ) {
+                    return false;
+                } else {
+                    i = prop_end;
+                }
+            } else if word == "import" {
+                let prev_is_dot = word_start > 0 && bytes[word_start - 1] == b'.';
+                if prev_is_dot {
+                    continue;
+                }
+                let j = skip_ws(bytes, i);
+                if j < bytes.len() && bytes[j] == b'.' {
+                    let k = skip_ws(bytes, j + 1);
+                    if let Some(("meta", meta_end)) = read_ident(clean, k) {
+                        let m = skip_ws(bytes, meta_end);
+                        let dot_after =
+                            if m + 1 < bytes.len() && bytes[m] == b'?' && bytes[m + 1] == b'.' {
+                                Some(m + 2)
+                            } else if m < bytes.len() && bytes[m] == b'.' {
+                                Some(m + 1)
+                            } else {
+                                None
+                            };
+                        let Some(prop_start) = dot_after.map(|p| skip_ws(bytes, p)) else {
+                            return false;
+                        };
+                        let Some((prop, prop_end)) = read_ident(clean, prop_start) else {
+                            return false;
+                        };
+                        if prop == "env" {
+                            let Some(next) = validate_static_env_key_access(clean, prop_end, true)
+                            else {
+                                return false;
+                            };
+                            i = next;
+                        } else {
+                            // `import.meta.url`, `import.meta.dirname`,
+                            // `import.meta.filename`, `import.meta.resolve`, etc.
+                            return false;
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+fn string_literal_has_parent_traversal(s: &str) -> bool {
+    s == ".." || s.starts_with("../") || s.ends_with("/..") || s.contains("/../")
+}
+
 /// Conservatively inspect a JS/TS Vitest/Vite config (or helper module it
 /// imports) for cacheability. Returns `None` (fail closed) if the config uses
-/// in-source testing (`includeSource`), filesystem/glob APIs, or computed
+/// in-source testing (`includeSource`), filesystem/glob APIs, path-sensitive
+/// clone-dependent APIs (`process.cwd()`, `__dirname`, `import.meta.url`),
+/// unsafe/unhashed env var access, outside-project `..` paths, or computed
 /// dynamic imports/requires. Otherwise returns every static module specifier
 /// referenced by `import`, `export ... from`, or `require`.
 fn scan_js_config_specifiers(src: &str) -> Option<Vec<String>> {
     let clean = strip_js_comments(src);
-    // Reject dynamic config patterns where test discovery depends on file
-    // contents or arbitrary filesystem reads outside the tracked tree.
+    // Reject dynamic or path-sensitive config patterns where test discovery
+    // depends on file contents, arbitrary filesystem reads, clone paths, or
+    // non-deterministic runtime values.
     for forbidden in [
         "includeSource",
         "node:fs",
@@ -905,30 +1398,59 @@ fn scan_js_config_specifiers(src: &str) -> Option<Vec<String>> {
         "'fs'",
         "readdir",
         "readFile",
+        "writeFile",
+        "mkdir",
         "statSync",
+        "lstatSync",
         "existsSync",
         "globSync",
+        "glob(",
         "fast-glob",
         "tinyglobby",
         "fg.",
+        "child_process",
+        "execSync",
+        "spawnSync",
+        "fileURLToPath",
+        "loadEnv",
+        "Date.now",
+        "new Date",
+        "Math.random",
+        "eval(",
+        "new Function",
+        "__dirname",
+        "__filename",
+        "os.tmpdir",
+        "os.homedir",
+        "os.hostname",
     ] {
         if clean.contains(forbidden) {
             return None;
         }
     }
 
+    if !validate_process_and_import_meta(&clean) {
+        return None;
+    }
+
     let bytes = clean.as_bytes();
     let mut specs = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        // Skip string literals so keywords inside strings are ignored.
+        // Non-import string literals: reject parent-directory traversal (`..`)
+        // that could point `include`/`dir`/`root` outside `project_dir`.
         if matches!(bytes[i], b'\'' | b'"' | b'`') {
             let quote = bytes[i];
+            let start = i + 1;
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
                     i = (i + 2).min(bytes.len());
                 } else if bytes[i] == quote {
+                    let lit = &clean[start..i];
+                    if string_literal_has_parent_traversal(lit) {
+                        return None;
+                    }
                     i += 1;
                     break;
                 } else {
@@ -1008,8 +1530,10 @@ fn scan_js_config_specifiers(src: &str) -> Option<Vec<String>> {
 fn resolve_local_config_import(
     base_dir: &Utf8Path,
     spec: &str,
-    now: (i64, u32),
-    checks: &mut BTreeMap<String, Option<ResolvedFileCheck>>,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    stop_root: &Utf8Path,
+    checks: &mut BTreeMap<PortablePath, PortableFileCheck>,
 ) -> Option<Utf8PathBuf> {
     let raw = if let Some(rest) = spec.strip_prefix("file://") {
         Utf8PathBuf::from(rest)
@@ -1018,6 +1542,7 @@ fn resolve_local_config_import(
     } else {
         base_dir.join(spec)
     };
+    let raw = normalize_lexical_path(&raw)?;
     let mut candidates = Vec::new();
     candidates.push(raw.clone());
     // TypeScript ESM configs may import `./helper.js` when `./helper.ts` is on disk.
@@ -1033,22 +1558,36 @@ fn resolve_local_config_import(
         candidates.push(raw.join(format!("index{ext}")));
     }
     for cand in candidates {
+        let pp = classify_portable_path(&cand, project_dir, raw_project_dir, stop_root)?;
+        // Fail closed if any config import candidate points outside the repo.
+        if matches!(pp, PortablePath::External(_)) {
+            return None;
+        }
         let std_p = cand.as_std_path();
         if std_p.is_file() {
-            let check = capture_file_check(std_p, now)?;
-            checks.insert(cand.to_string(), check);
+            // Also verify canonical path stays inside `stop_root` (no symlink escape).
+            let canon = std::fs::canonicalize(std_p).ok()?;
+            if !canon.starts_with(stop_root.as_std_path()) {
+                return None;
+            }
+            let check =
+                capture_portable_file_check(std_p, project_dir, raw_project_dir, stop_root, true)?;
+            checks.insert(pp, check);
             return Some(cand);
         } else if !std_p.is_dir() {
-            checks.entry(cand.to_string()).or_insert(None);
+            checks.entry(pp).or_insert(PortableFileCheck::Absent);
         }
     }
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn track_js_config_graph(
     config_path: &Utf8Path,
-    now: (i64, u32),
-    checks: &mut BTreeMap<String, Option<ResolvedFileCheck>>,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    stop_root: &Utf8Path,
+    checks: &mut BTreeMap<PortablePath, PortableFileCheck>,
     visited: &mut BTreeSet<String>,
     depth: usize,
 ) -> Option<()> {
@@ -1068,9 +1607,24 @@ fn track_js_config_graph(
             || spec.starts_with('/')
             || spec.starts_with("file:")
         {
-            let target = resolve_local_config_import(base_dir, &spec, now, checks)?;
+            let target = resolve_local_config_import(
+                base_dir,
+                &spec,
+                project_dir,
+                raw_project_dir,
+                stop_root,
+                checks,
+            )?;
             if target.extension() != Some("json") {
-                track_js_config_graph(&target, now, checks, visited, depth + 1)?;
+                track_js_config_graph(
+                    &target,
+                    project_dir,
+                    raw_project_dir,
+                    stop_root,
+                    checks,
+                    visited,
+                    depth + 1,
+                )?;
             }
         } else if spec.starts_with('#') || spec.starts_with("@/") || spec.starts_with("~/") {
             // Subpath imports or custom path aliases can point to local files.
@@ -1082,8 +1636,10 @@ fn track_js_config_graph(
 
 fn track_tsconfig_extends(
     tsconfig_path: &Utf8Path,
-    now: (i64, u32),
-    checks: &mut BTreeMap<String, Option<ResolvedFileCheck>>,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    stop_root: &Utf8Path,
+    checks: &mut BTreeMap<PortablePath, PortableFileCheck>,
     depth: usize,
 ) -> Option<()> {
     if depth > MAX_CONFIG_IMPORT_DEPTH {
@@ -1120,6 +1676,7 @@ fn track_tsconfig_extends(
             } else {
                 base_dir.join(spec)
             };
+            let base = normalize_lexical_path(&base)?;
             let candidates = [
                 base.clone(),
                 Utf8PathBuf::from(format!("{base}.json")),
@@ -1127,26 +1684,48 @@ fn track_tsconfig_extends(
             ];
             let mut found = None;
             for cand in candidates {
+                let pp = classify_portable_path(&cand, project_dir, raw_project_dir, stop_root)?;
+                if matches!(pp, PortablePath::External(_)) {
+                    return None;
+                }
                 if cand.as_std_path().is_file() {
-                    let check = capture_file_check(cand.as_std_path(), now)?;
-                    checks.insert(cand.to_string(), check);
+                    let canon = std::fs::canonicalize(cand.as_std_path()).ok()?;
+                    if !canon.starts_with(stop_root.as_std_path()) {
+                        return None;
+                    }
+                    let check = capture_portable_file_check(
+                        cand.as_std_path(),
+                        project_dir,
+                        raw_project_dir,
+                        stop_root,
+                        true,
+                    )?;
+                    checks.insert(pp, check);
                     found = Some(cand);
                     break;
                 } else {
-                    checks.entry(cand.to_string()).or_insert(None);
+                    checks.entry(pp).or_insert(PortableFileCheck::Absent);
                 }
             }
             let target = found?;
-            track_tsconfig_extends(&target, now, checks, depth + 1)?;
+            track_tsconfig_extends(
+                &target,
+                project_dir,
+                raw_project_dir,
+                stop_root,
+                checks,
+                depth + 1,
+            )?;
         }
     }
     Some(())
 }
 
-/// Recursively walk `project_dir` capturing `DirCheck` for every directory
-/// outside `SKIP_WALK_DIRS`. Fails closed (`None`) if any symlinked directory
-/// is encountered or if the directory count exceeds `MAX_WALKED_DIRS`.
-fn capture_project_dir_checks(project_dir: &Utf8Path, now: (i64, u32)) -> Option<Vec<DirCheck>> {
+/// Recursively walk `project_dir` capturing project-relative `PortableDirCheck`
+/// for every directory outside `SKIP_WALK_DIRS`. Fails closed (`None`) if any
+/// symlinked directory or broken symlink is encountered or if the directory
+/// count exceeds `MAX_WALKED_DIRS`.
+fn capture_project_dir_checks(project_dir: &Utf8Path) -> Option<Vec<PortableDirCheck>> {
     let mut out = Vec::new();
     let mut stack = vec![project_dir.to_owned()];
     while let Some(dir) = stack.pop() {
@@ -1158,13 +1737,18 @@ fn capture_project_dir_checks(project_dir: &Utf8Path, now: (i64, u32)) -> Option
         if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
             return None;
         }
-        let stat = stat_fingerprint(std_dir)?;
-        let stable_at_write = stat_is_stable_for_cache(&stat, now);
-        let entries_sha256 = dir_entries_digest(std_dir)?;
-        out.push(DirCheck {
-            path: dir.to_string(),
-            stat,
-            stable_at_write,
+        let rel_path = if dir == project_dir {
+            String::new()
+        } else {
+            let rel = dir.strip_prefix(project_dir).ok()?.as_str();
+            if !is_safe_rel_path(rel) {
+                return None;
+            }
+            rel.to_owned()
+        };
+        let entries_sha256 = project_dir_entries_digest(std_dir)?;
+        out.push(PortableDirCheck {
+            rel_path,
             entries_sha256,
         });
 
@@ -1195,22 +1779,42 @@ fn capture_project_dir_checks(project_dir: &Utf8Path, now: (i64, u32)) -> Option
             stack.push(sub);
         }
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     Some(out)
 }
 
 fn collect_manifest_checks(
     project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
     stop_root: &Utf8Path,
-    now: (i64, u32),
-) -> Option<Vec<(String, Option<ResolvedFileCheck>)>> {
+) -> Option<PortableProbeList> {
     let mut map = BTreeMap::new();
     for dir in ancestors_up_to(project_dir, stop_root) {
         let pj = dir.join("package.json");
-        map.insert(pj.to_string(), capture_file_check(pj.as_std_path(), now)?);
+        let pp = classify_portable_path(&pj, project_dir, raw_project_dir, stop_root)?;
+        map.insert(
+            pp,
+            capture_portable_file_check(
+                pj.as_std_path(),
+                project_dir,
+                raw_project_dir,
+                stop_root,
+                false,
+            )?,
+        );
         for lock in LOCKFILE_NAMES {
             let p = dir.join(lock);
-            map.insert(p.to_string(), capture_file_check(p.as_std_path(), now)?);
+            let lpp = classify_portable_path(&p, project_dir, raw_project_dir, stop_root)?;
+            map.insert(
+                lpp,
+                capture_portable_file_check(
+                    p.as_std_path(),
+                    project_dir,
+                    raw_project_dir,
+                    stop_root,
+                    false,
+                )?,
+            );
         }
     }
     Some(map.into_iter().collect())
@@ -1281,7 +1885,7 @@ impl VitestAdapter {
         Ok(out_file)
     }
 
-    fn vitest_cache_dirs(&self, env: &ChildEnv, bucket: &str) -> Vec<Utf8PathBuf> {
+    fn cache_env_for(&self, env: &ChildEnv) -> Option<ChildEnv> {
         if env.is_some()
             && env_var_pub(env, "XDG_CACHE_HOME").is_none()
             && let Some(host_xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty())
@@ -1296,14 +1900,36 @@ impl VitestAdapter {
             {
                 vars.push((OsString::from("LOCALAPPDATA"), local));
             }
-            return probe_cache_dirs(
+            return Some(Some(vars));
+        }
+        None
+    }
+
+    fn vitest_xdg_cache_dirs(&self, env: &ChildEnv, bucket: &str) -> Vec<Utf8PathBuf> {
+        if let Some(synth) = self.cache_env_for(env) {
+            return vitest_xdg_cache_dirs_for_env(
                 &self.project_dir,
                 &self.raw_project_dir,
-                &Some(vars),
+                &synth,
                 bucket,
             );
         }
+        vitest_xdg_cache_dirs_for_env(&self.project_dir, &self.raw_project_dir, env, bucket)
+    }
+
+    fn vitest_local_cache_dirs(&self, env: &ChildEnv, bucket: &str) -> Vec<Utf8PathBuf> {
+        if let Some(synth) = self.cache_env_for(env) {
+            return probe_cache_dirs(&self.project_dir, &self.raw_project_dir, &synth, bucket);
+        }
         probe_cache_dirs(&self.project_dir, &self.raw_project_dir, env, bucket)
+    }
+
+    fn cache_dirs_for(&self, env: &ChildEnv, bucket: &str, portable: bool) -> Vec<Utf8PathBuf> {
+        if portable {
+            self.vitest_xdg_cache_dirs(env, bucket)
+        } else {
+            self.vitest_local_cache_dirs(env, bucket)
+        }
     }
 
     fn read_node_version_cache(&self, env: &ChildEnv) -> Option<String> {
@@ -1318,8 +1944,15 @@ impl VitestAdapter {
         if !stat_is_stable_for_cache(&node_bin.stat, now) {
             return None;
         }
+        let stop_root = stop_root_for(&self.project_dir);
+        let portable = !is_inside_clone(
+            Path::new(&node_bin.canonical_path),
+            &self.project_dir,
+            &self.raw_project_dir,
+            &stop_root,
+        );
         let key = node_cache_key(&node_bin);
-        let dirs = self.vitest_cache_dirs(env, VITEST_NODE_CACHE_BUCKET);
+        let dirs = self.cache_dirs_for(env, VITEST_NODE_CACHE_BUCKET, portable);
         let entry: NodeVersionCacheEntry = read_checked_cache(&dirs, &key)?;
         if !entry.stable_at_write || entry.node_bin != node_bin {
             return None;
@@ -1344,8 +1977,15 @@ impl VitestAdapter {
         if !stable_at_write {
             return;
         }
+        let stop_root = stop_root_for(&self.project_dir);
+        let portable = !is_inside_clone(
+            Path::new(&node_bin.canonical_path),
+            &self.project_dir,
+            &self.raw_project_dir,
+            &stop_root,
+        );
         let key = node_cache_key(&node_bin);
-        let dirs = self.vitest_cache_dirs(env, VITEST_NODE_CACHE_BUCKET);
+        let dirs = self.cache_dirs_for(env, VITEST_NODE_CACHE_BUCKET, portable);
         let entry = NodeVersionCacheEntry {
             node_bin,
             stable_at_write,
@@ -1354,7 +1994,7 @@ impl VitestAdapter {
         write_checked_cache(&dirs, &key, &entry);
     }
 
-    fn read_tools_cache(&self, env: &ChildEnv) -> Option<ToolVersions> {
+    fn capture_tools_snapshot(&self, env: &ChildEnv) -> Option<VitestToolsSnapshot> {
         if !cfg!(unix)
             || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV)
             || node_options_non_empty(env)
@@ -1362,22 +2002,68 @@ impl VitestAdapter {
             return None;
         }
         let now = current_unix_time()?;
-        let key = tools_cache_key(&self.project_dir, &self.node);
-        let dirs = self.vitest_cache_dirs(env, VITEST_TOOLS_CACHE_BUCKET);
-        let entry: VitestToolsCacheEntry = read_checked_cache(&dirs, &key)?;
-        if stop_root_for(&self.project_dir).as_str() != entry.stop_root {
-            return None;
-        }
         let node_bin = resolve_native_executable(&self.node, env)?;
-        if !entry.node_stable_at_write
-            || !stat_is_stable_for_cache(&node_bin.stat, now)
-            || entry.node_bin != node_bin
-        {
+        if !stat_is_stable_for_cache(&node_bin.stat, now) {
             return None;
         }
-        if !verify_probe_list(&entry.vitest_pj_probes, now)
-            || !verify_probe_list(&entry.vite_pj_probes, now)
-            || !verify_probe_list(&entry.manifest_checks, now)
+        let stop_root = stop_root_for(&self.project_dir);
+        let project_rel = self
+            .project_dir
+            .strip_prefix(&stop_root)
+            .ok()
+            .map(Utf8Path::as_str)
+            .unwrap_or("");
+        let mut portable = !is_inside_clone(
+            Path::new(&node_bin.canonical_path),
+            &self.project_dir,
+            &self.raw_project_dir,
+            &stop_root,
+        );
+        let (vitest_pj, vitest_pj_probes, vitest_pj_portable) = capture_walk_up_portable(
+            &self.project_dir,
+            &self.raw_project_dir,
+            &stop_root,
+            "node_modules/vitest/package.json",
+        )?;
+        portable &= vitest_pj_portable;
+        let (_, vite_pj_probes, vite_pj_portable) = capture_vite_pj_portable(
+            &self.project_dir,
+            &self.raw_project_dir,
+            &stop_root,
+            &vitest_pj,
+        )?;
+        portable &= vite_pj_portable;
+        let manifest_checks =
+            collect_manifest_checks(&self.project_dir, &self.raw_project_dir, &stop_root)?;
+        let key = tools_cache_key(
+            portable,
+            &self.project_dir,
+            &stop_root,
+            project_rel,
+            &node_bin,
+            &vitest_pj_probes,
+            &vite_pj_probes,
+            &manifest_checks,
+        );
+        Some(VitestToolsSnapshot {
+            key,
+            portable,
+            node_bin,
+            vitest_pj_probes,
+            vite_pj_probes,
+            manifest_checks,
+        })
+    }
+
+    fn read_tools_cache(&self, env: &ChildEnv, snap: &VitestToolsSnapshot) -> Option<ToolVersions> {
+        let dirs = self.cache_dirs_for(env, VITEST_TOOLS_CACHE_BUCKET, snap.portable);
+        let entry: VitestToolsCacheEntry = read_checked_cache(&dirs, &snap.key)?;
+        if entry.portable != snap.portable
+            || !entry.node_stable_at_write
+            || entry.node_bin != snap.node_bin
+            || entry.vitest_pj_probes != snap.vitest_pj_probes
+            || entry.vite_pj_probes != snap.vite_pj_probes
+            || entry.manifest_checks != snap.manifest_checks
         {
             return None;
         }
@@ -1389,195 +2075,242 @@ impl VitestAdapter {
         })
     }
 
-    fn write_tools_cache(&self, env: &ChildEnv, versions: &ToolVersions) {
-        if !cfg!(unix)
-            || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV)
-            || node_options_non_empty(env)
-        {
-            return;
-        }
-        let Some(now) = current_unix_time() else {
-            return;
-        };
-        let Some(node_bin) = resolve_native_executable(&self.node, env) else {
-            return;
-        };
-        let node_stable_at_write = stat_is_stable_for_cache(&node_bin.stat, now);
-        if !node_stable_at_write {
-            return;
-        }
-        let stop_root = stop_root_for(&self.project_dir);
-        let Some((vitest_pj, vitest_pj_probes)) =
-            capture_walk_up_probes(&self.project_dir, "node_modules/vitest/package.json", now)
-        else {
-            return;
-        };
-        let Some((_, vite_pj_probes)) = capture_vite_pj_probes(&self.project_dir, &vitest_pj, now)
-        else {
-            return;
-        };
-        let Some(manifest_checks) = collect_manifest_checks(&self.project_dir, &stop_root, now)
-        else {
-            return;
-        };
-        let key = tools_cache_key(&self.project_dir, &self.node);
-        let dirs = self.vitest_cache_dirs(env, VITEST_TOOLS_CACHE_BUCKET);
+    fn write_tools_cache(
+        &self,
+        env: &ChildEnv,
+        snap: &VitestToolsSnapshot,
+        versions: &ToolVersions,
+    ) {
+        let dirs = self.cache_dirs_for(env, VITEST_TOOLS_CACHE_BUCKET, snap.portable);
         let entry = VitestToolsCacheEntry {
-            stop_root: stop_root.into_string(),
-            node_bin,
-            node_stable_at_write,
-            vitest_pj_probes,
-            vite_pj_probes,
-            manifest_checks,
+            portable: snap.portable,
+            node_bin: snap.node_bin.clone(),
+            node_stable_at_write: true,
+            vitest_pj_probes: snap.vitest_pj_probes.clone(),
+            vite_pj_probes: snap.vite_pj_probes.clone(),
+            manifest_checks: snap.manifest_checks.clone(),
             node: versions.node.clone(),
             runner: versions.runner.clone(),
             bundler: versions.bundler.clone(),
         };
-        write_checked_cache(&dirs, &key, &entry);
+        write_checked_cache(&dirs, &snap.key, &entry);
     }
 
-    fn read_list_cache(&self, env: &ChildEnv) -> Option<Vec<ListedFile>> {
-        if !cfg!(unix) || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV) {
+    fn capture_list_snapshot(&self, env: &ChildEnv) -> Option<VitestListSnapshot> {
+        if !cfg!(unix)
+            || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV)
+            || node_options_loads_code(env)
+        {
             return None;
         }
         let now = current_unix_time()?;
-        let key = list_cache_key(&self.project_dir, &self.node, env);
-        let dirs = self.vitest_cache_dirs(env, VITEST_LIST_CACHE_BUCKET);
-        let entry: VitestListCacheEntry = read_checked_cache(&dirs, &key)?;
-        if stop_root_for(&self.project_dir).as_str() != entry.stop_root {
-            return None;
-        }
         let node_bin = resolve_native_executable(&self.node, env)?;
-        if !entry.node_stable_at_write
-            || !stat_is_stable_for_cache(&node_bin.stat, now)
-            || entry.node_bin != node_bin
-        {
+        if !stat_is_stable_for_cache(&node_bin.stat, now) {
             return None;
         }
-        if !verify_probe_list(&entry.vitest_bin_probes, now)
-            || !verify_probe_list(&entry.vitest_pj_probes, now)
-            || !verify_probe_list(&entry.vite_pj_probes, now)
-            || !verify_probe_list(&entry.file_checks, now)
+        let stop_root = stop_root_for(&self.project_dir);
+        let project_rel = self
+            .project_dir
+            .strip_prefix(&stop_root)
+            .ok()
+            .map(Utf8Path::as_str)
+            .unwrap_or("");
+        let mut portable = !is_inside_clone(
+            Path::new(&node_bin.canonical_path),
+            &self.project_dir,
+            &self.raw_project_dir,
+            &stop_root,
+        );
+        let (_, vitest_bin_probes, vitest_bin_portable) = capture_walk_up_portable(
+            &self.project_dir,
+            &self.raw_project_dir,
+            &stop_root,
+            "node_modules/vitest/vitest.mjs",
+        )?;
+        portable &= vitest_bin_portable;
+        let (vitest_pj, vitest_pj_probes, vitest_pj_portable) = capture_walk_up_portable(
+            &self.project_dir,
+            &self.raw_project_dir,
+            &stop_root,
+            "node_modules/vitest/package.json",
+        )?;
+        portable &= vitest_pj_portable;
+        let (_, vite_pj_probes, vite_pj_portable) = capture_vite_pj_portable(
+            &self.project_dir,
+            &self.raw_project_dir,
+            &stop_root,
+            &vitest_pj,
+        )?;
+        portable &= vite_pj_portable;
+        let dir_checks = capture_project_dir_checks(&self.project_dir)?;
+        let file_checks = self.capture_list_file_checks(&stop_root)?;
+        let key = list_cache_key(
+            portable,
+            &self.project_dir,
+            &stop_root,
+            project_rel,
+            &node_bin,
+            &vitest_bin_probes,
+            &vitest_pj_probes,
+            &vite_pj_probes,
+            &file_checks,
+            &dir_checks,
+            env,
+        );
+        Some(VitestListSnapshot {
+            key,
+            portable,
+            node_bin,
+            vitest_bin_probes,
+            vitest_pj_probes,
+            vite_pj_probes,
+            file_checks,
+            dir_checks,
+        })
+    }
+
+    fn read_list_cache(
+        &self,
+        env: &ChildEnv,
+        snap: &VitestListSnapshot,
+    ) -> Option<Vec<ListedFile>> {
+        let dirs = self.cache_dirs_for(env, VITEST_LIST_CACHE_BUCKET, snap.portable);
+        let entry: VitestListCacheEntry = read_checked_cache(&dirs, &snap.key)?;
+        if entry.portable != snap.portable
+            || !entry.node_stable_at_write
+            || entry.node_bin != snap.node_bin
+            || entry.vitest_bin_probes != snap.vitest_bin_probes
+            || entry.vitest_pj_probes != snap.vitest_pj_probes
+            || entry.vite_pj_probes != snap.vite_pj_probes
+            || entry.file_checks != snap.file_checks
+            || entry.dir_checks != snap.dir_checks
         {
-            return None;
-        }
-        if !entry.dir_checks.iter().all(|dc| verify_dir_check(dc, now)) {
             return None;
         }
         let mut out = Vec::with_capacity(entry.files.len());
         for f in entry.files {
-            if !Path::new(&f.abs).is_file() {
+            if !is_safe_rel_path(&f.rel) {
+                return None;
+            }
+            let abs = self.project_dir.join(&f.rel);
+            if !abs.as_std_path().is_file() {
                 return None;
             }
             out.push(ListedFile {
-                abs: Utf8PathBuf::from(f.abs),
+                abs,
                 project: f.project,
             });
         }
         Some(out)
     }
 
-    fn write_list_cache(&self, env: &ChildEnv, files: &[ListedFile]) {
-        if !cfg!(unix) || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV) {
-            return;
-        }
-        let Some(now) = current_unix_time() else {
-            return;
-        };
-        let Some(node_bin) = resolve_native_executable(&self.node, env) else {
-            return;
-        };
-        let node_stable_at_write = stat_is_stable_for_cache(&node_bin.stat, now);
-        if !node_stable_at_write {
-            return;
-        }
-        let stop_root = stop_root_for(&self.project_dir);
-        let Some((_, vitest_bin_probes)) =
-            capture_walk_up_probes(&self.project_dir, "node_modules/vitest/vitest.mjs", now)
-        else {
-            return;
-        };
-        let Some((vitest_pj, vitest_pj_probes)) =
-            capture_walk_up_probes(&self.project_dir, "node_modules/vitest/package.json", now)
-        else {
-            return;
-        };
-        let Some((_, vite_pj_probes)) = capture_vite_pj_probes(&self.project_dir, &vitest_pj, now)
-        else {
-            return;
-        };
-        let Some(dir_checks) = capture_project_dir_checks(&self.project_dir, now) else {
-            return;
-        };
-        let walked_dirs: BTreeSet<&str> = dir_checks.iter().map(|d| d.path.as_str()).collect();
+    fn write_list_cache(&self, env: &ChildEnv, snap: &VitestListSnapshot, files: &[ListedFile]) {
+        let walked_dirs: BTreeSet<&str> = snap
+            .dir_checks
+            .iter()
+            .map(|d| d.rel_path.as_str())
+            .collect();
+        let mut cached_files = Vec::with_capacity(files.len());
         for f in files {
-            let Some(parent) = f.abs.parent() else {
+            let Ok(rel) = f.abs.strip_prefix(&self.project_dir) else {
+                // Fail closed if Vitest listed a test file outside `project_dir`.
                 return;
             };
-            if !walked_dirs.contains(parent.as_str()) {
+            let rel_str = rel.as_str();
+            if !is_safe_rel_path(rel_str) {
+                return;
+            }
+            let parent_rel = rel.parent().map(Utf8Path::as_str).unwrap_or("");
+            if !is_safe_rel_dir_path(parent_rel) || !walked_dirs.contains(parent_rel) {
                 // Fail closed if Vitest listed a test file outside the walked tree
                 // (e.g., sibling workspace package or inside node_modules).
                 return;
             }
+            cached_files.push(PortableListedFile {
+                rel: rel_str.to_owned(),
+                project: f.project.clone(),
+            });
         }
 
-        let Some(file_checks) = self.capture_list_file_checks(&stop_root, now) else {
-            return;
-        };
-
-        let key = list_cache_key(&self.project_dir, &self.node, env);
-        let dirs = self.vitest_cache_dirs(env, VITEST_LIST_CACHE_BUCKET);
+        let dirs = self.cache_dirs_for(env, VITEST_LIST_CACHE_BUCKET, snap.portable);
         let entry = VitestListCacheEntry {
-            stop_root: stop_root.into_string(),
-            node_bin,
-            node_stable_at_write,
-            vitest_bin_probes,
-            vitest_pj_probes,
-            vite_pj_probes,
-            file_checks,
-            dir_checks,
-            files: files
-                .iter()
-                .map(|f| CachedListedFile {
-                    abs: f.abs.to_string(),
-                    project: f.project.clone(),
-                })
-                .collect(),
+            portable: snap.portable,
+            node_bin: snap.node_bin.clone(),
+            node_stable_at_write: true,
+            vitest_bin_probes: snap.vitest_bin_probes.clone(),
+            vitest_pj_probes: snap.vitest_pj_probes.clone(),
+            vite_pj_probes: snap.vite_pj_probes.clone(),
+            file_checks: snap.file_checks.clone(),
+            dir_checks: snap.dir_checks.clone(),
+            files: cached_files,
         };
-        write_checked_cache(&dirs, &key, &entry);
+        write_checked_cache(&dirs, &snap.key, &entry);
     }
 
-    fn capture_list_file_checks(
-        &self,
-        stop_root: &Utf8Path,
-        now: (i64, u32),
-    ) -> Option<Vec<(String, Option<ResolvedFileCheck>)>> {
-        let mut checks: BTreeMap<String, Option<ResolvedFileCheck>> = BTreeMap::new();
+    fn capture_list_file_checks(&self, stop_root: &Utf8Path) -> Option<PortableProbeList> {
+        let mut checks: BTreeMap<PortablePath, PortableFileCheck> = BTreeMap::new();
 
         // Package manifests, lockfiles, node_modules dirs & sentinels, ancestor tsconfigs.
         for dir in ancestors_up_to(&self.project_dir, stop_root) {
-            for rel in ["package.json", "node_modules", "tsconfig.json"]
+            for rel in ["package.json", "tsconfig.json"]
                 .into_iter()
                 .chain(LOCKFILE_NAMES.iter().copied())
                 .chain(NODE_MODULES_SENTINELS.iter().copied())
             {
                 let p = dir.join(rel);
-                checks.insert(p.to_string(), capture_file_check(p.as_std_path(), now)?);
+                let pp = classify_portable_path(
+                    &p,
+                    &self.project_dir,
+                    &self.raw_project_dir,
+                    stop_root,
+                )?;
+                checks.insert(
+                    pp,
+                    capture_portable_file_check(
+                        p.as_std_path(),
+                        &self.project_dir,
+                        &self.raw_project_dir,
+                        stop_root,
+                        false,
+                    )?,
+                );
             }
+            let nm = dir.join("node_modules");
+            let nm_pp =
+                classify_portable_path(&nm, &self.project_dir, &self.raw_project_dir, stop_root)?;
+            checks.insert(
+                nm_pp,
+                capture_node_modules_dir_check(
+                    nm.as_std_path(),
+                    &self.project_dir,
+                    &self.raw_project_dir,
+                    stop_root,
+                )?,
+            );
         }
 
         // Project-local Vitest, Vite, Workspace, and dotenv files.
         let mut active_js_configs = Vec::new();
         for name in CONFIG_NAMES {
             let p = self.project_dir.join(name);
-            let check = capture_file_check(p.as_std_path(), now)?;
-            let exists = check.is_some();
-            checks.insert(p.to_string(), check);
+            let check = capture_portable_file_check(
+                p.as_std_path(),
+                &self.project_dir,
+                &self.raw_project_dir,
+                stop_root,
+                true,
+            )?;
+            let exists = !matches!(check, PortableFileCheck::Absent);
+            checks.insert(PortablePath::ProjectRel((*name).to_owned()), check);
             if exists {
                 if WORKSPACE_CONFIG_NAMES.contains(name) {
                     let text = std::fs::read_to_string(&p).ok()?;
-                    // Workspace referencing parent/sibling directories outside project_dir: fail closed.
-                    if text.contains("..") {
+                    // Workspace referencing parent/sibling or absolute paths outside project_dir: fail closed.
+                    if text.contains("..")
+                        || text.contains("\"/")
+                        || text.contains("'/")
+                        || text.contains("`/")
+                    {
                         return None;
                     }
                     if *name != "vitest.workspace.json" {
@@ -1590,14 +2323,29 @@ impl VitestAdapter {
         }
         for name in DOTENV_NAMES {
             let p = self.project_dir.join(name);
-            checks.insert(p.to_string(), capture_file_check(p.as_std_path(), now)?);
+            checks.insert(
+                PortablePath::ProjectRel((*name).to_owned()),
+                capture_portable_file_check(
+                    p.as_std_path(),
+                    &self.project_dir,
+                    &self.raw_project_dir,
+                    stop_root,
+                    true,
+                )?,
+            );
         }
 
         // Project-local `tsconfig*.json` and `jsconfig.json` (plus relative `extends`).
         let jsconfig = self.project_dir.join("jsconfig.json");
         checks.insert(
-            jsconfig.to_string(),
-            capture_file_check(jsconfig.as_std_path(), now)?,
+            PortablePath::ProjectRel("jsconfig.json".to_owned()),
+            capture_portable_file_check(
+                jsconfig.as_std_path(),
+                &self.project_dir,
+                &self.raw_project_dir,
+                stop_root,
+                true,
+            )?,
         );
         let mut tsconfigs = Vec::new();
         for ent in std::fs::read_dir(self.project_dir.as_std_path()).ok()? {
@@ -1609,20 +2357,44 @@ impl VitestAdapter {
             if s.starts_with("tsconfig") && s.ends_with(".json") {
                 let p = self.project_dir.join(s);
                 if p.as_std_path().is_file() {
-                    checks.insert(p.to_string(), capture_file_check(p.as_std_path(), now)?);
+                    checks.insert(
+                        PortablePath::ProjectRel(s.to_owned()),
+                        capture_portable_file_check(
+                            p.as_std_path(),
+                            &self.project_dir,
+                            &self.raw_project_dir,
+                            stop_root,
+                            true,
+                        )?,
+                    );
                     tsconfigs.push(p);
                 }
             }
         }
         for ts in tsconfigs {
-            track_tsconfig_extends(&ts, now, &mut checks, 0)?;
+            track_tsconfig_extends(
+                &ts,
+                &self.project_dir,
+                &self.raw_project_dir,
+                stop_root,
+                &mut checks,
+                0,
+            )?;
         }
 
         // Statically verify every active JS/TS config is cacheable and track
         // any relative helper modules it imports.
         let mut visited = BTreeSet::new();
         for cfg in active_js_configs {
-            track_js_config_graph(&cfg, now, &mut checks, &mut visited, 0)?;
+            track_js_config_graph(
+                &cfg,
+                &self.project_dir,
+                &self.raw_project_dir,
+                stop_root,
+                &mut checks,
+                &mut visited,
+                0,
+            )?;
         }
 
         Some(checks.into_iter().collect())
@@ -1664,7 +2436,10 @@ impl Adapter for VitestAdapter {
 
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
         let _s = vci_core::span!(info, "vci.adapter.list_test_files", adapter = "vitest");
-        if let Some(cached) = self.read_list_cache(env) {
+        let snapshot = self.capture_list_snapshot(env);
+        if let Some(ref snap) = snapshot
+            && let Some(cached) = self.read_list_cache(env, snap)
+        {
             return Ok(cached);
         }
         let bin = self.vitest_bin()?;
@@ -1721,7 +2496,9 @@ impl Adapter for VitestAdapter {
                 .to_owned();
             files.push(ListedFile { abs, project });
         }
-        self.write_list_cache(env, &files);
+        if let Some(ref snap) = snapshot {
+            self.write_list_cache(env, snap, &files);
+        }
         Ok(files)
     }
 
@@ -1731,7 +2508,10 @@ impl Adapter for VitestAdapter {
 
     fn tool_versions_with_env(&self, env: &ChildEnv) -> Result<ToolVersions, AdapterError> {
         let _s = vci_core::span!(info, "vci.adapter.tool_versions", adapter = "vitest");
-        if let Some(cached) = self.read_tools_cache(env) {
+        let snapshot = self.capture_tools_snapshot(env);
+        if let Some(ref snap) = snapshot
+            && let Some(cached) = self.read_tools_cache(env, snap)
+        {
             return Ok(cached);
         }
         let node = self.resolve_node_version(env)?;
@@ -1753,7 +2533,9 @@ impl Adapter for VitestAdapter {
             bundler,
             ..Default::default()
         };
-        self.write_tools_cache(env, &versions);
+        if let Some(ref snap) = snapshot {
+            self.write_tools_cache(env, snap, &versions);
+        }
         Ok(versions)
     }
 
@@ -1899,7 +2681,7 @@ mod tests {
     fn config_scanner_accepts_static_and_rejects_dynamic_or_insource() {
         let simple = r#"
             import { defineConfig } from "vitest/config";
-            // includeSource in a comment should not trip the scanner
+            // includeSource, process.cwd(), and __dirname in comments must not trip the scanner
             export default defineConfig({ test: { include: ["src/**/*.test.ts"] } });
         "#;
         assert_eq!(
@@ -1920,24 +2702,59 @@ mod tests {
             ])
         );
 
+        // Static hashed env var accesses are allowed because `list_env_relevant` hashes them.
         assert_eq!(
             scan_js_config_specifiers(
-                "export default { test: { includeSource: ['src/**/*.ts'] } };"
+                "export default { test: { include: process.env.MY_SUITE ? [process.env['MY_SUITE']] : ['src/**/*.test.ts'] } };"
             ),
-            None
+            Some(vec![])
         );
         assert_eq!(
-            scan_js_config_specifiers("import fs from 'node:fs'; export default {};"),
-            None
+            scan_js_config_specifiers(
+                "export default { test: { include: process.env?.CI ? ['src/a.test.ts'] : ['src/b.test.ts'] } };"
+            ),
+            Some(vec![])
         );
         assert_eq!(
-            scan_js_config_specifiers("const m = await import(dynamicPath); export default m;"),
-            None
+            scan_js_config_specifiers(
+                "export default { define: { MODE: import.meta.env.MODE, X: import.meta.env.VITE_FLAG } };"
+            ),
+            Some(vec![])
         );
-        assert_eq!(
-            scan_js_config_specifiers("const m = require(getPath()); export default m;"),
-            None
-        );
+
+        // Dynamic, in-source, filesystem, path-sensitive, and unhashed env configs fail closed.
+        for bad in [
+            "export default { test: { includeSource: ['src/**/*.ts'] } };",
+            "import fs from 'node:fs'; export default {};",
+            "const m = await import(dynamicPath); export default m;",
+            "const m = require(getPath()); export default m;",
+            "export default { root: process.cwd() };",
+            "export default { root: `${process.cwd()}/sub` };",
+            "export default { root: __dirname };",
+            "export default { root: `${__dirname}/sub` };",
+            "export default { root: __filename };",
+            "export default { root: import.meta.dirname };",
+            "export default { root: import.meta.filename };",
+            "export default { root: import.meta.url };",
+            "import { fileURLToPath } from 'node:url'; export default {};",
+            "import { loadEnv } from 'vite'; export default {};",
+            "export default { test: { include: ['../other/**/*.test.ts'] } };",
+            "export default { test: { dir: '..' } };",
+            "export default { test: { include: process.env.PWD ? ['a'] : ['b'] } };",
+            "export default { test: { include: process.env['XDG_CACHE_HOME'] ? ['a'] : ['b'] } };",
+            "export default { test: { include: process.env.TMPDIR ? ['a'] : ['b'] } };",
+            "export default { test: { include: process.env.VCI_CUSTOM ? ['a'] : ['b'] } };",
+            "export default { test: { include: process.env[key] ? ['a'] : ['b'] } };",
+            "const { CI } = process.env; export default {};",
+            "const keys = Object.keys(process.env); export default {};",
+            "const p = process; export default {};",
+            "export default { test: { include: import.meta.env.PWD ? ['a'] : ['b'] } };",
+            "export default { test: { include: import.meta.env[k] ? ['a'] : ['b'] } };",
+            "export default { test: { seed: Date.now() } };",
+            "export default { test: { seed: Math.random() } };",
+        ] {
+            assert_eq!(scan_js_config_specifiers(bad), None, "must reject: {bad}");
+        }
     }
 
     #[test]
@@ -1985,30 +2802,208 @@ mod tests {
         let cfg = root.join("vitest.config.ts");
         std::fs::write(&cfg, "export default { test: { include: ['a'] } };\n").unwrap();
 
-        let now = current_unix_time().unwrap();
-        let file_check = capture_file_check(cfg.as_std_path(), now).unwrap().unwrap();
-        assert!(!file_check.stable_at_write);
-        assert!(file_check.content_sha256.is_some());
-        assert!(verify_file_check(cfg.as_std_path(), Some(&file_check), now));
+        let file_check_before =
+            capture_portable_file_check(cfg.as_std_path(), &root, &root, &root, true).unwrap();
+        assert!(matches!(file_check_before, PortableFileCheck::File { .. }));
 
-        // Same-length overwrite inside the same timestamp tick must fail verification.
+        // Same-length overwrite inside the same timestamp tick must change the digest.
         std::fs::write(&cfg, "export default { test: { include: ['b'] } };\n").unwrap();
-        assert!(!verify_file_check(
-            cfg.as_std_path(),
-            Some(&file_check),
-            (now.0 + 10, now.1)
-        ));
+        let file_check_after =
+            capture_portable_file_check(cfg.as_std_path(), &root, &root, &root, true).unwrap();
+        assert_ne!(file_check_before, file_check_after);
 
-        // Same for directory entries within the racy window.
-        let dir_checks = capture_project_dir_checks(&root, now).unwrap();
-        let src_check = dir_checks
+        // Same for directory entries within the same tick.
+        let dir_checks_before = capture_project_dir_checks(&root).unwrap();
+        let src_before = dir_checks_before
             .iter()
-            .find(|d| d.path == dir.as_str())
+            .find(|d| d.rel_path == "src")
             .unwrap()
             .clone();
-        assert!(!src_check.stable_at_write);
-        assert!(verify_dir_check(&src_check, now));
         std::fs::write(dir.join("new.test.ts"), "").unwrap();
-        assert!(!verify_dir_check(&src_check, (now.0 + 10, now.1)));
+        let dir_checks_after = capture_project_dir_checks(&root).unwrap();
+        let src_after = dir_checks_after
+            .iter()
+            .find(|d| d.rel_path == "src")
+            .unwrap();
+        assert_ne!(src_before, *src_after);
+    }
+
+    #[test]
+    fn vitest_xdg_cache_dirs_prefers_xdg_and_home_over_git_common_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let repo = base.join("repo");
+        let home = base.join("home");
+        let xdg = base.join("custom-xdg");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+
+        // 1. Unset XDG_CACHE_HOME: `$HOME/.cache` precedes `.git/vci`.
+        let env_home: ChildEnv = Some(vec![("HOME".into(), home.as_str().into())]);
+        let dirs_home =
+            vitest_xdg_cache_dirs_for_env(&repo, &repo, &env_home, VITEST_LIST_CACHE_BUCKET);
+        assert_eq!(
+            dirs_home,
+            vec![
+                home.join(".cache/vci").join(VITEST_LIST_CACHE_BUCKET),
+                repo.join(".git/vci").join(VITEST_LIST_CACHE_BUCKET),
+            ]
+        );
+
+        // 2. Explicit external XDG_CACHE_HOME: precedes `.git/vci` and omits `$HOME/.cache`.
+        let env_xdg: ChildEnv = Some(vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+        ]);
+        let dirs_xdg =
+            vitest_xdg_cache_dirs_for_env(&repo, &repo, &env_xdg, VITEST_LIST_CACHE_BUCKET);
+        assert_eq!(
+            dirs_xdg,
+            vec![
+                xdg.join("vci").join(VITEST_LIST_CACHE_BUCKET),
+                repo.join(".git/vci").join(VITEST_LIST_CACHE_BUCKET),
+            ]
+        );
+
+        // 3. In-tree XDG_CACHE_HOME: rejected; falls back to `$HOME/.cache` then `.git/vci`.
+        let env_inside: ChildEnv = Some(vec![
+            ("HOME".into(), home.as_str().into()),
+            (
+                "XDG_CACHE_HOME".into(),
+                repo.join("inside-xdg").as_str().into(),
+            ),
+        ]);
+        let dirs_inside =
+            vitest_xdg_cache_dirs_for_env(&repo, &repo, &env_inside, VITEST_LIST_CACHE_BUCKET);
+        assert_eq!(
+            dirs_inside,
+            vec![
+                home.join(".cache/vci").join(VITEST_LIST_CACHE_BUCKET),
+                repo.join(".git/vci").join(VITEST_LIST_CACHE_BUCKET),
+            ]
+        );
+    }
+
+    #[test]
+    fn digests_ignore_ephemeral_vite_git_and_vci_entries() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let nm = root.join("node_modules");
+        std::fs::create_dir_all(nm.join("vitest")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+
+        let nm_before = node_modules_entries_digest(nm.as_std_path()).unwrap();
+        for ephemeral in EPHEMERAL_NODE_MODULES_ENTRIES {
+            std::fs::create_dir_all(nm.join(ephemeral)).unwrap();
+        }
+        assert_eq!(
+            node_modules_entries_digest(nm.as_std_path()).unwrap(),
+            nm_before,
+            "ephemeral Vite/Vitest cache dirs must not bust node_modules digest"
+        );
+        std::fs::create_dir_all(nm.join("extra-pkg")).unwrap();
+        assert_ne!(
+            node_modules_entries_digest(nm.as_std_path()).unwrap(),
+            nm_before,
+            "adding a real package must bust node_modules digest"
+        );
+
+        let proj_before = project_dir_entries_digest(root.as_std_path()).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".vci")).unwrap();
+        assert_eq!(
+            project_dir_entries_digest(root.as_std_path()).unwrap(),
+            proj_before,
+            ".git and .vci must not bust project dir digest"
+        );
+        std::fs::write(root.join("extra.test.ts"), "").unwrap();
+        assert_ne!(
+            project_dir_entries_digest(root.as_std_path()).unwrap(),
+            proj_before,
+            "adding a test file must bust project dir digest"
+        );
+    }
+
+    #[test]
+    fn portable_keys_match_across_clones_and_exclude_pwd() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        // Use the compiled test executable itself as a guaranteed native binary
+        // outside both clones (`resolve_native_executable` rejects shell scripts).
+        let native_bin =
+            Utf8PathBuf::from_path_buf(std::env::current_exe().unwrap().canonicalize().unwrap())
+                .unwrap();
+        // Sleep past the 20 ms racy-stat margin if the test binary was just linked.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let setup_clone = |name: &str, with_vite_temp: bool| -> Utf8PathBuf {
+            let dir = base.join(name);
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::create_dir_all(dir.join("node_modules/vitest")).unwrap();
+            std::fs::create_dir_all(dir.join("node_modules/vite")).unwrap();
+            if with_vite_temp {
+                std::fs::create_dir_all(dir.join("node_modules/.vite-temp")).unwrap();
+                std::fs::create_dir_all(dir.join("node_modules/.vite")).unwrap();
+            }
+            std::fs::write(dir.join("package.json"), r#"{"name":"demo"}"#).unwrap();
+            std::fs::write(dir.join("package-lock.json"), r#"{"lockfileVersion":3}"#).unwrap();
+            std::fs::write(dir.join("node_modules/vitest/vitest.mjs"), "// vitest\n").unwrap();
+            std::fs::write(
+                dir.join("node_modules/vitest/package.json"),
+                r#"{"version":"5.0.2"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("node_modules/vite/package.json"),
+                r#"{"version":"7.0.0"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("vitest.config.ts"),
+                "export default { test: { include: ['src/**/*.test.ts'] } };\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
+            dir
+        };
+
+        let clone_a = setup_clone("clone-a", true);
+        let clone_b = setup_clone("clone-b-different-length", false);
+        let mut a = VitestAdapter::new(&clone_a);
+        let mut b = VitestAdapter::new(&clone_b);
+        a.node = native_bin.as_str().into();
+        b.node = native_bin.as_str().into();
+
+        let env_a: ChildEnv = Some(vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("PWD".into(), clone_a.as_str().into()),
+            ("XDG_CACHE_HOME".into(), base.join("xdg").as_str().into()),
+        ]);
+        let env_b: ChildEnv = Some(vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("PWD".into(), clone_b.as_str().into()),
+            ("XDG_CACHE_HOME".into(), base.join("xdg").as_str().into()),
+        ]);
+
+        let ta = a.capture_tools_snapshot(&env_a).unwrap();
+        let tb = b.capture_tools_snapshot(&env_b).unwrap();
+        assert!(ta.portable && tb.portable);
+        assert_eq!(
+            ta.key, tb.key,
+            "tools key must match across distinct clones"
+        );
+
+        let la = a.capture_list_snapshot(&env_a).unwrap();
+        let lb = b.capture_list_snapshot(&env_b).unwrap();
+        assert!(la.portable && lb.portable);
+        assert_eq!(la.key, lb.key, "list key must match across distinct clones");
+
+        // Changing a relevant env var must invalidate the portable list key.
+        let mut env_b2 = env_b.clone().unwrap();
+        env_b2.push(("MY_FILTER".into(), "smoke".into()));
+        let lb2 = b.capture_list_snapshot(&Some(env_b2)).unwrap();
+        assert_ne!(la.key, lb2.key, "relevant env var must change list key");
     }
 }
