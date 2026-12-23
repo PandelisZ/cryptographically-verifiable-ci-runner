@@ -641,3 +641,59 @@ fn repo_id_shallow_bypass_and_worktree_shared_cache() {
         git(&blocked_root, &["rev-parse", "HEAD"])
     );
 }
+
+#[test]
+fn is_dirty_parity_for_filemode_touch_staged_rename_and_fresh_clone() {
+    let (_t, root) = init_repo();
+    let repo = Repo::discover(&root).unwrap();
+    assert!(!repo.is_dirty().unwrap());
+
+    // Staged rename (`git mv`) is dirty; reverting returns to clean.
+    git(&root, &["mv", "a.txt", "renamed.txt"]);
+    assert!(repo.is_dirty().unwrap());
+    git(&root, &["mv", "renamed.txt", "a.txt"]);
+    assert!(!repo.is_dirty().unwrap());
+
+    // `core.filemode = false` ignores worktree chmod while still catching staged changes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let p = root.join("a.txt");
+        let orig = std::fs::metadata(&p).unwrap().permissions();
+        git(&root, &["config", "core.filemode", "false"]);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !repo.is_dirty().unwrap(),
+            "core.filemode=false ignores worktree +x"
+        );
+        git(&root, &["config", "core.filemode", "true"]);
+        assert!(
+            repo.is_dirty().unwrap(),
+            "core.filemode=true detects worktree +x"
+        );
+        std::fs::set_permissions(&p, orig).unwrap();
+        assert!(!repo.is_dirty().unwrap());
+
+        // `touch`ing a tracked file must never false-positive.
+        let st = std::process::Command::new("touch")
+            .arg(p.as_std_path())
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(!repo.is_dirty().unwrap(), "touched file is still clean");
+    }
+
+    // Fresh clone clean and dirty.
+    let tmp = TempDir::new().unwrap();
+    let clone_root = utf8(&tmp).join("fresh");
+    git(
+        &utf8(&tmp),
+        &["clone", "-q", root.as_str(), clone_root.as_str()],
+    );
+    let clone_repo = Repo::discover(&clone_root).unwrap();
+    assert!(!clone_repo.is_dirty().unwrap());
+    write(&clone_root, "a.txt", "ALPHA\n");
+    assert!(clone_repo.is_dirty().unwrap());
+    write(&clone_root, "a.txt", "alpha\n");
+    assert!(!clone_repo.is_dirty().unwrap());
+}
