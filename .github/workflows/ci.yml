@@ -1040,6 +1040,11 @@ jobs:
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the store CLI test compile
         run: scripts/ci-bg.sh wait store-cli-compile
+      - name: Warm the Go build cache
+        # Populate GOCACHE once after Cargo finishes so a cold setup-go cache
+        # never triggers a 16-way parallel Go stdlib compile thundering herd
+        # inside the Rust test threads (~0.08 s when warm, ~5 s when cold).
+        run: cd fixtures/go-abcd && go test -run='^$' ./...
       - name: Wait for PostgreSQL and sqld 0.24.32
         run: scripts/ci-bg.sh wait store-cli-services
       - name: Stores end to end (SQLite, PostgreSQL, git-meta)
@@ -1076,6 +1081,8 @@ jobs:
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the libSQL store CLI test compile
         run: scripts/ci-bg.sh wait store-cli-compile
+      - name: Warm the Go build cache
+        run: cd fixtures/go-abcd && go test -run='^$' ./...
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
       - name: libSQL store end to end
@@ -1113,6 +1120,8 @@ jobs:
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the credential test compile
         run: scripts/ci-bg.sh wait credential-compile
+      - name: Warm the Go build cache
+        run: cd fixtures/go-abcd && go test -run='^$' ./...
       - name: Store selection and libSQL tokens against a server that checks them
         run: scripts/ci-credential-tests.sh
 
