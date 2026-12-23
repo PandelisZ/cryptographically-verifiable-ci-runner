@@ -38,6 +38,70 @@ pub(crate) struct DiscoveredRepo {
     pub git_dir: Utf8PathBuf,
     pub linked_common: Option<Utf8PathBuf>,
     pub bare: bool,
+    pub gix_repo: gix::ThreadSafeRepository,
+}
+
+const THREAD_REPO_CACHE_MAX: usize = 8;
+
+thread_local! {
+    static ISOLATED_REPO_CACHE: std::cell::RefCell<Vec<(u64, Option<gix::ThreadSafeRepository>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Insert an already-opened isolated `ThreadSafeRepository` into the current
+/// thread's cache for `cache_id` (populated by `Repo::discover`).
+pub(crate) fn cache_isolated_repo(cache_id: u64, repo: gix::ThreadSafeRepository) {
+    ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(id, _)| *id == cache_id) {
+            cache.remove(pos);
+        } else if cache.len() >= THREAD_REPO_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push((cache_id, Some(repo)));
+    });
+}
+
+/// Evict `cache_id` from the current thread's cache (called when the last
+/// clone of a `Repo` is dropped).
+pub(crate) fn evict_isolated_repo(cache_id: u64) {
+    ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(id, _)| *id == cache_id) {
+            cache.remove(pos);
+        }
+    });
+}
+
+/// Return a thread-local `gix::Repository` for `(cache_id, root)`, reusing the
+/// thread's cached `ThreadSafeRepository` when available.
+pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Repository> {
+    if has_scrubbed_git_env() {
+        return None;
+    }
+    ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(id, _)| *id == cache_id) {
+            let last = cache.len() - 1;
+            if pos != last {
+                let entry = cache.remove(pos);
+                cache.push(entry);
+            }
+            return cache.last().and_then(|(_, repo)| {
+                repo.as_ref()
+                    .map(gix::ThreadSafeRepository::to_thread_local)
+            });
+        }
+        let opened = open_isolated_sync(root);
+        let out = opened
+            .as_ref()
+            .map(gix::ThreadSafeRepository::to_thread_local);
+        if cache.len() >= THREAD_REPO_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push((cache_id, opened));
+        out
+    })
 }
 
 /// Parsed commit metadata read directly from the object database.
@@ -201,6 +265,10 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
     Some(repo)
 }
 
+pub(crate) fn open_isolated_sync(root: &Path) -> Option<gix::ThreadSafeRepository> {
+    open_isolated(root).map(gix::Repository::into_sync)
+}
+
 fn open_with_config(root: &Path) -> Option<gix::Repository> {
     if has_scrubbed_git_env() || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
         return None;
@@ -223,13 +291,17 @@ fn normalize_abs_utf8(path: &Path) -> Option<Utf8PathBuf> {
     Utf8PathBuf::from_path_buf(norm.into_owned()).ok()
 }
 
+pub(crate) fn git_dirs_in_repo(repo: &gix::Repository) -> Option<(Utf8PathBuf, Utf8PathBuf)> {
+    let git_dir = normalize_abs_utf8(repo.git_dir())?;
+    let common_dir = normalize_abs_utf8(repo.common_dir())?;
+    Some((git_dir, common_dir))
+}
+
 /// Resolve `(git_dir, common_dir)` for `root`, handling linked worktrees and
 /// `commondir`.
 pub(crate) fn git_dirs(root: &Utf8Path) -> Option<(Utf8PathBuf, Utf8PathBuf)> {
     let repo = open_isolated(root.as_std_path())?;
-    let git_dir = normalize_abs_utf8(repo.git_dir())?;
-    let common_dir = normalize_abs_utf8(repo.common_dir())?;
-    Some((git_dir, common_dir))
+    git_dirs_in_repo(&repo)
 }
 
 /// Absolute path to `objects/pack` for `root` (respecting worktrees and
@@ -239,11 +311,16 @@ pub(crate) fn pack_dir(root: &Utf8Path) -> Option<Utf8PathBuf> {
     normalize_abs_utf8(&repo.objects.store_ref().path().join("pack"))
 }
 
+pub(crate) fn objects_info_dir_in_repo(repo: &gix::Repository) -> Option<Utf8PathBuf> {
+    normalize_abs_utf8(&repo.objects.store_ref().path().join("info"))
+}
+
 /// Absolute path to `objects/info` for `root` (respecting worktrees and
 /// `commondir`).
+#[allow(dead_code)]
 pub(crate) fn objects_info_dir(root: &Utf8Path) -> Option<Utf8PathBuf> {
     let repo = open_isolated(root.as_std_path())?;
-    normalize_abs_utf8(&repo.objects.store_ref().path().join("info"))
+    objects_info_dir_in_repo(&repo)
 }
 
 /// Discover the git repository containing `dir` in-process.
@@ -282,16 +359,19 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         git_dir,
         linked_common,
         bare,
+        gix_repo: repo.into_sync(),
     })
 }
 
 /// Whether `root` is a bare repository (`git rev-parse --is-bare-repository`).
+#[allow(dead_code)]
 pub(crate) fn is_bare(root: &Utf8Path) -> Option<bool> {
     let repo = open_isolated(root.as_std_path())?;
     Some(repo.is_bare())
 }
 
 /// Whether `root` is a shallow clone (`git rev-parse --is-shallow-repository`).
+#[allow(dead_code)]
 pub(crate) fn is_shallow(root: &Utf8Path) -> Option<bool> {
     let repo = open_isolated(root.as_std_path())?;
     Some(repo.is_shallow())
@@ -300,16 +380,22 @@ pub(crate) fn is_shallow(root: &Utf8Path) -> Option<bool> {
 /// Whether the local object database contains `oid_hex` as a commit object,
 /// without ever triggering a lazy fetch (matching `git rev-list --no-walk
 /// --missing=print <oid>` checked for `<oid>`).
-pub(crate) fn has_commit_object(root: &Utf8Path, oid_hex: &str) -> Option<bool> {
+pub(crate) fn has_commit_object_in_repo(repo: &gix::Repository, oid_hex: &str) -> Option<bool> {
     let id = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
-    match odb.try_header(&id) {
+    match repo.objects.try_header(&id) {
         Ok(Some(h)) => Some(h.kind == Kind::Commit),
         Ok(None) => Some(false),
         Err(_) => None,
     }
+}
+
+/// Whether the local object database contains `oid_hex` as a commit object,
+/// without ever triggering a lazy fetch (matching `git rev-list --no-walk
+/// --missing=print <oid>` checked for `<oid>`).
+#[allow(dead_code)]
+pub(crate) fn has_commit_object(root: &Utf8Path, oid_hex: &str) -> Option<bool> {
+    let repo = open_isolated(root.as_std_path())?;
+    has_commit_object_in_repo(&repo, oid_hex)
 }
 
 /// `git config --get <key>` using full Git config precedence (system, XDG,
@@ -1294,21 +1380,34 @@ pub(crate) fn diff_commits_raw(
     Some(out)
 }
 
-/// Equivalent of `git merge-base --is-ancestor <a> <b>`.
-pub(crate) fn is_ancestor(root: &Utf8Path, a: &str, b: &str) -> Option<bool> {
+/// Equivalent of `git merge-base --is-ancestor <a> <b>` on an already-open repo.
+pub(crate) fn is_ancestor_in_repo_hex(repo: &gix::Repository, a: &str, b: &str) -> Option<bool> {
     let a_id = gix::ObjectId::from_hex(a.as_bytes()).ok()?;
     let b_id = gix::ObjectId::from_hex(b.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    if has_shallow_or_grafts(&repo) {
+    if has_shallow_or_grafts(repo) || has_replace_refs(repo) {
         return None;
     }
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
-    is_ancestor_in_repo(&repo, &odb, a_id, b_id)
+    is_ancestor_in_repo(repo, &repo.objects, a_id, b_id)
+}
+
+/// Equivalent of `git merge-base --is-ancestor <a> <b>`.
+pub(crate) fn is_ancestor(root: &Utf8Path, a: &str, b: &str) -> Option<bool> {
+    let repo = open_isolated(root.as_std_path())?;
+    is_ancestor_in_repo_hex(&repo, a, b)
 }
 
 fn has_shallow_or_grafts(repo: &gix::Repository) -> bool {
     repo.is_shallow() || repo.common_dir().join("info/grafts").exists()
+}
+
+fn has_replace_refs(repo: &gix::Repository) -> bool {
+    let Ok(platform) = repo.references() else {
+        return true;
+    };
+    let Ok(mut iter) = platform.prefixed("refs/replace/") else {
+        return true;
+    };
+    iter.next().is_some()
 }
 
 fn is_ancestor_in_repo(
@@ -1346,16 +1445,18 @@ fn is_ancestor_in_repo(
     }
 }
 
-/// Equivalent of `git merge-base <a> <b>`.
-pub(crate) fn merge_base(root: &Utf8Path, a: &str, b: &str) -> Option<Option<String>> {
+/// Equivalent of `git merge-base <a> <b>` on an already-open repo.
+pub(crate) fn merge_base_in_repo(
+    repo: &gix::Repository,
+    a: &str,
+    b: &str,
+) -> Option<Option<String>> {
     let a_id = gix::ObjectId::from_hex(a.as_bytes()).ok()?;
     let b_id = gix::ObjectId::from_hex(b.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    if has_shallow_or_grafts(&repo) {
+    if has_shallow_or_grafts(repo) || has_replace_refs(repo) {
         return None;
     }
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = &repo.objects;
     match (odb.try_header(&a_id), odb.try_header(&b_id)) {
         (Ok(Some(ha)), Ok(Some(hb))) if ha.kind == Kind::Commit && hb.kind == Kind::Commit => {}
         _ => return None,
@@ -1368,6 +1469,12 @@ pub(crate) fn merge_base(root: &Utf8Path, a: &str, b: &str) -> Option<Option<Str
         Err(gix::repository::merge_base::Error::NotFound { .. }) => Some(None),
         Err(_) => None,
     }
+}
+
+/// Equivalent of `git merge-base <a> <b>`.
+pub(crate) fn merge_base(root: &Utf8Path, a: &str, b: &str) -> Option<Option<String>> {
+    let repo = open_isolated(root.as_std_path())?;
+    merge_base_in_repo(&repo, a, b)
 }
 
 /// Count commits reachable from `commit_oid` (`git rev-list --count <commit>`),
@@ -1618,19 +1725,26 @@ fn resolve_head_commit_in_repo(
     peel_to_commit_in_odb(odb, target, buf)?.map(Ok)
 }
 
+/// Resolve `HEAD^{commit}` in-process on an already-open repo.
+///
+/// `Some(Ok(oid))` = commit OID, `Some(Err(()))` = unborn HEAD (`NoCommits`),
+/// `None` = fall back to `git`.
+pub(crate) fn head_commit_in_repo(repo: &gix::Repository) -> Option<Result<String, ()>> {
+    let mut buf = Vec::new();
+    match resolve_head_commit_in_repo(repo, &repo.objects, &mut buf)? {
+        Ok(id) => Some(Ok(id.to_hex().to_string())),
+        Err(()) => Some(Err(())),
+    }
+}
+
 /// Resolve `HEAD^{commit}` in-process.
 ///
 /// `Some(Ok(oid))` = commit OID, `Some(Err(()))` = unborn HEAD (`NoCommits`),
 /// `None` = fall back to `git`.
+#[allow(dead_code)]
 pub(crate) fn head_commit(root: &Utf8Path) -> Option<Result<String, ()>> {
     let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
-    let mut buf = Vec::new();
-    match resolve_head_commit_in_repo(&repo, &odb, &mut buf)? {
-        Ok(id) => Some(Ok(id.to_hex().to_string())),
-        Err(()) => Some(Err(())),
-    }
+    head_commit_in_repo(&repo)
 }
 
 /// Read the tree OID of `commit_id` from `odb`, verifying the tree header is
@@ -1653,41 +1767,158 @@ fn commit_tree_id_in_odb(
     }
 }
 
-/// Resolve `HEAD^{tree}` in-process.
-pub(crate) fn head_tree(root: &Utf8Path) -> Option<String> {
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+/// Resolve `HEAD^{tree}` in-process on an already-open repo.
+pub(crate) fn head_tree_in_repo(repo: &gix::Repository) -> Option<String> {
+    let odb = &repo.objects;
     let mut buf = Vec::new();
-    let head_id = resolve_head_commit_in_repo(&repo, &odb, &mut buf)?.ok()?;
-    let tree_id = commit_tree_id_in_odb(&odb, head_id, &mut buf)?;
+    let head_id = resolve_head_commit_in_repo(repo, odb, &mut buf)?.ok()?;
+    let tree_id = commit_tree_id_in_odb(odb, head_id, &mut buf)?;
     Some(tree_id.to_hex().to_string())
 }
 
-/// Lexicographically smallest root commit reachable from `HEAD`
-/// (`git rev-list --max-parents=0 HEAD`).
-///
-/// `Some(Ok(oid))` = root commit OID, `Some(Err(()))` = unborn HEAD
-/// (`NoCommits`), `None` = fall back to `git` (e.g. shallow/grafted repo or
-/// missing parent commit).
-pub(crate) fn repo_id(root: &Utf8Path) -> Option<Result<String, ()>> {
+/// Resolve `HEAD^{tree}` in-process.
+#[allow(dead_code)]
+pub(crate) fn head_tree(root: &Utf8Path) -> Option<String> {
     let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
-    let mut buf = Vec::new();
-    let head_id = match resolve_head_commit_in_repo(&repo, &odb, &mut buf)? {
-        Ok(id) => id,
-        Err(()) => return Some(Err(())),
+    head_tree_in_repo(&repo)
+}
+
+const REPO_ID_CACHE_VERSION: &str = "v1";
+const REPO_ID_CACHE_MAX_ENTRIES: usize = 64;
+const REPO_ID_CACHE_MAX_BYTES: usize = 64 * 1024;
+
+fn is_lower_hex_sha1(s: &str) -> bool {
+    s.len() == 40
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Read `<common-dir>/vci/repo-id`. Returns an empty vector on missing,
+/// unreadable, or malformed/corrupted files so callers recompute cleanly.
+fn read_repo_id_cache(path: &Path) -> Vec<(gix::ObjectId, gix::ObjectId)> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
     };
-    if has_shallow_or_grafts(&repo) {
-        return None;
+    if !meta.is_file() || meta.len() as usize > REPO_ID_CACHE_MAX_BYTES {
+        return Vec::new();
     }
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Vec::new();
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some(REPO_ID_CACHE_VERSION) {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    let mut seen: HashMap<gix::ObjectId, gix::ObjectId> = HashMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((head_hex, root_hex)) = line.split_once(' ') else {
+            return Vec::new();
+        };
+        if !is_lower_hex_sha1(head_hex) || !is_lower_hex_sha1(root_hex) {
+            return Vec::new();
+        }
+        let (Ok(head), Ok(root)) = (
+            gix::ObjectId::from_hex(head_hex.as_bytes()),
+            gix::ObjectId::from_hex(root_hex.as_bytes()),
+        ) else {
+            return Vec::new();
+        };
+        if let Some(&prev) = seen.get(&head) {
+            if prev != root {
+                return Vec::new();
+            }
+            continue;
+        }
+        seen.insert(head, root);
+        if entries.len() < REPO_ID_CACHE_MAX_ENTRIES {
+            entries.push((head, root));
+        }
+    }
+    entries
+}
+
+/// Atomically write `<common-dir>/vci/repo-id` with `(head_id, root_id)` first,
+/// preserving up to `REPO_ID_CACHE_MAX_ENTRIES` recent entries. Best-effort:
+/// ignores any I/O failure (e.g. read-only `.git`).
+fn write_repo_id_cache(
+    path: &Path,
+    head_id: gix::ObjectId,
+    root_id: gix::ObjectId,
+    existing: &[(gix::ObjectId, gix::ObjectId)],
+) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let cap = (existing.len().min(REPO_ID_CACHE_MAX_ENTRIES) + 1) * 82 + 4;
+    let mut out = String::with_capacity(cap);
+    let _ = writeln!(out, "{REPO_ID_CACHE_VERSION}");
+    let _ = writeln!(out, "{} {}", head_id.to_hex(), root_id.to_hex());
+    let mut count = 1usize;
+    for &(k, v) in existing {
+        if count >= REPO_ID_CACHE_MAX_ENTRIES {
+            break;
+        }
+        if k == head_id {
+            continue;
+        }
+        let _ = writeln!(out, "{} {}", k.to_hex(), v.to_hex());
+        count += 1;
+    }
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) else {
+        return;
+    };
+    if tmp.write_all(out.as_bytes()).is_err() {
+        return;
+    }
+    let _ = tmp.persist(path);
+}
+
+/// Walk the commit DAG from `head_id` to compute the minimum root commit OID,
+/// short-circuiting any ancestor present in `cache_map`.
+///
+/// Soundness: in a non-shallow, non-grafted, non-replace repository, a commit's
+/// ancestor DAG is content-addressed and immutable. Because `min` over the
+/// union of root sets distributes over parents (`min(Roots(c)) = min_p min(Roots(p))`),
+/// folding a cached ancestor's `min_root` into `min_root` and skipping its
+/// parents yields the exact minimum root even across 2-parent and octopus
+/// merges joining unrelated histories, while still walking every uncached
+/// branch completely.
+///
+/// Returns `(min_root, commits_read)`.
+fn walk_min_root_counted(
+    repo: &gix::Repository,
+    odb: &gix::OdbHandle,
+    head_id: gix::ObjectId,
+    cache_map: &HashMap<gix::ObjectId, gix::ObjectId>,
+    buf: &mut Vec<u8>,
+) -> Option<(gix::ObjectId, usize)> {
     let graph = repo.commit_graph_if_enabled().ok().flatten();
     let mut visited: HashSet<gix::ObjectId> = HashSet::new();
     let mut stack = vec![head_id];
     visited.insert(head_id);
     let mut min_root: Option<gix::ObjectId> = None;
+    let mut commits_read = 0usize;
     while let Some(id) = stack.pop() {
+        if let Some(&cached_root) = cache_map.get(&id) {
+            if min_root.is_none_or(|m| cached_root < m) {
+                min_root = Some(cached_root);
+            }
+            continue;
+        }
+        commits_read += 1;
         if let Some((g, c)) = graph
             .as_ref()
             .and_then(|g| g.commit_by_id(id).map(|c| (g, c)))
@@ -1706,7 +1937,7 @@ pub(crate) fn repo_id(root: &Utf8Path) -> Option<Result<String, ()>> {
             continue;
         }
         buf.clear();
-        let data = match odb.try_find(&id, &mut buf) {
+        let data = match odb.try_find(&id, buf) {
             Ok(Some(d)) if d.kind == Kind::Commit => d,
             _ => return None,
         };
@@ -1727,7 +1958,182 @@ pub(crate) fn repo_id(root: &Utf8Path) -> Option<Result<String, ()>> {
             min_root = Some(id);
         }
     }
-    Some(Ok(min_root?.to_hex().to_string()))
+    Some((min_root?, commits_read))
+}
+
+fn repo_id_in_repo_inner(
+    repo: &gix::Repository,
+    mem_cache: Option<&std::sync::Mutex<Option<(gix::ObjectId, gix::ObjectId)>>>,
+) -> Option<Result<String, ()>> {
+    let odb = &repo.objects;
+    let mut buf = Vec::new();
+    let head_id = match resolve_head_commit_in_repo(repo, odb, &mut buf)? {
+        Ok(id) => id,
+        Err(()) => return Some(Err(())),
+    };
+    if has_shallow_or_grafts(repo) || has_replace_refs(repo) {
+        return None;
+    }
+    if let Some(mem) = mem_cache {
+        let guard = mem.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_head, cached_root)) = *guard
+            && cached_head == head_id
+        {
+            return Some(Ok(cached_root.to_hex().to_string()));
+        }
+    }
+    let cache_path = repo.common_dir().join("vci").join("repo-id");
+    let entries = read_repo_id_cache(&cache_path);
+    if let Some(&(_, cached_root)) = entries.iter().find(|(k, _)| *k == head_id) {
+        if let Some(mem) = mem_cache {
+            *mem.lock().unwrap_or_else(|e| e.into_inner()) = Some((head_id, cached_root));
+        }
+        return Some(Ok(cached_root.to_hex().to_string()));
+    }
+    let cache_map: HashMap<gix::ObjectId, gix::ObjectId> = entries.iter().copied().collect();
+    let (root, _) = walk_min_root_counted(repo, odb, head_id, &cache_map, &mut buf)?;
+    write_repo_id_cache(&cache_path, head_id, root, &entries);
+    if let Some(mem) = mem_cache {
+        *mem.lock().unwrap_or_else(|e| e.into_inner()) = Some((head_id, root));
+    }
+    Some(Ok(root.to_hex().to_string()))
+}
+
+/// Fast path for [`Repo::repo_id`] on a warm cache hit without opening a
+/// `gix::Repository` (useful when a worker thread calls `repo_id()` before
+/// populating its thread-local `ISOLATED_REPO_CACHE`).
+///
+/// Returns `Some(root_hex)` only when `HEAD` resolves unambiguously to a
+/// SHA-1 commit OID in a standard files-backend repository with no shallow
+/// boundary, grafts, or replace refs, and that `HEAD` OID is already present
+/// in either `mem_cache` or `<common_dir>/vci/repo-id`. Any other case
+/// (including cache misses, unborn `HEAD`, reftable, or exotic refs) returns
+/// `None` so the caller falls through to [`repo_id_in_repo_cached`].
+pub(crate) fn repo_id_fast_cache_hit(
+    git_dir: &Path,
+    common_dir: &Path,
+    mem_cache: &std::sync::Mutex<Option<(gix::ObjectId, gix::ObjectId)>>,
+) -> Option<String> {
+    if has_scrubbed_git_env() || common_dir.join("reftable").exists() {
+        return None;
+    }
+    match std::fs::metadata(common_dir.join("shallow")) {
+        Ok(m) if m.len() > 0 => return None,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    if common_dir.join("info/grafts").exists() {
+        return None;
+    }
+    let dir_non_empty = |p: std::path::PathBuf| match std::fs::read_dir(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Ok(mut it) => it.next().is_some(),
+        Err(_) => true,
+    };
+    if dir_non_empty(common_dir.join("refs/replace"))
+        || (git_dir != common_dir && dir_non_empty(git_dir.join("refs/replace")))
+    {
+        return None;
+    }
+    let packed = match std::fs::read(common_dir.join("packed-refs")) {
+        Ok(bytes) => {
+            let text = std::str::from_utf8(&bytes).ok()?;
+            for line in text.lines() {
+                if line.starts_with('#') || line.starts_with('^') {
+                    continue;
+                }
+                if let Some((_, refname)) = line.split_once(' ')
+                    && refname.starts_with("refs/replace/")
+                {
+                    return None;
+                }
+            }
+            Some(bytes)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    let head_raw = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head_trimmed = head_raw.trim_end_matches(['\r', '\n']);
+    let head_id = if head_trimmed.len() == 40 {
+        gix::ObjectId::from_hex(head_trimmed.as_bytes()).ok()?
+    } else if let Some(rest) = head_trimmed.strip_prefix("ref:") {
+        let refname = rest.trim();
+        let allowed = if git_dir == common_dir {
+            refname.starts_with("refs/")
+        } else {
+            refname.starts_with("refs/heads/")
+        };
+        if !allowed || refname.contains("..") || refname.contains('\\') {
+            return None;
+        }
+        match std::fs::read_to_string(common_dir.join(refname)) {
+            Ok(s) => {
+                let t = s.trim_end_matches(['\r', '\n']);
+                if t.len() != 40 {
+                    return None;
+                }
+                gix::ObjectId::from_hex(t.as_bytes()).ok()?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let bytes = packed.as_deref()?;
+                let text = std::str::from_utf8(bytes).ok()?;
+                let mut found = None;
+                for line in text.lines() {
+                    if line.starts_with('#') || line.starts_with('^') {
+                        continue;
+                    }
+                    if let Some((oid, name)) = line.split_once(' ')
+                        && name == refname
+                        && oid.len() == 40
+                    {
+                        found = gix::ObjectId::from_hex(oid.as_bytes()).ok();
+                        break;
+                    }
+                }
+                found?
+            }
+            Err(_) => return None,
+        }
+    } else {
+        return None;
+    };
+
+    if let Some((cached_head, cached_root)) = *mem_cache.lock().unwrap_or_else(|e| e.into_inner())
+        && cached_head == head_id
+    {
+        return Some(cached_root.to_hex().to_string());
+    }
+    let cache_path = common_dir.join("vci").join("repo-id");
+    let entries = read_repo_id_cache(&cache_path);
+    let root = entries
+        .iter()
+        .find_map(|&(h, r)| (h == head_id).then_some(r))?;
+    *mem_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((head_id, root));
+    Some(root.to_hex().to_string())
+}
+
+/// Lexicographically smallest root commit reachable from `HEAD` on an
+/// already-open repo, using both the in-memory `HEAD -> root` cache and the
+/// `<common-dir>/vci/repo-id` on-disk cache.
+pub(crate) fn repo_id_in_repo_cached(
+    repo: &gix::Repository,
+    mem_cache: &std::sync::Mutex<Option<(gix::ObjectId, gix::ObjectId)>>,
+) -> Option<Result<String, ()>> {
+    repo_id_in_repo_inner(repo, Some(mem_cache))
+}
+
+/// Lexicographically smallest root commit reachable from `HEAD`
+/// (`git rev-list --max-parents=0 HEAD`).
+///
+/// `Some(Ok(oid))` = root commit OID, `Some(Err(()))` = unborn HEAD
+/// (`NoCommits`), `None` = fall back to `git` (e.g. shallow/grafted/replace
+/// repo or missing parent commit).
+#[allow(dead_code)]
+pub(crate) fn repo_id(root: &Utf8Path) -> Option<Result<String, ()>> {
+    let repo = open_isolated(root.as_std_path())?;
+    repo_id_in_repo_inner(&repo, None)
 }
 
 /// Resolve `rev` to an `ObjectId` in `repo` without ever lazy-fetching.
@@ -1766,32 +2172,42 @@ fn resolve_rev_to_oid(
 }
 
 /// Equivalent of `git rev-parse --verify --quiet <rev>^{commit}` with
-/// `GIT_NO_LAZY_FETCH=1`.
+/// `GIT_NO_LAZY_FETCH=1`, on an already-open repo.
 ///
 /// `Some(Ok(oid))` = resolved commit OID, `Some(Err(()))` = definitely unknown
 /// (`GitError::UnknownRevision`), `None` = fall back to `git`.
-pub(crate) fn resolve_commit(root: &Utf8Path, rev: &str) -> Option<Result<String, ()>> {
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+pub(crate) fn resolve_commit_in_repo(
+    repo: &gix::Repository,
+    rev: &str,
+) -> Option<Result<String, ()>> {
+    let odb = &repo.objects;
     let mut buf = Vec::new();
-    let oid = match resolve_rev_to_oid(&repo, &odb, rev, &mut buf)? {
+    let oid = match resolve_rev_to_oid(repo, odb, rev, &mut buf)? {
         Ok(id) => id,
         Err(()) => return Some(Err(())),
     };
-    match peel_to_commit_in_odb(&odb, oid, &mut buf)? {
+    match peel_to_commit_in_odb(odb, oid, &mut buf)? {
         Some(cid) => Some(Ok(cid.to_hex().to_string())),
         None => Some(Err(())),
     }
 }
 
-/// Equivalent of `git rev-parse --verify --quiet <rev>^{tree}`.
-pub(crate) fn resolve_tree(root: &Utf8Path, rev: &str) -> Option<String> {
+/// Equivalent of `git rev-parse --verify --quiet <rev>^{commit}` with
+/// `GIT_NO_LAZY_FETCH=1`.
+///
+/// `Some(Ok(oid))` = resolved commit OID, `Some(Err(()))` = definitely unknown
+/// (`GitError::UnknownRevision`), `None` = fall back to `git`.
+#[allow(dead_code)]
+pub(crate) fn resolve_commit(root: &Utf8Path, rev: &str) -> Option<Result<String, ()>> {
     let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    resolve_commit_in_repo(&repo, rev)
+}
+
+/// Equivalent of `git rev-parse --verify --quiet <rev>^{tree}` on an already-open repo.
+pub(crate) fn resolve_tree_in_repo(repo: &gix::Repository, rev: &str) -> Option<String> {
+    let odb = &repo.objects;
     let mut buf = Vec::new();
-    let mut id = resolve_rev_to_oid(&repo, &odb, rev, &mut buf)?.ok()?;
+    let mut id = resolve_rev_to_oid(repo, odb, rev, &mut buf)?.ok()?;
     for _ in 0..16 {
         let hdr = match odb.try_header(&id) {
             Ok(Some(h)) => h,
@@ -1800,7 +2216,7 @@ pub(crate) fn resolve_tree(root: &Utf8Path, rev: &str) -> Option<String> {
         match hdr.kind {
             Kind::Tree => return Some(id.to_hex().to_string()),
             Kind::Commit => {
-                let tree_id = commit_tree_id_in_odb(&odb, id, &mut buf)?;
+                let tree_id = commit_tree_id_in_odb(odb, id, &mut buf)?;
                 return Some(tree_id.to_hex().to_string());
             }
             Kind::Tag => {
@@ -1818,33 +2234,38 @@ pub(crate) fn resolve_tree(root: &Utf8Path, rev: &str) -> Option<String> {
     None
 }
 
+/// Equivalent of `git rev-parse --verify --quiet <rev>^{tree}`.
+#[allow(dead_code)]
+pub(crate) fn resolve_tree(root: &Utf8Path, rev: &str) -> Option<String> {
+    let repo = open_isolated(root.as_std_path())?;
+    resolve_tree_in_repo(&repo, rev)
+}
+
 /// Per-path outcome of [`show_files`]: `Ok(Some(bytes))` for a regular file or
 /// symlink, `Ok(None)` when absent at that revision, or `Err(kind)` (`"tree"`
 /// or `"commit"`) when the path is not a file.
 pub(crate) type ShowFileSlot = Result<Option<Vec<u8>>, &'static str>;
 
-/// In-process equivalent of `Repo::show_files(rev, paths)`.
+/// In-process equivalent of `Repo::show_files(rev, paths)` on an already-open repo.
 ///
 /// Outer `None` falls back to `git` (e.g. missing tree/blob in a code partial
 /// clone that needs a promisor lazy fetch, SHA-256, or unrecognized revspec).
 /// `Some(Err(()))` means `rev` is definitely unknown (`UnknownRevision`).
-pub(crate) fn show_files(
-    root: &Utf8Path,
+pub(crate) fn show_files_in_repo(
+    repo: &gix::Repository,
     rev: &str,
     paths: &[&str],
 ) -> Option<Result<Vec<ShowFileSlot>, ()>> {
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = &repo.objects;
     let mut buf = Vec::new();
-    let oid = match resolve_rev_to_oid(&repo, &odb, rev, &mut buf)? {
+    let oid = match resolve_rev_to_oid(repo, odb, rev, &mut buf)? {
         Ok(id) => id,
         Err(()) => return Some(Err(())),
     };
-    let Some(commit_id) = peel_to_commit_in_odb(&odb, oid, &mut buf)? else {
+    let Some(commit_id) = peel_to_commit_in_odb(odb, oid, &mut buf)? else {
         return Some(Err(()));
     };
-    let root_tree = commit_tree_id_in_odb(&odb, commit_id, &mut buf)?;
+    let root_tree = commit_tree_id_in_odb(odb, commit_id, &mut buf)?;
 
     let mut tree_cache: BTreeMap<gix::ObjectId, Vec<OwnedEntry>> = BTreeMap::new();
     let mut blob_cache: BTreeMap<gix::ObjectId, Vec<u8>> = BTreeMap::new();
@@ -1858,7 +2279,7 @@ pub(crate) fn show_files(
             let entries = match tree_cache.entry(cur_tree) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(read_tree_entries(&odb, cur_tree)?)
+                    e.insert(read_tree_entries(odb, cur_tree)?)
                 }
             };
             let found = entries.iter().find(|e| e.filename == comp.as_bytes());
@@ -1901,6 +2322,21 @@ pub(crate) fn show_files(
         results.push(slot.unwrap_or(Ok(None)));
     }
     Some(Ok(results))
+}
+
+/// In-process equivalent of `Repo::show_files(rev, paths)`.
+///
+/// Outer `None` falls back to `git` (e.g. missing tree/blob in a code partial
+/// clone that needs a promisor lazy fetch, SHA-256, or unrecognized revspec).
+/// `Some(Err(()))` means `rev` is definitely unknown (`UnknownRevision`).
+#[allow(dead_code)]
+pub(crate) fn show_files(
+    root: &Utf8Path,
+    rev: &str,
+    paths: &[&str],
+) -> Option<Result<Vec<ShowFileSlot>, ()>> {
+    let repo = open_isolated(root.as_std_path())?;
+    show_files_in_repo(&repo, rev, paths)
 }
 
 /// `refs/remotes/<remote>/<branch>` for every configured remote when `HEAD` is
@@ -1976,11 +2412,13 @@ fn ref_target_commit_tree(
     Some(None)
 }
 
-/// In-process equivalent of `Repo::live_trees` given precomputed `namesakes`.
-pub(crate) fn live_trees(root: &Utf8Path, namesakes: &[String]) -> Option<BTreeSet<String>> {
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+/// In-process equivalent of `Repo::live_trees` given precomputed `namesakes`
+/// on an already-open repo.
+pub(crate) fn live_trees_in_repo(
+    repo: &gix::Repository,
+    namesakes: &[String],
+) -> Option<BTreeSet<String>> {
+    let odb = &repo.objects;
     let platform = repo.references().ok()?;
     let mut buf = Vec::new();
     let mut trees = BTreeSet::new();
@@ -1992,10 +2430,10 @@ pub(crate) fn live_trees(root: &Utf8Path, namesakes: &[String]) -> Option<BTreeS
             if name.ends_with("/HEAD") || namesakes.iter().any(|n| n == name) {
                 continue;
             }
-            let Some(target) = resolve_ref_target(&repo, r).ok()? else {
+            let Some(target) = resolve_ref_target(repo, r).ok()? else {
                 continue;
             };
-            if let Some(tree_id) = ref_target_commit_tree(&odb, target, &mut buf)? {
+            if let Some(tree_id) = ref_target_commit_tree(odb, target, &mut buf)? {
                 trees.insert(tree_id.to_hex().to_string());
             }
         }
@@ -2003,16 +2441,21 @@ pub(crate) fn live_trees(root: &Utf8Path, namesakes: &[String]) -> Option<BTreeS
     Some(trees)
 }
 
-/// In-process equivalent of `Repo::top_file_at_ref_tips(name)`.
+/// In-process equivalent of `Repo::live_trees` given precomputed `namesakes`.
+#[allow(dead_code)]
+pub(crate) fn live_trees(root: &Utf8Path, namesakes: &[String]) -> Option<BTreeSet<String>> {
+    let repo = open_isolated(root.as_std_path())?;
+    live_trees_in_repo(&repo, namesakes)
+}
+
+/// In-process equivalent of `Repo::top_file_at_ref_tips(name)` on an already-open repo.
 ///
 /// Outer `None` falls back to `git`. Inner `Err(msg)` maps to `GitError::Meta(msg)`.
-pub(crate) fn top_file_at_ref_tips(
-    root: &Utf8Path,
+pub(crate) fn top_file_at_ref_tips_in_repo(
+    repo: &gix::Repository,
     name: &str,
 ) -> Option<Result<Vec<Option<Vec<u8>>>, String>> {
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = &repo.objects;
     let platform = repo.references().ok()?;
     let mut buf = Vec::new();
     let mut trees: BTreeSet<gix::ObjectId> = BTreeSet::new();
@@ -2020,10 +2463,10 @@ pub(crate) fn top_file_at_ref_tips(
         let iter = platform.prefixed(prefix).ok()?;
         for item in iter {
             let r = item.ok()?;
-            let Some(target) = resolve_ref_target(&repo, r).ok()? else {
+            let Some(target) = resolve_ref_target(repo, r).ok()? else {
                 continue;
             };
-            if let Some(tree_id) = ref_target_commit_tree(&odb, target, &mut buf)? {
+            if let Some(tree_id) = ref_target_commit_tree(odb, target, &mut buf)? {
                 trees.insert(tree_id);
             }
         }
@@ -2080,6 +2523,18 @@ pub(crate) fn top_file_at_ref_tips(
         }
     }
     Some(Ok(contents))
+}
+
+/// In-process equivalent of `Repo::top_file_at_ref_tips(name)`.
+///
+/// Outer `None` falls back to `git`. Inner `Err(msg)` maps to `GitError::Meta(msg)`.
+#[allow(dead_code)]
+pub(crate) fn top_file_at_ref_tips(
+    root: &Utf8Path,
+    name: &str,
+) -> Option<Result<Vec<Option<Vec<u8>>>, String>> {
+    let repo = open_isolated(root.as_std_path())?;
+    top_file_at_ref_tips_in_repo(&repo, name)
 }
 
 /// Collect unique commit OIDs pointed to by non-excluded refs under
@@ -2147,29 +2602,27 @@ fn is_ancestor_with_graph(
     }
 }
 
-/// In-process equivalent of `Repo::only_on(new)` given `namesakes`.
-pub(crate) fn only_on(
-    root: &Utf8Path,
+/// In-process equivalent of `Repo::only_on(new)` given `namesakes` on an already-open repo.
+pub(crate) fn only_on_in_repo(
+    repo: &gix::Repository,
     new_hex: &str,
     namesakes: &[String],
 ) -> Option<BTreeSet<String>> {
     let new_id = gix::ObjectId::from_hex(new_hex.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    if has_shallow_or_grafts(&repo) {
+    if has_shallow_or_grafts(repo) || has_replace_refs(repo) {
         return None;
     }
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = &repo.objects;
     match odb.try_header(&new_id) {
         Ok(Some(h)) if h.kind == Kind::Commit => {}
         _ => return None,
     }
-    let tips = non_excluded_ref_commits(&repo, &odb, namesakes)?;
+    let tips = non_excluded_ref_commits(repo, odb, namesakes)?;
     let cache = repo.commit_graph_if_enabled().ok().flatten();
     let mut graph = repo.revision_graph(cache.as_ref());
     let mut hidden = Vec::new();
     for tip in tips {
-        if tip != new_id && !is_ancestor_with_graph(&repo, &odb, new_id, tip, &mut graph)? {
+        if tip != new_id && !is_ancestor_with_graph(repo, odb, new_id, tip, &mut graph)? {
             hidden.push(tip);
         }
     }
@@ -2186,10 +2639,22 @@ pub(crate) fn only_on(
     Some(out)
 }
 
-/// In-process equivalent of the `for-each-ref --contains` check in
-/// `Repo::moved_on(old, new)`, given `is_anc = is_ancestor(old, new)`.
-pub(crate) fn moved_on_refs(
+/// In-process equivalent of `Repo::only_on(new)` given `namesakes`.
+#[allow(dead_code)]
+pub(crate) fn only_on(
     root: &Utf8Path,
+    new_hex: &str,
+    namesakes: &[String],
+) -> Option<BTreeSet<String>> {
+    let repo = open_isolated(root.as_std_path())?;
+    only_on_in_repo(&repo, new_hex, namesakes)
+}
+
+/// In-process equivalent of the `for-each-ref --contains` check in
+/// `Repo::moved_on(old, new)`, given `is_anc = is_ancestor(old, new)`, on an
+/// already-open repo.
+pub(crate) fn moved_on_refs_in_repo(
+    repo: &gix::Repository,
     old_hex: &str,
     new_hex: &str,
     is_anc: bool,
@@ -2197,24 +2662,22 @@ pub(crate) fn moved_on_refs(
 ) -> Option<bool> {
     let old_id = gix::ObjectId::from_hex(old_hex.as_bytes()).ok()?;
     let new_id = gix::ObjectId::from_hex(new_hex.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    if has_shallow_or_grafts(&repo) {
+    if has_shallow_or_grafts(repo) || has_replace_refs(repo) {
         return None;
     }
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
-    let tips = non_excluded_ref_commits(&repo, &odb, namesakes)?;
+    let odb = &repo.objects;
+    let tips = non_excluded_ref_commits(repo, odb, namesakes)?;
     let cache = repo.commit_graph_if_enabled().ok().flatten();
     let mut graph = repo.revision_graph(cache.as_ref());
     for tip in tips {
-        let has_old = is_ancestor_with_graph(&repo, &odb, old_id, tip, &mut graph)?;
+        let has_old = is_ancestor_with_graph(repo, odb, old_id, tip, &mut graph)?;
         if !has_old {
             continue;
         }
         if !is_anc {
             return Some(false);
         }
-        let has_new = is_ancestor_with_graph(&repo, &odb, new_id, tip, &mut graph)?;
+        let has_new = is_ancestor_with_graph(repo, odb, new_id, tip, &mut graph)?;
         if !has_new {
             return Some(false);
         }
@@ -2222,10 +2685,23 @@ pub(crate) fn moved_on_refs(
     Some(true)
 }
 
-/// Submodule (gitlink, mode `160000`) paths recorded in the index at `root`,
-/// matching `git ls-files --stage -z` filtered to `160000 `.
-pub(crate) fn index_gitlinks(root: &Utf8Path) -> Option<Vec<String>> {
+/// In-process equivalent of the `for-each-ref --contains` check in
+/// `Repo::moved_on(old, new)`, given `is_anc = is_ancestor(old, new)`.
+#[allow(dead_code)]
+pub(crate) fn moved_on_refs(
+    root: &Utf8Path,
+    old_hex: &str,
+    new_hex: &str,
+    is_anc: bool,
+    namesakes: &[String],
+) -> Option<bool> {
     let repo = open_isolated(root.as_std_path())?;
+    moved_on_refs_in_repo(&repo, old_hex, new_hex, is_anc, namesakes)
+}
+
+/// Submodule (gitlink, mode `160000`) paths recorded in the index on an already-open repo,
+/// matching `git ls-files --stage -z` filtered to `160000 `.
+pub(crate) fn index_gitlinks_in_repo(repo: &gix::Repository) -> Option<Vec<String>> {
     let index = repo.index_or_empty().ok()?;
     if index.is_sparse() {
         return None;
@@ -2240,6 +2716,13 @@ pub(crate) fn index_gitlinks(root: &Utf8Path) -> Option<Vec<String>> {
         }
     }
     Some(paths)
+}
+
+/// Submodule (gitlink, mode `160000`) paths recorded in the index at `root`,
+/// matching `git ls-files --stage -z` filtered to `160000 `.
+pub(crate) fn index_gitlinks(root: &Utf8Path) -> Option<Vec<String>> {
+    let repo = open_isolated(root.as_std_path())?;
+    index_gitlinks_in_repo(&repo)
 }
 
 /// Fast in-process equivalent of
@@ -3881,6 +4364,7 @@ mod tests {
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "test")
             .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .output()
             .expect("git spawn");
@@ -4949,5 +5433,272 @@ mod tests {
             Some(&b"tiny"[..])
         );
         assert!(!small_read.contains_key(&big_oid));
+    }
+
+    #[test]
+    fn repo_id_cache_hit_short_circuit_merges_and_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("f.txt"), "0\n").unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "c0"]);
+        let root1 = run_git(dir, &["rev-parse", "HEAD"]);
+        for i in 1..=10 {
+            std::fs::write(dir.join("f.txt"), format!("{i}\n")).unwrap();
+            run_git(dir, &["commit", "-q", "-am", &format!("c{i}")]);
+        }
+        let c10 = run_git(dir, &["rev-parse", "HEAD"]);
+        let u = Utf8PathBuf::from_path_buf(dir.to_path_buf()).unwrap();
+        let cache_path = dir.join(".git/vci/repo-id");
+
+        // Cold walk reads all 11 commits and populates the on-disk cache.
+        assert!(!cache_path.exists());
+        assert_eq!(repo_id(&u), Some(Ok(root1.clone())));
+        assert!(cache_path.exists());
+        let entries = read_repo_id_cache(&cache_path);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.to_hex().to_string(), c10);
+        assert_eq!(entries[0].1.to_hex().to_string(), root1);
+
+        // Direct hit: same HEAD returns cached root without rewriting.
+        assert_eq!(repo_id(&u), Some(Ok(root1.clone())));
+
+        // New commit on top of cached HEAD short-circuits after reading only 1 commit.
+        std::fs::write(dir.join("f.txt"), "11\n").unwrap();
+        run_git(dir, &["commit", "-q", "-am", "c11"]);
+        let c11 = run_git(dir, &["rev-parse", "HEAD"]);
+        {
+            let gix_r = open_isolated(dir).unwrap();
+            let cache_map: HashMap<_, _> = read_repo_id_cache(&cache_path).into_iter().collect();
+            let head_id = gix::ObjectId::from_hex(c11.as_bytes()).unwrap();
+            let mut buf = Vec::new();
+            let (got_root, commits_read) =
+                walk_min_root_counted(&gix_r, &gix_r.objects, head_id, &cache_map, &mut buf)
+                    .unwrap();
+            assert_eq!(got_root.to_hex().to_string(), root1);
+            assert_eq!(
+                commits_read, 1,
+                "new commit above cached parent must read only 1 commit"
+            );
+        }
+        assert_eq!(repo_id(&u), Some(Ok(root1.clone())));
+
+        // Merge with an uncached unrelated history (disjoint root):
+        // must still walk the uncached side to its root and return min(root1, root2),
+        // without re-walking the cached 12-commit main history.
+        run_git(dir, &["checkout", "-q", "--orphan", "other"]);
+        run_git(dir, &["rm", "-rfq", "."]);
+        std::fs::write(dir.join("o.txt"), "o0\n").unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "other-root"]);
+        let root2 = run_git(dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("o.txt"), "o1\n").unwrap();
+        run_git(dir, &["commit", "-q", "-am", "other-1"]);
+        run_git(dir, &["checkout", "-q", "main"]);
+        run_git(
+            dir,
+            &[
+                "merge",
+                "-q",
+                "--allow-unrelated-histories",
+                "-m",
+                "join-two",
+                "other",
+            ],
+        );
+        let merge_head = run_git(dir, &["rev-parse", "HEAD"]);
+        let expected_min = std::cmp::min(root1.clone(), root2.clone());
+        {
+            let gix_r = open_isolated(dir).unwrap();
+            let cache_map: HashMap<_, _> = read_repo_id_cache(&cache_path).into_iter().collect();
+            let head_id = gix::ObjectId::from_hex(merge_head.as_bytes()).unwrap();
+            let mut buf = Vec::new();
+            let (got_root, commits_read) =
+                walk_min_root_counted(&gix_r, &gix_r.objects, head_id, &cache_map, &mut buf)
+                    .unwrap();
+            assert_eq!(got_root.to_hex().to_string(), expected_min);
+            assert_eq!(
+                commits_read, 3,
+                "merge commit + 2 uncached orphan commits = 3 reads (cached main side skipped)"
+            );
+        }
+        assert_eq!(repo_id(&u), Some(Ok(expected_min.clone())));
+
+        // Octopus merge with a third unrelated history: still computes min across all 3 roots.
+        run_git(dir, &["checkout", "-q", "--orphan", "third"]);
+        run_git(dir, &["rm", "-rfq", "."]);
+        std::fs::write(dir.join("t.txt"), "t0\n").unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "third-root"]);
+        let root3 = run_git(dir, &["rev-parse", "HEAD"]);
+        run_git(dir, &["checkout", "-q", "main"]);
+        run_git(
+            dir,
+            &[
+                "merge",
+                "-q",
+                "--allow-unrelated-histories",
+                "-m",
+                "join-three",
+                "third",
+            ],
+        );
+        let expected_min3 = std::cmp::min(expected_min, root3);
+        let git_expected = run_git(dir, &["rev-list", "--max-parents=0", "HEAD"])
+            .lines()
+            .min()
+            .unwrap()
+            .to_owned();
+        assert_eq!(expected_min3, git_expected);
+        assert_eq!(repo_id(&u), Some(Ok(expected_min3.clone())));
+
+        // Cache size stays bounded at REPO_ID_CACHE_MAX_ENTRIES.
+        for i in 0..(REPO_ID_CACHE_MAX_ENTRIES + 5) {
+            std::fs::write(dir.join("f.txt"), format!("cap-{i}\n")).unwrap();
+            run_git(dir, &["commit", "-q", "-am", &format!("cap-{i}")]);
+            assert_eq!(repo_id(&u), Some(Ok(expected_min3.clone())));
+        }
+        let bounded = read_repo_id_cache(&cache_path);
+        assert_eq!(bounded.len(), REPO_ID_CACHE_MAX_ENTRIES);
+        assert_eq!(
+            bounded[0].0.to_hex().to_string(),
+            run_git(dir, &["rev-parse", "HEAD"])
+        );
+    }
+
+    #[test]
+    fn repo_id_cache_corrupted_file_and_bypass_conditions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "v1\n").unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "root"]);
+        let root_oid = run_git(dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("a.txt"), "v2\n").unwrap();
+        run_git(dir, &["commit", "-q", "-am", "second"]);
+        let head_oid = run_git(dir, &["rev-parse", "HEAD"]);
+        let u = Utf8PathBuf::from_path_buf(dir.to_path_buf()).unwrap();
+        let cache_path = dir.join(".git/vci/repo-id");
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+
+        // Corrupted cache variants: binary garbage, bad version, truncated hex, conflicting key.
+        let bad_cases: &[&[u8]] = &[
+            b"\xff\xfe\x00not-utf8",
+            b"v99\n",
+            b"v1\nnot-a-hex-line\n",
+            &format!("v1\n{} {}\n", head_oid.to_uppercase(), root_oid).into_bytes(),
+            &format!("v1\n{head_oid} {root_oid}\n{head_oid} {}\n", "a".repeat(40)).into_bytes(),
+        ];
+        for &payload in bad_cases {
+            std::fs::write(&cache_path, payload).unwrap();
+            assert_eq!(read_repo_id_cache(&cache_path), Vec::new());
+            assert_eq!(repo_id(&u), Some(Ok(root_oid.clone())));
+            let repaired = read_repo_id_cache(&cache_path);
+            assert_eq!(repaired.len(), 1);
+            assert_eq!(repaired[0].0.to_hex().to_string(), head_oid);
+            assert_eq!(repaired[0].1.to_hex().to_string(), root_oid);
+        }
+
+        // Grafts bypass cache and return None (git fallback).
+        let grafts = dir.join(".git/info/grafts");
+        std::fs::write(&grafts, format!("{head_oid}\n")).unwrap();
+        assert_eq!(repo_id(&u), None);
+        std::fs::remove_file(&grafts).unwrap();
+        assert_eq!(repo_id(&u), Some(Ok(root_oid.clone())));
+
+        // Replace refs (loose and packed) bypass cache and return None (git fallback).
+        run_git(dir, &["replace", &head_oid, &root_oid]);
+        assert_eq!(repo_id(&u), None);
+        run_git(dir, &["pack-refs", "--all"]);
+        assert_eq!(repo_id(&u), None);
+        run_git(dir, &["replace", "-d", &head_oid]);
+        assert_eq!(repo_id(&u), Some(Ok(root_oid.clone())));
+
+        // Shallow file bypasses cache when non-empty, works when empty or absent.
+        let shallow = dir.join(".git/shallow");
+        std::fs::write(&shallow, format!("{head_oid}\n")).unwrap();
+        assert_eq!(repo_id(&u), None);
+        std::fs::write(&shallow, b"").unwrap();
+        assert_eq!(repo_id(&u), Some(Ok(root_oid)));
+        std::fs::remove_file(&shallow).unwrap();
+    }
+
+    #[test]
+    fn repo_id_fast_cache_hit_cases_and_bypasses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("f.txt"), "root\n").unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "root"]);
+        let root_oid = run_git(dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("f.txt"), "child\n").unwrap();
+        run_git(dir, &["commit", "-q", "-am", "child"]);
+        let head_oid = run_git(dir, &["rev-parse", "HEAD"]);
+        let git_dir = dir.join(".git");
+        let u = Utf8PathBuf::from_path_buf(dir.to_path_buf()).unwrap();
+        let mem = std::sync::Mutex::new(None);
+
+        // Cold cache: fast path misses and falls through.
+        assert_eq!(repo_id_fast_cache_hit(&git_dir, &git_dir, &mem), None);
+
+        // Populate on-disk cache via repo_id().
+        assert_eq!(repo_id(&u), Some(Ok(root_oid.clone())));
+
+        // Loose branch ref hits on-disk cache and populates mem_cache.
+        assert_eq!(
+            repo_id_fast_cache_hit(&git_dir, &git_dir, &mem),
+            Some(root_oid.clone())
+        );
+        assert!(mem.lock().unwrap().is_some());
+
+        // Packed branch ref (no loose ref file) hits after clearing mem_cache.
+        run_git(dir, &["pack-refs", "--all"]);
+        *mem.lock().unwrap() = None;
+        assert_eq!(
+            repo_id_fast_cache_hit(&git_dir, &git_dir, &mem),
+            Some(root_oid.clone())
+        );
+
+        // Detached HEAD hits after clearing mem_cache.
+        run_git(dir, &["checkout", "-q", "--detach", &head_oid]);
+        *mem.lock().unwrap() = None;
+        assert_eq!(
+            repo_id_fast_cache_hit(&git_dir, &git_dir, &mem),
+            Some(root_oid.clone())
+        );
+        run_git(dir, &["checkout", "-q", "main"]);
+
+        // Shallow, grafts, loose/packed replace refs, and reftable all bypass fast path.
+        let shallow = git_dir.join("shallow");
+        std::fs::write(&shallow, format!("{head_oid}\n")).unwrap();
+        assert_eq!(repo_id_fast_cache_hit(&git_dir, &git_dir, &mem), None);
+        std::fs::remove_file(&shallow).unwrap();
+
+        let grafts = git_dir.join("info/grafts");
+        std::fs::write(&grafts, format!("{head_oid}\n")).unwrap();
+        assert_eq!(repo_id_fast_cache_hit(&git_dir, &git_dir, &mem), None);
+        std::fs::remove_file(&grafts).unwrap();
+
+        run_git(dir, &["replace", &head_oid, &root_oid]);
+        assert_eq!(repo_id_fast_cache_hit(&git_dir, &git_dir, &mem), None);
+        run_git(dir, &["pack-refs", "--all"]);
+        assert_eq!(repo_id_fast_cache_hit(&git_dir, &git_dir, &mem), None);
+        run_git(dir, &["replace", "-d", &head_oid]);
+        assert_eq!(
+            repo_id_fast_cache_hit(&git_dir, &git_dir, &mem),
+            Some(root_oid.clone())
+        );
+
+        let reftable = git_dir.join("reftable");
+        std::fs::create_dir(&reftable).unwrap();
+        assert_eq!(repo_id_fast_cache_hit(&git_dir, &git_dir, &mem), None);
+        std::fs::remove_dir(&reftable).unwrap();
+        assert_eq!(
+            repo_id_fast_cache_hit(&git_dir, &git_dir, &mem),
+            Some(root_oid)
+        );
     }
 }
