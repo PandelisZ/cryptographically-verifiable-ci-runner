@@ -61,6 +61,10 @@ mapfile -t bins < <(
         if (name ~ /^store_lazy/) pri=0
         else if (name ~ /^store_drop_cost/) pri=1
         else if (name ~ /^conformance/) pri=2
+        else if (name ~ /^store_worktrees/) pri=2
+        else if (name ~ /^store_gix_and_coalesce/) pri=2
+        else if (name ~ /^store_deletion_records-/) pri=2
+        else if (name ~ /^store-/) pri=3
         else if (name ~ /^sqlite/) pri=3
         else if (name ~ /^store_rewrite/) pri=4
         else if (name ~ /^store_robustness/) pri=5

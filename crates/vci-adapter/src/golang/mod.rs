@@ -19,19 +19,21 @@
 //!   report to the log ([`hooks`]): symlink reads and creation, hard links,
 //!   `os.Environ`, `File.Chdir`, the first use of the local time zone.
 //!
-//! Collection runs one package per process:
+//! Collection runs all requested packages in one `go test` process:
 //!
 //! ```text
-//! TMPDIR=<fresh empty dir> VCI_GO_TESTLOG=<file> \
-//!   go test -count=1 -json -overlay=<tmp>/overlay.json ./<pkg>
+//! TMPDIR=<fresh empty dir> VCI_GO_TESTLOG=<fresh empty dir>/ \
+//!   go test -count=1 -json -overlay=<tmp>/overlay.json <pkgs...>
 //! ```
 //!
-//! `go test` runs the binary in the package directory, as `vci ci` does
-//! (`go test -count=1 -json <pkgs>`, output converted back to text).
-//! `-count=1` disables go's test cache (a cached result would not run), and
-//! `-json` makes both runs verbose (`testing.Verbose()` is true in both).
-//! TMPDIR points at a fresh empty directory: what the test finds there
-//! (`t.TempDir()`) it created itself, so those files are not inputs.
+//! `go test` runs each package's test binary in its package directory, as
+//! `vci ci` does (`go test -count=1 -json <pkgs>`, output converted back to
+//! text). `-count=1` disables go's test cache (a cached result would not
+//! run), and `-json` makes both runs verbose (`testing.Verbose()` is true in
+//! both). Each test binary's overlaid `internal/testlog` creates its own log
+//! file in `$VCI_GO_TESTLOG` (tagged with its package directory) and its own
+//! private subdirectory under `$TMPDIR`, so packages never collide and files
+//! created via `t.TempDir()` are isolated per package.
 
 pub(crate) mod dirhash;
 pub(crate) mod golist;
@@ -39,12 +41,12 @@ pub(crate) mod hooks;
 pub(crate) mod scan;
 pub(crate) mod testlog;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -52,9 +54,9 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::pytest::{
-    NativeBinaryIdentity, OneRun, env_var_pub, hash_env_matching, hash_optional_file,
-    hash_required_file, native_binary_identity_at, per_file, probe_cache_dirs,
-    probe_cache_disabled, read_checked_cache, resolve_native_executable, write_checked_cache,
+    NativeBinaryIdentity, env_var_pub, hash_env_matching, hash_optional_file, hash_required_file,
+    native_binary_identity_at, probe_cache_dirs, probe_cache_disabled, read_checked_cache,
+    resolve_native_executable, write_checked_cache,
 };
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -476,57 +478,15 @@ impl GoAdapter {
         golist::parse_packages(&String::from_utf8_lossy(&out.stdout))
     }
 
-    /// Run one package's test with the logger; build its [`Observed`].
-    /// `make_analysis` is invoked only after `go test` finishes so `list_deps`
-    /// can overlap concurrently with test execution.
-    fn run_one(
-        &self,
-        rel: &str,
-        env: &ChildEnv,
-        overlay: &Utf8Path,
-        go: &GoEnv,
-        hooks: &Result<(), String>,
-        make_analysis: impl FnOnce() -> Result<(String, golist::Analysis), String>,
-    ) -> Result<OneRun, AdapterError> {
-        let tmp = tempfile::Builder::new().prefix("vci-gotmp-").tempdir()?;
-        let tmp_p = utf8_tmp(&tmp)?;
-        let logdir = tempfile::Builder::new().prefix("vci-golog-").tempdir()?;
-        let log_p = utf8_tmp(&logdir)?.join("testlog.txt");
-        let mut cmd = self.go_cmd(env);
-        cmd.args(["test", "-count=1", "-json"])
-            .arg(format!("-overlay={overlay}"))
-            .arg(pkg_arg(rel))
-            .env("TMPDIR", tmp_p.as_str())
-            .env(TESTLOG_ENV, log_p.as_str());
-        let out = cmd.output().map_err(|e| self.not_installed(e))?;
-        let (import_path, analysis) = match make_analysis() {
-            Ok(x) => (x.0, Ok(x.1)),
-            Err(e) => (String::new(), Err(e)),
+    /// Canonical directory of the package identified by project-relative `rel`.
+    fn pkg_dir_for(&self, rel: &str) -> Utf8PathBuf {
+        let trimmed = rel.trim_start_matches("./").trim_end_matches('/');
+        let p = if trimmed.is_empty() || trimmed == "." {
+            self.project_dir.clone()
+        } else {
+            self.project_dir.join(trimmed)
         };
-        let run = testlog::parse_test2json(
-            &String::from_utf8_lossy(&out.stdout),
-            &import_path,
-            out.status.success(),
-        );
-        let mut block = format!(
-            "vci: {} (exit {})\n",
-            describe(&cmd),
-            out.status
-                .code()
-                .map_or_else(|| "signal".to_owned(), |c| c.to_string())
-        )
-        .into_bytes();
-        block.extend_from_slice(run.output.as_bytes());
-        block.extend_from_slice(&out.stderr);
-        let log = std::fs::read_to_string(&log_p).unwrap_or_default();
-        let ev = testlog::parse_testlog(&log);
-        let mut o = self.observed(rel, analysis, ev, run, &tmp_p, go);
-        if let Err(e) = hooks {
-            o.taints.push(format!(
-                "go: vci's standard library hooks could not be installed for this Go version ({e}); symlink targets, os.Environ and the local time zone would not be observed"
-            ));
-        }
-        Ok((out.status.code(), vec![o], block))
+        p.canonicalize_utf8().unwrap_or(p)
     }
 
     fn observed(
@@ -732,6 +692,115 @@ fn unsupported_goflag(goflags: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// True when `GOFLAGS` already sets `-p` / `--p`, so vci should not pass its
+/// own `-p` flag.
+fn goflags_sets_p(goflags: &str) -> bool {
+    goflags.split_whitespace().any(|f| {
+        let f = f
+            .strip_prefix("--")
+            .or_else(|| f.strip_prefix('-'))
+            .unwrap_or(f);
+        f == "p" || f.starts_with("p=")
+    })
+}
+
+/// Explicit `$VCI_JOBS` override, if set to a positive integer.
+fn explicit_vci_jobs() -> Option<usize> {
+    std::env::var(crate::JOBS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+}
+
+#[derive(Debug, Default)]
+struct CollectedLogs {
+    by_dir: BTreeMap<Utf8PathBuf, testlog::LogEvents>,
+    global_taints: Vec<String>,
+}
+
+/// Read every per-package log file written into `logdir` by `vci_testlog.go`.
+/// Any unreadable, malformed, duplicate, or unattributed log file records a
+/// fail-closed taint so no affected package can be attested.
+fn read_testlog_dir(
+    logdir: &Utf8Path,
+    expected_dirs: &BTreeSet<Utf8PathBuf>,
+    tmp_root: &Utf8Path,
+) -> Result<CollectedLogs, AdapterError> {
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for ent in std::fs::read_dir(logdir)? {
+        let ent = ent?;
+        entries.push((ent.file_name().to_string_lossy().into_owned(), ent.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = CollectedLogs::default();
+    for (name, path) in entries {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                out.global_taints
+                    .push(format!("vci:corrupt-testlog: cannot stat {name}: {e}"));
+                continue;
+            }
+        };
+        if !meta.is_file() {
+            out.global_taints.push(format!(
+                "vci:corrupt-testlog-dir: unexpected non-file entry {name}"
+            ));
+            continue;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                out.global_taints
+                    .push(format!("vci:corrupt-testlog: cannot read {name}: {e}"));
+                continue;
+            }
+        };
+        let mut ev = testlog::parse_testlog(&text);
+        if ev.pkgdirs.is_empty() {
+            out.global_taints.push(format!(
+                "vci:corrupt-testlog: {name} is missing pkgdir header"
+            ));
+            continue;
+        }
+        if ev.pkgdirs.len() > 1 {
+            out.global_taints.push(format!(
+                "vci:corrupt-testlog: {name} has multiple pkgdir headers"
+            ));
+            continue;
+        }
+        let raw_dir = &ev.pkgdirs[0];
+        let canon = raw_dir
+            .canonicalize_utf8()
+            .unwrap_or_else(|_| raw_dir.clone());
+        if !expected_dirs.contains(&canon) {
+            out.global_taints.push(format!(
+                "vci:unexpected-testlog: {name} has pkgdir {canon} not matching any requested package"
+            ));
+            continue;
+        }
+        if ev.tmpdirs.len() > 1 {
+            ev.taints
+                .push("vci:corrupt-testlog: multiple tmpdir headers".into());
+        } else if let Some(td) = ev.tmpdirs.first()
+            && (!td.is_absolute() || !normalise(td).starts_with(tmp_root))
+        {
+            ev.taints.push(format!(
+                "vci:corrupt-testlog: tmpdir {td} is outside run temp dir"
+            ));
+        }
+        if let Some(existing) = out.by_dir.get_mut(&canon) {
+            existing.taints.push(format!(
+                "vci:duplicate-testlog: multiple test logs recorded for {canon}"
+            ));
+        } else {
+            out.by_dir.insert(canon, ev);
+        }
+    }
+    Ok(out)
 }
 
 /// The `go list -json` fields listing the test packages reads. Naming them
@@ -1444,8 +1513,9 @@ impl Adapter for GoAdapter {
         vec![]
     }
 
-    /// One `go test` process per package, at most `$VCI_JOBS` at a time,
-    /// each with the logger overlay, its own log and a fresh TMPDIR.
+    /// One `go test -count=1 -json -overlay=... <pkgs...>` process covering
+    /// all requested packages, with per-package log files under one temp dir
+    /// (`VCI_GO_TESTLOG=<dir>/`) and per-package private `TMPDIR` subdirs.
     fn run_collect(&self, files: &[String], env: &ChildEnv) -> Result<RunOutput, AdapterError> {
         let go = self.probe(env)?;
         let goflags = go.vars.get("GOFLAGS").cloned().unwrap_or_default();
@@ -1457,6 +1527,12 @@ impl Adapter for GoAdapter {
         let goroot = go.vars.get("GOROOT").cloned().unwrap_or_default();
         if goroot.is_empty() {
             return Err(AdapterError::NotFound("go env GOROOT is empty".into()));
+        }
+        if files.is_empty() {
+            return Ok(RunOutput {
+                exit_code: Some(0),
+                files: Vec::new(),
+            });
         }
         let otmp = tempfile::Builder::new().prefix("vci-overlay-").tempdir()?;
         let odir = utf8_tmp(&otmp)?;
@@ -1480,44 +1556,128 @@ impl Adapter for GoAdapter {
                 }
             })?,
         )?;
+
         let patterns: Vec<String> = files.iter().map(|f| pkg_arg(f)).collect();
-        let modcheck = golist::ModuleCheck::default();
-        std::thread::scope(|sc| {
-            let list_handle = Mutex::new(Some(sc.spawn(|| self.list_deps(&patterns, env))));
-            let pkgs_cell: OnceLock<Result<Vec<golist::GoPackage>, String>> = OnceLock::new();
-            let wait_pkgs = || -> &Result<Vec<golist::GoPackage>, String> {
-                pkgs_cell.get_or_init(|| {
-                    let h = list_handle
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                        .expect("list_deps handle taken once");
-                    h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
-                })
+        let mut unique_patterns: Vec<String> = Vec::with_capacity(patterns.len());
+        for p in &patterns {
+            if !unique_patterns.contains(p) {
+                unique_patterns.push(p.clone());
+            }
+        }
+
+        let tmp = tempfile::Builder::new().prefix("vci-gotmp-").tempdir()?;
+        let tmp_p = utf8_tmp(&tmp)?;
+        let logdir = tempfile::Builder::new().prefix("vci-golog-").tempdir()?;
+        let logdir_p = utf8_tmp(&logdir)?;
+        let logdir_env = format!("{}/", logdir_p.as_str().trim_end_matches('/'));
+
+        let mut cmd = self.go_cmd(env);
+        cmd.args(["test", "-count=1", "-json"])
+            .arg(format!("-overlay={overlay}"));
+        if unique_patterns.len() > 1
+            && !goflags_sets_p(&goflags)
+            && let Some(jobs) = explicit_vci_jobs()
+        {
+            cmd.arg(format!("-p={jobs}"));
+        }
+        cmd.args(&unique_patterns)
+            .env("TMPDIR", tmp_p.as_str())
+            .env(TESTLOG_ENV, &logdir_env);
+
+        let (out, list_res) = std::thread::scope(|sc| {
+            let list_handle = sc.spawn(|| self.list_deps(&unique_patterns, env));
+            let test_res = {
+                let _s = vci_core::span!(
+                    info,
+                    "vci.adapter.tool",
+                    tool = "go",
+                    args = "test -count=1 -json"
+                );
+                cmd.output().map_err(|e| self.not_installed(e))
             };
-            per_file(files, |f| {
-                self.run_one(f, env, &overlay, &go, &hooks, || match wait_pkgs() {
-                    Ok(pkgs) => {
-                        let pat = pkg_arg(f);
-                        let ip = pkgs
-                            .iter()
-                            .find(|p| p.for_test.is_empty() && p.match_.contains(&pat))
-                            .map(|p| p.import_path.clone())
-                            .unwrap_or_default();
-                        Ok((
-                            ip,
-                            golist::analyse(
-                                pkgs,
-                                &pat,
-                                &self.project_dir,
-                                Utf8Path::new(&goroot),
-                                &modcheck,
-                            ),
-                        ))
-                    }
-                    Err(e) => Err(e.clone()),
-                })
+            let list_res = list_handle
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e));
+            (test_res, list_res)
+        });
+        let out = out?;
+
+        let modcheck = golist::ModuleCheck::default();
+        let per_pkg: Vec<(String, Result<golist::Analysis, String>)> = patterns
+            .iter()
+            .map(|pat| match &list_res {
+                Ok(pkgs) => {
+                    let ip = pkgs
+                        .iter()
+                        .find(|p| p.for_test.is_empty() && p.match_.contains(pat))
+                        .map(|p| p.import_path.clone())
+                        .unwrap_or_default();
+                    (
+                        ip,
+                        Ok(golist::analyse(
+                            pkgs,
+                            pat,
+                            &self.project_dir,
+                            Utf8Path::new(&goroot),
+                            &modcheck,
+                        )),
+                    )
+                }
+                Err(e) => (String::new(), Err(e.clone())),
             })
+            .collect();
+
+        let ip_refs: Vec<&str> = per_pkg.iter().map(|(ip, _)| ip.as_str()).collect();
+        let multi = testlog::parse_test2json_multi(
+            &String::from_utf8_lossy(&out.stdout),
+            &ip_refs,
+            out.status.code(),
+        );
+
+        let mut block = format!(
+            "vci: {} (exit {})\n",
+            describe(&cmd),
+            out.status
+                .code()
+                .map_or_else(|| "signal".to_owned(), |c| c.to_string())
+        )
+        .into_bytes();
+        block.extend_from_slice(multi.output.as_bytes());
+        block.extend_from_slice(&out.stderr);
+        let _ = std::io::stderr().write_all(&block);
+
+        let pkg_dirs: Vec<Utf8PathBuf> = files.iter().map(|f| self.pkg_dir_for(f)).collect();
+        let expected_dirs: BTreeSet<Utf8PathBuf> = pkg_dirs.iter().cloned().collect();
+        let collected = read_testlog_dir(&logdir_p, &expected_dirs, &tmp_p)?;
+
+        let mut observed_files = Vec::with_capacity(files.len());
+        for (((rel, pkg_dir), (_, analysis)), run) in
+            files.iter().zip(&pkg_dirs).zip(per_pkg).zip(multi.runs)
+        {
+            let ev = collected.by_dir.get(pkg_dir).cloned().unwrap_or_default();
+            let pkg_tmp = ev
+                .tmpdirs
+                .first()
+                .filter(|t| {
+                    ev.tmpdirs.len() == 1
+                        && t.is_absolute()
+                        && normalise(t).starts_with(tmp_p.as_path())
+                })
+                .cloned()
+                .unwrap_or_else(|| tmp_p.clone());
+            let mut o = self.observed(rel, analysis, ev, run, &pkg_tmp, &go);
+            o.taints.extend(collected.global_taints.iter().cloned());
+            if let Err(e) = &hooks {
+                o.taints.push(format!(
+                    "go: vci's standard library hooks could not be installed for this Go version ({e}); symlink targets, os.Environ and the local time zone would not be observed"
+                ));
+            }
+            observed_files.push(o);
+        }
+
+        Ok(RunOutput {
+            exit_code: out.status.code(),
+            files: observed_files,
         })
     }
 
@@ -1586,6 +1746,89 @@ mod tests {
         );
         assert_eq!(arch_level_var("amd64"), Some("GOAMD64"));
         assert_eq!(arch_level_var("arm64"), Some("GOARM64"));
+        assert!(goflags_sets_p("-p=2"));
+        assert!(goflags_sets_p("--p=4 -tags=foo"));
+        assert!(goflags_sets_p("-tags=foo -p 2"));
+        assert!(!goflags_sets_p("-tags=foo -parallel=2"));
+    }
+
+    #[test]
+    fn read_testlog_dir_routes_and_fails_closed() {
+        let t = tempfile::tempdir().unwrap();
+        let root = utf8_tmp(&t).unwrap();
+        let tmp_root = root.join("tmp");
+        let pkg_a = root.join("proj/a");
+        let pkg_b = root.join("proj/b");
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        std::fs::create_dir_all(&pkg_a).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+        let expected: BTreeSet<Utf8PathBuf> = [pkg_a.clone(), pkg_b.clone()].into_iter().collect();
+
+        // Clean two-package directory.
+        let clean = root.join("logs-clean");
+        std::fs::create_dir_all(&clean).unwrap();
+        std::fs::write(
+            clean.join("101.log"),
+            format!(
+                "pkgdir \"{pkg_a}\"\ntmpdir \"{tmp_root}/p-101\"\nstart \"go1.26.2 linux/amd64\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            clean.join("102.log"),
+            format!(
+                "pkgdir \"{pkg_b}\"\ntmpdir \"{tmp_root}/p-102\"\nstart \"go1.26.2 linux/amd64\"\n"
+            ),
+        )
+        .unwrap();
+        let c = read_testlog_dir(&clean, &expected, &tmp_root).unwrap();
+        assert!(c.global_taints.is_empty(), "{:?}", c.global_taints);
+        assert_eq!(c.by_dir.len(), 2);
+        assert!(c.by_dir[&pkg_a].taints.is_empty());
+        assert!(c.by_dir[&pkg_b].taints.is_empty());
+
+        // Duplicate pkgdir -> package tainted.
+        std::fs::write(
+            clean.join("103.log"),
+            format!("pkgdir \"{pkg_a}\"\nstart \"go1.26.2 linux/amd64\"\n"),
+        )
+        .unwrap();
+        let dup = read_testlog_dir(&clean, &expected, &tmp_root).unwrap();
+        assert!(dup.global_taints.is_empty());
+        assert!(
+            dup.by_dir[&pkg_a]
+                .taints
+                .iter()
+                .any(|s| s.contains("vci:duplicate-testlog"))
+        );
+
+        // Corrupt cases: missing pkgdir, non-UTF-8, unexpected pkgdir, non-file, bogus tmpdir.
+        let bad = root.join("logs-bad");
+        std::fs::create_dir_all(bad.join("subdir")).unwrap();
+        std::fs::write(bad.join("01-nopkg.log"), "start \"go1.26.2 linux/amd64\"\n").unwrap();
+        std::fs::write(bad.join("02-bin.log"), [0xff, 0xfe, 0xfd]).unwrap();
+        std::fs::write(
+            bad.join("03-foreign.log"),
+            "pkgdir \"/elsewhere\"\nstart \"go1.26.2 linux/amd64\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bad.join("04-badtmp.log"),
+            format!("pkgdir \"{pkg_a}\"\ntmpdir \"/etc\"\nstart \"go1.26.2 linux/amd64\"\n"),
+        )
+        .unwrap();
+        let b = read_testlog_dir(&bad, &expected, &tmp_root).unwrap();
+        let gt = b.global_taints.join("\n");
+        assert!(gt.contains("missing pkgdir header"), "{gt}");
+        assert!(gt.contains("cannot read 02-bin.log"), "{gt}");
+        assert!(gt.contains("vci:unexpected-testlog"), "{gt}");
+        assert!(gt.contains("unexpected non-file entry subdir"), "{gt}");
+        assert!(
+            b.by_dir[&pkg_a]
+                .taints
+                .iter()
+                .any(|s| s.contains("outside run temp dir"))
+        );
     }
 
     /// No built-in ignore name is also built-in hash (built-in hash would

@@ -10,6 +10,12 @@
 // initialised, which is before package os and therefore before any package
 // that can reach the file system through os. It writes one line per event to
 // $VCI_GO_TESTLOG, unbuffered, so nothing is lost when the process exits.
+// When $VCI_GO_TESTLOG ends with '/' (directory mode, used by multi-package
+// `go test`), each test binary creates a unique `<pid>.log` file inside that
+// directory, updates VCI_GO_TESTLOG to that file path (so any re-executed
+// child appends only to this package's log), creates a private subdirectory
+// under $TMPDIR and updates TMPDIR to it, and writes `pkgdir`, `tmpdir`, and
+// `start` header lines.
 //
 // The same overlay patches a few functions of packages os and time to call
 // the VCI* functions below (see golang/hooks.rs): os.Readlink and
@@ -18,9 +24,9 @@
 // (a taint), File.Chdir (the working directory changed) and time's
 // initLocal (the local time zone is used).
 //
-// Line format: `<op> <Go-quoted string>`, op one of start, getenv, open,
-// stat, chdir, exec, link, taint. Relative paths are made absolute with the
-// working directory at the time of the call.
+// Line format: `<op> <Go-quoted string>`, op one of pkgdir, tmpdir, start,
+// getenv, open, stat, chdir, exec, link, taint. Relative paths are made
+// absolute with the working directory at the time of the call.
 
 package testlog
 
@@ -224,14 +230,82 @@ func VCILocalZone() {
 	}
 }
 
+func openUniqueLog(dir string, pid int) (int, string, error) {
+	base := dir + strconv.Itoa(pid)
+	for seq := 0; seq < 10000; seq++ {
+		p := base + ".log"
+		if seq > 0 {
+			p = base + "-" + strconv.Itoa(seq) + ".log"
+		}
+		fd, err := syscall.Open(p, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC, 0o600)
+		if err == nil {
+			return fd, p, nil
+		}
+		if err != syscall.EEXIST {
+			return -1, "", err
+		}
+	}
+	return -1, "", syscall.EEXIST
+}
+
+func makePrivateTmp(root string, pid int) (string, error) {
+	for len(root) > 1 && root[len(root)-1] == '/' {
+		root = root[:len(root)-1]
+	}
+	base := root + "/p-" + strconv.Itoa(pid)
+	for seq := 0; seq < 10000; seq++ {
+		p := base
+		if seq > 0 {
+			p = base + "-" + strconv.Itoa(seq)
+		}
+		err := syscall.Mkdir(p, 0o700)
+		if err == nil {
+			return p, nil
+		}
+		if err != syscall.EEXIST {
+			return "", err
+		}
+	}
+	return "", syscall.EEXIST
+}
+
 func init() {
 	path, ok := syscall.Getenv("VCI_GO_TESTLOG")
 	if !ok || path == "" {
 		return
 	}
-	fd, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_APPEND|syscall.O_CLOEXEC, 0o600)
-	if err != nil {
-		panic("vci: cannot open VCI_GO_TESTLOG: " + err.Error())
+	var fd int
+	var err error
+	var pkgDir string
+	var privTmp string
+	if path[len(path)-1] == '/' {
+		pkgDir, err = syscall.Getwd()
+		if err != nil {
+			panic("vci: getwd failed: " + err.Error())
+		}
+		pid := syscall.Getpid()
+		var filePath string
+		fd, filePath, err = openUniqueLog(path, pid)
+		if err != nil {
+			panic("vci: cannot open VCI_GO_TESTLOG: " + err.Error())
+		}
+		if err := syscall.Setenv("VCI_GO_TESTLOG", filePath); err != nil {
+			panic("vci: cannot update VCI_GO_TESTLOG: " + err.Error())
+		}
+		if tmp, ok := syscall.Getenv("TMPDIR"); ok && tmp != "" {
+			privTmp, err = makePrivateTmp(tmp, pid)
+			if err != nil {
+				panic("vci: cannot create private TMPDIR: " + err.Error())
+			}
+			if err := syscall.Setenv("TMPDIR", privTmp); err != nil {
+				panic("vci: cannot update TMPDIR: " + err.Error())
+			}
+		}
+	} else {
+		fd, err = syscall.Open(path, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_APPEND|syscall.O_CLOEXEC, 0o600)
+		if err != nil {
+			panic("vci: cannot open VCI_GO_TESTLOG: " + err.Error())
+		}
 	}
 	l := &vciLogger{fd: fd}
 	var impl Interface = l
@@ -239,5 +313,11 @@ func init() {
 		panic("vci: a test logger is already installed")
 	}
 	vci = l
+	if pkgDir != "" {
+		l.write("pkgdir", pkgDir)
+	}
+	if privTmp != "" {
+		l.write("tmpdir", privTmp)
+	}
 	l.write("start", runtime.Version()+" "+runtime.GOOS+"/"+runtime.GOARCH)
 }
