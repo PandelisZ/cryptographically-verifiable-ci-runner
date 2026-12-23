@@ -3426,6 +3426,223 @@ class CollectorTest < Minitest::Test
     end
   end
 
+  def test_collapsed_load_path_probes_on_real_and_symlink_dirs
+    put("spec/models/existing.rb", "EXISTING = 1\n")
+    put("vendor/.keep", "")
+    put("target/active_record/base.rb", "AR_BASE = 1\n")
+    put("target/active_record/relation.rb", "AR_REL = 1\n")
+    put("target/active_record/associations/has_many.rb", "AR_HM = 1\n")
+    put("target/models/from_target.rb", "FROM_TARGET = 1\n")
+    put("target/top_only.rb", "TOP_ONLY = 1\n")
+    60.times { |i| put("target/deep_pkg/m#{i}.rb", "DM_#{i} = #{i}\n") }
+    put("elsewhere/.keep", "")
+    File.symlink(File.join(@repo, "elsewhere"), File.join(@repo, "linked"))
+    assert system("git", "init", "-q", @repo)
+
+    recs = collect(<<~RUBY, id: "spec/models/a_spec.rb")
+      $LOAD_PATH.unshift(File.expand_path("target"))
+      $LOAD_PATH.unshift(File.expand_path("linked"))
+      $LOAD_PATH.unshift(File.expand_path("vendor"))
+      $LOAD_PATH.unshift(File.expand_path("spec"))
+      require "active_record/base"
+      require "active_record/relation"
+      require "active_record/associations/has_many"
+      require "models/from_target"
+      require "top_only"
+      60.times { |i| require "deep_pkg/m\#{i}" }
+    RUBY
+    assert_empty taints(recs)
+    probes = paths(recs, "probe")
+    readdirs = paths(recs, "readdir")
+
+    # Under spec/ (holds test file, so not folded to readdir): missing first
+    # segments collapse to a single probe per missing subdir.
+    assert_includes probes, "spec/active_record"
+    refute_includes probes, "spec/active_record/base.rb"
+    refute_includes probes, "spec/active_record/relation.rb"
+    refute_includes probes, "spec/active_record/associations/has_many.rb"
+    assert_includes probes, "spec/deep_pkg"
+    refute_includes probes, "spec/deep_pkg/m0.rb"
+    # Existing subdir spec/models/ must NOT collapse; top-level feature stays exact.
+    assert_includes probes, "spec/models/from_target.rb"
+    assert_includes probes, "spec/top_only.rb"
+    # Symlinked $LOAD_PATH entry must NEVER collapse.
+    assert_includes probes, "linked/active_record/base.rb"
+    refute_includes probes, "linked/active_record"
+    # vendor/ had 60+ raw features collapsed into ~2 unique subdir probes;
+    # weighted fold_probes must still fold vendor/ into a single readdir.
+    assert_includes readdirs, "vendor"
+    refute_includes probes, "vendor/deep_pkg"
+  end
+
+  def test_collapsed_load_path_probes_expand_when_directory_created_mid_run
+    put("spec/.keep", "")
+    put("target/shadow_pkg/one.rb", "SHADOW_ONE = 1\n")
+    put("target/shadow_pkg/two.rb", "SHADOW_TWO = 2\n")
+    recs = collect(<<~RUBY, id: "spec/example_spec.rb")
+      $LOAD_PATH.unshift(File.expand_path("target"))
+      $LOAD_PATH.unshift(File.expand_path("spec"))
+      require "shadow_pkg/one"
+      require "shadow_pkg/two"
+      Dir.mkdir(File.expand_path("spec/shadow_pkg"))
+      File.write(File.expand_path("spec/shadow_pkg/tmp.txt"), "x")
+      File.delete(File.expand_path("spec/shadow_pkg/tmp.txt"))
+      Dir.rmdir(File.expand_path("spec/shadow_pkg"))
+    RUBY
+    assert_empty taints(recs)
+    probes = paths(recs, "probe")
+    refute_includes probes, "spec/shadow_pkg"
+    assert_includes probes, "spec/shadow_pkg/one.rb"
+    assert_includes probes, "spec/shadow_pkg/two.rb"
+  end
+
+  def test_vendor_bundle_in_repo_fast_path_preserves_gem_verify_strays_and_local_path_gems
+    vroot = File.join(@repo, "vendor/bundle/ruby/3.4.0")
+    FileUtils.mkdir_p(File.join(vroot, "cache"))
+    FileUtils.mkdir_p(File.join(vroot, "gems/vbfake-1.0/lib"))
+    FileUtils.mkdir_p(File.join(vroot, "specifications"))
+    FileUtils.mkdir_p(File.join(vroot, "gems/strayfake-1.0/lib"))
+    File.write(File.join(vroot, "gems/strayfake-1.0/lib/strayfake.rb"), "STRAY = 1\n")
+    File.write(File.join(vroot, "gems/strayfake-1.0/data.txt"), "stray\n")
+
+    # Build a real .gem archive for vbfake-1.0 so GemVerify checks its SHA-256.
+    src = File.join(@tmp, "vbfake_src")
+    FileUtils.mkdir_p(File.join(src, "lib"))
+    File.write(File.join(src, "lib/vbfake.rb"), "VBFAKE = 1\n")
+    File.write(File.join(src, "vbfake.gemspec"), <<~SPEC)
+      Gem::Specification.new do |s|
+        s.name = "vbfake"
+        s.version = "1.0"
+        s.summary = "test"
+        s.authors = ["test"]
+        s.files = ["lib/vbfake.rb"]
+        s.require_paths = ["lib"]
+      end
+    SPEC
+    assert system(RbConfig.ruby, "-S", "gem", "build", "vbfake.gemspec", chdir: src, out: File::NULL, err: File::NULL)
+    gem_file = File.join(src, "vbfake-1.0.gem")
+    FileUtils.cp(gem_file, File.join(vroot, "cache/vbfake-1.0.gem"))
+    File.write(File.join(vroot, "gems/vbfake-1.0/lib/vbfake.rb"), "VBFAKE = 1\n")
+    File.write(File.join(vroot, "specifications/vbfake-1.0.gemspec"), <<~SPEC)
+      # -*- encoding: utf-8 -*-
+      # stub: vbfake 1.0 ruby lib
+      Gem::Specification.new do |s|
+        s.name = "vbfake"
+        s.version = "1.0"
+        s.summary = "test"
+        s.authors = ["test"]
+        s.require_paths = ["lib"]
+      end
+    SPEC
+
+    put("app/helper.rb", "APP_HELPER = 1\n")
+    put("local_gems/my_local/lib/my_local.rb", "MY_LOCAL = 1\n")
+
+    gem_path = ([vroot] + Gem.path).join(File::PATH_SEPARATOR)
+
+    # 1. Clean vendor/bundle gem + normal app file + local path gem in repo.
+    clean = collect(<<~RUBY, env: { "GEM_PATH" => gem_path })
+      require "vbfake"
+      require_relative "app/helper"
+      # Register a path-sourced spec inside the repository (like Bundler path: gem).
+      module FakePathSource
+        class Path
+          attr_reader :expanded_original_path
+          def initialize(p) = @expanded_original_path = p
+        end
+      end
+      local_spec = Gem::Specification.new do |s|
+        s.name = "my_local"
+        s.version = "0.1.0"
+        s.full_gem_path = File.expand_path("local_gems/my_local")
+        s.require_paths = ["lib"]
+      end
+      local_spec.define_singleton_method(:source) { FakePathSource::Path.new(File.expand_path("local_gems/my_local")) }
+      Gem.loaded_specs["my_local"] = local_spec
+      require_relative "local_gems/my_local/lib/my_local"
+      raise "bad" unless VBFAKE == 1 && APP_HELPER == 1 && MY_LOCAL == 1
+    RUBY
+    assert_empty taints(clean)
+    exts = clean.select { |r| r["kind"] == "external" }.map { |r| [r["name"], r["version"]] }
+    assert_includes exts, ["vbfake", "1.0"]
+    refute_includes exts.map(&:first), "my_local"
+    mods = paths(clean, "module")
+    assert_includes mods, "app/helper.rb"
+    assert_includes mods, "local_gems/my_local/lib/my_local.rb"
+    refute(mods.any? { |p| p.start_with?("vendor/bundle/") }, mods.inspect)
+
+    # 2. Stray gem load + stray file read + directory check under vendor/bundle MUST taint.
+    stray = collect(<<~RUBY, env: { "GEM_PATH" => gem_path })
+      require File.expand_path("vendor/bundle/ruby/3.4.0/gems/strayfake-1.0/lib/strayfake.rb")
+      File.read(File.expand_path("vendor/bundle/ruby/3.4.0/gems/strayfake-1.0/data.txt"))
+      File.directory?(File.expand_path("vendor/bundle/ruby/3.4.0"))
+    RUBY
+    t = taints(stray).join("\n")
+    assert_includes t, "ruby:gem-outside-bundle:"
+    assert_includes t, "ruby:read-outside-bundle:read"
+    assert_includes t, "ruby:read-outside-bundle:stat"
+
+    # 3. Hot-patching an installed gem file inside vendor/bundle MUST still taint.
+    File.write(File.join(vroot, "gems/vbfake-1.0/lib/vbfake.rb"), "VBFAKE = 999\n")
+    patched = collect(<<~RUBY, env: { "GEM_PATH" => gem_path })
+      require "vbfake"
+      raise "bad" unless VBFAKE == 999
+    RUBY
+    assert(taints(patched).any? { |x| x.include?("ruby:gem-modified:vbfake-1.0:lib/vbfake.rb") },
+           taints(patched).inspect)
+  end
+
+  def test_scoped_alias_guard_only_on_hooked_targets
+    recs = collect(<<~RUBY)
+      class UnhookedSample
+        def greet = "hi"
+        alias_method :hello, :greet
+      end
+      raise "bad" unless UnhookedSample.new.hello == "hi"
+      raise "guard leaked" if UnhookedSample.singleton_class.ancestors.include?(VciCollector::AliasGuard)
+      raise "guard missing" unless ENV.singleton_class.singleton_class.ancestors.include?(VciCollector::AliasGuard)
+      # Alias + redefine + restore on a hooked target must not recurse.
+      ENV.singleton_class.alias_method(:__vci_test_orig_bracket, :[])
+      ENV.define_singleton_method(:[]) { |k| k == "VCI_AG_TEST" ? "stubbed" : __vci_test_orig_bracket(k) }
+      begin
+        raise "stub" unless ENV["VCI_AG_TEST"] == "stubbed"
+        ENV["VCI_AG_REAL"]
+      ensure
+        ENV.singleton_class.alias_method(:[], :__vci_test_orig_bracket)
+        ENV.singleton_class.remove_method(:__vci_test_orig_bracket)
+      end
+      ENV["VCI_AG_AFTER"]
+    RUBY
+    assert_empty taints(recs)
+    envs = recs.select { |r| r["kind"] == "env" }.map { |r| r["key"] }
+    assert_includes envs, "VCI_AG_REAL"
+    assert_includes envs, "VCI_AG_AFTER"
+  end
+
+  def test_fast_exit_preserves_exit_status_at_exit_hooks_and_unhandled_exceptions
+    put("script_exit.rb", <<~RUBY)
+      at_exit { $stdout.write("USER_AT_EXIT_FLUSHED\\n") }
+      exit 3
+    RUBY
+    FileUtils.rm_rf(Dir[File.join(@out, "*")])
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => @out,
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo, "VCI_TEST_ID" => "script_exit.rb",
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    out, _err, st = Open3.capture3(env, RbConfig.ruby, "script_exit.rb", chdir: @repo)
+    assert_equal 3, st.exitstatus
+    assert_includes out, "USER_AT_EXIT_FLUSHED"
+    recs = File.readlines(Dir[File.join(@out, "*.jsonl")].first).map { |l| JSON.parse(l) }
+    assert_equal 3, recs.find { |r| r["kind"] == "result" }["exitStatus"]
+
+    put("script_boom.rb", "raise 'VCI_UNHANDLED_BOOM'\n")
+    FileUtils.rm_rf(Dir[File.join(@out, "*")])
+    _out2, err2, st2 = Open3.capture3(env.merge("VCI_TEST_ID" => "script_boom.rb"), RbConfig.ruby, "script_boom.rb", chdir: @repo)
+    refute st2.success?
+    assert_includes err2, "VCI_UNHANDLED_BOOM"
+  end
+
   # A batch file's output lines as vci reads them (rails.rs, read_batch):
   # when they name the lines the files of their boot share, those lines
   # (their content as named, but those dropped), then the file's own.
