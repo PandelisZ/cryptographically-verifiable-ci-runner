@@ -324,6 +324,11 @@ const FETCH_BLOB_PARALLEL_MIN: usize = 4000;
 /// a round trip of its own, and a failure of that fetch is not the
 /// envelopes'.
 const PREFETCH_MANIFESTS_AND_OBJECTS_MAX: usize = 256;
+/// Maximum number of `beside` blobs coalesced into the primary blob fetch
+/// ([`AttestStore::fetch_blobs_beside`]) instead of spawning a second
+/// concurrent `git fetch`. On failure, `fetch_blobs_beside` falls back to
+/// fetching `oids` alone so a failure of `beside` is never `oids`'s.
+const BESIDE_COALESCE_MAX: usize = 512;
 
 /// Packs in the object database from which a batched fetch merges them
 /// (gix, which git-meta reads it with, has 32 pack slots at least).
@@ -5620,6 +5625,40 @@ impl<'a> AttestStore<'a> {
         Some(out)
     }
 
+    /// Try to fetch `oids` in one protocol v2 session (`fetch_v2::try_fetch_blobs`).
+    /// Returns `true` when the fast path fetched and indexed the pack(s), or
+    /// `false` when the caller should fall back to `git fetch`.
+    fn try_fetch_blobs_v2(&self, remote: &str, oids: &[&String]) -> bool {
+        if oids.is_empty() {
+            return true;
+        }
+        let Ok(Some(remote_url)) = self.remote_url(remote) else {
+            return false;
+        };
+        let oid_strs: Vec<&str> = oids.iter().map(|o| o.as_str()).collect();
+        let mut ensure_promisor = || self.ensure_no_lazy_fetch_remote();
+        let mut index_pack = |pack: &[u8], promisor: bool| -> Result<(), GitError> {
+            let mut cmd = self
+                .repo
+                .git()
+                .args(["index-pack", "--stdin", "--fix-thin"]);
+            if promisor {
+                cmd = cmd.arg("--promisor");
+            }
+            cmd.run_with_stdin(pack)?;
+            Ok(())
+        };
+        crate::fetch_v2::try_fetch_blobs(
+            self.repo.root(),
+            remote,
+            &remote_url,
+            &oid_strs,
+            &mut ensure_promisor,
+            &mut index_pack,
+        )
+        .is_some()
+    }
+
     /// Download the blobs `oids` from `remote` as a blobless clone fetches a
     /// value it reads (`git fetch --filter=blob:none --stdin`, in batches).
     fn fetch_blobs(&self, remote: &str, oids: &[&String]) -> Result<(), GitError> {
@@ -5631,16 +5670,14 @@ impl<'a> AttestStore<'a> {
     }
 
     /// [`AttestStore::fetch_blobs`] of `oids` and, at the same time, of
-    /// `beside` (2.10.1): one round trip for both, the second in a `git
-    /// fetch` of its own, tried once, whose failure (an object the remote no
-    /// longer serves fails a whole `git fetch`) is never the first's, and
-    /// which never holds the first up by more than a grace: once the first
-    /// ended, the second is given as long again as the first took (at least
-    /// [`BESIDE_GRACE_MIN`]), then stopped (its process group killed), and
-    /// what it did not bring is fetched by whoever reads it, as after a
-    /// failure (a guessed object that is slow to come, or large, costs the
-    /// candidates' round trip no more than that). Nothing is fetched without
-    /// `oids`. Returns the first's outcome, then the second's.
+    /// `beside` (2.10.1): one round trip for both. For small `beside` sets
+    /// (up to [`BESIDE_COALESCE_MAX`] and fitting inside one [`FETCH_BLOB_BATCH`]),
+    /// `oids` and `beside` are deduplicated into one combined fetch first, and
+    /// any failure falls back to fetching `oids` alone so a failure of `beside`
+    /// is never `oids`'s. Larger `beside` sets run in a separate grace-bounded
+    /// `git fetch` (`BESIDE_GRACE_MIN`) so a massive guessed set cannot stall
+    /// `oids`. Nothing is fetched without `oids`. Returns the first's outcome,
+    /// then the second's.
     fn fetch_blobs_beside(
         &self,
         remote: &str,
@@ -5654,6 +5691,35 @@ impl<'a> AttestStore<'a> {
             return (self.fetch_blobs(remote, oids), Ok(()));
         }
         VALUE_ROUND_TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        if beside.len() <= BESIDE_COALESCE_MAX && oids.len() + beside.len() <= FETCH_BLOB_BATCH {
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
+            let mut combined: Vec<&String> = Vec::with_capacity(oids.len() + beside.len());
+            for o in oids.iter().chain(beside.iter()) {
+                if seen.insert(o.as_str()) {
+                    combined.push(*o);
+                }
+            }
+            let combined_res = if self.try_fetch_blobs_v2(remote, &combined) {
+                Ok(())
+            } else {
+                self.fetch_objects_retrying(remote, &combined, false)
+            };
+            match combined_res {
+                Ok(()) => {
+                    self.consolidate_packs();
+                    return (Ok(()), Ok(()));
+                }
+                Err(side_err) => {
+                    // A failure of `beside` (e.g. a guessed object no longer
+                    // served by the remote) must never fail `oids`.
+                    let main = self.fetch_blobs_unpacked(remote, oids, true);
+                    self.consolidate_packs();
+                    return (main, Err(side_err));
+                }
+            }
+        }
+
         // The promisor remote is configured before either process starts.
         if let Err(e) = self.ensure_no_lazy_fetch_remote() {
             let again = GitError::Meta(e.to_string());
@@ -5735,6 +5801,9 @@ impl<'a> AttestStore<'a> {
         oids: &[&String],
         retry: bool,
     ) -> Result<(), GitError> {
+        if self.try_fetch_blobs_v2(remote, oids) {
+            return Ok(());
+        }
         // Several `git fetch` processes at once (since 2.1.11): the server
         // packs each want list on its own, so a plan's 8,000 values come in
         // a quarter of the time with four connections. VCI_FETCH_JOBS sets

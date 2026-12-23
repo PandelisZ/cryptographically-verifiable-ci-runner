@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use camino::Utf8Path;
+use vci_core::ObjectKind;
 use vci_git::{AttestStore, Repo};
 
 const SIGNER: &str = "0123456789abcdef";
@@ -288,4 +289,221 @@ fn cold_partial_fetch_single_commit_and_missing_ref_and_tree_filter_refused() {
         git(&c_full, &["rev-list", "--count", "refs/meta/remotes/main"]),
         "2"
     );
+}
+
+fn pack_count(dir: &Path) -> usize {
+    let pack_dir = dir.join(".git/objects/pack");
+    std::fs::read_dir(&pack_dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".pack"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn hydrate_units_with_objects_deduplicates_beside_fetch_into_single_pack() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    let fresh = tmp.path().join("fresh");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&seed).unwrap();
+    seed_code_repo(&bare, &seed);
+
+    let seed_repo = open_repo(&seed);
+    let seed_store = AttestStore::new(&seed_repo);
+
+    // Seed envelopes + a manifest + format-3 objects so `hydrate_units_with_objects`
+    // has both chosen unit envelopes (`oids`) and `beside` manifests/objects.
+    let manifest_bytes = br#"{"files":["a.txt"]}"#;
+    let manifest_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    seed_store
+        .put_manifest(manifest_hash, manifest_bytes)
+        .unwrap();
+    let obj_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    seed_store
+        .put_objects(&[(
+            ObjectKind::State,
+            obj_hash.to_owned(),
+            "state-payload".to_owned(),
+        )])
+        .unwrap();
+    let env_payload = format!(r#"{{"v":1,"manifest":"{manifest_hash}"}}"#);
+    seed_store
+        .put("tests/a.test.ts", SIGNER, KEY1, env_payload.as_bytes())
+        .unwrap();
+    seed_store
+        .put("tests/b.test.ts", SIGNER, KEY1, br#"{"v":1,"other":true}"#)
+        .unwrap();
+    seed_store.push(Some("origin")).unwrap();
+
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            "--filter=blob:none",
+            bare.to_str().unwrap(),
+            fresh.to_str().unwrap(),
+        ],
+    );
+    let fresh_repo = open_repo(&fresh);
+    let fresh_store = AttestStore::new(&fresh_repo);
+    assert!(fresh_store.fetch(Some("origin")).unwrap().found);
+
+    let packs_before = pack_count(&fresh);
+    let objects: std::collections::BTreeSet<&str> = [obj_hash].into_iter().collect();
+    let hyd = fresh_store
+        .hydrate_units_with_objects(
+            ["tests/a.test.ts"],
+            |cands| (0..cands.len()).collect(),
+            &objects,
+        )
+        .unwrap();
+    let packs_after = pack_count(&fresh);
+
+    assert_eq!(hyd.error, None);
+    assert_eq!(hyd.fetched, 1);
+    assert_eq!(hyd.unresolved, 0);
+    // Coalescing `oids` + `beside` into one protocol v2 fetch produces exactly
+    // one new pack instead of two separate `git fetch` packs.
+    assert_eq!(
+        packs_after - packs_before,
+        1,
+        "expected 1 coalesced pack (before={packs_before}, after={packs_after})"
+    );
+
+    // Both the envelope and the beside manifest + object are now readable locally.
+    let reader = fresh_store.reader().unwrap();
+    let cands = reader.candidates("tests/a.test.ts").unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].bytes, env_payload.as_bytes());
+    assert_eq!(
+        reader.manifest(manifest_hash).unwrap().map(|m| m.bytes),
+        Some(manifest_bytes.to_vec())
+    );
+    assert_eq!(
+        reader
+            .object(ObjectKind::State, obj_hash)
+            .unwrap()
+            .expect("object present")
+            .unwrap(),
+        b"state-payload"
+    );
+
+    // Re-running hydration when blobs are already present adds 0 packs.
+    let hyd2 = fresh_store
+        .hydrate_units_with_objects(
+            ["tests/a.test.ts"],
+            |cands| (0..cands.len()).collect(),
+            &objects,
+        )
+        .unwrap();
+    assert_eq!(hyd2.fetched, 0);
+    assert_eq!(pack_count(&fresh), packs_after);
+}
+
+#[test]
+fn hydrate_units_with_objects_isolates_beside_failure_from_primary_oids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    let fresh = tmp.path().join("fresh");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&seed).unwrap();
+    seed_code_repo(&bare, &seed);
+
+    let seed_repo = open_repo(&seed);
+    let seed_store = AttestStore::new(&seed_repo);
+    let obj_hash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    seed_store
+        .put_objects(&[(
+            ObjectKind::State,
+            obj_hash.to_owned(),
+            "will-vanish".to_owned(),
+        )])
+        .unwrap();
+    seed_store
+        .put("tests/a.test.ts", SIGNER, KEY1, br#"{"v":1,"a":42}"#)
+        .unwrap();
+    seed_store.push(Some("origin")).unwrap();
+
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            "--filter=blob:none",
+            bare.to_str().unwrap(),
+            fresh.to_str().unwrap(),
+        ],
+    );
+    let fresh_repo = open_repo(&fresh);
+    let fresh_store = AttestStore::new(&fresh_repo);
+    assert!(fresh_store.fetch(Some("origin")).unwrap().found);
+
+    // Remove the beside object's loose blob from the bare remote (repack-free
+    // deletion) so a combined fetch requesting `[envelope, beside_obj]` fails
+    // on the remote, forcing fallback to fetching `[envelope]` alone.
+    let tip = git(&bare, &["rev-parse", "refs/meta/main"]);
+    let listing = git(&bare, &["ls-tree", "-r", &tip]);
+    let obj_blob_oid = listing
+        .lines()
+        .find(|l| l.contains(obj_hash) && l.ends_with("/__value"))
+        .expect("object blob in bare tree")
+        .split_whitespace()
+        .nth(2)
+        .unwrap()
+        .to_owned();
+    // Unpack any packs in bare so we can surgically remove just the beside blob.
+    let pack_dir = bare.join("objects/pack");
+    if pack_dir.exists() {
+        for entry in std::fs::read_dir(&pack_dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("pack") {
+                let bytes = std::fs::read(&p).unwrap();
+                let mut child = Command::new("git")
+                    .current_dir(&bare)
+                    .arg("unpack-objects")
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                std::io::Write::write_all(&mut child.stdin.take().unwrap(), &bytes).unwrap();
+                assert!(child.wait().unwrap().success());
+                std::fs::remove_file(&p).unwrap();
+                let idx = p.with_extension("idx");
+                if idx.exists() {
+                    std::fs::remove_file(idx).unwrap();
+                }
+            }
+        }
+    }
+    let loose_obj = bare
+        .join("objects")
+        .join(&obj_blob_oid[..2])
+        .join(&obj_blob_oid[2..]);
+    std::fs::remove_file(&loose_obj).expect("remove beside blob from bare remote");
+
+    // Primary unit hydration MUST still succeed even though the beside object failed.
+    let objects: std::collections::BTreeSet<&str> = [obj_hash].into_iter().collect();
+    let hyd = fresh_store
+        .hydrate_units_with_objects(
+            ["tests/a.test.ts"],
+            |cands| (0..cands.len()).collect(),
+            &objects,
+        )
+        .unwrap();
+    assert_eq!(hyd.error, None, "beside failure must not fail primary oids");
+    assert_eq!(hyd.fetched, 1);
+    assert_eq!(hyd.unresolved, 0);
+
+    let reader = fresh_store.reader().unwrap();
+    let cands = reader.candidates("tests/a.test.ts").unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].bytes, br#"{"v":1,"a":42}"#);
 }
