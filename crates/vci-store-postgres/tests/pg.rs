@@ -11,11 +11,12 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use common::{cx, cx_for, pg, selection};
+use vci_core::ObjectKind;
 use vci_store::conformance::scenarios::Run3;
 use vci_store::select::{Secret, Source, Sourced};
 use vci_store::{
-    AttestationStore, Columns, KeyHint, ManifestRef, NewAttestation, OBJECT_GRACE, Prefetch,
-    StoreError, StoreStatus, StoredEnvelope, ValueState, key,
+    AttestationStore, Columns, KeyHint, ManifestRef, NewAttestation, NewObject, OBJECT_GRACE,
+    Prefetch, StoreError, StoreStatus, StoredEnvelope, ValueState, key,
 };
 use vci_store_postgres::{Finish, PgStore};
 
@@ -2165,4 +2166,262 @@ fn columns_follow_the_last_put_in_and_outside_batches() {
     let got = s.columns(&[&l[0]]).unwrap()[0].clone();
     assert_eq!((got.format, got.duration_ms), (None, None));
     assert_eq!(got.commit, cols2.commit);
+}
+
+/// Build a valid format-3 `State` object payload of at least `min_bytes`
+/// bytes, keyed by `tag`.
+fn sized_state_object(tag: u32, min_bytes: usize) -> (String, Vec<u8>) {
+    let mut bytes = Vec::with_capacity(min_bytes.max(32));
+    bytes.extend_from_slice(&[b'v', b'o', ObjectKind::State as u8, 1]);
+    bytes.extend_from_slice(&tag.to_le_bytes());
+    let fill = (tag as u8).wrapping_mul(37).wrapping_add(13);
+    if bytes.len() < min_bytes {
+        bytes.resize(min_bytes, fill);
+    }
+    let id = vci_core::objects::hex32(&vci_core::object_id(&bytes));
+    (id, bytes)
+}
+
+/// Test 23: REAPI `FindMissingBlobs` + `put_at` touch on `vci-store-postgres`:
+/// - `touch_existing_objects` validates ids, avoids creating tables on an
+///   absent schema, returns existing ids, refreshes `put_at`, and keeps `seq`.
+/// - Standalone and in-batch `put_objects` (>= 4 KiB) skip re-transmitting
+///   payload bytes for existing objects while refreshing `put_at` so `prune`
+///   (`remove_objects`) does not evict active objects.
+/// - Mixed batches transmit only missing payloads.
+/// - Small batches (< 4 KiB) and cold/fresh schemas skip the pre-flight touch.
+/// - Concurrent writers and pruners race safely without losing objects.
+#[test]
+fn find_missing_blobs_touches_existing_objects_and_skips_reupload() {
+    let Some(db) = pg() else { return };
+    let s = db.open();
+
+    // Absent schema: empty list costs 0 statements, invalid id refused before
+    // I/O, valid id returns empty without creating tables.
+    let n0 = s.statements();
+    assert!(s.touch_existing_objects(&[]).unwrap().is_empty());
+    assert_eq!(s.statements(), n0, "empty touch sends no statement");
+    assert!(matches!(
+        s.touch_existing_objects(&["not-a-valid-id"]),
+        Err(StoreError::Invalid { .. })
+    ));
+    assert_eq!(s.statements(), n0, "invalid id refused before I/O");
+    let (id_a, bytes_a) = sized_state_object(1, 16 * 1024);
+    let (id_b, bytes_b) = sized_state_object(2, 16 * 1024);
+    let (id_c, bytes_c) = sized_state_object(3, 16 * 1024);
+    assert!(
+        s.touch_existing_objects(&[id_a.as_str()])
+            .unwrap()
+            .is_empty(),
+        "absent schema answers empty"
+    );
+    assert!(
+        matches!(s.status().unwrap(), StoreStatus::Absent { .. }),
+        "touch_existing_objects does not create the schema"
+    );
+
+    // Cold/fresh schema with large objects (>= 4 KiB): creates schema and
+    // uploads directly without running a pre-flight touch statement.
+    assert_eq!(
+        s.put_objects(&[
+            NewObject::new(ObjectKind::State, &bytes_a),
+            NewObject::new(ObjectKind::State, &bytes_b),
+        ])
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        s.object_bytes_sent(),
+        (bytes_a.len() + bytes_b.len()) as u64,
+        "cold put transmitted both objects"
+    );
+    let seq_a_before = db.count(&format!(
+        "SELECT seq FROM {{schema}}.objects WHERE id = '{id_a}'"
+    ));
+
+    // Direct touch_existing_objects: refreshes put_at (so aged objects are not
+    // pruned), returns only existing ids, and leaves seq untouched.
+    db.sql(&format!(
+        "UPDATE {{schema}}.objects SET put_at = now() - interval '2 hours' \
+         WHERE id IN ('{id_a}', '{id_b}')"
+    ));
+    assert_eq!(s.orphan_objects().unwrap().len(), 2);
+    let touched = s
+        .touch_existing_objects(&[id_a.as_str(), id_c.as_str(), id_a.as_str()])
+        .unwrap();
+    assert_eq!(touched.len(), 1);
+    assert!(touched.contains(&id_a));
+    assert_eq!(
+        s.remove_objects(&[id_a.as_str()]).unwrap(),
+        0,
+        "touched object's put_at was refreshed"
+    );
+    let seq_a_after = db.count(&format!(
+        "SELECT seq FROM {{schema}}.objects WHERE id = '{id_a}'"
+    ));
+    assert_eq!(seq_a_after, seq_a_before, "touch does not bump object seq");
+
+    // Warm standalone put_objects (>= 4 KiB): 1 statement, 0 object bytes
+    // transmitted, returns 0, refreshes put_at.
+    db.sql(&format!(
+        "UPDATE {{schema}}.objects SET put_at = now() - interval '2 hours' \
+         WHERE id IN ('{id_a}', '{id_b}')"
+    ));
+    let n0 = s.statements();
+    let sent0 = s.object_bytes_sent();
+    assert_eq!(
+        s.put_objects(&[
+            NewObject::new(ObjectKind::State, &bytes_a),
+            NewObject::new(ObjectKind::State, &bytes_b),
+        ])
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        s.statements() - n0,
+        1,
+        "all-existing standalone put_objects costs 1 touch statement"
+    );
+    assert_eq!(
+        s.object_bytes_sent() - sent0,
+        0,
+        "all-existing standalone put_objects transmits 0 object payload bytes"
+    );
+    assert_eq!(
+        s.remove_objects(&[id_a.as_str(), id_b.as_str()]).unwrap(),
+        0,
+        "standalone re-put refreshed put_at on both objects"
+    );
+
+    // Mixed standalone put_objects (existing A + missing C): returns 1,
+    // transmits ONLY C's payload bytes, refreshes A's put_at.
+    db.sql(&format!(
+        "UPDATE {{schema}}.objects SET put_at = now() - interval '2 hours' WHERE id = '{id_a}'"
+    ));
+    let sent0 = s.object_bytes_sent();
+    assert_eq!(
+        s.put_objects(&[
+            NewObject::new(ObjectKind::State, &bytes_a),
+            NewObject::new(ObjectKind::State, &bytes_c),
+        ])
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        s.object_bytes_sent() - sent0,
+        bytes_c.len() as u64,
+        "mixed standalone put_objects transmits only the missing object's bytes"
+    );
+    assert_eq!(
+        s.remove_objects(&[id_a.as_str()]).unwrap(),
+        0,
+        "mixed put_objects refreshed put_at on the existing object"
+    );
+
+    // Warm in-batch put_objects (>= 4 KiB) + attestation: 0 object bytes
+    // transmitted, put_at refreshed atomically inside the batch transaction.
+    let run = Run3::build(&["src/t23/fmb.ts"]);
+    let (rec, cols) = run.record(UNIT_A, 1, 23);
+    db.sql(&format!(
+        "UPDATE {{schema}}.objects SET put_at = now() - interval '2 hours' \
+         WHERE id IN ('{id_a}', '{id_b}', '{id_c}')"
+    ));
+    let sent0 = s.object_bytes_sent();
+    let b = s.batch().unwrap();
+    s.put_objects(&[
+        NewObject::new(ObjectKind::State, &bytes_a),
+        NewObject::new(ObjectKind::State, &bytes_b),
+        NewObject::new(ObjectKind::State, &bytes_c),
+    ])
+    .unwrap();
+    s.put(&NewAttestation::for_test(UNIT_A, S1, &hex64(23), None, &rec).with_columns(&cols))
+        .unwrap();
+    b.finish().unwrap();
+    assert_eq!(
+        s.object_bytes_sent() - sent0,
+        0,
+        "warm in-batch put_objects transmits 0 object payload bytes"
+    );
+    assert_eq!(
+        s.remove_objects(&[id_a.as_str(), id_b.as_str(), id_c.as_str()])
+            .unwrap(),
+        0,
+        "in-batch touch refreshed put_at on all three objects"
+    );
+
+    // Mixed in-batch put_objects (existing A + missing D): transmits ONLY D's
+    // payload bytes.
+    let (id_d, bytes_d) = sized_state_object(4, 16 * 1024);
+    let sent0 = s.object_bytes_sent();
+    let b = s.batch().unwrap();
+    s.put_objects(&[
+        NewObject::new(ObjectKind::State, &bytes_a),
+        NewObject::new(ObjectKind::State, &bytes_d),
+    ])
+    .unwrap();
+    b.finish().unwrap();
+    assert_eq!(
+        s.object_bytes_sent() - sent0,
+        bytes_d.len() as u64,
+        "mixed in-batch put_objects transmits only the missing object's bytes"
+    );
+
+    // Sub-threshold batch (< 4 KiB): skips touch and runs direct upsert (1
+    // statement for standalone put_objects).
+    let (_id_tiny, bytes_tiny) = sized_state_object(5, 256);
+    let n0 = s.statements();
+    assert_eq!(
+        s.put_objects(&[NewObject::new(ObjectKind::State, &bytes_tiny)])
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        s.statements() - n0,
+        1,
+        "sub-threshold standalone put_objects skips pre-flight touch"
+    );
+
+    // Concurrent writers + pruner race on overlapping large objects.
+    let (id_race, bytes_race) = sized_state_object(6, 12 * 1024);
+    let ns = s.namespace().unwrap();
+    std::thread::scope(|sc| {
+        for worker in 0..4u32 {
+            let db_url = db.url.clone();
+            let schema = db.schema.clone();
+            let ns = ns.clone();
+            let a = bytes_a.clone();
+            let race = bytes_race.clone();
+            sc.spawn(move || {
+                let st = PgStore::open(&selection(&db_url, &schema, &ns), &cx()).unwrap();
+                let (_uniq_id, uniq_bytes) = sized_state_object(50 + worker, 8 * 1024);
+                let b = st.batch().unwrap();
+                st.put_objects(&[
+                    NewObject::new(ObjectKind::State, &a),
+                    NewObject::new(ObjectKind::State, &race),
+                    NewObject::new(ObjectKind::State, &uniq_bytes),
+                ])
+                .unwrap();
+                b.finish().unwrap();
+            });
+        }
+        let db_url = db.url.clone();
+        let schema = db.schema.clone();
+        let ns = ns.clone();
+        let id_a_s = id_a.clone();
+        let id_r_s = id_race.clone();
+        sc.spawn(move || {
+            let st = PgStore::open(&selection(&db_url, &schema, &ns), &cx()).unwrap();
+            for _ in 0..3 {
+                let _ = st.remove_objects(&[id_a_s.as_str(), id_r_s.as_str()]);
+            }
+        });
+    });
+
+    let got = s
+        .get_objects(&[id_a.as_str(), id_d.as_str(), id_race.as_str()])
+        .unwrap();
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].bytes, bytes_a);
+    assert_eq!(got[1].bytes, bytes_d);
+    assert_eq!(got[2].bytes, bytes_race);
 }

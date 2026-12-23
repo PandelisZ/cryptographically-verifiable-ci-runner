@@ -187,8 +187,9 @@ pub(crate) struct Tables {
     column_names: String,
     /// The objects under these ids (`?1`: a JSON array): id, kind, bytes.
     get_objects: String,
-    /// Which of these ids (`?1`) are stored.
-    existing_objects: String,
+    /// Refresh `put_at` on the objects among `?2` (a JSON array) that exist
+    /// and return their ids (`?1`: current unix timestamp).
+    pub(crate) touch_objects: String,
     /// The objects under these ids (`?1`), bytes not read: id, kind, the
     /// length of the value and its type (`text`: base64).
     object_sizes: String,
@@ -605,7 +606,10 @@ impl Tables {
                  UNION ALL SELECT 'a', name FROM pragma_table_info('{a}')"
             ),
             get_objects: format!("SELECT id, kind, bytes FROM {o} WHERE id IN ({set})"),
-            existing_objects: format!("SELECT id FROM {o} WHERE id IN ({set})"),
+            touch_objects: format!(
+                "UPDATE {o} SET put_at = max(put_at, ?1) \
+                 WHERE id IN (SELECT value FROM json_each(?2)) RETURNING id"
+            ),
             object_sizes: format!(
                 "SELECT id, kind, length(bytes), typeof(bytes) FROM {o} WHERE id IN ({set})"
             ),
@@ -1490,6 +1494,26 @@ impl Remote {
         self.create_or_upgrade(t, false)
     }
 
+    /// Ensure the namespace has the format-3 layout, returning `true` if
+    /// it already existed at format 3 before this call (so objects may
+    /// already be stored) and `false` if this call created or upgraded it
+    /// (so no objects exist yet).
+    pub(crate) fn ensure_existed_v2(&self) -> Result<bool, StoreError> {
+        let t = self.ready()?;
+        if self.version()?.is_some() {
+            if self.v2()? {
+                return Ok(true);
+            }
+            self.create_or_upgrade(t, false)?;
+            return Ok(false);
+        }
+        self.create_or_upgrade(t, true)?;
+        match self.version()? {
+            Some(_) => Ok(false),
+            None => Err(Self::not_initialized()),
+        }
+    }
+
     /// `vci store upgrade --begin`: the namespace's tables, at the format-3
     /// layout, created or upgraded in one request of their own; whether
     /// anything was sent (`false`: the namespace had the layout already).
@@ -1788,11 +1812,7 @@ impl Remote {
                 json_list(b.iter().take(EXCLUDE_CAP).map(String::as_str))
             };
             let params = if with_manifests {
-                vec![
-                    json_list(chunk.iter().copied()),
-                    V::Integer(1),
-                    exclude,
-                ]
+                vec![json_list(chunk.iter().copied()), V::Integer(1), exclude]
             } else {
                 vec![json_list(chunk.iter().copied())]
             };
@@ -2499,8 +2519,66 @@ impl Remote {
             .collect())
     }
 
-    /// Store `objects` now, in one transaction (a batch of one); how many
-    /// were not stored before (one request asks).
+    /// Refresh `put_at` on each of `ids` already stored in `{prefix}objects`
+    /// and return their ids (`UPDATE ... RETURNING id`, one request per
+    /// [`CHUNK`] ids). Caller has ensured the format-3 tables exist.
+    pub(crate) fn touch_existing_ids(
+        &self,
+        t: &Tables,
+        ids: &[&str],
+    ) -> Result<BTreeSet<String>, StoreError> {
+        if ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        if self.writing_out_of_time(Duration::ZERO) {
+            return Err(self.write_time_error());
+        }
+        let at = now();
+        let mut found = BTreeSet::new();
+        for chunk in ids.chunks(CHUNK) {
+            let began = Instant::now();
+            let r = self.conn.query_write(
+                WRITE,
+                &t.touch_objects,
+                vec![V::Integer(at), json_list(chunk.iter().copied())],
+            );
+            self.spent_writing(began.elapsed());
+            for row in Fail::or_absent(r, Vec::new)? {
+                if let Some(id) = row.first().and_then(col_text) {
+                    found.insert(id);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Refresh `put_at` on each of `ids` already stored and return the
+    /// existing subset (validates every id first; answers empty on an
+    /// absent or pre-format-3 namespace without creating tables).
+    pub(crate) fn touch_existing_objects(
+        &self,
+        ids: &[&str],
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let mut distinct = BTreeSet::new();
+        for id in ids {
+            key::check_object_id(id)?;
+            distinct.insert(*id);
+        }
+        if distinct.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let t = self.ready()?;
+        if self.version()?.is_none() || !self.v2()? {
+            return Ok(BTreeSet::new());
+        }
+        let list: Vec<&str> = distinct.into_iter().collect();
+        self.touch_existing_ids(t, &list)
+    }
+
+    /// Store `objects` now: atomically touch `put_at` on ids already stored
+    /// (skipping re-transmission of their payload bytes), then upload only
+    /// missing payloads in a write transaction; returns how many were not
+    /// stored before.
     pub(crate) fn put_objects_now(
         &self,
         objects: &[NewObject<'_>],
@@ -2512,23 +2590,33 @@ impl Remote {
         }
         let t = self.ready()?;
         let existing: BTreeSet<String> = if self.version()?.is_some() && self.v2()? {
-            let r = self.query(
-                READ,
-                &t.existing_objects,
-                vec![json_list(queued.keys().map(String::as_str))],
-            );
-            Fail::or_absent(r, Vec::new)?
-                .iter()
-                .filter_map(|row| row.first().and_then(col_text))
-                .collect()
+            let ids: Vec<&str> = queued.keys().map(String::as_str).collect();
+            self.touch_existing_ids(t, &ids)?
         } else {
             BTreeSet::new()
         };
-        let new = queued.keys().filter(|id| !existing.contains(*id)).count();
-        let mut p = crate::batch::Pending::with_after(after.cloned());
-        p.objects = queued;
-        p.recount();
-        crate::batch::write(self, p)?;
+        let mut touched = BTreeMap::new();
+        let mut missing = BTreeMap::new();
+        for (id, v) in queued {
+            if existing.contains(&id) {
+                touched.insert(id, v);
+            } else {
+                missing.insert(id, v);
+            }
+        }
+        let new = missing.len();
+        if !touched.is_empty() {
+            let mut settled = crate::batch::Pending::with_after(after.cloned());
+            settled.objects = touched;
+            crate::batch::settle(self, &settled);
+        }
+        if !missing.is_empty() {
+            let mut p = crate::batch::Pending::with_after(after.cloned());
+            p.objects = missing;
+            p.objects_touched = true;
+            p.recount();
+            crate::batch::write(self, p)?;
+        }
         Ok(new)
     }
 

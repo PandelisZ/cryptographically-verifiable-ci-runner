@@ -556,6 +556,12 @@ mod replica {
         fn get_objects(&self, ids: &[&str]) -> Result<Vec<StoredObject>, StoreError> {
             self.fresh().get_objects(ids)
         }
+        fn touch_existing_objects(
+            &self,
+            ids: &[&str],
+        ) -> Result<std::collections::BTreeSet<String>, StoreError> {
+            self.writer.touch_existing_objects(ids)
+        }
         fn put_objects(&self, objects: &[NewObject<'_>]) -> Result<usize, StoreError> {
             self.writer.put_objects(objects)
         }

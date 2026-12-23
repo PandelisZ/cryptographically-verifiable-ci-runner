@@ -695,6 +695,17 @@ impl AttestationStore for LibsqlStore {
         }
     }
 
+    fn touch_existing_objects(&self, ids: &[&str]) -> Result<BTreeSet<String>, StoreError> {
+        match &self.inner {
+            Inner::Local(s) => s.touch_existing_objects(ids),
+            Inner::Remote(r) => r.touch_existing_objects(ids),
+            Inner::Replica(p) => {
+                p.writable()?;
+                p.remote.touch_existing_objects(ids)
+            }
+        }
+    }
+
     /// Remote and replica: queued in the open batch of this thread (written
     /// before any record of it), else one transaction now.
     fn put_objects(&self, objects: &[NewObject<'_>]) -> Result<usize, StoreError> {
