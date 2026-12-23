@@ -1504,22 +1504,26 @@ impl AttestationStore for GitMetaStore {
             deferred,
             ..vci_store::Collected::default()
         };
-        let (n, t) = st.remove_project_keys_untouched(d.objects, began)?;
-        out.objects = n;
-        out.touched += t;
-        let (n, t) = st.remove_project_keys_untouched(d.state, began)?;
-        out.state = n;
-        out.touched += t;
-        let (n, t) = st.remove_project_keys_untouched(d.links, began)?;
-        out.links = n;
-        out.touched += t;
+        if !d.objects.is_empty() || !d.state.is_empty() || !d.links.is_empty() {
+            let guard = st.batch()?;
+            let (n, t) = st.remove_project_keys_untouched(d.objects, began)?;
+            out.objects = n;
+            out.touched += t;
+            let (n, t) = st.remove_project_keys_untouched(d.state, began)?;
+            out.state = n;
+            out.touched += t;
+            let (n, t) = st.remove_project_keys_untouched(d.links, began)?;
+            out.links = n;
+            out.touched += t;
+            let _ = guard.finish()?;
+            self.refresh_readers();
+        }
         if vci_core::metrics::on() {
             vci_core::timing_line!(
                 "collect objects: remove: {:.2}s",
                 (now_ms() - began) as f64 / 1000.0
             );
         }
-        self.refresh_readers();
         Ok(out)
     }
 

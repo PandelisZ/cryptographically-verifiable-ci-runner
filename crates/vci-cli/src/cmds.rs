@@ -2541,6 +2541,9 @@ pub fn prune(args: PruneArgs) -> Result<i32> {
     let is_git_meta = store.exchange().is_some() && store.kind() == "git-meta";
     let mut removed = 0usize;
     let mut scanned_objects = ScannedObjects::NotScanned;
+    let mut batch_deletion_result: Option<Result<vci_git::DeletionRecords, vci_git::GitError>> =
+        None;
+    let mut batch_compact: Option<vci_git::meta::BatchCompactOutcome> = None;
     if is_git_meta && !dry_run {
         let gm_store = vci_git::GitMetaStore::new(repo.clone());
         let days = older_than.unwrap_or_else(|| {
@@ -2576,8 +2579,9 @@ pub fn prune(args: PruneArgs) -> Result<i32> {
         };
         let has_manifest_writes = planned_manifests.as_ref().is_some_and(|u| !u.is_empty());
         let has_batch_writes = !doomed.is_empty() || has_manifest_writes || !orphan_keys.is_empty();
+        let gm = AttestStore::new(&repo);
         let outer = if has_batch_writes {
-            Some(AttestStore::new(&repo).batch()?)
+            Some(gm.batch()?)
         } else {
             None
         };
@@ -2610,12 +2614,31 @@ pub fn prune(args: PruneArgs) -> Result<i32> {
         } else {
             (0, 0)
         };
+        let mut pending_local_ref = None;
         if outer.is_some() {
+            if !objects_only {
+                let _ds = vci_core::span!(info, "vci.prune.deletion_records");
+                match gm.drop_deletion_records_in_batch() {
+                    Ok(Some((d, pending))) => {
+                        pending_local_ref = pending;
+                        batch_deletion_result = Some(Ok(d));
+                    }
+                    Ok(None) => {}
+                    Err(e) => batch_deletion_result = Some(Err(e)),
+                }
+            }
             let _ = gm_store.compact_log_in_batch();
         }
         if let Some(batch) = outer {
-            for w in batch.finish_without_checkpoint()? {
+            let (warnings, outcome) = batch.finish_and_compact()?;
+            for w in warnings {
                 eprintln!("vci prune: warning: {w}");
+            }
+            batch_compact = Some(outcome);
+            if let Some(pending) = pending_local_ref
+                && let Err(e) = pending.commit(&gm)
+            {
+                batch_deletion_result = Some(Err(e));
             }
         }
         if let Some(p) = pruned_att {
@@ -2716,7 +2739,10 @@ pub fn prune(args: PruneArgs) -> Result<i32> {
     let mut published = false;
     if is_git_meta && !objects_only {
         let gm = AttestStore::new(&repo);
-        removed += prune_deletion_records(&gm, dry_run);
+        removed += match batch_deletion_result {
+            Some(res) => report_dropped_deletion_records(res),
+            None => prune_deletion_records(&gm, dry_run),
+        };
         let history_max = selection
             .as_ref()
             .map(|s| s.history_max_commits.value)
@@ -2725,7 +2751,14 @@ pub fn prune(args: PruneArgs) -> Result<i32> {
         published = rewrite_long_history(&gm, &*store, dry_run, history_max, ci);
     }
     if !dry_run {
-        match store.compact() {
+        let compacted = match (batch_compact, published) {
+            (Some(vci_git::meta::BatchCompactOutcome::Done(vacuumed)), false) => Ok(vacuumed),
+            (Some(vci_git::meta::BatchCompactOutcome::NeedsStoreCompact(prior)), _) => {
+                store.compact().map(|v| v.or(prior))
+            }
+            _ => store.compact(),
+        };
+        match compacted {
             Ok(Some((before, after))) => eprintln!(
                 "vci prune: compacted the {} store's file from {} to {}",
                 store.kind(),
@@ -2808,6 +2841,34 @@ fn apply_removals(
 /// pushed) stays until a push has published it (dropped before, it left
 /// the store unable to push, or the push put the value back). A failure is
 /// a warning: the store is no worse than before.
+fn report_dropped_deletion_records(
+    res: Result<vci_git::DeletionRecords, vci_git::GitError>,
+) -> usize {
+    let waiting = |n: usize, what: &str| {
+        if n == 0 {
+            String::new()
+        } else {
+            format!("; {n} {what} kept until a `vci push` publishes their deletion")
+        }
+    };
+    match res {
+        Ok(d) => {
+            let hours = d.window_secs as f64 / 3600.0;
+            eprintln!(
+                "vci prune: {} of {} deletion record(s) older than {hours} hour(s) dropped ([store] deletion_records_hours){}",
+                d.dropped,
+                d.total,
+                waiting(d.unpublished, "more past the window")
+            );
+            d.dropped
+        }
+        Err(e) => {
+            eprintln!("vci prune: warning: could not drop the old deletion records: {e}");
+            0
+        }
+    }
+}
+
 fn prune_deletion_records(gm: &AttestStore<'_>, dry_run: bool) -> usize {
     let _s = vci_core::span!(info, "vci.prune.deletion_records");
     let waiting = |n: usize, what: &str| {
@@ -2834,22 +2895,7 @@ fn prune_deletion_records(gm: &AttestStore<'_>, dry_run: bool) -> usize {
         );
         return 0;
     }
-    match gm.drop_deletion_records() {
-        Ok(d) => {
-            let hours = d.window_secs as f64 / 3600.0;
-            eprintln!(
-                "vci prune: {} of {} deletion record(s) older than {hours} hour(s) dropped ([store] deletion_records_hours){}",
-                d.dropped,
-                d.total,
-                waiting(d.unpublished, "more past the window")
-            );
-            d.dropped
-        }
-        Err(e) => {
-            eprintln!("vci prune: warning: could not drop the old deletion records: {e}");
-            0
-        }
-    }
+    report_dropped_deletion_records(gm.drop_deletion_records())
 }
 
 /// Whether `CI` (its value here) says this runs in CI: set, and neither

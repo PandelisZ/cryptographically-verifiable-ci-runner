@@ -1531,3 +1531,195 @@ fn finish_without_checkpoint_commits_and_compact_store_fast_path_cleans_wal() {
         "steady-state compact_store should not mutate git-meta.sqlite"
     );
 }
+
+/// Coalesced `collect_objects` removes unreferenced objects, expired state
+/// objects, and stale run-state links in one batch transaction (leaving a
+/// 0-byte WAL) while preserving the `began` race guard on keys touched since
+/// the listing began.
+#[test]
+fn collect_objects_coalesces_objects_state_and_links_in_single_batch() {
+    use vci_core::ObjectKind;
+    let (_t, root) = init_repo();
+    let gs = GitMetaStore::new(repo(&root));
+
+    let make_obj = |kind: ObjectKind, body: &[u8]| -> Vec<u8> {
+        let mut out = vec![b'v', b'o', kind as u8, 1];
+        out.extend_from_slice(body);
+        out
+    };
+    let hdr_bytes = make_obj(ObjectKind::Hdr, b"hdr-body");
+    let state_bytes = make_obj(ObjectKind::State, b"state-body");
+    let kept_bytes = make_obj(ObjectKind::Hdr, b"kept-body");
+    let hdr_id = vci_core::objects::hex32(&vci_core::object_id(&hdr_bytes));
+    let state_id = vci_core::objects::hex32(&vci_core::object_id(&state_bytes));
+    let kept_id = vci_core::objects::hex32(&vci_core::object_id(&kept_bytes));
+    let shape_id = hex64(0x44);
+    gs.put_objects(&[
+        vci_store::NewObject::new(ObjectKind::Hdr, &hdr_bytes),
+        vci_store::NewObject::new(ObjectKind::State, &state_bytes),
+        vci_store::NewObject::new(ObjectKind::Hdr, &kept_bytes),
+    ])
+    .unwrap();
+    let old_hint = KeyHint {
+        tree: Some(TREE.to_owned()),
+        issued: 1_000,
+    };
+    gs.put_run_state(&shape_id, std::slice::from_ref(&old_hint), &state_id)
+        .unwrap();
+
+    // Age hdr, state, and run-state link past the grace/retention windows,
+    // while keeping `kept_id` in the future to exercise the `began` race guard.
+    {
+        let db = rusqlite::Connection::open(root.join(".git/git-meta.sqlite")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let old = now - 10 * 86_400 * 1000;
+        db.execute(
+            "UPDATE metadata SET last_timestamp = ?1 WHERE key IN (?2, ?3, ?4)",
+            rusqlite::params![
+                old,
+                key::object_key(ObjectKind::Hdr, &hdr_id),
+                key::object_key(ObjectKind::State, &state_id),
+                key::run_state_key(&shape_id, &old_hint, &state_id),
+            ],
+        )
+        .unwrap();
+        let future = now + 60_000;
+        db.execute(
+            "UPDATE metadata SET last_timestamp = ?1 WHERE key = ?2",
+            rusqlite::params![future, key::object_key(ObjectKind::Hdr, &kept_id)],
+        )
+        .unwrap();
+    }
+
+    let collected = gs
+        .collect_objects(std::time::Duration::from_secs(24 * 60 * 60))
+        .unwrap();
+    assert_eq!(collected.objects, 1);
+    assert_eq!(collected.state, 1);
+    assert_eq!(collected.links, 1);
+    assert_eq!(
+        collected.touched, 1,
+        "kept_id touched at/after began must be spared by the race guard inside the coalesced batch"
+    );
+
+    let wal = root.join(".git/git-meta.sqlite-wal");
+    assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+
+    // Verify `began` race guard still protects keys written at/after `began`
+    // inside an outer batch.
+    let r = repo(&root);
+    let st = AttestStore::new(&r);
+    let guard = st.batch().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let (removed, touched) = st
+        .remove_project_keys_untouched(vec![key::object_key(ObjectKind::Hdr, &kept_id)], now)
+        .unwrap();
+    assert!(guard.finish().unwrap().is_empty());
+    assert_eq!(removed, 0);
+    assert_eq!(touched, 1);
+}
+
+/// `drop_deletion_records` uses a read-only pre-check when no old tombstones
+/// exist, and `drop_deletion_records_in_batch` + `finish_and_compact` coalesce
+/// tombstone drops, new removals, and WAL truncation while preserving
+/// `vci_cover` / `vci_cover_gone` invariants.
+#[test]
+fn drop_deletion_records_in_batch_and_finish_and_compact_preserve_coverage_and_ro_fast_path() {
+    let w = lazy_world(1);
+    let r = repo(&w.clones[0]);
+    let gs = GitMetaStore::new(r.clone());
+    let e1 = gs
+        .put_for_test(A, S1, &hex64(1), None, &env("a1", &hex64(0xe1)))
+        .unwrap();
+    let e2 = gs
+        .put_for_test(B, S1, &hex64(2), None, &env("b1", &hex64(0xe2)))
+        .unwrap();
+    let e3 = gs
+        .put_for_test(C, S1, &hex64(3), None, &env("c1", &hex64(0xe3)))
+        .unwrap();
+    AttestStore::new(&r).push(None).unwrap();
+
+    // Remove e1 and push so its deletion is published on local and remote.
+    gs.remove(vec![e1]).unwrap();
+    AttestStore::new(&r).push(None).unwrap();
+
+    // Read-only fast path: with no tombstones older than the default window,
+    // `drop_deletion_records` must not touch git-meta.sqlite.
+    let db_path = w.clones[0].join(".git/git-meta.sqlite");
+    let mtime_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let no_drop = AttestStore::new(&r).drop_deletion_records().unwrap();
+    assert_eq!(no_drop.dropped, 0);
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+        mtime_before,
+        "drop_deletion_records with no old tombstones must not mutate git-meta.sqlite"
+    );
+
+    // Backdate e1's published tombstone past the 6h window and seed `vci_cover`
+    // to the current local metadata commit.
+    let local_before = git(&w.clones[0], &["rev-parse", "refs/meta/local/main"]);
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let old = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            - 24 * 60 * 60 * 1000;
+        db.execute(
+            "UPDATE tombstones SET timestamp = ?1 WHERE tombstone_type = 'metadata'",
+            [old],
+        )
+        .unwrap();
+    }
+
+    // Coalesce a new removal (e2), dropping old tombstone (e1), log compaction,
+    // and WAL truncation into a single outer batch.
+    let gm = AttestStore::new(&r);
+    let batch = gm.batch().unwrap();
+    gs.remove(vec![e2]).unwrap();
+    let (dropped, pending) = gm
+        .drop_deletion_records_in_batch()
+        .unwrap()
+        .expect("in-batch drop should run when batch is open");
+    assert_eq!(dropped.dropped, 1);
+    assert_eq!(dropped.unpublished, 0);
+    let _ = gm.compact_log_in_batch().unwrap();
+    let (warnings, outcome) = batch.finish_and_compact().unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(outcome, vci_git::meta::BatchCompactOutcome::Done(None));
+    if let Some(p) = pending {
+        p.commit(&gm).unwrap();
+    }
+
+    let wal = w.clones[0].join(".git/git-meta.sqlite-wal");
+    assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+
+    // `refs/meta/local/main` advanced to a new commit without e1's tombstone,
+    // and `vci_cover` tracks that commit with an empty `vci_cover_gone`.
+    let local_after = git(&w.clones[0], &["rev-parse", "refs/meta/local/main"]);
+    assert_ne!(local_after, local_before);
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let covered: String = db
+            .query_row("SELECT local FROM vci_cover LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(covered, local_after);
+        let gone_count: i64 = db
+            .query_row("SELECT count(*) FROM vci_cover_gone", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(gone_count, 0);
+    }
+
+    // e3 remains intact and pushing succeeds cleanly.
+    let remaining = GitMetaStore::new(repo(&w.clones[0])).read_all().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].key, e3.key);
+    AttestStore::new(&r).push(None).unwrap();
+}
