@@ -2831,6 +2831,88 @@ class CollectorTest < Minitest::Test
     assert File.file?(File.join(cache, "vci", "gem-index", "#{new_sha}.idx"))
   end
 
+  # Parallel GemVerify hashing and cold archive unpacking:
+  # - multiple cold gems unpack in parallel via `Batch.fork_own` with zero
+  #   `process:fork` taints and identical cache entries,
+  # - tampered files across multiple gems report deterministic taints in exact
+  #   archive order,
+  # - parallel installed-file and archive hashing match serial `Digest::SHA256`
+  #   byte-for-byte, and worker errors surface cleanly without hanging.
+  def test_gem_verify_parallel_hashing_and_cold_indexing_parity
+    root = File.join(@tmp, "pargemroot")
+    specs = %w[pargema pargemb pargemc].map do |name|
+      archive = build_fake_gem(
+        root,
+        name: name,
+        files: {
+          "lib/#{name}.rb" => "$#{name} = 1\n",
+          "lib/#{name}/a.rb" => "$#{name}_a = 1\n",
+          "lib/#{name}/b.rb" => "$#{name}_b = 1\n"
+        }
+      )
+      [name, archive, Digest::SHA256.file(archive).hexdigest]
+    end
+    cache = File.join(@tmp, "par-xdg-cache")
+    env = {
+      "GEM_PATH" => ([root] + Gem.path).join(File::PATH_SEPARATOR),
+      "XDG_CACHE_HOME" => cache,
+      "VCI_JOBS" => "3"
+    }
+    require_all = specs.map { |name, _, _| "require \"#{name}\"\nrequire \"#{name}/a\"\nrequire \"#{name}/b\"\n" }.join
+
+    # 1. Cold run with 3 gems exercises parallel `warm_archive_indexes` via fork.
+    recs = collect(require_all, env: env)
+    refute(taints(recs).any? { |t| t.include?("pargem") || t == "process:fork" }, taints(recs).inspect)
+    specs.each do |_, _, sha|
+      assert File.file?(File.join(cache, "vci", "gem-index", "#{sha}.idx"))
+    end
+
+    # 2. Tamper multiple files in archive order and verify deterministic taints.
+    File.write(File.join(root, "gems/pargema-1.0/lib/pargema/b.rb"), "$pargema_b = 9\n")
+    File.write(File.join(root, "gems/pargema-1.0/lib/pargema/a.rb"), "$pargema_a = 9\n")
+    File.write(File.join(root, "gems/pargemc-1.0/lib/pargemc/b.rb"), "$pargemc_b = 9\n")
+    recs = collect(require_all, env: env)
+    got = taints(recs).select { |t| t.include?("pargem") }
+    assert_equal [
+      "ruby:gem-modified:pargema-1.0:lib/pargema/a.rb (differs from pargema-1.0.gem)",
+      "ruby:gem-modified:pargema-1.0:lib/pargema/b.rb (differs from pargema-1.0.gem)",
+      "ruby:gem-modified:pargemc-1.0:lib/pargemc/b.rb (differs from pargemc-1.0.gem)"
+    ], got
+    refute_includes taints(recs), "process:fork"
+
+    # 3. Direct parallel `hash_installed_files`, `warm_archive_sha256s`, and
+    #    worker error propagation inside the collector process.
+    paths = specs.flat_map { |name, _, _| ["lib/#{name}.rb", "lib/#{name}/a.rb", "lib/#{name}/b.rb"].map { |rel| File.join(root, "gems/#{name}-1.0", rel) } }
+    archives = specs.map { |_, archive, _| archive }
+    verify_script = <<~RUBY
+      require "digest/sha2"
+      paths = #{paths.inspect}
+      archives = #{archives.inspect}
+      ser = VciCollector::GemVerify.hash_installed_files(paths, jobs: 1, parallel_min: 1)
+      par = VciCollector::GemVerify.hash_installed_files(paths, jobs: 3, parallel_min: 1)
+      ref = paths.to_h { |p| [p, Digest::SHA256.digest(File.binread(p))] }
+      raise "serial mismatch" unless ser == ref
+      raise "parallel mismatch" unless par == ref
+
+      VciCollector::GemVerify.instance_variable_set(:@archive_sha256, nil)
+      VciCollector::GemVerify.warm_archive_sha256s(archives, jobs: 3, parallel_bytes_min: 1)
+      ref_a = archives.to_h { |a| [a, Digest::SHA256.file(a).hexdigest] }
+      got_a = archives.to_h { |a| [a, VciCollector::GemVerify.archive_sha256(a)] }
+      raise "archive mismatch" unless got_a == ref_a
+
+      err_ok = false
+      begin
+        VciCollector::GemVerify.hash_installed_files(paths + ["/nonexistent-vci-gem-file"], jobs: 3, parallel_min: 1)
+      rescue StandardError => e
+        err_ok = e.message.include?("Errno::ENOENT") || e.is_a?(Errno::ENOENT)
+      end
+      raise "expected worker error propagation" unless err_ok
+    RUBY
+    recs = collect(verify_script, env: env)
+    refute_includes taints(recs), "process:fork"
+    assert_equal 0, recs.find { |r| r["kind"] == "result" }["exitStatus"]
+  end
+
   # Run the files `ids` with the collector in batch mode, the loader asking
   # for each (or `script`): each id's records, the lines of files.jsonl
   # (:status) and what the process said (:said).

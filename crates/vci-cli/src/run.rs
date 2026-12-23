@@ -1466,6 +1466,185 @@ fn in_order<T: Sync, R: Send>(
     });
 }
 
+fn dirs_overlap(a: &Utf8Path, b: &Utf8Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// Scheduling metadata for one involved project in [`run_units`].
+struct ProjectSchedule {
+    pi: usize,
+    /// Whole-repository tree check (`go` adapter): cannot overlap with any
+    /// other project because any file written under the repo root during its
+    /// run refuses every Go package.
+    exclusive: bool,
+    dir: Utf8PathBuf,
+    scratch: Vec<Utf8PathBuf>,
+    est_ms: u64,
+}
+
+fn projects_conflict(a: &ProjectSchedule, b: &ProjectSchedule) -> bool {
+    a.exclusive
+        || b.exclusive
+        || dirs_overlap(&a.dir, &b.dir)
+        || a.scratch
+            .iter()
+            .any(|sa| b.scratch.iter().any(|sb| dirs_overlap(sa, sb)))
+}
+
+/// Dispatch priority over `items`: exclusive projects first (so they run
+/// against a quiet tree and commit early without stalling the tail), then
+/// non-exclusive projects longest-first by last recorded duration, breaking
+/// ties by configuration order (`pi`).
+fn project_dispatch_order(items: &[ProjectSchedule]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| {
+        let m = &items[i];
+        (!m.exclusive, std::cmp::Reverse(m.est_ms), m.pi)
+    });
+    order
+}
+
+/// Conflict-aware parallel runner for independent projects: executes `work` on
+/// up to `jobs` items concurrently without overlapping any pair for which
+/// `conflicts(a, b)` is true, while calling `sink` strictly on the calling
+/// thread in `items` order (`0..items.len()`) as soon as each item and every
+/// item before it is ready. `work` receives the current active worker count so
+/// nested pools can divide the CPU budget.
+fn in_order_with_conflicts<T: Sync, R: Send>(
+    items: &[T],
+    order: &[usize],
+    jobs: usize,
+    conflicts: impl Fn(&T, &T) -> bool + Sync,
+    work: impl Fn(&T, usize) -> R + Sync,
+    mut sink: impl FnMut(usize, R),
+) {
+    if jobs <= 1 || items.len() <= 1 {
+        for (i, t) in items.iter().enumerate() {
+            sink(i, work(t, 1));
+        }
+        return;
+    }
+
+    struct SchedState {
+        pending: Vec<usize>,
+        running: Vec<usize>,
+        aborted: bool,
+    }
+
+    struct RunningGuard<'a> {
+        sched: &'a (std::sync::Mutex<SchedState>, std::sync::Condvar),
+        idx: usize,
+    }
+
+    impl Drop for RunningGuard<'_> {
+        fn drop(&mut self) {
+            let (mu, cv) = self.sched;
+            let mut st = mu.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) = st.running.iter().position(|&r| r == self.idx) {
+                st.running.swap_remove(pos);
+            }
+            if std::thread::panicking() {
+                st.aborted = true;
+            }
+            cv.notify_all();
+        }
+    }
+
+    let sched = (
+        std::sync::Mutex::new(SchedState {
+            pending: order.to_vec(),
+            running: Vec::new(),
+            aborted: false,
+        }),
+        std::sync::Condvar::new(),
+    );
+    let tctx = vci_core::trace::capture();
+    let workers = jobs.min(items.len());
+    std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (tx, sched, conflicts, work, tctx) = (tx.clone(), &sched, &conflicts, &work, &tctx);
+            handles.push(s.spawn(move || {
+                let _e = tctx.enter();
+                loop {
+                    let picked = {
+                        let (mu, cv) = sched;
+                        let mut st = mu.lock().unwrap_or_else(|p| p.into_inner());
+                        loop {
+                            if st.aborted || st.pending.is_empty() {
+                                break None;
+                            }
+                            if let Some(pos) = st.pending.iter().position(|&cand| {
+                                !st.running
+                                    .iter()
+                                    .any(|&r| conflicts(&items[cand], &items[r]))
+                            }) {
+                                let idx = st.pending.remove(pos);
+                                st.running.push(idx);
+                                let active = st.running.len();
+                                break Some((idx, active));
+                            }
+                            st = cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                        }
+                    };
+                    let Some((idx, active)) = picked else { break };
+                    let res = {
+                        let _guard = RunningGuard { sched, idx };
+                        work(&items[idx], active)
+                    };
+                    if tx.send((idx, res)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(tx);
+        let mut ready = BTreeMap::new();
+        let mut due = 0;
+        for (i, r) in rx {
+            ready.insert(i, r);
+            while let Some(r) = ready.remove(&due) {
+                sink(due, r);
+                due += 1;
+            }
+        }
+        for h in handles {
+            h.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+        }
+    });
+}
+
+/// Result of one project's parallelizable phase (`adapter_run`, `check_one`,
+/// `build_run3` / signing), handed to the serialized store-and-report phase in
+/// configuration order.
+struct RanProject<'a> {
+    pi: usize,
+    mine: Vec<&'a TestFile>,
+    out: vci_adapter::RunOutput,
+    seen: BTreeSet<String>,
+    unit_labels: Vec<String>,
+    verdicts: Vec<Option<Verdict>>,
+    run3: Option<Run3>,
+    manifest_bases: BTreeMap<String, InputManifest>,
+    unit_jobs: usize,
+    check_sign_elapsed: std::time::Duration,
+    tm_check_ns: u64,
+    tm_warn_ns: u64,
+    tm_sign_ns: u64,
+}
+
+enum PreparedProject<'a> {
+    StartFailed {
+        pi: usize,
+        mine: Vec<&'a TestFile>,
+        err: anyhow::Error,
+    },
+    Ran(Box<RanProject<'a>>),
+}
+
+type SupersedeCandidates = Result<Vec<(StoredEnvelope, Columns)>, String>;
+
 /// The warnings about an attestable unit's inputs (whole lines): listings
 /// with checkout junk, `CI` taken from the machine, inputs git ignores.
 fn attested_warnings(
@@ -2965,9 +3144,43 @@ pub fn run_units(
     let mut outcomes: Vec<UnitOutcome> = Vec::new();
     let mut exit: Option<i32> = Some(0);
     let jobs = check_jobs();
-    for &pi in &involved {
+    let project_schedules: Vec<ProjectSchedule> = involved
+        .iter()
+        .map(|&pi| {
+            let p = &ctx.projects[pi];
+            let dir = p
+                .adapter
+                .project_dir()
+                .canonicalize_utf8()
+                .unwrap_or_else(|_| p.adapter.project_dir().to_owned());
+            let proj_scratch = p
+                .adapter
+                .scratch_dirs_with_env(&children[pi].to_child_env())
+                .into_iter()
+                .map(|d| d.canonicalize_utf8().unwrap_or(d))
+                .collect();
+            let est_ms: u64 = selected
+                .iter()
+                .map(|&i| &files[i])
+                .filter(|f| f.project == pi)
+                .filter_map(|f| durations.get(f.test_id.as_str()).copied())
+                .sum();
+            ProjectSchedule {
+                pi,
+                exclusive: p.adapter.name() == "go",
+                dir,
+                scratch: proj_scratch,
+                est_ms,
+            }
+        })
+        .collect();
+    let dispatch_order = project_dispatch_order(&project_schedules);
+
+    let run_project = |sched: &ProjectSchedule, active_projects: usize| -> PreparedProject<'_> {
+        let pi = sched.pi;
         let project = &ctx.projects[pi];
         let child = &children[pi];
+        let unit_jobs = (jobs / active_projects.max(1)).max(1);
         let mine: Vec<&TestFile> = selected
             .iter()
             .map(|&i| &files[i])
@@ -3032,25 +3245,8 @@ pub fn run_units(
         // attesting.
         let (go_tree, out) = match started {
             Ok(x) => x,
-            Err(e) => {
-                let msg = format!(
-                    "running the tests of {} with the collectors: {e:#}",
-                    project.label()
-                );
-                eprintln!("vci: error: {msg}");
-                errors.push(msg);
-                unrun.insert(pi);
-                let why = "the run with the collectors could not be started or collected";
-                for f in &mine {
-                    refused += 1;
-                    outcomes.push(UnitOutcome::refused(
-                        f.test_id.as_str(),
-                        project,
-                        why.to_owned(),
-                        vec![why.to_owned()],
-                    ));
-                }
-                continue;
+            Err(err) => {
+                return PreparedProject::StartFailed { pi, mine, err };
             }
         };
         let tree_changed: Option<String> = match &go_tree {
@@ -3065,11 +3261,6 @@ pub fn run_units(
                 Err(e) => Some(format!("checking the repository after the run: {e:#}")),
             },
         };
-        match (exit, out.exit_code) {
-            (Some(0), c) => exit = c,
-            (Some(_), None) => exit = None,
-            _ => {}
-        }
         let by_id: BTreeMap<&str, &TestFile> =
             mine.iter().map(|f| (f.test_id.as_str(), *f)).collect();
         let mut seen = BTreeSet::new();
@@ -3099,15 +3290,14 @@ pub fn run_units(
         let tm_check = std::sync::atomic::AtomicU64::new(0);
         let tm_warn = std::sync::atomic::AtomicU64::new(0);
         let tm_sign = std::sync::atomic::AtomicU64::new(0);
-        let tm_supersede = std::sync::atomic::AtomicU64::new(0);
         let add = |f: &std::sync::atomic::AtomicU64, since: std::time::Instant| {
             f.fetch_add(
                 since.elapsed().as_nanos() as u64,
                 std::sync::atomic::Ordering::Relaxed,
             );
         };
-        // Checked and signed `jobs` units at a time; reported and stored in
-        // order, one after the other.
+        // Checked and signed `unit_jobs` units at a time; reported and stored
+        // in order, one project after the other.
         let verdict = |(o, file, label): &(&Observed, Option<&TestFile>, String)| {
             if let Some(why) = &tree_changed {
                 return Verdict::Refused {
@@ -3192,7 +3382,7 @@ pub fn run_units(
         // nothing is stored before every unit is signed; then each unit
         // stored and reported in order.
         let mut verdicts: Vec<Option<Verdict>> = (0..units.len()).map(|_| None).collect();
-        in_order(&units, jobs, verdict, |i, v| verdicts[i] = Some(v));
+        in_order(&units, unit_jobs, verdict, |i, v| verdicts[i] = Some(v));
         // Format 3: the run's objects over every attestable unit (STORE-V2
         // section 1.4 steps 1 and 2), then each unit signed on the pool
         // (step 3), so nothing is stored before every unit is signed.
@@ -3232,7 +3422,7 @@ pub fn run_units(
                         add(&tm_sign, t);
                         r
                     };
-                    in_order(&indices, jobs, sign, |k, r| {
+                    in_order(&indices, unit_jobs, sign, |k, r| {
                         signed.insert(indices[k], r);
                     });
                     for (i, why) in &run.failed {
@@ -3259,286 +3449,46 @@ pub fn run_units(
         } else {
             None
         };
-        let t = std::time::Instant::now();
-        let mut manifest_bases = if format3 {
+        let manifest_bases = if format3 {
             BTreeMap::new()
         } else {
             shared_manifest_bases(&verdicts, &units)
         };
-        if !manifest_bases.is_empty() && mode == StoreMode::Write {
-            // A base the store refused is not relied on: its units' manifests
-            // are encoded whole instead (each then stored, or refused with
-            // its unit, on its own), so no unit is attested on a manifest
-            // that cannot be read back.
-            let mut stored_roots = BTreeSet::new();
-            let mut refused = BTreeSet::new();
-            for b in manifest_bases.values() {
-                let root = b.root();
-                if !stored_roots.insert(root.clone()) {
-                    continue;
-                }
-                if let Err(e) = store.put_manifest(&root, b.to_compact().as_bytes()) {
-                    eprintln!(
-                        "vci: warning: storing the units' shared input manifest: {e}; storing each unit's input manifest whole instead"
-                    );
-                    refused.insert(root);
-                }
-            }
-            manifest_bases.retain(|_, b| !refused.contains(&b.root()));
-            let sizes: Vec<usize> = manifest_bases.values().map(|b| b.entries.len()).collect();
-            crate::plan::timing(
-                &format!(
-                    "{}: shared input manifests: {} group(s) of units, {} to {} entries each stored once",
-                    project.label(),
-                    manifest_bases.len(),
-                    sizes.iter().min().copied().unwrap_or(0),
-                    sizes.iter().max().copied().unwrap_or(0)
-                ),
-                t,
-            );
-        }
-        // Batch-read stored attestations for supersession once across all
-        // attestable units in this project (after `adapter_run` + signing,
-        // so concurrent local writes during a test run are observed and the
-        // store serves one batched listing/read instead of one per unit).
-        let supersede_candidates: Vec<
-            std::sync::Mutex<Option<Result<Vec<(StoredEnvelope, Columns)>, String>>>,
-        > = {
-            let t = std::time::Instant::now();
-            let mut batch_indices: Vec<usize> = Vec::new();
-            let mut batch_reqs: Vec<SupersessionRequest<'_>> = Vec::new();
-            if mode == StoreMode::Write {
-                for (i, v) in verdicts.iter().enumerate() {
-                    if let Some(Verdict::Attestable {
-                        a,
-                        signed: Some(Ok(_)),
-                        ..
-                    }) = v.as_ref()
-                    {
-                        let tc = &a.predicate.core.toolchain;
-                        batch_indices.push(i);
-                        batch_reqs.push(SupersessionRequest {
-                            test_id: a.predicate.core.test_id.as_str(),
-                            commit: a.predicate.core.commit.as_str(),
-                            platform: format!("{}-{}", tc.os, tc.arch),
-                        });
-                    }
-                }
-            }
-            let mut slots: Vec<Option<Result<Vec<(StoredEnvelope, Columns)>, String>>> =
-                (0..units.len()).map(|_| None).collect();
-            if !batch_reqs.is_empty() {
-                match load_supersession_candidates(
-                    store,
-                    &batch_reqs,
-                    &signer,
-                    &unit_columns,
-                    unit_window,
-                ) {
-                    Ok(per_unit) => {
-                        for (idx, cands) in batch_indices.into_iter().zip(per_unit) {
-                            slots[idx] = Some(Ok(cands));
-                        }
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        for idx in batch_indices {
-                            slots[idx] = Some(Err(msg.clone()));
-                        }
-                    }
-                }
-            }
-            add(&tm_supersede, t);
-            slots.into_iter().map(std::sync::Mutex::new).collect()
-        };
-        // Each unit made ready to store on the pool (what it supersedes
-        // found, its manifest encoded on its group's shared one) and handed
-        // in unit order to one writer
-        // thread, which stores it in the project's write batch (one
-        // transaction) as soon as it and every unit before it are ready,
-        // and reports it.
-        let verdicts: Vec<std::sync::Mutex<Option<Verdict>>> =
-            verdicts.into_iter().map(std::sync::Mutex::new).collect();
-        let indices: Vec<usize> = (0..units.len()).collect();
-        let prepare = |&i: &usize| -> Option<Job> {
-            let v = verdicts[i].lock().ok()?.take()?;
-            let label = units[i].2.clone();
-            Some(match v {
-                Verdict::Refused {
-                    reason,
-                    reasons,
-                    taints,
-                } => Job::Refused {
-                    label,
-                    reason,
-                    reasons,
-                    taints,
-                },
-                Verdict::Attestable {
-                    a,
-                    warnings,
-                    signed,
-                } => {
-                    let signed = signed.unwrap_or_else(|| Err(anyhow::anyhow!("not signed")));
-                    let t = std::time::Instant::now();
-                    // The same signer's stored attestations of the unit it
-                    // supersedes, removed once it is stored; signing only,
-                    // nothing is superseded.
-                    let doomed = if signed.is_ok() && mode == StoreMode::Write {
-                        let cands = supersede_candidates[i]
-                            .lock()
-                            .ok()
-                            .and_then(|mut g| g.take())
-                            .unwrap_or_else(|| Ok(Vec::new()));
-                        superseded_by(
-                            store,
-                            &ctx.repo,
-                            &a.predicate,
-                            &a.manifest,
-                            &moved_on,
-                            &live_trees,
-                            &hdr_platforms,
-                            cands,
-                        )
-                    } else {
-                        Vec::new()
-                    };
-                    add(&tm_supersede, t);
-                    let doomed_objects: BTreeMap<String, Vec<String>> = doomed
-                        .iter()
-                        .filter(|d| !d.objects.is_empty())
-                        .map(|d| (d.env.key.clone(), d.objects.clone()))
-                        .collect();
-                    let doomed: Vec<StoredEnvelope> = doomed.into_iter().map(|d| d.env).collect();
-                    let p = &a.predicate;
-                    let unit = match signed {
-                        Err(e) => Err((label, e)),
-                        Ok(Signed { record, columns }) => Ok(Box::new(ToStore {
-                            // A format-1 record's manifest, encoded on its
-                            // group's shared one; a format-3 record has
-                            // none (its inputs are in the run's objects).
-                            manifest: match (mode, &columns) {
-                                (StoreMode::SignOnly, _) | (StoreMode::Write, Some(_)) => None,
-                                (StoreMode::Write, None) => {
-                                    Some(match manifest_bases.get(&group_key(units[i].0)) {
-                                        Some(b) => a.manifest.to_compact_on(b),
-                                        None => a.manifest.to_compact(),
-                                    })
-                                }
-                            },
-                            entries: a.manifest.entries.len(),
-                            label,
-                            test_id: p.core.test_id.clone(),
-                            input_root: p.core.input_root.clone(),
-                            storage_key: storage_key(&vci_core::ResolvedPredicate::v1(p)),
-                            hint: record_hint(p),
-                            envelope: record,
-                            columns,
-                            doomed,
-                            doomed_objects,
-                            waived: p.waived.clone(),
-                        })),
-                    };
-                    Job::Attestable { warnings, unit }
-                }
-            })
-        };
-        let (signer_id, owner) = (signer.as_str(), Owner::of(project));
-        let done = std::thread::scope(|scope| {
-            let (tx, rx) = std::sync::mpsc::channel::<Job>();
-            let run3 = run3.as_ref();
-            let writer = scope.spawn(move || {
-                let mut say = |l: &str| eprintln!("{l}");
-                let mut stores = StoreLoop::new(store, mode, signer_id, owner, &mut say);
-                // The run's objects before any record that names them.
-                if let Some(r) = run3 {
-                    stores.put_objects(&r.objects);
-                    stores.put_run_state(r);
-                    stores.put_run_objects(r);
-                }
-                for job in rx {
-                    stores.apply(job);
-                }
-                stores.finish()
-            });
-            in_order(&indices, jobs, prepare, |_, job| {
-                if let Some(job) = job {
-                    let _ = tx.send(job);
-                }
-            });
-            drop(tx);
-            writer
-                .join()
-                .unwrap_or_else(|p| std::panic::resume_unwind(p))
-        });
-        attested += done.attested;
-        refused += done.refused;
-        superseded += done.superseded;
-        signed_only += done.signed_only;
-        outcomes.extend(done.outcomes);
-        errors.extend(done.errors);
-        store_failures.extend(done.store_failures);
-        dropped_roots.extend(done.dropped_roots);
-        dropped_objects.extend(done.dropped_objects);
-        if let Some(r) = &run3 {
-            crate::plan::timing(
-                &format!(
-                    "{}: format-3 run: {} hdr, {} tables, 1 shape, {} state object(s) over {} unit(s); objects {} bytes put, records {} bytes stored, {} batch(es)",
-                    project.label(),
-                    r.headers.len(),
-                    r.tables.len(),
-                    usize::from(r.state.is_some()),
-                    r.units.len(),
-                    done.objects_bytes,
-                    done.records_bytes,
-                    done.batches
-                ),
-                t_check,
-            );
-        }
-        crate::plan::timing(
-            &format!(
-                "check, sign and store {} unit(s) of {} ({jobs} at a time)",
-                units.len(),
+        let unit_labels: Vec<String> = units.into_iter().map(|(_, _, label)| label).collect();
+        PreparedProject::Ran(Box::new(RanProject {
+            pi,
+            mine,
+            out,
+            seen,
+            unit_labels,
+            verdicts,
+            run3,
+            manifest_bases,
+            unit_jobs,
+            check_sign_elapsed: t_check.elapsed(),
+            tm_check_ns: tm_check.load(std::sync::atomic::Ordering::Relaxed),
+            tm_warn_ns: tm_warn.load(std::sync::atomic::Ordering::Relaxed),
+            tm_sign_ns: tm_sign.load(std::sync::atomic::Ordering::Relaxed),
+        }))
+    };
+
+    // Serialized store-and-report sink: runs strictly in `involved` order on
+    // the calling thread so store writes/batches, supersession reads, stderr
+    // reporting, outcomes, errors and exit codes remain deterministic and
+    // conflict-free across all store backends.
+    let commit_project = |_: usize, prepared: PreparedProject<'_>| match prepared {
+        PreparedProject::StartFailed { pi, mine, err } => {
+            let project = &ctx.projects[pi];
+            let msg = format!(
+                "running the tests of {} with the collectors: {err:#}",
                 project.label()
-            ),
-            t_check,
-        );
-        if vci_core::metrics::on() {
-            let g = |f: &std::sync::atomic::AtomicU64| {
-                f.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
-            };
-            vci_core::timing_line!(
-                "{}: thread-seconds: check (capture inputs, tree, taints) {:.1}, warnings {:.1}, sign {:.1}, find superseded {:.1}; store and remove superseded (one writer thread, one batch) {:.1} (manifests {:.1}, removals {:.1})",
-                project.label(),
-                g(&tm_check),
-                g(&tm_warn),
-                g(&tm_sign),
-                g(&tm_supersede),
-                done.store_secs,
-                done.manifest_secs,
-                done.remove_secs
             );
-            for line in store.timing_report() {
-                vci_core::timing_line!("{}: {line}", project.label());
-            }
-            let ns =
-                |i: usize| SUPERSEDE_NS[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
-            vci_core::timing_line!(
-                "{}: supersession thread-seconds: list {:.1}, read payloads {:.1}, moved on {:.1}, manifests or headers {:.1}; {} earlier commit(s) asked about",
-                project.label(),
-                ns(0),
-                ns(1),
-                ns(2),
-                ns(3),
-                moved_on.commits.lock().map(|c| c.len()).unwrap_or(0)
-            );
-        }
-        for f in &mine {
-            if !seen.contains(f.test_id.as_str()) {
+            eprintln!("vci: error: {msg}");
+            errors.push(msg);
+            unrun.insert(pi);
+            let why = "the run with the collectors could not be started or collected";
+            for f in &mine {
                 refused += 1;
-                let why = "the collector produced no output for it";
-                eprintln!("vci: not attesting {}: {why}", f.test_id);
                 outcomes.push(UnitOutcome::refused(
                     f.test_id.as_str(),
                     project,
@@ -3547,7 +3497,324 @@ pub fn run_units(
                 ));
             }
         }
-    }
+        PreparedProject::Ran(ran) => {
+            let RanProject {
+                pi,
+                mine,
+                out,
+                seen,
+                unit_labels,
+                verdicts,
+                run3,
+                mut manifest_bases,
+                unit_jobs,
+                check_sign_elapsed,
+                tm_check_ns,
+                tm_warn_ns,
+                tm_sign_ns,
+            } = *ran;
+            let project = &ctx.projects[pi];
+            let t_commit = std::time::Instant::now();
+            match (exit, out.exit_code) {
+                (Some(0), c) => exit = c,
+                (Some(_), None) => exit = None,
+                _ => {}
+            }
+            let t = std::time::Instant::now();
+            if !manifest_bases.is_empty() && mode == StoreMode::Write {
+                // A base the store refused is not relied on: its units' manifests
+                // are encoded whole instead (each then stored, or refused with
+                // its unit, on its own), so no unit is attested on a manifest
+                // that cannot be read back.
+                let mut stored_roots = BTreeSet::new();
+                let mut refused_roots = BTreeSet::new();
+                for b in manifest_bases.values() {
+                    let root = b.root();
+                    if !stored_roots.insert(root.clone()) {
+                        continue;
+                    }
+                    if let Err(e) = store.put_manifest(&root, b.to_compact().as_bytes()) {
+                        eprintln!(
+                            "vci: warning: storing the units' shared input manifest: {e}; storing each unit's input manifest whole instead"
+                        );
+                        refused_roots.insert(root);
+                    }
+                }
+                manifest_bases.retain(|_, b| !refused_roots.contains(&b.root()));
+                let sizes: Vec<usize> = manifest_bases.values().map(|b| b.entries.len()).collect();
+                crate::plan::timing(
+                    &format!(
+                        "{}: shared input manifests: {} group(s) of units, {} to {} entries each stored once",
+                        project.label(),
+                        manifest_bases.len(),
+                        sizes.iter().min().copied().unwrap_or(0),
+                        sizes.iter().max().copied().unwrap_or(0)
+                    ),
+                    t,
+                );
+            }
+            let tm_supersede = std::sync::atomic::AtomicU64::new(0);
+            let add_sup = |since: std::time::Instant| {
+                tm_supersede.fetch_add(
+                    since.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            };
+            // Batch-read stored attestations for supersession once across all
+            // attestable units in this project (after `adapter_run` + signing,
+            // so concurrent local writes during a test run are observed and the
+            // store serves one batched listing/read instead of one per unit).
+            let supersede_candidates: Vec<std::sync::Mutex<Option<SupersedeCandidates>>> = {
+                let t = std::time::Instant::now();
+                let mut batch_indices: Vec<usize> = Vec::new();
+                let mut batch_reqs: Vec<SupersessionRequest<'_>> = Vec::new();
+                if mode == StoreMode::Write {
+                    for (i, v) in verdicts.iter().enumerate() {
+                        if let Some(Verdict::Attestable {
+                            a,
+                            signed: Some(Ok(_)),
+                            ..
+                        }) = v.as_ref()
+                        {
+                            let tc = &a.predicate.core.toolchain;
+                            batch_indices.push(i);
+                            batch_reqs.push(SupersessionRequest {
+                                test_id: a.predicate.core.test_id.as_str(),
+                                commit: a.predicate.core.commit.as_str(),
+                                platform: format!("{}-{}", tc.os, tc.arch),
+                            });
+                        }
+                    }
+                }
+                let mut slots: Vec<Option<SupersedeCandidates>> =
+                    (0..unit_labels.len()).map(|_| None).collect();
+                if !batch_reqs.is_empty() {
+                    match load_supersession_candidates(
+                        store,
+                        &batch_reqs,
+                        &signer,
+                        &unit_columns,
+                        unit_window,
+                    ) {
+                        Ok(per_unit) => {
+                            for (idx, cands) in batch_indices.into_iter().zip(per_unit) {
+                                slots[idx] = Some(Ok(cands));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            for idx in batch_indices {
+                                slots[idx] = Some(Err(msg.clone()));
+                            }
+                        }
+                    }
+                }
+                add_sup(t);
+                slots.into_iter().map(std::sync::Mutex::new).collect()
+            };
+            // Each unit made ready to store on the pool (what it supersedes
+            // found, its manifest encoded on its group's shared one) and handed
+            // in unit order to one writer thread, which stores it in the
+            // project's write batch (one transaction) as soon as it and every
+            // unit before it are ready, and reports it.
+            let verdicts: Vec<std::sync::Mutex<Option<Verdict>>> =
+                verdicts.into_iter().map(std::sync::Mutex::new).collect();
+            let indices: Vec<usize> = (0..unit_labels.len()).collect();
+            let prepare = |&i: &usize| -> Option<Job> {
+                let v = verdicts[i].lock().ok()?.take()?;
+                let label = unit_labels[i].clone();
+                Some(match v {
+                    Verdict::Refused {
+                        reason,
+                        reasons,
+                        taints,
+                    } => Job::Refused {
+                        label,
+                        reason,
+                        reasons,
+                        taints,
+                    },
+                    Verdict::Attestable {
+                        a,
+                        warnings,
+                        signed,
+                    } => {
+                        let signed = signed.unwrap_or_else(|| Err(anyhow::anyhow!("not signed")));
+                        let t = std::time::Instant::now();
+                        // The same signer's stored attestations of the unit it
+                        // supersedes, removed once it is stored; signing only,
+                        // nothing is superseded.
+                        let doomed = if signed.is_ok() && mode == StoreMode::Write {
+                            let cands = supersede_candidates[i]
+                                .lock()
+                                .ok()
+                                .and_then(|mut g| g.take())
+                                .unwrap_or_else(|| Ok(Vec::new()));
+                            superseded_by(
+                                store,
+                                &ctx.repo,
+                                &a.predicate,
+                                &a.manifest,
+                                &moved_on,
+                                &live_trees,
+                                &hdr_platforms,
+                                cands,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        add_sup(t);
+                        let doomed_objects: BTreeMap<String, Vec<String>> = doomed
+                            .iter()
+                            .filter(|d| !d.objects.is_empty())
+                            .map(|d| (d.env.key.clone(), d.objects.clone()))
+                            .collect();
+                        let doomed: Vec<StoredEnvelope> =
+                            doomed.into_iter().map(|d| d.env).collect();
+                        let p = &a.predicate;
+                        let unit = match signed {
+                            Err(e) => Err((label, e)),
+                            Ok(Signed { record, columns }) => Ok(Box::new(ToStore {
+                                // A format-1 record's manifest, encoded on its
+                                // group's shared one; a format-3 record has
+                                // none (its inputs are in the run's objects).
+                                manifest: match (mode, &columns) {
+                                    (StoreMode::SignOnly, _) | (StoreMode::Write, Some(_)) => None,
+                                    (StoreMode::Write, None) => {
+                                        Some(match manifest_bases.get(&group_key(&out.files[i])) {
+                                            Some(b) => a.manifest.to_compact_on(b),
+                                            None => a.manifest.to_compact(),
+                                        })
+                                    }
+                                },
+                                entries: a.manifest.entries.len(),
+                                label,
+                                test_id: p.core.test_id.clone(),
+                                input_root: p.core.input_root.clone(),
+                                storage_key: storage_key(&vci_core::ResolvedPredicate::v1(p)),
+                                hint: record_hint(p),
+                                envelope: record,
+                                columns,
+                                doomed,
+                                doomed_objects,
+                                waived: p.waived.clone(),
+                            })),
+                        };
+                        Job::Attestable { warnings, unit }
+                    }
+                })
+            };
+            let (signer_id, owner) = (signer.as_str(), Owner::of(project));
+            let done = std::thread::scope(|scope| {
+                let (tx, rx) = std::sync::mpsc::channel::<Job>();
+                let run3 = run3.as_ref();
+                let writer = scope.spawn(move || {
+                    let mut say = |l: &str| eprintln!("{l}");
+                    let mut stores = StoreLoop::new(store, mode, signer_id, owner, &mut say);
+                    // The run's objects before any record that names them.
+                    if let Some(r) = run3 {
+                        stores.put_objects(&r.objects);
+                        stores.put_run_state(r);
+                        stores.put_run_objects(r);
+                    }
+                    for job in rx {
+                        stores.apply(job);
+                    }
+                    stores.finish()
+                });
+                in_order(&indices, jobs, prepare, |_, job| {
+                    if let Some(job) = job {
+                        let _ = tx.send(job);
+                    }
+                });
+                drop(tx);
+                writer
+                    .join()
+                    .unwrap_or_else(|p| std::panic::resume_unwind(p))
+            });
+            attested += done.attested;
+            refused += done.refused;
+            superseded += done.superseded;
+            signed_only += done.signed_only;
+            outcomes.extend(done.outcomes);
+            errors.extend(done.errors);
+            store_failures.extend(done.store_failures);
+            dropped_roots.extend(done.dropped_roots);
+            dropped_objects.extend(done.dropped_objects);
+            let total_check_commit = check_sign_elapsed + t_commit.elapsed();
+            if let Some(r) = &run3 {
+                vci_core::timing_line!(
+                    "{}: format-3 run: {} hdr, {} tables, 1 shape, {} state object(s) over {} unit(s); objects {} bytes put, records {} bytes stored, {} batch(es) ({:.1}s)",
+                    project.label(),
+                    r.headers.len(),
+                    r.tables.len(),
+                    usize::from(r.state.is_some()),
+                    r.units.len(),
+                    done.objects_bytes,
+                    done.records_bytes,
+                    done.batches,
+                    total_check_commit.as_secs_f64()
+                );
+            }
+            vci_core::timing_line!(
+                "check, sign and store {} unit(s) of {} ({unit_jobs} at a time) ({:.1}s)",
+                unit_labels.len(),
+                project.label(),
+                total_check_commit.as_secs_f64()
+            );
+            if vci_core::metrics::on() {
+                let s = |ns: u64| ns as f64 / 1e9;
+                vci_core::timing_line!(
+                    "{}: thread-seconds: check (capture inputs, tree, taints) {:.1}, warnings {:.1}, sign {:.1}, find superseded {:.1}; store and remove superseded (one writer thread, one batch) {:.1} (manifests {:.1}, removals {:.1})",
+                    project.label(),
+                    s(tm_check_ns),
+                    s(tm_warn_ns),
+                    s(tm_sign_ns),
+                    s(tm_supersede.load(std::sync::atomic::Ordering::Relaxed)),
+                    done.store_secs,
+                    done.manifest_secs,
+                    done.remove_secs
+                );
+                for line in store.timing_report() {
+                    vci_core::timing_line!("{}: {line}", project.label());
+                }
+                let ns = |i: usize| {
+                    SUPERSEDE_NS[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
+                };
+                vci_core::timing_line!(
+                    "{}: supersession thread-seconds: list {:.1}, read payloads {:.1}, moved on {:.1}, manifests or headers {:.1}; {} earlier commit(s) asked about",
+                    project.label(),
+                    ns(0),
+                    ns(1),
+                    ns(2),
+                    ns(3),
+                    moved_on.commits.lock().map(|c| c.len()).unwrap_or(0)
+                );
+            }
+            for f in &mine {
+                if !seen.contains(f.test_id.as_str()) {
+                    refused += 1;
+                    let why = "the collector produced no output for it";
+                    eprintln!("vci: not attesting {}: {why}", f.test_id);
+                    outcomes.push(UnitOutcome::refused(
+                        f.test_id.as_str(),
+                        project,
+                        why.to_owned(),
+                        vec![why.to_owned()],
+                    ));
+                }
+            }
+        }
+    };
+
+    in_order_with_conflicts(
+        &project_schedules,
+        &dispatch_order,
+        jobs,
+        projects_conflict,
+        run_project,
+        commit_project,
+    );
     if signed_only > 0 {
         eprintln!(
             "vci: not storing {signed_only} attestation(s): the {} store is shared and vci ci was not given --push",
@@ -5373,6 +5640,179 @@ mod tests {
     }
 
     #[test]
+    fn in_order_with_conflicts_runs_independent_projects_concurrently_and_sinks_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let items = vec![
+            ProjectSchedule {
+                pi: 0,
+                exclusive: false,
+                dir: Utf8PathBuf::from("/repo/py"),
+                scratch: vec![],
+                est_ms: 50,
+            },
+            ProjectSchedule {
+                pi: 1,
+                exclusive: true, // go: must not overlap with any other project
+                dir: Utf8PathBuf::from("/repo/go"),
+                scratch: vec![],
+                est_ms: 100,
+            },
+            ProjectSchedule {
+                pi: 2,
+                exclusive: false,
+                dir: Utf8PathBuf::from("/repo/rails"),
+                scratch: vec![Utf8PathBuf::from("/repo/rails/vendor/bundle")],
+                est_ms: 300,
+            },
+            ProjectSchedule {
+                pi: 3,
+                exclusive: false,
+                dir: Utf8PathBuf::from("/repo/rspec"),
+                scratch: vec![Utf8PathBuf::from("/repo/rspec/vendor/bundle")],
+                est_ms: 400,
+            },
+            ProjectSchedule {
+                pi: 4,
+                exclusive: false,
+                // Overlaps with pi=2 (/repo/rails): must never run concurrently with pi=2.
+                dir: Utf8PathBuf::from("/repo/rails/sub"),
+                scratch: vec![],
+                est_ms: 200,
+            },
+        ];
+
+        let order = project_dispatch_order(&items);
+        // Exclusive first (index 1), then longest-first non-exclusive (3, 2, 4, 0).
+        assert_eq!(order, vec![1, 3, 2, 4, 0]);
+
+        let active = std::sync::Mutex::new(Vec::<usize>::new());
+        let max_parallel = AtomicUsize::new(0);
+        let me = std::thread::current().id();
+        let mut sunk = Vec::new();
+
+        in_order_with_conflicts(
+            &items,
+            &order,
+            4,
+            projects_conflict,
+            |item, _| {
+                {
+                    let mut running = active.lock().unwrap();
+                    for &other in running.iter() {
+                        assert!(
+                            !projects_conflict(item, &items[other]),
+                            "conflicting projects {} and {} overlapped",
+                            item.pi,
+                            items[other].pi
+                        );
+                    }
+                    running.push(item.pi);
+                    max_parallel.fetch_max(running.len(), Ordering::SeqCst);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                {
+                    let mut running = active.lock().unwrap();
+                    let pos = running.iter().position(|&p| p == item.pi).unwrap();
+                    running.swap_remove(pos);
+                }
+                item.pi * 10
+            },
+            |i, r| {
+                assert_eq!(std::thread::current().id(), me);
+                sunk.push((i, r));
+            },
+        );
+
+        assert_eq!(sunk, vec![(0, 0), (1, 10), (2, 20), (3, 30), (4, 40)]);
+        // Independent projects (3, 2, 0) can run concurrently -> max_parallel >= 2.
+        assert!(
+            max_parallel.load(Ordering::SeqCst) >= 2,
+            "expected concurrent execution of non-conflicting projects, got max_parallel={}",
+            max_parallel.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn in_order_with_conflicts_respects_jobs_bound_and_shared_scratch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let a = ProjectSchedule {
+            pi: 0,
+            exclusive: false,
+            dir: Utf8PathBuf::from("/repo/crate-a"),
+            scratch: vec![Utf8PathBuf::from("/shared/target")],
+            est_ms: 10,
+        };
+        let b = ProjectSchedule {
+            pi: 1,
+            exclusive: false,
+            dir: Utf8PathBuf::from("/repo/crate-b"),
+            scratch: vec![Utf8PathBuf::from("/shared/target/debug")],
+            est_ms: 10,
+        };
+        let c = ProjectSchedule {
+            pi: 2,
+            exclusive: false,
+            // Component prefix check: /repo/crate-a2 does NOT overlap /repo/crate-a.
+            dir: Utf8PathBuf::from("/repo/crate-a2"),
+            scratch: vec![Utf8PathBuf::from("/other/target")],
+            est_ms: 10,
+        };
+        assert!(projects_conflict(&a, &b));
+        assert!(!projects_conflict(&a, &c));
+        assert!(!projects_conflict(&b, &c));
+
+        // jobs == 1 runs strictly serially, sinking each item before starting the next.
+        let items = vec![a, b, c];
+        let order = project_dispatch_order(&items);
+        let worked = AtomicUsize::new(0);
+        in_order_with_conflicts(
+            &items,
+            &order,
+            1,
+            projects_conflict,
+            |_, active| {
+                assert_eq!(active, 1);
+                worked.fetch_add(1, Ordering::SeqCst)
+            },
+            |i, n| {
+                assert_eq!(n, i);
+                assert_eq!(worked.load(Ordering::SeqCst), i + 1);
+            },
+        );
+
+        // jobs == 2 never exceeds 2 active workers.
+        let indep: Vec<ProjectSchedule> = (0..6)
+            .map(|pi| ProjectSchedule {
+                pi,
+                exclusive: false,
+                dir: Utf8PathBuf::from(format!("/repo/p{pi}")),
+                scratch: vec![],
+                est_ms: 10,
+            })
+            .collect();
+        let order = project_dispatch_order(&indep);
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let mut got = Vec::new();
+        in_order_with_conflicts(
+            &indep,
+            &order,
+            2,
+            projects_conflict,
+            |item, _| {
+                let cur = running.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                running.fetch_sub(1, Ordering::SeqCst);
+                item.pi
+            },
+            |i, pi| got.push((i, pi)),
+        );
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        assert_eq!(got, vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]);
+    }
+
+    #[test]
     fn cached_checkout_answers_as_the_direct_one() {
         let dir = tempfile::tempdir().unwrap();
         let root = Utf8Path::from_path(dir.path()).unwrap().to_owned();
@@ -6883,7 +7323,10 @@ mod tests {
             fn caps(&self) -> Caps {
                 Caps::LOCAL.with_lazy_values(true).with_objects(true)
             }
-            fn list_units(&self, test_ids: &[&str]) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
+            fn list_units(
+                &self,
+                test_ids: &[&str],
+            ) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
                 self.inner.list_units(test_ids)
             }
             fn list_all(&self) -> Result<Vec<StoredEnvelope>, StoreError> {
@@ -7065,7 +7508,10 @@ mod tests {
                     .with_objects(self.with_columns)
                     .with_columns(self.with_columns)
             }
-            fn list_units(&self, test_ids: &[&str]) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
+            fn list_units(
+                &self,
+                test_ids: &[&str],
+            ) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
                 self.list_units_calls.fetch_add(1, Ordering::SeqCst);
                 self.inner.list_units(test_ids)
             }
@@ -7076,7 +7522,10 @@ mod tests {
                 self.read_values_calls.fetch_add(1, Ordering::SeqCst);
                 self.inner.read_values(envs)
             }
-            fn read_units(&self, test_ids: &[&str]) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
+            fn read_units(
+                &self,
+                test_ids: &[&str],
+            ) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
                 self.read_units_calls.fetch_add(1, Ordering::SeqCst);
                 let mut units = self.inner.list_units(test_ids)?;
                 {

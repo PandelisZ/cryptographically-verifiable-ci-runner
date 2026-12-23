@@ -419,6 +419,7 @@ module VciCollector
     DS = ::Dir.singleton_class
     FILE = %i[exist? directory? symlink? file? expand_path realpath stat lstat join dirname basename extname
               fnmatch binread].to_h { |m| [m, FS.instance_method(m)] }.freeze
+    FILE_OPEN = FS.instance_method(:open)
     DIR = %i[children pwd].to_h { |m| [m, DS.instance_method(m)] }.freeze
     # IO.popen, for the collector's own `git check-ignore` at exit
     # (Output.ignored_children).
@@ -427,6 +428,10 @@ module VciCollector
     class << self
       def popen(*args, **kw, &blk)
         POPEN.bind_call(::IO, *args, **kw, &blk)
+      end
+
+      def open(*args, **kw, &blk)
+        FILE_OPEN.bind_call(::File, *args, **kw, &blk)
       end
 
       FILE.each_key do |m|
@@ -7294,28 +7299,125 @@ module VciCollector
       done[:files].merge!(found[:files] || {})
     end
 
+    # Thresholds for spawning forked worker processes (`Batch.fork_own`).
+    # Ruby's `Digest::SHA256` holds the GVL and runs pure-C SHA-256; switching
+    # to `OpenSSL::Digest` (hardware SHA-NI/AVX2 in libcrypto) with a reused
+    # 64 KiB read buffer via `Real.open` cuts single-process hashing ~4-5x.
+    # Ruby `Thread`s serialize on the GVL for small files and run slower;
+    # `fork` bypasses the GVL and scales cleanly once work exceeds fork+IPC
+    # overhead (large installed file sets, large archive totals, or cold
+    # `read_archive` tarball unpacking).
+    READ_BUF_BYTES = 65_536
+    PARALLEL_FILES_MIN = 1_500
+    PARALLEL_ARCHIVE_BYTES_MIN = 32 * 1024 * 1024
+    PARALLEL_COLD_ARCHIVES_MIN = 2
+
     def check(specs, files_by_gem)
       return [] if specs.empty?
       require "digest/sha2"
       out = []
+      eligible = []
       specs.each do |s|
         next if s.respond_to?(:default_gem?) && s.default_gem?
         src = Gems.source_of(s)
         next if src.start_with?("path ")
         if src.start_with?("git ")
-          out << "ruby:git-gem-without-revision:#{s.name}" if src.strip == "git"
+          eligible << [:git, s, nil]
           next # a git checkout is compared to its locked revision by vci (see README)
         end
         files = (files_by_gem[s.full_name] || []).uniq
         next if files.empty?
-        own = (done[:gems][s.full_name] ||= gem_problems(s))
-        unless own.empty?
-          out.concat(own)
+        eligible << [:gem, s, files]
+      end
+
+      # Batch-hash unmemoized `.gem` archives once using hardware-accelerated
+      # SHA-256 (parallelized via fork on large archive sets).
+      archives_to_hash = []
+      seen_archives = {}
+      eligible.each do |kind, s, _|
+        next unless kind == :gem
+        next if done[:gems].key?(s.full_name)
+        archive = s.respond_to?(:cache_file) ? s.cache_file : nil
+        next unless archive && !seen_archives[archive] && !(@archive_sha256 && @archive_sha256.key?(archive))
+        next unless VciCollector.quiet { Real.file?(archive) }
+        seen_archives[archive] = true
+        archives_to_hash << archive
+      end
+      warm_archive_sha256s(archives_to_hash) unless archives_to_hash.empty?
+
+      # Evaluate per-gem archive problems and gather specs that need file
+      # comparison.
+      known = done[:files]
+      pending = []
+      eligible.each do |kind, s, files|
+        if kind == :git
+          pending << [:git, s, nil, nil]
           next
         end
-        known = done[:files]
+        own = (done[:gems][s.full_name] ||= gem_problems(s))
+        unless own.empty?
+          pending << [:own, s, files, own]
+          next
+        end
         todo = files.reject { |f| known.key?([s.full_name, f]) }
-        compare(s, s.cache_file, todo).each { |f, r| known[[s.full_name, f]] = r } unless todo.empty?
+        pending << [:cmp, s, files, todo]
+      end
+
+      # Resolve archive indices (loading warm cache entries in-process and
+      # unpacking cold `.gem` tarballs in parallel across forked workers).
+      needed_archives = []
+      seen_idx = {}
+      pending.each do |kind, s, _, todo|
+        next unless kind == :cmp && !todo.empty?
+        archive = s.cache_file
+        next if seen_idx[archive] || (@indexes && @indexes.key?(archive))
+        seen_idx[archive] = true
+        needed_archives << archive
+      end
+      warm_archive_indexes(needed_archives) unless needed_archives.empty?
+
+      # Collect all unique installed gem files that actually need hashing
+      # against archive entries and hash them in one batched pass.
+      files_to_hash = []
+      seen_files = {}
+      wants_by_spec = {}
+      pending.each do |kind, s, _, todo|
+        next unless kind == :cmp && !todo.empty?
+        root = VciCollector.quiet { Real.expand_path(s.full_gem_path) }
+        prefix = "#{root}/"
+        index = archive_index(s.cache_file)
+        want = {}
+        todo.each do |f|
+          next unless VciCollector.inside?(f, root) && VciCollector.quiet { Real.file?(f) }
+          rel = f.delete_prefix(prefix)
+          want[rel] = f
+          entries = index[rel]
+          next unless entries && entries.any? { |_, file, _| file }
+          next if seen_files[f]
+          seen_files[f] = true
+          files_to_hash << f
+        end
+        wants_by_spec[s.full_name] = want
+      end
+      digests = files_to_hash.empty? ? {} : hash_installed_files(files_to_hash)
+
+      # Assemble verdicts and taints in exact `specs` and archive order.
+      pending.each do |kind, s, files, payload|
+        if kind == :git
+          src = Gems.source_of(s)
+          out << "ruby:git-gem-without-revision:#{s.name}" if src.strip == "git"
+          next
+        end
+        if kind == :own
+          out.concat(payload)
+          next
+        end
+        todo = payload
+        unless todo.empty?
+          compare(s, s.cache_file, todo, digests: digests, want: wants_by_spec[s.full_name]).each do |f, r|
+            known[[s.full_name, f]] = r
+          end
+        end
         # In the order of a comparison of all of them at once: the files
         # that differ, in the archive's order, then those it lacks.
         found = files.filter_map { |f| known[[s.full_name, f]] }.select { |t, _| t }
@@ -7327,11 +7429,197 @@ module VciCollector
       ["ruby:gem-verify:#{e.class}: #{e.message}"]
     end
 
+    def openssl_digest?
+      return @openssl_digest unless @openssl_digest.nil?
+      @openssl_digest = VciCollector.quiet do
+        require "openssl"
+        defined?(::OpenSSL::Digest) ? true : false
+      rescue LoadError
+        false
+      end
+    end
+
+    def new_sha256
+      openssl_digest? ? ::OpenSSL::Digest.new("SHA256") : ::Digest::SHA256.new
+    end
+
+    def hash_file_into(path, sha, buf)
+      sha.reset
+      Real.open(path, "rb") { |io| sha.update(buf) while io.read(READ_BUF_BYTES, buf) }
+      sha
+    end
+
+    def sha256_bytes_hex(bytes, sha = new_sha256)
+      sha.reset
+      sha.hexdigest(bytes)
+    end
+
+    def sha256_bytes_digest(bytes, sha = new_sha256)
+      sha.reset
+      sha.digest(bytes)
+    end
+
+    def gem_verify_jobs
+      n = VciCollector.quiet do
+        env = ENV["VCI_JOBS"].to_s.strip
+        if !env.empty? && env.match?(/\A[1-9]\d*\z/)
+          env.to_i
+        else
+          require "etc"
+          Etc.nprocessors
+        end
+      rescue StandardError
+        1
+      end
+      [[n, 1].max, 4].min
+    end
+
+    # Execute `blk.call(chunk)` across up to `jobs` processes using
+    # `Batch.fork_own` (so the collector does not emit a `process:fork` taint),
+    # returning one result per item in the original input order. Falls back to
+    # single-process execution when `jobs <= 1`, `items.size <= 1`, or `fork`
+    # is unavailable.
+    def fork_map(items, jobs: gem_verify_jobs, &blk)
+      return blk.call(items) if items.empty? || jobs <= 1 || items.size <= 1 || !Process.respond_to?(:fork)
+
+      workers = [jobs, items.size].min
+      chunks = Array.new(workers) { [] }
+      items.each_with_index { |it, i| chunks[i % workers] << [i, it] }
+
+      pipes = []
+      unforked = []
+      chunks[1..].each do |ch|
+        r, w = VciCollector.quiet { IO.pipe }
+        pid = begin
+          VciCollector::Batch.fork_own
+        rescue NotImplementedError, SystemCallError
+          r.close
+          w.close
+          nil
+        end
+        if pid.nil? && Process.respond_to?(:fork)
+          # Distinguish child (returned nil from fork) vs rescue fallback:
+          # rescue already closed `w`.
+          if !w.closed?
+            code = 1
+            begin
+              r.close
+              w.binmode
+              res = VciCollector.quiet { blk.call(ch.map(&:last)) }
+              w.write(Marshal.dump([:ok, ch.each_index.map { |k| [ch[k][0], res[k]] }]))
+              w.close
+              code = 0
+            rescue Exception => e # rubocop:disable Lint/RescueException
+              begin
+                w.write(Marshal.dump([:err, e.class.name, e.message.to_s])) unless w.closed?
+                w.close unless w.closed?
+              rescue StandardError
+                nil
+              end
+              code = 0
+            ensure
+              Process.exit!(code)
+            end
+          else
+            unforked << ch
+          end
+        elsif pid
+          w.close
+          pipes << [r, pid]
+        else
+          unforked << ch
+        end
+      end
+
+      out = Array.new(items.size)
+      ([chunks[0]] + unforked).each do |ch|
+        res = blk.call(ch.map(&:last))
+        ch.each_index { |k| out[ch[k][0]] = res[k] }
+      end
+
+      first_err = nil
+      pipes.each do |r, pid|
+        r.binmode
+        blob = r.read
+        r.close
+        _, st = Process.wait2(pid)
+        if !st.success? || blob.nil? || blob.empty?
+          first_err ||= RuntimeError.new("gem verify worker failed (status #{st.exitstatus || st.termsig})")
+          next
+        end
+        tag, a, b = Marshal.load(blob) # rubocop:disable Security/MarshalLoad
+        if tag == :ok
+          a.each { |i, val| out[i] = val }
+        else
+          first_err ||= RuntimeError.new("#{a}: #{b}")
+        end
+      end
+      raise first_err if first_err
+      out
+    end
+
+    def warm_archive_sha256s(archives, jobs: gem_verify_jobs, parallel_bytes_min: PARALLEL_ARCHIVE_BYTES_MIN)
+      @archive_sha256 ||= {}
+      todo = archives.reject { |a| @archive_sha256.key?(a) }
+      return if todo.empty?
+      total_bytes = VciCollector.quiet { todo.sum { |a| Real.stat(a).size rescue 0 } }
+      use_jobs = total_bytes >= parallel_bytes_min ? jobs : 1
+      digests = fork_map(todo, jobs: use_jobs) do |chunk|
+        VciCollector.quiet do
+          sha = new_sha256
+          buf = String.new(capacity: READ_BUF_BYTES, encoding: Encoding::BINARY)
+          chunk.map { |a| hash_file_into(a, sha, buf).hexdigest }
+        end
+      end
+      todo.each_with_index { |a, i| @archive_sha256[a] = digests[i] }
+    end
+
+    def warm_archive_indexes(archives, jobs: gem_verify_jobs, parallel_cold_min: PARALLEL_COLD_ARCHIVES_MIN)
+      @indexes ||= {}
+      cold = []
+      digest = new_sha256
+      archives.each do |archive|
+        next if @indexes.key?(archive)
+        sha = archive_sha256(archive)
+        idx = load_cached_index(sha, digest: digest)
+        if idx.nil?
+          cold << [archive, sha]
+        else
+          @indexes[archive] = idx
+        end
+      end
+      return if cold.empty?
+      use_jobs = cold.size >= parallel_cold_min ? jobs : 1
+      built = fork_map(cold, jobs: use_jobs) do |chunk|
+        chunk.map do |archive, sha|
+          idx = read_archive(archive)
+          save_index(sha, idx)
+          idx
+        end
+      end
+      cold.each_with_index { |(archive, _), i| @indexes[archive] = built[i] }
+    end
+
+    def hash_installed_files(paths, jobs: gem_verify_jobs, parallel_min: PARALLEL_FILES_MIN)
+      return {} if paths.empty?
+      use_jobs = paths.size >= parallel_min ? jobs : 1
+      digests = fork_map(paths, jobs: use_jobs) do |chunk|
+        VciCollector.quiet do
+          sha = new_sha256
+          buf = String.new(capacity: READ_BUF_BYTES, encoding: Encoding::BINARY)
+          chunk.map { |p| hash_file_into(p, sha, buf).digest }
+        end
+      end
+      out = {}
+      paths.each_with_index { |p, i| out[p] = digests[i] }
+      out
+    end
+
     # What is wrong with a gem's archive itself, before any of its files is
     # compared with it: [] or [taint].
     def gem_problems(s)
       archive = s.respond_to?(:cache_file) ? s.cache_file : nil
-      unless archive && File.file?(archive)
+      unless archive && VciCollector.quiet { Real.file?(archive) }
         return ["ruby:gem-unverifiable:#{s.full_name} (no #{s.full_name}.gem in the RubyGems cache to check its installed files against; reinstall it with `gem install --local` or `bundle install --redownload`)"]
       end
       want = lock_checksums[s.full_name]
@@ -7345,29 +7633,42 @@ module VciCollector
     # process and reused both to verify `Gemfile.lock`'s `CHECKSUMS` entry and
     # as the content-addressed cache key for `archive_index`.
     def archive_sha256(archive)
-      (@archive_sha256 ||= {})[archive] ||= VciCollector.quiet { Digest::SHA256.file(archive).hexdigest }
+      (@archive_sha256 ||= {})[archive] ||= VciCollector.quiet do
+        buf = String.new(capacity: READ_BUF_BYTES, encoding: Encoding::BINARY)
+        hash_file_into(archive, new_sha256, buf).hexdigest
+      end
     end
 
     # Each of `files` => [taint or nil, its place in the archive or nil].
     # Each file's content is compared, by its SHA-256, with every entry of
     # that name in the archive's data (archive_index), in the archive's
     # order, as reading the archive and comparing the bytes did.
-    def compare(spec, archive, files)
-      root = File.expand_path(spec.full_gem_path)
+    def compare(spec, archive, files, digests: nil, want: nil)
       res = files.to_h { |f| [f, [nil, nil]] }
-      want = {}
-      files.each do |f|
-        next unless VciCollector.inside?(f, root) && File.file?(f)
-        want[f.delete_prefix("#{root}/")] = f
+      if want.nil?
+        root = VciCollector.quiet { Real.expand_path(spec.full_gem_path) }
+        prefix = "#{root}/"
+        want = {}
+        files.each do |f|
+          next unless VciCollector.inside?(f, root) && VciCollector.quiet { Real.file?(f) }
+          want[f.delete_prefix(prefix)] = f
+        end
       end
       return res if want.empty?
       index = archive_index(archive)
       found = {}
+      sha = nil
+      buf = nil
       want.each do |rel, path|
         entries = (index[rel] || []).select { |_, file, _| file }
         next if entries.empty?
         found[rel] = true
-        have = Digest::SHA256.digest(File.binread(path))
+        have = digests && digests[path]
+        unless have
+          sha ||= new_sha256
+          buf ||= String.new(capacity: READ_BUF_BYTES, encoding: Encoding::BINARY)
+          have = VciCollector.quiet { hash_file_into(path, sha, buf).digest }
+        end
         entries.each do |at, _, digest|
           next if digest == have
           res[path] = ["ruby:gem-modified:#{spec.full_name}:#{rel} (differs from #{File.basename(archive)})", at]
@@ -7399,13 +7700,7 @@ module VciCollector
     def archive_index(archive)
       (@indexes ||= {})[archive] ||= begin
         sha = archive_sha256(archive)
-        idx = nil
-        cache_dirs.each do |dir|
-          path = Real.join(dir, "#{sha}.idx")
-          next unless VciCollector.quiet { Real.exist?(path) }
-          idx = load_index(path, sha)
-          break unless idx.nil?
-        end
+        idx = load_cached_index(sha)
         if idx.nil?
           idx = read_archive(archive)
           save_index(sha, idx)
@@ -7414,12 +7709,23 @@ module VciCollector
       end
     end
 
+    def load_cached_index(sha, digest: new_sha256)
+      cache_dirs.each do |dir|
+        path = Real.join(dir, "#{sha}.idx")
+        next unless VciCollector.quiet { Real.exist?(path) }
+        idx = load_index(path, sha, digest: digest)
+        return idx unless idx.nil?
+      end
+      nil
+    end
+
     def read_archive(archive)
       require "rubygems/package"
       require "zlib"
+      sha = new_sha256
       idx = {}
       at = 0
-      File.open(archive, "rb") do |io|
+      Real.open(archive, "rb") do |io|
         ::Gem::Package::TarReader.new(io) do |tar|
           tar.each do |entry|
             next unless entry.full_name == "data.tar.gz"
@@ -7428,7 +7734,7 @@ module VciCollector
                 data.each do |f|
                   at += 1
                   file = f.file?
-                  (idx[f.full_name] ||= []) << [at, file, file ? Digest::SHA256.digest(f.read.to_s) : nil]
+                  (idx[f.full_name] ||= []) << [at, file, file ? sha256_bytes_digest(f.read.to_s, sha) : nil]
                 end
               end
             end
@@ -7518,11 +7824,11 @@ module VciCollector
           end
         end
       end
-      body_sha = Digest::SHA256.hexdigest(body)
+      body_sha = sha256_bytes_hex(body)
       "#{INDEX_MAGIC}#{archive_sha}\n#{body_sha}\n".b << body
     end
 
-    def decode_index(raw, expected_sha)
+    def decode_index(raw, expected_sha, digest: new_sha256)
       return nil unless raw.is_a?(String)
       bin = raw.b
       header_len = INDEX_MAGIC.bytesize + 65 + 65
@@ -7532,14 +7838,16 @@ module VciCollector
       body_sha_line = bin.byteslice(INDEX_MAGIC.bytesize + 65, 65)
       return nil unless body_sha_line.end_with?("\n".b)
       body = bin.byteslice(header_len, bin.bytesize - header_len)
-      return nil unless Digest::SHA256.hexdigest(body).b == body_sha_line.byteslice(0, 64)
+      return nil unless sha256_bytes_hex(body, digest).b == body_sha_line.byteslice(0, 64)
 
       idx = {}
       pos = 0
       len = body.bytesize
       while pos < len
         return nil if pos + 9 > len
-        name_len, at, flag = body.unpack("NNC", offset: pos)
+        name_len = body.unpack1("N", offset: pos)
+        at = body.unpack1("N", offset: pos + 4)
+        flag = body.getbyte(pos + 8)
         pos += 9
         return nil if at < 1 || (flag != 0 && flag != 1)
         return nil if pos + name_len > len
@@ -7548,9 +7856,9 @@ module VciCollector
         pos += name_len
         if flag == 1
           return nil if pos + 32 > len
-          digest = body.byteslice(pos, 32)
+          entry_digest = body.byteslice(pos, 32)
           pos += 32
-          (idx[name] ||= []) << [at, true, digest]
+          (idx[name] ||= []) << [at, true, entry_digest]
         else
           (idx[name] ||= []) << [at, false, nil]
         end
@@ -7560,9 +7868,9 @@ module VciCollector
       nil
     end
 
-    def load_index(path, expected_sha)
+    def load_index(path, expected_sha, digest: new_sha256)
       raw = VciCollector.quiet { Real.binread(path) }
-      decode_index(raw, expected_sha)
+      decode_index(raw, expected_sha, digest: digest)
     rescue StandardError
       nil
     end
