@@ -710,3 +710,221 @@ fn fetch_with_concurrent_reader_remains_durable_and_recovers_deleted_sqlite_with
     assert_eq!(reader2.candidates("tests/a.test.ts").unwrap().len(), 1);
     assert_eq!(reader2.candidates("tests/b.test.ts").unwrap().len(), 1);
 }
+
+#[test]
+fn cold_db_incremental_fetch_fast_forwards_without_spurious_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    let peer = tmp.path().join("peer");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&seed).unwrap();
+    seed_code_repo(&bare, &seed);
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ],
+    );
+
+    let seed_repo = open_repo(&seed);
+    let seed_store = AttestStore::new(&seed_repo);
+    seed_store
+        .put("tests/a.test.ts", SIGNER, KEY1, br#"{"v":1,"a":1}"#)
+        .unwrap();
+    let env_b = seed_store
+        .put("tests/b.test.ts", SIGNER, KEY1, br#"{"v":1,"b":1}"#)
+        .unwrap();
+    let env_d = seed_store
+        .put("tests/d.test.ts", SIGNER, KEY1, br#"{"v":1,"d":1}"#)
+        .unwrap();
+    seed_store.push(Some("origin")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    seed_store.remove(&env_d).unwrap();
+    seed_store.push(Some("origin")).unwrap();
+    let tip1 = git(&bare, &["rev-parse", "refs/meta/main"]);
+
+    let peer_repo = open_repo(&peer);
+    let peer_store = AttestStore::new(&peer_repo);
+    assert!(peer_store.fetch(Some("origin")).unwrap().found);
+    assert_eq!(git(&peer, &["rev-parse", "refs/meta/local/main"]), tip1);
+
+    // Advance remote to tip2 (add c, delete b).
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    seed_store
+        .put("tests/c.test.ts", SIGNER, KEY1, br#"{"v":1,"c":1}"#)
+        .unwrap();
+    seed_store.remove(&env_b).unwrap();
+    seed_store.push(Some("origin")).unwrap();
+    let tip2 = git(&bare, &["rev-parse", "refs/meta/main"]);
+    assert_ne!(tip1, tip2);
+
+    // Delete SQLite DB while keeping refs/meta/local/main at tip1.
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(peer.join(format!(".git/git-meta.sqlite{ext}")));
+    }
+    assert!(!peer.join(".git/git-meta.sqlite").exists());
+
+    // Cold-DB incremental fetch must fast-forward cleanly to tip2 without
+    // creating a spurious local serialize commit, and leave WAL at 0 B.
+    let res = peer_store.fetch(Some("origin")).unwrap();
+    assert!(res.found);
+    assert_eq!(
+        git(&peer, &["rev-parse", "refs/meta/local/main"]),
+        tip2,
+        "cold-DB incremental fetch must fast-forward directly to remote tip2"
+    );
+    let wal_len = std::fs::metadata(peer.join(".git/git-meta.sqlite-wal"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert_eq!(
+        wal_len, 0,
+        "cold-DB incremental fetch must end with WAL == 0 B"
+    );
+
+    let reader = peer_store.reader().unwrap();
+    assert_eq!(reader.candidates("tests/a.test.ts").unwrap().len(), 1);
+    assert_eq!(reader.candidates("tests/b.test.ts").unwrap().len(), 0);
+    assert_eq!(reader.candidates("tests/c.test.ts").unwrap().len(), 1);
+    assert_eq!(reader.candidates("tests/d.test.ts").unwrap().len(), 0);
+}
+
+#[test]
+fn cold_db_incremental_fetch_preserves_local_edits_before_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    let peer = tmp.path().join("peer");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&seed).unwrap();
+    seed_code_repo(&bare, &seed);
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ],
+    );
+
+    let seed_repo = open_repo(&seed);
+    let seed_store = AttestStore::new(&seed_repo);
+    seed_store
+        .put("tests/a.test.ts", SIGNER, KEY1, br#"{"v":1,"a":1}"#)
+        .unwrap();
+    seed_store.push(Some("origin")).unwrap();
+
+    let peer_repo = open_repo(&peer);
+    let peer_store = AttestStore::new(&peer_repo);
+    assert!(peer_store.fetch(Some("origin")).unwrap().found);
+
+    // Advance remote with c.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    seed_store
+        .put("tests/c.test.ts", SIGNER, KEY1, br#"{"v":1,"c":1}"#)
+        .unwrap();
+    seed_store.push(Some("origin")).unwrap();
+    let tip2 = git(&bare, &["rev-parse", "refs/meta/main"]);
+
+    // Wipe SQLite DB on peer, then write a brand-new local attestation BEFORE
+    // fetching tip2: prior_state_empty is false, so local_only MUST be
+    // serialized and merged with tip2 (not skipped or dropped).
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(peer.join(format!(".git/git-meta.sqlite{ext}")));
+    }
+    peer_store
+        .put(
+            "tests/local_only.test.ts",
+            SIGNER,
+            KEY1,
+            br#"{"v":1,"local":1}"#,
+        )
+        .unwrap();
+
+    assert!(peer_store.fetch(Some("origin")).unwrap().found);
+    assert_ne!(
+        git(&peer, &["rev-parse", "refs/meta/local/main"]),
+        tip2,
+        "local edits present before fetch must produce a merge commit, not overwrite local_ref with tip2"
+    );
+
+    let reader = peer_store.reader().unwrap();
+    assert_eq!(reader.candidates("tests/a.test.ts").unwrap().len(), 1);
+    assert_eq!(reader.candidates("tests/c.test.ts").unwrap().len(), 1);
+    assert_eq!(
+        reader.candidates("tests/local_only.test.ts").unwrap().len(),
+        1
+    );
+    drop(reader);
+
+    // Pushing from peer publishes local_only to origin.
+    peer_store.push(Some("origin")).unwrap();
+    seed_store.fetch(Some("origin")).unwrap();
+    let seed_reader = seed_store.reader().unwrap();
+    assert_eq!(
+        seed_reader
+            .candidates("tests/local_only.test.ts")
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn batch_finish_without_checkpoint_is_durable_and_defers_wal_checkpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&seed).unwrap();
+    seed_code_repo(&bare, &seed);
+
+    let repo = open_repo(&seed);
+    let store = AttestStore::new(&repo);
+    store
+        .put("tests/a.test.ts", SIGNER, KEY1, br#"{"v":1,"a":1}"#)
+        .unwrap();
+
+    // Commit inside a batch with `finish_without_checkpoint()`.
+    {
+        let batch = store.batch().unwrap();
+        store
+            .put("tests/b.test.ts", SIGNER, KEY1, br#"{"v":1,"b":2}"#)
+            .unwrap();
+        batch.finish_without_checkpoint().unwrap();
+    }
+
+    // WAL remains non-empty (close-checkpoint was suppressed by
+    // SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE), yet a fresh reader sees both rows.
+    let wal_path = seed.join(".git/git-meta.sqlite-wal");
+    let wal_after_defer = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(
+        wal_after_defer > 0,
+        "finish_without_checkpoint should defer WAL checkpointing instead of checkpointing on close"
+    );
+    {
+        let reader = store.reader().unwrap();
+        assert_eq!(reader.candidates("tests/a.test.ts").unwrap().len(), 1);
+        assert_eq!(reader.candidates("tests/b.test.ts").unwrap().len(), 1);
+    }
+
+    // A subsequent checkpointing batch truncates WAL back to 0 B and preserves
+    // all previously deferred writes.
+    {
+        let batch = store.batch().unwrap();
+        store
+            .put("tests/c.test.ts", SIGNER, KEY1, br#"{"v":1,"c":3}"#)
+            .unwrap();
+        batch.finish().unwrap();
+    }
+    let wal_after_ckpt = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(wal_after_ckpt, 0, "batch.finish() must truncate WAL to 0 B");
+    let reader = store.reader().unwrap();
+    assert_eq!(reader.candidates("tests/a.test.ts").unwrap().len(), 1);
+    assert_eq!(reader.candidates("tests/b.test.ts").unwrap().len(), 1);
+    assert_eq!(reader.candidates("tests/c.test.ts").unwrap().len(), 1);
+}

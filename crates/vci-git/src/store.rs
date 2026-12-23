@@ -421,7 +421,7 @@ impl GitMetaStore {
         encode_cache: &(impl Fn(&T) -> Option<String> + Sync),
         decode_cache: &(impl Fn(&str) -> Option<T> + Sync),
     ) -> Result<Option<Vec<(StoredEnvelope, T)>>, StoreError> {
-        let Some(rows) = self.load_all_rows_cached(Some(cache_kind), wanted)? else {
+        let Some((rows, cached_map)) = self.load_all_rows_cached(Some(cache_kind), wanted)? else {
             return Ok(None);
         };
         let has_blobs = rows.iter().any(|(_, v, _)| matches!(v, RawValue::Blob(_)));
@@ -430,7 +430,7 @@ impl GitMetaStore {
             return Ok(None);
         }
         let mut hits: Vec<(StoredEnvelope, T)> = Vec::new();
-        let mut misses: Vec<(StoredEnvelope, RawValue)> = Vec::new();
+        let mut misses: Vec<(StoredEnvelope, RawValue)> = Vec::with_capacity(rows.len());
         for (env, raw, cached) in rows {
             if let (RawValue::Blob(oid), Some(odb), Some(s)) =
                 (&raw, base_odb.as_ref(), cached.as_deref())
@@ -447,13 +447,7 @@ impl GitMetaStore {
             hits.sort_by(|(a, _), (b, _)| (&a.target, &a.key).cmp(&(&b.target, &b.key)));
             return Ok(Some(hits));
         }
-        let mut blob_oids: BTreeMap<(String, String), String> = BTreeMap::new();
-        for (env, raw) in &misses {
-            if let RawValue::Blob(oid) = raw {
-                blob_oids.insert((env.target.clone(), env.key.clone()), oid.clone());
-            }
-        }
-        let Some(decoded) =
+        let Some(decoded_with_oids) =
             self.scan_rows_parallel_with_odb(misses, base_odb, true, init, &|state, env, bytes| {
                 f(state, env, bytes)
             })
@@ -461,16 +455,22 @@ impl GitMetaStore {
             return Ok(None);
         };
         let mut to_store: BTreeMap<String, String> = BTreeMap::new();
-        for (env, val) in &decoded {
+        let mut decoded = Vec::with_capacity(decoded_with_oids.len());
+        for (env, oid, val) in decoded_with_oids {
             if env.error.is_none()
-                && let Some(oid) = blob_oids.get(&(env.target.clone(), env.key.clone()))
-                && let Some(encoded) = encode_cache(val)
+                && let Some(oid) = oid
+                && let Some(encoded) = encode_cache(&val)
             {
-                to_store.insert(oid.clone(), encoded);
+                to_store.insert(oid, encoded);
             }
+            decoded.push((env, val));
         }
         if !to_store.is_empty() {
-            self.attest_store().put_blob_refs(cache_kind, &to_store);
+            self.attest_store()
+                .put_blob_refs_with_base(cache_kind, cached_map, &to_store);
+        }
+        if hits.is_empty() {
+            return Ok(Some(decoded));
         }
         hits.extend(decoded);
         hits.sort_by(|(a, _), (b, _)| (&a.target, &a.key).cmp(&(&b.target, &b.key)));
@@ -485,7 +485,13 @@ impl GitMetaStore {
         &self,
         cache_kind: Option<&str>,
         wanted: Option<&BTreeSet<&str>>,
-    ) -> Result<Option<Vec<(StoredEnvelope, RawValue, Option<String>)>>, StoreError> {
+    ) -> Result<
+        Option<(
+            Vec<(StoredEnvelope, RawValue, Option<String>)>,
+            std::collections::HashMap<String, String>,
+        )>,
+        StoreError,
+    > {
         let _s = vci_core::span!(debug, "vci.git_meta", op = "scan_all.load_rows");
         if crate::meta::reads_promised_blobs(self.repo.root())
             || crate::gix_read::has_scrubbed_git_env()
@@ -498,7 +504,7 @@ impl GitMetaStore {
             return Ok(None);
         };
         let Some(db) = opened else {
-            return Ok(Some(Vec::new()));
+            return Ok(Some((Vec::new(), std::collections::HashMap::new())));
         };
         let prefix = format!("{}:", key::KEY_PREFIX);
         let upper = format!("{};", key::KEY_PREFIX);
@@ -527,7 +533,9 @@ impl GitMetaStore {
             };
             raw_rows.push(tuple);
         }
-        let cached_map = cache_kind.map(|kind| st.blob_ref_map(kind));
+        let cached_map = cache_kind
+            .map(|kind| st.blob_ref_map(kind))
+            .unwrap_or_default();
         let mut out = Vec::with_capacity(raw_rows.len());
         for (ty, target_value, row_key, value, is_git_ref, is_promised) in raw_rows {
             if let Some(filter) = wanted
@@ -565,20 +573,18 @@ impl GitMetaStore {
                 (RawValue::Promised, None)
             } else if is_git_ref {
                 let oid = value.trim().to_owned();
-                let hit = cached_map
-                    .as_ref()
-                    .and_then(|m| m.get(oid.as_str()).cloned());
+                let hit = cached_map.get(oid.as_str()).cloned();
                 (RawValue::Blob(oid), hit)
             } else {
                 (RawValue::Inline(value), None)
             };
             out.push((env, raw, cached));
         }
-        Ok(Some(out))
+        Ok(Some((out, cached_map)))
     }
 
     fn load_all_rows(&self) -> Result<Option<Vec<(StoredEnvelope, RawValue)>>, StoreError> {
-        let Some(rows) = self.load_all_rows_cached(None, None)? else {
+        let Some((rows, _)) = self.load_all_rows_cached(None, None)? else {
             return Ok(None);
         };
         Ok(Some(
@@ -603,6 +609,7 @@ impl GitMetaStore {
             None
         };
         self.scan_rows_parallel_with_odb(rows, base_odb, true, init, f)
+            .map(|done| done.into_iter().map(|(env, _, val)| (env, val)).collect())
     }
 
     fn scan_rows_parallel_with_odb<S, T: Send>(
@@ -612,7 +619,12 @@ impl GitMetaStore {
         sort_by_size: bool,
         init: &(impl Fn() -> S + Sync),
         f: &(impl Fn(&mut S, &mut StoredEnvelope, &[u8]) -> T + Sync),
-    ) -> Option<Vec<(StoredEnvelope, T)>> {
+    ) -> Option<Vec<(StoredEnvelope, Option<String>, T)>> {
+        // Skip the serial `odb.try_header` pre-sort pass on tiny scans where
+        // work-stealing alone suffices; keep it on larger scans where a few
+        // multi-megabyte format-1 blobs can dominate tail latency if they land
+        // at the end of SQLite's sorted scan order.
+        const SORT_BY_SIZE_MIN_ROWS: usize = 32;
         let _s = vci_core::span!(
             debug,
             "vci.git_meta",
@@ -634,6 +646,7 @@ impl GitMetaStore {
         };
         if sort_by_size
             && workers > 1
+            && total >= SORT_BY_SIZE_MIN_ROWS
             && let Some(odb) = base_odb.as_ref()
         {
             let mut sized: Vec<(u64, StoredEnvelope, RawValue)> = rows
@@ -653,14 +666,14 @@ impl GitMetaStore {
             sized.sort_by_key(|a| std::cmp::Reverse(a.0));
             rows = sized.into_iter().map(|(_, env, raw)| (env, raw)).collect();
         }
-        let mut results: Vec<(StoredEnvelope, T)> = if workers <= 1 {
+        let mut results: Vec<(StoredEnvelope, Option<String>, T)> = if workers <= 1 {
             let mut odb = base_odb;
             let mut buf = Vec::new();
             let mut str_scratch = String::new();
             let mut state = init();
             let mut out = Vec::with_capacity(total);
             for (mut env, raw) in rows {
-                let val = process_raw_row(
+                let (oid, val) = process_raw_row(
                     &mut odb,
                     &mut buf,
                     &mut str_scratch,
@@ -669,59 +682,60 @@ impl GitMetaStore {
                     raw,
                     f,
                 )?;
-                out.push((env, val));
+                out.push((env, oid, val));
             }
             out
         } else {
             let queue = Mutex::new(rows.into_iter());
             let fallback = AtomicBool::new(false);
-            let chunks: Vec<Vec<(StoredEnvelope, T)>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers)
-                    .map(|_| {
-                        let mut odb = base_odb.clone();
-                        let queue = &queue;
-                        let fallback = &fallback;
-                        scope.spawn(move || {
-                            let mut buf = Vec::new();
-                            let mut str_scratch = String::new();
-                            let mut state = init();
-                            let mut local = Vec::with_capacity(total / workers + 4);
-                            loop {
-                                if fallback.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let next_item = {
-                                    let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
-                                    q.next()
-                                };
-                                let Some((mut env, raw)) = next_item else {
-                                    break;
-                                };
-                                match process_raw_row(
-                                    &mut odb,
-                                    &mut buf,
-                                    &mut str_scratch,
-                                    &mut state,
-                                    &mut env,
-                                    raw,
-                                    f,
-                                ) {
-                                    Some(val) => local.push((env, val)),
-                                    None => {
-                                        fallback.store(true, Ordering::Relaxed);
+            let chunks: Vec<Vec<(StoredEnvelope, Option<String>, T)>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..workers)
+                        .map(|_| {
+                            let mut odb = base_odb.clone();
+                            let queue = &queue;
+                            let fallback = &fallback;
+                            scope.spawn(move || {
+                                let mut buf = Vec::new();
+                                let mut str_scratch = String::new();
+                                let mut state = init();
+                                let mut local = Vec::with_capacity(total / workers + 4);
+                                loop {
+                                    if fallback.load(Ordering::Relaxed) {
                                         break;
                                     }
+                                    let next_item = {
+                                        let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
+                                        q.next()
+                                    };
+                                    let Some((mut env, raw)) = next_item else {
+                                        break;
+                                    };
+                                    match process_raw_row(
+                                        &mut odb,
+                                        &mut buf,
+                                        &mut str_scratch,
+                                        &mut state,
+                                        &mut env,
+                                        raw,
+                                        f,
+                                    ) {
+                                        Some((oid, val)) => local.push((env, oid, val)),
+                                        None => {
+                                            fallback.store(true, Ordering::Relaxed);
+                                            break;
+                                        }
+                                    }
                                 }
-                            }
-                            local
+                                local
+                            })
                         })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("scan_rows_parallel worker panicked"))
-                    .collect()
-            });
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("scan_rows_parallel worker panicked"))
+                        .collect()
+                });
             if fallback.load(Ordering::Relaxed) {
                 return None;
             }
@@ -731,7 +745,7 @@ impl GitMetaStore {
             }
             merged
         };
-        results.sort_by(|(a, _), (b, _)| (&a.target, &a.key).cmp(&(&b.target, &b.key)));
+        results.sort_by(|(a, _, _), (b, _, _)| (&a.target, &a.key).cmp(&(&b.target, &b.key)));
         Some(results)
     }
 }
@@ -835,19 +849,19 @@ fn process_raw_row<S, T>(
     env: &mut StoredEnvelope,
     raw: RawValue,
     f: &(impl Fn(&mut S, &mut StoredEnvelope, &[u8]) -> T + Sync),
-) -> Option<T> {
+) -> Option<(Option<String>, T)> {
     match raw {
         RawValue::Promised => {
             env.set_error(NOT_FETCHED);
-            Some(f(state, env, &[]))
+            Some((None, f(state, env, &[])))
         }
         RawValue::Inline(s) => {
             let bytes = unwrap_stored_bytes(s.as_bytes(), str_scratch);
             if bytes.is_empty() {
                 env.set_error(EMPTY_VALUE);
-                Some(f(state, env, &[]))
+                Some((None, f(state, env, &[])))
             } else {
-                Some(f(state, env, bytes))
+                Some((None, f(state, env, bytes)))
             }
         }
         RawValue::Blob(oid) => {
@@ -859,18 +873,18 @@ fn process_raw_row<S, T>(
                     let bytes = unwrap_stored_bytes(data.data, str_scratch);
                     if bytes.is_empty() {
                         env.set_error(EMPTY_VALUE);
-                        Some(f(state, env, &[]))
+                        Some((Some(oid), f(state, env, &[])))
                     } else {
-                        Some(f(state, env, bytes))
+                        Some((Some(oid), f(state, env, bytes)))
                     }
                 }
                 Ok(Some(data)) => {
                     env.set_error(format!("{oid} is a {} (expected blob)", data.kind));
-                    Some(f(state, env, &[]))
+                    Some((Some(oid), f(state, env, &[])))
                 }
                 Ok(None) => {
                     env.set_error(format!("blob {oid} is missing from the object database"));
-                    Some(f(state, env, &[]))
+                    Some((Some(oid), f(state, env, &[])))
                 }
                 Err(_) => None,
             }

@@ -1882,9 +1882,27 @@ fn drop_superseded(store: &dyn AttestationStore, base_ref: Option<&str>) {
     }
     let expired_keys: BTreeSet<String> = expired.iter().map(|e| e.key.clone()).collect();
     doomed.extend(expired);
+    let is_git_meta = store.exchange().is_some() && store.kind() == "git-meta";
+    let gm_for_push = if is_git_meta {
+        let gm = AttestStore::new(&repo);
+        gm.store_path()
+            .ok()
+            .is_some_and(|p| p.exists())
+            .then_some(gm)
+    } else {
+        None
+    };
     if !doomed.is_empty() {
+        // Defer WAL checkpointing here: `ex.push()` runs immediately after
+        // `drop_superseded`. `finish_without_checkpoint()` still commits and
+        // `fdatasync`s the WAL so crash safety and `collect_objects`'s RO scan
+        // are preserved.
+        let remove_batch = gm_for_push.as_ref().and_then(|gm| gm.batch().ok());
         match store.remove(doomed) {
             Ok(removed) => {
+                if let Some(b) = remove_batch {
+                    let _ = b.finish_without_checkpoint();
+                }
                 let gone_expired = removed
                     .iter()
                     .filter(|e| expired_keys.contains(&e.key))
@@ -1903,7 +1921,12 @@ fn drop_superseded(store: &dyn AttestationStore, base_ref: Option<&str>) {
                     );
                 }
             }
-            Err(e) => eprintln!("vci: warning: cannot remove superseded attestations: {e}"),
+            Err(e) => {
+                if let Some(b) = remove_batch {
+                    let _ = b.finish_without_checkpoint();
+                }
+                eprintln!("vci: warning: cannot remove superseded attestations: {e}");
+            }
         }
     }
     crate::plan::timing("remove superseded attestations before the push", t);
@@ -1913,6 +1936,12 @@ fn drop_superseded(store: &dyn AttestationStore, base_ref: Option<&str>) {
             .map(|s| s.explain_hashes_days.value)
             .unwrap_or(vci_store::select::DEFAULT_EXPLAIN_HASHES_DAYS);
         let ttl = std::time::Duration::from_secs(u64::from(days) * 24 * 60 * 60);
+        // Coalesce `collect_objects` and `prune_state_objects` into one
+        // transaction and skip the blocking `wal_checkpoint(TRUNCATE)` right
+        // before `ex.push()` (standalone `store.collect_objects()` still
+        // checkpoints to 0 B WAL). `finish_without_checkpoint()` commits and
+        // `fdatasync`s the WAL when dirty, and is a no-op when 0 rows changed.
+        let gc_batch = gm_for_push.as_ref().and_then(|gm| gm.batch().ok());
         match store.collect_objects(ttl) {
             Ok(c) => {
                 if c.objects + c.state + c.links > 0 {
@@ -1956,6 +1985,11 @@ fn drop_superseded(store: &dyn AttestationStore, base_ref: Option<&str>) {
             && n > 0
         {
             eprintln!("vci: removed {n} state object(s) older than {days} day(s)");
+        }
+        if let Some(b) = gc_batch
+            && let Err(e) = b.finish_without_checkpoint()
+        {
+            eprintln!("vci: warning: cannot commit object removals before push: {e}");
         }
         crate::plan::timing("remove unreferenced objects before the push", t);
     }
@@ -4259,27 +4293,700 @@ fn frame_object_refs(st: &MetaStatement, descriptor: &[u8]) -> vci_store::key::O
 }
 
 /// Decode a stored record once for [`prune_by_values`], reusing `scratch` for
-/// format-1 base64 decoding and returning both metadata/format and format-3
-/// object references.
+/// base64 decoding and returning both metadata/format and format-3 object
+/// references. Uses a strict flat byte-level scanner for the common unescaped
+/// format-1 and SSHSIG format-3 paths to avoid recursive `IgnoredAny` traversal
+/// over large `manifest` objects and per-frame allocations, falling back to the
+/// full `serde_json` / `decode_record` path on any escape or syntax anomaly.
 fn prune_record_info_with_buf(
     bytes: &[u8],
     scratch: &mut Vec<u8>,
 ) -> (Option<(EnvelopeMeta, u8)>, vci_store::key::ObjectRefs) {
-    match decode_record(bytes) {
-        Ok(Record::FormatOne(b)) => (
-            envelope_meta_with_buf(b, scratch).map(|m| (m, 1)),
-            vci_store::key::ObjectRefs::FormatOne,
-        ),
-        Ok(Record::FormatThree(frame)) => {
-            let Ok(mut st) = serde_json::from_slice::<MetaStatement>(&frame.statement) else {
-                return (None, vci_store::key::ObjectRefs::Unknown);
-            };
-            let refs = frame_object_refs(&st, &frame.descriptor);
-            let meta = st.predicate.as_mut().and_then(|p| predicate_meta(p, false));
-            (meta.map(|m| (m, 3)), refs)
+    match bytes.first() {
+        Some(b'{') => {
+            if let Some(meta) = fast_format_one_prune_meta(bytes, scratch) {
+                return (Some((meta, 1)), vci_store::key::ObjectRefs::FormatOne);
+            }
+            (
+                envelope_meta_with_buf(bytes, scratch).map(|m| (m, 1)),
+                vci_store::key::ObjectRefs::FormatOne,
+            )
         }
-        Err(_) => (None, vci_store::key::ObjectRefs::Unknown),
+        Some(b'v') => {
+            if let Some(res) = fast_format_three_prune_info(bytes, scratch) {
+                return res;
+            }
+            match decode_record(bytes) {
+                Ok(Record::FormatThree(frame)) => {
+                    let Ok(mut st) = serde_json::from_slice::<MetaStatement>(&frame.statement)
+                    else {
+                        return (None, vci_store::key::ObjectRefs::Unknown);
+                    };
+                    let refs = frame_object_refs(&st, &frame.descriptor);
+                    let meta = st.predicate.as_mut().and_then(|p| predicate_meta(p, false));
+                    (meta.map(|m| (m, 3)), refs)
+                }
+                _ => (None, vci_store::key::ObjectRefs::Unknown),
+            }
+        }
+        _ => (None, vci_store::key::ObjectRefs::Unknown),
     }
+}
+
+#[inline]
+fn json_skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    i
+}
+
+/// Strictly scan a JSON string starting at `b[i] == b'"'` within validated UTF-8
+/// `s`. Returns `(inner_slice, has_escape, next_index)` or `None` on invalid
+/// syntax or `\uXXXX` escapes (letting the caller fall back to `serde_json`).
+#[inline]
+fn json_scan_str<'a>(s: &'a str, i: usize) -> Option<(&'a str, bool, usize)> {
+    let b = s.as_bytes();
+    if b.get(i) != Some(&b'"') {
+        return None;
+    }
+    let start = i + 1;
+    let mut p = start;
+    let mut escaped = false;
+    loop {
+        while p + 8 <= b.len() {
+            let chunk = u64::from_ne_bytes(b[p..p + 8].try_into().unwrap());
+            let has_high_or_ctrl = (chunk & 0x8080_8080_8080_8080) != 0
+                || (chunk.wrapping_sub(0x2020_2020_2020_2020) & !chunk & 0x8080_8080_8080_8080)
+                    != 0;
+            let xq = chunk ^ 0x2222_2222_2222_2222;
+            let has_quote =
+                (xq.wrapping_sub(0x0101_0101_0101_0101) & !xq & 0x8080_8080_8080_8080) != 0;
+            let xb = chunk ^ 0x5c5c_5c5c_5c5c_5c5c;
+            let has_bs =
+                (xb.wrapping_sub(0x0101_0101_0101_0101) & !xb & 0x8080_8080_8080_8080) != 0;
+            if has_high_or_ctrl || has_quote || has_bs {
+                break;
+            }
+            p += 8;
+        }
+        if p >= b.len() {
+            return None;
+        }
+        let c = b[p];
+        if c == b'"' {
+            return Some((&s[start..p], escaped, p + 1));
+        }
+        if c == b'\\' {
+            escaped = true;
+            let esc = *b.get(p + 1)?;
+            if !matches!(esc, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                return None;
+            }
+            p += 2;
+            continue;
+        }
+        if c < 0x20 {
+            return None;
+        }
+        p += 1;
+    }
+}
+
+/// Strictly validate and skip one JSON value starting at `i` without recursion
+/// or heap allocation. Returns the index after the value, or `None` on any
+/// syntax anomaly or depth > 128 so callers fall back to `serde_json`.
+fn json_skip_value(s: &str, i: usize) -> Option<usize> {
+    const MAX_DEPTH: usize = 128;
+    let b = s.as_bytes();
+    let mut stack = [0u8; MAX_DEPTH];
+    let mut depth = 0usize;
+    let mut p = json_skip_ws(b, i);
+    loop {
+        match *b.get(p)? {
+            b'"' => {
+                let (_, _, next) = json_scan_str(s, p)?;
+                p = next;
+            }
+            b'{' => {
+                p = json_skip_ws(b, p + 1);
+                if b.get(p) == Some(&b'}') {
+                    p += 1;
+                } else {
+                    if depth >= MAX_DEPTH {
+                        return None;
+                    }
+                    stack[depth] = b'{';
+                    depth += 1;
+                    let (_, _, after_key) = json_scan_str(s, p)?;
+                    p = json_skip_ws(b, after_key);
+                    if b.get(p) != Some(&b':') {
+                        return None;
+                    }
+                    p = json_skip_ws(b, p + 1);
+                    continue;
+                }
+            }
+            b'[' => {
+                p = json_skip_ws(b, p + 1);
+                if b.get(p) == Some(&b']') {
+                    p += 1;
+                } else {
+                    if depth >= MAX_DEPTH {
+                        return None;
+                    }
+                    stack[depth] = b'[';
+                    depth += 1;
+                    continue;
+                }
+            }
+            b't' => {
+                if b.get(p..p + 4) != Some(b"true") {
+                    return None;
+                }
+                p += 4;
+            }
+            b'f' => {
+                if b.get(p..p + 5) != Some(b"false") {
+                    return None;
+                }
+                p += 5;
+            }
+            b'n' => {
+                if b.get(p..p + 4) != Some(b"null") {
+                    return None;
+                }
+                p += 4;
+            }
+            b'-' | b'0'..=b'9' => {
+                if b[p] == b'-' {
+                    p += 1;
+                }
+                match *b.get(p)? {
+                    b'0' => p += 1,
+                    b'1'..=b'9' => {
+                        p += 1;
+                        while p < b.len() && b[p].is_ascii_digit() {
+                            p += 1;
+                        }
+                    }
+                    _ => return None,
+                }
+                if b.get(p) == Some(&b'.') {
+                    p += 1;
+                    if !b.get(p).is_some_and(u8::is_ascii_digit) {
+                        return None;
+                    }
+                    while p < b.len() && b[p].is_ascii_digit() {
+                        p += 1;
+                    }
+                }
+                if matches!(b.get(p), Some(b'e' | b'E')) {
+                    p += 1;
+                    if matches!(b.get(p), Some(b'+' | b'-')) {
+                        p += 1;
+                    }
+                    if !b.get(p).is_some_and(u8::is_ascii_digit) {
+                        return None;
+                    }
+                    while p < b.len() && b[p].is_ascii_digit() {
+                        p += 1;
+                    }
+                }
+            }
+            _ => return None,
+        }
+
+        // Advance out of any enclosing arrays/objects.
+        loop {
+            if depth == 0 {
+                return Some(p);
+            }
+            p = json_skip_ws(b, p);
+            let container = stack[depth - 1];
+            match *b.get(p)? {
+                b',' => {
+                    p = json_skip_ws(b, p + 1);
+                    if container == b'{' {
+                        let (_, _, after_key) = json_scan_str(s, p)?;
+                        p = json_skip_ws(b, after_key);
+                        if b.get(p) != Some(&b':') {
+                            return None;
+                        }
+                        p = json_skip_ws(b, p + 1);
+                    }
+                    break;
+                }
+                b'}' if container == b'{' => {
+                    depth -= 1;
+                    p += 1;
+                }
+                b']' if container == b'[' => {
+                    depth -= 1;
+                    p += 1;
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// Strictly validate `signatures` array for [`BorrowedEnvelope`] (`[{keyid, sig}]`).
+fn json_validate_dsse_signatures(s: &str, i: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut p = json_skip_ws(b, i);
+    if b.get(p) != Some(&b'[') {
+        return None;
+    }
+    p = json_skip_ws(b, p + 1);
+    if b.get(p) == Some(&b']') {
+        return Some(p + 1);
+    }
+    loop {
+        if b.get(p) != Some(&b'{') {
+            return None;
+        }
+        p = json_skip_ws(b, p + 1);
+        let mut seen = 0u8;
+        if b.get(p) != Some(&b'}') {
+            loop {
+                let (key, esc, after_key) = json_scan_str(s, p)?;
+                if esc {
+                    return None;
+                }
+                p = json_skip_ws(b, after_key);
+                if b.get(p) != Some(&b':') {
+                    return None;
+                }
+                p = json_skip_ws(b, p + 1);
+                match key {
+                    "keyid" => {
+                        if seen & 1 != 0 {
+                            return None;
+                        }
+                        seen |= 1;
+                        let (_, _, next) = json_scan_str(s, p)?;
+                        p = next;
+                    }
+                    "sig" => {
+                        if seen & 2 != 0 {
+                            return None;
+                        }
+                        seen |= 2;
+                        let (_, _, next) = json_scan_str(s, p)?;
+                        p = next;
+                    }
+                    _ => {
+                        p = json_skip_value(s, p)?;
+                    }
+                }
+                p = json_skip_ws(b, p);
+                match *b.get(p)? {
+                    b',' => p = json_skip_ws(b, p + 1),
+                    b'}' => break,
+                    _ => return None,
+                }
+            }
+        }
+        if seen != 3 {
+            return None;
+        }
+        p = json_skip_ws(b, p + 1);
+        match *b.get(p)? {
+            b',' => p = json_skip_ws(b, p + 1),
+            b']' => return Some(p + 1),
+            _ => return None,
+        }
+    }
+}
+
+/// Extract the unescaped base64 `payload` from a DSSE JSON envelope matching
+/// [`BorrowedEnvelope`], returning `None` to fall back to `serde_json` on any
+/// escape or syntax anomaly.
+fn fast_dsse_payload(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let mut p = json_skip_ws(b, 0);
+    if b.get(p) != Some(&b'{') {
+        return None;
+    }
+    p = json_skip_ws(b, p + 1);
+    if b.get(p) == Some(&b'}') {
+        return None;
+    }
+    let mut seen = 0u8;
+    let mut payload: Option<&str> = None;
+    loop {
+        let (key, esc, after_key) = json_scan_str(s, p)?;
+        if esc {
+            return None;
+        }
+        p = json_skip_ws(b, after_key);
+        if b.get(p) != Some(&b':') {
+            return None;
+        }
+        p = json_skip_ws(b, p + 1);
+        match key {
+            "payloadType" => {
+                if seen & 1 != 0 {
+                    return None;
+                }
+                seen |= 1;
+                let (_, _, next) = json_scan_str(s, p)?;
+                p = next;
+            }
+            "payload" => {
+                if seen & 2 != 0 {
+                    return None;
+                }
+                seen |= 2;
+                let (val, val_esc, next) = json_scan_str(s, p)?;
+                if val_esc {
+                    return None;
+                }
+                payload = Some(val);
+                p = next;
+            }
+            "signatures" => {
+                if seen & 4 != 0 {
+                    return None;
+                }
+                seen |= 4;
+                p = json_validate_dsse_signatures(s, p)?;
+            }
+            _ => {
+                p = json_skip_value(s, p)?;
+            }
+        }
+        p = json_skip_ws(b, p);
+        match *b.get(p)? {
+            b',' => p = json_skip_ws(b, p + 1),
+            b'}' => {
+                p = json_skip_ws(b, p + 1);
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if p != b.len() || (seen & 3) != 3 {
+        return None;
+    }
+    payload
+}
+
+/// Extract prune metadata (and format-3 `hdr`/`tables` ids) from an in-toto
+/// statement JSON string, strictly validating all skipped values (including
+/// large `manifest` objects) without `serde::de::IgnoredAny` recursion.
+fn fast_statement_prune_meta<'a>(
+    s: &'a str,
+    format_one: bool,
+) -> Option<(EnvelopeMeta, Option<&'a str>, Option<&'a str>)> {
+    let b = s.as_bytes();
+    let mut p = json_skip_ws(b, 0);
+    if b.get(p) != Some(&b'{') {
+        return None;
+    }
+    p = json_skip_ws(b, p + 1);
+    if b.get(p) == Some(&b'}') {
+        return None;
+    }
+    let mut seen_predicate = false;
+    let mut test_id: Option<&str> = None;
+    let mut issued_at: Option<&str> = None;
+    let mut expires_at: Option<&str> = None;
+    let mut manifest_ref: Option<&str> = None;
+    let mut tree: Option<&str> = None;
+    let mut hdr: Option<&str> = None;
+    let mut tables: Option<&str> = None;
+
+    loop {
+        let (key, esc, after_key) = json_scan_str(s, p)?;
+        if esc {
+            return None;
+        }
+        p = json_skip_ws(b, after_key);
+        if b.get(p) != Some(&b':') {
+            return None;
+        }
+        p = json_skip_ws(b, p + 1);
+        if key == "predicate" {
+            if seen_predicate {
+                return None;
+            }
+            seen_predicate = true;
+            if b.get(p) != Some(&b'{') {
+                return None;
+            }
+            p = json_skip_ws(b, p + 1);
+            let mut pred_seen = 0u16;
+            if b.get(p) == Some(&b'}') {
+                p += 1;
+            } else {
+                loop {
+                    let (pk, pk_esc, after_pk) = json_scan_str(s, p)?;
+                    if pk_esc {
+                        return None;
+                    }
+                    p = json_skip_ws(b, after_pk);
+                    if b.get(p) != Some(&b':') {
+                        return None;
+                    }
+                    p = json_skip_ws(b, p + 1);
+                    let mut read_opt_str = |bit: u16, slot: &mut Option<&'a str>| -> Option<()> {
+                        if pred_seen & bit != 0 {
+                            return None;
+                        }
+                        pred_seen |= bit;
+                        if b.get(p) == Some(&b'"') {
+                            let (val, val_esc, next) = json_scan_str(s, p)?;
+                            if val_esc {
+                                return None;
+                            }
+                            *slot = Some(val);
+                            p = next;
+                        } else {
+                            p = json_skip_value(s, p)?;
+                        }
+                        Some(())
+                    };
+                    match pk {
+                        "testId" => read_opt_str(1 << 0, &mut test_id)?,
+                        "issuedAt" => read_opt_str(1 << 1, &mut issued_at)?,
+                        "expiresAt" => read_opt_str(1 << 2, &mut expires_at)?,
+                        "commit" => {
+                            if pred_seen & (1 << 3) != 0 {
+                                return None;
+                            }
+                            pred_seen |= 1 << 3;
+                            p = json_skip_value(s, p)?;
+                        }
+                        "toolchain" => {
+                            if pred_seen & (1 << 4) != 0 {
+                                return None;
+                            }
+                            pred_seen |= 1 << 4;
+                            p = json_skip_value(s, p)?;
+                        }
+                        "manifestRef" => read_opt_str(1 << 5, &mut manifest_ref)?,
+                        "result" => {
+                            if pred_seen & (1 << 6) != 0 {
+                                return None;
+                            }
+                            pred_seen |= 1 << 6;
+                            p = json_skip_value(s, p)?;
+                        }
+                        "tree" => read_opt_str(1 << 7, &mut tree)?,
+                        "hdr" => read_opt_str(1 << 8, &mut hdr)?,
+                        "tables" => read_opt_str(1 << 9, &mut tables)?,
+                        _ => {
+                            p = json_skip_value(s, p)?;
+                        }
+                    }
+                    p = json_skip_ws(b, p);
+                    match *b.get(p)? {
+                        b',' => p = json_skip_ws(b, p + 1),
+                        b'}' => {
+                            p += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        } else {
+            p = json_skip_value(s, p)?;
+        }
+        p = json_skip_ws(b, p);
+        match *b.get(p)? {
+            b',' => p = json_skip_ws(b, p + 1),
+            b'}' => {
+                p = json_skip_ws(b, p + 1);
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if p != b.len() || !seen_predicate {
+        return None;
+    }
+    let test_id = test_id?.to_owned();
+    let issued_at = parse_rfc3339(issued_at?).ok()?;
+    let expires_at = parse_rfc3339(expires_at?).ok()?;
+    let meta = EnvelopeMeta {
+        test_id,
+        issued_at,
+        expires_at,
+        commit: String::new(),
+        os: String::new(),
+        arch: String::new(),
+        manifest_ref: if format_one {
+            manifest_ref.map(str::to_owned)
+        } else {
+            None
+        },
+        duration_ms: None,
+        tree: tree.map(str::to_owned),
+    };
+    Some((meta, hdr, tables))
+}
+
+/// Fast-path slice extraction of `payload` from canonical DSSE envelopes
+/// `{"payloadType":"...","payload":"<base64>","signatures":[...]}` without
+/// scanning the multi-megabyte base64 payload twice (once for UTF-8 and once
+/// for JSON string scanning): `base64::decode_vec` validates every payload byte
+/// is canonical ASCII base64 (`[A-Za-z0-9+/=]`), so we only need to validate
+/// the small prefix and suffix outside `payload`. Returns `None` for any
+/// non-canonical layout so the caller falls back to `fast_dsse_payload` /
+/// `serde_json`.
+fn fast_canonical_dsse_payload(bytes: &[u8]) -> Option<&[u8]> {
+    const PREFIX: &[u8] = b"{\"payloadType\":\"";
+    const MID: &[u8] = b"\",\"payload\":\"";
+    const SUFFIX_KEY: &[u8] = b"\",\"signatures\":";
+    if !bytes.starts_with(PREFIX) {
+        return None;
+    }
+    // Find `","payload":"` inside the small header (max 256 bytes).
+    let head_end = bytes.len().min(256);
+    let head = std::str::from_utf8(&bytes[..head_end]).ok()?;
+    let (_, _, after_pt) = json_scan_str(head, PREFIX.len() - 1)?;
+    let mid_start = after_pt - 1;
+    if !bytes.get(mid_start..)?.starts_with(MID) {
+        return None;
+    }
+    let payload_start = mid_start + MID.len();
+    // Locate `","signatures":` near the tail (within last 4 KiB).
+    let tail_search_start = bytes.len().saturating_sub(4096).max(payload_start);
+    let tail_rel = bytes[tail_search_start..]
+        .windows(SUFFIX_KEY.len())
+        .rposition(|w| w == SUFFIX_KEY)?;
+    let payload_end = tail_search_start + tail_rel;
+    let sig_start = payload_end + SUFFIX_KEY.len();
+    let tail_str = std::str::from_utf8(&bytes[sig_start..]).ok()?;
+    let after_sigs = json_validate_dsse_signatures(tail_str, 0)?;
+    let tail_b = tail_str.as_bytes();
+    let p = json_skip_ws(tail_b, after_sigs);
+    if tail_b.get(p) != Some(&b'}') {
+        return None;
+    }
+    if json_skip_ws(tail_b, p + 1) != tail_b.len() {
+        return None;
+    }
+    Some(&bytes[payload_start..payload_end])
+}
+
+fn fast_format_one_prune_meta(bytes: &[u8], scratch: &mut Vec<u8>) -> Option<EnvelopeMeta> {
+    use base64::Engine as _;
+    let payload_b64 = if let Some(b64) = fast_canonical_dsse_payload(bytes) {
+        b64
+    } else {
+        let env_text = std::str::from_utf8(bytes).ok()?;
+        fast_dsse_payload(env_text)?.as_bytes()
+    };
+    scratch.clear();
+    base64::engine::general_purpose::STANDARD
+        .decode_vec(payload_b64, scratch)
+        .ok()?;
+    let st_text = std::str::from_utf8(scratch).ok()?;
+    let (meta, _, _) = fast_statement_prune_meta(st_text, true)?;
+    Some(meta)
+}
+
+/// Minimal LEB128 varint matching `vci_core::frame::take_uv`.
+fn frame_take_uv(rest: &mut &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+    for i in 0..10usize {
+        let byte = *rest.get(i)?;
+        let low = u64::from(byte & 0x7f);
+        if i == 9 && low > 1 {
+            return None;
+        }
+        if i > 0 && byte == 0 {
+            return None;
+        }
+        value |= low << (7 * i);
+        if byte & 0x80 == 0 {
+            *rest = &rest[i + 1..];
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Fast zero-allocation validator for SSHSIG (`kind == 1`) format-3 signature
+/// frames. Returns `false` for OIDC bundles (`kind == 2`) or invalid frames so
+/// the caller falls back to `decode_record`.
+fn validate_sshsig_frame(mut rest: &[u8]) -> bool {
+    let Some((&1u8, after)) = rest.split_first() else {
+        return false;
+    };
+    rest = after;
+    let Some(keyid_len) = frame_take_uv(&mut rest) else {
+        return false;
+    };
+    if keyid_len > rest.len() as u64 {
+        return false;
+    }
+    let (keyid, after) = rest.split_at(keyid_len as usize);
+    if std::str::from_utf8(keyid).is_err() {
+        return false;
+    }
+    rest = after;
+    let Some(sig_len) = frame_take_uv(&mut rest) else {
+        return false;
+    };
+    sig_len > 0 && sig_len == rest.len() as u64
+}
+
+fn fast_format_three_prune_info(
+    bytes: &[u8],
+    scratch: &mut Vec<u8>,
+) -> Option<(Option<(EnvelopeMeta, u8)>, vci_store::key::ObjectRefs)> {
+    use base64::Engine as _;
+    if bytes.len() > vci_core::MAX_RECORD {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text.as_bytes().contains(&0) {
+        return None;
+    }
+    let (first, rest) = text.split_once('\n')?;
+    if first != vci_core::FRAME_FIRST_LINE {
+        return None;
+    }
+    let (statement, rest) = rest.split_once('\n')?;
+    let (sig_b64, descriptor_b64) = rest.split_once('\n')?;
+    if descriptor_b64.contains('\n') || !statement.starts_with('{') {
+        return None;
+    }
+    scratch.clear();
+    base64::engine::general_purpose::STANDARD
+        .decode_vec(sig_b64.as_bytes(), scratch)
+        .ok()?;
+    if !validate_sshsig_frame(scratch) {
+        return None;
+    }
+    scratch.clear();
+    base64::engine::general_purpose::STANDARD
+        .decode_vec(descriptor_b64.as_bytes(), scratch)
+        .ok()?;
+    let (meta, hdr, tables) = fast_statement_prune_meta(statement, false)?;
+    let refs = match (hdr, tables) {
+        (Some(h), Some(t))
+            if vci_store::key::is_object_id(h) && vci_store::key::is_object_id(t) =>
+        {
+            match vci_core::Descriptor::shape_id(scratch) {
+                Ok(shape) => {
+                    let mut ids =
+                        vec![h.to_owned(), t.to_owned(), vci_core::objects::hex32(&shape)];
+                    ids.sort();
+                    ids.dedup();
+                    vci_store::key::ObjectRefs::Named(ids)
+                }
+                Err(_) => vci_store::key::ObjectRefs::Unknown,
+            }
+        }
+        _ => vci_store::key::ObjectRefs::Unknown,
+    };
+    Some((Some((meta, 3)), refs))
 }
 
 fn envelope_meta_with_buf(bytes: &[u8], scratch: &mut Vec<u8>) -> Option<EnvelopeMeta> {
@@ -5670,5 +6377,147 @@ mod tests {
             unreadable_manifest_ref: None,
         };
         assert!(encode_prune_cache(&errored).is_none());
+    }
+
+    #[test]
+    fn prune_record_info_fast_path_matches_serde_and_decode_record() {
+        use base64::Engine as _;
+
+        fn assert_f1_parity(raw: &[u8]) {
+            let mut s1 = Vec::new();
+            let mut s2 = Vec::new();
+            let (fast_info, fast_refs) = prune_record_info_with_buf(raw, &mut s1);
+            let slow_info = envelope_meta_with_buf(raw, &mut s2).map(|m| (m, 1u8));
+            assert!(matches!(fast_refs, vci_store::key::ObjectRefs::FormatOne));
+            assert_eq!(
+                fast_info.is_some(),
+                slow_info.is_some(),
+                "parity for {raw:?}"
+            );
+            if let (Some((fm, ff)), Some((sm, sf))) = (fast_info, slow_info) {
+                assert_eq!(ff, sf);
+                assert_eq!(fm.test_id, sm.test_id);
+                assert_eq!(fm.issued_at, sm.issued_at);
+                assert_eq!(fm.expires_at, sm.expires_at);
+                assert_eq!(fm.manifest_ref, sm.manifest_ref);
+                assert_eq!(fm.tree, sm.tree);
+            }
+        }
+
+        // 1. Canonical format-1 envelope with large nested manifest and escaped
+        // quotes in toolchain (hits fast path).
+        let big_entries: String = (0..64)
+            .map(|i| {
+                format!(
+                    r#"{{"exec":false,"hash":"{:064x}","path":"demo/rails-app/file_{i}.rb"}}"#,
+                    i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let stmt = format!(
+            r#"{{"_type":"https://in-toto.io/Statement/v1","subject":[],"predicateType":"https://vci.dev/test-attestation/v1","predicate":{{"adapter":"rails","commit":"deadbeef","expiresAt":"2026-10-29T21:51:30Z","issuedAt":"2026-10-15T21:51:30Z","manifest":{{"entries":[{big_entries}]}},"manifestRef":"abc123","result":{{"durationMs":42,"state":"passed"}},"testId":"demo/rails-app/test/a_test.rb","toolchain":{{"arch":"x86_64","cfg":["panic=\"unwind\""],"os":"linux"}},"tree":"0123456789abcdef"}}}}"#
+        );
+        let b64 = base64::engine::general_purpose::STANDARD.encode(stmt.as_bytes());
+        let canonical_env = format!(
+            r#"{{"payloadType":"application/vnd.in-toto+json","payload":"{b64}","signatures":[{{"keyid":"k1","sig":"s1"}}]}}"#
+        );
+        let mut scratch = Vec::new();
+        assert!(
+            fast_format_one_prune_meta(canonical_env.as_bytes(), &mut scratch).is_some(),
+            "canonical envelope must hit fast path"
+        );
+        assert_f1_parity(canonical_env.as_bytes());
+
+        // 2. Reordered envelope keys and \u escape in testId (hits fallback,
+        // still matches serde identically).
+        let esc_stmt = r#"{"predicate":{"testId":"a\u002fb.test.ts","issuedAt":"2026-10-15T21:51:30Z","expiresAt":"2026-10-29T21:51:30Z","tree":null}}"#;
+        let esc_b64 = base64::engine::general_purpose::STANDARD.encode(esc_stmt.as_bytes());
+        let reordered_env = format!(
+            r#"{{"signatures":[],"payload":"{esc_b64}","payloadType":"application/vnd.in-toto+json"}}"#
+        );
+        assert_f1_parity(reordered_env.as_bytes());
+
+        // 3. Malformed / adversarial format-1 inputs: corrupt JSON inside
+        // manifest, duplicate predicate field, trailing garbage, bad base64.
+        let bad_manifest_stmt = r#"{"predicate":{"issuedAt":"2026-10-15T21:51:30Z","expiresAt":"2026-10-29T21:51:30Z","manifest":{"broken":tru},"testId":"x"}}"#;
+        let bad_manifest_env = format!(
+            r#"{{"payloadType":"p","payload":"{}","signatures":[]}}"#,
+            base64::engine::general_purpose::STANDARD.encode(bad_manifest_stmt.as_bytes())
+        );
+        assert_f1_parity(bad_manifest_env.as_bytes());
+        assert!(
+            prune_record_info_with_buf(bad_manifest_env.as_bytes(), &mut scratch)
+                .0
+                .is_none()
+        );
+
+        let dup_field_stmt = r#"{"predicate":{"testId":"a","testId":"b","issuedAt":"2026-10-15T21:51:30Z","expiresAt":"2026-10-29T21:51:30Z"}}"#;
+        let dup_field_env = format!(
+            r#"{{"payloadType":"p","payload":"{}","signatures":[]}}"#,
+            base64::engine::general_purpose::STANDARD.encode(dup_field_stmt.as_bytes())
+        );
+        assert_f1_parity(dup_field_env.as_bytes());
+        assert!(
+            prune_record_info_with_buf(dup_field_env.as_bytes(), &mut scratch)
+                .0
+                .is_none()
+        );
+
+        let trailing_env = format!("{canonical_env} trailing");
+        assert_f1_parity(trailing_env.as_bytes());
+        assert!(
+            prune_record_info_with_buf(trailing_env.as_bytes(), &mut scratch)
+                .0
+                .is_none()
+        );
+
+        let bad_b64_env = r#"{"payloadType":"p","payload":"!!!not-b64!!!","signatures":[]}"#;
+        assert_f1_parity(bad_b64_env.as_bytes());
+
+        // 4. Format-3 SSHSIG frame (fast path) and corrupt format-3 frames.
+        let hdr_id = "a".repeat(64);
+        let tables_id = "b".repeat(64);
+        let f3_stmt = format!(
+            r#"{{"_type":"https://in-toto.io/Statement/v1","predicate":{{"testId":"cargo:a::t","issuedAt":"2026-12-17T02:32:58Z","expiresAt":"2026-12-31T02:32:58Z","hdr":"{hdr_id}","tables":"{tables_id}","tree":"fedcba9876543210"}}}}"#
+        );
+        let mut desc_bytes = [0x33u8; 32].to_vec();
+        desc_bytes.push(0);
+        let frame = vci_core::Frame {
+            statement: f3_stmt.into_bytes(),
+            keyid: "0123456789abcdef".to_owned(),
+            sig: vci_core::FrameSig::SshSig(vec![1, 2, 3, 4]),
+            descriptor: desc_bytes,
+        };
+        let encoded = frame.encode().unwrap();
+        assert!(
+            fast_format_three_prune_info(encoded.as_bytes(), &mut scratch).is_some(),
+            "SSHSIG format-3 frame must hit fast path"
+        );
+        let (fast_info, fast_refs) = prune_record_info_with_buf(encoded.as_bytes(), &mut scratch);
+        let decoded = decode_record(encoded.as_bytes()).unwrap();
+        let Record::FormatThree(dec_frame) = decoded else {
+            panic!("expected FormatThree");
+        };
+        let mut slow_st: MetaStatement = serde_json::from_slice(&dec_frame.statement).unwrap();
+        let slow_refs = frame_object_refs(&slow_st, &dec_frame.descriptor);
+        let slow_meta = predicate_meta(slow_st.predicate.as_mut().unwrap(), false).unwrap();
+        let (fast_meta, fast_fmt) = fast_info.expect("fast f3 info");
+        assert_eq!(fast_fmt, 3);
+        assert_eq!(fast_meta.test_id, slow_meta.test_id);
+        assert_eq!(fast_meta.issued_at, slow_meta.issued_at);
+        assert_eq!(fast_meta.expires_at, slow_meta.expires_at);
+        assert_eq!(fast_meta.tree, slow_meta.tree);
+        assert_eq!(fast_meta.manifest_ref, None);
+        assert_eq!(fast_refs, slow_refs);
+
+        // Corrupt format-3 frame (bad base64 sig) must return None + Unknown.
+        let bad_f3 = format!(
+            "vci3\n{}\n!!!\nAAAA",
+            String::from_utf8_lossy(&dec_frame.statement)
+        );
+        let (bad_info, bad_refs) = prune_record_info_with_buf(bad_f3.as_bytes(), &mut scratch);
+        assert!(bad_info.is_none());
+        assert!(matches!(bad_refs, vci_store::key::ObjectRefs::Unknown));
     }
 }
