@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     Artifact, BuildRun, CargoAdapter, Dependency, LIB_KINDS, Locked, Package, PkgId, RunCtx,
     UnitKind, cfgexpr, child_vars, default_features, exec, lock, manifest_arg, parse_pkgid,
-    parse_unit, rustc_sysroot, rustc_used, split_messages, unit_result,
+    parse_unit, receipt, rustc_info, rustc_sysroot, split_messages, unit_result,
 };
 use crate::vitest::describe;
 use crate::{AdapterError, ChildEnv, Observed};
@@ -180,11 +180,14 @@ struct WarmUpGroup {
     items: Vec<WarmUpItem>,
 }
 
-/// Output captured from one successful warm-up `cargo test --no-run` call.
+/// Output captured from one successful warm-up `cargo test --no-run` call
+/// (or a verified `RootTest` receipt).
 struct WarmedBatch {
     arts: Vec<Artifact>,
     runs: Vec<BuildRun>,
     rustc_used: Option<String>,
+    used_sysroot: Option<Utf8PathBuf>,
+    cargo_mtime_unchanged: bool,
 }
 
 /// Warm-up lookup entry for one package directory.
@@ -195,16 +198,30 @@ struct WarmedPkg {
     graph: Option<PkgFeatureGraph>,
 }
 
+/// Verified `#doc` receipt entry ready for direct `rustdoc --test` execution
+/// without acquiring Cargo's target-dir lock.
+struct WarmedDoc {
+    graph: PkgFeatureGraph,
+    arts: Vec<Artifact>,
+    runs: Vec<BuildRun>,
+    rustc_used: Option<String>,
+    used_sysroot: Option<Utf8PathBuf>,
+    doc_spec: receipt::DocSpec,
+    cargo_mtime_unchanged: bool,
+}
+
 /// All warm-up build outputs available for `prepare()` to reuse.
 #[derive(Default)]
 pub(super) struct Warmed {
     batches: Vec<WarmedBatch>,
     by_dir: BTreeMap<Utf8PathBuf, WarmedPkg>,
+    docs_by_dir: BTreeMap<Utf8PathBuf, WarmedDoc>,
 }
 
 impl Warmed {
     /// Register one package whose build artifacts and metadata were verified
     /// against an on-disk [`super::receipt::BuildReceipt`].
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_verified_pkg(
         &mut self,
         canon_dir: Utf8PathBuf,
@@ -212,12 +229,16 @@ impl Warmed {
         arts: Vec<Artifact>,
         runs: Vec<BuildRun>,
         rustc_used: Option<String>,
+        used_sysroot: Option<Utf8PathBuf>,
+        cargo_mtime_unchanged: bool,
     ) {
         let batch_idx = self.batches.len();
         self.batches.push(WarmedBatch {
             arts,
             runs,
             rustc_used,
+            used_sysroot,
+            cargo_mtime_unchanged,
         });
         self.by_dir.insert(
             canon_dir,
@@ -228,6 +249,46 @@ impl Warmed {
                 graph: Some(graph),
             },
         );
+    }
+
+    /// Register one package whose `#doc` artifacts and `rustdoc --test`
+    /// invocation were verified against an on-disk `DocTest` receipt.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn insert_verified_doc(
+        &mut self,
+        canon_dir: Utf8PathBuf,
+        graph: PkgFeatureGraph,
+        arts: Vec<Artifact>,
+        runs: Vec<BuildRun>,
+        rustc_used: Option<String>,
+        used_sysroot: Option<Utf8PathBuf>,
+        doc_spec: receipt::DocSpec,
+        cargo_mtime_unchanged: bool,
+    ) {
+        self.docs_by_dir.insert(
+            canon_dir,
+            WarmedDoc {
+                graph,
+                arts,
+                runs,
+                rustc_used,
+                used_sysroot,
+                doc_spec,
+                cargo_mtime_unchanged,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_verified_doc(&self, canon_dir: &Utf8Path) -> bool {
+        self.docs_by_dir.contains_key(canon_dir)
+    }
+
+    #[cfg(test)]
+    pub(super) fn doc_mtime_unchanged(&self, canon_dir: &Utf8Path) -> Option<bool> {
+        self.docs_by_dir
+            .get(canon_dir)
+            .map(|d| d.cargo_mtime_unchanged)
     }
 }
 
@@ -241,6 +302,7 @@ pub(super) struct FreshBuildRecord {
     pub(super) runs: Vec<BuildRun>,
     pub(super) rustc_used: Option<String>,
     pub(super) is_root_test: bool,
+    pub(super) doc_spec: Option<receipt::DocSpec>,
 }
 
 /// Whether artifact `a` is the test harness of `kind`.
@@ -1105,6 +1167,97 @@ fn package_spec(pkg: &Package, lock: &[Locked]) -> String {
     }
 }
 
+struct OverlapCtx {
+    has_opaque: bool,
+    dirty_names: BTreeSet<String>,
+    warm_up_reach: BTreeSet<usize>,
+}
+
+impl OverlapCtx {
+    fn new(
+        dirty_to_clean: &BTreeSet<(String, String)>,
+        warm_up_items: &[WarmUpItem],
+        fallback_cargo: &[(Utf8PathBuf, MemberGraph)],
+        has_opaque_fallback: bool,
+        ctx: &RunCtx,
+    ) -> Self {
+        let mut has_opaque = has_opaque_fallback;
+        let mut dirty_names: BTreeSet<String> = BTreeSet::new();
+        let mut warm_up_reach: BTreeSet<usize> = BTreeSet::new();
+
+        for (name, ver) in dirty_to_clean {
+            dirty_names.insert(name.clone());
+            dirty_names.insert(name.replace('-', "_"));
+            let pid = PkgId {
+                name: name.clone(),
+                version: ver.clone(),
+                source: None,
+            };
+            if let Some(li) = resolve_pkgid_in_lock(&ctx.lock, &pid) {
+                warm_up_reach.insert(li);
+            } else {
+                has_opaque = true;
+            }
+        }
+        let mut record_member = |canon_dir: &Utf8Path, graph: &MemberGraph| {
+            if let Some(&pkg_idx) = ctx.members.get(canon_dir) {
+                let pkg = &ctx.ws.meta.packages[pkg_idx];
+                dirty_names.insert(pkg.name.clone());
+                dirty_names.insert(pkg.name.replace('-', "_"));
+                for t in &pkg.targets {
+                    dirty_names.insert(t.name.replace('-', "_"));
+                }
+            }
+            match graph {
+                MemberGraph::Resolved(g) => warm_up_reach.extend(g.reach.iter().copied()),
+                MemberGraph::Opaque => has_opaque = true,
+            }
+        };
+        for item in warm_up_items {
+            record_member(&item.canon_dir, &item.graph);
+        }
+        for (canon_dir, graph) in fallback_cargo {
+            record_member(canon_dir, graph);
+        }
+        Self {
+            has_opaque,
+            dirty_names,
+            warm_up_reach,
+        }
+    }
+
+    fn can_overlap(
+        &self,
+        arts: &[Artifact],
+        graph: Option<&PkgFeatureGraph>,
+        cargo_mtime_unchanged: bool,
+    ) -> bool {
+        if self.has_opaque {
+            return false;
+        }
+        let Some(graph) = graph else {
+            return false;
+        };
+        for a in arts {
+            if self.dirty_names.contains(&a.target_name.replace('-', "_")) {
+                return false;
+            }
+            let Some(pid) = parse_pkgid(&a.package_id) else {
+                return false;
+            };
+            if self.dirty_names.contains(&pid.name)
+                || self.dirty_names.contains(&pid.name.replace('-', "_"))
+            {
+                return false;
+            }
+        }
+        if !graph.reach.is_disjoint(&self.warm_up_reach) && !cargo_mtime_unchanged {
+            return false;
+        }
+        true
+    }
+}
+
 impl CargoAdapter {
     /// Build and run `files` (unit ids relative to the project dir): the
     /// cargo lane on this thread, the execution pool on others. Per unit, in
@@ -1119,6 +1272,7 @@ impl CargoAdapter {
         collect: bool,
         pre_warmed: Option<Warmed>,
         already_verified: &BTreeSet<(String, String)>,
+        dirty_to_clean: &BTreeSet<(String, String)>,
         fresh_out: Option<&mut Vec<FreshBuildRecord>>,
     ) -> Result<Vec<(Option<i32>, Observed)>, AdapterError> {
         let _span = vci_core::span!(
@@ -1153,6 +1307,7 @@ impl CargoAdapter {
                 collect,
                 pre_warmed,
                 already_verified,
+                dirty_to_clean,
                 &mut fresh_records,
                 &tx,
             );
@@ -1209,10 +1364,11 @@ impl CargoAdapter {
         Ok(results.into_iter().map(|r| (r.code, r.o)).collect())
     }
 
-    /// The cargo lane: parallel warm-up builds grouped by identical config and
-    /// compatible feature unification, then each unit prepared (reusing
-    /// warm-up artifacts when available, else running its own `cargo test`)
-    /// and handed to the execution pool.
+    /// The cargo lane: dispatch overlap-safe receipt-verified units (including
+    /// direct `rustdoc --test` `#doc` units) to the execution pool BEFORE
+    /// `cargo clean -p` and `warm_up`, run clean + grouped warm-up builds for
+    /// dirty packages concurrently on this thread, then dispatch newly warmed
+    /// units and any remaining `#doc` or fallback builds.
     #[allow(clippy::too_many_arguments)]
     fn lane(
         &self,
@@ -1222,6 +1378,7 @@ impl CargoAdapter {
         collect: bool,
         pre_warmed: Option<Warmed>,
         already_verified: &BTreeSet<(String, String)>,
+        dirty_to_clean: &BTreeSet<(String, String)>,
         fresh_records: &mut Vec<FreshBuildRecord>,
         tx: &mpsc::Sender<Prepared>,
     ) -> Result<(), AdapterError> {
@@ -1244,14 +1401,146 @@ impl CargoAdapter {
             canon: &canon,
         };
 
-        let warmed = self.warm_up(files, env, ctx, collect, pre_warmed, &gctx, fresh_records)?;
-        // Dispatch warmed units first so test executables run concurrently in
-        // the execution pool while the lane runs `#doc` or fallback builds.
-        let mut deferred: Vec<(usize, &str)> = Vec::new();
-        for (idx, unit) in files.iter().enumerate() {
-            if let Some(p) = self.try_prepare_warmed(idx, unit, env, ctx, collect, &warmed) {
+        let mut warmed = pre_warmed.unwrap_or_default();
+        let warm_up_items = self.collect_warm_up_items(files, env, ctx, &warmed, &gctx);
+        let warm_up_dirs: BTreeSet<&Utf8Path> = warm_up_items
+            .iter()
+            .map(|i| i.canon_dir.as_path())
+            .collect();
+        let mut fallback_cargo: Vec<(Utf8PathBuf, MemberGraph)> = Vec::new();
+        let mut has_opaque_fallback = false;
+        let mut seen_fallback: BTreeSet<Utf8PathBuf> = BTreeSet::new();
+        for f in files {
+            let Some((pkg_rel, kind)) = parse_unit(f) else {
+                continue;
+            };
+            let canon_dir = ctx.canon(&self.project_dir.join(&pkg_rel));
+            let will_run_cargo = if kind == UnitKind::Doc {
+                !warmed.docs_by_dir.contains_key(&canon_dir)
+            } else {
+                !warmed.by_dir.contains_key(&canon_dir)
+                    && !warm_up_dirs.contains(canon_dir.as_path())
+            };
+            if !will_run_cargo || !seen_fallback.insert(canon_dir.clone()) {
+                continue;
+            }
+            if let Some(&pkg_idx) = ctx.members.get(&canon_dir) {
+                let graph = analyze_member_graph(pkg_idx, &gctx);
+                fallback_cargo.push((canon_dir, graph));
+            } else {
+                has_opaque_fallback = true;
+            }
+        }
+        let has_build_work = !dirty_to_clean.is_empty()
+            || !warm_up_items.is_empty()
+            || !fallback_cargo.is_empty()
+            || has_opaque_fallback;
+        let mut dispatched = vec![false; files.len()];
+
+        // Phase 1: Dispatch verified `#doc` units (longest-job-first) and
+        // verified non-doc units that can safely overlap with `clean`,
+        // `warm_up`, and any Phase 3 fallback `cargo` builds. Direct
+        // `rustdoc --test` and verified test executables never acquire Cargo's
+        // `.cargo-lock`.
+        if !warmed.by_dir.is_empty() || !warmed.docs_by_dir.is_empty() {
+            let overlap = has_build_work.then(|| {
+                OverlapCtx::new(
+                    dirty_to_clean,
+                    &warm_up_items,
+                    &fallback_cargo,
+                    has_opaque_fallback,
+                    ctx,
+                )
+            });
+            let mut early_docs: Vec<Prepared> = Vec::new();
+            let mut early_bins: Vec<Prepared> = Vec::new();
+            for (idx, unit) in files.iter().enumerate() {
+                if let Some((pkg_rel, kind)) = parse_unit(unit) {
+                    let canon_dir = ctx.canon(&self.project_dir.join(&pkg_rel));
+                    if kind == UnitKind::Doc {
+                        if let Some(doc) = warmed.docs_by_dir.get(&canon_dir)
+                            && overlap.as_ref().is_none_or(|ov| {
+                                ov.can_overlap(
+                                    &doc.arts,
+                                    Some(&doc.graph),
+                                    doc.cargo_mtime_unchanged,
+                                )
+                            })
+                            && let Some(p) =
+                                self.try_prepare_verified_doc(idx, unit, env, ctx, collect, &warmed)
+                        {
+                            dispatched[idx] = true;
+                            early_docs.push(p);
+                        }
+                    } else if let Some(entry) = warmed.by_dir.get(&canon_dir)
+                        && entry.from_receipt
+                    {
+                        let batch = &warmed.batches[entry.batch_idx];
+                        if overlap.as_ref().is_none_or(|ov| {
+                            ov.can_overlap(
+                                &batch.arts,
+                                entry.graph.as_ref(),
+                                batch.cargo_mtime_unchanged,
+                            )
+                        }) && let Some(p) =
+                            self.try_prepare_warmed(idx, unit, env, ctx, collect, &warmed)
+                        {
+                            dispatched[idx] = true;
+                            early_bins.push(p);
+                        }
+                    }
+                }
+            }
+            for p in early_docs.into_iter().chain(early_bins) {
                 if tx.send(p).is_err() {
                     return Ok(());
+                }
+            }
+        }
+
+        // Phase 2: Clean dirty packages and compile them on the lane thread
+        // concurrently with any Phase 1 units already running in the pool.
+        if !dirty_to_clean.is_empty() {
+            let block = self.clean(dirty_to_clean, env, ctx)?;
+            let _ = std::io::stderr().write_all(&block);
+        }
+        self.warm_up_items(warm_up_items, env, ctx, collect, &mut warmed, fresh_records)?;
+
+        // Phase 3:
+        // 1. Dispatch newly warmed units (just built in Phase 2).
+        // 2. Run `self.prepare` for all remaining non-warmed / uncached `#doc` /
+        //    fallback units so every `cargo` build exits before any held-back
+        //    verified unit runs.
+        // 3. Dispatch held-back verified units (`#doc` first, then binaries).
+        let mut deferred: Vec<(usize, &str)> = Vec::new();
+        let mut held_back_docs: Vec<Prepared> = Vec::new();
+        let mut held_back_bins: Vec<Prepared> = Vec::new();
+        for (idx, unit) in files.iter().enumerate() {
+            if dispatched[idx] {
+                continue;
+            }
+            let Some((pkg_rel, kind)) = parse_unit(unit) else {
+                deferred.push((idx, unit.as_str()));
+                continue;
+            };
+            let canon_dir = ctx.canon(&self.project_dir.join(&pkg_rel));
+            if kind == UnitKind::Doc {
+                if let Some(p) =
+                    self.try_prepare_verified_doc(idx, unit, env, ctx, collect, &warmed)
+                {
+                    held_back_docs.push(p);
+                } else {
+                    deferred.push((idx, unit.as_str()));
+                }
+            } else if let Some(entry) = warmed.by_dir.get(&canon_dir) {
+                if let Some(p) = self.try_prepare_warmed(idx, unit, env, ctx, collect, &warmed) {
+                    if entry.from_receipt {
+                        held_back_bins.push(p);
+                    } else if tx.send(p).is_err() {
+                        return Ok(());
+                    }
+                } else {
+                    deferred.push((idx, unit.as_str()));
                 }
             } else {
                 deferred.push((idx, unit.as_str()));
@@ -1270,29 +1559,25 @@ impl CargoAdapter {
             )?;
             if tx.send(p).is_err() {
                 // Every worker is gone (they panicked); the scope reports it.
+                return Ok(());
+            }
+        }
+        for p in held_back_docs.into_iter().chain(held_back_bins) {
+            if tx.send(p).is_err() {
                 break;
             }
         }
         Ok(())
     }
 
-    /// Warm-up builds of requested packages with non-doc units, grouped by
-    /// identical build config and compatible feature unification so compatible
-    /// workspace members compile in one parallel `cargo test --no-run -p ...`
-    /// invocation. Captures each successful batch's JSON messages for
-    /// [`Self::try_prepare_warmed`].
-    #[allow(clippy::too_many_arguments)]
-    fn warm_up<F: Fn(&Utf8Path) -> Utf8PathBuf>(
+    fn collect_warm_up_items<F: Fn(&Utf8Path) -> Utf8PathBuf>(
         &self,
         files: &[String],
         env: &ChildEnv,
         ctx: &RunCtx,
-        collect: bool,
-        pre_warmed: Option<Warmed>,
+        warmed: &Warmed,
         gctx: &GraphCtx<'_, F>,
-        fresh_records: &mut Vec<FreshBuildRecord>,
-    ) -> Result<Warmed, AdapterError> {
-        let mut warmed = pre_warmed.unwrap_or_default();
+    ) -> Vec<WarmUpItem> {
         let config = BuildConfigKey::for_run(ctx, env);
         let mut seen = BTreeSet::new();
         let mut items = Vec::new();
@@ -1323,18 +1608,34 @@ impl CargoAdapter {
                 graph,
             });
         }
+        items
+    }
 
+    /// Warm-up builds of requested packages with non-doc units, grouped by
+    /// identical build config and compatible feature unification so compatible
+    /// workspace members compile in one parallel `cargo test --no-run -p ...`
+    /// invocation. Captures each successful batch's JSON messages for
+    /// [`Self::try_prepare_warmed`].
+    fn warm_up_items(
+        &self,
+        items: Vec<WarmUpItem>,
+        env: &ChildEnv,
+        ctx: &RunCtx,
+        collect: bool,
+        warmed: &mut Warmed,
+        fresh_records: &mut Vec<FreshBuildRecord>,
+    ) -> Result<(), AdapterError> {
         let groups = partition_warm_up_groups(items);
         if groups.is_empty() {
-            return Ok(warmed);
+            return Ok(());
         }
         let _span = vci_core::span!(info, "vci.cargo.warm_up", groups = groups.len());
         for group in groups {
-            if !self.warm_up_group(&group, env, ctx, collect, &mut warmed, fresh_records)? {
+            if !self.warm_up_group(&group, env, ctx, collect, warmed, fresh_records)? {
                 break;
             }
         }
-        Ok(warmed)
+        Ok(())
     }
 
     /// Run one warm-up group (`--manifest-path` when solo, `-p ...` when
@@ -1418,7 +1719,11 @@ impl CargoAdapter {
                     b"vci: the warm-up build failed; each unit's own build compiles what it needs\n",
                 );
             } else {
-                let rustc_used_val = collect.then(|| rustc_used(&ctx.target_dir)).flatten();
+                let (rustc_used_val, used_sysroot) = if collect {
+                    rustc_info(&ctx.target_dir)
+                } else {
+                    (None, rustc_sysroot(&ctx.target_dir))
+                };
                 if collect {
                     for item in &group.items {
                         if let MemberGraph::Resolved(g) = &item.graph {
@@ -1429,6 +1734,7 @@ impl CargoAdapter {
                                 runs: runs.clone(),
                                 rustc_used: rustc_used_val.clone(),
                                 is_root_test: true,
+                                doc_spec: None,
                             });
                         }
                     }
@@ -1438,6 +1744,8 @@ impl CargoAdapter {
                     arts,
                     runs,
                     rustc_used: rustc_used_val,
+                    used_sysroot,
+                    cargo_mtime_unchanged: true,
                 });
                 for item in &group.items {
                     let graph = match &item.graph {
@@ -1493,7 +1801,15 @@ impl CargoAdapter {
             return None;
         }
         let spec = self
-            .exec_spec(&pkg_rel, &kind, &arts, &runs, env, ctx)
+            .exec_spec(
+                &pkg_rel,
+                &kind,
+                &arts,
+                &runs,
+                env,
+                ctx,
+                batch.used_sysroot.as_deref(),
+            )
             .ok()?;
         let mut o = Observed {
             shared_group: None,
@@ -1524,6 +1840,55 @@ impl CargoAdapter {
             o,
             arts,
             runs,
+            block,
+            step: Step::Exec(spec),
+        })
+    }
+
+    /// Prepare a `#doc` unit directly from a verified `DocTest` receipt so
+    /// `rustdoc --test` executes in the worker pool without acquiring Cargo's
+    /// target-dir lock.
+    fn try_prepare_verified_doc(
+        &self,
+        idx: usize,
+        unit: &str,
+        env: &ChildEnv,
+        ctx: &RunCtx,
+        collect: bool,
+        warmed: &Warmed,
+    ) -> Option<Prepared> {
+        let (pkg_rel, kind) = parse_unit(unit)?;
+        if kind != UnitKind::Doc {
+            return None;
+        }
+        let canon_dir = ctx.canon(&self.project_dir.join(&pkg_rel));
+        let doc = warmed.docs_by_dir.get(&canon_dir)?;
+        if collect && !self.reused_repo_packages(&doc.arts, ctx).is_empty() {
+            return None;
+        }
+        let spec = self.doc_exec_spec(&pkg_rel, doc, env, ctx).ok()?;
+        let mut o = Observed {
+            shared_group: None,
+            test_id: unit.to_owned(),
+            root: self.project_dir.to_string(),
+            adapter: "cargo".into(),
+            collector: "cargo".into(),
+            runner_version: ctx.probe.versions.runner.clone(),
+            ..Default::default()
+        };
+        if collect && let Some(used) = &doc.rustc_used {
+            o.runner_version = used.clone();
+        }
+        let block = format!(
+            "vci: reused verified build: cargo test --locked --manifest-path {} --doc\n",
+            manifest_arg(&pkg_rel),
+        )
+        .into_bytes();
+        Some(Prepared {
+            idx,
+            o,
+            arts: doc.arts.clone(),
+            runs: doc.runs.clone(),
             block,
             step: Step::Exec(spec),
         })
@@ -1586,6 +1951,12 @@ impl CargoAdapter {
                 .args(kind.selector());
             if !doc {
                 cmd.arg("--no-run");
+            } else if collect
+                && cfg!(unix)
+                && !receipt::build_cache_disabled(env)
+                && !ctx.has_build_dir
+            {
+                cmd.arg("-v");
             }
             cmd.arg("--message-format=json")
                 .arg("--target-dir")
@@ -1608,6 +1979,7 @@ impl CargoAdapter {
             );
             p.block.extend_from_slice(&out.stderr);
             p.block.extend_from_slice(text.as_bytes());
+            let mut used_sysroot: Option<Utf8PathBuf> = None;
             if collect {
                 // A crate of the repository vci did not clean at the start
                 // of the run (a path dependency outside the workspace, a
@@ -1633,7 +2005,8 @@ impl CargoAdapter {
                 // The rustc cargo actually built with; `vci run` refuses the
                 // unit if it is not the one probed (and recorded in the
                 // toolchain).
-                let used = rustc_used(&ctx.target_dir);
+                let (used, sys) = rustc_info(&ctx.target_dir);
+                used_sysroot = sys;
                 if let Some(used_ver) = &used {
                     p.o.runner_version = used_ver.clone();
                 }
@@ -1643,7 +2016,12 @@ impl CargoAdapter {
                     && let Some(&pkg_idx) = ctx.members.get(&canon_dir)
                 {
                     let pkg = &ctx.ws.meta.packages[pkg_idx];
-                    if !already_verified.contains(&(pkg.name.clone(), pkg.version.clone()))
+                    let doc_spec = receipt::parse_rustdoc_invocation(
+                        &String::from_utf8_lossy(&out.stderr),
+                        env,
+                    );
+                    if (doc_spec.is_some()
+                        || !already_verified.contains(&(pkg.name.clone(), pkg.version.clone())))
                         && let MemberGraph::Resolved(g) = analyze_member_graph(pkg_idx, gctx)
                     {
                         fresh_records.push(FreshBuildRecord {
@@ -1653,6 +2031,7 @@ impl CargoAdapter {
                             runs: runs.clone(),
                             rustc_used: used,
                             is_root_test: false,
+                            doc_spec,
                         });
                     }
                 }
@@ -1664,7 +2043,8 @@ impl CargoAdapter {
                     elapsed,
                 }
             } else {
-                match self.exec_spec(&pkg_rel, &kind, &arts, &runs, env, ctx) {
+                let sys = used_sysroot.or_else(|| rustc_sysroot(&ctx.target_dir));
+                match self.exec_spec(&pkg_rel, &kind, &arts, &runs, env, ctx, sys.as_deref()) {
                     Ok(spec) => Step::Exec(spec),
                     Err(e) => {
                         p.block
@@ -1686,6 +2066,7 @@ impl CargoAdapter {
 
     /// How to run the unit's test executable: the one its own build
     /// reported, with what `cargo test` adds to the environment.
+    #[allow(clippy::too_many_arguments)]
     fn exec_spec(
         &self,
         pkg_rel: &str,
@@ -1694,6 +2075,7 @@ impl CargoAdapter {
         runs: &[BuildRun],
         env: &ChildEnv,
         ctx: &RunCtx,
+        used_sysroot: Option<&Utf8Path>,
     ) -> Result<exec::Spec, String> {
         let pkg = ctx
             .member(&self.project_dir, pkg_rel)
@@ -1736,7 +2118,7 @@ impl CargoAdapter {
         // directory; the rustc cargo built with for the sysroot's (cargo
         // started by rustup's proxy can find another rustc on PATH).
         let sysroot = &ctx.probe.sysroot;
-        let used_sysroot = rustc_sysroot(&ctx.target_dir).unwrap_or_else(|| sysroot.clone());
+        let used_sysroot = used_sysroot.unwrap_or(sysroot);
         let te = exec::TestEnv {
             cargo_exe: ctx.cargo_exe.0.clone(),
             pkg: pkg.fields(),
@@ -1753,13 +2135,60 @@ impl CargoAdapter {
                 .join(&ctx.probe.versions.rust_host)
                 .join("lib"),
             rustup_lib: ctx.cargo_exe.1.then(|| sysroot.join("lib")),
+            crate_name: None,
             config_env: ctx.config_env.clone(),
             proxy_env: ctx.proxy_env.clone(),
         };
         let var = |k: &str| Self::child_var_raw(env, k);
         Ok(exec::Spec {
             exe,
+            args: vec![],
             cwd: dir,
+            vars: te.vars(std::env::consts::OS, &var),
+        })
+    }
+
+    /// How to run a verified `#doc` unit directly via `rustdoc --test`, with
+    /// the exact environment `cargo test --doc` passes.
+    fn doc_exec_spec(
+        &self,
+        pkg_rel: &str,
+        doc: &WarmedDoc,
+        env: &ChildEnv,
+        ctx: &RunCtx,
+    ) -> Result<exec::Spec, String> {
+        let pkg = ctx
+            .member(&self.project_dir, pkg_rel)
+            .ok_or_else(|| format!("no workspace member has the package directory {pkg_rel}"))?;
+        let script = doc.runs.iter().rev().find(|r| r.package_id == pkg.id);
+        let sysroot = &ctx.probe.sysroot;
+        let used_sysroot = doc.used_sysroot.as_deref().unwrap_or(sysroot);
+        let te = exec::TestEnv {
+            cargo_exe: ctx.cargo_exe.0.clone(),
+            pkg: pkg.fields(),
+            bins: vec![],
+            out_dir: script.map(|r| r.out_dir.clone()),
+            script_env: script.map(|r| r.env.clone()).unwrap_or_default(),
+            linked_paths: doc
+                .runs
+                .iter()
+                .flat_map(|r| r.linked_paths.iter().cloned())
+                .collect(),
+            root_output: ctx.target_dir.join("debug"),
+            sysroot_libdir: used_sysroot
+                .join("lib/rustlib")
+                .join(&ctx.probe.versions.rust_host)
+                .join("lib"),
+            rustup_lib: ctx.cargo_exe.1.then(|| sysroot.join("lib")),
+            crate_name: Some(doc.doc_spec.crate_name.clone()),
+            config_env: ctx.config_env.clone(),
+            proxy_env: ctx.proxy_env.clone(),
+        };
+        let var = |k: &str| Self::child_var_raw(env, k);
+        Ok(exec::Spec {
+            exe: doc.doc_spec.rustdoc.clone(),
+            args: doc.doc_spec.args.clone(),
+            cwd: ctx.ws.root.clone(),
             vars: te.vars(std::env::consts::OS, &var),
         })
     }
@@ -2215,6 +2644,8 @@ mod tests {
                 env: vec![],
             }],
             rustc_used: None,
+            used_sysroot: None,
+            cargo_mtime_unchanged: true,
         };
 
         // `a#lib` gets ONLY its own test harness (not `b`, not `c`, not `c`'s build run).
@@ -2274,6 +2705,8 @@ mod tests {
                 .collect(),
             runs: vec![],
             rustc_used: None,
+            used_sysroot: None,
+            cargo_mtime_unchanged: true,
         };
         assert!(
             slice_unit_artifacts(
@@ -2753,5 +3186,54 @@ mod tests {
             Some(0),
             "app#lib must fail after older-mtime edit to transitive workspace dep core_dep"
         );
+    }
+
+    #[test]
+    fn overlap_ctx_enforces_name_disjointness_mtime_stability_and_opaque_guard() {
+        let mk_art = |pkg_id: &str, target_name: &str| Artifact {
+            package_id: pkg_id.into(),
+            manifest_path: "/ws/Cargo.toml".into(),
+            kind: vec!["lib".into()],
+            filenames: vec![],
+            features: vec![],
+            fresh: false,
+            target_name: target_name.into(),
+            test_profile: false,
+            executable: None,
+        };
+        let mut a_graph = PkgFeatureGraph::default();
+        a_graph.reach.insert(0);
+        let mut c_graph = PkgFeatureGraph::default();
+        c_graph.reach.insert(2);
+
+        let a_art = mk_art("path+file:///ws/a#0.1.0", "a");
+        let c_art = mk_art("path+file:///ws/c#0.1.0", "c");
+        let collide_art = mk_art("path+file:///ws/my-dep#0.1.0", "my_dep");
+
+        // Dirty leaf `d` (reach = {0, 1}, i.e., `d` depends on `a`; `c` is independent at 2).
+        let ov = OverlapCtx {
+            has_opaque: false,
+            dirty_names: BTreeSet::from(["d".into(), "my-dep".into(), "my_dep".into()]),
+            warm_up_reach: BTreeSet::from([0, 1]),
+        };
+
+        // Shared dependency `a`: overlaps when mtime unchanged, held back when touched.
+        assert!(ov.can_overlap(std::slice::from_ref(&a_art), Some(&a_graph), true));
+        assert!(!ov.can_overlap(std::slice::from_ref(&a_art), Some(&a_graph), false));
+
+        // Independent clean crate `c`: overlaps even if its mtime was touched.
+        assert!(ov.can_overlap(std::slice::from_ref(&c_art), Some(&c_graph), true));
+        assert!(ov.can_overlap(std::slice::from_ref(&c_art), Some(&c_graph), false));
+
+        // Crate-name collision (hyphen vs underscore): never overlaps.
+        assert!(!ov.can_overlap(&[collide_art], Some(&c_graph), true));
+
+        // Opaque warm-up graph: conservatively holds back all units.
+        let ov_opaque = OverlapCtx {
+            has_opaque: true,
+            dirty_names: BTreeSet::new(),
+            warm_up_reach: BTreeSet::new(),
+        };
+        assert!(!ov_opaque.can_overlap(&[c_art], Some(&c_graph), true));
     }
 }

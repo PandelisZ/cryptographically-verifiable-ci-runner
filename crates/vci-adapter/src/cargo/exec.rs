@@ -152,6 +152,9 @@ pub(crate) struct TestEnv {
     /// `<sysroot>/lib` when cargo is started through rustup's proxy (rustup
     /// puts it in front of the library search path of what it starts).
     pub rustup_lib: Option<Utf8PathBuf>,
+    /// `CARGO_CRATE_NAME` for doctests (compile-time variable that `cargo test --doc`
+    /// sets for `rustdoc`; `None` for test executables).
+    pub crate_name: Option<String>,
     /// The `[env]` table of the cargo configuration.
     pub config_env: Vec<ConfigEnv>,
     /// What rustup's proxy set for cargo ([`proxy_env`]).
@@ -247,6 +250,9 @@ impl TestEnv {
             out.push((format!("CARGO_BIN_EXE_{name}"), exe.to_string()));
         }
         out.push(("CARGO".into(), self.cargo_exe.clone()));
+        if let Some(crate_name) = &self.crate_name {
+            out.push(("CARGO_CRATE_NAME".into(), crate_name.clone()));
+        }
         let p = &self.pkg;
         let dir = p
             .manifest_path
@@ -287,11 +293,15 @@ impl TestEnv {
     }
 }
 
-/// How to start one unit's test executable.
+/// How to start one unit's test executable (or `rustdoc --test` for doctests).
 #[derive(Debug, Clone)]
 pub(crate) struct Spec {
     pub exe: Utf8PathBuf,
-    /// The package directory.
+    /// Arguments passed to `exe` (empty for test executables; `rustdoc` flags
+    /// for verified doctests).
+    pub args: Vec<String>,
+    /// Working directory for `exe` (the package directory for test executables;
+    /// the workspace root for `rustdoc --test`).
     pub cwd: Utf8PathBuf,
     /// Set on top of the child environment ([`TestEnv::vars`]).
     pub vars: Vec<(String, String)>,
@@ -312,7 +322,9 @@ pub(crate) struct Ran {
 pub(crate) fn run(spec: &Spec, env: &ChildEnv) -> std::io::Result<Ran> {
     let tmp = tempfile::Builder::new().prefix("vci-cargotmp-").tempdir()?;
     let mut cmd = Command::new(spec.exe.as_std_path());
-    cmd.current_dir(&spec.cwd).stdin(Stdio::null());
+    cmd.args(&spec.args)
+        .current_dir(&spec.cwd)
+        .stdin(Stdio::null());
     apply_env(&mut cmd, env);
     for (k, v) in &spec.vars {
         cmd.env(k, v);
@@ -479,6 +491,7 @@ mod tests {
             root_output: "/t/debug".into(),
             sysroot_libdir: "/sys/lib/rustlib/host/lib".into(),
             rustup_lib: None,
+            crate_name: None,
             config_env: vec![],
             proxy_env: vec![],
         }
