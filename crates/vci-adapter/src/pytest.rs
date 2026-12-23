@@ -628,33 +628,54 @@ impl PytestAdapter {
             return Ok(probe);
         }
 
-        let cache_key = self.probe_cache_key(env);
-        let cache_dirs = if cache_key.is_some() {
-            probe_cache_dirs(
-                &self.project_dir,
-                &self.raw_project_dir,
-                env,
-                PYTEST_PROBE_CACHE_BUCKET,
+        let cache_keys = self.probe_cache_keys(env);
+        let (portable_dirs, local_dirs) = if cache_keys.is_some() {
+            (
+                pytest_xdg_cache_dirs(
+                    &self.project_dir,
+                    &self.raw_project_dir,
+                    env,
+                    PYTEST_PROBE_CACHE_BUCKET,
+                ),
+                probe_cache_dirs(
+                    &self.project_dir,
+                    &self.raw_project_dir,
+                    env,
+                    PYTEST_PROBE_CACHE_BUCKET,
+                ),
             )
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
-        if let Some(key) = cache_key.as_deref()
-            && let Some((probe, entry, cache_path)) =
-                read_pytest_probe_cache_with_entry(&cache_dirs, key)
-        {
-            if let Some(skey) = stat_key.as_deref()
-                && !stat_dirs.is_empty()
-            {
-                self.write_pytest_probe_stat_cache_from_entry(
-                    &stat_dirs,
-                    skey,
-                    env,
-                    &cache_path,
-                    &entry,
-                );
+        if let Some(ref keys) = cache_keys {
+            let hit = read_pytest_probe_cache_with_entry(
+                &portable_dirs,
+                &keys.portable_key,
+                &keys.venv_root,
+                true,
+            )
+            .or_else(|| {
+                read_pytest_probe_cache_with_entry(
+                    &local_dirs,
+                    &keys.local_key,
+                    &keys.venv_root,
+                    false,
+                )
+            });
+            if let Some((probe, resolved, cache_path)) = hit {
+                if let Some(skey) = stat_key.as_deref()
+                    && !stat_dirs.is_empty()
+                {
+                    self.write_pytest_probe_stat_cache_from_entry(
+                        &stat_dirs,
+                        skey,
+                        env,
+                        &cache_path,
+                        &resolved,
+                    );
+                }
+                return Ok(probe);
             }
-            return Ok(probe);
         }
 
         let tmp = tempfile::Builder::new().prefix("vci-probe-").tempdir()?;
@@ -662,10 +683,15 @@ impl PytestAdapter {
         std::fs::write(&script, PROBE_SCRIPT)?;
 
         if let Some((probe, line, deps)) = self.try_direct_venv_probe(env, &script) {
-            if let Some(key) = cache_key.as_deref()
-                && !cache_dirs.is_empty()
-                && let Some((cache_path, entry)) =
-                    write_pytest_probe_cache(&cache_dirs, key, &line, &deps)
+            if let Some(ref keys) = cache_keys
+                && (!portable_dirs.is_empty() || !local_dirs.is_empty())
+                && let Some((cache_path, resolved)) = write_pytest_probe_cache_with_fallback(
+                    &portable_dirs,
+                    &local_dirs,
+                    keys,
+                    &line,
+                    &deps,
+                )
                 && let Some(skey) = stat_key.as_deref()
                 && !stat_dirs.is_empty()
             {
@@ -674,7 +700,7 @@ impl PytestAdapter {
                     skey,
                     env,
                     &cache_path,
-                    &entry,
+                    &resolved,
                 );
             }
             return Ok(probe);
@@ -700,15 +726,20 @@ impl PytestAdapter {
                 detail: format!("no VCI-PROBE line in {stdout:?}"),
             })?;
         let probe = parse_probe(line)?;
-        if let Some(key) = cache_key.as_deref()
-            && !cache_dirs.is_empty()
+        if let Some(ref keys) = cache_keys
+            && (!portable_dirs.is_empty() || !local_dirs.is_empty())
             && let Some(deps_line) = stdout
                 .lines()
                 .rev()
                 .find_map(|l| l.strip_prefix("VCI-PROBE-DEPS "))
             && let Ok(deps) = serde_json::from_str::<PytestProbeDeps>(deps_line)
-            && let Some((cache_path, entry)) =
-                write_pytest_probe_cache(&cache_dirs, key, line, &deps)
+            && let Some((cache_path, resolved)) = write_pytest_probe_cache_with_fallback(
+                &portable_dirs,
+                &local_dirs,
+                keys,
+                line,
+                &deps,
+            )
             && let Some(skey) = stat_key.as_deref()
             && !stat_dirs.is_empty()
         {
@@ -717,7 +748,7 @@ impl PytestAdapter {
                 skey,
                 env,
                 &cache_path,
-                &entry,
+                &resolved,
             );
         }
         Ok(probe)
@@ -966,10 +997,10 @@ impl PytestAdapter {
         }))
     }
 
-    /// Resolve `uv python dir` with a stat-validated cache (stored alongside
-    /// the pytest stat probe cache, outside the repo) so warm `vci plan` and
-    /// `vci run` do not spawn a `uv` subprocess just to check whether the
-    /// interpreter is uv-managed.
+    /// Resolve `uv python dir` with a stat-validated cache (and portable
+    /// XDG-first fallback across fresh clones) stored outside the repo so warm
+    /// and fresh-clone `vci plan` and `vci run` do not spawn a `uv` subprocess
+    /// just to check whether the interpreter is uv-managed.
     fn uv_python_dir(&self, env: &ChildEnv) -> Option<String> {
         let cache_key = self.uv_python_dir_cache_key(env);
         let cache_dirs = if cache_key.is_some() {
@@ -990,6 +1021,30 @@ impl PytestAdapter {
             return Some(dir);
         }
 
+        let portable_key_and_roots = self.uv_python_dir_portable_key(env);
+        let portable_dirs = if portable_key_and_roots.is_some() {
+            pytest_xdg_cache_dirs(
+                &self.project_dir,
+                &self.raw_project_dir,
+                env,
+                PYTEST_UV_DIR_CACHE_BUCKET,
+            )
+        } else {
+            Vec::new()
+        };
+        if let Some((ref pkey, _)) = portable_key_and_roots
+            && !portable_dirs.is_empty()
+            && let Some(dir) = read_checked_cache::<String>(&portable_dirs, pkey)
+            && !dir.is_empty()
+        {
+            if let Some(key) = cache_key.as_deref()
+                && !cache_dirs.is_empty()
+            {
+                self.write_uv_python_dir_cache(&cache_dirs, key, env, &dir);
+            }
+            return Some(dir);
+        }
+
         let mut cmd = Command::new(&self.uv);
         cmd.current_dir(&self.project_dir)
             .args(["python", "dir"])
@@ -1002,12 +1057,95 @@ impl PytestAdapter {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .filter(|s| !s.is_empty())?;
 
+        if let Some((ref pkey, ref repo_roots)) = portable_key_and_roots
+            && !portable_dirs.is_empty()
+            && !path_inside_any_roots(Path::new(&managed_dir), repo_roots)
+        {
+            write_checked_cache(&portable_dirs, pkey, &managed_dir);
+        }
         if let Some(key) = cache_key.as_deref()
             && !cache_dirs.is_empty()
         {
             self.write_uv_python_dir_cache(&cache_dirs, key, env, &managed_dir);
         }
         Some(managed_dir)
+    }
+
+    fn uv_python_dir_portable_key(&self, env: &ChildEnv) -> Option<(String, Vec<Utf8PathBuf>)> {
+        if probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE") {
+            return None;
+        }
+        let uv_bin = resolve_native_executable(&self.uv, env)?;
+        let (stop_root, repo_roots) = self.repo_stop_and_roots();
+        if path_inside_any_roots(Path::new(&uv_bin.canonical_path), &repo_roots) {
+            return None;
+        }
+
+        let mut h = Sha256::new();
+        h.update(b"vci-uv-python-dir-portable-v1\0");
+        h.update(std::env::consts::OS.as_bytes());
+        h.update(b"\0");
+        h.update(std::env::consts::ARCH.as_bytes());
+        h.update(b"\0");
+        uv_bin.hash_into(&mut h);
+
+        for (depth, dir) in self.project_dir.ancestors().enumerate() {
+            for name in ["pyproject.toml", "uv.toml"] {
+                let p = dir.join(name);
+                match std::fs::read(p.as_std_path()) {
+                    Ok(bytes) => {
+                        // A project/ancestor config setting `python-install-dir`
+                        // could use a clone-relative path; fail closed.
+                        if bytes
+                            .windows("python-install-dir".len())
+                            .any(|w| w == b"python-install-dir")
+                        {
+                            return None;
+                        }
+                        let tag = format!("ancestor:{depth}:{name}");
+                        h.update(tag.as_bytes());
+                        h.update(b"\0F");
+                        h.update((bytes.len() as u64).to_le_bytes());
+                        h.update(&bytes);
+                        h.update(b"\0");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let tag = format!("ancestor:{depth}:{name}");
+                        h.update(tag.as_bytes());
+                        h.update(b"\0A\0");
+                    }
+                    Err(_) => return None,
+                }
+            }
+            if dir == stop_root.as_path() {
+                break;
+            }
+        }
+        if let Some(cfg) = env_var(env, "UV_CONFIG_FILE")
+            && !cfg.is_empty()
+        {
+            hash_optional_file(&mut h, "UV_CONFIG_FILE", Path::new(&cfg)).ok()?;
+        }
+        if let Some(xdg_cfg) = env_var(env, "XDG_CONFIG_HOME")
+            && !xdg_cfg.is_empty()
+        {
+            let p = PathBuf::from(xdg_cfg).join("uv").join("uv.toml");
+            hash_optional_file(&mut h, "xdg/uv.toml", &p).ok()?;
+        }
+        if let Some(home) = env_var(env, "HOME")
+            && !home.is_empty()
+        {
+            let p = PathBuf::from(home)
+                .join(".config")
+                .join("uv")
+                .join("uv.toml");
+            hash_optional_file(&mut h, "home/uv.toml", &p).ok()?;
+        }
+        hash_pytest_probe_env(&mut h, env);
+        hash_env_matching(&mut h, env, |k| {
+            matches!(k, "APPDATA" | "LOCALAPPDATA" | "USERPROFILE")
+        });
+        Some((hex::encode(h.finalize()), repo_roots))
     }
 
     fn uv_python_dir_cache_key(&self, env: &ChildEnv) -> Option<String> {
@@ -1790,14 +1928,19 @@ impl PytestAdapter {
                 break;
             }
         }
-        let uv_lock_dir = uv_lock_dir?;
-        if uv_lock_dir != self.project_dir {
-            push_optional(&mut out, uv_lock_dir.join("pyproject.toml").as_std_path())?;
-        }
+        let _uv_lock_dir = uv_lock_dir?;
 
-        for dir in self.project_dir.ancestors() {
-            for name in [".python-version", ".python-versions", "uv.toml"] {
+        for (depth, dir) in self.project_dir.ancestors().enumerate() {
+            for name in [
+                ".python-version",
+                ".python-versions",
+                "uv.toml",
+                "pytest.ini",
+            ] {
                 push_optional(&mut out, dir.join(name).as_std_path())?;
+            }
+            if depth > 0 {
+                push_optional(&mut out, dir.join("pyproject.toml").as_std_path())?;
             }
             if dir == stop_root {
                 break;
@@ -1828,13 +1971,38 @@ impl PytestAdapter {
         Some((stop_root.to_string(), out))
     }
 
+    fn repo_stop_and_roots(&self) -> (Utf8PathBuf, Vec<Utf8PathBuf>) {
+        let git_repo = find_git_repo(&self.project_dir);
+        let raw_git_repo = if self.raw_project_dir != self.project_dir {
+            find_git_repo(&self.raw_project_dir)
+        } else {
+            None
+        };
+        let stop_root = git_repo
+            .as_ref()
+            .map(|g| g.root.clone())
+            .unwrap_or_else(|| self.project_dir.clone());
+        let mut repo_roots = Vec::new();
+        if let Some(ref g) = git_repo {
+            push_unique(&mut repo_roots, g.root.clone());
+            push_unique(&mut repo_roots, g.raw_root.clone());
+        }
+        if let Some(ref g) = raw_git_repo {
+            push_unique(&mut repo_roots, g.root.clone());
+            push_unique(&mut repo_roots, g.raw_root.clone());
+        }
+        push_unique(&mut repo_roots, self.project_dir.clone());
+        push_unique(&mut repo_roots, self.raw_project_dir.clone());
+        (stop_root, repo_roots)
+    }
+
     fn write_pytest_probe_stat_cache_from_entry(
         &self,
         stat_dirs: &[Utf8PathBuf],
         stat_key: &str,
         env: &ChildEnv,
         content_cache_path: &Utf8Path,
-        entry: &PytestCacheEntry,
+        entry: &ResolvedPytestCacheEntry,
     ) {
         if !cfg!(unix) {
             return;
@@ -1857,19 +2025,18 @@ impl PytestAdapter {
             Some(st)
         };
         let mut sys_path_stats = Vec::with_capacity(entry.sys_path_checks.len());
-        for check in &entry.sys_path_checks {
-            match check.dir_digest {
-                None => sys_path_stats.push(PytestSysPathStatCheck {
-                    path: check.path.clone(),
+        for (path, is_dir) in &entry.sys_path_checks {
+            if !is_dir {
+                sys_path_stats.push(PytestSysPathStatCheck {
+                    path: path.clone(),
                     dir_stat: None,
                     child_stats: Vec::new(),
-                }),
-                Some(_) => {
-                    let Some(sc) = dir_dist_stat_check(Path::new(&check.path)) else {
-                        return;
-                    };
-                    sys_path_stats.push(sc);
-                }
+                });
+            } else {
+                let Some(sc) = dir_dist_stat_check(Path::new(path)) else {
+                    return;
+                };
+                sys_path_stats.push(sc);
             }
         }
 
@@ -1921,7 +2088,7 @@ impl PytestAdapter {
         write_checked_cache(stat_dirs, stat_key, &stat_entry);
     }
 
-    fn probe_cache_key(&self, env: &ChildEnv) -> Option<String> {
+    fn probe_cache_keys(&self, env: &ChildEnv) -> Option<PytestProbeCacheKeys> {
         if probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE") {
             return None;
         }
@@ -1934,39 +2101,31 @@ impl PytestAdapter {
         let pyproject_bytes = std::fs::read(&pyproject).ok()?;
         let pyproject_str = std::str::from_utf8(&pyproject_bytes).ok()?;
         let doc: toml::Value = toml::from_str(pyproject_str).ok()?;
-        if let Some(uv_tbl) = doc.get("tool").and_then(|t| t.get("uv"))
-            && (uv_tbl.get("workspace").is_some() || uv_tbl.get("sources").is_some())
-        {
+        if pyproject_has_uv_workspace_or_sources(&doc) {
             return None;
         }
 
-        let git_repo = find_git_repo(&self.project_dir);
-        let stop_root = git_repo
-            .as_ref()
-            .map(|g| g.root.as_path())
-            .unwrap_or(self.project_dir.as_path());
+        let (stop_root, repo_roots) = self.repo_stop_and_roots();
 
-        let mut uv_lock_dir: Option<Utf8PathBuf> = None;
-        for dir in self.project_dir.ancestors() {
+        let mut uv_lock: Option<(usize, Utf8PathBuf)> = None;
+        for (depth, dir) in self.project_dir.ancestors().enumerate() {
             if dir.join("uv.lock").is_file() {
-                uv_lock_dir = Some(dir.to_owned());
+                uv_lock = Some((depth, dir.to_owned()));
                 break;
             }
-            if dir == stop_root {
+            if dir == stop_root.as_path() {
                 break;
             }
         }
-        let uv_lock_dir = uv_lock_dir?;
+        let (uv_lock_depth, uv_lock_dir) = uv_lock?;
 
         let mut h = Sha256::new();
-        h.update(b"vci-pytest-probe-v1\0");
+        h.update(b"vci-pytest-probe-v2\0");
         h.update(std::env::consts::OS.as_bytes());
         h.update(b"\0");
         h.update(std::env::consts::ARCH.as_bytes());
         h.update(b"\0");
-        h.update(PROBE_SCRIPT.as_bytes());
-        h.update(b"\0");
-        h.update(self.project_dir.as_str().as_bytes());
+        h.update(probe_script_sha256());
         h.update(b"\0");
         uv_bin.hash_into(&mut h);
 
@@ -1975,22 +2134,47 @@ impl PytestAdapter {
         h.update(&pyproject_bytes);
         h.update(b"\0");
 
-        if uv_lock_dir != self.project_dir {
-            hash_optional_file(
-                &mut h,
-                "workspace/pyproject.toml",
-                uv_lock_dir.join("pyproject.toml").as_std_path(),
-            )
-            .ok()?;
-        }
+        h.update(b"uv_lock_depth\0");
+        h.update((uv_lock_depth as u64).to_le_bytes());
+        h.update(b"\0");
         hash_required_file(&mut h, "uv.lock", uv_lock_dir.join("uv.lock").as_std_path()).ok()?;
 
-        for dir in self.project_dir.ancestors() {
-            for name in [".python-version", ".python-versions", "uv.toml"] {
+        for (depth, dir) in self.project_dir.ancestors().enumerate() {
+            for name in [
+                ".python-version",
+                ".python-versions",
+                "uv.toml",
+                "pytest.ini",
+            ] {
                 let p = dir.join(name);
-                hash_optional_file(&mut h, p.as_str(), p.as_std_path()).ok()?;
+                let tag = format!("ancestor:{depth}:{name}");
+                hash_optional_file(&mut h, &tag, p.as_std_path()).ok()?;
             }
-            if dir == stop_root {
+            if depth > 0 {
+                let p = dir.join("pyproject.toml");
+                let tag = format!("ancestor:{depth}:pyproject.toml");
+                match std::fs::read(p.as_std_path()) {
+                    Ok(bytes) => {
+                        if let Ok(s) = std::str::from_utf8(&bytes)
+                            && let Ok(anc_doc) = toml::from_str::<toml::Value>(s)
+                            && pyproject_has_uv_workspace_or_sources(&anc_doc)
+                        {
+                            return None;
+                        }
+                        h.update(tag.as_bytes());
+                        h.update(b"\0F");
+                        h.update((bytes.len() as u64).to_le_bytes());
+                        h.update(&bytes);
+                        h.update(b"\0");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        h.update(tag.as_bytes());
+                        h.update(b"\0A\0");
+                    }
+                    Err(_) => return None,
+                }
+            }
+            if dir == stop_root.as_path() {
                 break;
             }
         }
@@ -2018,7 +2202,28 @@ impl PytestAdapter {
 
         hash_pytest_probe_env(&mut h, env);
 
-        Some(hex::encode(h.finalize()))
+        let mut local_h = h.clone();
+        local_h.update(b"\0local\0");
+        local_h.update(self.project_dir.as_str().as_bytes());
+        local_h.update(b"\0");
+        local_h.update(stop_root.as_str().as_bytes());
+        local_h.update(b"\0");
+
+        let uv_outside_repo =
+            !path_inside_any_roots(Path::new(&uv_bin.canonical_path), &repo_roots);
+
+        Some(PytestProbeCacheKeys {
+            portable_key: hex::encode(h.finalize()),
+            local_key: hex::encode(local_h.finalize()),
+            venv_root: uv_lock_dir.join(".venv"),
+            repo_roots,
+            allow_portable: uv_outside_repo,
+        })
+    }
+
+    #[cfg(test)]
+    fn probe_cache_key(&self, env: &ChildEnv) -> Option<String> {
+        self.probe_cache_keys(env).map(|k| k.portable_key)
     }
 
     /// Verify that `.venv` in `self.project_dir` matches `pyproject.toml` and
@@ -3030,8 +3235,9 @@ fn read_exact_venv_site_packages(
     Some(installed)
 }
 
-const PYTEST_PROBE_CACHE_BUCKET: &str = "pytest-probe-v1";
+const PYTEST_PROBE_CACHE_BUCKET: &str = "pytest-probe-v2";
 const PYTEST_PROBE_STAT_CACHE_BUCKET: &str = "pytest-probe-stat-v1";
+const PYTEST_UV_DIR_CACHE_BUCKET: &str = "pytest-uv-dir-v1";
 const PROBE_CACHE_ENVELOPE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3401,6 +3607,64 @@ pub(crate) fn probe_cache_dirs(
     out
 }
 
+/// XDG-first external cache directory candidates for cross-clone portable
+/// pytest probe caches, strictly outside the repository working tree:
+/// 1. Explicit `$XDG_CACHE_HOME/vci/<bucket>` (when set and outside the tree),
+///    OR `$HOME/.cache/vci/<bucket>` (`$LOCALAPPDATA/vci/<bucket>` on Windows)
+///    when `XDG_CACHE_HOME` is unset or inside the working tree.
+/// 2. `<git-common-dir>/vci/<bucket>` fallback (outside the tree, shared across
+///    worktrees).
+///
+/// Unlike [`probe_cache_dirs`], user XDG cache always precedes `<git-common-dir>`
+/// so fresh clones sharing `XDG_CACHE_HOME` (or default `$HOME/.cache`) hit
+/// immediately without spawning Python.
+fn pytest_xdg_cache_dirs(
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    env: &ChildEnv,
+    bucket: &str,
+) -> Vec<Utf8PathBuf> {
+    let git_repo = find_git_repo(project_dir);
+    let raw_git_repo = if raw_project_dir != project_dir {
+        find_git_repo(raw_project_dir)
+    } else {
+        None
+    };
+
+    let mut working_tree_roots = Vec::new();
+    if let Some(ref g) = git_repo {
+        push_unique(&mut working_tree_roots, g.root.clone());
+        push_unique(&mut working_tree_roots, g.raw_root.clone());
+    }
+    if let Some(ref g) = raw_git_repo {
+        push_unique(&mut working_tree_roots, g.root.clone());
+        push_unique(&mut working_tree_roots, g.raw_root.clone());
+    }
+    push_unique(&mut working_tree_roots, project_dir.to_owned());
+    push_unique(&mut working_tree_roots, raw_project_dir.to_owned());
+
+    let mut out = Vec::new();
+    if let Some(xdg) = explicit_xdg_cache_root(env) {
+        let dir = xdg.join("vci").join(bucket);
+        if !is_inside_any(&dir, &working_tree_roots) {
+            push_unique(&mut out, dir);
+        }
+    }
+    if out.is_empty()
+        && let Some(home_cache) = default_user_cache_root(env)
+    {
+        let dir = home_cache.join("vci").join(bucket);
+        if !is_inside_any(&dir, &working_tree_roots) {
+            push_unique(&mut out, dir);
+        }
+    }
+    if let Some(ref g) = git_repo {
+        let dir = g.common_dir.join("vci").join(bucket);
+        push_unique(&mut out, dir);
+    }
+    out
+}
+
 pub(crate) fn read_checked_cache<T: for<'de> Deserialize<'de>>(
     dirs: &[Utf8PathBuf],
     key: &str,
@@ -3471,6 +3735,348 @@ fn write_checked_cache_returning_path<T: Serialize>(
     None
 }
 
+fn pyproject_has_uv_workspace_or_sources(doc: &toml::Value) -> bool {
+    doc.get("tool")
+        .and_then(|t| t.get("uv"))
+        .is_some_and(|uv_tbl| uv_tbl.get("workspace").is_some() || uv_tbl.get("sources").is_some())
+}
+
+struct PytestProbeCacheKeys {
+    portable_key: String,
+    local_key: String,
+    venv_root: Utf8PathBuf,
+    repo_roots: Vec<Utf8PathBuf>,
+    allow_portable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum PortablePath {
+    /// Path relative to the project's `.venv` root (`""` means `.venv` itself),
+    /// using `/` separators.
+    VenvRel(String),
+    /// Absolute path strictly outside all repository/clone roots (or used for
+    /// clone-scoped fallback entries).
+    Abs(String),
+}
+
+fn is_safe_venv_rel(rel: &str) -> bool {
+    if rel.is_empty() {
+        return true;
+    }
+    if rel.starts_with('/') || rel.starts_with('\\') {
+        return false;
+    }
+    let p = Path::new(rel);
+    let mut saw_normal = false;
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(seg) if !seg.is_empty() => saw_normal = true,
+            _ => return false,
+        }
+    }
+    saw_normal
+}
+
+impl PortablePath {
+    fn resolve(&self, venv_root: &Utf8Path) -> Option<PathBuf> {
+        match self {
+            Self::VenvRel(rel) => {
+                if !is_safe_venv_rel(rel) {
+                    return None;
+                }
+                let lmeta = std::fs::symlink_metadata(venv_root.as_std_path()).ok()?;
+                if !lmeta.file_type().is_dir() {
+                    return None;
+                }
+                let mut out = venv_root.as_std_path().to_path_buf();
+                if !rel.is_empty() {
+                    for seg in rel.split('/') {
+                        out.push(seg);
+                    }
+                }
+                Some(out)
+            }
+            Self::Abs(p) => {
+                let path = Path::new(p);
+                if !path.is_absolute() {
+                    return None;
+                }
+                Some(path.to_path_buf())
+            }
+        }
+    }
+}
+
+fn path_to_forward_rel(rel: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => parts.push(seg.to_str()?),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn path_inside_any_roots(path: &Path, roots: &[Utf8PathBuf]) -> bool {
+    if let Some(u) = Utf8Path::from_path(path)
+        && is_inside_any(u, roots)
+    {
+        return true;
+    }
+    if roots.iter().any(|r| path.starts_with(r.as_std_path())) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        for r in roots {
+            if canon.starts_with(r.as_std_path()) {
+                return true;
+            }
+            if let Ok(cr) = std::fs::canonicalize(r.as_std_path())
+                && canon.starts_with(&cr)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn str_embeds_root(s: &str, root: &str) -> bool {
+    let root = root.trim_end_matches(['/', '\\']);
+    if root.is_empty() {
+        return false;
+    }
+    let mut rest = s;
+    while let Some(idx) = rest.find(root) {
+        let before_ok = idx == 0
+            || (!rest.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                && !matches!(rest.as_bytes()[idx - 1], b'_' | b'-' | b'.'));
+        let after_idx = idx + root.len();
+        let after_ok = after_idx == rest.len()
+            || matches!(
+                rest.as_bytes()[after_idx],
+                b'/' | b'\\'
+                    | b'"'
+                    | b'\''
+                    | b':'
+                    | b';'
+                    | b','
+                    | b')'
+                    | b']'
+                    | b'}'
+                    | b' '
+                    | b'\t'
+                    | b'\r'
+                    | b'\n'
+            );
+        if before_ok && after_ok {
+            return true;
+        }
+        rest = &rest[idx + 1..];
+    }
+    false
+}
+
+fn str_embeds_any_root(s: &str, roots: &[Utf8PathBuf]) -> bool {
+    roots.iter().any(|r| str_embeds_root(s, r.as_str()))
+}
+
+fn json_embeds_any_root(v: &Value, roots: &[Utf8PathBuf]) -> bool {
+    match v {
+        Value::String(s) => str_embeds_any_root(s, roots),
+        Value::Array(arr) => arr.iter().any(|x| json_embeds_any_root(x, roots)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, x)| str_embeds_any_root(k, roots) || json_embeds_any_root(x, roots)),
+        _ => false,
+    }
+}
+
+/// Classify `raw_path` for cross-clone portable caching:
+/// - Inside `venv_root` (when `venv_root` is a real non-symlink directory) ->
+///   `Some(PortablePath::VenvRel(rel))`.
+/// - Strictly outside all `repo_roots` -> `Some(PortablePath::Abs(raw_path))`.
+/// - Inside any `repo_roots` outside `venv_root` (or a symlink escaping
+///   `venv_root` when `!preserve_final_symlink`) -> `None` (fail closed).
+fn classify_portable_path(
+    raw_path: &str,
+    venv_root: &Utf8Path,
+    repo_roots: &[Utf8PathBuf],
+    preserve_final_symlink: bool,
+) -> Option<PortablePath> {
+    let p = Path::new(raw_path);
+    if !p.is_absolute() {
+        return None;
+    }
+
+    let venv_is_real_dir =
+        std::fs::symlink_metadata(venv_root.as_std_path()).is_ok_and(|m| m.file_type().is_dir());
+    let venv_std = venv_root.as_std_path();
+
+    if venv_is_real_dir {
+        if preserve_final_symlink {
+            let logical_rel = if let Ok(rel) = p.strip_prefix(venv_std) {
+                Some(rel.to_path_buf())
+            } else if let (Some(parent), Some(fname)) = (p.parent(), p.file_name()) {
+                std::fs::canonicalize(parent)
+                    .ok()
+                    .and_then(|cp| cp.strip_prefix(venv_std).ok().map(|r| r.join(fname)))
+            } else {
+                None
+            };
+            if let Some(rel) = logical_rel {
+                let s = path_to_forward_rel(&rel)?;
+                if is_safe_venv_rel(&s) {
+                    return Some(PortablePath::VenvRel(s));
+                }
+                return None;
+            }
+        } else {
+            let canon = std::fs::canonicalize(p).ok();
+            let resolved_utf8 = Utf8Path::from_path(p).and_then(resolve_for_containment);
+            let candidate_in_venv = if let Some(ref c) = canon {
+                c.strip_prefix(venv_std).ok().map(Path::to_path_buf)
+            } else if let Some(ref r) = resolved_utf8 {
+                r.as_std_path()
+                    .strip_prefix(venv_std)
+                    .ok()
+                    .map(Path::to_path_buf)
+            } else {
+                p.strip_prefix(venv_std).ok().map(Path::to_path_buf)
+            };
+            if let Some(rel) = candidate_in_venv {
+                let s = path_to_forward_rel(&rel)?;
+                if is_safe_venv_rel(&s) {
+                    return Some(PortablePath::VenvRel(s));
+                }
+                return None;
+            }
+            // Reject paths lexically inside `.venv` whose canonical target
+            // escaped `.venv` (e.g. symlinked package/dir pointing outside).
+            if p.starts_with(venv_std) {
+                return None;
+            }
+        }
+    }
+
+    if path_inside_any_roots(p, repo_roots) {
+        return None;
+    }
+    if preserve_final_symlink
+        && let Some(parent) = p.parent()
+        && path_inside_any_roots(parent, repo_roots)
+    {
+        return None;
+    }
+    Some(PortablePath::Abs(raw_path.to_owned()))
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(hex::encode(Sha256::digest(&bytes)))
+}
+
+fn stat_is_racy_at(st: &StatFingerprint, written_at_sec: i64) -> bool {
+    st.mtime_sec >= written_at_sec
+        || st.ctime_sec >= written_at_sec
+        || (st.mtime_nsec == 0 && st.mtime_sec.saturating_add(1) >= written_at_sec)
+        || (st.ctime_nsec == 0 && st.ctime_sec.saturating_add(1) >= written_at_sec)
+}
+
+/// Verify a `sys.path` directory inside `.venv` contains no editable/local
+/// hooks or path references that would make the probe cache non-portable
+/// across clones.
+fn sys_path_dir_is_portable(dir: &Path, venv_root: &Utf8Path, repo_roots: &[Utf8PathBuf]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in entries {
+        let Ok(ent) = ent else {
+            return false;
+        };
+        let name = ent.file_name();
+        let low = name.to_string_lossy().to_ascii_lowercase();
+        let full = dir.join(&name);
+
+        if low == "sitecustomize.py" || low == "usercustomize.py" || low.ends_with(".egg-link") {
+            return false;
+        }
+        if low.ends_with(".pth") {
+            let Ok(text) = std::fs::read_to_string(&full) else {
+                return false;
+            };
+            if low == "_virtualenv.pth" && text.trim() == "import _virtualenv" {
+                continue;
+            }
+            for raw_line in text.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if line.starts_with("import ") || line.starts_with("import\t") {
+                    return false;
+                }
+                if str_embeds_any_root(line, repo_roots) {
+                    return false;
+                }
+                let p = Path::new(line);
+                if p.is_absolute() {
+                    if path_inside_any_roots(p, repo_roots) {
+                        return false;
+                    }
+                } else {
+                    let joined = dir.join(p);
+                    let Some(u) = Utf8Path::from_path(&joined) else {
+                        return false;
+                    };
+                    let Some(resolved) = resolve_for_containment(u) else {
+                        return false;
+                    };
+                    if !resolved.starts_with(venv_root) {
+                        return false;
+                    }
+                }
+            }
+        } else if low.ends_with(".dist-info") || low.ends_with(".egg-info") {
+            let Ok(lmeta) = std::fs::symlink_metadata(&full) else {
+                return false;
+            };
+            if lmeta.file_type().is_symlink() {
+                return false;
+            }
+            if lmeta.file_type().is_dir() {
+                let direct_url = full.join("direct_url.json");
+                match std::fs::symlink_metadata(&direct_url) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(_) => {
+                        let Ok(text) = std::fs::read_to_string(&direct_url) else {
+                            return false;
+                        };
+                        let low_txt = text.to_ascii_lowercase();
+                        if low_txt.contains("file:")
+                            || low_txt.contains("editable")
+                            || str_embeds_any_root(&text, repo_roots)
+                        {
+                            return false;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+        } else if low.ends_with(".egg") {
+            let Ok(lmeta) = std::fs::symlink_metadata(&full) else {
+                return false;
+            };
+            if lmeta.file_type().is_symlink() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PytestProbeDeps {
@@ -3488,23 +4094,48 @@ struct PytestSysPathDep {
     kind: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct PytestCacheEntry {
-    probe_line: String,
-    pyvenv_cfg_path: String,
-    pyvenv_cfg_sha256: Option<String>,
-    sys_executable: String,
-    executable: NativeBinaryIdentity,
-    sys_path_checks: Vec<PytestSysPathCheck>,
-    ext_files: Vec<(String, StatFingerprint)>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PytestExtFileCheck {
+    path: PortablePath,
+    stat: StatFingerprint,
+    /// Populated only for `.venv`-relative shared libraries (cross-clone copy
+    /// verification) or racy same-second `Abs` files so non-racy system `.so`
+    /// files incur zero SHA-256 hashing on cold probes.
+    sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+struct PytestCacheEntry {
+    portable: bool,
+    written_at_sec: i64,
+    probe_line: String,
+    prefix_path: Option<PortablePath>,
+    exec_prefix_path: Option<PortablePath>,
+    pyvenv_cfg_path: Option<PortablePath>,
+    pyvenv_cfg_sha256: Option<String>,
+    sys_executable: PortablePath,
+    executable: NativeBinaryIdentity,
+    sys_path_checks: Vec<PytestSysPathCheck>,
+    ext_files: Vec<PytestExtFileCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PytestSysPathCheck {
-    path: String,
+    path: PortablePath,
     /// `None` means the path must be absent; `Some(hex)` is the SHA-256 digest
     /// from [`dir_dist_fingerprint`].
     dir_digest: Option<String>,
+}
+
+/// Concrete absolute paths materialized from a validated [`PytestCacheEntry`]
+/// for the current clone (used to populate the clone-local stat cache).
+struct ResolvedPytestCacheEntry {
+    probe_line: String,
+    pyvenv_cfg_path: String,
+    sys_executable: String,
+    executable: NativeBinaryIdentity,
+    sys_path_checks: Vec<(String, bool)>,
+    ext_files: Vec<(String, StatFingerprint)>,
 }
 
 fn dir_dist_fingerprint(dir: &Path) -> Option<String> {
@@ -3517,7 +4148,7 @@ fn dir_dist_fingerprint(dir: &Path) -> Option<String> {
     names.sort();
 
     let mut h = Sha256::new();
-    h.update(b"dir-v1\0");
+    h.update(b"dir-v2\0");
     h.update((names.len() as u64).to_le_bytes());
     for name in names {
         let nb = os_bytes(&name);
@@ -3527,7 +4158,11 @@ fn dir_dist_fingerprint(dir: &Path) -> Option<String> {
 
         let low = name.to_string_lossy().to_ascii_lowercase();
         let full = dir.join(&name);
-        if low.ends_with(".pth") || low == "sitecustomize.py" || low == "usercustomize.py" {
+        if low.ends_with(".pth")
+            || low == "sitecustomize.py"
+            || low == "usercustomize.py"
+            || low.ends_with(".egg-link")
+        {
             if full.is_file() {
                 hash_required_file(&mut h, "hook", &full).ok()?;
             }
@@ -3546,6 +4181,7 @@ fn dir_dist_fingerprint(dir: &Path) -> Option<String> {
                 } else {
                     h.update(b"nometa\0");
                 }
+                hash_optional_file(&mut h, "direct_url", &full.join("direct_url.json")).ok()?;
             } else if full.is_file() && low.ends_with(".egg-info") {
                 hash_required_file(&mut h, "eggfile", &full).ok()?;
             }
@@ -3707,7 +4343,11 @@ fn dir_dist_stat_check(dir: &Path) -> Option<PytestSysPathStatCheck> {
         let name = ent.file_name();
         let low = name.to_string_lossy().to_ascii_lowercase();
         let full = dir.join(&name);
-        if low.ends_with(".pth") || low == "sitecustomize.py" || low == "usercustomize.py" {
+        if low.ends_with(".pth")
+            || low == "sitecustomize.py"
+            || low == "usercustomize.py"
+            || low.ends_with(".egg-link")
+        {
             if full.is_file() {
                 push(&full)?;
             }
@@ -3720,6 +4360,10 @@ fn dir_dist_stat_check(dir: &Path) -> Option<PytestSysPathStatCheck> {
                         push(&cand)?;
                         break;
                     }
+                }
+                let direct_url = full.join("direct_url.json");
+                if direct_url.is_file() {
+                    push(&direct_url)?;
                 }
             } else if full.is_file() && low.ends_with(".egg-info") {
                 push(&full)?;
@@ -3860,58 +4504,124 @@ fn read_pytest_probe_stat_cache(
 fn read_pytest_probe_cache_with_entry(
     dirs: &[Utf8PathBuf],
     key: &str,
-) -> Option<(EnvProbe, PytestCacheEntry, Utf8PathBuf)> {
+    venv_root: &Utf8Path,
+    require_portable: bool,
+) -> Option<(EnvProbe, ResolvedPytestCacheEntry, Utf8PathBuf)> {
     let (entry, path): (PytestCacheEntry, Utf8PathBuf) = read_checked_cache_with_path(dirs, key)?;
-    if !entry.pyvenv_cfg_path.is_empty() {
-        let bytes = std::fs::read(&entry.pyvenv_cfg_path).ok()?;
-        let got = hex::encode(Sha256::digest(&bytes));
-        if entry.pyvenv_cfg_sha256.as_deref() != Some(got.as_str()) {
-            return None;
-        }
-    } else if entry.pyvenv_cfg_sha256.is_some() {
+    if require_portable && !entry.portable {
         return None;
     }
 
-    if entry.sys_executable.is_empty() {
-        return None;
-    }
-    let current_exe = native_binary_identity_at(Path::new(&entry.sys_executable))?;
+    let resolved_pyvenv_cfg = match &entry.pyvenv_cfg_path {
+        Some(pp) => {
+            let p = pp.resolve(venv_root)?;
+            let bytes = std::fs::read(&p).ok()?;
+            let got = hex::encode(Sha256::digest(&bytes));
+            if entry.pyvenv_cfg_sha256.as_deref() != Some(got.as_str()) {
+                return None;
+            }
+            p.to_string_lossy().into_owned()
+        }
+        None => {
+            if entry.pyvenv_cfg_sha256.is_some() {
+                return None;
+            }
+            String::new()
+        }
+    };
+
+    let exe_path = entry.sys_executable.resolve(venv_root)?;
+    let current_exe = native_binary_identity_at(&exe_path)?;
     if current_exe != entry.executable {
         return None;
     }
+    let resolved_sys_exe = exe_path.to_string_lossy().into_owned();
 
-    for (path, expected_stat) in &entry.ext_files {
-        if stat_fingerprint(Path::new(path)).as_ref() != Some(expected_stat) {
-            return None;
+    let mut resolved_ext_files = Vec::with_capacity(entry.ext_files.len());
+    for ext in &entry.ext_files {
+        let p = ext.path.resolve(venv_root)?;
+        let st = stat_fingerprint(&p)?;
+        let racy = stat_is_racy_at(&st, entry.written_at_sec);
+        match &ext.path {
+            PortablePath::Abs(_) => {
+                if st != ext.stat {
+                    return None;
+                }
+                if racy {
+                    let expected = ext.sha256.as_deref()?;
+                    if sha256_file_hex(&p).as_deref() != Some(expected) {
+                        return None;
+                    }
+                }
+            }
+            PortablePath::VenvRel(_) => {
+                if st != ext.stat || racy {
+                    let expected = ext.sha256.as_deref()?;
+                    if sha256_file_hex(&p).as_deref() != Some(expected) {
+                        return None;
+                    }
+                }
+            }
         }
+        resolved_ext_files.push((p.to_string_lossy().into_owned(), st));
     }
 
+    let mut resolved_sys_path = Vec::with_capacity(entry.sys_path_checks.len());
     for check in &entry.sys_path_checks {
-        let p = Path::new(&check.path);
+        let p = check.path.resolve(venv_root)?;
         match check.dir_digest.as_deref() {
-            None => {
-                if p.exists() {
-                    return None;
-                }
-            }
+            None => match std::fs::symlink_metadata(&p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return None,
+            },
             Some(expected) => {
-                if dir_dist_fingerprint(p).as_deref() != Some(expected) {
+                if dir_dist_fingerprint(&p).as_deref() != Some(expected) {
                     return None;
                 }
             }
         }
+        resolved_sys_path.push((p.to_string_lossy().into_owned(), check.dir_digest.is_some()));
     }
 
-    let probe = parse_probe(&entry.probe_line).ok()?;
-    Some((probe, entry, path))
+    let materialized_probe_line = if entry.portable {
+        let mut v: Value = serde_json::from_str(&entry.probe_line).ok()?;
+        let obj = v.as_object_mut()?;
+        let prefix = match &entry.prefix_path {
+            Some(pp) => pp.resolve(venv_root)?.to_string_lossy().into_owned(),
+            None => String::new(),
+        };
+        let exec_prefix = match &entry.exec_prefix_path {
+            Some(pp) => pp.resolve(venv_root)?.to_string_lossy().into_owned(),
+            None => String::new(),
+        };
+        obj.insert("prefix".into(), Value::String(prefix));
+        obj.insert("execPrefix".into(), Value::String(exec_prefix));
+        serde_json::to_string(&v).ok()?
+    } else {
+        entry.probe_line.clone()
+    };
+
+    let probe = parse_probe(&materialized_probe_line).ok()?;
+    let resolved = ResolvedPytestCacheEntry {
+        probe_line: materialized_probe_line,
+        pyvenv_cfg_path: resolved_pyvenv_cfg,
+        sys_executable: resolved_sys_exe,
+        executable: entry.executable,
+        sys_path_checks: resolved_sys_path,
+        ext_files: resolved_ext_files,
+    };
+    Some((probe, resolved, path))
 }
 
 fn write_pytest_probe_cache(
     dirs: &[Utf8PathBuf],
     key: &str,
+    venv_root: &Utf8Path,
+    repo_roots: &[Utf8PathBuf],
     probe_line: &str,
     deps: &PytestProbeDeps,
-) -> Option<(Utf8PathBuf, PytestCacheEntry)> {
+    portable: bool,
+) -> Option<(Utf8PathBuf, ResolvedPytestCacheEntry)> {
     if deps.has_zip_path || deps.sys_executable.is_empty() || deps.executable.is_empty() {
         return None;
     }
@@ -3919,48 +4629,209 @@ fn write_pytest_probe_cache(
     if executable.canonical_path != deps.executable {
         return None;
     }
-    let pyvenv_cfg_sha256 = if deps.pyvenv_cfg.is_empty() {
-        None
+    if portable && path_inside_any_roots(Path::new(&executable.canonical_path), repo_roots) {
+        return None;
+    }
+
+    let written_at_sec = current_unix_time().map_or(0, |(s, _)| s);
+
+    let (stored_probe_line, prefix_path, exec_prefix_path) = if portable {
+        let mut v: Value = serde_json::from_str(probe_line).ok()?;
+        let obj = v.as_object_mut()?;
+        let raw_prefix = obj
+            .get("prefix")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let raw_exec_prefix = obj
+            .get("execPrefix")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let prefix_path = if raw_prefix.is_empty() {
+            None
+        } else {
+            Some(classify_portable_path(
+                &raw_prefix,
+                venv_root,
+                repo_roots,
+                false,
+            )?)
+        };
+        let exec_prefix_path = if raw_exec_prefix.is_empty() {
+            None
+        } else {
+            Some(classify_portable_path(
+                &raw_exec_prefix,
+                venv_root,
+                repo_roots,
+                false,
+            )?)
+        };
+        for field in ["basePrefix", "executable"] {
+            if let Some(s) = obj.get(field).and_then(Value::as_str)
+                && !s.is_empty()
+                && path_inside_any_roots(Path::new(s), repo_roots)
+            {
+                return None;
+            }
+        }
+        obj.insert("prefix".into(), Value::String(String::new()));
+        obj.insert("execPrefix".into(), Value::String(String::new()));
+        if json_embeds_any_root(&v, repo_roots) {
+            return None;
+        }
+        (
+            serde_json::to_string(&v).ok()?,
+            prefix_path,
+            exec_prefix_path,
+        )
     } else {
+        (probe_line.to_owned(), None, None)
+    };
+
+    let (pyvenv_cfg_path, pyvenv_cfg_sha256) = if deps.pyvenv_cfg.is_empty() {
+        (None, None)
+    } else {
+        let pp = if portable {
+            classify_portable_path(&deps.pyvenv_cfg, venv_root, repo_roots, false)?
+        } else {
+            PortablePath::Abs(deps.pyvenv_cfg.clone())
+        };
         let bytes = std::fs::read(&deps.pyvenv_cfg).ok()?;
-        Some(hex::encode(Sha256::digest(&bytes)))
+        if portable
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && str_embeds_any_root(text, repo_roots)
+        {
+            return None;
+        }
+        (Some(pp), Some(hex::encode(Sha256::digest(&bytes))))
+    };
+
+    let sys_executable = if portable {
+        classify_portable_path(&deps.sys_executable, venv_root, repo_roots, true)?
+    } else {
+        PortablePath::Abs(deps.sys_executable.clone())
     };
 
     let mut ext_files = Vec::with_capacity(deps.ext_files.len());
+    let mut resolved_ext_files = Vec::with_capacity(deps.ext_files.len());
     for f in &deps.ext_files {
-        let st = stat_fingerprint(Path::new(f))?;
-        ext_files.push((f.clone(), st));
+        let pp = if portable {
+            classify_portable_path(f, venv_root, repo_roots, false)?
+        } else {
+            PortablePath::Abs(f.clone())
+        };
+        let p = Path::new(f);
+        let st = stat_fingerprint(p)?;
+        let need_hash =
+            matches!(pp, PortablePath::VenvRel(_)) || stat_is_racy_at(&st, written_at_sec);
+        let sha256 = if need_hash {
+            Some(sha256_file_hex(p)?)
+        } else {
+            None
+        };
+        ext_files.push(PytestExtFileCheck {
+            path: pp,
+            stat: st.clone(),
+            sha256,
+        });
+        resolved_ext_files.push((f.clone(), st));
     }
 
     let mut sys_path_checks = Vec::with_capacity(deps.sys_path.len());
+    let mut resolved_sys_path = Vec::with_capacity(deps.sys_path.len());
     for item in &deps.sys_path {
+        let pp = if portable {
+            classify_portable_path(&item.path, venv_root, repo_roots, false)?
+        } else {
+            PortablePath::Abs(item.path.clone())
+        };
         match item.kind.as_str() {
-            "absent" => sys_path_checks.push(PytestSysPathCheck {
-                path: item.path.clone(),
-                dir_digest: None,
-            }),
-            "dir" => {
-                let digest = dir_dist_fingerprint(Path::new(&item.path))?;
+            "absent" => {
                 sys_path_checks.push(PytestSysPathCheck {
-                    path: item.path.clone(),
+                    path: pp,
+                    dir_digest: None,
+                });
+                resolved_sys_path.push((item.path.clone(), false));
+            }
+            "dir" => {
+                let p = Path::new(&item.path);
+                if portable
+                    && matches!(pp, PortablePath::VenvRel(_))
+                    && !sys_path_dir_is_portable(p, venv_root, repo_roots)
+                {
+                    return None;
+                }
+                let digest = dir_dist_fingerprint(p)?;
+                sys_path_checks.push(PytestSysPathCheck {
+                    path: pp,
                     dir_digest: Some(digest),
                 });
+                resolved_sys_path.push((item.path.clone(), true));
             }
             _ => return None,
         }
     }
 
     let entry = PytestCacheEntry {
-        probe_line: probe_line.to_owned(),
-        pyvenv_cfg_path: deps.pyvenv_cfg.clone(),
+        portable,
+        written_at_sec,
+        probe_line: stored_probe_line,
+        prefix_path,
+        exec_prefix_path,
+        pyvenv_cfg_path,
         pyvenv_cfg_sha256,
-        sys_executable: deps.sys_executable.clone(),
-        executable,
+        sys_executable,
+        executable: executable.clone(),
         sys_path_checks,
         ext_files,
     };
     let path = write_checked_cache_returning_path(dirs, key, &entry)?;
-    Some((path, entry))
+    let resolved = ResolvedPytestCacheEntry {
+        probe_line: probe_line.to_owned(),
+        pyvenv_cfg_path: deps.pyvenv_cfg.clone(),
+        sys_executable: deps.sys_executable.clone(),
+        executable,
+        sys_path_checks: resolved_sys_path,
+        ext_files: resolved_ext_files,
+    };
+    Some((path, resolved))
+}
+
+fn write_pytest_probe_cache_with_fallback(
+    portable_dirs: &[Utf8PathBuf],
+    local_dirs: &[Utf8PathBuf],
+    keys: &PytestProbeCacheKeys,
+    probe_line: &str,
+    deps: &PytestProbeDeps,
+) -> Option<(Utf8PathBuf, ResolvedPytestCacheEntry)> {
+    if keys.allow_portable
+        && !portable_dirs.is_empty()
+        && let Some(res) = write_pytest_probe_cache(
+            portable_dirs,
+            &keys.portable_key,
+            &keys.venv_root,
+            &keys.repo_roots,
+            probe_line,
+            deps,
+            true,
+        )
+    {
+        return Some(res);
+    }
+    if !local_dirs.is_empty() {
+        return write_pytest_probe_cache(
+            local_dirs,
+            &keys.local_key,
+            &keys.venv_root,
+            &keys.repo_roots,
+            probe_line,
+            deps,
+            false,
+        );
+    }
+    None
 }
 
 impl Adapter for PytestAdapter {
@@ -5051,15 +5922,23 @@ mod tests {
         // Wait past the 20 ms racy-timestamp guard so stat cache writes cleanly.
         std::thread::sleep(std::time::Duration::from_millis(35));
 
-        let cdirs = probe_cache_dirs(&proj, &proj, &env, PYTEST_PROBE_CACHE_BUCKET);
+        let cdirs = pytest_xdg_cache_dirs(&proj, &proj, &env, PYTEST_PROBE_CACHE_BUCKET);
         let sdirs = probe_cache_dirs(&proj, &proj, &env, PYTEST_PROBE_STAT_CACHE_BUCKET);
-        let ckey = a.probe_cache_key(&env).expect("content key");
+        let keys = a.probe_cache_keys(&env).expect("content keys");
         let skey = a.probe_stat_lookup_key(&env).expect("stat key");
 
         let write_both = || {
-            let (cpath, entry) =
-                write_pytest_probe_cache(&cdirs, &ckey, &probe_line, &deps).expect("write content");
-            a.write_pytest_probe_stat_cache_from_entry(&sdirs, &skey, &env, &cpath, &entry);
+            let (cpath, resolved) = write_pytest_probe_cache(
+                &cdirs,
+                &keys.portable_key,
+                &keys.venv_root,
+                &keys.repo_roots,
+                &probe_line,
+                &deps,
+                true,
+            )
+            .expect("write content");
+            a.write_pytest_probe_stat_cache_from_entry(&sdirs, &skey, &env, &cpath, &resolved);
             cpath
         };
 
@@ -5138,9 +6017,574 @@ mod tests {
         let cpath = write_both();
         assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_some());
 
-        // 8. Corrupting or deleting pytest-probe-v1/<content_key>.json invalidates stat cache.
+        // 8. Corrupting or deleting pytest-probe-v2/<content_key>.json invalidates stat cache.
         std::fs::write(&cpath, "not json\n").unwrap();
         assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_none());
+    }
+
+    #[test]
+    fn pytest_xdg_cache_dirs_prefers_xdg_and_home_over_git_common_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let repo = base.join("repo");
+        let home = base.join("home");
+        let xdg = base.join("custom-xdg");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+
+        // Without XDG_CACHE_HOME: $HOME/.cache/vci/<bucket> precedes .git/vci/<bucket>.
+        let env_home: ChildEnv = Some(vec![("HOME".into(), home.as_str().into())]);
+        let dirs_home = pytest_xdg_cache_dirs(&repo, &repo, &env_home, PYTEST_PROBE_CACHE_BUCKET);
+        assert_eq!(
+            dirs_home,
+            vec![
+                home.join(".cache/vci").join(PYTEST_PROBE_CACHE_BUCKET),
+                repo.join(".git/vci").join(PYTEST_PROBE_CACHE_BUCKET),
+            ]
+        );
+
+        // With explicit XDG_CACHE_HOME: XDG precedes .git/vci and omits $HOME/.cache.
+        let env_xdg: ChildEnv = Some(vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+        ]);
+        let dirs_xdg = pytest_xdg_cache_dirs(&repo, &repo, &env_xdg, PYTEST_PROBE_CACHE_BUCKET);
+        assert_eq!(
+            dirs_xdg,
+            vec![
+                xdg.join("vci").join(PYTEST_PROBE_CACHE_BUCKET),
+                repo.join(".git/vci").join(PYTEST_PROBE_CACHE_BUCKET),
+            ]
+        );
+
+        // In-tree XDG_CACHE_HOME is rejected and falls back to $HOME/.cache then .git/vci.
+        let env_inside: ChildEnv = Some(vec![
+            ("HOME".into(), home.as_str().into()),
+            (
+                "XDG_CACHE_HOME".into(),
+                repo.join("inside-xdg").as_str().into(),
+            ),
+        ]);
+        let dirs_inside =
+            pytest_xdg_cache_dirs(&repo, &repo, &env_inside, PYTEST_PROBE_CACHE_BUCKET);
+        assert_eq!(
+            dirs_inside,
+            vec![
+                home.join(".cache/vci").join(PYTEST_PROBE_CACHE_BUCKET),
+                repo.join(".git/vci").join(PYTEST_PROBE_CACHE_BUCKET),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_portable_probe_cache_hits_across_clones_and_invalidates_fail_closed() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let xdg = base.join("xdg");
+        let sys_lib = base.join("sys/libsqlite.so");
+        std::fs::create_dir_all(sys_lib.parent().unwrap()).unwrap();
+        std::fs::write(&sys_lib, b"sqlite-so-v1").unwrap();
+        let exe = std::env::current_exe().unwrap();
+
+        let make_clone = |name: &str| {
+            let repo = base.join(name);
+            let proj = repo.join("app");
+            let venv = proj.join(".venv");
+            let bin_dir = venv.join("bin");
+            let site = venv.join("lib/python3.14/site-packages");
+            let dist = site.join("pytest-9.1.1.dist-info");
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            std::fs::create_dir_all(&dist).unwrap();
+            std::fs::write(proj.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+            std::fs::write(proj.join("uv.lock"), "version = 1\n").unwrap();
+            std::fs::write(proj.join(".python-version"), "3.14.4\n").unwrap();
+            std::fs::write(
+                venv.join("pyvenv.cfg"),
+                "home = /opt/uv/python/bin\nversion_info = 3.14.4\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&exe, bin_dir.join("python")).unwrap();
+            std::fs::write(dist.join("METADATA"), "Name: pytest\nVersion: 9.1.1\n").unwrap();
+            (repo, proj, venv, site, dist)
+        };
+
+        let (repo_a, proj_a, venv_a, site_a, _dist_a) = make_clone("clone-a");
+        let (repo_b, proj_b, venv_b, site_b, dist_b) = make_clone("clone-b");
+
+        let mut a = PytestAdapter::new(&proj_a);
+        a.uv = exe.clone().into_os_string();
+        let mut b = PytestAdapter::new(&proj_b);
+        b.uv = exe.clone().into_os_string();
+
+        let env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()),
+            ("UV_PYTHON_PREFERENCE".into(), "only-managed".into()),
+        ]);
+
+        let keys_a = a.probe_cache_keys(&env).expect("keys a");
+        let keys_b = b.probe_cache_keys(&env).expect("keys b");
+        assert_eq!(
+            keys_a.portable_key, keys_b.portable_key,
+            "identical clones must share the same portable probe cache key"
+        );
+        assert_ne!(
+            keys_a.local_key, keys_b.local_key,
+            "clone-scoped fallback keys must differ across clones"
+        );
+
+        let absent_zip = base.join("sys/python314.zip");
+        let probe_line_a = serde_json::json!({
+            "python": "3.14.4",
+            "implementation": "cpython",
+            "pytest": "9.1.1",
+            "dists": { "pytest": ["9.1.1"] },
+            "libs": "sqlite=3.50.4",
+            "basePrefix": "/opt/uv/python",
+            "prefix": venv_a.as_str(),
+            "execPrefix": venv_a.as_str(),
+            "executable": exe.to_string_lossy(),
+            "cacheTag": "cpython-314",
+        })
+        .to_string();
+        let deps_a = PytestProbeDeps {
+            sys_path: vec![
+                PytestSysPathDep {
+                    path: absent_zip.to_string(),
+                    kind: "absent".into(),
+                },
+                PytestSysPathDep {
+                    path: site_a.to_string(),
+                    kind: "dir".into(),
+                },
+            ],
+            has_zip_path: false,
+            pyvenv_cfg: venv_a.join("pyvenv.cfg").to_string(),
+            sys_executable: venv_a.join("bin/python").to_string(),
+            executable: exe.to_string_lossy().into_owned(),
+            ext_files: vec![sys_lib.to_string()],
+        };
+
+        let pdirs_a = pytest_xdg_cache_dirs(&proj_a, &proj_a, &env, PYTEST_PROBE_CACHE_BUCKET);
+        let ldirs_a = probe_cache_dirs(&proj_a, &proj_a, &env, PYTEST_PROBE_CACHE_BUCKET);
+        let (written_path, _) = write_pytest_probe_cache_with_fallback(
+            &pdirs_a,
+            &ldirs_a,
+            &keys_a,
+            &probe_line_a,
+            &deps_a,
+        )
+        .expect("portable write");
+        assert!(
+            written_path.starts_with(xdg.join("vci").join(PYTEST_PROBE_CACHE_BUCKET)),
+            "portable entry must be written under XDG cache: {written_path}"
+        );
+        assert!(
+            !repo_a.join(".git/vci").exists(),
+            "XDG-first portable write must not touch .git/vci"
+        );
+
+        // Fresh clone B hits the XDG entry and remaps prefix/exec_prefix to clone B's .venv!
+        let pdirs_b = pytest_xdg_cache_dirs(&proj_b, &proj_b, &env, PYTEST_PROBE_CACHE_BUCKET);
+        let (hit_b, resolved_b, _) = read_pytest_probe_cache_with_entry(
+            &pdirs_b,
+            &keys_b.portable_key,
+            &keys_b.venv_root,
+            true,
+        )
+        .expect("clone B must hit portable XDG cache");
+        assert_eq!(hit_b.versions.python, "3.14.4");
+        assert_eq!(hit_b.versions.runner, "9.1.1");
+        assert_eq!(hit_b.prefix, venv_b.as_str());
+        assert_eq!(hit_b.exec_prefix, venv_b.as_str());
+        assert!(
+            !resolved_b.probe_line.contains(repo_a.as_str()),
+            "clone A path must not leak into clone B probe_line: {}",
+            resolved_b.probe_line
+        );
+
+        // 1. Mutating a .venv package METADATA in clone B invalidates fail-closed.
+        std::fs::write(dist_b.join("METADATA"), "Name: pytest\nVersion: 9.1.2\n").unwrap();
+        assert!(
+            read_pytest_probe_cache_with_entry(
+                &pdirs_b,
+                &keys_b.portable_key,
+                &keys_b.venv_root,
+                true,
+            )
+            .is_none()
+        );
+        std::fs::write(dist_b.join("METADATA"), "Name: pytest\nVersion: 9.1.1\n").unwrap();
+        assert!(
+            read_pytest_probe_cache_with_entry(
+                &pdirs_b,
+                &keys_b.portable_key,
+                &keys_b.venv_root,
+                true,
+            )
+            .is_some()
+        );
+
+        // 2. Editing pyvenv.cfg in clone B invalidates fail-closed.
+        std::fs::write(
+            venv_b.join("pyvenv.cfg"),
+            "home = /opt/uv/python/bin\nversion_info = 3.14.5\n",
+        )
+        .unwrap();
+        assert!(
+            read_pytest_probe_cache_with_entry(
+                &pdirs_b,
+                &keys_b.portable_key,
+                &keys_b.venv_root,
+                true,
+            )
+            .is_none()
+        );
+        std::fs::write(
+            venv_b.join("pyvenv.cfg"),
+            "home = /opt/uv/python/bin\nversion_info = 3.14.4\n",
+        )
+        .unwrap();
+        assert!(
+            read_pytest_probe_cache_with_entry(
+                &pdirs_b,
+                &keys_b.portable_key,
+                &keys_b.venv_root,
+                true,
+            )
+            .is_some()
+        );
+
+        // 3. Adding a .pth editable path in clone B invalidates fail-closed.
+        std::fs::write(site_b.join("editable.pth"), format!("{}/src\n", proj_b)).unwrap();
+        assert!(
+            read_pytest_probe_cache_with_entry(
+                &pdirs_b,
+                &keys_b.portable_key,
+                &keys_b.venv_root,
+                true,
+            )
+            .is_none()
+        );
+        std::fs::remove_file(site_b.join("editable.pth")).unwrap();
+        assert!(
+            read_pytest_probe_cache_with_entry(
+                &pdirs_b,
+                &keys_b.portable_key,
+                &keys_b.venv_root,
+                true,
+            )
+            .is_some()
+        );
+
+        // 4. Adding/editing direct_url.json in clone B invalidates fail-closed.
+        std::fs::write(
+            dist_b.join("direct_url.json"),
+            r#"{"url":"file:///tmp/x","dir_info":{"editable":true}}"#,
+        )
+        .unwrap();
+        assert!(
+            read_pytest_probe_cache_with_entry(
+                &pdirs_b,
+                &keys_b.portable_key,
+                &keys_b.venv_root,
+                true,
+            )
+            .is_none()
+        );
+        std::fs::remove_file(dist_b.join("direct_url.json")).unwrap();
+        assert!(
+            read_pytest_probe_cache_with_entry(
+                &pdirs_b,
+                &keys_b.portable_key,
+                &keys_b.venv_root,
+                true,
+            )
+            .is_some()
+        );
+
+        // 5. Same-second / racy edit to sys_lib invalidates fail-closed via lazy SHA-256.
+        std::fs::write(&sys_lib, b"sqlite-so-v2").unwrap();
+        assert!(
+            read_pytest_probe_cache_with_entry(
+                &pdirs_b,
+                &keys_b.portable_key,
+                &keys_b.venv_root,
+                true,
+            )
+            .is_none()
+        );
+        std::fs::write(&sys_lib, b"sqlite-so-v1").unwrap();
+        let _ = write_pytest_probe_cache_with_fallback(
+            &pdirs_a,
+            &ldirs_a,
+            &keys_a,
+            &probe_line_a,
+            &deps_a,
+        )
+        .unwrap();
+        assert!(
+            read_pytest_probe_cache_with_entry(
+                &pdirs_b,
+                &keys_b.portable_key,
+                &keys_b.venv_root,
+                true,
+            )
+            .is_some()
+        );
+
+        // 6. Ancestor pyproject.toml and pytest.ini changes invalidate the portable key!
+        std::fs::write(
+            repo_b.join("pyproject.toml"),
+            "[tool.ruff]\nline-length = 100\n",
+        )
+        .unwrap();
+        assert_ne!(
+            b.probe_cache_keys(&env).unwrap().portable_key,
+            keys_a.portable_key,
+            "ancestor pyproject.toml must invalidate portable key"
+        );
+        std::fs::remove_file(repo_b.join("pyproject.toml")).unwrap();
+        assert_eq!(
+            b.probe_cache_keys(&env).unwrap().portable_key,
+            keys_a.portable_key
+        );
+
+        std::fs::write(repo_b.join("pytest.ini"), "[pytest]\naddopts = -q\n").unwrap();
+        assert_ne!(
+            b.probe_cache_keys(&env).unwrap().portable_key,
+            keys_a.portable_key,
+            "ancestor pytest.ini must invalidate portable key"
+        );
+        std::fs::remove_file(repo_b.join("pytest.ini")).unwrap();
+        assert_eq!(
+            b.probe_cache_keys(&env).unwrap().portable_key,
+            keys_a.portable_key
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_portable_probe_cache_refuses_to_poison_on_editable_or_repo_paths() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let exe = std::env::current_exe().unwrap();
+
+        let make_clone = |name: &str| {
+            let repo = base.join(name);
+            let proj = repo.join("app");
+            let venv = proj.join(".venv");
+            let bin_dir = venv.join("bin");
+            let site = venv.join("lib/python3.14/site-packages");
+            let dist = site.join("pytest-9.1.1.dist-info");
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::create_dir_all(proj.join("src")).unwrap();
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            std::fs::create_dir_all(&dist).unwrap();
+            std::fs::write(proj.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+            std::fs::write(proj.join("uv.lock"), "version = 1\n").unwrap();
+            std::fs::write(
+                venv.join("pyvenv.cfg"),
+                "home = /opt/uv/python/bin\nversion_info = 3.14.4\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&exe, bin_dir.join("python")).unwrap();
+            std::fs::write(dist.join("METADATA"), "Name: pytest\nVersion: 9.1.1\n").unwrap();
+            (repo, proj, venv, site, dist)
+        };
+
+        let (_repo_a, proj_a, venv_a, site_a, dist_a) = make_clone("clone-a");
+        let (_repo_b, proj_b, _venv_b, _site_b, _dist_b) = make_clone("clone-b");
+
+        let mut a = PytestAdapter::new(&proj_a);
+        a.uv = exe.clone().into_os_string();
+        let mut b = PytestAdapter::new(&proj_b);
+        b.uv = exe.clone().into_os_string();
+
+        let base_probe_line = |base_prefix: &str| {
+            serde_json::json!({
+                "python": "3.14.4",
+                "implementation": "cpython",
+                "pytest": "9.1.1",
+                "dists": { "pytest": ["9.1.1"] },
+                "libs": "sqlite=3.50.4",
+                "basePrefix": base_prefix,
+                "prefix": venv_a.as_str(),
+                "execPrefix": venv_a.as_str(),
+                "executable": exe.to_string_lossy(),
+                "cacheTag": "cpython-314",
+            })
+            .to_string()
+        };
+
+        let base_deps = || PytestProbeDeps {
+            sys_path: vec![PytestSysPathDep {
+                path: site_a.to_string(),
+                kind: "dir".into(),
+            }],
+            has_zip_path: false,
+            pyvenv_cfg: venv_a.join("pyvenv.cfg").to_string(),
+            sys_executable: venv_a.join("bin/python").to_string(),
+            executable: exe.to_string_lossy().into_owned(),
+            ext_files: vec![],
+        };
+
+        let assert_refuses_portable_and_falls_back_local =
+            |case: &str, probe_line: &str, deps: &PytestProbeDeps| {
+                let xdg = base.join(format!("xdg-{case}"));
+                let env: ChildEnv = Some(vec![
+                    ("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()),
+                    ("UV_PYTHON_PREFERENCE".into(), "only-managed".into()),
+                ]);
+                let keys_a = a.probe_cache_keys(&env).unwrap();
+                let keys_b = b.probe_cache_keys(&env).unwrap();
+                let pdirs_a =
+                    pytest_xdg_cache_dirs(&proj_a, &proj_a, &env, PYTEST_PROBE_CACHE_BUCKET);
+                let ldirs_a = probe_cache_dirs(&proj_a, &proj_a, &env, PYTEST_PROBE_CACHE_BUCKET);
+                let pdirs_b =
+                    pytest_xdg_cache_dirs(&proj_b, &proj_b, &env, PYTEST_PROBE_CACHE_BUCKET);
+                let ldirs_b = probe_cache_dirs(&proj_b, &proj_b, &env, PYTEST_PROBE_CACHE_BUCKET);
+
+                let (written_path, _) = write_pytest_probe_cache_with_fallback(
+                    &pdirs_a, &ldirs_a, &keys_a, probe_line, deps,
+                )
+                .unwrap_or_else(|| panic!("{case}: expected clone-scoped fallback write"));
+
+                // Portable key MUST NOT exist (no poisoning!).
+                assert!(
+                    !xdg.join("vci")
+                        .join(PYTEST_PROBE_CACHE_BUCKET)
+                        .join(format!("{}.json", keys_a.portable_key))
+                        .exists(),
+                    "{case}: portable cache must not be poisoned"
+                );
+                assert_eq!(
+                    written_path.file_name(),
+                    Some(format!("{}.json", keys_a.local_key).as_str()),
+                    "{case}: expected fallback under local_key"
+                );
+
+                // Clone A hits its clone-scoped local_key; Clone B misses BOTH portable and local!
+                assert!(
+                    read_pytest_probe_cache_with_entry(
+                        &ldirs_a,
+                        &keys_a.local_key,
+                        &keys_a.venv_root,
+                        false,
+                    )
+                    .is_some(),
+                    "{case}: clone A should still hit clone-scoped local_key"
+                );
+                assert!(
+                    read_pytest_probe_cache_with_entry(
+                        &pdirs_b,
+                        &keys_b.portable_key,
+                        &keys_b.venv_root,
+                        true,
+                    )
+                    .is_none(),
+                    "{case}: clone B must miss portable key"
+                );
+                assert!(
+                    read_pytest_probe_cache_with_entry(
+                        &ldirs_b,
+                        &keys_b.local_key,
+                        &keys_b.venv_root,
+                        false,
+                    )
+                    .is_none(),
+                    "{case}: clone B must miss local key"
+                );
+            };
+
+        // Case 1: sys_path_check references an absolute repo path outside .venv (editable src).
+        let mut deps_src = base_deps();
+        deps_src.sys_path.push(PytestSysPathDep {
+            path: proj_a.join("src").to_string(),
+            kind: "dir".into(),
+        });
+        assert_refuses_portable_and_falls_back_local(
+            "sys-path-in-repo",
+            &base_probe_line("/opt/uv/python"),
+            &deps_src,
+        );
+
+        // Case 2: .pth file inside .venv embeds an absolute repo path.
+        std::fs::write(site_a.join("editable.pth"), format!("{}/src\n", proj_a)).unwrap();
+        assert_refuses_portable_and_falls_back_local(
+            "pth-abs-repo",
+            &base_probe_line("/opt/uv/python"),
+            &base_deps(),
+        );
+        std::fs::remove_file(site_a.join("editable.pth")).unwrap();
+
+        // Case 3: PEP 660 dynamic editable .pth (`import ...`).
+        std::fs::write(
+            site_a.join("__editable__.app.pth"),
+            "import __editable___app_finder; __editable___app_finder.install()\n",
+        )
+        .unwrap();
+        assert_refuses_portable_and_falls_back_local(
+            "pth-pep660-import",
+            &base_probe_line("/opt/uv/python"),
+            &base_deps(),
+        );
+        std::fs::remove_file(site_a.join("__editable__.app.pth")).unwrap();
+
+        // Case 4: Relative .pth escaping .venv into repo.
+        std::fs::write(site_a.join("rel.pth"), "../../../../src\n").unwrap();
+        assert_refuses_portable_and_falls_back_local(
+            "pth-rel-escape",
+            &base_probe_line("/opt/uv/python"),
+            &base_deps(),
+        );
+        std::fs::remove_file(site_a.join("rel.pth")).unwrap();
+
+        // Case 5: direct_url.json marking editable/file install.
+        std::fs::write(
+            dist_a.join("direct_url.json"),
+            format!(r#"{{"url":"file://{proj_a}","dir_info":{{"editable":true}}}}"#),
+        )
+        .unwrap();
+        assert_refuses_portable_and_falls_back_local(
+            "direct-url-editable",
+            &base_probe_line("/opt/uv/python"),
+            &base_deps(),
+        );
+        std::fs::remove_file(dist_a.join("direct_url.json")).unwrap();
+
+        // Case 6: probe_line embeds an absolute repo path (e.g. basePrefix inside repo).
+        assert_refuses_portable_and_falls_back_local(
+            "probe-line-repo-path",
+            &base_probe_line(proj_a.join("py").as_str()),
+            &base_deps(),
+        );
+
+        // Case 7: ext_file inside repo outside .venv.
+        let repo_so = proj_a.join("src/local.so");
+        std::fs::write(&repo_so, b"so").unwrap();
+        let mut deps_so = base_deps();
+        deps_so.ext_files.push(repo_so.to_string());
+        assert_refuses_portable_and_falls_back_local(
+            "ext-file-in-repo",
+            &base_probe_line("/opt/uv/python"),
+            &deps_so,
+        );
+        std::fs::remove_file(&repo_so).unwrap();
+
+        // Case 8: pyvenv.cfg embeds an absolute repo path.
+        std::fs::write(
+            venv_a.join("pyvenv.cfg"),
+            format!("home = {proj_a}/custom-py/bin\nversion_info = 3.14.4\n"),
+        )
+        .unwrap();
+        assert_refuses_portable_and_falls_back_local(
+            "pyvenv-cfg-repo-path",
+            &base_probe_line("/opt/uv/python"),
+            &base_deps(),
+        );
     }
 
     #[cfg(unix)]

@@ -659,7 +659,7 @@ fn pytest_probe_cache_matches_live_probe_and_invalidates_on_mutations() {
         .unwrap()
         .unwrap();
 
-    let cache_dir = xdg.join("vci/pytest-probe-v1");
+    let cache_dir = xdg.join("vci/pytest-probe-v2");
     assert!(
         !cache_dir.exists(),
         "VCI_PYTEST_PROBE_CACHE=0 must not create cache files"
@@ -772,5 +772,96 @@ fn pytest_probe_cache_matches_live_probe_and_invalidates_on_mutations() {
             .tool_versions_with_env(&blocked_env)
             .unwrap(),
         live_v
+    );
+}
+
+#[test]
+fn pytest_probe_cache_hits_across_fresh_clones_via_xdg() {
+    if !uv_available() {
+        return;
+    }
+    let Some((_ta, dir_a)) = copy_fixture() else {
+        return;
+    };
+    let Some((_tb, dir_b)) = copy_fixture() else {
+        return;
+    };
+    assert_ne!(dir_a, dir_b);
+
+    // Sync clone B's .venv upfront so both clones have identical locked venvs.
+    let sync_b = std::process::Command::new("uv")
+        .args(["sync", "--locked"])
+        .current_dir(&dir_b)
+        .env_remove("VIRTUAL_ENV")
+        .status()
+        .unwrap();
+    assert!(sync_b.success(), "uv sync --locked failed in clone B");
+
+    let xdg_tmp = tempfile::tempdir().unwrap();
+    let xdg = camino::Utf8PathBuf::from_path_buf(xdg_tmp.path().canonicalize().unwrap()).unwrap();
+
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            k != "VIRTUAL_ENV"
+                && k != "XDG_CACHE_HOME"
+                && k != "VCI_PYTEST_PROBE_CACHE"
+                && k != "VCI_PROBE_CACHE"
+        })
+        .collect();
+    vars.push(("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()));
+    let env = Some(vars);
+
+    // Clone A populates the portable XDG probe cache.
+    let a = adapter(&dir_a);
+    let tv_a = a.tool_versions_with_env(&env).unwrap();
+    let ext_a = a.installed_externals(&env).unwrap().unwrap();
+
+    let cache_dir = xdg.join("vci/pytest-probe-v2");
+    let entries_a: Vec<_> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(entries_a.len(), 1, "expected 1 portable cache file");
+    let cache_file = entries_a[0].path();
+    let mtime_before = std::fs::metadata(&cache_file).unwrap().modified().unwrap();
+
+    // Clone B hits Clone A's portable XDG entry (file count stays 1, mtime untouched).
+    let b = adapter(&dir_b);
+    let tv_b = b.tool_versions_with_env(&env).unwrap();
+    let ext_b = b.installed_externals(&env).unwrap().unwrap();
+    assert_eq!(tv_b, tv_a);
+    assert_eq!(ext_b, ext_a);
+    assert_eq!(
+        std::fs::read_dir(&cache_dir).unwrap().count(),
+        1,
+        "clone B must reuse clone A's portable XDG cache key"
+    );
+    assert_eq!(
+        std::fs::metadata(&cache_file).unwrap().modified().unwrap(),
+        mtime_before,
+        "clone B must hit without rewriting the portable XDG cache entry"
+    );
+
+    // Mutating clone B's .venv invalidates the cross-clone hit fail-closed.
+    let site_b = std::fs::read_dir(dir_b.join(".venv/lib"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path().join("site-packages"))
+        .find(|p| p.is_dir())
+        .expect("clone B site-packages");
+    let stray = site_b.join("cross_clone_stray-1.0.0.dist-info");
+    std::fs::create_dir_all(&stray).unwrap();
+    std::fs::write(
+        stray.join("METADATA"),
+        "Name: cross-clone-stray\nVersion: 1.0.0\n",
+    )
+    .unwrap();
+    let b_after = adapter(&dir_b);
+    let tv_after = b_after.tool_versions_with_env(&env).unwrap();
+    assert!(
+        tv_after
+            .python_dists
+            .contains(&"cross-clone-stray==1.0.0".to_owned()),
+        "mutating clone B venv must invalidate portable cache hit: {tv_after:?}"
     );
 }
