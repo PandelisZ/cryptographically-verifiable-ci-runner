@@ -575,6 +575,11 @@ fn repo_reused_gix_handle_sees_loose_packed_ref_and_head_mutations() {
 fn repo_id_shallow_bypass_and_worktree_shared_cache() {
     let w = world(1);
     let main_dir = &w.clones[0];
+    // Unique commit so ambient XDG cache from earlier tests cannot satisfy the
+    // initial miss and skip writing `<common-dir>/vci/repo-id`.
+    write(main_dir, "unique-main.txt", main_dir.as_str());
+    git(main_dir, &["add", "-A"]);
+    git(main_dir, &["commit", "-q", "-m", "unique main commit"]);
     let main_repo = Repo::discover(main_dir).unwrap();
     let expected_root = main_repo.repo_id().unwrap();
     let cache_file = main_repo.common_git_dir().unwrap().join("vci/repo-id");
@@ -588,7 +593,7 @@ fn repo_id_shallow_bypass_and_worktree_shared_cache() {
     );
     let wt_repo = Repo::discover(&wt_dir).unwrap();
     assert_eq!(wt_repo.repo_id().unwrap(), expected_root);
-    write(&wt_dir, "wt.txt", "wt\n");
+    write(&wt_dir, "wt.txt", wt_dir.as_str());
     git(&wt_dir, &["add", "-A"]);
     git(&wt_dir, &["commit", "-q", "-m", "wt commit"]);
     let wt_head = git(&wt_dir, &["rev-parse", "HEAD"]);

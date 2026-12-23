@@ -1930,3 +1930,135 @@ fn remember_passing_sidecar_round_trip_legacy_fallback_and_concurrency() {
         assert_eq!(has_table, 0, "vci_memo SQLite table must not be created");
     }
 }
+
+/// Bulk contiguous-run stamping in `BatchGuard::finish` updates only the latest
+/// `metadata_log` rows written by the batch (including across non-contiguous
+/// rowid gaps caused by overwritten keys) while leaving earlier log rows untouched
+/// and leaving a 0-byte/absent WAL.
+#[test]
+fn batch_finish_stamps_non_contiguous_rowid_runs_and_preserves_earlier_log_rows() {
+    let (_tmp, root) = init_repo();
+    let r = repo(&root);
+    let gs = GitMetaStore::new(r.clone());
+
+    let batch = gs.batch().unwrap();
+    // Write 3 keys, overwrite the middle key (creating a non-contiguous gap in
+    // the deduplicated final log rowids), and write 2 more keys.
+    gs.put_for_test(A, S1, &hex64(1), None, &env("a1", &hex64(0x11)))
+        .unwrap();
+    gs.put_for_test(B, S1, &hex64(2), None, &env("b1", &hex64(0x22)))
+        .unwrap();
+    gs.put_for_test(C, S1, &hex64(3), None, &env("c1", &hex64(0x33)))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    // Overwrite B (same signer + key) so B's earlier metadata_log row stays in
+    // the gap and must not be overwritten by the contiguous-run stamp.
+    gs.put_for_test(B, S1, &hex64(2), None, &env("b2", &hex64(0x23)))
+        .unwrap();
+    gs.put_for_test(A, S1, &hex64(4), None, &env("a4", &hex64(0x44)))
+        .unwrap();
+    let before_finish = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    assert!(batch.finish().unwrap().is_empty());
+
+    let wal = root.join(".git/git-meta.sqlite-wal");
+    assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+
+    let db = rusqlite::Connection::open(root.join(".git/git-meta.sqlite")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT rowid, key, timestamp FROM metadata_log ORDER BY rowid ASC")
+        .unwrap();
+    let rows: Vec<(i64, String, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    // 5 inserts total: rowid 2 is the superseded first write of B; rowids 1, 3, 4, 5 are final.
+    assert_eq!(rows.len(), 5);
+    assert!(
+        rows[1].2 < before_finish,
+        "superseded log row in gap must keep its original earlier timestamp: {:?}",
+        rows[1]
+    );
+    for idx in [0usize, 2, 3, 4] {
+        assert!(
+            rows[idx].2 >= before_finish,
+            "final log row {idx} must be stamped at batch finish: {:?}",
+            rows[idx]
+        );
+    }
+}
+
+/// Incremental push after deletion commits directly on top of the remote tip
+/// (single parent), and a peer's coalesced incremental fetch materializes the
+/// deletions and new values in one SQLite write transaction leaving `vci_complete`,
+/// `vci_cover`, and 0-byte/absent WAL cleanly updated.
+#[test]
+fn incremental_push_after_delete_and_coalesced_fetch_preserve_parity() {
+    use vci_store::Exchange as _;
+
+    let w = world(2);
+    let ga = GitMetaStore::new(repo(&w.clones[0]));
+    let gb = GitMetaStore::new(repo(&w.clones[1]));
+
+    // Seed 3 attestations on clone A and sync to B.
+    let e1 = ga
+        .put_for_test(A, S1, &hex64(1), None, &env("a1", &hex64(0xaa)))
+        .unwrap();
+    let e2 = ga
+        .put_for_test(B, S1, &hex64(2), None, &env("b1", &hex64(0xbb)))
+        .unwrap();
+    let e3 = ga
+        .put_for_test(C, S1, &hex64(3), None, &env("c1", &hex64(0xcc)))
+        .unwrap();
+    ga.push(None, vci_store::PushMode::default()).unwrap();
+    gb.fetch(None).unwrap();
+    assert_eq!(gb.read_all().unwrap().len(), 3);
+
+    // Clone A deletes e1 and e2 and adds e4, then pushes.
+    let tip_before = git(&w.clones[0], &["rev-parse", "refs/meta/remotes/main"]);
+    let batch = ga.batch().unwrap();
+    ga.remove(vec![e1.clone(), e2.clone()]).unwrap();
+    let e4 = ga
+        .put_for_test(A, S1, &hex64(4), None, &env("a4", &hex64(0xdd)))
+        .unwrap();
+    batch.finish().unwrap();
+    let pushed = ga.push(None, vci_store::PushMode::default()).unwrap();
+    assert!(matches!(pushed.status, vci_store::PushStatus::Pushed));
+
+    // Pushed commit must have `tip_before` as its sole direct parent (no extra rebase commit).
+    let parents_line = git(
+        &w.clones[0],
+        &["rev-list", "--parents", "-n", "1", "refs/meta/local/main"],
+    );
+    let parents: Vec<&str> = parents_line.split_whitespace().collect();
+    assert_eq!(parents.len(), 2);
+    assert_eq!(parents[1], tip_before);
+
+    // Clone B fetches incrementally via coalesced materialize_lazy.
+    gb.fetch(None).unwrap();
+    let remaining: Vec<String> = gb.read_all().unwrap().into_iter().map(|e| e.key).collect();
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.contains(&e3.key));
+    assert!(remaining.contains(&e4.key));
+
+    let wal_b = w.clones[1].join(".git/git-meta.sqlite-wal");
+    assert_eq!(std::fs::metadata(&wal_b).map_or(0, |m| m.len()), 0);
+    let local_b = git(&w.clones[1], &["rev-parse", "refs/meta/local/main"]);
+    let db_b = rusqlite::Connection::open(w.clones[1].join(".git/git-meta.sqlite")).unwrap();
+    let covered_b: String = db_b
+        .query_row("SELECT local FROM vci_cover LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(covered_b, local_b);
+    let complete_b: i64 = db_b
+        .query_row(
+            "SELECT count(*) FROM vci_complete WHERE commit_id = ?1",
+            [&local_b],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(complete_b, 1);
+}
