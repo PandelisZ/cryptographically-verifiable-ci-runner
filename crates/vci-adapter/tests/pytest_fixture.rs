@@ -599,3 +599,157 @@ fn persistent_pycache_falls_back_cleanly_when_cache_dirs_are_unwritable() {
     assert!(!dir.join("src/__pycache__").exists());
     assert!(!dir.join("tests/__pycache__").exists());
 }
+
+#[test]
+fn pytest_probe_cache_matches_live_probe_and_invalidates_on_mutations() {
+    if !uv_available() {
+        return;
+    }
+    let Some((_t, dir)) = copy_fixture() else {
+        return;
+    };
+    let xdg = dir.parent().unwrap().join("xdg-probe");
+    std::fs::create_dir_all(&xdg).unwrap();
+
+    let make_env = |extra: &[(&str, &str)]| {
+        let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(k, _)| {
+                k != "VIRTUAL_ENV"
+                    && k != "XDG_CACHE_HOME"
+                    && k != "VCI_PYTEST_PROBE_CACHE"
+                    && k != "VCI_PROBE_CACHE"
+                    && !extra.iter().any(|(ek, _)| k == *ek)
+            })
+            .collect();
+        vars.push(("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()));
+        for (k, v) in extra {
+            vars.push(((*k).into(), (*v).into()));
+        }
+        Some(vars)
+    };
+
+    // 1. Live probe (cache disabled) vs first cached probe vs warm cached probe
+    // must return identical ToolVersions and InstalledExternals.
+    let live_env = make_env(&[("VCI_PYTEST_PROBE_CACHE", "0")]);
+    let live_adapter = adapter(&dir);
+    let live_v = live_adapter.tool_versions_with_env(&live_env).unwrap();
+    let live_ext = live_adapter
+        .installed_externals(&live_env)
+        .unwrap()
+        .unwrap();
+
+    let cache_dir = xdg.join("vci/pytest-probe-v1");
+    assert!(
+        !cache_dir.exists(),
+        "VCI_PYTEST_PROBE_CACHE=0 must not create cache files"
+    );
+
+    let cached_env = make_env(&[]);
+    let cold_adapter = adapter(&dir);
+    let cold_v = cold_adapter.tool_versions_with_env(&cached_env).unwrap();
+    let cold_ext = cold_adapter
+        .installed_externals(&cached_env)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cold_v, live_v);
+    assert_eq!(cold_ext, live_ext);
+
+    let entries: Vec<_> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected 1 probe cache entry: {entries:?}"
+    );
+    let cache_file = entries[0].path();
+
+    // Warm cache hit on a fresh adapter instance.
+    let warm_adapter = adapter(&dir);
+    assert_eq!(
+        warm_adapter.tool_versions_with_env(&cached_env).unwrap(),
+        live_v
+    );
+    assert_eq!(
+        warm_adapter
+            .installed_externals(&cached_env)
+            .unwrap()
+            .unwrap(),
+        live_ext
+    );
+
+    // 2. Corrupt cache file: must fall back cleanly to live probe and repair cache.
+    std::fs::write(&cache_file, b"{corrupt json").unwrap();
+    let repair_adapter = adapter(&dir);
+    assert_eq!(
+        repair_adapter.tool_versions_with_env(&cached_env).unwrap(),
+        live_v
+    );
+    let repaired = std::fs::read_to_string(&cache_file).unwrap();
+    assert!(
+        repaired.contains("sha256"),
+        "cache should be rewritten: {repaired}"
+    );
+
+    // 3. Mutating venv site-packages (dropping a stray dist-info) invalidates the
+    // cache and triggers live `uv run`, which observes the new distribution (and
+    // removing it invalidates back to the original clean ToolVersions).
+    let site_packages = std::fs::read_dir(dir.join(".venv/lib"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path().join("site-packages"))
+        .find(|p| p.is_dir())
+        .expect("venv site-packages");
+    let stray = site_packages.join("stray_pkg-1.0.0.dist-info");
+    std::fs::create_dir_all(&stray).unwrap();
+    std::fs::write(stray.join("METADATA"), "Name: stray-pkg\nVersion: 1.0.0\n").unwrap();
+    let after_venv_edit = adapter(&dir);
+    let v_after = after_venv_edit.tool_versions_with_env(&cached_env).unwrap();
+    assert!(
+        v_after
+            .python_dists
+            .contains(&"stray-pkg==1.0.0".to_owned()),
+        "venv mutation must invalidate cache and observe stray-pkg: {v_after:?}"
+    );
+    std::fs::remove_dir_all(&stray).unwrap();
+    let after_cleanup = adapter(&dir);
+    assert_eq!(
+        after_cleanup.tool_versions_with_env(&cached_env).unwrap(),
+        live_v
+    );
+
+    // 4. Env var change creates a distinct cache key.
+    let env_utf8 = make_env(&[("PYTHONUTF8", "1")]);
+    let utf8_adapter = adapter(&dir);
+    assert_eq!(
+        utf8_adapter.tool_versions_with_env(&env_utf8).unwrap(),
+        live_v
+    );
+    let count_after_env = std::fs::read_dir(&cache_dir).unwrap().count();
+    assert_eq!(
+        count_after_env, 2,
+        "env change must produce a new cache key"
+    );
+
+    // 5. Unwritable cache directory falls back cleanly without failing.
+    let blocked_xdg = dir.parent().unwrap().join("blocked-xdg");
+    std::fs::create_dir_all(&blocked_xdg).unwrap();
+    std::fs::write(blocked_xdg.join("vci"), b"not-a-dir").unwrap();
+    let mut blocked_vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| k != "VIRTUAL_ENV" && k != "XDG_CACHE_HOME" && k != "HOME")
+        .collect();
+    blocked_vars.push((
+        "XDG_CACHE_HOME".into(),
+        blocked_xdg.clone().into_os_string(),
+    ));
+    blocked_vars.push(("HOME".into(), blocked_xdg.into_os_string()));
+    let blocked_env = Some(blocked_vars);
+    let unwritable_adapter = adapter(&dir);
+    assert_eq!(
+        unwritable_adapter
+            .tool_versions_with_env(&blocked_env)
+            .unwrap(),
+        live_v
+    );
+}

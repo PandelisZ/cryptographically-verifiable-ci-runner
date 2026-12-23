@@ -31,14 +31,15 @@
 //! CI (`run_plain` with files), so both see the same per-file isolation.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::io::Write as _;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -147,9 +148,12 @@ pub const UV_RUN_ARGS: &[&str] = &["run", "--locked", "--exact", "--no-env-file"
 /// uv's CPython builds ship almost no standard-library bytecode, and the
 /// probe writes none, so each extra import is compiled from source on a
 /// fresh interpreter. Name and Version are read from the metadata headers
-/// directly, and the Python version from `sys.version`, so the probe does
-/// not compile `email`, `platform` or `re`.
-const PROBE_SCRIPT: &str = r#"import json, os, sys
+/// directly, the Python version from `sys.version`, the SQLite and OpenSSL
+/// versions from the `_sqlite3` and `_ssl` C modules (falling back to
+/// `sqlite3` / `ssl`), and the output JSON is encoded inline, so the probe
+/// does not compile `email`, `platform`, `re`, `json`, or `ssl`'s pure-Python
+/// wrapper on a cold interpreter.
+const PROBE_SCRIPT: &str = r#"import os, sys
 
 def _norm(name):
     out = []
@@ -257,38 +261,132 @@ def _from_zip(dists, path):
                 continue
             _add(dists, n, v)
 
+def _jstr(s):
+    out = ['"']
+    for ch in s:
+        o = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif o < 0x20:
+            out.append("\\u%04x" % o)
+        elif o >= 0x80:
+            if o < 0x10000:
+                out.append("\\u%04x" % o)
+            else:
+                o -= 0x10000
+                out.append("\\u%04x\\u%04x" % (0xd800 + (o >> 10), 0xdc00 + (o & 0x3ff)))
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+def _jdumps(v):
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, str):
+        return _jstr(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(_jdumps(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{" + ", ".join(_jstr(k) + ": " + _jdumps(x) for k, x in v.items()) + "}"
+    raise TypeError(type(v))
+
+_script_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else ""
+_script_real = os.path.realpath(_script_dir) if _script_dir else ""
 dists = {}
 seen = set()
+sys_path_deps = []
+has_zip_path = False
 for p in sys.path:
     if p in seen:
         continue
     seen.add(p)
     path = p if p else os.getcwd()
+    ap = os.path.abspath(path)
+    is_script_dir = bool(_script_dir) and (ap == _script_dir or os.path.realpath(path) == _script_real)
     try:
         children = os.listdir(path)
     except OSError:
         children = None
     if children is not None:
+        if not is_script_dir:
+            sys_path_deps.append({"path": ap, "kind": "dir"})
         for name in children:
             _from_dir(dists, path, name)
     elif os.path.isfile(path):
+        if not is_script_dir:
+            has_zip_path = True
+            sys_path_deps.append({"path": ap, "kind": "file"})
         _from_zip(dists, path)
+    elif not is_script_dir:
+        sys_path_deps.append({"path": ap, "kind": "absent"})
 
 libs = []
+ext_files = []
 try:
-    import sqlite3
-    libs.append("sqlite=" + sqlite3.sqlite_version)
+    try:
+        import _sqlite3 as _sql_mod
+        libs.append("sqlite=" + _sql_mod.sqlite_version)
+    except Exception:
+        import sqlite3 as _sql_mod
+        libs.append("sqlite=" + _sql_mod.sqlite_version)
+    _f = getattr(_sql_mod, "__file__", None)
+    if _f and os.path.isfile(_f):
+        ext_files.append(os.path.abspath(_f))
 except Exception:
     libs.append("sqlite=none")
 try:
-    import ssl
-    libs.append("openssl=" + ssl.OPENSSL_VERSION)
+    try:
+        import _ssl as _ssl_mod
+        libs.append("openssl=" + _ssl_mod.OPENSSL_VERSION)
+    except Exception:
+        import ssl as _ssl_mod
+        libs.append("openssl=" + _ssl_mod.OPENSSL_VERSION)
+    _f = getattr(_ssl_mod, "__file__", None)
+    if _f and os.path.isfile(_f):
+        ext_files.append(os.path.abspath(_f))
 except Exception:
     libs.append("openssl=none")
+try:
+    with open("/proc/self/maps", "r") as _mf:
+        for _line in _mf:
+            _parts = _line.split()
+            if len(_parts) >= 6:
+                _mp = _parts[5]
+                if _mp.startswith("/") and (".so" in _mp or _mp.endswith((".bundle", ".dylib"))) and os.path.isfile(_mp):
+                    ext_files.append(_mp)
+except Exception:
+    pass
 pytest_vers = dists.get("pytest")
 if not pytest_vers:
     raise SystemExit("pytest is not installed")
-print("VCI-PROBE " + json.dumps({
+_pyvenv_cfg = os.path.join(sys.prefix, "pyvenv.cfg") if sys.prefix else ""
+if _pyvenv_cfg and not os.path.isfile(_pyvenv_cfg):
+    _pyvenv_cfg = ""
+_real_exe = os.path.realpath(sys.executable) if sys.executable else ""
+print("VCI-PROBE-DEPS " + _jdumps({
+    "sysPath": sys_path_deps,
+    "hasZipPath": has_zip_path,
+    "pyvenvCfg": _pyvenv_cfg,
+    "sysExecutable": sys.executable or "",
+    "executable": _real_exe,
+    "extFiles": sorted(set(ext_files)),
+}))
+print("VCI-PROBE " + _jdumps({
     "python": sys.version.split()[0],
     "implementation": sys.implementation.name,
     "pytest": pytest_vers[0],
@@ -297,7 +395,7 @@ print("VCI-PROBE " + json.dumps({
     "basePrefix": sys.base_prefix,
     "prefix": sys.prefix,
     "execPrefix": sys.exec_prefix,
-    "executable": os.path.realpath(sys.executable) if sys.executable else "",
+    "executable": _real_exe,
     "cacheTag": sys.implementation.cache_tag or "",
 }))
 "#;
@@ -510,6 +608,23 @@ impl PytestAdapter {
     }
 
     fn run_probe(&self, env: &ChildEnv) -> Result<EnvProbe, AdapterError> {
+        let cache_key = self.probe_cache_key(env);
+        let cache_dirs = if cache_key.is_some() {
+            probe_cache_dirs(
+                &self.project_dir,
+                &self.raw_project_dir,
+                env,
+                PYTEST_PROBE_CACHE_BUCKET,
+            )
+        } else {
+            Vec::new()
+        };
+        if let Some(key) = cache_key.as_deref()
+            && let Some(probe) = read_pytest_probe_cache(&cache_dirs, key)
+        {
+            return Ok(probe);
+        }
+
         let tmp = tempfile::Builder::new().prefix("vci-probe-").tempdir()?;
         let script = utf8_tmp(&tmp)?.join("vci_probe.py");
         std::fs::write(&script, PROBE_SCRIPT)?;
@@ -532,7 +647,18 @@ impl PytestAdapter {
                 what: "python environment probe".into(),
                 detail: format!("no VCI-PROBE line in {stdout:?}"),
             })?;
-        parse_probe(line)
+        let probe = parse_probe(line)?;
+        if let Some(key) = cache_key.as_deref()
+            && !cache_dirs.is_empty()
+            && let Some(deps_line) = stdout
+                .lines()
+                .rev()
+                .find_map(|l| l.strip_prefix("VCI-PROBE-DEPS "))
+            && let Ok(deps) = serde_json::from_str::<PytestProbeDeps>(deps_line)
+        {
+            write_pytest_probe_cache(&cache_dirs, key, line, &deps);
+        }
+        Ok(probe)
     }
 
     fn run_one(
@@ -1184,6 +1310,752 @@ impl PytestAdapter {
         }
         PycacheDir::fresh_temp()
     }
+
+    fn probe_cache_key(&self, env: &ChildEnv) -> Option<String> {
+        if probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE") {
+            return None;
+        }
+        let uv_bin = resolve_native_executable(&self.uv, env)?;
+
+        let pyproject = self.project_dir.join("pyproject.toml");
+        if !pyproject.is_file() {
+            return None;
+        }
+        let pyproject_bytes = std::fs::read(&pyproject).ok()?;
+        let pyproject_str = std::str::from_utf8(&pyproject_bytes).ok()?;
+        let doc: toml::Value = toml::from_str(pyproject_str).ok()?;
+        if let Some(uv_tbl) = doc.get("tool").and_then(|t| t.get("uv"))
+            && (uv_tbl.get("workspace").is_some() || uv_tbl.get("sources").is_some())
+        {
+            return None;
+        }
+
+        let git_repo = find_git_repo(&self.project_dir);
+        let stop_root = git_repo
+            .as_ref()
+            .map(|g| g.root.as_path())
+            .unwrap_or(self.project_dir.as_path());
+
+        let mut uv_lock_dir: Option<Utf8PathBuf> = None;
+        for dir in self.project_dir.ancestors() {
+            if dir.join("uv.lock").is_file() {
+                uv_lock_dir = Some(dir.to_owned());
+                break;
+            }
+            if dir == stop_root {
+                break;
+            }
+        }
+        let uv_lock_dir = uv_lock_dir?;
+
+        let mut h = Sha256::new();
+        h.update(b"vci-pytest-probe-v1\0");
+        h.update(std::env::consts::OS.as_bytes());
+        h.update(b"\0");
+        h.update(std::env::consts::ARCH.as_bytes());
+        h.update(b"\0");
+        h.update(PROBE_SCRIPT.as_bytes());
+        h.update(b"\0");
+        h.update(self.project_dir.as_str().as_bytes());
+        h.update(b"\0");
+        uv_bin.hash_into(&mut h);
+
+        h.update(b"pyproject.toml\0F");
+        h.update((pyproject_bytes.len() as u64).to_le_bytes());
+        h.update(&pyproject_bytes);
+        h.update(b"\0");
+
+        if uv_lock_dir != self.project_dir {
+            hash_optional_file(
+                &mut h,
+                "workspace/pyproject.toml",
+                uv_lock_dir.join("pyproject.toml").as_std_path(),
+            )
+            .ok()?;
+        }
+        hash_required_file(&mut h, "uv.lock", uv_lock_dir.join("uv.lock").as_std_path()).ok()?;
+
+        for dir in self.project_dir.ancestors() {
+            for name in [".python-version", ".python-versions", "uv.toml"] {
+                let p = dir.join(name);
+                hash_optional_file(&mut h, p.as_str(), p.as_std_path()).ok()?;
+            }
+            if dir == stop_root {
+                break;
+            }
+        }
+
+        if let Some(cfg) = env_var(env, "UV_CONFIG_FILE")
+            && !cfg.is_empty()
+        {
+            hash_required_file(&mut h, "UV_CONFIG_FILE", Path::new(&cfg)).ok()?;
+        }
+        if let Some(xdg_cfg) = env_var(env, "XDG_CONFIG_HOME")
+            && !xdg_cfg.is_empty()
+        {
+            let p = PathBuf::from(xdg_cfg).join("uv").join("uv.toml");
+            hash_optional_file(&mut h, "xdg/uv.toml", &p).ok()?;
+        }
+        if let Some(home) = env_var(env, "HOME")
+            && !home.is_empty()
+        {
+            let p = PathBuf::from(home)
+                .join(".config")
+                .join("uv")
+                .join("uv.toml");
+            hash_optional_file(&mut h, "home/uv.toml", &p).ok()?;
+        }
+
+        hash_env_matching(&mut h, env, |k| {
+            matches!(
+                k,
+                "UV" | "VIRTUAL_ENV"
+                    | "CONDA_PREFIX"
+                    | "CONDA_DEFAULT_ENV"
+                    | "PATH"
+                    | "HOME"
+                    | "XDG_CACHE_HOME"
+                    | "XDG_CONFIG_HOME"
+                    | "XDG_DATA_HOME"
+                    | "LD_LIBRARY_PATH"
+                    | "LD_PRELOAD"
+                    | "DYLD_LIBRARY_PATH"
+                    | "DYLD_FALLBACK_LIBRARY_PATH"
+                    | "DYLD_INSERT_LIBRARIES"
+            ) || (k.starts_with("UV_") && !matches!(k, "UV_ENV_FILE" | "UV_NO_ENV_FILE"))
+                || (k.starts_with("PYTHON")
+                    && !matches!(
+                        k,
+                        "PYTHONPATH" | "PYTHONPYCACHEPREFIX" | "PYTHONDONTWRITEBYTECODE"
+                    ))
+        });
+
+        Some(hex::encode(h.finalize()))
+    }
+}
+
+const PYTEST_PROBE_CACHE_BUCKET: &str = "pytest-probe-v1";
+const PROBE_CACHE_ENVELOPE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StatFingerprint {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) size: u64,
+    pub(crate) mtime_sec: i64,
+    pub(crate) mtime_nsec: u32,
+    pub(crate) ctime_sec: i64,
+    pub(crate) ctime_nsec: u32,
+    pub(crate) mode: u32,
+}
+
+impl StatFingerprint {
+    pub(crate) fn hash_into(&self, h: &mut Sha256) {
+        h.update(self.dev.to_le_bytes());
+        h.update(self.ino.to_le_bytes());
+        h.update(self.size.to_le_bytes());
+        h.update(self.mtime_sec.to_le_bytes());
+        h.update(self.mtime_nsec.to_le_bytes());
+        h.update(self.ctime_sec.to_le_bytes());
+        h.update(self.ctime_nsec.to_le_bytes());
+        h.update(self.mode.to_le_bytes());
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NativeBinaryIdentity {
+    pub(crate) canonical_path: String,
+    pub(crate) stat: StatFingerprint,
+    pub(crate) edge_sha256: String,
+}
+
+impl NativeBinaryIdentity {
+    pub(crate) fn hash_into(&self, h: &mut Sha256) {
+        h.update(self.canonical_path.as_bytes());
+        h.update(b"\0");
+        self.stat.hash_into(h);
+        h.update(self.edge_sha256.as_bytes());
+        h.update(b"\0");
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CheckedCacheEnvelope {
+    version: u32,
+    sha256: String,
+    payload: String,
+}
+
+pub(crate) fn probe_cache_disabled(env: &ChildEnv, adapter_var: &str) -> bool {
+    let is_zero = |v: Option<OsString>| v.as_deref() == Some(OsStr::new("0"));
+    is_zero(env_var(env, adapter_var))
+        || is_zero(std::env::var_os(adapter_var))
+        || is_zero(env_var(env, "VCI_PROBE_CACHE"))
+        || is_zero(std::env::var_os("VCI_PROBE_CACHE"))
+}
+
+pub(crate) fn env_var_pub(env: &ChildEnv, key: &str) -> Option<OsString> {
+    env_var(env, key)
+}
+
+pub(crate) fn stat_fingerprint(path: &Path) -> Option<StatFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(StatFingerprint {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: u32::try_from(meta.ctime_nsec()).unwrap_or(0),
+            mode: meta.mode(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        Some(StatFingerprint {
+            dev: 0,
+            ino: 0,
+            size: meta.len(),
+            mtime_sec: i64::try_from(mtime.as_secs()).unwrap_or(0),
+            mtime_nsec: mtime.subsec_nanos(),
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            mode: 0,
+        })
+    }
+}
+
+fn is_native_binary_magic(head: &[u8]) -> bool {
+    if head.len() >= 4 {
+        let m = &head[..4];
+        if m == b"\x7fELF"
+            || m == [0xfe, 0xed, 0xfa, 0xce]
+            || m == [0xfe, 0xed, 0xfa, 0xcf]
+            || m == [0xce, 0xfa, 0xed, 0xfe]
+            || m == [0xcf, 0xfa, 0xed, 0xfe]
+            || m == [0xca, 0xfe, 0xba, 0xbe]
+            || m == [0xbe, 0xba, 0xfe, 0xca]
+        {
+            return true;
+        }
+    }
+    head.len() >= 2 && &head[..2] == b"MZ"
+}
+
+fn looks_like_shim_path(original: &Path, canonical: &Path) -> bool {
+    for comp in original.components() {
+        if comp
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("shims")
+        {
+            return true;
+        }
+    }
+    if let Some(name) = canonical.file_name() {
+        let low = name.to_string_lossy().to_ascii_lowercase();
+        let stem = low.strip_suffix(".exe").unwrap_or(&low);
+        if matches!(
+            stem,
+            "mise" | "rtx" | "asdf" | "rbenv" | "pyenv" | "chruby" | "nodenv" | "shim"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn native_binary_identity_at(original: &Path) -> Option<NativeBinaryIdentity> {
+    let canonical = std::fs::canonicalize(original).ok()?;
+    if looks_like_shim_path(original, &canonical) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canonical).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stat = stat_fingerprint(&canonical)?;
+    let mut f = std::fs::File::open(&canonical).ok()?;
+    const EDGE: usize = 4096;
+    let mut head = vec![0u8; EDGE.min(meta.len() as usize)];
+    f.read_exact(&mut head).ok()?;
+    if !is_native_binary_magic(&head) {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(&head);
+    if meta.len() > EDGE as u64 {
+        let mut tail = vec![0u8; EDGE];
+        f.seek(SeekFrom::End(-(EDGE as i64))).ok()?;
+        f.read_exact(&mut tail).ok()?;
+        h.update(&tail);
+    }
+    Some(NativeBinaryIdentity {
+        canonical_path: canonical.to_string_lossy().into_owned(),
+        stat,
+        edge_sha256: hex::encode(h.finalize()),
+    })
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(crate) fn resolve_native_executable(
+    program: &OsStr,
+    env: &ChildEnv,
+) -> Option<NativeBinaryIdentity> {
+    let p = Path::new(program);
+    let has_sep = program.to_string_lossy().contains(['/', '\\']);
+    let resolved = if has_sep {
+        if !p.is_absolute() {
+            return None;
+        }
+        p.to_path_buf()
+    } else {
+        let path_env = env_var(env, "PATH")?;
+        let mut found = None;
+        for dir in std::env::split_paths(&path_env) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let cand = dir.join(p);
+            if is_executable_file(&cand) {
+                found = Some(cand);
+                break;
+            }
+        }
+        found?
+    };
+    if !is_executable_file(&resolved) {
+        return None;
+    }
+    native_binary_identity_at(&resolved)
+}
+
+pub(crate) fn hash_optional_file(h: &mut Sha256, label: &str, path: &Path) -> std::io::Result<()> {
+    h.update(label.as_bytes());
+    h.update(b"\0");
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            h.update(b"F");
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+            h.update(b"\0");
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            h.update(b"A\0");
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn hash_required_file(h: &mut Sha256, label: &str, path: &Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(path)?;
+    h.update(label.as_bytes());
+    h.update(b"\0F");
+    h.update((bytes.len() as u64).to_le_bytes());
+    h.update(&bytes);
+    h.update(b"\0");
+    Ok(())
+}
+
+pub(crate) fn hash_env_matching<F>(h: &mut Sha256, env: &ChildEnv, mut pred: F)
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    match env {
+        Some(vars) => {
+            for (k, v) in vars {
+                let ks = k.to_string_lossy();
+                if pred(ks.as_ref()) {
+                    map.insert(ks.into_owned(), os_bytes(v));
+                }
+            }
+        }
+        None => {
+            for (k, v) in std::env::vars_os() {
+                let ks = k.to_string_lossy();
+                if pred(ks.as_ref()) {
+                    map.insert(ks.into_owned(), os_bytes(&v));
+                }
+            }
+        }
+    }
+    h.update((map.len() as u64).to_le_bytes());
+    for (k, v) in map {
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update((v.len() as u64).to_le_bytes());
+        h.update(&v);
+        h.update(b"\0");
+    }
+}
+
+fn os_bytes(v: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        v.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        v.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+fn explicit_xdg_cache_root(env: &ChildEnv) -> Option<Utf8PathBuf> {
+    let v = env_var(env, "XDG_CACHE_HOME")?;
+    let p = Utf8PathBuf::from_path_buf(v.into()).ok()?;
+    p.is_absolute().then_some(p)
+}
+
+fn default_user_cache_root(env: &ChildEnv) -> Option<Utf8PathBuf> {
+    #[cfg(windows)]
+    if let Some(v) = env_var(env, "LOCALAPPDATA")
+        && let Ok(p) = Utf8PathBuf::from_path_buf(v.into())
+        && p.is_absolute()
+    {
+        return Some(p);
+    }
+    let v = env_var(env, "HOME")?;
+    let p = Utf8PathBuf::from_path_buf(v.into()).ok()?;
+    p.is_absolute().then(|| p.join(".cache"))
+}
+
+/// External cache directory candidates for probe caches, strictly outside the
+/// repository working tree:
+/// 1. Explicit `$XDG_CACHE_HOME/vci/<bucket>` (when set and outside the tree)
+/// 2. `<git-common-dir>/vci/<bucket>` (outside the tree, shared across worktrees)
+/// 3. Default user cache (`$HOME/.cache/vci/<bucket>`, when outside the tree)
+pub(crate) fn probe_cache_dirs(
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    env: &ChildEnv,
+    bucket: &str,
+) -> Vec<Utf8PathBuf> {
+    let git_repo = find_git_repo(project_dir);
+    let raw_git_repo = if raw_project_dir != project_dir {
+        find_git_repo(raw_project_dir)
+    } else {
+        None
+    };
+
+    let mut working_tree_roots = Vec::new();
+    if let Some(ref g) = git_repo {
+        push_unique(&mut working_tree_roots, g.root.clone());
+        push_unique(&mut working_tree_roots, g.raw_root.clone());
+    }
+    if let Some(ref g) = raw_git_repo {
+        push_unique(&mut working_tree_roots, g.root.clone());
+        push_unique(&mut working_tree_roots, g.raw_root.clone());
+    }
+    push_unique(&mut working_tree_roots, project_dir.to_owned());
+    push_unique(&mut working_tree_roots, raw_project_dir.to_owned());
+
+    let mut out = Vec::new();
+    if let Some(xdg) = explicit_xdg_cache_root(env) {
+        let dir = xdg.join("vci").join(bucket);
+        if !is_inside_any(&dir, &working_tree_roots) {
+            push_unique(&mut out, dir);
+        }
+    }
+    if let Some(ref g) = git_repo {
+        let dir = g.common_dir.join("vci").join(bucket);
+        push_unique(&mut out, dir);
+    }
+    if let Some(home_cache) = default_user_cache_root(env) {
+        let dir = home_cache.join("vci").join(bucket);
+        if !is_inside_any(&dir, &working_tree_roots) {
+            push_unique(&mut out, dir);
+        }
+    }
+    out
+}
+
+pub(crate) fn read_checked_cache<T: for<'de> Deserialize<'de>>(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+) -> Option<T> {
+    let fname = format!("{key}.json");
+    for dir in dirs {
+        let path = dir.join(&fname);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(env) = serde_json::from_slice::<CheckedCacheEnvelope>(&bytes) else {
+            continue;
+        };
+        if env.version != PROBE_CACHE_ENVELOPE_VERSION {
+            continue;
+        }
+        let actual = hex::encode(Sha256::digest(env.payload.as_bytes()));
+        if actual != env.sha256 {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<T>(&env.payload) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+pub(crate) fn write_checked_cache<T: Serialize>(dirs: &[Utf8PathBuf], key: &str, entry: &T) {
+    let Ok(payload) = serde_json::to_string(entry) else {
+        return;
+    };
+    let sha256 = hex::encode(Sha256::digest(payload.as_bytes()));
+    let envelope = CheckedCacheEnvelope {
+        version: PROBE_CACHE_ENVELOPE_VERSION,
+        sha256,
+        payload,
+    };
+    let Ok(bytes) = serde_json::to_vec(&envelope) else {
+        return;
+    };
+    let fname = format!("{key}.json");
+    for dir in dirs {
+        if std::fs::create_dir_all(dir).is_err() {
+            continue;
+        }
+        let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) else {
+            continue;
+        };
+        if tmp.write_all(&bytes).is_err() {
+            continue;
+        }
+        if tmp.persist(dir.join(&fname)).is_ok() {
+            return;
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PytestProbeDeps {
+    sys_path: Vec<PytestSysPathDep>,
+    has_zip_path: bool,
+    pyvenv_cfg: String,
+    sys_executable: String,
+    executable: String,
+    ext_files: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PytestSysPathDep {
+    path: String,
+    kind: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PytestCacheEntry {
+    probe_line: String,
+    pyvenv_cfg_path: String,
+    pyvenv_cfg_sha256: Option<String>,
+    sys_executable: String,
+    executable: NativeBinaryIdentity,
+    sys_path_checks: Vec<PytestSysPathCheck>,
+    ext_files: Vec<(String, StatFingerprint)>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PytestSysPathCheck {
+    path: String,
+    /// `None` means the path must be absent; `Some(hex)` is the SHA-256 digest
+    /// from [`dir_dist_fingerprint`].
+    dir_digest: Option<String>,
+}
+
+fn dir_dist_fingerprint(dir: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut names: Vec<OsString> = Vec::new();
+    for ent in entries {
+        let ent = ent.ok()?;
+        names.push(ent.file_name());
+    }
+    names.sort();
+
+    let mut h = Sha256::new();
+    h.update(b"dir-v1\0");
+    h.update((names.len() as u64).to_le_bytes());
+    for name in names {
+        let nb = os_bytes(&name);
+        h.update((nb.len() as u64).to_le_bytes());
+        h.update(&nb);
+        h.update(b"\0");
+
+        let low = name.to_string_lossy().to_ascii_lowercase();
+        let full = dir.join(&name);
+        if low.ends_with(".pth") || low == "sitecustomize.py" || low == "usercustomize.py" {
+            if full.is_file() {
+                hash_required_file(&mut h, "hook", &full).ok()?;
+            }
+        } else if low.ends_with(".dist-info") || low.ends_with(".egg-info") {
+            if full.is_dir() {
+                let mut found = None;
+                for leaf in ["METADATA", "PKG-INFO"] {
+                    let cand = full.join(leaf);
+                    if cand.is_file() {
+                        found = Some(cand);
+                        break;
+                    }
+                }
+                if let Some(meta) = found {
+                    hash_required_file(&mut h, "meta", &meta).ok()?;
+                } else {
+                    h.update(b"nometa\0");
+                }
+            } else if full.is_file() && low.ends_with(".egg-info") {
+                hash_required_file(&mut h, "eggfile", &full).ok()?;
+            }
+        } else if low.ends_with(".egg") && full.is_dir() {
+            let c1 = full.join("EGG-INFO").join("PKG-INFO");
+            let c2 = full.join("EGG-INFO");
+            if c1.is_file() {
+                hash_required_file(&mut h, "eggpkg", &c1).ok()?;
+            } else if c2.is_file() {
+                hash_required_file(&mut h, "egginfo", &c2).ok()?;
+            } else {
+                h.update(b"noegg\0");
+            }
+        }
+    }
+    Some(hex::encode(h.finalize()))
+}
+
+fn read_pytest_probe_cache(dirs: &[Utf8PathBuf], key: &str) -> Option<EnvProbe> {
+    let entry: PytestCacheEntry = read_checked_cache(dirs, key)?;
+    if !entry.pyvenv_cfg_path.is_empty() {
+        let bytes = std::fs::read(&entry.pyvenv_cfg_path).ok()?;
+        let got = hex::encode(Sha256::digest(&bytes));
+        if entry.pyvenv_cfg_sha256.as_deref() != Some(got.as_str()) {
+            return None;
+        }
+    } else if entry.pyvenv_cfg_sha256.is_some() {
+        return None;
+    }
+
+    if entry.sys_executable.is_empty() {
+        return None;
+    }
+    let current_exe = native_binary_identity_at(Path::new(&entry.sys_executable))?;
+    if current_exe != entry.executable {
+        return None;
+    }
+
+    for (path, expected_stat) in &entry.ext_files {
+        if stat_fingerprint(Path::new(path)).as_ref() != Some(expected_stat) {
+            return None;
+        }
+    }
+
+    for check in &entry.sys_path_checks {
+        let p = Path::new(&check.path);
+        match check.dir_digest.as_deref() {
+            None => {
+                if p.exists() {
+                    return None;
+                }
+            }
+            Some(expected) => {
+                if dir_dist_fingerprint(p).as_deref() != Some(expected) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    parse_probe(&entry.probe_line).ok()
+}
+
+fn write_pytest_probe_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    probe_line: &str,
+    deps: &PytestProbeDeps,
+) {
+    if deps.has_zip_path || deps.sys_executable.is_empty() || deps.executable.is_empty() {
+        return;
+    }
+    let Some(executable) = native_binary_identity_at(Path::new(&deps.sys_executable)) else {
+        return;
+    };
+    if executable.canonical_path != deps.executable {
+        return;
+    }
+    let pyvenv_cfg_sha256 = if deps.pyvenv_cfg.is_empty() {
+        None
+    } else {
+        let Ok(bytes) = std::fs::read(&deps.pyvenv_cfg) else {
+            return;
+        };
+        Some(hex::encode(Sha256::digest(&bytes)))
+    };
+
+    let mut ext_files = Vec::with_capacity(deps.ext_files.len());
+    for f in &deps.ext_files {
+        let Some(st) = stat_fingerprint(Path::new(f)) else {
+            return;
+        };
+        ext_files.push((f.clone(), st));
+    }
+
+    let mut sys_path_checks = Vec::with_capacity(deps.sys_path.len());
+    for item in &deps.sys_path {
+        match item.kind.as_str() {
+            "absent" => sys_path_checks.push(PytestSysPathCheck {
+                path: item.path.clone(),
+                dir_digest: None,
+            }),
+            "dir" => {
+                let Some(digest) = dir_dist_fingerprint(Path::new(&item.path)) else {
+                    return;
+                };
+                sys_path_checks.push(PytestSysPathCheck {
+                    path: item.path.clone(),
+                    dir_digest: Some(digest),
+                });
+            }
+            _ => return,
+        }
+    }
+
+    let entry = PytestCacheEntry {
+        probe_line: probe_line.to_owned(),
+        pyvenv_cfg_path: deps.pyvenv_cfg.clone(),
+        pyvenv_cfg_sha256,
+        sys_executable: deps.sys_executable.clone(),
+        executable,
+        sys_path_checks,
+        ext_files,
+    };
+    write_checked_cache(dirs, key, &entry);
 }
 
 impl Adapter for PytestAdapter {
@@ -1698,5 +2570,184 @@ mod tests {
             matches!(&p4, PycacheDir::Temp { .. }),
             "must fall back to temp when all persistent candidates fail: {p4:?}"
         );
+    }
+
+    #[test]
+    fn probe_cache_dirs_rejects_in_tree_and_prefers_explicit_xdg() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let ext_xdg = base.join("xdg");
+        let ext_home = base.join("home");
+        let env = Some(vec![
+            ("XDG_CACHE_HOME".into(), ext_xdg.clone().into_os_string()),
+            ("HOME".into(), ext_home.clone().into_os_string()),
+        ]);
+        let dirs = probe_cache_dirs(&repo, &repo, &env, "test-bucket");
+        assert_eq!(
+            dirs,
+            vec![
+                ext_xdg.join("vci/test-bucket"),
+                repo.join(".git/vci/test-bucket"),
+                ext_home.join(".cache/vci/test-bucket"),
+            ]
+        );
+
+        let in_tree_env = Some(vec![
+            (
+                "XDG_CACHE_HOME".into(),
+                repo.join("in-tree-cache").into_os_string(),
+            ),
+            ("HOME".into(), repo.clone().into_os_string()),
+        ]);
+        let dirs = probe_cache_dirs(&repo, &repo, &in_tree_env, "test-bucket");
+        assert_eq!(dirs, vec![repo.join(".git/vci/test-bucket")]);
+    }
+
+    #[test]
+    fn resolve_native_executable_rejects_scripts_and_shims() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().canonicalize().unwrap();
+
+        let script = base.join("fake-uv");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(
+            resolve_native_executable(script.as_os_str(), &None).is_none(),
+            "shell script wrappers must bypass cache"
+        );
+
+        let exe = std::env::current_exe().unwrap();
+        let id = resolve_native_executable(exe.as_os_str(), &None)
+            .expect("current test binary is a native executable");
+        assert_eq!(
+            Path::new(&id.canonical_path),
+            std::fs::canonicalize(&exe).unwrap()
+        );
+
+        // A native binary under a `shims/` directory must still bypass cache.
+        let shims = base.join("shims");
+        std::fs::create_dir(&shims).unwrap();
+        let shimmed = shims.join("ruby");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&exe, &shimmed).unwrap();
+        #[cfg(unix)]
+        assert!(
+            resolve_native_executable(shimmed.as_os_str(), &None).is_none(),
+            "binaries under shims/ must bypass cache"
+        );
+    }
+
+    #[test]
+    fn checked_cache_detects_tampering_truncation_and_unwritable_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let dir = base.join("cache");
+        let dirs = vec![dir.clone()];
+
+        write_checked_cache(&dirs, "k1", &"hello".to_owned());
+        assert_eq!(
+            read_checked_cache::<String>(&dirs, "k1").as_deref(),
+            Some("hello")
+        );
+
+        // Tampered payload fails self-checksum.
+        let file = dir.join("k1.json");
+        let raw = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, raw.replace("hello", "evil!")).unwrap();
+        assert!(read_checked_cache::<String>(&dirs, "k1").is_none());
+
+        // Truncated file returns None cleanly.
+        std::fs::write(&file, &raw[..10]).unwrap();
+        assert!(read_checked_cache::<String>(&dirs, "k1").is_none());
+
+        // Unwritable directory (blocked by regular file) does not panic or fail.
+        let blocked = base.join("blocked");
+        std::fs::write(&blocked, b"file").unwrap();
+        write_checked_cache(std::slice::from_ref(&blocked), "k2", &"ok".to_owned());
+        assert!(read_checked_cache::<String>(&[blocked], "k2").is_none());
+    }
+
+    #[test]
+    fn pytest_probe_cache_key_invalidates_on_lockfile_config_env_and_bypasses_workspace() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("pyproject.toml"), "[project]\nname = \"a\"\n").unwrap();
+        std::fs::write(proj.join("uv.lock"), "version = 1\n").unwrap();
+        std::fs::write(proj.join(".python-version"), "3.14.4\n").unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let mut a = PytestAdapter::new(&proj);
+        a.uv = exe.into_os_string();
+
+        let base_env: ChildEnv = Some(vec![("UV_PYTHON_PREFERENCE".into(), "only-managed".into())]);
+        let k0 = a.probe_cache_key(&base_env).expect("cacheable");
+
+        // Opt-out disables cache.
+        let off_env: ChildEnv = Some(vec![
+            ("UV_PYTHON_PREFERENCE".into(), "only-managed".into()),
+            ("VCI_PYTEST_PROBE_CACHE".into(), "0".into()),
+        ]);
+        assert!(a.probe_cache_key(&off_env).is_none());
+
+        // Env change invalidates key.
+        let env2: ChildEnv = Some(vec![
+            ("UV_PYTHON_PREFERENCE".into(), "only-managed".into()),
+            ("PYTHONUTF8".into(), "1".into()),
+        ]);
+        assert_ne!(a.probe_cache_key(&env2).unwrap(), k0);
+
+        // Lockfile change invalidates key.
+        std::fs::write(proj.join("uv.lock"), "version = 1\n# changed\n").unwrap();
+        let k_lock = a.probe_cache_key(&base_env).unwrap();
+        assert_ne!(k_lock, k0);
+
+        // .python-version change invalidates key.
+        std::fs::write(proj.join(".python-version"), "3.14.5\n").unwrap();
+        assert_ne!(a.probe_cache_key(&base_env).unwrap(), k_lock);
+
+        // Workspace / uv sources in pyproject.toml bypasses cache.
+        std::fs::write(
+            proj.join("pyproject.toml"),
+            "[project]\nname = \"a\"\n[tool.uv.sources]\nfoo = { path = \"../foo\" }\n",
+        )
+        .unwrap();
+        assert!(a.probe_cache_key(&base_env).is_none());
+    }
+
+    #[test]
+    fn dir_dist_fingerprint_detects_extra_dist_metadata_edit_and_pth_file() {
+        let t = tempfile::tempdir().unwrap();
+        let site = t.path().join("site-packages");
+        let dist = site.join("pytest-9.1.1.dist-info");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(dist.join("METADATA"), "Name: pytest\nVersion: 9.1.1\n").unwrap();
+
+        let d0 = dir_dist_fingerprint(&site).unwrap();
+
+        // Editing METADATA changes digest.
+        std::fs::write(dist.join("METADATA"), "Name: pytest\nVersion: 9.1.2\n").unwrap();
+        let d1 = dir_dist_fingerprint(&site).unwrap();
+        assert_ne!(d1, d0);
+
+        // Dropping an extra .pth file changes digest.
+        std::fs::write(site.join("extra.pth"), "/some/path\n").unwrap();
+        let d2 = dir_dist_fingerprint(&site).unwrap();
+        assert_ne!(d2, d1);
+
+        // Dropping an extra dist-info changes digest.
+        let extra = site.join("evil-1.0.dist-info");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::write(extra.join("METADATA"), "Name: evil\nVersion: 1.0\n").unwrap();
+        let d3 = dir_dist_fingerprint(&site).unwrap();
+        assert_ne!(d3, d2);
     }
 }
