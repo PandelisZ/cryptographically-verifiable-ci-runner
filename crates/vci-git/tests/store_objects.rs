@@ -10,6 +10,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -733,7 +734,10 @@ fn run_objects_finds_reused_hdr_via_run_object_links_in_one_round_trip() {
             .unwrap()
             .fetched
     };
-    assert!(!fetched_hdr(), "reused hdr starts promised on partial clone");
+    assert!(
+        !fetched_hdr(),
+        "reused hdr starts promised on partial clone"
+    );
 
     let hdr_ids: Vec<&str> = got[0]
         .iter()
@@ -761,4 +765,69 @@ fn run_objects_finds_reused_hdr_via_run_object_links_in_one_round_trip() {
         vci_store::Hydration::default(),
         "no second fetch needed once hdr was hydrated beside units"
     );
+}
+
+#[test]
+fn prune_orphan_objects_with_referenced_matches_orphan_scan_and_respects_grace() {
+    let w = lazy_world(1);
+    let dir = &w.clones[0];
+    let s = store(dir);
+    let run1 = Run3::build(&[A]);
+    let run2 = Run3::build(&[A, "src/b.test.ts"]);
+    let sk2 = hex64(0x22);
+    put_run(&s, &run1, &hex64(0x11));
+    put_run(&s, &run2, &sk2);
+
+    // Within OBJECT_GRACE: even unreferenced objects are kept.
+    let empty = BTreeSet::new();
+    let (ids, removed) = s
+        .prune_orphan_objects_with_referenced(&empty, false)
+        .unwrap();
+    assert!(ids.is_empty() && removed == 0);
+
+    // Age both runs' objects past OBJECT_GRACE, then drop run2's record.
+    age(dir, &run1.id_refs(), OBJECT_GRACE * 2);
+    age(dir, &run2.id_refs(), OBJECT_GRACE * 2);
+    let rec2: Vec<_> = s
+        .read_units(&[A])
+        .unwrap()
+        .remove(0)
+        .into_iter()
+        .filter(|e| e.key.contains(&sk2))
+        .collect();
+    assert_eq!(rec2.len(), 1);
+    s.remove(rec2).unwrap();
+
+    // Only run1's named objects are referenced; run2's exclusive objects are orphans.
+    let ref1: BTreeSet<String> = named(&run1).into_iter().collect();
+    let expected = s.orphan_objects().unwrap();
+    assert!(!expected.is_empty());
+
+    // Dry run returns the exact same sorted ids without removing anything.
+    let (dry_ids, dry_removed) = s.prune_orphan_objects_with_referenced(&ref1, true).unwrap();
+    assert_eq!(dry_ids, expected);
+    assert_eq!(dry_removed, 0);
+    assert_eq!(s.orphan_objects().unwrap(), expected);
+
+    // Real run removes those exact objects in one session, keeping run1's
+    // objects and every state object untouched.
+    let (real_ids, real_removed) = s
+        .prune_orphan_objects_with_referenced(&ref1, false)
+        .unwrap();
+    assert_eq!(real_ids, expected);
+    assert_eq!(real_removed, expected.len());
+    assert!(s.orphan_objects().unwrap().is_empty());
+    assert_eq!(objects(&s, &run1.id_refs()).len(), 4);
+    assert!(s.get_objects(&[&run2.ids.state]).unwrap().len() == 1);
+
+    // Remove run1's record too and test single-scan `prune_orphan_objects`.
+    let rec1 = s.read_units(&["src/a.test.ts"]).unwrap().remove(0);
+    s.remove(rec1).unwrap();
+    let expected1 = s.orphan_objects().unwrap();
+    assert_eq!(expected1, named(&run1));
+    let (dry1, n_dry1) = s.prune_orphan_objects(true).unwrap();
+    assert_eq!((dry1, n_dry1), (expected1.clone(), 0));
+    let (real1, n_real1) = s.prune_orphan_objects(false).unwrap();
+    assert_eq!((real1, n_real1), (expected1.clone(), expected1.len()));
+    assert!(s.orphan_objects().unwrap().is_empty());
 }

@@ -464,3 +464,236 @@ fn prune_is_the_same_in_the_manifest_window() {
         "{gm_d:#?}"
     );
 }
+
+/// With aged format-3 objects (some referenced by kept records, some by
+/// expired records, some already unreferenced) plus multiple orphan
+/// manifests, `vci prune --dry-run` and `vci prune` behave identically on
+/// git-meta and SQLite: `--dry-run` only flags objects that are already
+/// unreferenced, and real `vci prune` also removes objects orphaned by
+/// expired records in the same pass.
+#[test]
+fn prune_objects_and_batched_manifests_match_across_git_meta_and_sqlite() {
+    use vci_store::{NewObject, OBJECT_GRACE};
+
+    struct FakeObj {
+        kind: vci_core::ObjectKind,
+        id: String,
+        bytes: Vec<u8>,
+    }
+    struct FakeRun {
+        hdr: FakeObj,
+        tbl: FakeObj,
+        shp: FakeObj,
+        stt: FakeObj,
+        desc: Vec<u8>,
+    }
+
+    let now = jiff::Timestamp::now().as_second();
+    let make_obj = |kind: vci_core::ObjectKind, body: &[u8]| {
+        let mut bytes = vec![b'v', b'o', kind as u8, 1];
+        bytes.extend_from_slice(body);
+        let id = vci_core::objects::hex32(&vci_core::object_id(&bytes));
+        FakeObj { kind, id, bytes }
+    };
+    let make_run = |tag: u8| {
+        let hdr = make_obj(vci_core::ObjectKind::Hdr, &[tag, 1, 2, 3]);
+        let tbl = make_obj(vci_core::ObjectKind::Tables, &[tag, 4, 5, 6]);
+        let shp = make_obj(vci_core::ObjectKind::Shape, &[tag, 7, 8, 9]);
+        let stt = make_obj(vci_core::ObjectKind::State, &[tag, 10, 11, 12]);
+        let shp_raw: [u8; 32] = hex::decode(&shp.id).unwrap().try_into().unwrap();
+        let mut desc = shp_raw.to_vec();
+        desc.push(0);
+        FakeRun {
+            hdr,
+            tbl,
+            shp,
+            stt,
+            desc,
+        }
+    };
+    let make_frame = |unit: &str, issued: i64, expires: i64, hdr: &str, tbl: &str, desc: &[u8]| {
+        let st = serde_json::to_vec(&serde_json::json!({
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [{"name": unit, "digest": {"blake3": "0".repeat(64)}}],
+            "predicateType": vci_core::PREDICATE_TYPE,
+            "predicate": {
+                "testId": unit,
+                "issuedAt": rfc(issued),
+                "expiresAt": rfc(expires),
+                "commit": "c".repeat(40),
+                "hdr": hdr,
+                "tables": tbl,
+                "result": {"state": "passed", "tests": 1, "failed": 0, "skipped": 0, "durationMs": 7}
+            }
+        }))
+        .unwrap();
+        vci_core::Frame {
+            statement: st,
+            keyid: "SHA256:test".into(),
+            sig: vci_core::FrameSig::SshSig(vec![1, 2, 3]),
+            descriptor: desc.to_vec(),
+        }
+        .encode()
+        .unwrap()
+        .into_bytes()
+    };
+
+    let kept_run = make_run(0x10);
+    let exp_run = make_run(0x20);
+    let orphan_run = make_run(0x30);
+
+    let seed = |store: &dyn AttestationStore| -> BTreeMap<String, String> {
+        let mut labels = BTreeMap::new();
+        for (prefix, run) in [
+            ("kept", &kept_run),
+            ("exp", &exp_run),
+            ("orphan", &orphan_run),
+        ] {
+            let objs = [
+                NewObject {
+                    kind: run.hdr.kind,
+                    bytes: &run.hdr.bytes,
+                },
+                NewObject {
+                    kind: run.tbl.kind,
+                    bytes: &run.tbl.bytes,
+                },
+                NewObject {
+                    kind: run.shp.kind,
+                    bytes: &run.shp.bytes,
+                },
+                NewObject {
+                    kind: run.stt.kind,
+                    bytes: &run.stt.bytes,
+                },
+            ];
+            store.put_objects(&objs).unwrap();
+            labels.insert(format!("{prefix}-hdr"), run.hdr.id.clone());
+            labels.insert(format!("{prefix}-tbl"), run.tbl.id.clone());
+            labels.insert(format!("{prefix}-shp"), run.shp.id.clone());
+            labels.insert(format!("{prefix}-stt"), run.stt.id.clone());
+        }
+        for i in 0..6 {
+            let tag = format!("orphan-m-{i}");
+            let (root, bytes) = manifest(&tag);
+            store.put_manifest(&root, &bytes).unwrap();
+            labels.insert(tag, format!("vci:manifest:{root}"));
+        }
+        let put_f3 = |unit: &str, sk: u8, issued: i64, expires: i64, run: &FakeRun| {
+            let bytes = make_frame(unit, issued, expires, &run.hdr.id, &run.tbl.id, &run.desc);
+            let hint = KeyHint { issued, tree: None };
+            let cols = Columns {
+                format: Some(3),
+                expires: Some(expires),
+                hdr: Some(run.hdr.id.clone()),
+                tables: Some(run.tbl.id.clone()),
+                shape: Some(run.shp.id.clone()),
+                ..Columns::default()
+            };
+            let sk = format!("{sk:02x}").repeat(32);
+            let att = NewAttestation::for_test(unit, SIGNER, &sk, Some(&hint), &bytes)
+                .with_columns(&cols);
+            store.put(&att).unwrap().key
+        };
+        let k_kept = put_f3(A, 1, now - DAY, now + 30 * DAY, &kept_run);
+        let k_exp = put_f3(B, 2, now - 40 * DAY, now - DAY, &exp_run);
+        labels.insert("rec-kept".into(), k_kept);
+        labels.insert("rec-exp".into(), k_exp);
+        labels
+    };
+
+    let gm_world = world();
+    let gm = GitMetaStore::new(
+        Repo::discover(camino::Utf8Path::from_path(&gm_world.root).unwrap()).unwrap(),
+    );
+    let gm_labels = seed(&gm);
+    drop(gm);
+    // Age all git-meta objects past OBJECT_GRACE (and state objects stay within 2d).
+    let gm_db = rusqlite::Connection::open(gm_world.root.join(".git/git-meta.sqlite")).unwrap();
+    let back_ms = i64::try_from((OBJECT_GRACE * 2).as_millis()).unwrap();
+    let aged_rows = gm_db
+        .execute(
+            "UPDATE metadata SET last_timestamp = last_timestamp - ?1 WHERE key LIKE 'vci:object:%'",
+            [back_ms],
+        )
+        .unwrap();
+    assert_eq!(aged_rows, 12);
+    drop(gm_db);
+
+    let sq_world = world();
+    let sq_path = sq_world.root.join(".git/vci-store.sqlite");
+    let sq = SqliteStore::open_path(&sq_path, SqliteOptions::default());
+    let sq_labels = seed(&sq);
+    drop(sq);
+    let sq_db = rusqlite::Connection::open(&sq_path).unwrap();
+    let back_s = i64::try_from((OBJECT_GRACE * 2).as_secs()).unwrap();
+    sq_db
+        .execute("UPDATE objects SET put_at = put_at - ?1", [back_s])
+        .unwrap();
+    drop(sq_db);
+
+    let sqlite = [("VCI_STORE", "sqlite")];
+    let gm_dry = vci(&gm_world.root, &["prune", "--dry-run"], &[]);
+    let sq_dry = vci(&sq_world.root, &["prune", "--dry-run"], &sqlite);
+    assert!(gm_dry.status.success() && sq_dry.status.success());
+
+    let normalize = |out: &Output, labels: &BTreeMap<String, String>| -> BTreeSet<String> {
+        let rev: BTreeMap<&str, &str> = labels
+            .iter()
+            .map(|(l, v)| (v.as_str(), l.as_str()))
+            .collect();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|line| {
+                let mut s = line.to_owned();
+                for (val, lbl) in &rev {
+                    if s.contains(val) {
+                        s = s.replace(val, lbl);
+                    }
+                }
+                s
+            })
+            .collect()
+    };
+
+    let gm_dry_lines = normalize(&gm_dry, &gm_labels);
+    let sq_dry_lines = normalize(&sq_dry, &sq_labels);
+    // On dry run, only orphan_run's 3 non-state objects (not exp_run's!) are unreferenced.
+    assert!(
+        !gm_dry_lines.iter().any(|l| l.contains("exp-hdr")),
+        "dry run must not list objects still referenced by an expired record: {gm_dry_lines:#?}"
+    );
+    assert!(
+        gm_dry_lines.iter().any(|l| l.contains("orphan-hdr")),
+        "dry run must list already-unreferenced aged objects: {gm_dry_lines:#?}"
+    );
+    // SQLite also sees orphan_run's state object (columns track state_obj), whereas
+    // git-meta leaves state objects to prune_state_objects. All non-state lines match!
+    let without_state = |s: &BTreeSet<String>| -> BTreeSet<String> {
+        s.iter().filter(|l| !l.contains("-stt")).cloned().collect()
+    };
+    assert_eq!(without_state(&gm_dry_lines), without_state(&sq_dry_lines));
+
+    let gm_run = vci(&gm_world.root, &["prune"], &[]);
+    let sq_run = vci(&sq_world.root, &["prune"], &sqlite);
+    assert!(gm_run.status.success() && sq_run.status.success());
+    let gm_run_lines = normalize(&gm_run, &gm_labels);
+    let sq_run_lines = normalize(&sq_run, &sq_labels);
+    assert!(
+        gm_run_lines.iter().any(|l| l.contains("exp-hdr")),
+        "real prune must remove objects orphaned by expired records: {gm_run_lines:#?}"
+    );
+    assert!(
+        !gm_run_lines.iter().any(|l| l.contains("kept-hdr")),
+        "real prune must keep objects referenced by kept records: {gm_run_lines:#?}"
+    );
+    assert_eq!(without_state(&gm_run_lines), without_state(&sq_run_lines));
+    assert!(
+        String::from_utf8_lossy(&gm_run.stderr)
+            .contains("vci prune: 6 unreferenced input manifest(s) removed")
+    );
+    assert!(
+        String::from_utf8_lossy(&gm_run.stderr)
+            .contains("vci prune: 6 unreferenced object(s) removed")
+    );
+}
