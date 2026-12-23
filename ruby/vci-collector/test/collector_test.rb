@@ -4043,7 +4043,7 @@ class CollectorTest < Minitest::Test
     assert_includes out1, "CAP:false"
     assert File.file?(cache_file), "expected FastBundle snapshot at #{cache_file}"
     raw = File.binread(cache_file)
-    assert raw.start_with?("VCI-FAST-BUNDLE-V1\n")
+    assert raw.start_with?("VCI-FAST-BUNDLE-V2\n")
     hdr_sha = raw.byteslice(19, 64)
     body = raw.byteslice(84, raw.bytesize - 84)
     assert_equal Digest::SHA256.hexdigest(body), hdr_sha
@@ -4065,8 +4065,50 @@ class CollectorTest < Minitest::Test
     assert st2.success?, err2
     assert_includes out2, "REPLAY_OK"
 
+    # 2b. Relocatable cross-clone replay: copy project + in-repo vendor gems to a brand-new clone path.
+    clone2 = File.realpath(Dir.mktmpdir("vci-fb-clone2-"))
+    clone2_out = File.realpath(Dir.mktmpdir("vci-fb-clone2-out-"))
+    clone2_gem = File.join(clone2, "vendor", "bundle")
+    FileUtils.cp_r(File.join(@repo, "Gemfile"), File.join(clone2, "Gemfile"))
+    FileUtils.cp_r(File.join(@repo, "Gemfile.lock"), File.join(clone2, "Gemfile.lock"))
+    FileUtils.mkdir_p(File.dirname(clone2_gem))
+    FileUtils.cp_r(gem_home, clone2_gem)
+    # Capture inside @repo with an in-repo vendor/bundle so paths are project-relative.
+    repo_gem = File.join(@repo, "vendor", "bundle")
+    FileUtils.mkdir_p(File.dirname(repo_gem))
+    FileUtils.cp_r(gem_home, repo_gem)
+    rel_cache = File.join(cache_dir, "fast-bundle-rel.bin")
+    rel_env1 = base_env.merge("GEM_HOME" => repo_gem, "GEM_PATH" => repo_gem, "VCI_FAST_BUNDLE_WRITE" => rel_cache)
+    _, err_r1, st_r1 = Open3.capture3(rel_env1, RbConfig.ruby, "-e", 'require "bundler/setup"', chdir: @repo)
+    assert st_r1.success?, err_r1
+    assert File.file?(rel_cache)
+
+    rel_replay = <<~RUBY
+      require "bundler/setup"
+      raise "expected FastBundle.active?" unless VciCollector::FastBundle.active?
+      raise "wrong Bundler.root: \#{Bundler.root}" unless Bundler.root.to_s == #{clone2.inspect}
+      raise "wrong default_gemfile: \#{Bundler.default_gemfile}" unless Bundler.default_gemfile.to_s == #{File.join(clone2, "Gemfile").inspect}
+      raise "wrong RUBYOPT: \#{ENV["RUBYOPT"]}" unless ENV["RUBYOPT"].include?(#{COLLECTOR.inspect})
+      raise "LOAD_PATH leaked clone1" if $LOAD_PATH.any? { |p| p.include?(#{@repo.inspect}) }
+      raise "LOAD_PATH missing clone2 gem" unless $LOAD_PATH.any? { |p| p.start_with?(#{clone2_gem.inspect}) }
+      Bundler.require(:default)
+      raise "expected VCI_FB_DEMO == :loaded" unless defined?(VCI_FB_DEMO) && VCI_FB_DEMO == :loaded
+      puts "CROSS_CLONE_REPLAY_OK"
+    RUBY
+    rel_env2 = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => clone2_out,
+      "VCI_ROOT" => clone2, "VCI_REPO" => clone2,
+      "VCI_TEST_ID" => "fb_test.rb", "TMPDIR" => @tmpdir,
+      "GEM_HOME" => clone2_gem, "GEM_PATH" => clone2_gem,
+      "BUNDLE_GEMFILE" => File.join(clone2, "Gemfile"), "RUBYLIB" => nil,
+      "VCI_FAST_BUNDLE" => rel_cache
+    }
+    out_r2, err_r2, st_r2 = Open3.capture3(rel_env2, RbConfig.ruby, "-e", rel_replay, chdir: clone2)
+    assert st_r2.success?, err_r2
+    assert_includes out_r2, "CROSS_CLONE_REPLAY_OK"
+
     # 3. Corrupted FastBundle file fails closed and falls back cleanly to real bundler/setup.
-    File.binwrite(cache_file, "VCI-FAST-BUNDLE-V1\n#{"0" * 64}\nnot-valid-marshal")
+    File.binwrite(cache_file, "VCI-FAST-BUNDLE-V2\n#{"0" * 64}\nnot-valid-marshal")
     out3, err3, st3 = Open3.capture3(
       base_env.merge("VCI_FAST_BUNDLE" => cache_file),
       RbConfig.ruby, "-e", 'require "bundler/setup"; puts "FALLBACK:#{VciCollector::FastBundle.active?}"',
@@ -4075,6 +4117,8 @@ class CollectorTest < Minitest::Test
     assert st3.success?, err3
     assert_includes out3, "FALLBACK:false"
   ensure
+    FileUtils.rm_rf(clone2) if defined?(clone2) && clone2
+    FileUtils.rm_rf(clone2_out) if defined?(clone2_out) && clone2_out
     FileUtils.rm_rf(gem_home) if gem_home
     FileUtils.rm_rf(cache_dir) if cache_dir
   end
@@ -4194,6 +4238,252 @@ class CollectorTest < Minitest::Test
   ensure
     FileUtils.rm_rf(verify_dir) if verify_dir
     FileUtils.rm_rf(gem_home) if gem_home
+  end
+
+  def test_gem_verify_bundle_cache_v2_is_portable_across_clones_and_preverifies_children
+    verify_dir = Dir.mktmpdir("vci-bvfy-portable-")
+    clone1 = File.realpath(Dir.mktmpdir("vci-bvfy-c1-"))
+    clone2 = File.realpath(Dir.mktmpdir("vci-bvfy-c2-"))
+    out1 = File.realpath(Dir.mktmpdir("vci-bvfy-out1-"))
+    out2 = File.realpath(Dir.mktmpdir("vci-bvfy-out2-"))
+
+    gem_home1 = File.join(clone1, "vendor", "bundle")
+    FileUtils.mkdir_p(File.join(gem_home1, "cache"))
+    FileUtils.mkdir_p(File.join(gem_home1, "gems"))
+    FileUtils.mkdir_p(File.join(gem_home1, "specifications"))
+
+    build_gem = lambda do |name, ver, content|
+      src = File.join(clone1, "src-#{name}")
+      FileUtils.mkdir_p(File.join(src, "lib"))
+      File.write(File.join(src, "lib", "#{name}.rb"), content)
+      File.write(File.join(src, "lib", "#{name}_extra.rb"), "#{name.upcase}_EXTRA = true\n")
+      spec_rb = <<~RUBY
+        Gem::Specification.new do |s|
+          s.name = #{name.inspect}
+          s.version = #{ver.inspect}
+          s.summary = "test"
+          s.authors = ["vci"]
+          s.files = ["lib/#{name}.rb", "lib/#{name}_extra.rb"]
+        end
+      RUBY
+      File.write(File.join(src, "#{name}.gemspec"), spec_rb)
+      gem_env = { "GEM_HOME" => gem_home1, "GEM_PATH" => gem_home1, "BUNDLE_GEMFILE" => nil, "RUBYOPT" => nil }
+      _, err, st = Open3.capture3(gem_env, RbConfig.ruby, "-S", "gem", "build", "#{name}.gemspec", chdir: src)
+      raise "gem build failed: #{err}" unless st.success?
+      _, err2, st2 = Open3.capture3(
+        gem_env, RbConfig.ruby, "-S", "gem", "install", "--local", "--no-document",
+        "--install-dir", gem_home1, File.join(src, "#{name}-#{ver}.gem")
+      )
+      raise "gem install failed: #{err2}" unless st2.success?
+      FileUtils.rm_rf(src)
+      Digest::SHA256.file(File.join(gem_home1, "cache", "#{name}-#{ver}.gem")).hexdigest
+    end
+
+    sha_a = build_gem.call("vci_pa", "1.0.0", "VCI_PA = 1\n")
+    sha_b = build_gem.call("vci_pb", "1.0.0", "VCI_PB = 2\n")
+    lock_content = <<~LOCK
+      GEM
+        remote: https://rubygems.org/
+        specs:
+          vci_pa (1.0.0)
+          vci_pb (1.0.0)
+
+      PLATFORMS
+        ruby
+
+      DEPENDENCIES
+        vci_pa (= 1.0.0)
+        vci_pb (= 1.0.0)
+
+      CHECKSUMS
+        vci_pa (1.0.0) sha256=#{sha_a}
+        vci_pb (1.0.0) sha256=#{sha_b}
+    LOCK
+    File.write(File.join(clone1, "Gemfile"), "source 'https://rubygems.org'\ngem 'vci_pa', '1.0.0'\ngem 'vci_pb', '1.0.0'\n")
+    File.write(File.join(clone1, "Gemfile.lock"), lock_content)
+
+    # Copy clone1 -> clone2 (fresh inodes + fresh mtimes + different absolute path).
+    FileUtils.cp_r(File.join(clone1, "."), clone2)
+    old_t = Time.now - 10
+    [clone1, clone2].each do |dir|
+      Dir.glob(File.join(dir, "vendor", "**", "*")).each { |p| File.utime(old_t, old_t, p) if File.file?(p) }
+    end
+
+    make_script = lambda do |repo_dir, check_preverified: false|
+      gh = File.join(repo_dir, "vendor", "bundle")
+      <<~RUBY
+        $LOAD_PATH.unshift(File.join(#{gh.inspect}, "gems/vci_pa-1.0.0/lib"))
+        $LOAD_PATH.unshift(File.join(#{gh.inspect}, "gems/vci_pb-1.0.0/lib"))
+        specs = [
+          Gem::Specification.load(File.join(#{gh.inspect}, "specifications/vci_pa-1.0.0.gemspec")),
+          Gem::Specification.load(File.join(#{gh.inspect}, "specifications/vci_pb-1.0.0.gemspec"))
+        ]
+        files_by_gem = {
+          "vci_pa-1.0.0" => [
+            File.join(#{gh.inspect}, "gems/vci_pa-1.0.0/lib/vci_pa.rb"),
+            File.join(#{gh.inspect}, "gems/vci_pa-1.0.0/lib/vci_pa_extra.rb")
+          ],
+          "vci_pb-1.0.0" => [File.join(#{gh.inspect}, "gems/vci_pb-1.0.0/lib/vci_pb.rb")]
+        }
+        module ::Bundler
+          def self.default_lockfile; File.join(#{repo_dir.inspect}, "Gemfile.lock"); end
+        end unless defined?(::Bundler) && ::Bundler.respond_to?(:default_lockfile)
+        if #{check_preverified}
+          # Simulate a forked child inheriting parent's preverified map without loading :gem_verify.
+          pv = Marshal.load(File.binread(ENV["VCI_TEST_PV_PATH"]))
+          VciCollector::GemVerify.learn({ gems: { "vci_pa-1.0.0" => [], "vci_pb-1.0.0" => [] }, files: {} })
+          VciCollector::GemVerify.learn_preverified(pv)
+          taints = VciCollector::GemVerify.check(specs, files_by_gem)
+          puts "LAZY_LOADED:\#{VciCollector::Lazy.loaded?(:gem_verify)}"
+          puts "TAINTS:\#{taints.inspect}"
+        else
+          taints = VciCollector::GemVerify.check(specs, files_by_gem)
+          if ENV["VCI_TEST_PV_PATH"]
+            File.binwrite(ENV["VCI_TEST_PV_PATH"], Marshal.dump(VciCollector::GemVerify.preverified_for_children))
+          end
+          puts "IDX_USED:\#{(VciCollector::GemVerify.instance_variable_get(:@indexes) || {}).size}"
+          puts "TAINTS:\#{taints.inspect}"
+        end
+      RUBY
+    end
+
+    env_for = lambda do |repo_dir, out_dir, extra = {}|
+      {
+        "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => out_dir,
+        "VCI_ROOT" => repo_dir, "VCI_REPO" => repo_dir, "VCI_TEST_ID" => "bvfy_port.rb",
+        "VCI_RAILS_GEM_VERIFY_CACHE_DIR" => verify_dir, "TMPDIR" => @tmpdir,
+        "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil, "GEM_HOME" => File.join(repo_dir, "vendor", "bundle"),
+        "GEM_PATH" => File.join(repo_dir, "vendor", "bundle")
+      }.merge(extra)
+    end
+
+    # 1. Cold run in clone1 writes portable bundle-*.bvfy V2 (and no per-gem .vfy when >= 2 gems).
+    o1, e1, s1 = Open3.capture3(env_for.call(clone1, out1), RbConfig.ruby, "-e", make_script.call(clone1), chdir: clone1)
+    assert s1.success?, e1
+    assert_includes o1, "TAINTS:[]"
+    bvfy = Dir.glob(File.join(verify_dir, "bundle-*.bvfy"))
+    assert_equal 1, bvfy.size
+    assert File.binread(bvfy.first).start_with?("VCI-GEM-BUNDLE-VERIFY-V2\n")
+    assert_empty Dir.glob(File.join(verify_dir, "*.vfy")), "expected bundle verify to skip redundant per-gem .vfy writes"
+
+    # 2. Fresh clone2 shares verify_dir: hits portable .bvfy V2 without loading any .idx files!
+    pv_path = File.join(verify_dir, "pv.bin")
+    o2, e2, s2 = Open3.capture3(
+      env_for.call(clone2, out2, "VCI_TEST_PV_PATH" => pv_path),
+      RbConfig.ruby, "-e", make_script.call(clone2), chdir: clone2
+    )
+    assert s2.success?, e2
+    assert_includes o2, "TAINTS:[]"
+    assert_includes o2, "IDX_USED:0", "expected cross-clone .bvfy V2 hit to avoid .idx reads, got: #{o2}"
+
+    # 3. Forked child using preverified fast-path verifies clean files WITHOUT lazy-loading :gem_verify.
+    o3, e3, s3 = Open3.capture3(
+      env_for.call(clone2, out2, "VCI_TEST_PV_PATH" => pv_path),
+      RbConfig.ruby, "-e", make_script.call(clone2, check_preverified: true), chdir: clone2
+    )
+    assert s3.success?, e3
+    assert_includes o3, "LAZY_LOADED:false"
+    assert_includes o3, "TAINTS:[]"
+
+    # 4. Tampering a gem file in clone2 forces child out of preverified fast-path into full :gem_verify and fails closed.
+    File.write(File.join(clone2, "vendor/bundle/gems/vci_pa-1.0.0/lib/vci_pa_extra.rb"), "TAMPERED = true\n")
+    o4, e4, s4 = Open3.capture3(
+      env_for.call(clone2, out2, "VCI_TEST_PV_PATH" => pv_path),
+      RbConfig.ruby, "-e", make_script.call(clone2, check_preverified: true), chdir: clone2
+    )
+    assert s4.success?, e4
+    assert_includes o4, "LAZY_LOADED:true"
+    refute_includes o4, "TAINTS:[]"
+    assert_includes o4, "vci_pa"
+  ensure
+    [verify_dir, clone1, clone2, out1, out2].each { |d| FileUtils.rm_rf(d) if d }
+  end
+
+  def test_batch_multi_slot_share_async_matches_single_slot_and_aborts_on_boot_probe_mismatch
+    put("test/test_helper.rb", <<~RUBY)
+      require "minitest/autorun"
+      module ::ActiveSupport
+        class TestCase
+          @@after = []
+          def self.parallelize_setup(&b); @@after << b; end
+          def self.after_fork_hooks; @@after; end
+          def self.parallel_worker_id=(_); end
+        end
+      end
+      ActiveSupport::TestCase.parallelize_setup { |_i| File.exist?("config/slot_flag") }
+    RUBY
+    put("test/data/a.txt", "a")
+    put("test/data/b.txt", "b")
+    put("test/data/c.txt", "c")
+    put("test/data/d.txt", "d")
+    %w[a b c d].each do |n|
+      put("test/#{n}_test.rb", <<~RUBY)
+        require "test_helper"
+        class MultiSlot#{n.upcase}Test < Minitest::Test
+          def test_#{n}
+            assert_equal #{n.inspect}, File.read("test/data/#{n}.txt")
+          end
+        end
+      RUBY
+    end
+    ids = %w[test/a_test.rb test/b_test.rb test/c_test.rb test/d_test.rb]
+    norm = ->(recs) { recs.reject { |r| %w[meta result].include?(r["kind"]) }.map(&:to_s).sort }
+
+    one_slot = batch(ids, script: RAILS_LIKE_SCRIPT, env: { "VCI_RAILS_SLOTS" => "1" })
+    two_slots = batch(ids, script: RAILS_LIKE_SCRIPT, env: { "VCI_RAILS_SLOTS" => "2" })
+    ids.each do |id|
+      assert_equal "passed", two_slots[id].last["state"], id
+      assert_equal norm.call(one_slot[id]), norm.call(two_slots[id]), "parity mismatch for #{id}"
+    end
+    assert_equal({ "done" => true }, two_slots[:status].last)
+
+    # Boot-probe mismatch in multi-slot mode aborts before any slot runs a test file.
+    marker = File.join(@tmp, "slot-ran-marker")
+    put("test/test_helper.rb", <<~RUBY)
+      require "minitest/autorun"
+      module ::ActiveSupport
+        class TestCase
+          @@after = []
+          def self.parallelize_setup(&b); @@after << b; end
+          def self.after_fork_hooks; @@after; end
+          def self.parallel_worker_id=(_); end
+        end
+      end
+      ActiveSupport::TestCase.parallelize_setup { |_i| File.exist?("config/slot_flag") }
+      VciCollector::Probe.capture_boot!
+    RUBY
+    put("test/a_test.rb", <<~RUBY)
+      require "test_helper"
+      class MultiSlotAbortTest < Minitest::Test
+        def test_a
+          File.write(#{marker.inspect}, "ran")
+          assert true
+        end
+      end
+    RUBY
+    bp = File.join(@tmp, "multi-boot-probe.txt")
+    lp = File.join(@tmp, "multi-light-probe.txt")
+    File.write(lp, "ruby\t0.0.0-mismatch\n")
+    list = File.join(@tmp, "multi-batch-files.txt")
+    File.write(list, ids.join("\n"))
+    put("loader/rails/test_unit/runner.rb",
+        "module FakeRunner\n  def self.load_tests(files) = files.each { |f| require File.expand_path(f) }\nend\n")
+    put("script.rb", <<~RUBY)
+      require "minitest/autorun"
+      $LOAD_PATH << "test"
+      require_relative "loader/rails/test_unit/runner"
+      FakeRunner.load_tests(ARGV.grep(/_test\\.rb\\z/))
+    RUBY
+    abort_env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => @out,
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo, "VCI_RAILS_BATCH" => list,
+      "VCI_RAILS_SLOTS" => "2", "VCI_BOOT_PROBE_FILE" => bp, "VCI_LIGHT_PROBE_FILE" => lp,
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    _, err, st = Open3.capture3(abort_env, RbConfig.ruby, "script.rb", *ids, "--seed", "0", chdir: @repo)
+    refute st.success?, "expected non-zero exit on multi-slot boot probe mismatch; stderr=#{err}"
+    assert File.file?(bp), "boot probe file should have been written before aborting"
+    refute File.exist?(marker), "no slot test file may execute when boot probe fails"
   end
 
   # A batch file's output lines as vci reads them (rails.rs, read_batch):

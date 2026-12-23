@@ -52,8 +52,9 @@ use crate::pytest::{
     resolve_native_executable, stat_fingerprint, write_checked_cache,
 };
 use crate::rails_probe::{
-    TrackedFileEntry, collect_tracked_file, current_unix_secs, rails_xdg_cache_dirs,
-    verify_tracked_file,
+    RelocatablePath, RelocatableTrackedFile, collect_relocatable_tracked_file_at,
+    current_unix_secs, hash_dir_immediate_entries, is_stat_racy, rails_xdg_cache_dirs,
+    verify_relocatable_tracked_file,
 };
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -1161,12 +1162,14 @@ impl RailsAdapter {
         Ok(p)
     }
 
-    fn light_probe_cache_key(
+    fn hash_light_probe_inputs(
         &self,
+        h: &mut Sha256,
         env: &ChildEnv,
         rails_app: bool,
         loaded: &Utf8Path,
-    ) -> Option<String> {
+        portable: bool,
+    ) -> Option<()> {
         if probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE") {
             return None;
         }
@@ -1205,28 +1208,38 @@ impl RailsAdapter {
             Err(_) => return None,
         };
 
-        let mut h = Sha256::new();
-        h.update(b"vci-rails-light-v2\0");
+        let repo_root = self.repo_root();
+        h.update(if portable {
+            b"vci-rails-light-portable-v1\0".as_slice()
+        } else {
+            b"vci-rails-light-v2\0".as_slice()
+        });
         h.update(std::env::consts::OS.as_bytes());
         h.update(b"\0");
         h.update(std::env::consts::ARCH.as_bytes());
         h.update(b"\0");
         h.update(if rails_app { b"rails\0" } else { b"plain\0" });
-        h.update(self.project_dir.as_str().as_bytes());
-        h.update(b"\0");
-        let repo_root = self.repo_root();
-        h.update(repo_root.as_str().as_bytes());
-        h.update(b"\0");
-        h.update(gemfile.as_str().as_bytes());
-        h.update(b"\0");
-        ruby_bin.hash_into(&mut h);
+        if portable {
+            RelocatablePath::from_path(self.project_dir.as_std_path(), &repo_root, &repo_root)?
+                .hash_into(h);
+            RelocatablePath::from_path(gemfile.as_std_path(), &self.project_dir, &repo_root)?
+                .hash_into(h);
+        } else {
+            h.update(self.project_dir.as_str().as_bytes());
+            h.update(b"\0");
+            h.update(repo_root.as_str().as_bytes());
+            h.update(b"\0");
+            h.update(gemfile.as_str().as_bytes());
+            h.update(b"\0");
+        }
+        ruby_bin.hash_into(h);
 
-        hash_required_file(&mut h, "vci_probe.rb", loaded.as_std_path()).ok()?;
+        hash_required_file(h, "vci_probe.rb", loaded.as_std_path()).ok()?;
         h.update(b"gemfile\0F");
         h.update((gemfile_bytes.len() as u64).to_le_bytes());
         h.update(&gemfile_bytes);
         h.update(b"\0");
-        hash_required_file(&mut h, "lockfile", lockfile.as_std_path()).ok()?;
+        hash_required_file(h, "lockfile", lockfile.as_std_path()).ok()?;
 
         h.update(b"config/database.yml\0");
         match db_yml_bytes {
@@ -1251,11 +1264,11 @@ impl RailsAdapter {
             ".bundle/config",
         ] {
             let p = self.project_dir.join(rel);
-            hash_optional_file(&mut h, rel, p.as_std_path()).ok()?;
+            hash_optional_file(h, rel, p.as_std_path()).ok()?;
         }
         if repo_root != self.project_dir {
             hash_optional_file(
-                &mut h,
+                h,
                 "repo/.bundle/config",
                 repo_root.join(".bundle/config").as_std_path(),
             )
@@ -1265,31 +1278,31 @@ impl RailsAdapter {
             && !app_cfg.is_empty()
         {
             let p = PathBuf::from(app_cfg).join("config");
-            hash_optional_file(&mut h, "BUNDLE_APP_CONFIG/config", &p).ok()?;
+            hash_optional_file(h, "BUNDLE_APP_CONFIG/config", &p).ok()?;
         }
         if let Some(user_cfg) = env_var_pub(env, "BUNDLE_USER_CONFIG")
             && !user_cfg.is_empty()
         {
-            hash_optional_file(&mut h, "BUNDLE_USER_CONFIG", Path::new(&user_cfg)).ok()?;
+            hash_optional_file(h, "BUNDLE_USER_CONFIG", Path::new(&user_cfg)).ok()?;
         } else if let Some(user_home) = env_var_pub(env, "BUNDLE_USER_HOME")
             && !user_home.is_empty()
         {
             let p = PathBuf::from(user_home).join("config");
-            hash_optional_file(&mut h, "BUNDLE_USER_HOME/config", &p).ok()?;
+            hash_optional_file(h, "BUNDLE_USER_HOME/config", &p).ok()?;
         } else if let Some(home) = env_var_pub(env, "HOME")
             && !home.is_empty()
         {
             let p = PathBuf::from(&home).join(".bundle").join("config");
-            hash_optional_file(&mut h, "HOME/.bundle/config", &p).ok()?;
+            hash_optional_file(h, "HOME/.bundle/config", &p).ok()?;
         }
         if let Some(home) = env_var_pub(env, "HOME")
             && !home.is_empty()
         {
             let p = PathBuf::from(home).join(".gemrc");
-            hash_optional_file(&mut h, "HOME/.gemrc", &p).ok()?;
+            hash_optional_file(h, "HOME/.gemrc", &p).ok()?;
         }
 
-        hash_env_matching(&mut h, env, |k| {
+        hash_env_matching(h, env, |k| {
             matches!(
                 k,
                 "DATABASE_URL"
@@ -1301,13 +1314,13 @@ impl RailsAdapter {
                     | "HOME"
                     | "XDG_CONFIG_HOME"
                     | "XDG_DATA_HOME"
-                    | "XDG_CACHE_HOME"
                     | "LD_LIBRARY_PATH"
                     | "LD_PRELOAD"
                     | "DYLD_LIBRARY_PATH"
                     | "DYLD_FALLBACK_LIBRARY_PATH"
                     | "DYLD_INSERT_LIBRARIES"
-            ) || k.ends_with("_DATABASE_URL")
+            ) || (!portable && k == "XDG_CACHE_HOME")
+                || k.ends_with("_DATABASE_URL")
                 || (k.starts_with("BUNDLE_") && k != "BUNDLE_GEMFILE")
                 || k.starts_with("BUNDLER_")
                 || k.starts_with("GEM_")
@@ -1321,6 +1334,17 @@ impl RailsAdapter {
                 || k.starts_with("CHRUBY_")
         });
 
+        Some(())
+    }
+
+    fn light_probe_cache_key(
+        &self,
+        env: &ChildEnv,
+        rails_app: bool,
+        loaded: &Utf8Path,
+    ) -> Option<String> {
+        let mut h = Sha256::new();
+        self.hash_light_probe_inputs(&mut h, env, rails_app, loaded, false)?;
         Some(hex::encode(h.finalize()))
     }
 
@@ -1651,15 +1675,17 @@ impl RailsAdapter {
             return None;
         }
         let loaded = self.light_probe_file().ok()?;
-        let light_key = self.light_probe_cache_key(env, true, &loaded)?;
         let collector = self.collector_file().ok()?;
 
         let mut h = Sha256::new();
-        h.update(b"vci-rails-boot-check-v1\0");
-        h.update(light_key.as_bytes());
-        h.update(b"\0");
+        h.update(b"vci-rails-boot-check-v2\0");
+        self.hash_light_probe_inputs(&mut h, env, true, &loaded, true)?;
         hash_required_file(&mut h, "vci_collector.rb", collector.as_std_path()).ok()?;
-        let light_summary = format_light_probe(light, &self.gemfile());
+        let gemfile = self.gemfile();
+        let rel_gemfile = gemfile
+            .strip_prefix(&self.project_dir)
+            .unwrap_or(gemfile.as_path());
+        let light_summary = format_light_probe(light, rel_gemfile);
         h.update(b"light_summary\0");
         h.update((light_summary.len() as u64).to_le_bytes());
         h.update(light_summary.as_bytes());
@@ -1727,7 +1753,15 @@ impl RailsAdapter {
         if read_boot_check_cache(&dirs, &key, &self.project_dir, &self.repo_root()) {
             return;
         }
-        write_boot_check_cache(&dirs, &key, &self.project_dir, &self.repo_root(), deps);
+        let collector = self.collector_file().ok();
+        write_boot_check_cache(
+            &dirs,
+            &key,
+            &self.project_dir,
+            &self.repo_root(),
+            collector.as_deref(),
+            deps,
+        );
     }
 
     /// Ensure the booted application has been verified before `run_collect_timed`
@@ -3349,7 +3383,7 @@ fn write_rails_light_cache(
     write_checked_cache(dirs, key, &entry);
 }
 
-const RAILS_BOOT_CHECK_CACHE_BUCKET: &str = "rails-boot-check-v1";
+const RAILS_BOOT_CHECK_CACHE_BUCKET: &str = "rails-boot-check-v2";
 const RAILS_BOOT_CHECK_CACHE_ENV: &str = "VCI_RAILS_BOOT_CHECK_CACHE";
 
 #[derive(Debug, Deserialize)]
@@ -3365,20 +3399,29 @@ struct RailsBootDeps {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DirSnapshot {
-    path: String,
+    rel_path: String,
     exists: bool,
     is_db_tree: bool,
     entries: Vec<(String, bool)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RelocatableGemDir {
+    path: RelocatablePath,
+    origin_path: String,
+    stat: StatFingerprint,
+    #[serde(default)]
+    dir_digest: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RailsBootCheckCacheEntry {
     written_at_sec: i64,
     dir_snapshots: Vec<DirSnapshot>,
-    tracked_files: Vec<TrackedFileEntry>,
-    gem_paths: Vec<(String, StatFingerprint)>,
-    spec_and_ext_files: Vec<TrackedFileEntry>,
-    zoneinfo_files: Vec<(String, Option<TrackedFileEntry>)>,
+    tracked_files: Vec<RelocatableTrackedFile>,
+    gem_paths: Vec<RelocatableGemDir>,
+    spec_and_ext_files: Vec<RelocatableTrackedFile>,
+    zoneinfo_files: Vec<(RelocatablePath, Option<RelocatableTrackedFile>)>,
 }
 
 fn is_boot_check_ignored_env(k: &str) -> bool {
@@ -3401,17 +3444,25 @@ fn is_boot_check_ignored_env(k: &str) -> bool {
             | "TERM"
             | "COLORTERM"
             | "RUST_LOG"
+            | "XDG_CACHE_HOME"
             | "VCI_OUT"
             | "VCI_TEST_ID"
             | "VCI_ROOT"
             | "VCI_REPO"
             | "VCI_TIMING"
+            | "VCI_METRICS"
             | "VCI_PROFILE"
             | "VCI_PROBE_CACHE"
             | "VCI_SIGNING_KEY"
             | "VCI_STORE_URL"
             | "VCI_STORE_TOKEN"
             | "VCI_OTEL_ENDPOINT"
+            | "VCI_RUBY_COLLECTOR"
+            | "VCI_PY_PLUGIN"
+            | "VCI_JS_PLUGIN"
+            | "VCI_FAST_BUNDLE"
+            | "VCI_FAST_BUNDLE_WRITE"
+            | "VCI_JOBS"
     ) || k.starts_with("VCI_RAILS_")
         || k.starts_with("OTEL_")
 }
@@ -3523,15 +3574,18 @@ fn read_dir_snapshot_entries(dir: &Path, is_db_tree: bool) -> Option<Vec<(String
 }
 
 fn walk_boot_check_dir(
-    dir: &Path,
+    project_dir: &Utf8Path,
+    rel_dir: &str,
     is_db_tree: bool,
     snapshots: &mut Vec<DirSnapshot>,
     files: &mut BTreeSet<PathBuf>,
 ) -> Option<()> {
-    let entries = read_dir_snapshot_entries(dir, is_db_tree)?;
-    let subdirs: Vec<PathBuf> = entries
+    let dir = project_dir.as_std_path().join(rel_dir);
+    let entries = read_dir_snapshot_entries(&dir, is_db_tree)?;
+    let subdirs: Vec<String> = entries
         .iter()
-        .filter_map(|(name, is_dir)| is_dir.then(|| dir.join(name)))
+        .filter(|(_, is_dir)| *is_dir)
+        .map(|(name, _)| format!("{rel_dir}/{name}"))
         .collect();
     for (name, is_dir) in &entries {
         if !*is_dir {
@@ -3539,13 +3593,13 @@ fn walk_boot_check_dir(
         }
     }
     snapshots.push(DirSnapshot {
-        path: dir.to_string_lossy().into_owned(),
+        rel_path: rel_dir.to_owned(),
         exists: true,
         is_db_tree,
         entries,
     });
     for sub in subdirs {
-        walk_boot_check_dir(&sub, is_db_tree, snapshots, files)?;
+        walk_boot_check_dir(project_dir, &sub, is_db_tree, snapshots, files)?;
     }
     Some(())
 }
@@ -3559,14 +3613,14 @@ fn walk_boot_check_trees(project_dir: &Utf8Path) -> Option<(Vec<DirSnapshot>, BT
         match std::fs::symlink_metadata(root_p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 snapshots.push(DirSnapshot {
-                    path: root.as_str().to_owned(),
+                    rel_path: rel.to_owned(),
                     exists: false,
                     is_db_tree,
                     entries: Vec::new(),
                 });
             }
             Ok(meta) if meta.file_type().is_dir() => {
-                walk_boot_check_dir(root_p, is_db_tree, &mut snapshots, &mut files)?;
+                walk_boot_check_dir(project_dir, rel, is_db_tree, &mut snapshots, &mut files)?;
             }
             _ => return None,
         }
@@ -3574,8 +3628,42 @@ fn walk_boot_check_trees(project_dir: &Utf8Path) -> Option<(Vec<DirSnapshot>, BT
     Some((snapshots, files))
 }
 
-fn is_inside_project_or_repo(path: &Path, project_dir: &Utf8Path, repo_root: &Utf8Path) -> bool {
-    path.starts_with(project_dir.as_std_path()) || path.starts_with(repo_root.as_std_path())
+fn verify_relocatable_gem_dir(
+    entry: &RelocatableGemDir,
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    written_at_sec: i64,
+) -> bool {
+    let resolved = entry.path.resolve(project_dir, repo_root);
+    let Some(st) = stat_fingerprint(&resolved) else {
+        return false;
+    };
+    let same_origin =
+        !entry.origin_path.is_empty() && resolved.to_string_lossy().as_ref() == entry.origin_path;
+    if same_origin && st == entry.stat && !is_stat_racy(&st, written_at_sec) {
+        return true;
+    }
+    if !entry.path.is_in_repo() {
+        return st == entry.stat;
+    }
+    let Some(expected_digest) = entry.dir_digest.as_deref() else {
+        return false;
+    };
+    hash_dir_immediate_entries(&resolved).as_deref() == Some(expected_digest)
+}
+
+fn refresh_relocatable_tracked_file(
+    f: &mut RelocatableTrackedFile,
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+) -> bool {
+    let resolved = f.path.resolve(project_dir, repo_root);
+    let Some(st) = stat_fingerprint(&resolved) else {
+        return false;
+    };
+    f.origin_path = resolved.to_string_lossy().into_owned();
+    f.stat = st;
+    true
 }
 
 fn read_boot_check_cache(
@@ -3584,58 +3672,131 @@ fn read_boot_check_cache(
     project_dir: &Utf8Path,
     repo_root: &Utf8Path,
 ) -> bool {
-    let Some(entry) = read_checked_cache::<RailsBootCheckCacheEntry>(dirs, key) else {
+    let Some(mut entry) = read_checked_cache::<RailsBootCheckCacheEntry>(dirs, key) else {
         return false;
     };
     for snap in &entry.dir_snapshots {
-        let p = Path::new(&snap.path);
+        let p = project_dir.as_std_path().join(&snap.rel_path);
         if !snap.exists {
-            match std::fs::symlink_metadata(p) {
+            match std::fs::symlink_metadata(&p) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 _ => return false,
             }
         }
-        let Ok(meta) = std::fs::symlink_metadata(p) else {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
             return false;
         };
         if !meta.file_type().is_dir() {
             return false;
         }
-        let Some(entries) = read_dir_snapshot_entries(p, snap.is_db_tree) else {
+        let Some(entries) = read_dir_snapshot_entries(&p, snap.is_db_tree) else {
             return false;
         };
         if entries != snap.entries {
             return false;
         }
     }
+    let mut relocated = false;
     for f in &entry.tracked_files {
-        let reject_symlinks = is_inside_project_or_repo(Path::new(&f.path), project_dir, repo_root);
-        if !verify_tracked_file(f, entry.written_at_sec, reject_symlinks) {
+        let reject_symlinks = f.path.is_in_repo();
+        if !verify_relocatable_tracked_file(
+            f,
+            project_dir,
+            repo_root,
+            entry.written_at_sec,
+            reject_symlinks,
+        ) {
             return false;
         }
+        let resolved = f.path.resolve(project_dir, repo_root);
+        if f.origin_path != resolved.to_string_lossy() {
+            relocated = true;
+        }
     }
-    for (path, expected) in &entry.gem_paths {
-        if stat_fingerprint(Path::new(path)).as_ref() != Some(expected) {
+    for gd in &entry.gem_paths {
+        if !verify_relocatable_gem_dir(gd, project_dir, repo_root, entry.written_at_sec) {
             return false;
+        }
+        let resolved = gd.path.resolve(project_dir, repo_root);
+        if gd.origin_path != resolved.to_string_lossy() {
+            relocated = true;
         }
     }
     for f in &entry.spec_and_ext_files {
-        if !verify_tracked_file(f, entry.written_at_sec, false) {
+        if !verify_relocatable_tracked_file(f, project_dir, repo_root, entry.written_at_sec, false)
+        {
             return false;
         }
+        let resolved = f.path.resolve(project_dir, repo_root);
+        if f.origin_path != resolved.to_string_lossy() {
+            relocated = true;
+        }
     }
-    for (path, expected) in &entry.zoneinfo_files {
+    for (rpath, expected) in &entry.zoneinfo_files {
+        let resolved = rpath.resolve(project_dir, repo_root);
         match expected {
             None => {
-                if Path::new(path).exists() {
+                if resolved.exists() {
                     return false;
                 }
             }
             Some(tracked) => {
-                if !verify_tracked_file(tracked, entry.written_at_sec, false) {
+                if !verify_relocatable_tracked_file(
+                    tracked,
+                    project_dir,
+                    repo_root,
+                    entry.written_at_sec,
+                    false,
+                ) {
                     return false;
                 }
+                if tracked.origin_path != resolved.to_string_lossy() {
+                    relocated = true;
+                }
             }
+        }
+    }
+    if relocated && !dirs.is_empty() {
+        let mut ok = true;
+        entry.written_at_sec = current_unix_secs();
+        for f in &mut entry.tracked_files {
+            if !refresh_relocatable_tracked_file(f, project_dir, repo_root) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            for gd in &mut entry.gem_paths {
+                let resolved = gd.path.resolve(project_dir, repo_root);
+                if let Some(st) = stat_fingerprint(&resolved) {
+                    gd.origin_path = resolved.to_string_lossy().into_owned();
+                    gd.stat = st;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            for f in &mut entry.spec_and_ext_files {
+                if !refresh_relocatable_tracked_file(f, project_dir, repo_root) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            for (_, expected) in &mut entry.zoneinfo_files {
+                if let Some(tracked) = expected
+                    && !refresh_relocatable_tracked_file(tracked, project_dir, repo_root)
+                {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            write_checked_cache(dirs, key, &entry);
         }
     }
     true
@@ -3646,21 +3807,39 @@ fn write_boot_check_cache(
     key: &str,
     project_dir: &Utf8Path,
     repo_root: &Utf8Path,
+    collector: Option<&Utf8Path>,
     deps: &RailsBootDeps,
 ) {
     if deps.has_path_gem {
         return;
     }
+    let written_at_sec = current_unix_secs();
     let Some((dir_snapshots, mut file_paths)) = walk_boot_check_trees(project_dir) else {
         return;
     };
+    let collector_canon = collector.and_then(|c| std::fs::canonicalize(c.as_std_path()).ok());
     for p in &deps.loaded_files {
-        file_paths.insert(PathBuf::from(p));
+        let pb = PathBuf::from(p);
+        if let Some(cc) = collector_canon.as_deref()
+            && (pb.as_path() == cc || std::fs::canonicalize(&pb).ok().as_deref() == Some(cc))
+        {
+            continue;
+        }
+        file_paths.insert(pb);
     }
     let mut tracked_files = Vec::with_capacity(file_paths.len());
     for p in &file_paths {
-        let reject_symlinks = is_inside_project_or_repo(p, project_dir, repo_root);
-        let Some(entry) = collect_tracked_file(p, reject_symlinks) else {
+        let Some(rpath) = RelocatablePath::from_path(p, project_dir, repo_root) else {
+            return;
+        };
+        let reject_symlinks = rpath.is_in_repo();
+        let Some(entry) = collect_relocatable_tracked_file_at(
+            p,
+            project_dir,
+            repo_root,
+            reject_symlinks,
+            written_at_sec,
+        ) else {
             return;
         };
         tracked_files.push(entry);
@@ -3668,10 +3847,27 @@ fn write_boot_check_cache(
 
     let mut gem_paths = Vec::with_capacity(deps.gem_paths.len());
     for p in &deps.gem_paths {
-        let Some(st) = stat_fingerprint(Path::new(p)) else {
+        let path = Path::new(p);
+        let Some(rpath) = RelocatablePath::from_path(path, project_dir, repo_root) else {
             return;
         };
-        gem_paths.push((p.clone(), st));
+        let Some(st) = stat_fingerprint(path) else {
+            return;
+        };
+        let dir_digest = if rpath.is_in_repo() {
+            let Some(d) = hash_dir_immediate_entries(path) else {
+                return;
+            };
+            Some(d)
+        } else {
+            None
+        };
+        gem_paths.push(RelocatableGemDir {
+            path: rpath,
+            origin_path: p.clone(),
+            stat: st,
+            dir_digest,
+        });
     }
 
     let mut spec_and_ext_set = BTreeSet::new();
@@ -3680,7 +3876,13 @@ fn write_boot_check_cache(
     }
     let mut spec_and_ext_files = Vec::with_capacity(spec_and_ext_set.len());
     for p in &spec_and_ext_set {
-        let Some(entry) = collect_tracked_file(Path::new(p), false) else {
+        let Some(entry) = collect_relocatable_tracked_file_at(
+            Path::new(p),
+            project_dir,
+            repo_root,
+            false,
+            written_at_sec,
+        ) else {
             return;
         };
         spec_and_ext_files.push(entry);
@@ -3688,22 +3890,32 @@ fn write_boot_check_cache(
 
     let mut zoneinfo_files = Vec::with_capacity(deps.zoneinfo_files.len());
     for p in &deps.zoneinfo_files {
-        match std::fs::metadata(p) {
+        let path = Path::new(p);
+        let Some(rpath) = RelocatablePath::from_path(path, project_dir, repo_root) else {
+            return;
+        };
+        match std::fs::metadata(path) {
             Ok(_) => {
-                let Some(tracked) = collect_tracked_file(Path::new(p), false) else {
+                let Some(tracked) = collect_relocatable_tracked_file_at(
+                    path,
+                    project_dir,
+                    repo_root,
+                    false,
+                    written_at_sec,
+                ) else {
                     return;
                 };
-                zoneinfo_files.push((p.clone(), Some(tracked)));
+                zoneinfo_files.push((rpath, Some(tracked)));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                zoneinfo_files.push((p.clone(), None));
+                zoneinfo_files.push((rpath, None));
             }
             Err(_) => return,
         }
     }
 
     let entry = RailsBootCheckCacheEntry {
-        written_at_sec: current_unix_secs(),
+        written_at_sec,
         dir_snapshots,
         tracked_files,
         gem_paths,
@@ -5612,7 +5824,7 @@ end
             zoneinfo_files: vec![tz_file.to_string()],
         };
 
-        write_boot_check_cache(&dirs, "bc1", &proj, &base, &deps);
+        write_boot_check_cache(&dirs, "bc1", &proj, &base, None, &deps);
         assert!(read_boot_check_cache(&dirs, "bc1", &proj, &base));
 
         // Runtime SQLite test database files under db/ do not invalidate cache.
@@ -5624,7 +5836,7 @@ end
         std::fs::write(&user_rb, "class User; end #2\n").unwrap();
         assert!(!read_boot_check_cache(&dirs, "bc1", &proj, &base));
         std::fs::write(&user_rb, "class User; end #1\n").unwrap();
-        write_boot_check_cache(&dirs, "bc1", &proj, &base, &deps);
+        write_boot_check_cache(&dirs, "bc1", &proj, &base, None, &deps);
         assert!(read_boot_check_cache(&dirs, "bc1", &proj, &base));
 
         // Adding a new file under app/models invalidates via dir_snapshots.
@@ -5644,21 +5856,21 @@ end
         std::fs::write(&extra_loaded, "EXTRA = 2\n").unwrap();
         assert!(!read_boot_check_cache(&dirs, "bc1", &proj, &base));
         std::fs::write(&extra_loaded, "EXTRA = 1\n").unwrap();
-        write_boot_check_cache(&dirs, "bc1", &proj, &base, &deps);
+        write_boot_check_cache(&dirs, "bc1", &proj, &base, None, &deps);
         assert!(read_boot_check_cache(&dirs, "bc1", &proj, &base));
 
         // Editing ext_file invalidates.
         std::fs::write(&ext_file, b"so v2").unwrap();
         assert!(!read_boot_check_cache(&dirs, "bc1", &proj, &base));
         std::fs::write(&ext_file, b"so v1").unwrap();
-        write_boot_check_cache(&dirs, "bc1", &proj, &base, &deps);
+        write_boot_check_cache(&dirs, "bc1", &proj, &base, None, &deps);
         assert!(read_boot_check_cache(&dirs, "bc1", &proj, &base));
 
         // Changing zoneinfo invalidates.
         std::fs::write(&tz_file, "2026b\n").unwrap();
         assert!(!read_boot_check_cache(&dirs, "bc1", &proj, &base));
         std::fs::write(&tz_file, "2026a\n").unwrap();
-        write_boot_check_cache(&dirs, "bc1", &proj, &base, &deps);
+        write_boot_check_cache(&dirs, "bc1", &proj, &base, None, &deps);
         assert!(read_boot_check_cache(&dirs, "bc1", &proj, &base));
 
         // Tampering with cache file fails closed (CheckedCacheEnvelope SHA-256).
@@ -5674,7 +5886,7 @@ end
             has_path_gem: true,
             ..deps
         };
-        write_boot_check_cache(&dirs, "bc-path", &proj, &base, &path_deps);
+        write_boot_check_cache(&dirs, "bc-path", &proj, &base, None, &path_deps);
         assert!(!read_boot_check_cache(&dirs, "bc-path", &proj, &base));
     }
 
@@ -5740,6 +5952,240 @@ end
         assert!(
             !a3.try_cached_boot_check(&env),
             "tampered cache file must fail closed"
+        );
+    }
+
+    #[test]
+    fn rails_boot_check_cache_is_relocatable_across_fresh_clones_and_invalidates_fail_closed() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let cache_dir = base.join("xdg-cache");
+        let collector_dir = base.join("collector");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&collector_dir).unwrap();
+        std::fs::write(collector_dir.join("vci_probe.rb"), "# probe\n").unwrap();
+        std::fs::write(collector_dir.join("vci_collector.rb"), "# collector\n").unwrap();
+        let ext_tz = base.join("zoneinfo/+VERSION");
+        std::fs::create_dir_all(ext_tz.parent().unwrap()).unwrap();
+        std::fs::write(&ext_tz, "2026a\n").unwrap();
+
+        let make_clone = |name: &str| -> (Utf8PathBuf, Utf8PathBuf, RailsBootDeps) {
+            let repo = base.join(name);
+            let proj = repo.join("demo/rspec-app");
+            std::fs::create_dir_all(proj.join("app/models")).unwrap();
+            std::fs::create_dir_all(proj.join("config/initializers")).unwrap();
+            std::fs::create_dir_all(proj.join("spec")).unwrap();
+            std::fs::create_dir_all(proj.join("db")).unwrap();
+            let gem_dir = proj.join("vendor/bundle/ruby/3.4.0/gems/rack-3.2.7");
+            let spec_file = proj.join("vendor/bundle/ruby/3.4.0/specifications/rack-3.2.7.gemspec");
+            let ext_file = proj.join(
+                "vendor/bundle/ruby/3.4.0/extensions/x86_64-linux/3.4.0/json-3.0.2/parser.so",
+            );
+            std::fs::create_dir_all(&gem_dir).unwrap();
+            std::fs::create_dir_all(spec_file.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(ext_file.parent().unwrap()).unwrap();
+
+            std::fs::write(
+                proj.join("Gemfile"),
+                "source \"https://rubygems.org\"\ngem \"railties\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                proj.join("Gemfile.lock"),
+                "GEM\n  specs:\n    railties (8.1.3)\n",
+            )
+            .unwrap();
+            std::fs::write(proj.join("config/application.rb"), "# app\n").unwrap();
+            std::fs::write(
+                proj.join("config/database.yml"),
+                "test:\n  adapter: sqlite3\n",
+            )
+            .unwrap();
+            std::fs::write(proj.join("spec/rails_helper.rb"), "require 'spec_helper'\n").unwrap();
+            std::fs::write(proj.join("spec/spec_helper.rb"), "# spec helper\n").unwrap();
+            std::fs::write(proj.join("app/models/user.rb"), "class User; end\n").unwrap();
+            std::fs::write(proj.join("db/schema.rb"), "# schema\n").unwrap();
+            std::fs::write(gem_dir.join("README.md"), "rack\n").unwrap();
+            std::fs::write(
+                &spec_file,
+                "Gem::Specification.new { |s| s.name = 'rack' }\n",
+            )
+            .unwrap();
+            std::fs::write(&ext_file, b"so-v1").unwrap();
+
+            let deps = RailsBootDeps {
+                has_path_gem: false,
+                loaded_files: vec![proj.join("app/models/user.rb").to_string()],
+                gem_paths: vec![gem_dir.to_string()],
+                spec_files: vec![spec_file.to_string()],
+                ext_files: vec![ext_file.to_string()],
+                zoneinfo_files: vec![ext_tz.to_string()],
+            };
+            (repo, proj, deps)
+        };
+
+        let (repo_a, proj_a, deps_a) = make_clone("clone-a");
+        let (repo_b, proj_b, _deps_b) = make_clone("clone-b-different-path");
+        let native_bin = std::env::current_exe().unwrap();
+
+        let make_adapter = |proj: &Utf8Path| -> (RailsAdapter, Probe) {
+            let mut a = RailsAdapter::new(proj);
+            a.ruby = native_bin.clone().into_os_string();
+            a.collector = Some(collector_dir.clone());
+            let light = parse_probe(
+                &format!(
+                    r#"{{"ruby":"3.4.9p82","engine":"ruby 3.4.9","rails":"8.1.3","bundler":"4.0.9","runner":"rspec-core 3.13.6","libs":"yaml=0.2.5;tz=tzinfo-data;encoding=UTF-8/UTF-8;collector=0.5.0","db":"sqlite3","gems":[{{"name":"railties","version":"8.1.3"}}],"gemfile":"{}","taints":[],"natives":[]}}"#,
+                    proj.join("Gemfile")
+                ),
+                &proj.join("Gemfile"),
+                true,
+            )
+            .unwrap();
+            (a, light)
+        };
+
+        let (a_a, light_a) = make_adapter(&proj_a);
+        let (a_b, light_b) = make_adapter(&proj_b);
+        let env_a: ChildEnv = Some(vec![
+            ("HOME".into(), base.as_str().into()),
+            ("XDG_CACHE_HOME".into(), cache_dir.as_str().into()),
+        ]);
+        let env_b: ChildEnv = Some(vec![
+            ("HOME".into(), base.as_str().into()),
+            (
+                "XDG_CACHE_HOME".into(),
+                base.join("other-xdg").as_str().into(),
+            ),
+        ]);
+
+        let key_a = a_a.boot_check_cache_key(&env_a, &light_a).expect("key A");
+        let key_b = a_b.boot_check_cache_key(&env_b, &light_b).expect("key B");
+        assert_eq!(
+            key_a, key_b,
+            "boot_check_cache_key must match across clones and XDG paths"
+        );
+
+        let dirs = vec![cache_dir.clone()];
+        write_boot_check_cache(&dirs, &key_a, &proj_a, &repo_a, None, &deps_a);
+        assert!(
+            read_boot_check_cache(&dirs, &key_b, &proj_b, &repo_b),
+            "fresh clone B with warm XDG must hit boot_check_cache written by clone A"
+        );
+
+        // Editing an app file in clone B invalidates (even same length).
+        std::fs::write(proj_b.join("app/models/user.rb"), "class UseR; end\n").unwrap();
+        assert!(!read_boot_check_cache(&dirs, &key_b, &proj_b, &repo_b));
+        std::fs::write(proj_b.join("app/models/user.rb"), "class User; end\n").unwrap();
+        assert!(read_boot_check_cache(&dirs, &key_b, &proj_b, &repo_b));
+
+        // Adding a file inside a vendor/bundle gem directory invalidates.
+        let stray = proj_b.join("vendor/bundle/ruby/3.4.0/gems/rack-3.2.7/extra.rb");
+        std::fs::write(&stray, "# stray\n").unwrap();
+        assert!(!read_boot_check_cache(&dirs, &key_b, &proj_b, &repo_b));
+        std::fs::remove_file(&stray).unwrap();
+        assert!(read_boot_check_cache(&dirs, &key_b, &proj_b, &repo_b));
+
+        // Editing a vendor/bundle gemspec or .so extension invalidates.
+        let ext_b = proj_b
+            .join("vendor/bundle/ruby/3.4.0/extensions/x86_64-linux/3.4.0/json-3.0.2/parser.so");
+        std::fs::write(&ext_b, b"so-v2").unwrap();
+        assert!(!read_boot_check_cache(&dirs, &key_b, &proj_b, &repo_b));
+        std::fs::write(&ext_b, b"so-v1").unwrap();
+        assert!(read_boot_check_cache(&dirs, &key_b, &proj_b, &repo_b));
+
+        // Changing Gemfile.lock in clone B rotates boot_check_cache_key -> miss.
+        std::fs::write(
+            proj_b.join("Gemfile.lock"),
+            "GEM\n  specs:\n    railties (8.1.4)\n",
+        )
+        .unwrap();
+        let key_b_lock = a_b
+            .boot_check_cache_key(&env_b, &light_b)
+            .expect("key B lock");
+        assert_ne!(key_b_lock, key_a);
+        assert!(!read_boot_check_cache(&dirs, &key_b_lock, &proj_b, &repo_b));
+    }
+
+    #[test]
+    fn rails_boot_check_cache_skips_live_boot_across_fresh_clone_demo() {
+        fn copy_dir_recursive(src: &Path, dst: &Path) {
+            std::fs::create_dir_all(dst).unwrap();
+            for entry in std::fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                if name == "tmp" || name == "log" || name == "storage" {
+                    continue;
+                }
+                let sp = entry.path();
+                let dp = dst.join(&name);
+                let ft = entry.file_type().unwrap();
+                if ft.is_dir() {
+                    copy_dir_recursive(&sp, &dp);
+                } else if ft.is_file() {
+                    std::fs::copy(&sp, &dp).unwrap();
+                }
+            }
+        }
+
+        let repo_root = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let src_proj = repo_root.join("demo/rspec-app");
+        if !src_proj.join("Gemfile.lock").is_file() || !src_proj.join("vendor/bundle").is_dir() {
+            return;
+        }
+        let xdg = tempfile::tempdir().unwrap();
+        let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.to_str(),
+                    Some(
+                        "XDG_CACHE_HOME"
+                            | "VCI_PROBE_CACHE"
+                            | "VCI_RAILS_PROBE_CACHE"
+                            | "VCI_RAILS_BOOT_CHECK_CACHE"
+                    )
+                )
+            })
+            .collect();
+        vars.push(("XDG_CACHE_HOME".into(), xdg.path().as_os_str().to_owned()));
+        let env: ChildEnv = Some(vars);
+
+        let a1 = RailsAdapter::new(&src_proj);
+        if a1.tool_versions_with_env(&env).is_err() {
+            return;
+        }
+        a1.finish_boot_check(&env, Some(0), &[])
+            .expect("cold finish_boot_check succeeds");
+        assert!(a1.probe.get().is_some(), "cold run booted Rails live");
+
+        // Fresh clone directory at a completely different path with new inodes/mtimes.
+        let clone_tmp = tempfile::tempdir().unwrap();
+        let clone_root =
+            Utf8PathBuf::from_path_buf(clone_tmp.path().canonicalize().unwrap()).unwrap();
+        let clone_proj = clone_root.join("demo/rspec-app");
+        copy_dir_recursive(src_proj.as_std_path(), clone_proj.as_std_path());
+        std::fs::create_dir_all(clone_proj.join("tmp")).unwrap();
+        std::fs::create_dir_all(clone_proj.join("log")).unwrap();
+        std::fs::create_dir_all(clone_proj.join("storage")).unwrap();
+        // Mark clone_root as a git root so repo_root() resolves to clone_root.
+        std::fs::create_dir_all(clone_root.join(".git")).unwrap();
+
+        let a_clone = RailsAdapter::new(&clone_proj);
+        let l1 = a1.light_probe(&env).unwrap();
+        let l2 = a_clone.light_probe(&env).unwrap();
+        let k1 = a1.boot_check_cache_key(&env, &l1);
+        let k2 = a_clone.boot_check_cache_key(&env, &l2);
+        assert_eq!(k1, k2, "boot_check_cache_key must match across fresh clone");
+        a_clone
+            .finish_boot_check(&env, Some(0), &[])
+            .expect("fresh clone finish_boot_check hits warm XDG cache");
+        assert!(
+            a_clone.probe.get().is_none(),
+            "fresh clone with warm XDG must skip live ruby probe boot=True"
         );
     }
 }
