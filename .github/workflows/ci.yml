@@ -281,29 +281,24 @@ jobs:
   # git-meta runs against the git a stock Ubuntu 24.04 ships (2.43): GitHub's
   # runner images carry a newer git, and 2.0.0's presence check of values not
   # yet downloaded died only on the older one (fixed in 2.0.1). Self-hosted
-  # runners (vex's) run the stock one. The job runs as root in its container,
-  # where initdb refuses to run, so PostgreSQL is a service container, reached
-  # by its name (the server has no TLS: sslmode=disable, which vci would
-  # otherwise refuse for a host that is not this machine). The tests that
-  # need a non-root user (unwritable files) skip as root; store-pg-initdb
-  # covers the throwaway cluster.
+  # runners (vex's) run the stock one.
+  #
+  # The suite runs across four parallel jobs so none sits alone on the
+  # workflow critical path:
+  # - store-stock-git: vci-git unit tests, doctests, and every integration
+  #   test except store_lazy and store_drop_cost (stock Ubuntu 24.04 git 2.43).
+  # - store-stock-git-lazy: vci-git's store_lazy (28 tests) and
+  #   store_drop_cost (1 test) on stock Ubuntu 24.04 git 2.43, running
+  #   many_values_are_fetched_in_parallel, store_drop_cost, and the remaining
+  #   27 store_lazy tests side by side from t=0 (1 + 1 + 2 = 4 threads).
+  # - store-sqlite-postgres: vci-store, vci-store-sqlite and
+  #   vci-store-postgres (no git usage; native runner image as non-root with
+  #   PostgreSQL 16 started beside the compile).
+  # - store-stock-git-libsql: vci-store-libsql on the native runner image.
   store-stock-git:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container: ubuntu:24.04
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: vci
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-    env:
-      VCI_TEST_POSTGRES_URL: postgres://postgres:vci@postgres:5432/postgres?sslmode=disable
-      VCI_TEST_POSTGRES: require
     steps:
       # HOME in this container is /github/home. Leave CARGO_HOME and
       # RUSTUP_HOME unset: rust-cache hashes those variables, and setting
@@ -351,18 +346,162 @@ jobs:
             /github/home/.cargo/git
           key: store-stock-git-rustup-${{ runner.os }}-stable-v1
       - uses: actions/checkout@v4
+      # Omit cache-workspace-crates: actions/checkout refreshes source mtimes so
+      # Cargo always recompiles vci-core/vci-store/vci-git (~16 s), while caching
+      # 17 debug test binaries bloated the archive to ~976 MB (~26 s restore).
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          key: vci-git-v2
+          cache-on-failure: true
+      - name: Git store tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global user.email ci@vci.invalid
+          git config --global user.name vci
+          # Run every vci-git unit test, doctest, and integration test except
+          # store_lazy and store_drop_cost (which run in store-stock-git-lazy
+          # beside this job). Discover tests/*.rs dynamically so new test files
+          # are picked up automatically.
+          test_args=(--lib)
+          for f in crates/vci-git/tests/*.rs; do
+            name=$(basename "$f" .rs)
+            case "$name" in
+              store_lazy|store_drop_cost) continue ;;
+            esac
+            test_args+=(--test "$name")
+          done
+          scripts/ci-cargo-test.sh --locked -p vci-git "${test_args[@]}"
+          cargo test --locked --doc -p vci-git
+
+  # The heaviest git-meta integration suites (store_lazy and store_drop_cost)
+  # on stock Ubuntu 24.04 git 2.43, in their own job beside store-stock-git.
+  # libtest runs tests in alphabetical order, which delayed
+  # many_values_are_fetched_in_parallel (#22 of 28) until ~32 s into
+  # store_lazy and stretched it to ~78-133 s; running that test in its own
+  # process (1 thread, also isolating its VCI_FETCH_JOBS mutation),
+  # store_drop_cost (1 thread), and the other 27 store_lazy tests (2 threads)
+  # concurrently from t=0 saturates all 4 vCPUs without oversubscription.
+  store-stock-git-lazy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: ubuntu:24.04
+    steps:
+      - name: Stock git and packages
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash git ca-certificates curl build-essential pkg-config libssl-dev zstd
+          git --version
+          zstd --version
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
+        with:
+          path: |
+            /github/home/.rustup
+            /github/home/.cargo/bin
+            /github/home/.cargo/registry
+            /github/home/.cargo/git
+          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
+      - name: A Rust toolchain
+        run: |
+          if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo --version
+          rustc --version
+      - uses: actions/cache/save@v4
+        if: steps.rustup-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            /github/home/.rustup
+            /github/home/.cargo/bin
+            /github/home/.cargo/registry
+            /github/home/.cargo/git
+          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          key: vci-git-lazy-v1
+          cache-on-failure: true
+          cache-workspace-crates: true
+      - name: Lazy git store tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global user.email ci@vci.invalid
+          git config --global user.name vci
+          json=$(mktemp)
+          trap 'rm -f "$json"' EXIT
+          cargo test --locked --no-run --message-format=json -p vci-git --test store_lazy --test store_drop_cost >"$json"
+          bins=$(grep '"reason":"compiler-artifact"' "$json" \
+            | grep '"overflow_checks":true,"test":true' \
+            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++')
+          lazy_bin=$(printf '%s\n' "$bins" | grep '/store_lazy-')
+          drop_bin=$(printf '%s\n' "$bins" | grep '/store_drop_cost-')
+          test -x "$lazy_bin"
+          test -x "$drop_bin"
+          "$lazy_bin" --exact many_values_are_fetched_in_parallel &
+          p_many=$!
+          "$drop_bin" &
+          p_drop=$!
+          "$lazy_bin" --skip many_values_are_fetched_in_parallel --test-threads=2 &
+          p_rest=$!
+          fail=0
+          wait "$p_many" || fail=1
+          wait "$p_drop" || fail=1
+          wait "$p_rest" || fail=1
+          exit "$fail"
+
+  # The store contract, SQLite and PostgreSQL crates' tests and conformance
+  # suites. None of these invoke git, so the job uses the native runner image
+  # (non-root, which also exercises SQLite's unwritable-file tests instead of
+  # skipping them as root) and starts PostgreSQL 16 in the background beside
+  # the Rust cache restore and compile, reached on localhost without TLS.
+  store-sqlite-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres
+      VCI_TEST_POSTGRES: require
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL 16
+        run: |
+          scripts/ci-bg.sh start store-pg -- bash -euo pipefail -c '
+            docker rm -f vci-store-postgres >/dev/null 2>&1 || true
+            docker pull postgres:16 >/dev/null
+            docker run -d --name vci-store-postgres \
+              -e POSTGRES_PASSWORD=vci \
+              -p 5432:5432 \
+              postgres:16 \
+              -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=300 >/dev/null
+            for _ in $(seq 60); do
+              if docker exec vci-store-postgres pg_isready -h 127.0.0.1 -p 5432 -U postgres >/dev/null 2>&1; then
+                echo "postgres:16 ready on localhost:5432"
+                exit 0
+              fi
+              sleep 1
+            done
+            echo "postgres:16 did not become ready" >&2
+            docker logs vci-store-postgres >&2 || true
+            exit 1
+          '
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
           cache-on-failure: true
           cache-workspace-crates: true
-      - name: Store tests
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git config --global user.email ci@vci.invalid
-          git config --global user.name vci
-          # cargo test runs one integration-test binary after another; the
-          # git crate alone has a dozen files whose walls add up.
-          scripts/ci-cargo-test.sh --locked -p vci-store --features vci-store/conformance -p vci-git -p vci-store-sqlite -p vci-store-postgres
+      - name: Compile store tests
+        run: cargo test --locked --no-run -p vci-store --features vci-store/conformance -p vci-store-sqlite -p vci-store-postgres
+      - name: Wait for PostgreSQL 16
+        run: scripts/ci-bg.sh wait store-pg
+      - name: Store tests (vci-store, SQLite, PostgreSQL)
+        run: scripts/ci-cargo-test.sh --locked -p vci-store --features vci-store/conformance -p vci-store-sqlite -p vci-store-postgres
 
   # The libSQL crate's tests, on their own job so they do not sit on the
   # critical path next to the git, SQLite and PostgreSQL tests. These tests
