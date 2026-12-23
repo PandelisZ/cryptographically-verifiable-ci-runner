@@ -283,10 +283,13 @@ jobs:
   # yet downloaded died only on the older one (fixed in 2.0.1). Self-hosted
   # runners (vex's) run the stock one.
   #
-  # The suite runs across five parallel jobs so none sits alone on the
+  # The suite runs across six parallel jobs so none sits alone on the
   # workflow critical path:
   # - store-stock-git: vci-git unit tests, doctests, and every integration
-  #   test except the rewrite and lazy suites (stock Ubuntu 24.04 git 2.43).
+  #   test except conformance, the rewrite suite, and the lazy suite (stock
+  #   Ubuntu 24.04 git 2.43).
+  # - store-stock-git-conformance: vci-git's conformance suite (44 tests) on
+  #   stock Ubuntu 24.04 git 2.43, running uncontended beside store-stock-git.
   # - store-stock-git-rewrite: vci-git's history-rewrite, ref-damage, and
   #   robustness suites (store_rewrite_killed, store_rewrite_stale_cache,
   #   store_ref_damage, store_history_rewrite, store_robustness) on stock
@@ -319,7 +322,9 @@ jobs:
       - name: Stock git and packages
         run: |
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash git ca-certificates curl build-essential pkg-config libssl-dev zstd
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            -o Dpkg::Options::="--force-unsafe-io" \
+            git ca-certificates curl gcc libc6-dev zstd
           git --version
           zstd --version
       - uses: actions/cache/restore@v4
@@ -367,20 +372,79 @@ jobs:
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           # Run every vci-git unit test, doctest, and integration test except
-          # the rewrite suite (store-stock-git-rewrite) and store_lazy /
-          # store_drop_cost (store-stock-git-lazy) running beside this job.
+          # conformance (store-stock-git-conformance), the rewrite suite
+          # (store-stock-git-rewrite), and store_lazy / store_drop_cost
+          # (store-stock-git-lazy) running beside this job.
           # Discover tests/*.rs dynamically so new test files are picked up
           # automatically.
           test_args=(--lib)
           for f in crates/vci-git/tests/*.rs; do
             name=$(basename "$f" .rs)
             case "$name" in
-              store_lazy|store_drop_cost|store_rewrite_killed|store_rewrite_stale_cache|store_ref_damage|store_history_rewrite|store_robustness) continue ;;
+              conformance|store_lazy|store_drop_cost|store_rewrite_killed|store_rewrite_stale_cache|store_ref_damage|store_history_rewrite|store_robustness) continue ;;
             esac
             test_args+=(--test "$name")
           done
           scripts/ci-cargo-test.sh --locked -p vci-git "${test_args[@]}"
           cargo test --locked --doc -p vci-git
+
+  # The vci-git conformance suite (44 tests) on stock Ubuntu 24.04 git 2.43,
+  # split out of store-stock-git so it runs uncontended across all 4 vCPUs
+  # while sharing store-stock-git's third-party dependency cache.
+  store-stock-git-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: ubuntu:24.04
+    steps:
+      - name: Stock git and packages
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            -o Dpkg::Options::="--force-unsafe-io" \
+            git ca-certificates curl gcc libc6-dev zstd
+          git --version
+          zstd --version
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
+        with:
+          path: |
+            /github/home/.rustup
+            /github/home/.cargo/bin
+            /github/home/.cargo/registry
+            /github/home/.cargo/git
+          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
+      - name: A Rust toolchain
+        run: |
+          if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo --version
+          rustc --version
+      - uses: actions/cache/save@v4
+        if: steps.rustup-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            /github/home/.rustup
+            /github/home/.cargo/bin
+            /github/home/.cargo/registry
+            /github/home/.cargo/git
+          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: vci-git-v2-store-stock-git
+          cache-on-failure: true
+      - name: Git store conformance tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global user.email ci@vci.invalid
+          git config --global user.name vci
+          cargo test --locked -p vci-git --test conformance
 
   # The history-rewrite and ref-damage suites of vci-git on stock Ubuntu 24.04
   # git 2.43, in their own job beside store-stock-git. Both
@@ -396,7 +460,9 @@ jobs:
       - name: Stock git and packages
         run: |
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash git ca-certificates curl build-essential pkg-config libssl-dev zstd
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            -o Dpkg::Options::="--force-unsafe-io" \
+            git ca-certificates curl gcc libc6-dev zstd
           git --version
           zstd --version
       - uses: actions/cache/restore@v4
@@ -506,7 +572,9 @@ jobs:
       - name: Stock git and packages
         run: |
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash git ca-certificates curl build-essential pkg-config libssl-dev zstd
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            -o Dpkg::Options::="--force-unsafe-io" \
+            git ca-certificates curl gcc libc6-dev zstd
           git --version
           zstd --version
       - uses: actions/cache/restore@v4
@@ -540,9 +608,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
-          key: vci-git-lazy-v1
+          shared-key: vci-git-v2-store-stock-git
           cache-on-failure: true
-          cache-workspace-crates: true
       - name: Lazy git store tests
         shell: bash
         run: |
@@ -935,22 +1002,22 @@ jobs:
   # secrets kept out of every test's environment, fail open, run, plan,
   # explain, prune, fetch, push and ci on SQLite, PostgreSQL and libSQL
   # (local, remote and replica), and [store] token_command, against a copy of
-  # fixtures/go-abcd. PostgreSQL and the libSQL server are reached on
-  # localhost, where vci does not require TLS. GitHub service containers
-  # start before any step; pulling those images beside the compile keeps
-  # the same servers without putting the pull on the critical path.
-  # Without go the tests would skip, so the module is downloaded first.
+  # fixtures/go-abcd. PostgreSQL is reached on localhost (started beside the
+  # compile so the Docker pull stays off the critical path), and native sqld
+  # 0.24.32 is installed in ~1 s so each libSQL test thread starts its own
+  # server without sharing a write lock.
+  # Without go the tests would skip, so setup-go selects the runner image's
+  # preinstalled Go (>=1.25.0) and pre-warms GOCACHE beside the compile.
   store-cli:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres
       VCI_TEST_POSTGRES: require
-      VCI_TEST_LIBSQL_URL: http://localhost:8080
       VCI_TEST_LIBSQL: require
     steps:
       - uses: actions/checkout@v4
-      - name: Start PostgreSQL and the libSQL server
+      - name: Start PostgreSQL and install sqld 0.24.32
         run: scripts/ci-bg.sh start store-cli-services -- scripts/ci-store-cli-services.sh
       - uses: dtolnay/rust-toolchain@stable
       # Omit cache-workspace-crates: actions/checkout refreshes source mtimes
@@ -961,65 +1028,38 @@ jobs:
           key: store-cli-v2
           cache-on-failure: true
       - name: Start compiling the store CLI tests
-        run: scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_select --test store_backends
-      # setup-go restores the module cache and the Go build cache main
-      # already saved. A new cache key missed both, and the store tests
-      # then spent about a minute compiling the fixture under load.
+        run: scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_backends
+      # Use the runner's preinstalled Go (>=1.25.0) instead of downloading
+      # exact 1.25.0 from fixtures/go-abcd/go.mod (~18-24 s toolcache copy).
       - uses: actions/setup-go@v5
         with:
-          go-version-file: fixtures/go-abcd/go.mod
+          go-version: "^1.25.0"
           cache-dependency-path: fixtures/go-abcd/go.sum
+      - name: The fixture's Go modules
+        run: cd fixtures/go-abcd && go mod download && go test -run='^$' ./...
       - name: Wait for the store CLI test compile
         run: scripts/ci-bg.sh wait store-cli-compile
-      - name: Wait for PostgreSQL and the libSQL server
+      - name: Wait for PostgreSQL and sqld 0.24.32
         run: scripts/ci-bg.sh wait store-cli-services
-      - name: The fixture's Go modules
-        run: cd fixtures/go-abcd && go mod download
-      - name: Store selection and the stores end to end
-        run: |
-          set -euo pipefail
-          for i in $(seq 30); do curl -sf "$VCI_TEST_LIBSQL_URL/health" >/dev/null && break; sleep 1; done
-          # Run store_select (unfiltered) beside the non-libsql half of
-          # store_backends; store-cli-libsql runs the complementary libsql
-          # filter in parallel so every test lands in exactly one job.
-          json=$(mktemp)
-          trap 'rm -f "$json"' EXIT
-          cargo test --locked --no-run --message-format=json -p vci-cli --test store_select --test store_backends >"$json"
-          bins=$(grep '"reason":"compiler-artifact"' "$json" \
-            | grep '"overflow_checks":true,"test":true' \
-            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++')
-          select_bin=$(printf '%s\n' "$bins" | grep '/store_select-')
-          backends_bin=$(printf '%s\n' "$bins" | grep '/store_backends-')
-          target_dir=${CARGO_TARGET_DIR:-target}
-          CARGO_BIN_EXE_vci=$(cd "$target_dir/debug" && pwd)/vci
-          export CARGO_BIN_EXE_vci
-          test -x "$CARGO_BIN_EXE_vci"
-          test -x "$select_bin"
-          test -x "$backends_bin"
-          "$select_bin" &
-          p_select=$!
-          "$backends_bin" --skip libsql &
-          p_backends=$!
-          fail=0
-          wait "$p_select" || fail=1
-          wait "$p_backends" || fail=1
-          exit "$fail"
+      - name: Stores end to end (SQLite, PostgreSQL, git-meta)
+        # Run the non-libsql half of store_backends; store-cli-libsql runs
+        # the complementary libsql filter and store-cli-credential runs
+        # store_select in parallel so every test lands in exactly one job.
+        run: cargo test --locked -p vci-cli --test store_backends -- --skip libsql
 
   # The libSQL half of store_backends, on its own job beside store-cli so the
-  # 42 end-to-end store tests split across two runners (~23 + 19) using exact
-  # complementary filters (--skip libsql vs libsql).
+  # 42 end-to-end store tests split across two runners (23 + 19) using exact
+  # complementary filters (--skip libsql vs libsql). Uses native sqld 0.24.32
+  # (no PostgreSQL or Docker image pulls).
   store-cli-libsql:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres
-      VCI_TEST_POSTGRES: require
-      VCI_TEST_LIBSQL_URL: http://localhost:8080
       VCI_TEST_LIBSQL: require
     steps:
       - uses: actions/checkout@v4
-      - name: Start PostgreSQL and the libSQL server
-        run: scripts/ci-bg.sh start store-cli-services -- scripts/ci-store-cli-services.sh
+      - name: Start installing sqld 0.24.32
+        run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
@@ -1029,25 +1069,23 @@ jobs:
         run: scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_backends
       - uses: actions/setup-go@v5
         with:
-          go-version-file: fixtures/go-abcd/go.mod
+          go-version: "^1.25.0"
           cache-dependency-path: fixtures/go-abcd/go.sum
+      - name: The fixture's Go modules
+        run: cd fixtures/go-abcd && go mod download && go test -run='^$' ./...
       - name: Wait for the libSQL store CLI test compile
         run: scripts/ci-bg.sh wait store-cli-compile
-      - name: Wait for PostgreSQL and the libSQL server
-        run: scripts/ci-bg.sh wait store-cli-services
-      - name: The fixture's Go modules
-        run: cd fixtures/go-abcd && go mod download
+      - name: Wait for sqld 0.24.32
+        run: scripts/ci-bg.sh wait libsql-sqld
       - name: libSQL store end to end
-        run: |
-          for i in $(seq 30); do curl -sf "$VCI_TEST_LIBSQL_URL/health" >/dev/null && break; sleep 1; done
-          cargo test --locked -p vci-cli --test store_backends -- libsql
+        run: cargo test --locked -p vci-cli --test store_backends -- libsql
 
-  # The credential half of the command-line store tests, on its own job so
-  # the two halves of store-cli run side by side. These tests start a sqld
-  # that checks JWTs themselves; they do not use store-cli's PostgreSQL or
-  # unauthenticated libSQL services. The hanging token_command test proves
-  # the command is stopped after a short bound, beside the other credential
-  # tests.
+  # The credential and store-selection halves of the command-line store tests,
+  # on their own job beside store-cli. These tests start a sqld that checks
+  # JWTs themselves; they do not use store-cli's PostgreSQL service. Running
+  # store_select (8 tests) beside store_credential hides it inside
+  # a_token_command_that_fails_fails_open's ~28 s window while taking
+  # store_select off store-cli's critical path.
   store-cli-credential:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1056,24 +1094,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Share store-cli's third-party dependency cache (without workspace
+      # crates) so restore stays ~350 MB instead of ~609 MB.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
+          shared-key: store-cli-v2-store-cli
           cache-on-failure: true
-          cache-workspace-crates: true
-      - name: Start compiling the credential tests
-        run: scripts/ci-bg.sh start credential-compile -- cargo test --locked --no-run -p vci-store-libsql --test libsql -p vci-cli --test store_credential
-      # Same cache setup-go restores on main: modules and the Go build cache.
+      - name: Start compiling the credential and store-selection tests
+        run: scripts/ci-bg.sh start credential-compile -- cargo test --locked --no-run -p vci-store-libsql --test libsql -p vci-cli --test store_credential --test store_select
       - uses: actions/setup-go@v5
         with:
-          go-version-file: fixtures/go-abcd/go.mod
+          go-version: "^1.25.0"
           cache-dependency-path: fixtures/go-abcd/go.sum
       - name: sqld 0.24.32
         run: scripts/ci-install-sqld.sh
+      - name: The fixture's Go modules
+        run: cd fixtures/go-abcd && go mod download && go test -run='^$' ./...
       - name: Wait for the credential test compile
         run: scripts/ci-bg.sh wait credential-compile
-      - name: The fixture's Go modules
-        run: cd fixtures/go-abcd && go mod download
-      - name: libSQL tokens against a server that checks them
+      - name: Store selection and libSQL tokens against a server that checks them
         run: scripts/ci-credential-tests.sh
 
   # The temporary-PostgreSQL helper's own path: no server is given, so
