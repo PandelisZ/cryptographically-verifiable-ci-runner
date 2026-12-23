@@ -29,6 +29,7 @@ _C = _collector.install(_OUT) if _OUT else None
 if _C is not None:
     import pytest
 
+    _C.own_modules.update(_collector._PREWARM_OWN)
     _C.own_modules.update(n for n in set(sys.modules) - _BEFORE if isinstance(n, str))
 
     def _snap_path() -> None:

@@ -1613,22 +1613,64 @@ fn sanitize_key_part(s: &str) -> String {
         .collect()
 }
 
+/// Normalize an interpreter/virtualenv path for [`pycache_key_for_roots`]:
+/// paths inside `repo_roots` are keyed relative to the outermost repo root
+/// (`repo-rel:<rel>`) so fresh clones of the same repository share compiled
+/// stdlib and third-party bytecode while sibling virtualenvs in a monorepo
+/// (`projA/.venv` vs `projB/.venv`) remain disjoint.
+fn normalize_pycache_path(raw: &str, repo_roots: &[Utf8PathBuf]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return format!("rel:{raw}");
+    }
+    let pruned = prune_descendants(repo_roots.to_vec());
+    let mut best: Option<String> = None;
+    for root in &pruned {
+        if let Ok(rel) = p.strip_prefix(root.as_std_path()) {
+            let norm = rel
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            if best.as_ref().is_none_or(|prev| norm.len() < prev.len()) {
+                best = Some(norm);
+            }
+        }
+    }
+    if let Some(rel) = best {
+        format!("repo-rel:{rel}")
+    } else {
+        format!("abs:{raw}")
+    }
+}
+
 /// Collision-free cache directory key for one interpreter + virtualenv.
 ///
 /// Keying by implementation, Python version, cache tag, executable, base
 /// prefix, and virtualenv prefix guarantees that distinct interpreters never
 /// collide and distinct project virtualenvs in a monorepo never purge each
-/// other's bytecode.
-fn pycache_key(probe: &EnvProbe) -> String {
+/// other's bytecode, while normalizing repo-internal prefixes relative to the
+/// outermost repo root lets fresh clones share stdlib/plugin bytecode.
+fn pycache_key_for_roots(probe: &EnvProbe, repo_roots: &[Utf8PathBuf]) -> String {
+    let exe = normalize_pycache_path(&probe.executable, repo_roots);
+    let base_prefix = normalize_pycache_path(&probe.base_prefix, repo_roots);
+    let prefix = normalize_pycache_path(&probe.prefix, repo_roots);
+    let exec_prefix = normalize_pycache_path(&probe.exec_prefix, repo_roots);
     let mut h = Sha256::new();
     for field in [
         probe.versions.implementation.as_str(),
         probe.versions.python.as_str(),
         probe.cache_tag.as_str(),
-        probe.executable.as_str(),
-        probe.base_prefix.as_str(),
-        probe.prefix.as_str(),
-        probe.exec_prefix.as_str(),
+        exe.as_str(),
+        base_prefix.as_str(),
+        prefix.as_str(),
+        exec_prefix.as_str(),
     ] {
         h.update(field.as_bytes());
         h.update(b"\0");
@@ -1647,6 +1689,11 @@ fn pycache_key(probe: &EnvProbe) -> String {
     } else {
         format!("{tag}-{}", &digest[..16])
     }
+}
+
+#[cfg(test)]
+fn pycache_key(probe: &EnvProbe) -> String {
+    pycache_key_for_roots(probe, &[])
 }
 
 /// Mirror CPython's `importlib._bootstrap_external.cache_from_source` directory
@@ -1793,6 +1840,12 @@ struct PluginPycGuard {
 /// and any content-verified `vci_pytest` plugin package, warm). Any I/O error
 /// fails the candidate so the caller falls back cleanly rather than risking
 /// stale repo bytecode.
+///
+/// On Unix, in-repo virtualenv roots (`preserve_roots` nested under
+/// `purge_roots`) are symlinked to a clone-independent slot inside `candidate`
+/// (`__vci_venv_<hash>__`) so fresh `uv sync` clones reuse compiled
+/// `site-packages` bytecode without recompiling `pytest`/`pluggy`/`pygments`
+/// while CPython's per-file `(mtime, size)` `.pyc` validation stays intact.
 fn prepare_persistent_pycache(
     candidate: &Utf8Path,
     purge_roots: &[Utf8PathBuf],
@@ -1833,6 +1886,32 @@ fn prepare_persistent_pycache(
         })?;
         purge_except(sub.as_std_path(), &preserve_subpaths)?;
     }
+    #[cfg(unix)]
+    for venv_root in preserve_roots {
+        if !purge_roots.iter().any(|r| venv_root.starts_with(r)) {
+            continue;
+        }
+        let Some(venv_sub) = pycache_subpath(&pycache, venv_root) else {
+            continue;
+        };
+        let canon = venv_root
+            .canonicalize_utf8()
+            .unwrap_or_else(|_| venv_root.clone());
+        let norm = normalize_pycache_path(canon.as_str(), purge_roots);
+        let slot_hex = hex::encode(Sha256::digest(norm.as_bytes()));
+        let shared_slot = pycache.join(format!("__vci_venv_{}__", &slot_hex[..12]));
+        std::fs::create_dir_all(&shared_slot)?;
+        if std::fs::symlink_metadata(venv_sub.as_std_path()).is_err() {
+            if let Some(parent) = venv_sub.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            match std::os::unix::fs::symlink(shared_slot.as_std_path(), venv_sub.as_std_path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
     if write_plugin_stamp && let Some(guard) = plugin_guard {
         let stamp_path = pycache.join(&guard.stamp_name);
         let tmp_name = format!(".{}.tmp.{}", guard.stamp_name, std::process::id());
@@ -1867,7 +1946,6 @@ impl PytestAdapter {
         let Ok(probe) = self.probe(env) else {
             return PycacheDir::fresh_temp();
         };
-        let key = pycache_key(&probe);
 
         let git_repo = find_git_repo(&self.project_dir);
         let raw_git_repo = if self.raw_project_dir != self.project_dir {
@@ -1887,6 +1965,7 @@ impl PytestAdapter {
         }
         push_unique(&mut working_tree_roots, self.project_dir.clone());
         push_unique(&mut working_tree_roots, self.raw_project_dir.clone());
+        let key = pycache_key_for_roots(&probe, &working_tree_roots);
         let purge_roots = prune_descendants(working_tree_roots.clone());
 
         let mut preserve_roots = Vec::new();
@@ -2224,7 +2303,7 @@ impl PytestAdapter {
         let (uv_lock_depth, uv_lock_dir) = uv_lock?;
 
         let mut h = Sha256::new();
-        h.update(b"vci-pytest-probe-v2\0");
+        h.update(b"vci-pytest-probe-v3\0");
         h.update(std::env::consts::OS.as_bytes());
         h.update(b"\0");
         h.update(std::env::consts::ARCH.as_bytes());
@@ -2595,7 +2674,7 @@ fn direct_venv_run_disabled(env: &ChildEnv) -> bool {
     is_zero(env_var(env, PYTEST_DIRECT_RUN_ENV)) || is_zero(std::env::var_os(PYTEST_DIRECT_RUN_ENV))
 }
 
-fn should_use_pytest_batch(file_count: usize, jobs: usize, env: &ChildEnv) -> bool {
+fn should_use_pytest_batch(file_count: usize, _jobs: usize, env: &ChildEnv) -> bool {
     if !cfg!(unix) || file_count < 2 {
         return false;
     }
@@ -2603,7 +2682,7 @@ fn should_use_pytest_batch(file_count: usize, jobs: usize, env: &ChildEnv) -> bo
     match val.as_deref().and_then(OsStr::to_str) {
         Some("0") => false,
         Some("1") => true,
-        _ => file_count > jobs,
+        _ => true,
     }
 }
 
@@ -4656,17 +4735,35 @@ struct ResolvedPytestCacheEntry {
     ext_files: Vec<(String, StatFingerprint)>,
 }
 
+fn is_real_pycache_dir(dir: &Path, name: &OsStr) -> bool {
+    if name != OsStr::new("__pycache__") {
+        return false;
+    }
+    std::fs::symlink_metadata(dir.join(name))
+        .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 fn dir_dist_fingerprint(dir: &Path) -> Option<String> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut names: Vec<OsString> = Vec::new();
     for ent in entries {
         let ent = ent.ok()?;
-        names.push(ent.file_name());
+        let name = ent.file_name();
+        // Python bytecode caches created lazily by running python/pytest in
+        // another clone (e.g., `site-packages/__pycache__` for `py.py`) never
+        // change installed distributions, hooks, or interpreter probe outputs.
+        // Only skip a real non-symlink `__pycache__` directory; symlinks or
+        // regular files named `__pycache__` remain hashed fail-closed.
+        if is_real_pycache_dir(dir, &name) {
+            continue;
+        }
+        names.push(name);
     }
     names.sort();
 
     let mut h = Sha256::new();
-    h.update(b"dir-v2\0");
+    h.update(b"dir-v3\0");
     h.update((names.len() as u64).to_le_bytes());
     for name in names {
         let nb = os_bytes(&name);
@@ -5019,6 +5116,62 @@ fn read_pytest_probe_stat_cache(
     parse_probe(&entry.probe_line).ok()
 }
 
+/// Canonical content digest for a virtualenv's `pyvenv.cfg`.
+///
+/// Parses `key = value` lines (PEP 405 format), ignores only the cosmetic
+/// shell `prompt` key, and fails closed on non-UTF-8 bytes, malformed
+/// non-empty lines, duplicate keys, or (when `portable` is true) any
+/// non-`prompt` entry that embeds a clone-specific repository root path.
+/// Any change to `home`, `version_info`, `python-version`,
+/// `include-system-site-packages`, `uv`, `implementation`, `base-prefix`, etc.
+/// changes the digest.
+fn pyvenv_cfg_content_digest(
+    path: &Path,
+    portable: bool,
+    repo_roots: &[Utf8PathBuf],
+) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (k, v) = line.split_once('=')?;
+        let key = k.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        let val = v.trim().to_owned();
+        if key == "prompt" {
+            continue;
+        }
+        if portable
+            && (str_embeds_any_root(&key, repo_roots) || str_embeds_any_root(&val, repo_roots))
+        {
+            return None;
+        }
+        entries.push((key, val));
+    }
+    entries.sort();
+    if entries.windows(2).any(|w| w[0].0 == w[1].0) {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(b"pyvenv-cfg-v1\0");
+    h.update((entries.len() as u64).to_le_bytes());
+    for (k, v) in entries {
+        h.update((k.len() as u64).to_le_bytes());
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update((v.len() as u64).to_le_bytes());
+        h.update(v.as_bytes());
+        h.update(b"\0");
+    }
+    Some(hex::encode(h.finalize()))
+}
+
 fn read_pytest_probe_cache_with_entry(
     dirs: &[Utf8PathBuf],
     key: &str,
@@ -5033,8 +5186,7 @@ fn read_pytest_probe_cache_with_entry(
     let resolved_pyvenv_cfg = match &entry.pyvenv_cfg_path {
         Some(pp) => {
             let p = pp.resolve(venv_root)?;
-            let bytes = std::fs::read(&p).ok()?;
-            let got = hex::encode(Sha256::digest(&bytes));
+            let got = pyvenv_cfg_content_digest(&p, false, &[])?;
             if entry.pyvenv_cfg_sha256.as_deref() != Some(got.as_str()) {
                 return None;
             }
@@ -5216,14 +5368,8 @@ fn write_pytest_probe_cache(
         } else {
             PortablePath::Abs(deps.pyvenv_cfg.clone())
         };
-        let bytes = std::fs::read(&deps.pyvenv_cfg).ok()?;
-        if portable
-            && let Ok(text) = std::str::from_utf8(&bytes)
-            && str_embeds_any_root(text, repo_roots)
-        {
-            return None;
-        }
-        (Some(pp), Some(hex::encode(Sha256::digest(&bytes))))
+        let digest = pyvenv_cfg_content_digest(Path::new(&deps.pyvenv_cfg), portable, repo_roots)?;
+        (Some(pp), Some(digest))
     };
 
     let sys_executable = if portable {
@@ -5454,9 +5600,10 @@ impl Adapter for PytestAdapter {
     /// subtree was purged before workers start. When `.venv` is verified to
     /// match `pyproject.toml` and `uv.lock` (`--locked` + `--exact` parity),
     /// runs `.venv/bin/python .venv/bin/pytest` directly without spawning `uv`,
-    /// and uses a fork-per-file batch worker on Unix when `files.len() > jobs`
-    /// (or `VCI_PYTEST_BATCH=1`). Each process's output is written to stderr as
-    /// one block when it ends. The exit code is [`per_file_pytest`]'s.
+    /// and uses a fork-per-file batch worker on Unix whenever `files.len() >= 2`
+    /// (unless disabled with `VCI_PYTEST_BATCH=0`). Each process's output is
+    /// written to stderr as one block when it ends. The exit code is
+    /// [`per_file_pytest`]'s.
     fn run_collect(&self, files: &[String], env: &ChildEnv) -> Result<RunOutput, AdapterError> {
         let plugin = self.plugin_dir()?;
         let pyc = self.prepare_pycache(env)?;
@@ -7173,7 +7320,8 @@ mod tests {
         let force_on: ChildEnv = Some(vec![(PYTEST_BATCH_ENV.into(), "1".into())]);
         let force_off: ChildEnv = Some(vec![(PYTEST_BATCH_ENV.into(), "0".into())]);
         assert!(!should_use_pytest_batch(1, 4, &force_on));
-        assert!(!should_use_pytest_batch(4, 4, &clean));
+        assert_eq!(should_use_pytest_batch(2, 4, &clean), cfg!(unix));
+        assert_eq!(should_use_pytest_batch(4, 4, &clean), cfg!(unix));
         assert_eq!(should_use_pytest_batch(5, 4, &clean), cfg!(unix));
         assert_eq!(should_use_pytest_batch(2, 4, &force_on), cfg!(unix));
         assert!(!should_use_pytest_batch(8, 4, &force_off));
@@ -7296,7 +7444,8 @@ mod tests {
             .parent()
             .unwrap()
             .join("demo/pytest-app");
-        if !demo.join("uv.lock").is_file() || Command::new("uv").arg("--version").output().is_err() {
+        if !demo.join("uv.lock").is_file() || Command::new("uv").arg("--version").output().is_err()
+        {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -7493,7 +7642,8 @@ mod tests {
             .parent()
             .unwrap()
             .join("demo/pytest-app");
-        if !demo.join("uv.lock").is_file() || Command::new("uv").arg("--version").output().is_err() {
+        if !demo.join("uv.lock").is_file() || Command::new("uv").arg("--version").output().is_err()
+        {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -7611,6 +7761,268 @@ mod tests {
             )
             .is_none(),
             "edited uv.lock must invalidate direct-venv-v1 cache fail-closed"
+        );
+    }
+
+    #[test]
+    fn pycache_key_for_roots_relocates_across_clones_and_shares_venv_bytecode() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let xdg = base.join("xdg");
+        let clone_a = base.join("clone-a");
+        let clone_b = base.join("clone-b");
+        let proj_a = clone_a.join("demo/pytest-app");
+        let proj_b = clone_b.join("demo/pytest-app");
+        let other_proj = clone_a.join("demo/other-app");
+        for p in [&proj_a, &proj_b, &other_proj] {
+            std::fs::create_dir_all(p.join(".venv/lib/python3.14/site-packages")).unwrap();
+            std::fs::create_dir_all(p.join("src")).unwrap();
+        }
+        std::fs::create_dir_all(clone_a.join(".git")).unwrap();
+        std::fs::create_dir_all(clone_b.join(".git")).unwrap();
+
+        let make_probe = |venv: &Utf8Path| EnvProbe {
+            versions: ToolVersions {
+                runner: "9.1.1".into(),
+                python: "3.14.4".into(),
+                implementation: "cpython".into(),
+                ..Default::default()
+            },
+            dists: BTreeMap::new(),
+            base_prefix: "/uv/py".into(),
+            prefix: venv.to_string(),
+            exec_prefix: venv.to_string(),
+            executable: "/uv/py/bin/python3.14".into(),
+            cache_tag: "cpython-314".into(),
+        };
+
+        let ka = pycache_key_for_roots(
+            &make_probe(&proj_a.join(".venv")),
+            &[clone_a.clone(), proj_a.clone()],
+        );
+        let kb = pycache_key_for_roots(
+            &make_probe(&proj_b.join(".venv")),
+            &[clone_b.clone(), proj_b.clone()],
+        );
+        let k_other = pycache_key_for_roots(
+            &make_probe(&other_proj.join(".venv")),
+            &[clone_a.clone(), other_proj.clone()],
+        );
+        assert_eq!(
+            ka, kb,
+            "fresh clones of the same repo must share one XDG pycache key"
+        );
+        assert_ne!(
+            ka, k_other,
+            "distinct sibling projects in a monorepo must keep disjoint pycache keys"
+        );
+
+        let adapter_a = PytestAdapter::new(&proj_a);
+        let adapter_b = PytestAdapter::new(&proj_b);
+        let _ = adapter_a.probe.set(Ok(make_probe(&proj_a.join(".venv"))));
+        let _ = adapter_b.probe.set(Ok(make_probe(&proj_b.join(".venv"))));
+
+        let env: ChildEnv = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            xdg.clone().into_os_string(),
+        )]);
+        let dir_a = match adapter_a.prepare_pycache(&env).unwrap() {
+            PycacheDir::Persistent(p) => p,
+            other => panic!("expected persistent XDG pycache, got {other:?}"),
+        };
+        let dir_b = match adapter_b.prepare_pycache(&env).unwrap() {
+            PycacheDir::Persistent(p) => p,
+            other => panic!("expected persistent XDG pycache, got {other:?}"),
+        };
+        assert_eq!(dir_a, dir_b);
+
+        #[cfg(unix)]
+        {
+            // Clone A writes a .venv site-packages .pyc through its symlinked venv slot.
+            let venv_a_pyc =
+                pycache_subpath(&dir_a, &proj_a.join(".venv/lib/python3.14/site-packages"))
+                    .unwrap()
+                    .join("pytest.cpython-314.pyc");
+            std::fs::create_dir_all(venv_a_pyc.parent().unwrap()).unwrap();
+            std::fs::write(&venv_a_pyc, b"shared-pyc").unwrap();
+
+            // Clone B immediately sees the exact same .pyc through its own symlinked venv slot.
+            let venv_b_pyc =
+                pycache_subpath(&dir_b, &proj_b.join(".venv/lib/python3.14/site-packages"))
+                    .unwrap()
+                    .join("pytest.cpython-314.pyc");
+            assert_eq!(
+                std::fs::read(&venv_b_pyc).unwrap(),
+                b"shared-pyc",
+                "clone B must inherit clone A's compiled .venv bytecode via shared slot"
+            );
+
+            // Repo source bytecode in clone A is purged on re-prepare without touching shared .venv or clone B.
+            let repo_a_pyc = pycache_subpath(&dir_a, &proj_a.join("src"))
+                .unwrap()
+                .join("a.cpython-314.pyc");
+            let repo_b_pyc = pycache_subpath(&dir_b, &proj_b.join("src"))
+                .unwrap()
+                .join("b.cpython-314.pyc");
+            std::fs::create_dir_all(repo_a_pyc.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(repo_b_pyc.parent().unwrap()).unwrap();
+            std::fs::write(&repo_a_pyc, b"stale-a").unwrap();
+            std::fs::write(&repo_b_pyc, b"keep-b").unwrap();
+
+            let _ = adapter_a.prepare_pycache(&env).unwrap();
+            assert!(!repo_a_pyc.exists(), "clone A repo bytecode must be purged");
+            assert!(repo_b_pyc.exists(), "clone B repo bytecode must survive");
+            assert!(
+                venv_a_pyc.exists() && venv_b_pyc.exists(),
+                "shared .venv bytecode slot must survive repo purge"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_portable_probe_cache_ignores_pycache_and_prompt_and_fails_closed() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let cache_dir = base.join("xdg/vci/pytest-probe-v2");
+        let exe = std::env::current_exe().unwrap();
+        let stdlib_dir = base.join("uv-python/lib/python3.14");
+        std::fs::create_dir_all(&stdlib_dir).unwrap();
+
+        let mk_clone = |name: &str, prompt: &str, with_pycache: bool| {
+            let repo = base.join(name);
+            let proj = repo.join("demo/pytest-app");
+            let venv = proj.join(".venv");
+            let site = venv.join("lib/python3.14/site-packages");
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::create_dir_all(venv.join("bin")).unwrap();
+            std::fs::create_dir_all(site.join("pytest-9.1.1.dist-info")).unwrap();
+            std::os::unix::fs::symlink(&exe, venv.join("bin/python")).unwrap();
+            std::fs::write(
+                venv.join("pyvenv.cfg"),
+                format!(
+                    "home = {}\nimplementation = CPython\nversion_info = 3.14.4\ninclude-system-site-packages = false\nprompt = {prompt}\n",
+                    exe.parent().unwrap().display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                site.join("pytest-9.1.1.dist-info/METADATA"),
+                "Name: pytest\nVersion: 9.1.1\n",
+            )
+            .unwrap();
+            if with_pycache {
+                std::fs::create_dir_all(site.join("__pycache__")).unwrap();
+                std::fs::write(site.join("__pycache__/py.cpython-314.pyc"), b"pyc").unwrap();
+            }
+            (repo, proj, venv, site)
+        };
+
+        // Clone A ran plain pytest (has site-packages/__pycache__ and prompt = clone-a).
+        let (repo_a, proj_a, venv_a, site_a) = mk_clone("clone-a", "clone-a", true);
+        // Clone B is a fresh `uv sync` (no site-packages/__pycache__ and prompt = clone-b).
+        let (_repo_b, _proj_b, venv_b, site_b) = mk_clone("clone-b", "clone-b", false);
+
+        assert_eq!(
+            dir_dist_fingerprint(site_a.as_std_path()),
+            dir_dist_fingerprint(site_b.as_std_path()),
+            "real __pycache__ directory in site-packages must not change dir_dist_fingerprint"
+        );
+
+        let probe_line = serde_json::json!({
+            "python": "3.14.4",
+            "implementation": "cpython",
+            "pytest": "9.1.1",
+            "dists": { "pytest": ["9.1.1"] },
+            "libs": "sqlite=3.50.4",
+            "basePrefix": stdlib_dir.parent().unwrap().parent().unwrap().as_str(),
+            "prefix": venv_a.as_str(),
+            "execPrefix": venv_a.as_str(),
+            "executable": exe.to_string_lossy(),
+            "cacheTag": "cpython-314",
+        })
+        .to_string();
+        let deps = PytestProbeDeps {
+            pyvenv_cfg: venv_a.join("pyvenv.cfg").to_string(),
+            sys_executable: venv_a.join("bin/python").to_string(),
+            executable: exe.to_string_lossy().into_owned(),
+            sys_path: vec![
+                PytestSysPathDep {
+                    path: stdlib_dir.to_string(),
+                    kind: "dir".into(),
+                },
+                PytestSysPathDep {
+                    path: site_a.to_string(),
+                    kind: "dir".into(),
+                },
+            ],
+            has_zip_path: false,
+            ext_files: Vec::new(),
+        };
+        let dirs = vec![cache_dir];
+        let key = "portable-pycache-prompt-key";
+        let written = write_pytest_probe_cache(
+            &dirs,
+            key,
+            &venv_a,
+            &[repo_a, proj_a],
+            &probe_line,
+            &deps,
+            true,
+        );
+        assert!(written.is_some(), "clone A must write portable cache entry");
+
+        // Clone B hits Clone A's portable entry despite no __pycache__ and different prompt!
+        let (probe_b, _, _) = read_pytest_probe_cache_with_entry(&dirs, key, &venv_b, true)
+            .expect("fresh uv sync clone B must hit portable cache entry");
+        assert_eq!(probe_b.prefix, venv_b.as_str());
+        assert_eq!(probe_b.versions.runner, "9.1.1");
+
+        // Fail-closed 1: a regular file or symlink named `__pycache__` in site-packages MUST invalidate!
+        std::fs::write(site_b.join("__pycache__"), b"not-a-dir").unwrap();
+        assert!(
+            read_pytest_probe_cache_with_entry(&dirs, key, &venv_b, true).is_none(),
+            "regular file named __pycache__ must invalidate fail-closed"
+        );
+        std::fs::remove_file(site_b.join("__pycache__")).unwrap();
+        std::os::unix::fs::symlink(&stdlib_dir, site_b.join("__pycache__")).unwrap();
+        assert!(
+            read_pytest_probe_cache_with_entry(&dirs, key, &venv_b, true).is_none(),
+            "symlink named __pycache__ must invalidate fail-closed"
+        );
+        std::fs::remove_file(site_b.join("__pycache__")).unwrap();
+        assert!(read_pytest_probe_cache_with_entry(&dirs, key, &venv_b, true).is_some());
+
+        // Fail-closed 2: changing ANY non-prompt key in pyvenv.cfg MUST invalidate!
+        let cfg_b = venv_b.join("pyvenv.cfg");
+        let orig_cfg_b = std::fs::read_to_string(&cfg_b).unwrap();
+        std::fs::write(
+            &cfg_b,
+            orig_cfg_b.replace(
+                "include-system-site-packages = false",
+                "include-system-site-packages = true",
+            ),
+        )
+        .unwrap();
+        assert!(
+            read_pytest_probe_cache_with_entry(&dirs, key, &venv_b, true).is_none(),
+            "changing include-system-site-packages in pyvenv.cfg must invalidate fail-closed"
+        );
+
+        // Fail-closed 3: duplicate key or malformed line in pyvenv.cfg MUST fail closed!
+        std::fs::write(&cfg_b, format!("{orig_cfg_b}version_info = 3.14.4\n")).unwrap();
+        assert!(
+            pyvenv_cfg_content_digest(cfg_b.as_std_path(), false, &[]).is_none(),
+            "duplicate key in pyvenv.cfg must fail closed"
+        );
+        std::fs::write(
+            &cfg_b,
+            format!("{orig_cfg_b}malformed-line-without-equals\n"),
+        )
+        .unwrap();
+        assert!(
+            pyvenv_cfg_content_digest(cfg_b.as_std_path(), false, &[]).is_none(),
+            "malformed line in pyvenv.cfg must fail closed"
         );
     }
 }
