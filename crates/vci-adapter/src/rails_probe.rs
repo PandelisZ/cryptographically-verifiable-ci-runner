@@ -34,7 +34,7 @@ use crate::rails::{RailsLightDeps, gemfile_is_dynamic};
 use crate::vitest::apply_env;
 
 const DIRECT_PROBE_ENV: &str = "VCI_RAILS_DIRECT_PROBE";
-const RAILS_DIRECT_PROBE_CACHE_BUCKET: &str = "rails-direct-probe-v1";
+const RAILS_DIRECT_PROBE_CACHE_BUCKET: &str = "rails-direct-probe-v2";
 const RUBY_PROBE_FILE: &str = "vci_probe.rb";
 const RSPEC_GEMS: &[&str] = &[
     "rspec-core",
@@ -1972,10 +1972,22 @@ pub(crate) fn current_unix_secs() -> i64 {
 pub(crate) struct TrackedFileEntry {
     pub(crate) path: String,
     pub(crate) stat: StatFingerprint,
-    pub(crate) sha256: String,
+    #[serde(default)]
+    pub(crate) sha256: Option<String>,
 }
 
-pub(crate) fn collect_tracked_file(path: &Path, reject_symlinks: bool) -> Option<TrackedFileEntry> {
+fn is_stat_racy(st: &StatFingerprint, written_at_sec: i64) -> bool {
+    st.mtime_sec >= written_at_sec
+        || st.ctime_sec >= written_at_sec
+        || (st.mtime_nsec == 0 && st.mtime_sec.saturating_add(1) >= written_at_sec)
+        || (st.ctime_nsec == 0 && st.ctime_sec.saturating_add(1) >= written_at_sec)
+}
+
+pub(crate) fn collect_tracked_file_at(
+    path: &Path,
+    reject_symlinks: bool,
+    written_at_sec: i64,
+) -> Option<TrackedFileEntry> {
     if reject_symlinks {
         let lmeta = std::fs::symlink_metadata(path).ok()?;
         if !lmeta.file_type().is_file() {
@@ -1983,13 +1995,28 @@ pub(crate) fn collect_tracked_file(path: &Path, reject_symlinks: bool) -> Option
         }
     }
     let stat = stat_fingerprint(path)?;
-    let bytes = std::fs::read(path).ok()?;
-    let sha256 = hex::encode(Sha256::digest(&bytes));
+    #[cfg(unix)]
+    if (stat.mode & 0o170000) != 0o100000 {
+        return None;
+    }
+    #[cfg(not(unix))]
+    if !path.is_file() {
+        return None;
+    }
+    let sha256 = if is_stat_racy(&stat, written_at_sec) {
+        Some(sha256_file_hex(path)?)
+    } else {
+        None
+    };
     Some(TrackedFileEntry {
         path: path.to_string_lossy().into_owned(),
         stat,
         sha256,
     })
+}
+
+pub(crate) fn collect_tracked_file(path: &Path, reject_symlinks: bool) -> Option<TrackedFileEntry> {
+    collect_tracked_file_at(path, reject_symlinks, current_unix_secs())
 }
 
 pub(crate) fn verify_tracked_file(
@@ -2012,15 +2039,14 @@ pub(crate) fn verify_tracked_file(
     if st != entry.stat {
         return false;
     }
-    let racy = st.mtime_sec >= written_at_sec
-        || st.ctime_sec >= written_at_sec
-        || (st.mtime_nsec == 0 && st.mtime_sec.saturating_add(1) >= written_at_sec)
-        || (st.ctime_nsec == 0 && st.ctime_sec.saturating_add(1) >= written_at_sec);
-    if racy {
-        let Ok(bytes) = std::fs::read(path) else {
+    if is_stat_racy(&st, written_at_sec) {
+        let Some(expected_sha256) = entry.sha256.as_deref() else {
             return false;
         };
-        if hex::encode(Sha256::digest(&bytes)) != entry.sha256 {
+        let Some(actual_sha256) = sha256_file_hex(path) else {
+            return false;
+        };
+        if actual_sha256 != expected_sha256 {
             return false;
         }
     }
@@ -2089,12 +2115,21 @@ pub(crate) fn rails_xdg_cache_dirs(
     dirs
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedRelExtFile {
+    rel_path: String,
+    sha256: String,
+    stat: StatFingerprint,
+    #[serde(default)]
+    origin_path: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct CachedSqliteGem {
     full_name: String,
     gemspec_sha256: String,
     sqlite3_rb_sha256: String,
-    rel_ext_files: Vec<(String, String)>,
+    rel_ext_files: Vec<CachedRelExtFile>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2114,12 +2149,16 @@ fn direct_ruby_cache_key(
     ar_ver: &str,
 ) -> String {
     let mut h = Sha256::new();
-    h.update(b"vci-rails-direct-ruby-v1\0");
+    h.update(b"vci-rails-direct-ruby-v2\0");
     h.update(std::env::consts::OS.as_bytes());
     h.update(b"\0");
     h.update(std::env::consts::ARCH.as_bytes());
     h.update(b"\0");
-    h.update(if input.rails_app { b"rails\0" } else { b"plain\0" });
+    h.update(if input.rails_app {
+        b"rails\0"
+    } else {
+        b"plain\0"
+    });
     ruby_bin.hash_into(&mut h);
     h.update(Sha256::digest(DIRECT_RUBY_SCRIPT.as_bytes()));
     h.update(ar_ver.as_bytes());
@@ -2309,21 +2348,26 @@ fn read_direct_ruby_cache(
         if sha256_file_hex(&rb_path).as_deref() != Some(sg.sqlite3_rb_sha256.as_str()) {
             return None;
         }
-        let mut ext_set: BTreeSet<String> = entry
-            .abs_ext_files
-            .iter()
-            .map(|f| f.path.clone())
-            .collect();
-        for (rel, expected_sha) in &sg.rel_ext_files {
-            let p = root.join(rel);
+        let mut ext_set: BTreeSet<String> =
+            entry.abs_ext_files.iter().map(|f| f.path.clone()).collect();
+        for rel_ext in &sg.rel_ext_files {
+            let p = root.join(&rel_ext.rel_path);
             if !p.is_file() {
                 return None;
             }
-            if sha256_file_hex(&p).as_deref() != Some(expected_sha.as_str()) {
+            let canon = std::fs::canonicalize(&p).unwrap_or(p);
+            let canon_str = canon.to_string_lossy();
+            let same_file =
+                !rel_ext.origin_path.is_empty() && canon_str.as_ref() == rel_ext.origin_path;
+            let stat_verified = same_file
+                && stat_fingerprint(&canon).is_some_and(|st| {
+                    st == rel_ext.stat && !is_stat_racy(&st, entry.written_at_sec)
+                });
+            if !stat_verified && sha256_file_hex(&canon).as_deref() != Some(rel_ext.sha256.as_str())
+            {
                 return None;
             }
-            let canon = std::fs::canonicalize(&p).unwrap_or(p);
-            ext_set.insert(canon.to_string_lossy().into_owned());
+            ext_set.insert(canon_str.into_owned());
         }
         output.ext_files = ext_set.into_iter().collect();
     } else if entry.sqlite_gem.is_some() {
@@ -2340,6 +2384,29 @@ fn write_direct_ruby_cache(
     bundle_cfg: &BundleConfig,
     sqlite_autoreq: bool,
     sqlite_candidates: &str,
+) {
+    write_direct_ruby_cache_at(
+        dirs,
+        key,
+        output,
+        input,
+        bundle_cfg,
+        sqlite_autoreq,
+        sqlite_candidates,
+        current_unix_secs(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_direct_ruby_cache_at(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    output: &DirectRubyOutput,
+    input: &DirectProbeInput<'_>,
+    bundle_cfg: &BundleConfig,
+    sqlite_autoreq: bool,
+    sqlite_candidates: &str,
+    written_at_sec: i64,
 ) {
     let sqlite_root_and_fn = if sqlite_autoreq {
         let Some((root, found_fn)) = locate_sqlite_gem_root(
@@ -2372,10 +2439,19 @@ fn write_direct_ruby_cache(
         if let Some((sqlite_root, _)) = sqlite_root_and_fn.as_ref()
             && let Some(rel) = strip_prefix_flexible(p, sqlite_root)
         {
-            let Some(sha) = sha256_file_hex(p) else {
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let Some(stat) = stat_fingerprint(&canon) else {
                 return;
             };
-            sqlite_rel_ext_files.push((rel.to_string_lossy().into_owned(), sha));
+            let Some(sha) = sha256_file_hex(&canon) else {
+                return;
+            };
+            sqlite_rel_ext_files.push(CachedRelExtFile {
+                rel_path: rel.to_string_lossy().into_owned(),
+                sha256: sha,
+                stat,
+                origin_path: canon.to_string_lossy().into_owned(),
+            });
             continue;
         }
         // Refuse to cache if an external shared library lives inside the repo
@@ -2383,7 +2459,7 @@ fn write_direct_ruby_cache(
         if path_inside_any(p, &project_roots) {
             return;
         }
-        let Some(tracked) = collect_tracked_file(p, false) else {
+        let Some(tracked) = collect_tracked_file_at(p, false, written_at_sec) else {
             return;
         };
         abs_ext_files.push(tracked);
@@ -2403,8 +2479,8 @@ fn write_direct_ruby_cache(
         else {
             return;
         };
-        sqlite_rel_ext_files.sort();
-        sqlite_rel_ext_files.dedup();
+        sqlite_rel_ext_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        sqlite_rel_ext_files.dedup_by(|a, b| a.rel_path == b.rel_path);
         Some(CachedSqliteGem {
             full_name: found_fn,
             gemspec_sha256,
@@ -2416,7 +2492,7 @@ fn write_direct_ruby_cache(
     };
 
     let entry = DirectRubyCacheEntry {
-        written_at_sec: current_unix_secs(),
+        written_at_sec,
         output: output.clone(),
         abs_ext_files,
         sqlite_gem,
@@ -2762,7 +2838,10 @@ BUNDLED WITH
         // XDG_CACHE_HOME inside working tree is rejected and falls back to $HOME/.cache first.
         let env_inside: ChildEnv = Some(vec![
             ("HOME".into(), home.as_str().into()),
-            ("XDG_CACHE_HOME".into(), repo.join("inside-xdg").as_str().into()),
+            (
+                "XDG_CACHE_HOME".into(),
+                repo.join("inside-xdg").as_str().into(),
+            ),
         ]);
         let dirs_inside = rails_xdg_cache_dirs(&repo, &repo, &env_inside, "rails-direct-probe-v1");
         assert_eq!(
@@ -2790,10 +2869,16 @@ BUNDLED WITH
             let so_dir = lib_dir.join("sqlite3/3.4");
             std::fs::create_dir_all(&spec_dir).unwrap();
             std::fs::create_dir_all(&so_dir).unwrap();
-            std::fs::write(spec_dir.join("sqlite3-2.9.0-x86_64-linux-gnu.gemspec"), "spec v1")
-                .unwrap();
-            std::fs::write(lib_dir.join("sqlite3.rb"), "require 'sqlite3/sqlite3_native'\n")
-                .unwrap();
+            std::fs::write(
+                spec_dir.join("sqlite3-2.9.0-x86_64-linux-gnu.gemspec"),
+                "spec v1",
+            )
+            .unwrap();
+            std::fs::write(
+                lib_dir.join("sqlite3.rb"),
+                "require 'sqlite3/sqlite3_native'\n",
+            )
+            .unwrap();
             let sqlite_so = so_dir.join("sqlite3_native.so");
             std::fs::write(&sqlite_so, b"sqlite3-native-bytes").unwrap();
             let bundle_cfg = BundleConfig {
@@ -2884,5 +2969,251 @@ BUNDLED WITH
         out_local.ext_files.push(repo_local_so.to_string());
         write_direct_ruby_cache(&dirs, "dp-local", &out_local, &input_a, &cfg_a, true, cands);
         assert!(read_direct_ruby_cache(&dirs, "dp-local", &cfg_a, true, cands, &env).is_none());
+    }
+
+    #[test]
+    fn tracked_file_non_racy_skips_sha256_and_verifies_via_stat() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("libruby.so");
+        std::fs::write(&p, b"elf-payload-v1").unwrap();
+        let st = stat_fingerprint(&p).unwrap();
+        let future_sec = st.mtime_sec.max(st.ctime_sec).saturating_add(10);
+
+        let entry = collect_tracked_file_at(&p, false, future_sec).expect("collect non-racy");
+        assert!(
+            entry.sha256.is_none(),
+            "non-racy file must skip SHA-256 on write, got {:?}",
+            entry.sha256
+        );
+        assert!(verify_tracked_file(&entry, future_sec, false));
+
+        // Any content/stat change invalidates via stat mismatch.
+        std::fs::write(&p, b"elf-payload-v2-longer").unwrap();
+        assert!(!verify_tracked_file(&entry, future_sec, false));
+
+        // Serde compatibility: legacy string sha256 and omitted sha256 both deserialize.
+        let legacy_json = serde_json::json!({
+            "path": entry.path,
+            "stat": entry.stat,
+            "sha256": "deadbeef",
+        });
+        let legacy: TrackedFileEntry = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.sha256.as_deref(), Some("deadbeef"));
+
+        let omitted_json = serde_json::json!({
+            "path": entry.path,
+            "stat": entry.stat,
+        });
+        let omitted: TrackedFileEntry = serde_json::from_value(omitted_json).unwrap();
+        assert_eq!(omitted.sha256, None);
+    }
+
+    #[test]
+    fn tracked_file_racy_hashes_on_write_and_invalidates_same_size_overwrite() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("racy.so");
+        std::fs::write(&p, b"payload-v1").unwrap();
+        let st = stat_fingerprint(&p).unwrap();
+        let racy_sec = st.mtime_sec.min(st.ctime_sec);
+
+        let mut entry = collect_tracked_file_at(&p, false, racy_sec).expect("collect racy");
+        assert_eq!(entry.sha256, sha256_file_hex(&p));
+        assert!(verify_tracked_file(&entry, racy_sec, false));
+
+        // Same-size overwrite in the same second invalidates even if stat matches identically.
+        std::fs::write(&p, b"payload-v2").unwrap();
+        assert!(!verify_tracked_file(&entry, racy_sec, false));
+        entry.stat = stat_fingerprint(&p).unwrap();
+        assert!(
+            !verify_tracked_file(&entry, racy_sec, false),
+            "racy same-size overwrite with identical stat must fail SHA-256 verification"
+        );
+
+        // Coarse-timestamp (nsec == 0) boundary: sec + 1 >= written_at_sec is racy.
+        let coarse_mtime = StatFingerprint {
+            dev: 1,
+            ino: 2,
+            size: 10,
+            mtime_sec: 100,
+            mtime_nsec: 0,
+            ctime_sec: 50,
+            ctime_nsec: 123,
+            mode: 0o100644,
+        };
+        assert!(is_stat_racy(&coarse_mtime, 101));
+        assert!(!is_stat_racy(&coarse_mtime, 102));
+
+        let coarse_ctime = StatFingerprint {
+            mtime_sec: 50,
+            mtime_nsec: 123,
+            ctime_sec: 100,
+            ctime_nsec: 0,
+            ..coarse_mtime
+        };
+        assert!(is_stat_racy(&coarse_ctime, 101));
+        assert!(!is_stat_racy(&coarse_ctime, 102));
+    }
+
+    #[test]
+    fn tracked_file_fail_closed_when_racy_with_missing_sha256() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("fail_closed.so");
+        std::fs::write(&p, b"content").unwrap();
+        let st = stat_fingerprint(&p).unwrap();
+        let future_sec = st.mtime_sec.max(st.ctime_sec).saturating_add(10);
+        let racy_sec = st.mtime_sec.min(st.ctime_sec);
+
+        let entry = collect_tracked_file_at(&p, false, future_sec).expect("collect non-racy");
+        assert!(entry.sha256.is_none());
+        assert!(verify_tracked_file(&entry, future_sec, false));
+
+        // If the file is racy at verify time and sha256 is None, verification MUST fail closed.
+        assert!(
+            !verify_tracked_file(&entry, racy_sec, false),
+            "racy file with sha256=None must fail closed"
+        );
+    }
+
+    #[test]
+    fn direct_ruby_cache_skips_sha256_on_same_clone_non_racy_and_verifies_cross_clone() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let cache_dir = base.join("xdg/vci").join(RAILS_DIRECT_PROBE_CACHE_BUCKET);
+        let dirs = vec![cache_dir];
+
+        let ext_sys = base.join("syslib/libruby.so");
+        std::fs::create_dir_all(ext_sys.parent().unwrap()).unwrap();
+        std::fs::write(&ext_sys, b"libruby-bytes").unwrap();
+
+        let make_clone = |name: &str| {
+            let root = base.join(name);
+            let gem_root = root.join("vendor/bundle/ruby/3.4.0");
+            let spec_dir = gem_root.join("specifications");
+            let lib_dir = gem_root.join("gems/sqlite3-2.9.0-x86_64-linux-gnu/lib");
+            let so_dir = lib_dir.join("sqlite3/3.4");
+            std::fs::create_dir_all(&spec_dir).unwrap();
+            std::fs::create_dir_all(&so_dir).unwrap();
+            std::fs::write(
+                spec_dir.join("sqlite3-2.9.0-x86_64-linux-gnu.gemspec"),
+                "spec v1",
+            )
+            .unwrap();
+            std::fs::write(
+                lib_dir.join("sqlite3.rb"),
+                "require 'sqlite3/sqlite3_native'\n",
+            )
+            .unwrap();
+            let sqlite_so = so_dir.join("sqlite3_native.so");
+            std::fs::write(&sqlite_so, b"sqlite3-native-bytes").unwrap();
+            let bundle_cfg = BundleConfig {
+                path: Some(root.join("vendor/bundle").into_std_path_buf()),
+                isolated: true,
+            };
+            (root, bundle_cfg, sqlite_so)
+        };
+
+        let (clone_a, cfg_a, so_a) = make_clone("clone-a");
+        let (_clone_b, cfg_b, so_b) = make_clone("clone-b");
+        let env: ChildEnv = Some(vec![("HOME".into(), base.as_str().into())]);
+
+        let out_a = DirectRubyOutput {
+            ruby_version: "3.4.9".into(),
+            ruby_patchlevel: 82,
+            ruby_engine: "ruby".into(),
+            ruby_engine_version: "3.4.9".into(),
+            platform: "x86_64-linux".into(),
+            arch: "x86_64-linux".into(),
+            host_cpu: "x86_64".into(),
+            host_os: "linux".into(),
+            ruby_api_version: "3.4.0".into(),
+            default_gem_dir: "/opt/ruby/lib/ruby/gems/3.4.0".into(),
+            encoding: "UTF-8/UTF-8".into(),
+            yaml_version: Some("0.2.5".into()),
+            sqlite_version: Some("3.51.0".into()),
+            sqlite_loaded_full_name: Some("sqlite3-2.9.0-x86_64-linux-gnu".into()),
+            db_adapters: "sqlite3".into(),
+            ext_files: vec![ext_sys.to_string(), so_a.to_string()],
+        };
+
+        let gemfile_a = clone_a.join("Gemfile");
+        let loaded = base.join("vci_probe.rb");
+        let input_a = DirectProbeInput {
+            ruby: OsStr::new("ruby"),
+            project_dir: &clone_a,
+            raw_project_dir: &clone_a,
+            repo_root: &clone_a,
+            gemfile: &gemfile_a,
+            loaded: &loaded,
+            rails_app: true,
+            env: &env,
+        };
+
+        let st_sys = stat_fingerprint(ext_sys.as_std_path()).unwrap();
+        let st_so = stat_fingerprint(so_a.as_std_path()).unwrap();
+        let future_sec = st_sys
+            .mtime_sec
+            .max(st_sys.ctime_sec)
+            .max(st_so.mtime_sec)
+            .max(st_so.ctime_sec)
+            .saturating_add(10);
+
+        let cands = "sqlite3-2.9.0-x86_64-linux-gnu,sqlite3-2.9.0";
+        write_direct_ruby_cache_at(
+            &dirs,
+            "dp-non-racy",
+            &out_a,
+            &input_a,
+            &cfg_a,
+            true,
+            cands,
+            future_sec,
+        );
+
+        // Non-racy abs_ext_files skipped SHA-256 on write; rel_ext_files stored both stat and sha256.
+        let mut entry: DirectRubyCacheEntry =
+            read_checked_cache(&dirs, "dp-non-racy").expect("entry written");
+        assert_eq!(entry.abs_ext_files.len(), 1);
+        assert!(
+            entry.abs_ext_files[0].sha256.is_none(),
+            "non-racy abs_ext_files must not hash on write"
+        );
+        let sg = entry.sqlite_gem.as_ref().expect("sqlite_gem cached");
+        assert_eq!(sg.rel_ext_files.len(), 1);
+        assert_eq!(sg.rel_ext_files[0].stat, st_so);
+        assert_eq!(
+            Some(sg.rel_ext_files[0].sha256.as_str()),
+            sha256_file_hex(so_a.as_std_path()).as_deref()
+        );
+
+        // Cross-clone hit works and invalidates when clone-b's sqlite3_native.so content changes.
+        let hit_b = read_direct_ruby_cache(&dirs, "dp-non-racy", &cfg_b, true, cands, &env)
+            .expect("cross-clone hit");
+        assert!(hit_b.ext_files.contains(&so_b.to_string()));
+        std::fs::write(&so_b, b"tampered-native-byte").unwrap();
+        assert!(read_direct_ruby_cache(&dirs, "dp-non-racy", &cfg_b, true, cands, &env).is_none());
+        std::fs::write(&so_b, b"sqlite3-native-bytes").unwrap();
+        assert!(read_direct_ruby_cache(&dirs, "dp-non-racy", &cfg_b, true, cands, &env).is_some());
+
+        // Prove same-clone non-racy hit uses stat fast-path (skips SHA-256 on sqlite3_native.so),
+        // while cross-clone and same-clone racy still verify SHA-256.
+        entry.sqlite_gem.as_mut().unwrap().rel_ext_files[0].sha256 = "0".repeat(64);
+        write_checked_cache(&dirs, "dp-stat-proof", &entry);
+        assert!(
+            read_direct_ruby_cache(&dirs, "dp-stat-proof", &cfg_a, true, cands, &env).is_some(),
+            "same-clone non-racy hit should succeed via stat without re-hashing sqlite3_native.so"
+        );
+        assert!(
+            read_direct_ruby_cache(&dirs, "dp-stat-proof", &cfg_b, true, cands, &env).is_none(),
+            "cross-clone must fall back to SHA-256 verification"
+        );
+
+        // Same-clone racy must also fall back to SHA-256 verification (not trust stat).
+        entry.written_at_sec = st_so.mtime_sec.min(st_so.ctime_sec);
+        entry.abs_ext_files[0].sha256 = sha256_file_hex(ext_sys.as_std_path());
+        write_checked_cache(&dirs, "dp-racy-proof", &entry);
+        assert!(
+            read_direct_ruby_cache(&dirs, "dp-racy-proof", &cfg_a, true, cands, &env).is_none(),
+            "same-clone racy entry must fall back to SHA-256 verification"
+        );
     }
 }
