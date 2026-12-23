@@ -37,14 +37,32 @@ done
 
 json=$(mktemp)
 args_file=$(mktemp)
-trap 'rm -f "$json" "$args_file"' EXIT
+err_log=$(mktemp)
+trap 'rm -f "$json" "$args_file" "$err_log"' EXIT
 
 if [ "${#test_args[@]}" -gt 0 ]; then
   printf '%s\0' "${test_args[@]}" >"$args_file"
 fi
 
 # stdout is JSON; cargo's progress stays on stderr.
-cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+offline_args=()
+if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+  offline_args=(--offline)
+  rc=0
+  cargo test --no-run --message-format=json "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
+  cat "$err_log" >&2
+  if [ "$rc" -ne 0 ]; then
+    if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
+      echo "ci-cargo-test: --offline compile missed local registry; retrying online" >&2
+      offline_args=()
+      cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+    else
+      exit "$rc"
+    fi
+  fi
+else
+  cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+fi
 
 mapfile -t bins < <(
   # Only test artifacts: cargo test also builds the package binary, which
@@ -153,7 +171,7 @@ printf '%s\0' "${sorted_items[@]}" | xargs -0 -n1 -P "$jobs" bash -c 'run_bin "$
 
 if [ "$run_doc" -eq 1 ]; then
   echo "ci-cargo-test: doctests"
-  cargo test --doc "${cargo_args[@]}" || fail=1
+  cargo test --doc "${cargo_args[@]}" "${offline_args[@]}" || fail=1
 fi
 
 exit "$fail"

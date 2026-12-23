@@ -307,109 +307,77 @@ jobs:
   store-stock-git:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    container: ubuntu:24.04
     env:
       # Omit DWARF debuginfo so 11 integration test binaries shrink from
       # ~2.3 GB to ~420 MB (~95 MB zstd), making single-generation workspace
       # caching fast while keeping panic locations and overflow checks intact.
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      # HOME in this container is /github/home. Leave CARGO_HOME and
-      # RUSTUP_HOME unset: rust-cache hashes those variables, and setting
-      # them misses the cache main already saved for this job.
-      #
-      # actions/cache versions an entry by paths plus compression.
-      # ubuntu:24.04 has no zstd until the packages below are installed, so
-      # a restore that ran first looked up the gzip version and missed the
-      # zstd caches this job already saved. Install the packages first so
-      # restore and save use the same version. Keep the v1 key: those
-      # saved entries are zstd caches of that key.
-      # Cache the downloaded Ubuntu 24.04 .deb packages keyed on the base
-      # image's /var/lib/dpkg/status so all four store-stock-git* jobs skip
-      # `apt-get update` and network fetches on warm runs while auto-rotating
-      # when Canonical refreshes ubuntu:24.04. Both restore and save run before
-      # zstd is installed so actions/cache uses matching gzip compression.
-      - name: Compute stock git apt cache key
-        id: apt-key
-        shell: bash
-        run: |
-          set -euo pipefail
-          status_hash=$(sha256sum /var/lib/dpkg/status | cut -c1-16)
-          echo "key=store-stock-git-apt-ubuntu2404-${status_hash}-v1" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
-        id: apt-cache
-        with:
-          path: /var/cache/apt/archives
-          key: ${{ steps.apt-key.outputs.key }}
-      - name: Download stock git packages
-        if: steps.apt-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -f /etc/apt/apt.conf.d/docker-clean
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --download-only --no-install-recommends \
-            git ca-certificates gcc libc6-dev python3 zstd
-          rm -rf /var/cache/apt/archives/partial /var/cache/apt/archives/lock
-      - uses: actions/cache/save@v4
-        if: steps.apt-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        with:
-          path: /var/cache/apt/archives
-          key: ${{ steps.apt-key.outputs.key }}
-      - name: Stock git and packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p /var/cache/apt/archives/partial
-          dpkg_opts=(-o Dpkg::Options::="--force-unsafe-io")
-          if compgen -G '/var/cache/apt/archives/*.deb' >/dev/null; then
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-download --no-install-recommends \
-              "${dpkg_opts[@]}" /var/cache/apt/archives/*.deb || {
-                apt-get update -qq
-                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-                  "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
-              }
-          else
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-              "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
-          fi
-          rm -f /var/cache/apt/archives/*.deb
-          git --version
-          zstd --version
-      - uses: actions/cache/restore@v4
-        id: rustup-cache
-        with:
-          path: |
-            /github/home/.rustup
-            /github/home/.cargo/bin
-            /github/home/.cargo/registry
-            /github/home/.cargo/git
-          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
-      - name: A Rust toolchain
-        run: |
-          if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          fi
-          # GITHUB_PATH applies to later steps only; this step still needs cargo.
-          export PATH="$HOME/.cargo/bin:$PATH"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          cargo --version
-          rustc --version
-      - uses: actions/cache/save@v4
-        if: steps.rustup-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        with:
-          path: |
-            /github/home/.rustup
-            /github/home/.cargo/bin
-            /github/home/.cargo/registry
-            /github/home/.cargo/git
-          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
       - uses: actions/checkout@v4
+      # Build once per runner OS image and cache a standalone stock git 2.43.7
+      # prefix (~7 MB zstd) on the native ubuntu-latest host, avoiding Docker
+      # container startup/teardown (~11-16 s), dpkg installs (~7 s), and the
+      # 282 MB container rustup cache while running the exact stock git 2.43.7
+      # that Ubuntu 24.04 ships.
+      - name: Compute stock git 2.43 cache key
+        id: stock-git-key
+        run: |
+          set -euo pipefail
+          os_hash=$(sha256sum /etc/os-release | cut -c1-12)
+          echo "key=stock-git-2.43.7-${RUNNER_OS}-${RUNNER_ARCH}-${os_hash}-v1" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: stock-git-cache
+        with:
+          path: ~/.local/vci-git-2.43.7
+          key: ${{ steps.stock-git-key.outputs.key }}
+      - name: Install stock git 2.43.7
+        run: |
+          set -euo pipefail
+          prefix="$HOME/.local/vci-git-2.43.7"
+          if [ ! -x "$prefix/bin/git" ]; then
+            need=()
+            for pkg in zlib1g-dev libssl-dev libcurl4-openssl-dev libexpat1-dev; do
+              dpkg -s "$pkg" >/dev/null 2>&1 || need+=("$pkg")
+            done
+            if [ "${#need[@]}" -gt 0 ]; then
+              sudo apt-get update -qq
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${need[@]}"
+            fi
+            work=$(mktemp -d)
+            trap 'rm -rf "$work"' EXIT
+            curl -fsSL --retry 3 -o "$work/git-2.43.7.tar.xz" \
+              https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.7.tar.xz
+            echo "657e2374455d9e62f6cdb3e7c55d867b6db5404d744e97e112cc5b0db687a19f  $work/git-2.43.7.tar.xz" | sha256sum -c -
+            tar -xJf "$work/git-2.43.7.tar.xz" -C "$work"
+            make -C "$work/git-2.43.7" -j"$(nproc)" \
+              prefix="$prefix" \
+              NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_SVN_TESTS=1 \
+              CFLAGS="-O2 -std=gnu17" \
+              all strip install >/dev/null
+          fi
+          export PATH="$prefix/bin:$PATH"
+          export GIT_EXEC_PATH="$prefix/libexec/git-core"
+          export GIT_TEMPLATE_DIR="$prefix/share/git-core/templates"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          {
+            echo "GIT_EXEC_PATH=$GIT_EXEC_PATH"
+            echo "GIT_TEMPLATE_DIR=$GIT_TEMPLATE_DIR"
+          } >> "$GITHUB_ENV"
+          echo "which git: $(command -v git)"
+          git_ver=$(git --version)
+          echo "$git_ver"
+          echo "git exec-path: $(git --exec-path)"
+          case "$git_ver" in
+            "git version 2.43."*) ;;
+            *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
+          esac
+      - uses: actions/cache/save@v4
+        if: steps.stock-git-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: ~/.local/vci-git-2.43.7
+          key: ${{ steps.stock-git-key.outputs.key }}
+      - uses: dtolnay/rust-toolchain@stable
       # Keep third-party dependencies in Swatinem/rust-cache (immutable per
       # Cargo.lock) and cache vci-core/vci-store/vci-git + test binaries in a
       # single-generation workspace overlay below with content-hashed mtime
@@ -417,15 +385,11 @@ jobs:
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
         with:
-          key: vci-git-v3
+          key: vci-git-v4
           cache-on-failure: true
       - name: Prepare vci-git workspace cache key
         id: ws-key
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v2 --vci-git >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v3 --vci-git >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -445,14 +409,21 @@ jobs:
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
+            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Git store tests
-        shell: bash
+        env:
+          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git_ver=$(git --version)
+          echo "$git_ver ($(command -v git))"
+          case "$git_ver" in
+            "git version 2.43."*) ;;
+            *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
+          esac
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
@@ -471,7 +442,25 @@ jobs:
             test_args+=(--test "$name")
           done
           scripts/ci-cargo-test.sh --locked -p vci-git "${test_args[@]}"
-          cargo test --locked --doc -p vci-git
+          if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+            err=$(mktemp)
+            rc=0
+            cargo test --locked --doc -p vci-git --offline 2>"$err" || rc=$?
+            cat "$err" >&2
+            if [ "$rc" -ne 0 ]; then
+              if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
+                rm -f "$err"
+                cargo test --locked --doc -p vci-git
+              else
+                rm -f "$err"
+                exit "$rc"
+              fi
+            else
+              rm -f "$err"
+            fi
+          else
+            cargo test --locked --doc -p vci-git
+          fi
           scripts/ci-ws-cache.sh save-manifest --vci-git
       # Only save the workspace overlay when rust-cache was a hit so workspace
       # fingerprints match the cached third-party dependency mtimes rather than
@@ -496,6 +485,7 @@ jobs:
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
+            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
 
   # The vci-git conformance suite (44 tests) on stock Ubuntu 24.04 git 2.43,
@@ -504,101 +494,77 @@ jobs:
   store-stock-git-conformance:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    container: ubuntu:24.04
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - name: Compute stock git apt cache key
-        id: apt-key
-        shell: bash
-        run: |
-          set -euo pipefail
-          status_hash=$(sha256sum /var/lib/dpkg/status | cut -c1-16)
-          echo "key=store-stock-git-apt-ubuntu2404-${status_hash}-v1" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
-        id: apt-cache
-        with:
-          path: /var/cache/apt/archives
-          key: ${{ steps.apt-key.outputs.key }}
-      - name: Download stock git packages
-        if: steps.apt-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -f /etc/apt/apt.conf.d/docker-clean
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --download-only --no-install-recommends \
-            git ca-certificates gcc libc6-dev python3 zstd
-          rm -rf /var/cache/apt/archives/partial /var/cache/apt/archives/lock
-      - uses: actions/cache/save@v4
-        if: steps.apt-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        with:
-          path: /var/cache/apt/archives
-          key: ${{ steps.apt-key.outputs.key }}
-      - name: Stock git and packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p /var/cache/apt/archives/partial
-          dpkg_opts=(-o Dpkg::Options::="--force-unsafe-io")
-          if compgen -G '/var/cache/apt/archives/*.deb' >/dev/null; then
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-download --no-install-recommends \
-              "${dpkg_opts[@]}" /var/cache/apt/archives/*.deb || {
-                apt-get update -qq
-                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-                  "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
-              }
-          else
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-              "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
-          fi
-          rm -f /var/cache/apt/archives/*.deb
-          git --version
-          zstd --version
-      - uses: actions/cache/restore@v4
-        id: rustup-cache
-        with:
-          path: |
-            /github/home/.rustup
-            /github/home/.cargo/bin
-            /github/home/.cargo/registry
-            /github/home/.cargo/git
-          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
-      - name: A Rust toolchain
-        run: |
-          if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          fi
-          export PATH="$HOME/.cargo/bin:$PATH"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          cargo --version
-          rustc --version
-      - uses: actions/cache/save@v4
-        if: steps.rustup-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        with:
-          path: |
-            /github/home/.rustup
-            /github/home/.cargo/bin
-            /github/home/.cargo/registry
-            /github/home/.cargo/git
-          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
       - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Compute stock git 2.43 cache key
+        id: stock-git-key
+        run: |
+          set -euo pipefail
+          os_hash=$(sha256sum /etc/os-release | cut -c1-12)
+          echo "key=stock-git-2.43.7-${RUNNER_OS}-${RUNNER_ARCH}-${os_hash}-v1" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: stock-git-cache
         with:
-          shared-key: vci-git-v3-store-stock-git
+          path: ~/.local/vci-git-2.43.7
+          key: ${{ steps.stock-git-key.outputs.key }}
+      - name: Install stock git 2.43.7
+        run: |
+          set -euo pipefail
+          prefix="$HOME/.local/vci-git-2.43.7"
+          if [ ! -x "$prefix/bin/git" ]; then
+            need=()
+            for pkg in zlib1g-dev libssl-dev libcurl4-openssl-dev libexpat1-dev; do
+              dpkg -s "$pkg" >/dev/null 2>&1 || need+=("$pkg")
+            done
+            if [ "${#need[@]}" -gt 0 ]; then
+              sudo apt-get update -qq
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${need[@]}"
+            fi
+            work=$(mktemp -d)
+            trap 'rm -rf "$work"' EXIT
+            curl -fsSL --retry 3 -o "$work/git-2.43.7.tar.xz" \
+              https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.7.tar.xz
+            echo "657e2374455d9e62f6cdb3e7c55d867b6db5404d744e97e112cc5b0db687a19f  $work/git-2.43.7.tar.xz" | sha256sum -c -
+            tar -xJf "$work/git-2.43.7.tar.xz" -C "$work"
+            make -C "$work/git-2.43.7" -j"$(nproc)" \
+              prefix="$prefix" \
+              NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_SVN_TESTS=1 \
+              CFLAGS="-O2 -std=gnu17" \
+              all strip install >/dev/null
+          fi
+          export PATH="$prefix/bin:$PATH"
+          export GIT_EXEC_PATH="$prefix/libexec/git-core"
+          export GIT_TEMPLATE_DIR="$prefix/share/git-core/templates"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          {
+            echo "GIT_EXEC_PATH=$GIT_EXEC_PATH"
+            echo "GIT_TEMPLATE_DIR=$GIT_TEMPLATE_DIR"
+          } >> "$GITHUB_ENV"
+          echo "which git: $(command -v git)"
+          git_ver=$(git --version)
+          echo "$git_ver"
+          echo "git exec-path: $(git --exec-path)"
+          case "$git_ver" in
+            "git version 2.43."*) ;;
+            *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
+          esac
+      - uses: actions/cache/save@v4
+        if: steps.stock-git-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: ~/.local/vci-git-2.43.7
+          key: ${{ steps.stock-git-key.outputs.key }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        id: rust-cache
+        with:
+          shared-key: vci-git-v4-store-stock-git
           cache-on-failure: true
       - name: Prepare vci-git workspace cache key
         id: ws-key
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v2 --vci-git >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache store-stock-git-conf-ws-v3 --vci-git >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -609,27 +575,67 @@ jobs:
             target/debug/deps/libvci_core*
             target/debug/deps/libvci_store*
             target/debug/deps/libvci_git*
-            target/debug/deps/vci_git-*
-            target/debug/deps/store-*
-            target/debug/deps/store_*
-            target/debug/deps/repo-*
-            target/debug/deps/measure_run_state-*
+            target/debug/deps/conformance-*
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
+            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Git store conformance tests
-        shell: bash
+        env:
+          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git_ver=$(git --version)
+          echo "$git_ver ($(command -v git))"
+          case "$git_ver" in
+            "git version 2.43."*) ;;
+            *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
+          esac
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
-          cargo test --locked -p vci-git --test conformance
+          if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+            err=$(mktemp)
+            rc=0
+            cargo test --locked --offline -p vci-git --test conformance 2>"$err" || rc=$?
+            cat "$err" >&2
+            if [ "$rc" -ne 0 ]; then
+              if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
+                rm -f "$err"
+                cargo test --locked -p vci-git --test conformance
+              else
+                rm -f "$err"
+                exit "$rc"
+              fi
+            else
+              rm -f "$err"
+            fi
+          else
+            cargo test --locked -p vci-git --test conformance
+          fi
+          scripts/ci-ws-cache.sh save-manifest --vci-git
+      - uses: actions/cache/save@v4
+        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/build/vci-core
+            target/debug/build/vci-store
+            target/debug/build/vci-git
+            target/debug/deps/libvci_core*
+            target/debug/deps/libvci_store*
+            target/debug/deps/libvci_git*
+            target/debug/deps/conformance-*
+            target/debug/.fingerprint/vci-core-*
+            target/debug/.fingerprint/vci-store-*
+            target/debug/.fingerprint/vci-git-*
+            target/debug/.vci-ci-src-manifest.tsv
+            ~/.cargo/registry/index
+          key: ${{ steps.ws-key.outputs.key }}
 
   # The history-rewrite and ref-damage suites of vci-git on stock Ubuntu 24.04
   # git 2.43, in their own job beside store-stock-git. Both
@@ -640,101 +646,77 @@ jobs:
   store-stock-git-rewrite:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    container: ubuntu:24.04
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - name: Compute stock git apt cache key
-        id: apt-key
-        shell: bash
-        run: |
-          set -euo pipefail
-          status_hash=$(sha256sum /var/lib/dpkg/status | cut -c1-16)
-          echo "key=store-stock-git-apt-ubuntu2404-${status_hash}-v1" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
-        id: apt-cache
-        with:
-          path: /var/cache/apt/archives
-          key: ${{ steps.apt-key.outputs.key }}
-      - name: Download stock git packages
-        if: steps.apt-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -f /etc/apt/apt.conf.d/docker-clean
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --download-only --no-install-recommends \
-            git ca-certificates gcc libc6-dev python3 zstd
-          rm -rf /var/cache/apt/archives/partial /var/cache/apt/archives/lock
-      - uses: actions/cache/save@v4
-        if: steps.apt-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        with:
-          path: /var/cache/apt/archives
-          key: ${{ steps.apt-key.outputs.key }}
-      - name: Stock git and packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p /var/cache/apt/archives/partial
-          dpkg_opts=(-o Dpkg::Options::="--force-unsafe-io")
-          if compgen -G '/var/cache/apt/archives/*.deb' >/dev/null; then
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-download --no-install-recommends \
-              "${dpkg_opts[@]}" /var/cache/apt/archives/*.deb || {
-                apt-get update -qq
-                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-                  "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
-              }
-          else
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-              "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
-          fi
-          rm -f /var/cache/apt/archives/*.deb
-          git --version
-          zstd --version
-      - uses: actions/cache/restore@v4
-        id: rustup-cache
-        with:
-          path: |
-            /github/home/.rustup
-            /github/home/.cargo/bin
-            /github/home/.cargo/registry
-            /github/home/.cargo/git
-          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
-      - name: A Rust toolchain
-        run: |
-          if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          fi
-          export PATH="$HOME/.cargo/bin:$PATH"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          cargo --version
-          rustc --version
-      - uses: actions/cache/save@v4
-        if: steps.rustup-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        with:
-          path: |
-            /github/home/.rustup
-            /github/home/.cargo/bin
-            /github/home/.cargo/registry
-            /github/home/.cargo/git
-          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
       - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Compute stock git 2.43 cache key
+        id: stock-git-key
+        run: |
+          set -euo pipefail
+          os_hash=$(sha256sum /etc/os-release | cut -c1-12)
+          echo "key=stock-git-2.43.7-${RUNNER_OS}-${RUNNER_ARCH}-${os_hash}-v1" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: stock-git-cache
         with:
-          shared-key: vci-git-v3-store-stock-git
+          path: ~/.local/vci-git-2.43.7
+          key: ${{ steps.stock-git-key.outputs.key }}
+      - name: Install stock git 2.43.7
+        run: |
+          set -euo pipefail
+          prefix="$HOME/.local/vci-git-2.43.7"
+          if [ ! -x "$prefix/bin/git" ]; then
+            need=()
+            for pkg in zlib1g-dev libssl-dev libcurl4-openssl-dev libexpat1-dev; do
+              dpkg -s "$pkg" >/dev/null 2>&1 || need+=("$pkg")
+            done
+            if [ "${#need[@]}" -gt 0 ]; then
+              sudo apt-get update -qq
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${need[@]}"
+            fi
+            work=$(mktemp -d)
+            trap 'rm -rf "$work"' EXIT
+            curl -fsSL --retry 3 -o "$work/git-2.43.7.tar.xz" \
+              https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.7.tar.xz
+            echo "657e2374455d9e62f6cdb3e7c55d867b6db5404d744e97e112cc5b0db687a19f  $work/git-2.43.7.tar.xz" | sha256sum -c -
+            tar -xJf "$work/git-2.43.7.tar.xz" -C "$work"
+            make -C "$work/git-2.43.7" -j"$(nproc)" \
+              prefix="$prefix" \
+              NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_SVN_TESTS=1 \
+              CFLAGS="-O2 -std=gnu17" \
+              all strip install >/dev/null
+          fi
+          export PATH="$prefix/bin:$PATH"
+          export GIT_EXEC_PATH="$prefix/libexec/git-core"
+          export GIT_TEMPLATE_DIR="$prefix/share/git-core/templates"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          {
+            echo "GIT_EXEC_PATH=$GIT_EXEC_PATH"
+            echo "GIT_TEMPLATE_DIR=$GIT_TEMPLATE_DIR"
+          } >> "$GITHUB_ENV"
+          echo "which git: $(command -v git)"
+          git_ver=$(git --version)
+          echo "$git_ver"
+          echo "git exec-path: $(git --exec-path)"
+          case "$git_ver" in
+            "git version 2.43."*) ;;
+            *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
+          esac
+      - uses: actions/cache/save@v4
+        if: steps.stock-git-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: ~/.local/vci-git-2.43.7
+          key: ${{ steps.stock-git-key.outputs.key }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        id: rust-cache
+        with:
+          shared-key: vci-git-v4-store-stock-git
           cache-on-failure: true
       - name: Prepare vci-git workspace cache key
         id: ws-key
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v2 --vci-git >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache store-stock-git-rewrite-ws-v3 --vci-git >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -745,34 +727,58 @@ jobs:
             target/debug/deps/libvci_core*
             target/debug/deps/libvci_store*
             target/debug/deps/libvci_git*
-            target/debug/deps/vci_git-*
-            target/debug/deps/store-*
-            target/debug/deps/store_*
-            target/debug/deps/repo-*
-            target/debug/deps/measure_run_state-*
+            target/debug/deps/store_rewrite_*
+            target/debug/deps/store_ref_damage-*
+            target/debug/deps/store_history_rewrite-*
+            target/debug/deps/store_robustness-*
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
+            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Rewrite git store tests
-        shell: bash
+        env:
+          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git_ver=$(git --version)
+          echo "$git_ver ($(command -v git))"
+          case "$git_ver" in
+            "git version 2.43."*) ;;
+            *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
+          esac
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
           json=$(mktemp)
-          trap 'rm -f "$json"' EXIT
-          cargo test --locked --no-run --message-format=json -p vci-git \
-            --test store_rewrite_killed \
-            --test store_rewrite_stale_cache \
-            --test store_ref_damage \
-            --test store_history_rewrite \
-            --test store_robustness >"$json"
+          err_log=$(mktemp)
+          trap 'rm -f "$json" "$err_log"' EXIT
+          cargo_args=(
+            --locked --no-run --message-format=json -p vci-git
+            --test store_rewrite_killed
+            --test store_rewrite_stale_cache
+            --test store_ref_damage
+            --test store_history_rewrite
+            --test store_robustness
+          )
+          if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+            rc=0
+            cargo test "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
+            cat "$err_log" >&2
+            if [ "$rc" -ne 0 ]; then
+              if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
+                cargo test "${cargo_args[@]}" >"$json"
+              else
+                exit "$rc"
+              fi
+            fi
+          else
+            cargo test "${cargo_args[@]}" >"$json"
+          fi
+          scripts/ci-ws-cache.sh save-manifest --vci-git
           bins=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++')
@@ -815,6 +821,27 @@ jobs:
           wait "$p3" || fail=1
           wait "$p4" || fail=1
           exit "$fail"
+      - uses: actions/cache/save@v4
+        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/build/vci-core
+            target/debug/build/vci-store
+            target/debug/build/vci-git
+            target/debug/deps/libvci_core*
+            target/debug/deps/libvci_store*
+            target/debug/deps/libvci_git*
+            target/debug/deps/store_rewrite_*
+            target/debug/deps/store_ref_damage-*
+            target/debug/deps/store_history_rewrite-*
+            target/debug/deps/store_robustness-*
+            target/debug/.fingerprint/vci-core-*
+            target/debug/.fingerprint/vci-store-*
+            target/debug/.fingerprint/vci-git-*
+            target/debug/.vci-ci-src-manifest.tsv
+            ~/.cargo/registry/index
+          key: ${{ steps.ws-key.outputs.key }}
 
   # The heaviest git-meta integration suites (store_lazy and store_drop_cost)
   # on stock Ubuntu 24.04 git 2.43, in their own job beside store-stock-git.
@@ -827,101 +854,77 @@ jobs:
   store-stock-git-lazy:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    container: ubuntu:24.04
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - name: Compute stock git apt cache key
-        id: apt-key
-        shell: bash
-        run: |
-          set -euo pipefail
-          status_hash=$(sha256sum /var/lib/dpkg/status | cut -c1-16)
-          echo "key=store-stock-git-apt-ubuntu2404-${status_hash}-v1" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
-        id: apt-cache
-        with:
-          path: /var/cache/apt/archives
-          key: ${{ steps.apt-key.outputs.key }}
-      - name: Download stock git packages
-        if: steps.apt-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -f /etc/apt/apt.conf.d/docker-clean
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --download-only --no-install-recommends \
-            git ca-certificates gcc libc6-dev python3 zstd
-          rm -rf /var/cache/apt/archives/partial /var/cache/apt/archives/lock
-      - uses: actions/cache/save@v4
-        if: steps.apt-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        with:
-          path: /var/cache/apt/archives
-          key: ${{ steps.apt-key.outputs.key }}
-      - name: Stock git and packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p /var/cache/apt/archives/partial
-          dpkg_opts=(-o Dpkg::Options::="--force-unsafe-io")
-          if compgen -G '/var/cache/apt/archives/*.deb' >/dev/null; then
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-download --no-install-recommends \
-              "${dpkg_opts[@]}" /var/cache/apt/archives/*.deb || {
-                apt-get update -qq
-                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-                  "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
-              }
-          else
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-              "${dpkg_opts[@]}" git ca-certificates gcc libc6-dev python3 zstd
-          fi
-          rm -f /var/cache/apt/archives/*.deb
-          git --version
-          zstd --version
-      - uses: actions/cache/restore@v4
-        id: rustup-cache
-        with:
-          path: |
-            /github/home/.rustup
-            /github/home/.cargo/bin
-            /github/home/.cargo/registry
-            /github/home/.cargo/git
-          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
-      - name: A Rust toolchain
-        run: |
-          if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          fi
-          export PATH="$HOME/.cargo/bin:$PATH"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          cargo --version
-          rustc --version
-      - uses: actions/cache/save@v4
-        if: steps.rustup-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        with:
-          path: |
-            /github/home/.rustup
-            /github/home/.cargo/bin
-            /github/home/.cargo/registry
-            /github/home/.cargo/git
-          key: store-stock-git-rustup-${{ runner.os }}-stable-v1
       - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Compute stock git 2.43 cache key
+        id: stock-git-key
+        run: |
+          set -euo pipefail
+          os_hash=$(sha256sum /etc/os-release | cut -c1-12)
+          echo "key=stock-git-2.43.7-${RUNNER_OS}-${RUNNER_ARCH}-${os_hash}-v1" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: stock-git-cache
         with:
-          shared-key: vci-git-v3-store-stock-git
+          path: ~/.local/vci-git-2.43.7
+          key: ${{ steps.stock-git-key.outputs.key }}
+      - name: Install stock git 2.43.7
+        run: |
+          set -euo pipefail
+          prefix="$HOME/.local/vci-git-2.43.7"
+          if [ ! -x "$prefix/bin/git" ]; then
+            need=()
+            for pkg in zlib1g-dev libssl-dev libcurl4-openssl-dev libexpat1-dev; do
+              dpkg -s "$pkg" >/dev/null 2>&1 || need+=("$pkg")
+            done
+            if [ "${#need[@]}" -gt 0 ]; then
+              sudo apt-get update -qq
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${need[@]}"
+            fi
+            work=$(mktemp -d)
+            trap 'rm -rf "$work"' EXIT
+            curl -fsSL --retry 3 -o "$work/git-2.43.7.tar.xz" \
+              https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.7.tar.xz
+            echo "657e2374455d9e62f6cdb3e7c55d867b6db5404d744e97e112cc5b0db687a19f  $work/git-2.43.7.tar.xz" | sha256sum -c -
+            tar -xJf "$work/git-2.43.7.tar.xz" -C "$work"
+            make -C "$work/git-2.43.7" -j"$(nproc)" \
+              prefix="$prefix" \
+              NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_SVN_TESTS=1 \
+              CFLAGS="-O2 -std=gnu17" \
+              all strip install >/dev/null
+          fi
+          export PATH="$prefix/bin:$PATH"
+          export GIT_EXEC_PATH="$prefix/libexec/git-core"
+          export GIT_TEMPLATE_DIR="$prefix/share/git-core/templates"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          {
+            echo "GIT_EXEC_PATH=$GIT_EXEC_PATH"
+            echo "GIT_TEMPLATE_DIR=$GIT_TEMPLATE_DIR"
+          } >> "$GITHUB_ENV"
+          echo "which git: $(command -v git)"
+          git_ver=$(git --version)
+          echo "$git_ver"
+          echo "git exec-path: $(git --exec-path)"
+          case "$git_ver" in
+            "git version 2.43."*) ;;
+            *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
+          esac
+      - uses: actions/cache/save@v4
+        if: steps.stock-git-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: ~/.local/vci-git-2.43.7
+          key: ${{ steps.stock-git-key.outputs.key }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        id: rust-cache
+        with:
+          shared-key: vci-git-v4-store-stock-git
           cache-on-failure: true
       - name: Prepare vci-git workspace cache key
         id: ws-key
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v2 --vci-git >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache store-stock-git-lazy-ws-v3 --vci-git >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -932,29 +935,52 @@ jobs:
             target/debug/deps/libvci_core*
             target/debug/deps/libvci_store*
             target/debug/deps/libvci_git*
-            target/debug/deps/vci_git-*
-            target/debug/deps/store-*
-            target/debug/deps/store_*
-            target/debug/deps/repo-*
-            target/debug/deps/measure_run_state-*
+            target/debug/deps/store_lazy-*
+            target/debug/deps/store_drop_cost-*
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
+            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Lazy git store tests
-        shell: bash
+        env:
+          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git_ver=$(git --version)
+          echo "$git_ver ($(command -v git))"
+          case "$git_ver" in
+            "git version 2.43."*) ;;
+            *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
+          esac
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
           json=$(mktemp)
-          trap 'rm -f "$json"' EXIT
-          cargo test --locked --no-run --message-format=json -p vci-git --test store_lazy --test store_drop_cost >"$json"
+          err_log=$(mktemp)
+          trap 'rm -f "$json" "$err_log"' EXIT
+          cargo_args=(
+            --locked --no-run --message-format=json -p vci-git
+            --test store_lazy --test store_drop_cost
+          )
+          if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+            rc=0
+            cargo test "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
+            cat "$err_log" >&2
+            if [ "$rc" -ne 0 ]; then
+              if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
+                cargo test "${cargo_args[@]}" >"$json"
+              else
+                exit "$rc"
+              fi
+            fi
+          else
+            cargo test "${cargo_args[@]}" >"$json"
+          fi
+          scripts/ci-ws-cache.sh save-manifest --vci-git
           bins=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++')
@@ -973,6 +999,25 @@ jobs:
           wait "$p_drop" || fail=1
           wait "$p_rest" || fail=1
           exit "$fail"
+      - uses: actions/cache/save@v4
+        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/build/vci-core
+            target/debug/build/vci-store
+            target/debug/build/vci-git
+            target/debug/deps/libvci_core*
+            target/debug/deps/libvci_store*
+            target/debug/deps/libvci_git*
+            target/debug/deps/store_lazy-*
+            target/debug/deps/store_drop_cost-*
+            target/debug/.fingerprint/vci-core-*
+            target/debug/.fingerprint/vci-store-*
+            target/debug/.fingerprint/vci-git-*
+            target/debug/.vci-ci-src-manifest.tsv
+            ~/.cargo/registry/index
+          key: ${{ steps.ws-key.outputs.key }}
 
   # The store contract, SQLite and PostgreSQL crates' tests and conformance
   # suites. None of these invoke git, so the job uses the native runner image
@@ -1252,7 +1297,7 @@ jobs:
           cache-on-failure: true
       - name: Prepare libsql workspace cache key
         id: ws-key
-        run: scripts/ci-ws-cache.sh prepare-cache store-libsql-ws-v1 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache store-libsql-ws-v2 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -1265,16 +1310,38 @@ jobs:
             target/debug/deps/format3-*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
+            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: libSQL store tests
+        env:
+          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           scripts/ci-ws-cache.sh restore-mtimes
           json=$(mktemp)
-          trap 'rm -f "$json"' EXIT
-          cargo test --locked --no-run --message-format=json -p vci-store-libsql >"$json"
+          err_log=$(mktemp)
+          trap 'rm -f "$json" "$err_log"' EXIT
+          cargo_args=(--locked -p vci-store-libsql)
+          offline_args=()
+          if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+            offline_args=(--offline)
+            rc=0
+            cargo test --no-run --message-format=json "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
+            cat "$err_log" >&2
+            if [ "$rc" -ne 0 ]; then
+              if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
+                echo "store-stock-git-libsql: --offline compile missed local registry; retrying online" >&2
+                offline_args=()
+                cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+              else
+                exit "$rc"
+              fi
+            fi
+          else
+            cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+          fi
           scripts/ci-ws-cache.sh save-manifest
           scripts/ci-bg.sh wait libsql-sqld
           mapfile -t bins < <(
@@ -1283,46 +1350,66 @@ jobs:
               | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++'
           )
           libsql_bin=""
+          conf_bin=""
           other_bins=()
           for b in "${bins[@]}"; do
-            if [[ "$(basename "$b")" == libsql-* ]]; then
-              libsql_bin="$b"
-            else
-              other_bins+=("$b")
-            fi
+            case "$(basename "$b")" in
+              libsql-*) libsql_bin="$b" ;;
+              conformance-*) conf_bin="$b" ;;
+              *) other_bins+=("$b") ;;
+            esac
           done
           test -x "$libsql_bin"
           quiet_tests=(
             a_write_sends_its_transactions_without_a_pause
             a_write_sizes_its_transactions_from_their_commit_times
           )
+          longest_test="a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds"
           slow_tests=(
-            a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds
             a_write_out_of_time_is_sent_again_past_the_time_bound
             writes_out_of_time_are_sent_again_within_a_bounded_time
             removing_manifests_keeps_to_the_time_for_writes
+            a_write_out_of_time_is_sent_again_only_when_the_server_lacks_it
+            a_write_whose_question_goes_unanswered_is_sent_again
           )
-          skip_args=()
+          skip_args=(--skip "$longest_test")
           for t in "${quiet_tests[@]}" "${slow_tests[@]}"; do
             skip_args+=(--skip "$t")
           done
-          "$libsql_bin" --exact "${slow_tests[@]}" --test-threads=4 &
+          # Run the single longest timer test, the 5 other slow timer tests,
+          # the remaining libsql tests, the 132-test conformance binary, the
+          # smaller binaries, and doctests concurrently from t=0 so doctests
+          # and conformance never trail behind the parallel wave.
+          "$libsql_bin" --exact "$longest_test" --test-threads=1 &
+          p_longest=$!
+          "$libsql_bin" --exact "${slow_tests[@]}" --test-threads=5 &
           p_slow=$!
-          "$libsql_bin" "${skip_args[@]}" --test-threads=6 &
+          "$libsql_bin" "${skip_args[@]}" --test-threads=8 &
           p_libsql=$!
+          p_conf=""
+          if [ -n "$conf_bin" ]; then
+            "$conf_bin" --test-threads=3 &
+            p_conf=$!
+          fi
           (
             rc=0
             for b in "${other_bins[@]}"; do
               "$b" --test-threads=2 || rc=1
             done
-            cargo test --locked --doc -p vci-store-libsql || rc=1
             exit "$rc"
           ) &
           p_other=$!
+          cargo test --doc "${cargo_args[@]}" "${offline_args[@]}" &
+          p_doc=$!
           fail=0
+          wait "$p_longest" || fail=1
           wait "$p_slow" || fail=1
           wait "$p_libsql" || fail=1
+          if [ -n "$p_conf" ]; then
+            wait "$p_conf" || fail=1
+          fi
           wait "$p_other" || fail=1
+          wait "$p_doc" || fail=1
           for t in "${quiet_tests[@]}"; do
             "$libsql_bin" --exact "$t" --test-threads=1 || fail=1
           done
@@ -1343,6 +1430,7 @@ jobs:
             target/debug/deps/format3-*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
+            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
 
   # The store crates' rustdoc: vci-store is the contract a backend implements
@@ -1760,66 +1848,106 @@ jobs:
         # Run the non-libsql half of store_backends; store-cli-libsql runs
         # the complementary libsql filter and store-cli-credential runs
         # store_select in parallel so every test lands in exactly one job.
-        # Launch the 17 non-live-Postgres tests (TCP timeout, 3 heavy SQLite,
-        # and 13 SQLite/git-meta tests) immediately while PostgreSQL 16 finishes
-        # pulling/booting in the background, then launch the 6 live-Postgres
-        # tests as soon as postgres:16 accepts connections.
+        # Launch the timer-bound silent-port timeout test in the background
+        # alongside a 4-worker LPT queue over the remaining 22 tests, starting
+        # non-Postgres tests immediately and streaming Postgres tests into the
+        # same worker pool as soon as postgres:16 accepts connections.
         env:
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           json=$(mktemp)
-          trap 'rm -f "$json"' EXIT
+          pg_rc_file=$(mktemp)
+          trap 'rm -f "$json" "$pg_rc_file"' EXIT
           cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
           bin=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
+          export VCI_STORE_BACKENDS_BIN="$bin"
           fail=0
-          sqlite_rest_skip=(--skip libsql --skip postgres)
+          timeout_test="a_postgres_server_that_never_answers_fails_open_in_time"
+          warm_skip=""
           if [ "${VCI_GO_OVERLAY_WARM:-0}" != "1" ]; then
             # Run one short Go-backed test alone first so the vci-overlaid Go
             # stdlib (internal/testlog + os/time hooks) is compiled once into
-            # GOCACHE instead of colliding with the parallel pools.
-            "$bin" --exact nothing_configured_is_git_meta_and_pushes || fail=1
-            sqlite_rest_skip+=(--skip nothing_configured_is_git_meta_and_pushes)
+            # GOCACHE instead of colliding with the parallel pool.
+            warm_skip="nothing_configured_is_git_meta_and_pushes"
+            "$bin" --exact "$warm_skip" || fail=1
           fi
-          listed=$("$bin" --list 2>/dev/null || true)
-          heavy_sqlite=()
-          for t in \
-            sqlite_supersedes_and_prunes \
-            sqlite_runs_plans_and_explains \
-            sqlite_reads_the_candidates_it_set_aside; do
-            if printf '%s\n' "$listed" | grep -qx "${t}: test"; then
-              heavy_sqlite+=("$t")
-              sqlite_rest_skip+=(--skip "$t")
-            fi
-          done
-          "$bin" --exact a_postgres_server_that_never_answers_fails_open_in_time &
+          "$bin" --exact "$timeout_test" --test-threads=1 &
           p_timeout=$!
-          p_heavy=""
-          if [ "${#heavy_sqlite[@]}" -gt 0 ]; then
-            "$bin" --exact "${heavy_sqlite[@]}" --test-threads=3 &
-            p_heavy=$!
-          fi
-          "$bin" "${sqlite_rest_skip[@]}" --test-threads=3 &
-          p_rest=$!
-          p_pg=""
-          if scripts/ci-bg.sh wait store-cli-services; then
-            "$bin" postgres --skip libsql --skip a_postgres_server_that_never_answers_fails_open_in_time --test-threads=3 &
-            p_pg=$!
+
+          jobs=$(nproc 2>/dev/null || echo 4)
+          run_one() {
+            "$VCI_STORE_BACKENDS_BIN" --exact "$1" --test-threads=1
+          }
+          export -f run_one
+
+          emit_tests() {
+            python3 - "$bin" "$1" "$timeout_test" "$warm_skip" <<'PY'
+          import subprocess, sys
+
+          exe, mode, timeout_test, warm_skip = sys.argv[1:5]
+          out = subprocess.check_output([exe, "--list"], text=True)
+          priority = {
+              "postgres_supersedes_and_prunes": 0,
+              "sqlite_prunes_format_3_records_by_columns_confirmed_by_the_statement": 1,
+              "sqlite_store_upgrade_begins_and_finishes": 2,
+              "sqlite_prune_reads_a_format_1_value_under_a_frames_columns_before_counting_manifests": 3,
+              "sqlite_supersedes_and_prunes": 4,
+              "sqlite_runs_plans_and_explains": 5,
+              "sqlite_reads_the_candidates_it_set_aside": 6,
+              "postgres_store_upgrade_begins_and_finishes": 7,
+              "postgres_runs_plans_and_explains": 8,
+              "sqlite_prune_keep_orders_a_unit_by_the_signed_issue_time_not_by_the_key_hint": 9,
+              "postgres_ci_stores_only_with_push": 10,
+              "unreachable_postgres_fails_open_and_keeps_its_secret": 11,
+              "postgres_has_nothing_to_fetch_or_push": 12,
+              "a_2_8_binary_fails_open_on_a_format_3_git_meta_store": 98,
+              "a_2_8_binary_fails_open_on_a_format_3_sqlite_file": 99,
+          }
+          items = []
+          for line in out.splitlines():
+              if not line.endswith(": test"):
+                  continue
+              name = line[:-6]
+              if "libsql" in name or name == timeout_test or (warm_skip and name == warm_skip):
+                  continue
+              is_pg = "postgres" in name
+              if mode == "non_pg" and is_pg:
+                  continue
+              if mode == "pg" and not is_pg:
+                  continue
+              items.append((priority.get(name, 20), name))
+          items.sort()
+          for _, name in items:
+              sys.stdout.write(name + "\0")
+          PY
+          }
+
+          if [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/store-cli-services.status" ]; then
+            if scripts/ci-bg.sh wait store-cli-services; then
+              emit_tests all | xargs -0 -n1 -P "$jobs" bash -c 'run_one "$1"' _ || fail=1
+            else
+              fail=1
+            fi
           else
-            fail=1
+            echo 0 >"$pg_rc_file"
+            {
+              emit_tests non_pg
+              if scripts/ci-bg.sh wait store-cli-services >&2; then
+                emit_tests pg
+              else
+                echo 1 >"$pg_rc_file"
+              fi
+            } | xargs -0 -n1 -P "$jobs" bash -c 'run_one "$1"' _ || fail=1
+            if [ "$(cat "$pg_rc_file")" -ne 0 ]; then
+              fail=1
+            fi
           fi
           wait "$p_timeout" || fail=1
-          if [ -n "$p_pg" ]; then
-            wait "$p_pg" || fail=1
-          fi
-          if [ -n "$p_heavy" ]; then
-            wait "$p_heavy" || fail=1
-          fi
-          wait "$p_rest" || fail=1
           exit "$fail"
       - uses: actions/cache/save@v4
         if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
@@ -1958,21 +2086,55 @@ jobs:
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
+          export VCI_STORE_BACKENDS_BIN="$bin"
           fail=0
-          rest_args=(libsql --skip a_libsql_server_that_never_answers_fails_open_in_time)
+          timeout_test="a_libsql_server_that_never_answers_fails_open_in_time"
+          warm_skip=""
           if [ "${VCI_GO_OVERLAY_WARM:-0}" != "1" ]; then
             # Run one short libSQL test alone first so the vci-overlaid Go stdlib
             # is compiled once into GOCACHE instead of colliding with the timeout
-            # test or 5 parallel test threads.
-            "$bin" --exact libsql_has_nothing_to_fetch_or_push || fail=1
-            rest_args+=(--skip libsql_has_nothing_to_fetch_or_push)
+            # test or parallel worker pool.
+            warm_skip="libsql_has_nothing_to_fetch_or_push"
+            "$bin" --exact "$warm_skip" || fail=1
           fi
-          "$bin" --exact a_libsql_server_that_never_answers_fails_open_in_time &
+          "$bin" --exact "$timeout_test" --test-threads=1 &
           p_timeout=$!
-          "$bin" "${rest_args[@]}" --test-threads=5 &
-          p_rest=$!
+          jobs=$(nproc 2>/dev/null || echo 4)
+          run_one() {
+            "$VCI_STORE_BACKENDS_BIN" --exact "$1" --test-threads=1
+          }
+          export -f run_one
+          python3 - "$bin" "$timeout_test" "$warm_skip" <<'PY' \
+            | xargs -0 -n1 -P "$jobs" bash -c 'run_one "$1"' _ || fail=1
+          import subprocess, sys
+
+          exe, timeout_test, warm_skip = sys.argv[1:4]
+          out = subprocess.check_output([exe, "--list"], text=True)
+          priority = {
+              "libsql_replica_supersedes_and_prunes": 0,
+              "libsql_remote_supersedes_and_prunes": 1,
+              "libsql_supersedes_and_prunes": 2,
+              "libsql_replica_runs_plans_and_explains": 3,
+              "libsql_runs_plans_and_explains": 4,
+              "libsql_remote_runs_plans_and_explains": 5,
+              "unreachable_libsql_fails_open_and_keeps_its_tokens": 6,
+              "libsql_remote_reads_newer_candidates_after_an_inputs_failure": 7,
+              "a_2_8_binary_fails_open_on_a_format_3_libsql_namespace": 98,
+              "a_2_8_binary_fails_open_on_a_format_3_libsql_replica": 99,
+          }
+          items = []
+          for line in out.splitlines():
+              if not line.endswith(": test"):
+                  continue
+              name = line[:-6]
+              if "libsql" not in name or name == timeout_test or (warm_skip and name == warm_skip):
+                  continue
+              items.append((priority.get(name, 20), name))
+          items.sort()
+          for _, name in items:
+              sys.stdout.write(name + "\0")
+          PY
           wait "$p_timeout" || fail=1
-          wait "$p_rest" || fail=1
           exit "$fail"
       - uses: actions/cache/save@v4
         if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
@@ -2099,6 +2261,7 @@ jobs:
         run: scripts/ci-bg.sh wait libsql-sqld
       - name: Store selection and libSQL tokens against a server that checks them
         env:
+          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: scripts/ci-credential-tests.sh
       - uses: actions/cache/save@v4
