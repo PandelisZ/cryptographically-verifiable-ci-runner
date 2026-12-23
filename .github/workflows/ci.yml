@@ -1408,13 +1408,13 @@ jobs:
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
           fail=0
-          # Both replica threads in the timeout test sleep 5 s on a silent
-          # port before invoking `vci run`; run one short libSQL test beside
-          # that sleep so the vci-overlaid Go stdlib is compiled once into
-          # GOCACHE instead of 6x concurrently.
+          # Run one short libSQL test alone first so the vci-overlaid Go stdlib
+          # is compiled once into GOCACHE instead of colliding with the timeout
+          # test or 5 parallel test threads; the ~13 s timeout test then stays
+          # hidden behind the remaining 17 tests.
+          "$bin" --exact libsql_has_nothing_to_fetch_or_push || fail=1
           "$bin" --exact a_libsql_server_that_never_answers_fails_open_in_time &
           p_timeout=$!
-          "$bin" --exact libsql_has_nothing_to_fetch_or_push || fail=1
           "$bin" libsql \
             --skip a_libsql_server_that_never_answers_fails_open_in_time \
             --skip libsql_has_nothing_to_fetch_or_push \
