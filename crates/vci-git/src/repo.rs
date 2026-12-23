@@ -598,6 +598,9 @@ impl Repo {
     /// True if the work tree or index differs from HEAD, or there are
     /// untracked (non-ignored) files. Does not write the index.
     pub fn is_dirty(&self) -> Result<bool, GitError> {
+        if let Some(dirty) = gix_read::is_dirty(&self.root) {
+            return Ok(dirty);
+        }
         let out = self
             .git()
             .args([

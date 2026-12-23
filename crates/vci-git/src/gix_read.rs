@@ -1956,6 +1956,995 @@ pub(crate) fn index_gitlinks(root: &Utf8Path) -> Option<Vec<String>> {
     Some(paths)
 }
 
+/// Fast in-process equivalent of
+/// `git status --porcelain=v1 -z --untracked-files=normal --ignore-submodules=none`
+/// returning whether the worktree or index is dirty.
+///
+/// Never mutates `.git/index` and never triggers promisor network fetches.
+/// Returns `None` on any repository configuration or state that requires full
+/// `git status` semantics (clean/smudge filters, `.gitattributes`, non-default
+/// `core.autocrlf`/`core.eol`/`core.filemode`/`core.symlinks`/`core.ignorecase`,
+/// sparse checkout, split index, SHA-256, bare repo, or I/O errors), so the
+/// caller falls back cleanly to `git status`.
+pub(crate) fn is_dirty(root: &Utf8Path) -> Option<bool> {
+    let _s = vci_core::span!(debug, "vci.gix", op = "is_dirty");
+    is_dirty_depth(root, 0)
+}
+
+fn has_non_comment_lines(path: &Path) -> Option<bool> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            for line in bytes.split(|&b| b == b'\n') {
+                let trimmed = line
+                    .iter()
+                    .copied()
+                    .skip_while(|b| b.is_ascii_whitespace())
+                    .collect::<Vec<u8>>();
+                if !trimmed.is_empty() && trimmed[0] != b'#' {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+fn config_bool_or(config: &gix::config::Snapshot<'_>, key: &str, default: bool) -> Option<bool> {
+    match config.boolean(key) {
+        Some(v) => Some(v),
+        None => {
+            if config.string(key).is_some() {
+                None
+            } else {
+                Some(default)
+            }
+        }
+    }
+}
+
+fn tree_mode_matches_index(
+    tree_mode: gix::objs::tree::EntryMode,
+    index_mode: gix::index::entry::Mode,
+) -> Option<bool> {
+    use gix::index::entry::Mode;
+    use gix::objs::tree::EntryKind;
+    match tree_mode.kind() {
+        EntryKind::Blob => Some(index_mode == Mode::FILE),
+        EntryKind::BlobExecutable => Some(index_mode == Mode::FILE_EXECUTABLE),
+        EntryKind::Link => Some(index_mode == Mode::SYMLINK),
+        EntryKind::Commit => Some(index_mode == Mode::COMMIT),
+        EntryKind::Tree => None,
+    }
+}
+
+/// Compare `tree_id` against `index.entries()` in depth-first git tree order
+/// (which equals index path byte-lexicographical order).
+/// Returns `Some(true)` if any entry differs (dirty), `Some(false)` if all
+/// entries in this subtree match, or `None` on missing tree / ODB error.
+fn compare_tree_to_index(
+    odb: &gix::OdbHandle,
+    tree_id: gix::ObjectId,
+    index: &gix::index::State,
+    cursor: &mut usize,
+    prefix: &mut Vec<u8>,
+) -> Option<bool> {
+    let mut buf = Vec::new();
+    let data = match odb.try_find(&tree_id, &mut buf) {
+        Ok(Some(d)) if d.kind == Kind::Tree => d,
+        _ => return None,
+    };
+    let tree = gix::objs::TreeRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+    let entries: Vec<(gix::objs::tree::EntryMode, Vec<u8>, gix::ObjectId)> = tree
+        .entries
+        .into_iter()
+        .map(|e| (e.mode, e.filename.as_bytes().to_vec(), e.oid.to_owned()))
+        .collect();
+    drop(buf);
+
+    let base_len = prefix.len();
+    for (mode, filename, oid) in entries {
+        prefix.truncate(base_len);
+        if base_len > 0 {
+            prefix.push(b'/');
+        }
+        prefix.extend_from_slice(&filename);
+        if mode.is_tree() {
+            if compare_tree_to_index(odb, oid, index, cursor, prefix)? {
+                return Some(true);
+            }
+        } else {
+            let Some(entry) = index.entries().get(*cursor) else {
+                return Some(true);
+            };
+            if entry.path(index).as_bytes() != prefix.as_slice() {
+                return Some(true);
+            }
+            if entry.id != oid {
+                return Some(true);
+            }
+            if !tree_mode_matches_index(mode, entry.mode)? {
+                return Some(true);
+            }
+            *cursor += 1;
+        }
+    }
+    prefix.truncate(base_len);
+    Some(false)
+}
+
+fn sha1_blob_bytes(bytes: &[u8]) -> gix::ObjectId {
+    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    let header = format!("blob {}\0", bytes.len());
+    hasher.update(header.as_bytes());
+    hasher.update(bytes);
+    hasher.try_finalize().expect("sha1 digest")
+}
+
+fn sha1_blob_file(path: &Path) -> std::io::Result<gix::ObjectId> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    let header = format!("blob {len}\0");
+    hasher.update(header.as_bytes());
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    if total != len {
+        // File changed size while reading; signal caller via unexpected error
+        // so it falls back to git status.
+        return Err(std::io::Error::other("file size changed during read"));
+    }
+    Ok(hasher.try_finalize().expect("sha1 digest"))
+}
+
+#[cfg(unix)]
+fn stat_matches_non_racy(
+    entry: &gix::index::Entry,
+    meta: &std::fs::Metadata,
+    idx_mtime_sec: i64,
+    idx_mtime_nsec: i64,
+) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    if entry.stat.size == 0 || meta.len() != u64::from(entry.stat.size) {
+        return false;
+    }
+    if !(entry.stat.mtime.secs == (meta.mtime() as u32)
+        && entry.stat.mtime.nsecs == (meta.mtime_nsec() as u32)
+        && entry.stat.ctime.secs == (meta.ctime() as u32)
+        && entry.stat.ctime.nsecs == (meta.ctime_nsec() as u32)
+        && entry.stat.dev == (meta.dev() as u32)
+        && entry.stat.ino == (meta.ino() as u32)
+        && entry.stat.uid == meta.uid()
+        && entry.stat.gid == meta.gid())
+    {
+        return false;
+    }
+    // Racy-git check: strictly earlier whole second is always non-racy.
+    // When both `.git/index` and the entry carry sub-second timestamps, mirror
+    // `gix_index::entry::Stat::is_racy(..., use_nsec: true)` with a 10 ms
+    // safety margin (>2 Linux HZ=250 coarse ticks) so freshly cloned files
+    // written well before `.git/index` avoid full-repo re-hashing while any
+    // same-tick edit is still hashed.
+    if meta.mtime() < idx_mtime_sec && meta.ctime() < idx_mtime_sec {
+        return true;
+    }
+    if idx_mtime_nsec != 0 && entry.stat.mtime.nsecs != 0 && entry.stat.ctime.nsecs != 0 {
+        const RACY_MARGIN_NS: i128 = 10_000_000;
+        let idx_ns = i128::from(idx_mtime_sec) * 1_000_000_000 + i128::from(idx_mtime_nsec);
+        let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+        let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+        return (idx_ns - mtime_ns) >= RACY_MARGIN_NS && (idx_ns - ctime_ns) >= RACY_MARGIN_NS;
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn stat_matches_non_racy(
+    _entry: &gix::index::Entry,
+    _meta: &std::fs::Metadata,
+    _idx_mtime_sec: i64,
+    _idx_mtime_nsec: i64,
+) -> bool {
+    false
+}
+
+fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
+    use gix::index::entry::{Flags, Mode, Stage};
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    if depth > 4 {
+        return None;
+    }
+    let repo = open_with_config(root.as_std_path())?;
+    if repo.is_bare() {
+        return None;
+    }
+    let workdir = repo.workdir()?.to_path_buf();
+
+    // Guard against config knobs that alter clean/smudge, mode, or case semantics.
+    {
+        let cfg = repo.config_snapshot();
+        if let Some(autocrlf) = cfg.string("core.autocrlf")
+            && !autocrlf.eq_ignore_ascii_case(b"false")
+        {
+            return None;
+        }
+        if cfg.string("core.eol").is_some() {
+            return None;
+        }
+        if config_bool_or(&cfg, "core.ignorecase", false)? {
+            return None;
+        }
+        if !config_bool_or(&cfg, "core.filemode", true)? {
+            return None;
+        }
+        if !config_bool_or(&cfg, "core.symlinks", true)? {
+            return None;
+        }
+        if config_bool_or(&cfg, "core.precomposeunicode", false)? {
+            return None;
+        }
+        if config_bool_or(&cfg, "core.sparsecheckout", false)? {
+            return None;
+        }
+        if config_bool_or(&cfg, "core.splitindex", false)? {
+            return None;
+        }
+        if let Some(attr_file) = cfg.path("core.attributesfile")
+            && let Ok(p) = attr_file.interpolate(gix::config::path::interpolate::Context::default())
+            && has_non_comment_lines(p.as_ref())?
+        {
+            return None;
+        }
+    }
+    if has_non_comment_lines(&repo.common_dir().join("info/attributes"))?
+        || has_non_comment_lines(&repo.git_dir().join("info/attributes"))?
+    {
+        return None;
+    }
+
+    let index = repo.index_or_empty().ok()?;
+    if index.is_sparse() {
+        return None;
+    }
+
+    // Pre-scan index flags & tracked `.gitattributes`.
+    let entries = index.entries();
+    for entry in entries {
+        if entry.flags.contains(Flags::SKIP_WORKTREE) {
+            return None;
+        }
+        if entry.stage() != Stage::Unconflicted || entry.flags.contains(Flags::INTENT_TO_ADD) {
+            return Some(true);
+        }
+        let p = entry.path(&index);
+        if p == b".gitattributes" || p.ends_with(b"/.gitattributes") {
+            let full = workdir.join(gix::path::from_bstr(p));
+            if has_non_comment_lines(&full)? {
+                return None;
+            }
+        }
+    }
+
+    // Phase 1: HEAD vs Index (never touches promisor remotes).
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    {
+        let mut head_buf = Vec::new();
+        let head_res = resolve_head_commit_in_repo(&repo, &odb, &mut head_buf)?;
+        match head_res {
+            Err(()) => {
+                // Unborn HEAD: any staged entry means dirty.
+                if !entries.is_empty() {
+                    return Some(true);
+                }
+            }
+            Ok(head_id) => {
+                head_buf.clear();
+                let head_tree = match odb.try_find(&head_id, &mut head_buf) {
+                    Ok(Some(d)) if d.kind == Kind::Commit => {
+                        gix::objs::CommitRef::from_bytes(d.data, gix::hash::Kind::Sha1)
+                            .ok()?
+                            .tree()
+                    }
+                    _ => return None,
+                };
+                let mut cursor = 0usize;
+                let mut prefix = Vec::new();
+                if compare_tree_to_index(&odb, head_tree, &index, &mut cursor, &mut prefix)? {
+                    return Some(true);
+                }
+                if cursor != entries.len() {
+                    return Some(true);
+                }
+            }
+        }
+    }
+
+    // Phase 2: Index vs Worktree.
+    #[cfg(unix)]
+    let (idx_mtime_sec, idx_mtime_nsec): (i64, i64) = {
+        use std::os::unix::fs::MetadataExt as _;
+        match std::fs::metadata(repo.git_dir().join("index")) {
+            Ok(m) => (m.mtime(), m.mtime_nsec()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (i64::MAX, 0),
+            Err(_) => return None,
+        }
+    };
+    #[cfg(not(unix))]
+    let (idx_mtime_sec, idx_mtime_nsec): (i64, i64) = (0, 0);
+
+    let mut tracked_files: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
+    let mut tracked_dirs: HashSet<&[u8]> = HashSet::new();
+    let mut submodule_paths: HashSet<&[u8]> = HashSet::new();
+    let mut submodules: Vec<usize> = Vec::new();
+    let mut need_hash: Vec<usize> = Vec::new();
+
+    for (i, entry) in entries.iter().enumerate() {
+        let rel_bytes: &[u8] = entry.path(&index).as_ref();
+        // Record ancestor directories using zero-copy slices into index backing.
+        let mut search = rel_bytes;
+        while let Some(pos) = search.rfind_byte(b'/') {
+            let parent = &rel_bytes[..pos];
+            if !tracked_dirs.insert(parent) {
+                break;
+            }
+            search = parent;
+        }
+        if entry.mode == Mode::COMMIT {
+            submodule_paths.insert(rel_bytes);
+            if !entry.flags.contains(Flags::ASSUME_VALID) {
+                submodules.push(i);
+            }
+            continue;
+        }
+        tracked_files.insert(rel_bytes);
+        if entry.flags.contains(Flags::ASSUME_VALID) {
+            continue;
+        }
+
+        let full = workdir.join(gix::path::from_bstr(entry.path(&index)));
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(true),
+            Err(_) => return None,
+        };
+        let ft = meta.file_type();
+        match entry.mode {
+            Mode::SYMLINK => {
+                if !ft.is_symlink() {
+                    return Some(true);
+                }
+                let target = std::fs::read_link(&full).ok()?;
+                #[cfg(unix)]
+                let target_bytes = {
+                    use std::os::unix::ffi::OsStrExt as _;
+                    target.as_os_str().as_bytes()
+                };
+                #[cfg(not(unix))]
+                let target_bytes = target.to_str()?.as_bytes();
+                if sha1_blob_bytes(target_bytes) != entry.id {
+                    return Some(true);
+                }
+            }
+            Mode::FILE | Mode::FILE_EXECUTABLE => {
+                if !ft.is_file() {
+                    return Some(true);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let is_exec = (meta.mode() & 0o100) != 0;
+                    if is_exec != (entry.mode == Mode::FILE_EXECUTABLE) {
+                        return Some(true);
+                    }
+                }
+                if !stat_matches_non_racy(entry, &meta, idx_mtime_sec, idx_mtime_nsec) {
+                    need_hash.push(i);
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    // Hash racy or stat-mismatched regular files against their index OIDs
+    // (parallelized across up to 4 threads when there are many racy entries,
+    // such as on a fresh/partial clone). Never touches ODB or promisor.
+    if !need_hash.is_empty() {
+        let threads = if need_hash.len() >= 16 {
+            std::thread::available_parallelism()
+                .map(|n| n.get().min(4))
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        if threads <= 1 {
+            for &i in &need_hash {
+                let entry = &entries[i];
+                let full = workdir.join(gix::path::from_bstr(entry.path(&index)));
+                let oid = sha1_blob_file(&full).ok()?;
+                if oid != entry.id {
+                    return Some(true);
+                }
+            }
+        } else {
+            use std::sync::atomic::AtomicUsize;
+            let dirty = AtomicBool::new(false);
+            let io_err = AtomicBool::new(false);
+            let next = AtomicUsize::new(0);
+            let index_state: &gix::index::State = &index;
+            let need_ref: &[usize] = &need_hash;
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    let dirty_ref = &dirty;
+                    let io_err_ref = &io_err;
+                    let next_ref = &next;
+                    let workdir_ref = &workdir;
+                    s.spawn(move || {
+                        loop {
+                            if dirty_ref.load(AtomicOrdering::Relaxed)
+                                || io_err_ref.load(AtomicOrdering::Relaxed)
+                            {
+                                return;
+                            }
+                            let pos = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
+                            let Some(&i) = need_ref.get(pos) else {
+                                return;
+                            };
+                            let entry = &index_state.entries()[i];
+                            let full =
+                                workdir_ref.join(gix::path::from_bstr(entry.path(index_state)));
+                            match sha1_blob_file(&full) {
+                                Ok(oid) if oid != entry.id => {
+                                    dirty_ref.store(true, AtomicOrdering::Relaxed);
+                                    return;
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    io_err_ref.store(true, AtomicOrdering::Relaxed);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if dirty.load(AtomicOrdering::Relaxed) {
+                return Some(true);
+            }
+            if io_err.load(AtomicOrdering::Relaxed) {
+                return None;
+            }
+        }
+    }
+
+    // Check submodules (`--ignore-submodules=none` semantics).
+    for i in submodules {
+        let entry = &entries[i];
+        let full = workdir.join(gix::path::from_bstr(entry.path(&index)));
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(true),
+            Err(_) => return None,
+        };
+        if !meta.file_type().is_dir() {
+            return Some(true);
+        }
+        match std::fs::symlink_metadata(full.join(".git")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Uninitialized submodule: empty directory is clean; non-empty
+                // falls back to git.
+                let mut rd = std::fs::read_dir(&full).ok()?;
+                if rd.next().is_some() {
+                    return None;
+                }
+            }
+            Ok(_) => {
+                let sub_utf8 = Utf8PathBuf::from_path_buf(full).ok()?;
+                match head_commit(&sub_utf8)? {
+                    Ok(sub_head) => {
+                        if entry.id.to_hex() != sub_head {
+                            return Some(true);
+                        }
+                    }
+                    Err(()) => return Some(true),
+                }
+                if is_dirty_depth(&sub_utf8, depth + 1)? {
+                    return Some(true);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+
+    // Phase 3: Untracked non-ignored files (`--untracked-files=normal`).
+    let mut excludes = repo
+        .excludes(
+            &index,
+            None,
+            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        )
+        .ok()?;
+    let mut stack: Vec<(std::path::PathBuf, Vec<u8>)> = vec![(workdir, Vec::new())];
+    while let Some((dir_path, rel_prefix)) = stack.pop() {
+        let rd = std::fs::read_dir(&dir_path).ok()?;
+        for item in rd {
+            let item = item.ok()?;
+            let name_os = item.file_name();
+            #[cfg(unix)]
+            let name_bytes = {
+                use std::os::unix::ffi::OsStrExt as _;
+                name_os.as_bytes()
+            };
+            #[cfg(not(unix))]
+            let name_bytes = name_os.to_str()?.as_bytes();
+
+            if name_bytes == b".git" {
+                continue;
+            }
+            let mut rel = Vec::with_capacity(
+                rel_prefix.len() + usize::from(!rel_prefix.is_empty()) + name_bytes.len(),
+            );
+            if !rel_prefix.is_empty() {
+                rel.extend_from_slice(&rel_prefix);
+                rel.push(b'/');
+            }
+            rel.extend_from_slice(name_bytes);
+
+            let ft = item.file_type().ok()?;
+            if ft.is_dir() {
+                if submodule_paths.contains(rel.as_slice()) {
+                    continue;
+                }
+                if tracked_dirs.contains(rel.as_slice()) {
+                    stack.push((item.path(), rel));
+                    continue;
+                }
+                let excluded = excludes
+                    .at_path(gix::path::from_bstr(rel.as_bstr()), Some(Mode::DIR))
+                    .ok()?
+                    .is_excluded();
+                if excluded {
+                    continue;
+                }
+                // Untracked nested git repository is reported as dirty (`?? dir/`).
+                if std::fs::symlink_metadata(item.path().join(".git")).is_ok() {
+                    return Some(true);
+                }
+                stack.push((item.path(), rel));
+            } else {
+                if name_bytes == b".gitattributes" && has_non_comment_lines(&item.path())? {
+                    return None;
+                }
+                if tracked_files.contains(rel.as_slice()) {
+                    continue;
+                }
+                let excluded = excludes
+                    .at_path(gix::path::from_bstr(rel.as_bstr()), Some(Mode::FILE))
+                    .ok()?
+                    .is_excluded();
+                if !excluded {
+                    return Some(true);
+                }
+            }
+        }
+    }
+
+    Some(false)
+}
+
+/// Set one or more `(section, subsection, key, value)` entries in the
+/// repository's local `.git/config` atomically using `gix::lock::File` and
+/// `gix::config::File`.
+///
+/// Skips writing completely when every entry already has the exact desired
+/// value. Returns `None` on scrubbed git env, `GIT_CONFIG_PARAMETERS`, lock
+/// contention, or parse/IO errors so the caller can fall back to `git config`.
+pub(crate) fn config_set_entries(
+    root: &Utf8Path,
+    entries: &[(&str, Option<&str>, &str, &str)],
+) -> Option<()> {
+    use std::io::Write as _;
+    if entries.is_empty() {
+        return Some(());
+    }
+    if has_scrubbed_git_env() || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
+        return None;
+    }
+    let repo = open_isolated(root.as_std_path())?;
+    let config_path = repo.common_dir().join("config");
+
+    // Fast path: check whether all requested keys already hold exact values
+    // before acquiring any lock.
+    let existing_bytes = std::fs::read(&config_path).ok()?;
+    let existing_cfg = gix::config::File::from_bytes_no_includes(
+        &existing_bytes,
+        gix::config::file::Metadata::api(),
+        gix::config::file::init::Options::default(),
+    )
+    .ok()?;
+    let all_match = entries.iter().all(|(section, sub, key, val)| {
+        existing_cfg
+            .raw_value_by(*section, sub.map(|s| s.as_bytes().as_bstr()), *key)
+            .ok()
+            .is_some_and(|v| v.as_bytes() == val.as_bytes())
+    });
+    if all_match {
+        return Some(());
+    }
+
+    // Lock, re-read, mutate, and commit atomically.
+    let mut lock = gix::lock::File::acquire_to_update_resource(
+        &config_path,
+        gix::lock::acquire::Fail::Immediately,
+        None,
+    )
+    .ok()?;
+    let current_bytes = std::fs::read(&config_path).ok()?;
+    let mut cfg = gix::config::File::from_bytes_no_includes(
+        &current_bytes,
+        gix::config::file::Metadata::api(),
+        gix::config::file::init::Options::default(),
+    )
+    .ok()?;
+    let mut changed = false;
+    for (section, sub, key, val) in entries {
+        let sub_bstr = sub.map(|s| s.as_bytes().as_bstr());
+        let already = cfg
+            .raw_value_by(*section, sub_bstr, *key)
+            .ok()
+            .is_some_and(|v| v.as_bytes() == val.as_bytes());
+        if !already {
+            cfg.set_raw_value_by(*section, sub_bstr, *key, *val).ok()?;
+            changed = true;
+        }
+    }
+    if !changed {
+        drop(lock);
+        return Some(());
+    }
+    let mut out = Vec::with_capacity(current_bytes.len() + 128);
+    cfg.write_to(&mut out).ok()?;
+    lock.write_all(&out).ok()?;
+    lock.commit().ok()?;
+    Some(())
+}
+
+fn default_vci_signature(when_secs: i64) -> gix::actor::Signature {
+    gix::actor::Signature {
+        name: "vci".into(),
+        email: "vci@localhost".into(),
+        time: gix::date::Time::new(when_secs, 0),
+    }
+}
+
+/// Unconditionally update `refname` to `new_oid` in-process.
+/// Returns `None` if `gix` cannot perform the update (caller falls back to
+/// `git update-ref`).
+pub(crate) fn update_ref(root: &Utf8Path, refname: &str, new_oid: &str, why: &str) -> Option<()> {
+    use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
+    let repo = open_isolated(root.as_std_path())?;
+    let name = gix::refs::FullName::try_from(refname).ok()?;
+    let new_id = gix::ObjectId::from_hex(new_oid.as_bytes()).ok()?;
+    let edit = RefEdit {
+        change: Change::Update {
+            log: LogChange {
+                mode: RefLog::AndReference,
+                force_create_reflog: false,
+                message: why.into(),
+            },
+            expected: PreviousValue::Any,
+            new: gix::refs::Target::Object(new_id),
+        },
+        name,
+        deref: true,
+    };
+    let sig = default_vci_signature(gix::date::Time::now_utc().seconds);
+    let mut time_buf = gix::date::parse::TimeBuf::default();
+    repo.edit_references_as([edit], Some(sig.to_ref(&mut time_buf)))
+        .ok()?;
+    Some(())
+}
+
+/// Unconditionally delete `refname` in-process (no-op if absent).
+pub(crate) fn delete_ref(root: &Utf8Path, refname: &str) -> Option<()> {
+    use gix::refs::transaction::{Change, PreviousValue, RefEdit, RefLog};
+    let repo = open_isolated(root.as_std_path())?;
+    let name = gix::refs::FullName::try_from(refname).ok()?;
+    let edit = RefEdit {
+        change: Change::Delete {
+            expected: PreviousValue::Any,
+            log: RefLog::AndReference,
+        },
+        name,
+        deref: true,
+    };
+    let sig = default_vci_signature(gix::date::Time::now_utc().seconds);
+    let mut time_buf = gix::date::parse::TimeBuf::default();
+    repo.edit_references_as([edit], Some(sig.to_ref(&mut time_buf)))
+        .ok()?;
+    Some(())
+}
+
+/// Compare-and-swap `refname` from `old` to `new` (`None` = delete).
+///
+/// Returns `Some(Ok(()))` on success, `Some(Err(msg))` on CAS/lock failure
+/// (formatted with `"cannot lock ref"` so `is_ref_race` recognizes it), or
+/// `None` if `gix` cannot perform the update (caller falls back to
+/// `git update-ref`).
+pub(crate) fn cas_ref(
+    root: &Utf8Path,
+    refname: &str,
+    new: Option<&str>,
+    old: &str,
+    why: &str,
+) -> Option<Result<(), String>> {
+    use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
+    let repo = open_isolated(root.as_std_path())?;
+    let name = gix::refs::FullName::try_from(refname).ok()?;
+    let expected = if old.is_empty() || old == ZERO_OID {
+        if new.is_some() {
+            PreviousValue::MustNotExist
+        } else {
+            PreviousValue::Any
+        }
+    } else {
+        let old_id = gix::ObjectId::from_hex(old.as_bytes()).ok()?;
+        PreviousValue::MustExistAndMatch(gix::refs::Target::Object(old_id))
+    };
+    let change = match new {
+        Some(n) => {
+            let new_id = gix::ObjectId::from_hex(n.as_bytes()).ok()?;
+            Change::Update {
+                log: LogChange {
+                    mode: RefLog::AndReference,
+                    force_create_reflog: false,
+                    message: why.into(),
+                },
+                expected,
+                new: gix::refs::Target::Object(new_id),
+            }
+        }
+        None => Change::Delete {
+            expected,
+            log: RefLog::AndReference,
+        },
+    };
+    let edit = RefEdit {
+        change,
+        name,
+        deref: true,
+    };
+    let sig = default_vci_signature(gix::date::Time::now_utc().seconds);
+    let mut time_buf = gix::date::parse::TimeBuf::default();
+    match repo.edit_references_as([edit], Some(sig.to_ref(&mut time_buf))) {
+        Ok(_) => Some(Ok(())),
+        Err(gix::reference::edit::Error::FileTransactionPrepare(prep)) => {
+            use gix::refs::file::transaction::prepare::Error as PrepErr;
+            match prep {
+                PrepErr::LockAcquire { .. }
+                | PrepErr::PackedTransactionAcquire(_)
+                | PrepErr::MustNotExist { .. }
+                | PrepErr::MustExist { .. }
+                | PrepErr::ReferenceOutOfDate { .. }
+                | PrepErr::DeleteReferenceMustExist { .. } => {
+                    Some(Err(format!("cannot lock ref '{refname}': {prep}")))
+                }
+                _ => None,
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+/// Find every object reachable from `commit` (and not from `tip`, when given)
+/// that is missing from the local ODB, matching
+/// `git rev-list --objects --missing=print --no-object-names <commit> [^<tip>]`.
+///
+/// Handles root commits (`tip: None` with 0 parents) and linear single-parent
+/// chains of up to 16 commits ending at `tip`. Returns `None` for merge
+/// commits, deeper chains, or missing commits so the caller falls back to
+/// `git rev-list`.
+pub(crate) fn missing_objects_for_push(
+    root: &Utf8Path,
+    commit: &str,
+    tip: Option<&str>,
+) -> Option<BTreeSet<String>> {
+    let commit_id = gix::ObjectId::from_hex(commit.as_bytes()).ok()?;
+    let tip_id = match tip {
+        Some(t) => Some(gix::ObjectId::from_hex(t.as_bytes()).ok()?),
+        None => None,
+    };
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+
+    let mut buf = Vec::new();
+    let mut missing = BTreeSet::new();
+    let mut visited_trees = HashSet::new();
+
+    match tip_id {
+        None => {
+            let data = match odb.try_find(&commit_id, &mut buf) {
+                Ok(Some(d)) if d.kind == Kind::Commit => d,
+                _ => return None,
+            };
+            let parsed = gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+            if parsed.parents().next().is_some() {
+                return None;
+            }
+            let tree = parsed.tree();
+            collect_missing_subtree_objects(&odb, tree, &mut visited_trees, &mut missing)?;
+            Some(missing)
+        }
+        Some(stop_id) => {
+            if commit_id == stop_id {
+                return Some(missing);
+            }
+            // Walk up to 16 single-parent commits from `commit_id` back to `stop_id`.
+            let mut chain_trees: Vec<gix::ObjectId> = Vec::new();
+            let mut cur = commit_id;
+            let mut reached_stop = false;
+            for _ in 0..16 {
+                buf.clear();
+                let data = match odb.try_find(&cur, &mut buf) {
+                    Ok(Some(d)) if d.kind == Kind::Commit => d,
+                    _ => return None,
+                };
+                let parsed =
+                    gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+                chain_trees.push(parsed.tree());
+                let mut parents = parsed.parents();
+                let parent = parents.next()?;
+                if parents.next().is_some() {
+                    return None;
+                }
+                if parent == stop_id {
+                    reached_stop = true;
+                    break;
+                }
+                cur = parent;
+            }
+            if !reached_stop {
+                return None;
+            }
+            buf.clear();
+            let stop_tree = {
+                let data = match odb.try_find(&stop_id, &mut buf) {
+                    Ok(Some(d)) if d.kind == Kind::Commit => d,
+                    _ => return None,
+                };
+                gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1)
+                    .ok()?
+                    .tree()
+            };
+            // Diff each commit in the chain against its parent's tree.
+            let mut prev_tree = stop_tree;
+            for tree in chain_trees.into_iter().rev() {
+                collect_missing_diff_objects(
+                    &odb,
+                    Some(prev_tree),
+                    tree,
+                    &mut visited_trees,
+                    &mut missing,
+                )?;
+                prev_tree = tree;
+            }
+            Some(missing)
+        }
+    }
+}
+
+/// Write blobs, edit `prev`'s tree (or the empty tree when `prev` is `None`),
+/// and write a commit object directly in-process via `gix` (no `git
+/// fast-import` or `git commit-tree` subprocess).
+///
+/// Returns `Some(Some(commit_hex))` if a new commit was written, `Some(None)`
+/// if `prev.is_some()` and the resulting tree equals `prev`'s tree, or `None`
+/// on any `gix` error so the caller can fall back.
+pub(crate) fn write_tree_and_commit(
+    root: &Utf8Path,
+    prev: Option<&str>,
+    by_oid: &[(String, String)],
+    by_bytes: &[(String, Vec<u8>)],
+    removed: &[String],
+    message: &str,
+    when_secs: i64,
+) -> Option<Option<String>> {
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let (prev_commit_id, base_tree_id) = match prev {
+        Some(p) => {
+            let cid = gix::ObjectId::from_hex(p.as_bytes()).ok()?;
+            let mut buf = Vec::new();
+            let tree_id = match odb.try_find(&cid, &mut buf) {
+                Ok(Some(d)) if d.kind == Kind::Commit => {
+                    gix::objs::CommitRef::from_bytes(d.data, gix::hash::Kind::Sha1)
+                        .ok()?
+                        .tree()
+                }
+                _ => return None,
+            };
+            (Some(cid), tree_id)
+        }
+        None => (None, gix::ObjectId::empty_tree(gix::hash::Kind::Sha1)),
+    };
+
+    let mut editor = repo.edit_tree(base_tree_id).ok()?;
+    for path in removed {
+        let _ = editor.remove(path.as_str());
+    }
+    for (path, oid) in by_oid {
+        let id = gix::ObjectId::from_hex(oid.as_bytes()).ok()?;
+        editor
+            .upsert(path.as_str(), gix::objs::tree::EntryKind::Blob, id)
+            .ok()?;
+    }
+    for (path, bytes) in by_bytes {
+        let id = repo.write_blob(bytes).ok()?.detach();
+        editor
+            .upsert(path.as_str(), gix::objs::tree::EntryKind::Blob, id)
+            .ok()?;
+    }
+    let new_tree_id = editor.write().ok()?.detach();
+    if prev_commit_id.is_some() && new_tree_id == base_tree_id {
+        return Some(None);
+    }
+
+    let sig = default_vci_signature(when_secs);
+    let commit = gix::objs::Commit {
+        tree: new_tree_id,
+        parents: prev_commit_id.into_iter().collect(),
+        author: sig.clone(),
+        committer: sig,
+        encoding: None,
+        message: message.into(),
+        extra_headers: Vec::new(),
+    };
+    let commit_id = repo.write_object(&commit).ok()?.detach();
+    Some(Some(commit_id.to_hex().to_string()))
+}
+
+/// Write a commit object pointing to `tree_oid` with `parents` and `message`
+/// directly in-process via `gix` (no `git commit-tree` subprocess).
+pub(crate) fn write_commit(
+    root: &Utf8Path,
+    tree_oid: &str,
+    parents: &[&str],
+    message: &str,
+    when_secs: i64,
+) -> Option<String> {
+    let repo = open_isolated(root.as_std_path())?;
+    let tree = gix::ObjectId::from_hex(tree_oid.as_bytes()).ok()?;
+    let parent_ids = parents
+        .iter()
+        .map(|p| gix::ObjectId::from_hex(p.as_bytes()).ok())
+        .collect::<Option<_>>()?;
+    let sig = default_vci_signature(when_secs);
+    let commit = gix::objs::Commit {
+        tree,
+        parents: parent_ids,
+        author: sig.clone(),
+        committer: sig,
+        encoding: None,
+        message: message.into(),
+        extra_headers: Vec::new(),
+    };
+    let commit_id = repo.write_object(&commit).ok()?.detach();
+    Some(commit_id.to_hex().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2518,5 +3507,341 @@ mod tests {
                 .unwrap(),
             vec![Err("commit")]
         );
+    }
+
+    fn git_status_dirty(dir: &Path) -> bool {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=normal",
+                "--ignore-submodules=none",
+            ])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        !out.stdout.is_empty()
+    }
+
+    fn assert_is_dirty_parity(dir: &Path, label: &str) {
+        let u = Utf8PathBuf::from_path_buf(dir.to_path_buf()).unwrap();
+        let want = git_status_dirty(dir);
+        let got = is_dirty(&u);
+        assert_eq!(got, Some(want), "is_dirty parity mismatch at: {label}");
+    }
+
+    #[test]
+    fn is_dirty_matches_git_status_across_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        let u = Utf8PathBuf::from_path_buf(dir.clone()).unwrap();
+
+        // Unborn HEAD: empty -> clean; untracked -> dirty; staged -> dirty.
+        assert_is_dirty_parity(&dir, "unborn empty");
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        assert_is_dirty_parity(&dir, "unborn untracked");
+        run_git(&dir, &["add", "a.txt"]);
+        assert_is_dirty_parity(&dir, "unborn staged");
+
+        // Initial commit -> clean (even immediately in the same second!).
+        std::fs::write(dir.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/b.txt"), "beta\n").unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "init"]);
+        assert_is_dirty_parity(&dir, "clean after commit");
+
+        // Same-second, same-size racy modification MUST be detected as dirty.
+        std::fs::write(dir.join("a.txt"), "world\n").unwrap();
+        assert_is_dirty_parity(&dir, "racy same-size edit");
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        assert_is_dirty_parity(&dir, "reverted edit");
+
+        // Deleted tracked file.
+        std::fs::remove_file(dir.join("sub/b.txt")).unwrap();
+        assert_is_dirty_parity(&dir, "deleted tracked file");
+        std::fs::write(dir.join("sub/b.txt"), "beta\n").unwrap();
+        assert_is_dirty_parity(&dir, "restored tracked file");
+
+        // Staged addition and staged modification.
+        std::fs::write(dir.join("staged.txt"), "new\n").unwrap();
+        run_git(&dir, &["add", "staged.txt"]);
+        assert_is_dirty_parity(&dir, "staged addition");
+        run_git(&dir, &["rm", "-q", "-f", "staged.txt"]);
+        assert_is_dirty_parity(&dir, "after unstaging addition");
+
+        // Executable mode bit flip on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let p = dir.join("a.txt");
+            let orig = std::fs::metadata(&p).unwrap().permissions();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_is_dirty_parity(&dir, "chmod +x");
+            std::fs::set_permissions(&p, orig).unwrap();
+            assert_is_dirty_parity(&dir, "chmod restored");
+        }
+
+        // Symlink tracking and target change.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("a.txt", dir.join("link")).unwrap();
+            assert_is_dirty_parity(&dir, "untracked symlink");
+            run_git(&dir, &["add", "link"]);
+            run_git(&dir, &["commit", "-q", "-m", "add symlink"]);
+            assert_is_dirty_parity(&dir, "clean symlink");
+            std::fs::remove_file(dir.join("link")).unwrap();
+            std::os::unix::fs::symlink("sub/b.txt", dir.join("link")).unwrap();
+            assert_is_dirty_parity(&dir, "modified symlink target");
+            std::fs::remove_file(dir.join("link")).unwrap();
+            std::os::unix::fs::symlink("a.txt", dir.join("link")).unwrap();
+            assert_is_dirty_parity(&dir, "restored symlink");
+        }
+
+        // Ignored file, ignored dir, empty dir, untracked file, nested git repo.
+        std::fs::write(dir.join("debug.log"), "ignored\n").unwrap();
+        std::fs::create_dir_all(dir.join("ignored_dir/nested")).unwrap();
+        std::fs::write(dir.join("ignored_dir/nested/x.txt"), "ignored\n").unwrap();
+        std::fs::create_dir_all(dir.join("empty_dir")).unwrap();
+        assert_is_dirty_parity(&dir, "ignored files and empty dir");
+
+        std::fs::write(dir.join("empty_dir/only.log"), "ignored inside dir\n").unwrap();
+        assert_is_dirty_parity(&dir, "dir with only ignored file");
+
+        std::fs::write(dir.join("empty_dir/real.txt"), "untracked\n").unwrap();
+        assert_is_dirty_parity(&dir, "untracked file inside dir");
+        std::fs::remove_file(dir.join("empty_dir/real.txt")).unwrap();
+        assert_is_dirty_parity(&dir, "removed untracked file");
+
+        // Nested git repo (untracked) -> dirty.
+        let nested = dir.join("nested_repo");
+        std::fs::create_dir_all(&nested).unwrap();
+        run_git(&nested, &["init", "-q", "-b", "main"]);
+        assert_is_dirty_parity(&dir, "untracked nested git repo");
+        std::fs::remove_dir_all(&nested).unwrap();
+        assert_is_dirty_parity(&dir, "removed nested git repo");
+
+        // Intent-to-add (`git add -N`) -> dirty.
+        std::fs::write(dir.join("ita.txt"), "ita\n").unwrap();
+        run_git(&dir, &["add", "-N", "ita.txt"]);
+        assert_is_dirty_parity(&dir, "intent-to-add");
+        run_git(&dir, &["reset", "-q", "ita.txt"]);
+        std::fs::remove_file(dir.join("ita.txt")).unwrap();
+        assert_is_dirty_parity(&dir, "after intent-to-add cleanup");
+
+        // `.gitattributes` with a real rule falls back to `None`.
+        std::fs::write(dir.join(".gitattributes"), "*.txt text\n").unwrap();
+        assert_eq!(is_dirty(&u), None, ".gitattributes rule must fall back");
+        std::fs::remove_file(dir.join(".gitattributes")).unwrap();
+        assert_is_dirty_parity(&dir, "after removing .gitattributes");
+
+        // `core.autocrlf = true` falls back to `None`.
+        run_git(&dir, &["config", "core.autocrlf", "true"]);
+        assert_eq!(is_dirty(&u), None, "core.autocrlf=true must fall back");
+        run_git(&dir, &["config", "--unset", "core.autocrlf"]);
+        assert_is_dirty_parity(&dir, "after unsetting core.autocrlf");
+    }
+
+    #[test]
+    fn is_dirty_handles_submodules_and_partial_clones_without_fetching() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 1. Submodule parity (`--ignore-submodules=none`).
+        let sub = tmp.path().join("sub_src");
+        let main = tmp.path().join("main");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&main).unwrap();
+        run_git(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("f.txt"), "sub1\n").unwrap();
+        run_git(&sub, &["add", "."]);
+        run_git(&sub, &["commit", "-q", "-m", "sub1"]);
+
+        run_git(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("a.txt"), "main\n").unwrap();
+        run_git(&main, &["add", "."]);
+        run_git(&main, &["commit", "-q", "-m", "main"]);
+        run_git(
+            &main,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.to_str().unwrap(),
+                "vendor/sub",
+            ],
+        );
+        run_git(&main, &["commit", "-q", "-m", "add sub"]);
+        assert_is_dirty_parity(&main, "clean submodule");
+
+        // Untracked file inside submodule -> dirty.
+        std::fs::write(main.join("vendor/sub/untracked.txt"), "x\n").unwrap();
+        assert_is_dirty_parity(&main, "submodule untracked file");
+        std::fs::remove_file(main.join("vendor/sub/untracked.txt")).unwrap();
+        assert_is_dirty_parity(&main, "submodule cleaned");
+
+        // New commit inside submodule -> dirty.
+        std::fs::write(main.join("vendor/sub/f.txt"), "sub2\n").unwrap();
+        run_git(&main.join("vendor/sub"), &["commit", "-q", "-am", "sub2"]);
+        assert_is_dirty_parity(&main, "submodule moved HEAD");
+
+        // 2. Partial clone (`--filter=blob:none`): remove origin after cloning
+        // so any promisor fetch would fail; `is_dirty` must succeed without
+        // touching the remote!
+        let bare = tmp.path().join("origin.git");
+        run_git(
+            tmp.path(),
+            &["init", "-q", "--bare", bare.to_str().unwrap()],
+        );
+        run_git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+        let seed = tmp.path().join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        run_git(&seed, &["init", "-q", "-b", "main"]);
+        std::fs::write(seed.join("f.txt"), "v1\n").unwrap();
+        run_git(&seed, &["add", "."]);
+        run_git(&seed, &["commit", "-q", "-m", "v1"]);
+        std::fs::write(seed.join("f.txt"), "v2\n").unwrap();
+        run_git(&seed, &["commit", "-q", "-am", "v2"]);
+        run_git(&seed, &["push", "-q", bare.to_str().unwrap(), "main"]);
+
+        let partial = tmp.path().join("partial");
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--filter=blob:none",
+                &format!("file://{}", bare.display()),
+                partial.to_str().unwrap(),
+            ],
+        );
+        // Break remote so any lazy fetch would fail.
+        std::fs::remove_dir_all(&bare).unwrap();
+        let pu = Utf8PathBuf::from_path_buf(partial.clone()).unwrap();
+        assert_eq!(is_dirty(&pu), Some(false));
+        std::fs::write(partial.join("f.txt"), "v3\n").unwrap();
+        assert_eq!(is_dirty(&pu), Some(true));
+    }
+
+    #[test]
+    fn config_set_entries_is_atomic_and_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        let u = Utf8PathBuf::from_path_buf(dir.clone()).unwrap();
+
+        let entries = [
+            (
+                "remote",
+                Some("vci-meta.test"),
+                "url",
+                "https://example.com/r.git",
+            ),
+            (
+                "remote",
+                Some("vci-meta.test"),
+                "fetch",
+                "+refs/meta/main:refs/meta/remotes/main",
+            ),
+            ("remote", Some("vci-meta.test"), "meta", "true"),
+        ];
+        assert_eq!(config_set_entries(&u, &entries), Some(()));
+        assert_eq!(
+            run_git(&dir, &["config", "--get", "remote.vci-meta.test.url"]),
+            "https://example.com/r.git"
+        );
+        assert_eq!(
+            run_git(&dir, &["config", "--get", "remote.vci-meta.test.meta"]),
+            "true"
+        );
+
+        // Second call with identical values must be a no-op (does not rewrite file).
+        let cfg_path = dir.join(".git/config");
+        let before = std::fs::read(&cfg_path).unwrap();
+        assert_eq!(config_set_entries(&u, &entries), Some(()));
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), before);
+    }
+
+    #[test]
+    fn ref_updates_cas_and_write_tree_and_commit_work_in_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        let u = Utf8PathBuf::from_path_buf(dir.clone()).unwrap();
+
+        // Root commit via `write_tree_and_commit`.
+        let c1 = write_tree_and_commit(
+            &u,
+            None,
+            &[],
+            &[("project/a/__value".to_owned(), b"\"v1\"".to_vec())],
+            &[],
+            "vci: root\n",
+            1_700_000_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            missing_objects_for_push(&u, &c1, None),
+            Some(BTreeSet::new())
+        );
+
+        // Incremental commit + unchanged no-op.
+        let unchanged = write_tree_and_commit(
+            &u,
+            Some(&c1),
+            &[],
+            &[("project/a/__value".to_owned(), b"\"v1\"".to_vec())],
+            &[],
+            "vci: noop\n",
+            1_700_000_001,
+        )
+        .unwrap();
+        assert_eq!(unchanged, None);
+
+        let c2 = write_tree_and_commit(
+            &u,
+            Some(&c1),
+            &[],
+            &[("project/b/__value".to_owned(), b"\"v2\"".to_vec())],
+            &[],
+            "vci: inc\n",
+            1_700_000_002,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            missing_objects_for_push(&u, &c2, Some(&c1)),
+            Some(BTreeSet::new())
+        );
+
+        // CAS create, CAS mismatch, CAS update, pack-refs, CAS delete.
+        let r = "refs/meta/local/main";
+        assert_eq!(cas_ref(&u, r, Some(&c1), "", "create"), Some(Ok(())));
+        assert_eq!(read_ref_commit(&u, r), Some(Some(c1.clone())));
+
+        let race = cas_ref(&u, r, Some(&c2), "", "race").unwrap();
+        assert!(race.is_err());
+        assert!(race.unwrap_err().contains("cannot lock ref"));
+
+        assert_eq!(cas_ref(&u, r, Some(&c2), &c1, "advance"), Some(Ok(())));
+        assert_eq!(read_ref_commit(&u, r), Some(Some(c2.clone())));
+
+        run_git(&dir, &["pack-refs", "--all"]);
+        assert!(cas_ref(&u, r, None, &c1, "stale delete").unwrap().is_err());
+        assert_eq!(cas_ref(&u, r, None, &c2, "delete"), Some(Ok(())));
+        assert_eq!(read_ref_commit(&u, r), Some(None));
+
+        assert_eq!(update_ref(&u, r, &c2, "unconditional"), Some(()));
+        assert_eq!(read_ref_commit(&u, r), Some(Some(c2)));
+        assert_eq!(delete_ref(&u, r), Some(()));
+        assert_eq!(read_ref_commit(&u, r), Some(None));
     }
 }
