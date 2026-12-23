@@ -91,7 +91,8 @@ allocation), and use the `vci` tracing target at two levels:
   project: a rustup toolchain install shows here), tool versions, running a file), `vci.git.spawn`
   (one per `git` process, attribute `subcommand`), `vci.git_meta` (`op`:
   `push`, `fetch`, `serialize_checked`, `serialize.git_meta_lib`,
-  `reader.all`, `reader.objects`, ...), `vci.treestat.snapshot`.
+  `reader.all`, `reader.objects`, ...), `vci.treestat.snapshot`,
+  `vci.treestat.changes`.
 - `debug` (`RUST_LOG=info,vci=debug`): one span per unit or object. About 20
   spans per attested unit in a plan: `vci.plan.verdict`,
   `vci.plan.check_candidate`, `vci.plan.global_check`,

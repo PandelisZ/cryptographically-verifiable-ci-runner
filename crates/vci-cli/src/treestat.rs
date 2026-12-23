@@ -16,6 +16,44 @@ use vci_core::{EntryKind, InputEntry};
 /// collector reports what tests take from it as externals, never as paths.
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".venv"];
 
+/// Two-component directory paths that are never walked: Bundler's
+/// installed-gem directory (`vendor/bundle`, e.g. `BUNDLE_PATH=vendor/bundle`
+/// / `ruby/setup-ruby`'s `bundler-cache`). Gems there are identified by
+/// `Gemfile.lock` and versions, never as paths; a plain `vendor/` directory
+/// (such as Go's `vendor/`, Cargo's `vendor/`, or Rails' `vendor/` load-path
+/// directory) and other subdirectories such as `vendor/cache` are still walked.
+const SKIP_DIR_PAIRS: &[(&str, &str)] = &[("vendor", "bundle")];
+
+fn is_skipped_dir(parent_name: Option<&str>, name: &str) -> bool {
+    SKIP_DIRS.contains(&name) || parent_name.is_some_and(|p| SKIP_DIR_PAIRS.contains(&(p, name)))
+}
+
+/// Index of the first path component in `parts` that enters a skipped
+/// directory (a single-component [`SKIP_DIRS`] entry at `i`, or a
+/// two-component [`SKIP_DIR_PAIRS`] entry ending at `i`).
+fn first_skipped_index(parts: &[&str]) -> Option<usize> {
+    let mut prev: Option<&str> = None;
+    for (i, &c) in parts.iter().enumerate() {
+        if is_skipped_dir(prev, c) {
+            return Some(i);
+        }
+        prev = Some(c);
+    }
+    None
+}
+
+/// Whether repo-relative path `rel` is a skipped directory or lies inside one.
+fn is_in_skipped_dir(rel: &str) -> bool {
+    let mut prev: Option<&str> = None;
+    for c in rel.split('/') {
+        if is_skipped_dir(prev, c) {
+            return true;
+        }
+        prev = Some(c);
+    }
+    false
+}
+
 /// The entry whose presence makes a directory other than the root a nested
 /// git repository or a git worktree (a `.git` directory, or the `.git` file
 /// of a linked worktree). Such a directory is never walked (what is inside
@@ -169,6 +207,7 @@ impl Walk<'_> {
             self.push(DirResult::Nested(dir));
             return;
         }
+        let parent_name = (dir != self.root).then(|| dir.file_name()).flatten();
         for name in names {
             let Ok(name) = name.into_string() else {
                 continue;
@@ -181,7 +220,7 @@ impl Walk<'_> {
                 continue;
             };
             let k = key(&m);
-            if m.is_dir() && !SKIP_DIRS.contains(&name.as_str()) {
+            if m.is_dir() && !is_skipped_dir(parent_name, &name) {
                 scope.spawn(move |s| self.dir(s, p, Some(k)));
             } else {
                 if m.is_dir() && name == "node_modules" {
@@ -267,10 +306,11 @@ impl TreeStat {
     /// the collector cannot report writes (Go: `os.Remove`, `os.Rename`,
     /// `os.Mkdir` are not logged).
     pub fn changes(&self) -> Result<Vec<String>> {
+        let _s = vci_core::span!(info, "vci.treestat.changes");
         let now = Self::snapshot_with(&self.root, &self.skip, self.submodules.clone())?;
         let rel = |p: &Utf8PathBuf| -> Option<String> {
             let r = p.strip_prefix(&self.root).ok()?.as_str();
-            if r.split('/').any(|c| SKIP_DIRS.contains(&c)) {
+            if is_in_skipped_dir(r) {
                 return None;
             }
             Some(if r.is_empty() {
@@ -347,7 +387,7 @@ impl TreeStat {
         {
             return r;
         }
-        if rel.split('/').any(|c| SKIP_DIRS.contains(&c)) {
+        if is_in_skipped_dir(rel) {
             return Err(Unverified::Untracked(format!(
                 "{rel}: inside a directory vci does not track"
             )));
@@ -413,7 +453,7 @@ impl TreeStat {
     /// package, which only the package's version identifies.
     fn absent_below_node_modules(&self, rel: &str) -> Option<Result<(), Unverified>> {
         let parts: Vec<&str> = rel.split('/').collect();
-        let i = parts.iter().position(|c| SKIP_DIRS.contains(c))?;
+        let i = first_skipped_index(&parts)?;
         if parts[i] != "node_modules" || i + 1 >= parts.len() {
             return None;
         }
@@ -505,7 +545,7 @@ impl TreeStat {
         }
         let rel = e.path.as_str();
         let parts: Vec<&str> = rel.split('/').collect();
-        let Some(i) = parts.iter().position(|c| SKIP_DIRS.contains(c)) else {
+        let Some(i) = first_skipped_index(&parts) else {
             return false;
         };
         if parts[i] != "node_modules" || i + 1 >= parts.len() {
@@ -985,6 +1025,209 @@ mod tests {
             Err(Unverified::Changed(_))
         ));
         assert_eq!(before.changes().unwrap(), vec!["sub/lib.go".to_owned()]);
+    }
+
+    /// Bundler's `vendor/bundle` directory (at the root or below any project
+    /// directory) is recorded but not walked, while Go/Cargo/Rails `vendor/`
+    /// directories, `vendor/cache`, `Gemfile`/`Gemfile.lock`, and unrelated
+    /// `bundle/` directories remain fully tracked.
+    #[test]
+    fn bundler_vendor_bundle_is_skipped_while_other_vendor_dirs_are_walked() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        std::fs::create_dir_all(root.join("vendor/bundle/ruby/3.4.0/gems/hashids-1.0.6/lib"))
+            .unwrap();
+        std::fs::create_dir_all(root.join("vendor/bundle/node_modules")).unwrap();
+        std::fs::write(
+            root.join("vendor/bundle/ruby/3.4.0/gems/hashids-1.0.6/lib/hashids.rb"),
+            "class Hashids; end\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Gemfile"), "gem 'hashids'\n").unwrap();
+        std::fs::write(root.join("Gemfile.lock"), "GEM\n").unwrap();
+
+        std::fs::create_dir_all(
+            root.join("demo/rails-app/vendor/bundle/ruby/3.4.0/gems/rack-3.1.0/lib"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("demo/rails-app/vendor/bundle/ruby/3.4.0/gems/rack-3.1.0/lib/rack.rb"),
+            "module Rack; end\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("demo/rails-app/vendor/cache")).unwrap();
+        std::fs::write(
+            root.join("demo/rails-app/vendor/cache/rack-3.1.0.gem"),
+            "gem",
+        )
+        .unwrap();
+        std::fs::write(root.join("demo/rails-app/Gemfile"), "gem 'rack'\n").unwrap();
+        std::fs::write(root.join("demo/rails-app/Gemfile.lock"), "GEM\n").unwrap();
+
+        std::fs::create_dir_all(root.join("demo/go-app/vendor/github.com/pkg")).unwrap();
+        std::fs::write(
+            root.join("demo/go-app/vendor/modules.txt"),
+            "# github.com/pkg v1.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("demo/go-app/vendor/github.com/pkg/a.go"),
+            "package pkg\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("bundle")).unwrap();
+        std::fs::write(root.join("bundle/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::create_dir_all(root.join("src/bundle")).unwrap();
+        std::fs::write(root.join("src/bundle/lib.rs"), "pub fn b() {}\n").unwrap();
+        std::fs::create_dir_all(root.join("vendor/lib/bundle")).unwrap();
+        std::fs::write(root.join("vendor/lib/bundle/x.rb"), "X = 1\n").unwrap();
+
+        let before = TreeStat::snapshot(&root).unwrap();
+
+        // Both `vendor/bundle` directories themselves are recorded, never their contents.
+        for vb in [
+            root.join("vendor/bundle"),
+            root.join("demo/rails-app/vendor/bundle"),
+        ] {
+            assert!(before.map.contains_key(&vb), "{vb} not recorded");
+            assert!(
+                !before
+                    .map
+                    .keys()
+                    .any(|p| p.strip_prefix(&vb).is_ok_and(|r| r != "")),
+                "walked inside {vb}: {:?}",
+                before.map.keys().collect::<Vec<_>>()
+            );
+        }
+
+        let file_entry = |rel: &str| InputEntry {
+            path: vci_core::RepoPath::new(rel).unwrap(),
+            kind: EntryKind::File,
+            exec: false,
+            size: 1,
+            hash: String::new(),
+        };
+
+        // Go `vendor/`, `vendor/cache`, `Gemfile`/`Gemfile.lock`, and non-`vendor/bundle`
+        // `bundle/` directories are all walked and verified.
+        for rel in [
+            "Gemfile",
+            "Gemfile.lock",
+            "demo/rails-app/Gemfile",
+            "demo/rails-app/Gemfile.lock",
+            "demo/rails-app/vendor/cache/rack-3.1.0.gem",
+            "demo/go-app/vendor/modules.txt",
+            "demo/go-app/vendor/github.com/pkg/a.go",
+            "bundle/lib.rs",
+            "src/bundle/lib.rs",
+            "vendor/lib/bundle/x.rb",
+        ] {
+            assert!(before.map.contains_key(&root.join(rel)), "{rel} missing");
+            assert_eq!(before.unchanged(&file_entry(rel)), Ok(()), "{rel}");
+        }
+
+        // Entries inside `vendor/bundle` fail closed as Untracked; `Excluded` stays accepted.
+        for rel in [
+            "vendor/bundle/ruby/3.4.0/gems/hashids-1.0.6/lib/hashids.rb",
+            "demo/rails-app/vendor/bundle/ruby/3.4.0/gems/rack-3.1.0/lib/rack.rb",
+        ] {
+            assert!(
+                matches!(
+                    before.unchanged(&file_entry(rel)),
+                    Err(Unverified::Untracked(_))
+                ),
+                "{rel}"
+            );
+        }
+        let excluded_vb = InputEntry {
+            path: vci_core::RepoPath::new("vendor/bundle").unwrap(),
+            kind: EntryKind::Excluded,
+            exec: false,
+            size: 0,
+            hash: String::new(),
+        };
+        assert_eq!(before.unchanged(&excluded_vb), Ok(()));
+
+        // A `node_modules` nested under `vendor/bundle` is NOT vouched for by the
+        // `node_modules` absent-entry fast path because `vendor/bundle` was not walked.
+        let nested_nm = absent("vendor/bundle/node_modules/.package-lock.json");
+        assert!(matches!(
+            before.unchanged(&nested_nm),
+            Err(Unverified::Untracked(_))
+        ));
+        assert!(!before.probed_absent_below_node_modules(&nested_nm));
+
+        // Changes inside `vendor/bundle` are ignored by `changes()`.
+        std::fs::write(
+            root.join("vendor/bundle/ruby/3.4.0/gems/hashids-1.0.6/lib/hashids.rb"),
+            "class Hashids; VERSION = 2; end\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("demo/rails-app/vendor/bundle/new-stamp"),
+            "stamp\n",
+        )
+        .unwrap();
+        assert_eq!(before.changes().unwrap(), Vec::<String>::new());
+
+        // Changes to Go `vendor/`, `vendor/cache`, and `Gemfile.lock` ARE detected.
+        std::fs::write(
+            root.join("demo/go-app/vendor/github.com/pkg/a.go"),
+            "package pkg // edited\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("demo/rails-app/Gemfile.lock"), "GEM\n  specs:\n").unwrap();
+        std::fs::write(
+            root.join("demo/rails-app/vendor/cache/rack-3.1.0.gem"),
+            "gem-v2",
+        )
+        .unwrap();
+        assert!(matches!(
+            before.unchanged(&file_entry("demo/go-app/vendor/github.com/pkg/a.go")),
+            Err(Unverified::Changed(_))
+        ));
+        assert!(matches!(
+            before.unchanged(&file_entry("demo/rails-app/Gemfile.lock")),
+            Err(Unverified::Changed(_))
+        ));
+        let ch = before.changes().unwrap();
+        assert!(
+            ch.contains(&"demo/go-app/vendor/github.com/pkg/a.go".to_owned()),
+            "{ch:?}"
+        );
+        assert!(
+            ch.contains(&"demo/rails-app/Gemfile.lock".to_owned()),
+            "{ch:?}"
+        );
+        assert!(
+            ch.contains(&"demo/rails-app/vendor/cache/rack-3.1.0.gem".to_owned()),
+            "{ch:?}"
+        );
+        assert!(!ch.iter().any(|c| c.contains("vendor/bundle")), "{ch:?}");
+    }
+
+    /// A repository whose own root directory happens to be named `vendor`
+    /// still walks a top-level `bundle/` directory (its repo-relative path is
+    /// `bundle`, not `vendor/bundle`).
+    #[test]
+    fn root_named_vendor_still_walks_top_level_bundle_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap())
+            .unwrap()
+            .join("vendor");
+        std::fs::create_dir_all(root.join("bundle")).unwrap();
+        std::fs::write(root.join("bundle/a.rs"), "pub fn a() {}\n").unwrap();
+        let before = TreeStat::snapshot(&root).unwrap();
+        assert!(before.map.contains_key(&root.join("bundle/a.rs")));
+        let entry = InputEntry {
+            path: vci_core::RepoPath::new("bundle/a.rs").unwrap(),
+            kind: EntryKind::File,
+            exec: false,
+            size: 1,
+            hash: String::new(),
+        };
+        assert_eq!(before.unchanged(&entry), Ok(()));
     }
 
     /// Timing probe (not a check): snapshots the directory named by
