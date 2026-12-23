@@ -296,9 +296,16 @@ pub(crate) fn check(inner: &Inner) -> Result<State, StoreError> {
 /// lock) when the schema is missing or lacks them. A role that cannot
 /// create or alter it gets [`StoreError::NotInitialized`].
 pub(crate) fn ensure(inner: &Inner) -> Result<(), StoreError> {
+    ensure_existed_v2(inner).map(|_| ())
+}
+
+/// Ensure the schema exists with its format-3 tables and columns, returning
+/// `true` if they already existed before this call (so objects may already
+/// be stored) and `false` if this call created or upgraded them.
+pub(crate) fn ensure_existed_v2(inner: &Inner) -> Result<bool, StoreError> {
     let state = check(inner)?;
     if matches!(state, State::Version(_)) && has_v2(inner) {
-        return Ok(());
+        return Ok(true);
     }
     let sql = &inner.schema_sql;
     let vci_version = env!("CARGO_PKG_VERSION");
@@ -326,7 +333,7 @@ pub(crate) fn ensure(inner: &Inner) -> Result<(), StoreError> {
     match r {
         Ok(Some((v, v2))) => {
             learned(inner, v, v2);
-            check(inner).map(|_| ())
+            check(inner).map(|_| false)
         }
         Ok(None) => Err(StoreError::NotInitialized {
             backend: KIND,

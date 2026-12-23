@@ -1811,6 +1811,31 @@ pub trait AttestationStore: Send + Sync {
         Ok(vec![ObjectSize::Unknown; ids.len()])
     }
 
+    /// Refresh `put_at` on each of `ids` that is already stored and return
+    /// the subset of `ids` that exist in the store (REAPI `FindMissingBlobs`
+    /// combined with an atomic TTL touch).
+    ///
+    /// Every id is validated first ([`key::check_object_id`]); nothing is
+    /// written on failure. Callers may omit the returned ids when uploading
+    /// payload bytes to [`put_objects`], because content-addressed objects
+    /// are immutable by BLAKE3 id and their [`OBJECT_GRACE`] timestamp has
+    /// just been refreshed by the store.
+    ///
+    /// Default: validates every id and returns an empty set (treats every
+    /// id as missing, so backends that do not implement this still upload
+    /// everything through [`put_objects`]).
+    ///
+    /// [`put_objects`]: AttestationStore::put_objects
+    fn touch_existing_objects(
+        &self,
+        ids: &[&str],
+    ) -> Result<std::collections::BTreeSet<String>, StoreError> {
+        for id in ids {
+            key::check_object_id(id)?;
+        }
+        Ok(std::collections::BTreeSet::new())
+    }
+
     /// Store these objects, each under the BLAKE3 of its bytes, **idempotent
     /// by id**: an id already stored is not written again, but its `put_at`
     /// is refreshed, so that the grace period ([`OBJECT_GRACE`]) of a
@@ -2604,6 +2629,12 @@ impl AttestationStore for FailedStore {
         Err(self.error())
     }
     fn object_sizes(&self, _ids: &[&str]) -> Result<Vec<ObjectSize>, StoreError> {
+        Err(self.error())
+    }
+    fn touch_existing_objects(
+        &self,
+        _ids: &[&str],
+    ) -> Result<std::collections::BTreeSet<String>, StoreError> {
         Err(self.error())
     }
     fn put_objects(&self, _objects: &[NewObject<'_>]) -> Result<usize, StoreError> {

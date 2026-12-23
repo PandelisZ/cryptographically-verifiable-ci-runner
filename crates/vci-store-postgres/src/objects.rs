@@ -30,7 +30,13 @@ use crate::conn::{Fail, KIND, READ, WRITE};
 use crate::schema::{self, State};
 
 /// Ids per statement.
-const CHUNK: usize = 5_000;
+pub(crate) const CHUNK: usize = 5_000;
+
+/// Minimum total object payload bytes before running the `FindMissingBlobs`
+/// and `put_at` touch pre-flight. Below this threshold, sending the payload
+/// bytes directly in a single `INSERT ... ON CONFLICT DO UPDATE` avoids an
+/// extra round trip on tiny writes.
+pub(crate) const TOUCH_THRESHOLD_BYTES: usize = 4 * 1024;
 
 /// The listing columns of `attestations` in the order every statement
 /// names them (`Cols` reads and writes them in this order).
@@ -80,6 +86,7 @@ fn unreferenced(a: &str) -> String {
 pub(crate) struct Sql {
     get: String,
     sizes: String,
+    pub(crate) touch: String,
     put: String,
     remove: String,
     orphans: String,
@@ -106,6 +113,10 @@ impl Sql {
             ),
             sizes: format!(
                 "SELECT id, kind, octet_length(bytes)::int8 FROM {o} WHERE ns = $1 AND id = ANY($2)"
+            ),
+            touch: format!(
+                "UPDATE {o} SET put_at = GREATEST(put_at, now()) \
+                 WHERE ns = $1 AND id = ANY($2) RETURNING id"
             ),
             // `xmax = 0` on a returned row: inserted, not updated.
             put: format!(
@@ -416,21 +427,96 @@ impl<'a> ObjectArrays<'a> {
     }
 }
 
+/// Refresh `put_at` on each of `ids` already stored in the namespace and
+/// return those ids (one statement per [`CHUNK`] ids; validates every id
+/// first; answers empty without creating tables when the schema is absent).
+pub(crate) fn touch_existing_objects(
+    inner: &Inner,
+    ids: &[&str],
+) -> Result<BTreeSet<String>, StoreError> {
+    let ids = distinct_ids(ids)?;
+    if ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let ns = inner.ready()?;
+    if !there_for_removal(inner)? {
+        return Ok(BTreeSet::new());
+    }
+    let mut found = BTreeSet::new();
+    for chunk in ids.chunks(CHUNK) {
+        let r = inner.conn.run(WRITE, |db| {
+            db.query(
+                &inner.objects_sql.touch,
+                &[(&ns, Type::TEXT), (&chunk, Type::TEXT_ARRAY)],
+            )
+        });
+        for row in Fail::or_absent(r, Vec::new)? {
+            let id: String = row.try_get(0).map_err(|e| inner.decode_error(&e))?;
+            found.insert(id);
+        }
+    }
+    Ok(found)
+}
+
 pub(crate) fn put_objects(inner: &Inner, objects: &[NewObject<'_>]) -> Result<usize, StoreError> {
     let arrays = ObjectArrays::of(objects)?;
     if arrays.ids.is_empty() {
         return Ok(0);
     }
     let ns = inner.ready()?;
-    schema::ensure(inner)?;
+    let existed = schema::ensure_existed_v2(inner)?;
+    let total_bytes: usize = arrays.bytes.iter().map(|b| b.len()).sum();
+    let to_put = if existed && total_bytes >= TOUCH_THRESHOLD_BYTES {
+        let mut touched = BTreeSet::new();
+        for chunk in arrays.ids.chunks(CHUNK) {
+            let r = inner.conn.run(WRITE, |db| {
+                db.query(
+                    &inner.objects_sql.touch,
+                    &[(&ns, Type::TEXT), (&chunk, Type::TEXT_ARRAY)],
+                )
+            });
+            for row in Fail::or_absent(r, Vec::new)? {
+                let id: String = row.try_get(0).map_err(|e| inner.decode_error(&e))?;
+                touched.insert(id);
+            }
+        }
+        if touched.len() == arrays.ids.len() {
+            return Ok(0);
+        }
+        if touched.is_empty() {
+            arrays
+        } else {
+            let cap = arrays.ids.len() - touched.len();
+            let mut missing = ObjectArrays {
+                ids: Vec::with_capacity(cap),
+                kinds: Vec::with_capacity(cap),
+                bytes: Vec::with_capacity(cap),
+            };
+            for ((id, kind), bytes) in arrays.ids.into_iter().zip(arrays.kinds).zip(arrays.bytes) {
+                if !touched.contains(&id) {
+                    missing.ids.push(id);
+                    missing.kinds.push(kind);
+                    missing.bytes.push(bytes);
+                }
+            }
+            missing
+        }
+    } else {
+        arrays
+    };
+    let sent_bytes: u64 = to_put
+        .bytes
+        .iter()
+        .map(|b| u64::try_from(b.len()).unwrap_or(u64::MAX))
+        .sum();
     let r = inner.conn.run(WRITE, |db| {
         db.query(
             &inner.objects_sql.put,
             &[
                 (&ns, Type::TEXT),
-                (&arrays.ids, Type::TEXT_ARRAY),
-                (&arrays.kinds, Type::INT2_ARRAY),
-                (&arrays.bytes, Type::BYTEA_ARRAY),
+                (&to_put.ids, Type::TEXT_ARRAY),
+                (&to_put.kinds, Type::INT2_ARRAY),
+                (&to_put.bytes, Type::BYTEA_ARRAY),
             ],
         )
     });
@@ -444,6 +530,7 @@ pub(crate) fn put_objects(inner: &Inner, objects: &[NewObject<'_>]) -> Result<us
         }
         Err(Fail::Store(e)) => return Err(e),
     };
+    inner.record_object_bytes_sent(sent_bytes);
     let n: i64 = rows
         .first()
         .map(|r| r.try_get(0))

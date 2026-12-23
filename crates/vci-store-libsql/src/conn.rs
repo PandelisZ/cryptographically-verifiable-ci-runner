@@ -1568,6 +1568,19 @@ impl Conn {
         self.query_until(op, sql, params, None)
     }
 
+    /// Execute an idempotent write query that returns rows (e.g.
+    /// `UPDATE ... RETURNING`), waiting for this handle's turn to write
+    /// first ([`Conn::write_turn`]).
+    pub(crate) fn query_write(
+        &self,
+        op: Op,
+        sql: &str,
+        params: Vec<libsql::Value>,
+    ) -> Result<Vec<Vec<libsql::Value>>, Fail> {
+        let _turn = self.write_turn(op)?;
+        self.query_until(op, sql, params, None)
+    }
+
     /// [`Conn::query`], given up at `until` at the latest (see
     /// [`Conn::run`]): a try it cuts short fails alone.
     pub(crate) fn query_until(

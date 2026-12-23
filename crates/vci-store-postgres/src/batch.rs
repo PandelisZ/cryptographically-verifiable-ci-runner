@@ -490,10 +490,11 @@ fn write(inner: &Inner, p: Pending) -> Result<(), StoreError> {
     if only_removals && schema::check(inner)? == State::Absent {
         return Ok(());
     }
-    schema::ensure(inner)?;
+    let existed = schema::ensure_existed_v2(inner)?;
     let o_ids: Vec<&str> = p.objects.keys().map(String::as_str).collect();
     let o_kinds: Vec<i16> = p.objects.values().map(|(k, _)| *k).collect();
     let o_bytes: Vec<&[u8]> = p.objects.values().map(|(_, b)| b.as_slice()).collect();
+    let o_total_bytes: usize = o_bytes.iter().map(|b| b.len()).sum();
     let m_roots: Vec<&str> = p.manifests.keys().map(String::as_str).collect();
     let m_bases: Vec<Option<&str>> = p.manifests.values().map(|(b, _)| b.as_deref()).collect();
     let m_values: Vec<&[u8]> = p.manifests.values().map(|(_, v)| v.as_slice()).collect();
@@ -546,16 +547,57 @@ fn write(inner: &Inner, p: Pending) -> Result<(), StoreError> {
     let sql = &inner.batch_sql;
     let r = inner.conn.run(WRITE, |db| {
         let mut tx = db.tx()?;
+        let mut obj_sent: u64 = 0;
+        let mut any_new_objects = false;
         if !o_ids.is_empty() {
-            tx.execute(
-                &sql.objects,
-                &[
-                    (&ns, Type::TEXT),
-                    (&o_ids, Type::TEXT_ARRAY),
-                    (&o_kinds, Type::INT2_ARRAY),
-                    (&o_bytes, Type::BYTEA_ARRAY),
-                ],
-            )?;
+            if existed && o_total_bytes >= objects::TOUCH_THRESHOLD_BYTES {
+                let mut touched = BTreeSet::new();
+                for chunk in o_ids.chunks(objects::CHUNK) {
+                    for row in tx.query(
+                        &inner.objects_sql.touch,
+                        &[(&ns, Type::TEXT), (&chunk, Type::TEXT_ARRAY)],
+                    )? {
+                        let id: String = row.try_get(0)?;
+                        touched.insert(id);
+                    }
+                }
+                if touched.len() < o_ids.len() {
+                    let cap = o_ids.len() - touched.len();
+                    let mut m_ids = Vec::with_capacity(cap);
+                    let mut m_kinds = Vec::with_capacity(cap);
+                    let mut m_bytes = Vec::with_capacity(cap);
+                    for ((id, kind), bytes) in o_ids.iter().zip(&o_kinds).zip(&o_bytes) {
+                        if !touched.contains(*id) {
+                            m_ids.push(*id);
+                            m_kinds.push(*kind);
+                            m_bytes.push(*bytes);
+                            obj_sent += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                        }
+                    }
+                    tx.execute(
+                        &sql.objects,
+                        &[
+                            (&ns, Type::TEXT),
+                            (&m_ids, Type::TEXT_ARRAY),
+                            (&m_kinds, Type::INT2_ARRAY),
+                            (&m_bytes, Type::BYTEA_ARRAY),
+                        ],
+                    )?;
+                    any_new_objects = true;
+                }
+            } else {
+                obj_sent = u64::try_from(o_total_bytes).unwrap_or(u64::MAX);
+                tx.execute(
+                    &sql.objects,
+                    &[
+                        (&ns, Type::TEXT),
+                        (&o_ids, Type::TEXT_ARRAY),
+                        (&o_kinds, Type::INT2_ARRAY),
+                        (&o_bytes, Type::BYTEA_ARRAY),
+                    ],
+                )?;
+                any_new_objects = true;
+            }
         }
         if !m_roots.is_empty() {
             tx.execute(
@@ -627,14 +669,22 @@ fn write(inner: &Inner, p: Pending) -> Result<(), StoreError> {
                 ],
             )?;
         }
-        tx.execute(
-            &sql.stamp,
-            &[(&ns, Type::TEXT), (&a_keys, Type::TEXT_ARRAY)],
-        )?;
-        tx.commit()
+        if any_new_objects
+            || !a_keys.is_empty()
+            || !removals.is_empty()
+            || !e_tks.is_empty()
+            || !o_removals.is_empty()
+        {
+            tx.execute(
+                &sql.stamp,
+                &[(&ns, Type::TEXT), (&a_keys, Type::TEXT_ARRAY)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(obj_sent)
     });
     match r {
-        Ok(()) => {}
+        Ok(obj_sent) => inner.record_object_bytes_sent(obj_sent),
         // Only removals, and no schema: nothing to remove.
         Err(Fail::Absent) if only_removals => {}
         Err(Fail::Absent) => {

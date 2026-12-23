@@ -247,8 +247,14 @@ fn the_first_write_upgrades_a_v1_namespace_in_a_request_of_its_own() {
     s2.put_objects(&run.new_objects()).unwrap();
     put3(&s2, UNIT, &hex64(1), Some(&hint(6)), &rec, &cols);
     // Replace the format-1 row so none remain.
-    s2.remove(s2.list_units(&[UNIT]).unwrap().into_iter().flatten().collect())
-        .unwrap();
+    s2.remove(
+        s2.list_units(&[UNIT])
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect(),
+    )
+    .unwrap();
     put3(&s2, UNIT, &hex64(1), Some(&hint(7)), &rec, &cols);
     assert_eq!(s2.upgrade_finish().unwrap(), Finish::Finished);
     assert!(matches!(
@@ -1223,4 +1229,316 @@ fn an_800_unit_partition_is_a_few_transactions() {
         began.elapsed().as_secs_f64()
     );
     assert_eq!(s.count().unwrap(), records.len());
+}
+
+/// Build a valid format-3 `State` object payload of at least `min_bytes`
+/// bytes, keyed by `tag`.
+fn sized_state_object(tag: u32, min_bytes: usize) -> (String, Vec<u8>) {
+    let mut bytes = Vec::with_capacity(min_bytes.max(32));
+    // Object magic ("vo"), kind 4 (State), version 1.
+    bytes.extend_from_slice(&[b'v', b'o', ObjectKind::State as u8, 1]);
+    bytes.extend_from_slice(&tag.to_le_bytes());
+    let fill = (tag as u8).wrapping_mul(37).wrapping_add(13);
+    if bytes.len() < min_bytes {
+        bytes.resize(min_bytes, fill);
+    }
+    let id = vci_core::objects::hex32(&vci_core::object_id(&bytes));
+    (id, bytes)
+}
+
+/// REAPI `FindMissingBlobs` + `put_at` touch on `vci-store-libsql`:
+/// - `touch_existing_objects` validates ids, skips table creation on absent
+///   namespaces, returns only existing ids, refreshes `put_at`, keeps `seq`.
+/// - Standalone and in-batch `put_objects` skip re-transmitting payload bytes
+///   for existing objects while refreshing `put_at` so `remove_objects` does
+///   not evict active objects.
+/// - Mixed batches transmit only missing payloads.
+/// - Small batches (< 16 KiB with attestations, < 4 KiB objects-only) and
+///   cold/fresh namespaces avoid the extra pre-flight round trip.
+/// - Replica write-through serves touched objects locally without re-uploading.
+#[test]
+fn find_missing_blobs_touches_existing_objects_and_skips_reupload() {
+    let Some((s, ns)) = remote() else {
+        return;
+    };
+    let p = table_prefix(&ns);
+
+    // Contract on an absent namespace: empty list costs 0 requests, invalid
+    // id is refused without I/O, valid ids answer empty without creating tables.
+    let req0 = s.requests();
+    assert!(s.touch_existing_objects(&[]).unwrap().is_empty());
+    assert_eq!(s.requests(), req0, "empty touch sends no request");
+    assert!(matches!(
+        s.touch_existing_objects(&["not-a-valid-id"]),
+        Err(vci_store::StoreError::Invalid { .. })
+    ));
+    assert_eq!(s.requests(), req0, "invalid id refused before I/O");
+    let (id_a, bytes_a) = sized_state_object(1, 16 * 1024);
+    let (id_b, bytes_b) = sized_state_object(2, 16 * 1024);
+    let (id_c, bytes_c) = sized_state_object(3, 16 * 1024);
+    assert!(
+        s.touch_existing_objects(&[id_a.as_str()])
+            .unwrap()
+            .is_empty(),
+        "absent namespace answers empty"
+    );
+    assert!(
+        !has_v2_layout(&s, &ns),
+        "touch_existing_objects does not create tables"
+    );
+
+    // Fresh/cold namespace with a large batch (>= 4 KiB): creates tables and
+    // writes objects in 1 transaction with no pre-flight touch request.
+    let b = s.batch().unwrap();
+    s.put_objects(&[
+        NewObject::new(ObjectKind::State, &bytes_a),
+        NewObject::new(ObjectKind::State, &bytes_b),
+    ])
+    .unwrap();
+    b.finish().unwrap();
+    assert_eq!(s.written().0, 1, "cold batch is one transaction");
+    let seq_a_before = one(
+        &s,
+        &format!("SELECT seq FROM {p}objects WHERE id = '{id_a}'"),
+    );
+
+    // Direct touch_existing_objects: returns only existing ids, refreshes
+    // put_at so remove_objects keeps them, and leaves seq unchanged.
+    s.__execute_for_test(&[format!(
+        "UPDATE {p}objects SET put_at = put_at - 7200 WHERE id IN ('{id_a}', '{id_b}')"
+    )])
+    .unwrap();
+    assert_eq!(
+        s.orphan_objects().unwrap().len(),
+        2,
+        "both aged objects are currently orphans"
+    );
+    let touched = s
+        .touch_existing_objects(&[id_a.as_str(), id_c.as_str(), id_a.as_str()])
+        .unwrap();
+    assert_eq!(touched.len(), 1);
+    assert!(touched.contains(&id_a));
+    assert_eq!(
+        s.remove_objects(&[id_a.as_str()]).unwrap(),
+        0,
+        "touched object's put_at was refreshed so prune keeps it"
+    );
+    assert_eq!(
+        one(
+            &s,
+            &format!("SELECT seq FROM {p}objects WHERE id = '{id_a}'")
+        ),
+        seq_a_before,
+        "touch keeps object seq unchanged"
+    );
+
+    // Standalone put_objects with all-existing payloads: 0 new, 0 write
+    // transactions, 0 literal/SQL bytes transmitted, put_at refreshed.
+    s.__execute_for_test(&[format!(
+        "UPDATE {p}objects SET put_at = put_at - 7200 WHERE id IN ('{id_a}', '{id_b}')"
+    )])
+    .unwrap();
+    let (txs0, bytes0, sql0) = s.written();
+    assert_eq!(
+        s.put_objects(&[
+            NewObject::new(ObjectKind::State, &bytes_a),
+            NewObject::new(ObjectKind::State, &bytes_b),
+        ])
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        s.written(),
+        (txs0, bytes0, sql0),
+        "all-existing standalone put_objects sends 0 transactions and 0 payload bytes"
+    );
+    assert_eq!(
+        s.remove_objects(&[id_a.as_str(), id_b.as_str()]).unwrap(),
+        0,
+        "standalone re-put refreshed put_at on both objects"
+    );
+
+    // Mixed standalone put_objects (existing A + missing C): returns 1,
+    // transmits ONLY C's payload bytes (not A's), refreshes A's put_at.
+    s.__execute_for_test(&[format!(
+        "UPDATE {p}objects SET put_at = put_at - 7200 WHERE id = '{id_a}'"
+    )])
+    .unwrap();
+    let (txs0, bytes0, _sql0) = s.written();
+    assert_eq!(
+        s.put_objects(&[
+            NewObject::new(ObjectKind::State, &bytes_a),
+            NewObject::new(ObjectKind::State, &bytes_c),
+        ])
+        .unwrap(),
+        1
+    );
+    let (txs1, bytes1, _sql1) = s.written();
+    assert_eq!(txs1 - txs0, 1);
+    let one_obj_b64 = vci_store::object_to_base64(&bytes_c).len();
+    assert!(
+        (bytes1 - bytes0) as usize <= one_obj_b64 + 16 && (bytes1 - bytes0) as usize >= one_obj_b64,
+        "only the missing object's bytes were transmitted (got {}, expected ~{one_obj_b64})",
+        bytes1 - bytes0
+    );
+    assert_eq!(
+        s.remove_objects(&[id_a.as_str()]).unwrap(),
+        0,
+        "mixed put_objects refreshed put_at on the existing object"
+    );
+
+    // In-batch put_objects with all-existing objects (>= 4 KiB) + attestation:
+    // object payloads are NOT re-transmitted; only the tiny attestation goes.
+    let run = Run3::build(&["src/f3/fmb.ts"]);
+    let (rec, cols) = run.record(UNIT, 1, 99);
+    s.__execute_for_test(&[format!(
+        "UPDATE {p}objects SET put_at = put_at - 7200 WHERE id IN ('{id_a}', '{id_b}', '{id_c}')"
+    )])
+    .unwrap();
+    let (txs0, bytes0, _sql0) = s.written();
+    let b = s.batch().unwrap();
+    s.put_objects(&[
+        NewObject::new(ObjectKind::State, &bytes_a),
+        NewObject::new(ObjectKind::State, &bytes_b),
+        NewObject::new(ObjectKind::State, &bytes_c),
+    ])
+    .unwrap();
+    put3(&s, UNIT, &hex64(99), Some(&hint(99)), &rec, &cols);
+    b.finish().unwrap();
+    let (txs1, bytes1, _sql1) = s.written();
+    assert_eq!(txs1 - txs0, 1);
+    assert!(
+        bytes1 - bytes0 < 2048,
+        "batch sent only the tiny attestation ({} B), not 48 KiB of objects",
+        bytes1 - bytes0
+    );
+    assert_eq!(
+        s.remove_objects(&[id_a.as_str(), id_b.as_str(), id_c.as_str()])
+            .unwrap(),
+        0,
+        "in-batch touch refreshed put_at on all three existing objects"
+    );
+
+    // In-batch put_objects with ONLY existing objects (>= 4 KiB): 0 write
+    // transactions committed and 0 bytes sent!
+    let (txs0, bytes0, sql0) = s.written();
+    let b = s.batch().unwrap();
+    s.put_objects(&[
+        NewObject::new(ObjectKind::State, &bytes_a),
+        NewObject::new(ObjectKind::State, &bytes_b),
+    ])
+    .unwrap();
+    b.finish().unwrap();
+    assert_eq!(
+        s.written(),
+        (txs0, bytes0, sql0),
+        "objects-only warm batch commits 0 write transactions"
+    );
+
+    // Small-batch threshold guards:
+    // - objects-only batch < 4 KiB skips pre-flight touch (1 request).
+    // - mixed object + attestation batch < 16 KiB skips pre-flight touch (1 request).
+    let (_id_tiny, bytes_tiny) = sized_state_object(4, 256);
+    let req_before = s.requests();
+    let b = s.batch().unwrap();
+    s.put_objects(&[NewObject::new(ObjectKind::State, &bytes_tiny)])
+        .unwrap();
+    b.finish().unwrap();
+    assert_eq!(
+        s.requests() - req_before,
+        1,
+        "sub-threshold objects-only batch sends 1 request (no extra touch RTT)"
+    );
+    let (_id_med, bytes_med) = sized_state_object(5, 8 * 1024);
+    let req_before = s.requests();
+    let b = s.batch().unwrap();
+    s.put_objects(&[NewObject::new(ObjectKind::State, &bytes_med)])
+        .unwrap();
+    put3(&s, UNIT, &hex64(101), Some(&hint(101)), &rec, &cols);
+    b.finish().unwrap();
+    assert_eq!(
+        s.requests() - req_before,
+        1,
+        "8 KiB object + attestation batch (< 16 KiB) sends 1 request (no extra touch RTT)"
+    );
+
+    // Replica write-through consistency: a fresh replica putting already-stored
+    // large objects in a batch skips re-uploading them to the server AND can
+    // immediately read them back from its local SQLite replica.
+    let dir = tempfile::tempdir().unwrap();
+    let replica = testkit::open_replica(&ns, &dir.path().join("rep.libsql")).unwrap();
+    let (r_txs0, r_bytes0, r_sql0) = replica.written();
+    let b = replica.batch().unwrap();
+    replica
+        .put_objects(&[
+            NewObject::new(ObjectKind::State, &bytes_a),
+            NewObject::new(ObjectKind::State, &bytes_b),
+        ])
+        .unwrap();
+    b.finish().unwrap();
+    assert_eq!(
+        replica.written(),
+        (r_txs0, r_bytes0, r_sql0),
+        "replica sent 0 payload bytes for server-existing objects"
+    );
+    let got = replica
+        .get_objects(&[id_a.as_str(), id_b.as_str()])
+        .unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].bytes, bytes_a);
+    assert_eq!(got[1].bytes, bytes_b);
+}
+
+/// Concurrent writers uploading overlapping large objects while a pruner
+/// attempts `remove_objects` never lose a referenced object or fail.
+#[test]
+fn find_missing_blobs_is_safe_under_concurrent_writers_and_pruner() {
+    let Some((seed, ns)) = remote() else {
+        return;
+    };
+    let (id_shared, bytes_shared) = sized_state_object(100, 12 * 1024);
+    seed.put_objects(&[NewObject::new(ObjectKind::State, &bytes_shared)])
+        .unwrap();
+
+    let (id_race, bytes_race) = sized_state_object(101, 12 * 1024);
+    // Open each worker handle on the test thread so every thread targets this
+    // test thread's shared sqld server (testkit::server() is thread-local).
+    let workers: Vec<LibsqlStore> = (0..4).map(|_| testkit::open_remote(&ns).unwrap()).collect();
+    let pruner = testkit::open_remote(&ns).unwrap();
+    std::thread::scope(|sc| {
+        for (worker, s) in workers.into_iter().enumerate() {
+            let shared = bytes_shared.clone();
+            let race = bytes_race.clone();
+            sc.spawn(move || {
+                let (_uniq_id, uniq_bytes) = sized_state_object(200 + worker as u32, 8 * 1024);
+                let b = s.batch().unwrap();
+                s.put_objects(&[
+                    NewObject::new(ObjectKind::State, &shared),
+                    NewObject::new(ObjectKind::State, &race),
+                    NewObject::new(ObjectKind::State, &uniq_bytes),
+                ])
+                .unwrap();
+                let warnings = b.finish().unwrap();
+                assert!(
+                    warnings.is_empty(),
+                    "worker {worker} warnings: {warnings:?}"
+                );
+            });
+        }
+        let id_s = id_shared.clone();
+        let id_r = id_race.clone();
+        sc.spawn(move || {
+            for _ in 0..3 {
+                let _ = pruner.remove_objects(&[id_s.as_str(), id_r.as_str()]);
+            }
+        });
+    });
+
+    let verify = testkit::open_remote(&ns).unwrap();
+    let got = verify
+        .get_objects(&[id_shared.as_str(), id_race.as_str()])
+        .unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].bytes, bytes_shared);
+    assert_eq!(got[1].bytes, bytes_race);
 }

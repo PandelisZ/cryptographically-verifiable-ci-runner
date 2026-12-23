@@ -180,6 +180,23 @@ impl AttestationStore for InstrumentedStore {
         )
     }
 
+    fn touch_existing_objects(
+        &self,
+        ids: &[&str],
+    ) -> Result<std::collections::BTreeSet<String>, StoreError> {
+        store_op(
+            self.inner.kind(),
+            "touch_existing_objects",
+            ids.len(),
+            || self.inner.touch_existing_objects(ids),
+            |r, span| {
+                if let Ok(found) = r {
+                    record_count(span, found.len());
+                }
+            },
+        )
+    }
+
     fn put_objects(&self, objects: &[NewObject<'_>]) -> Result<usize, StoreError> {
         store_op(
             self.inner.kind(),
@@ -623,6 +640,12 @@ mod tests {
                 .map(|_| vec![(vci_core::ObjectKind::Hdr, "a".repeat(64))])
                 .collect())
         }
+        fn touch_existing_objects(
+            &self,
+            ids: &[&str],
+        ) -> Result<std::collections::BTreeSet<String>, StoreError> {
+            Ok(ids.iter().map(|id| (*id).to_owned()).collect())
+        }
         fn read_units(&self, ids: &[&str]) -> Result<Vec<Vec<StoredEnvelope>>, StoreError> {
             // Distinct from list_units (which returns empty vecs) so the test
             // confirms InstrumentedStore does not fall back to the default impl.
@@ -662,6 +685,12 @@ mod tests {
         assert_eq!(units[0][0].bytes, b"direct");
         let refs: Vec<&StoredEnvelope> = units[0].iter().collect();
         let objs = wrapped.run_objects(&refs).unwrap();
-        assert_eq!(objs, vec![vec![(vci_core::ObjectKind::Hdr, "a".repeat(64))]]);
+        assert_eq!(
+            objs,
+            vec![vec![(vci_core::ObjectKind::Hdr, "a".repeat(64))]]
+        );
+        let id = "b".repeat(64);
+        let touched = wrapped.touch_existing_objects(&[id.as_str()]).unwrap();
+        assert!(touched.contains(&id));
     }
 }

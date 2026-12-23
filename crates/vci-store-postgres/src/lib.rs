@@ -146,6 +146,8 @@ pub(crate) struct Inner {
     pub(crate) version: AtomicU32,
     /// Whether the format-3 tables and columns were seen or made.
     pub(crate) v2: AtomicBool,
+    /// Object payload bytes transmitted in `INSERT ... objects` statements.
+    object_bytes_sent: AtomicU64,
     cache: Mutex<Cache>,
     memo: Mutex<HashMap<String, BTreeMap<String, String>>>,
     flags: Mutex<Option<BTreeSet<String>>>,
@@ -188,6 +190,10 @@ impl Inner {
 
     pub(crate) fn flags(&self) -> MutexGuard<'_, Option<BTreeSet<String>>> {
         self.flags.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn record_object_bytes_sent(&self, bytes: u64) {
+        self.object_bytes_sent.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// This repository's namespace: the one configured, else the
@@ -321,6 +327,7 @@ impl PgStore {
                 schema,
                 version: AtomicU32::new(0),
                 v2: AtomicBool::new(false),
+                object_bytes_sent: AtomicU64::new(0),
                 cache: Mutex::new(Cache::default()),
                 memo: Mutex::new(HashMap::new()),
                 flags: Mutex::new(None),
@@ -339,6 +346,12 @@ impl PgStore {
     /// included), for tests of the round-trip budget.
     pub fn statements(&self) -> u64 {
         self.inner.conn.statements()
+    }
+
+    /// Total object payload bytes sent by this handle in `INSERT ... objects`
+    /// statements (excludes objects skipped via `touch_existing_objects`).
+    pub fn object_bytes_sent(&self) -> u64 {
+        self.inner.object_bytes_sent.load(Ordering::Relaxed)
     }
 
     /// The schema holding the tables.
@@ -519,6 +532,10 @@ impl AttestationStore for PgStore {
 
     fn object_sizes(&self, ids: &[&str]) -> Result<Vec<vci_store::ObjectSize>, StoreError> {
         objects::object_sizes(&self.inner, ids)
+    }
+
+    fn touch_existing_objects(&self, ids: &[&str]) -> Result<BTreeSet<String>, StoreError> {
+        objects::touch_existing_objects(&self.inner, ids)
     }
 
     /// Inside a deferred batch the objects are queued and written first

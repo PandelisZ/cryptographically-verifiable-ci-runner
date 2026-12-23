@@ -192,6 +192,16 @@ pub(crate) type Slot = (String, String, String);
 /// What is done after a queue was written (a replica writes it through).
 pub(crate) type After = Arc<dyn Fn(&Pending) + Send + Sync>;
 
+/// Minimum total object payload bytes in a deferred batch that also carries
+/// attestations, manifests, or removals before running the `FindMissingBlobs`
+/// and `put_at` touch pre-flight. Below 16 KiB, inlining the objects into the
+/// single Hrana write transaction avoids an extra HTTP round trip.
+pub(crate) const TOUCH_THRESHOLD_BYTES: usize = 16 * 1024;
+
+/// Lower threshold when a deferred batch contains only objects: on a warm hit,
+/// the touch replaces the batch commit transaction (zero extra round trips).
+pub(crate) const TOUCH_ONLY_OBJECTS_THRESHOLD_BYTES: usize = 4 * 1024;
+
 /// The bytes an object takes as sent: its base64 text.
 fn object_sent_len(bytes: &[u8]) -> usize {
     bytes.len().div_ceil(3) * 4
@@ -203,6 +213,9 @@ pub(crate) struct Pending {
     /// Format-3 objects by id (STORE-V2 section 1.3): written before any
     /// record, as base64 text.
     pub(crate) objects: BTreeMap<String, (ObjectKind, Vec<u8>)>,
+    /// Whether `objects` has already been filtered through
+    /// `touch_existing_ids` (e.g. by `put_objects_now`).
+    pub(crate) objects_touched: bool,
     pub(crate) manifests: BTreeMap<String, (Option<String>, Vec<u8>)>,
     pub(crate) attestations: BTreeMap<Slot, Row>,
     /// Slots whose queued put was removed again: they end empty.
@@ -260,6 +273,7 @@ impl Pending {
     fn take(&mut self) -> Pending {
         Pending {
             objects: std::mem::take(&mut self.objects),
+            objects_touched: std::mem::take(&mut self.objects_touched),
             manifests: std::mem::take(&mut self.manifests),
             attestations: std::mem::take(&mut self.attestations),
             emptied: std::mem::take(&mut self.emptied),
@@ -1234,7 +1248,7 @@ fn nonce(remote: &Remote) -> String {
 /// transaction removes as superseded.
 pub(crate) fn write_all(
     remote: &Remote,
-    p: Pending,
+    mut p: Pending,
     stored: &mut Stored,
     also_keep: &BTreeSet<String>,
 ) -> Written {
@@ -1243,6 +1257,75 @@ pub(crate) fn write_all(
         return w;
     }
     let began = Instant::now();
+    let step = Step::start(KIND);
+    let n0 = remote.conn.requests();
+    let object_bytes: usize = p.objects.values().map(|(_, b)| b.len()).sum();
+    let touch_threshold = if p.only_objects() {
+        TOUCH_ONLY_OBJECTS_THRESHOLD_BYTES
+    } else {
+        TOUCH_THRESHOLD_BYTES
+    };
+    if !p.objects_touched
+        && !p.objects.is_empty()
+        && object_bytes >= touch_threshold
+        && remote.conn.check().is_ok()
+        && !remote.writing_out_of_time(began.elapsed())
+    {
+        let touched = match remote.ensure_existed_v2() {
+            Ok(true) => match remote.ready() {
+                Ok(t) => {
+                    let ids: Vec<&str> = p.objects.keys().map(String::as_str).collect();
+                    remote.touch_existing_ids(t, &ids)
+                }
+                Err(e) => Err(e),
+            },
+            Ok(false) => Ok(BTreeSet::new()),
+            Err(e) => Err(e),
+        };
+        match touched {
+            Ok(existing) if !existing.is_empty() => {
+                let mut settled_objs = BTreeMap::new();
+                p.objects.retain(|id, v| {
+                    if existing.contains(id) {
+                        settled_objs.insert(id.clone(), v.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                p.recount();
+                let mut settled = p.empty_like();
+                settled.objects = settled_objs;
+                settle(remote, &settled);
+                if p.is_empty() {
+                    step.done(format_args!(
+                        "0 transaction(s), {} existing object(s) touched ({} request(s))",
+                        existing.len(),
+                        remote.conn.requests() - n0,
+                    ));
+                    return w;
+                }
+            }
+            Ok(_) => {}
+            Err(e) if remote.conn.check().is_err() || hopeless(&e) => {
+                let mut why = e;
+                if let Err(l) = remote.conn.check() {
+                    why = l;
+                }
+                let keys: Vec<String> = p.keys().collect();
+                if !keys.is_empty() {
+                    w.lost.lose(keys, why);
+                } else {
+                    w.other.get_or_insert(why);
+                }
+                return w;
+            }
+            Err(_) => {
+                // Transient error on pre-flight touch: fall through to the
+                // transaction loop, which handles retry and splitting.
+            }
+        }
+    }
     let mut keep = p.referenced();
     keep.extend(also_keep.iter().cloned());
     let counts = (
@@ -1250,8 +1333,6 @@ pub(crate) fn write_all(
         p.attestations.len(),
         p.removals.len() + p.emptied.len(),
     );
-    let step = Step::start(KIND);
-    let n0 = remote.conn.requests();
     let compressed = remote.compress();
     // The queued objects, until a transaction stores them: every
     // transaction sent carries those still unstored, so that no record is
@@ -1858,7 +1939,7 @@ fn superseded_manifests(
 
 /// What a write changes besides the server: this handle's cache (it reads
 /// its own writes and removals), then the queue's hook (a replica's file).
-fn settle(remote: &Remote, p: &Pending) {
+pub(crate) fn settle(remote: &Remote, p: &Pending) {
     remote.objects_put(&p.objects);
     // Which of the removals the rule let through is known to the server
     // alone: forgotten here, and read again when asked for.
