@@ -853,3 +853,144 @@ def test_hot_patched_distribution_file_is_detected(tmp_path):
     (site / "mylib" / "__init__.py").write_bytes(b"VALUE = 2\n")
     idx2 = _collector._DistIndex([importlib.metadata.PathDistribution(info)])
     assert idx2.modified(f) is True
+
+
+def test_fast_dist_index_matches_importlib_metadata_and_handles_quoted_records(tmp_path):
+    """Direct .dist-info/METADATA + RECORD scanning matches importlib.metadata
+    exactly, handles CSV-quoted paths, detects hot-patched files, and falls back
+    for distributions without RECORD."""
+    import base64
+    import importlib.metadata
+
+    sys.path.insert(0, str(PLUGIN_DIR))
+    try:
+        from vci_pytest import _collector
+    finally:
+        sys.path.remove(str(PLUGIN_DIR))
+
+    # 1. Exact parity against importlib.metadata on the active sys.path.
+    fast_idx = _collector._DistIndex()
+    fast_idx._build()
+    ref_idx = _collector._DistIndex(importlib.metadata.distributions())
+    ref_idx._build()
+    assert fast_idx._files == ref_idx._files
+
+    # 2. Synthetic site-packages with quoted CSV RECORD path + recordless dist.
+    site = tmp_path / "site-packages"
+    pkg_dir = site / "pkg,comma"
+    pkg_dir.mkdir(parents=True)
+    src = b"X = 42\n"
+    mod_file = pkg_dir / "__init__.py"
+    mod_file.write_bytes(src)
+    info = site / "pkg_comma-2.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: Pkg_Comma\nVersion: 2.0\n")
+    digest = base64.urlsafe_b64encode(hashlib.sha256(src).digest()).rstrip(b"=").decode()
+    (info / "RECORD").write_text(f'"pkg,comma/__init__.py",sha256={digest},{len(src)}\n')
+
+    # Also add a recordless .dist-info so _has_recordless flips True cleanly.
+    norec = site / "norec-1.0.dist-info"
+    norec.mkdir()
+    (norec / "METADATA").write_text("Metadata-Version: 2.1\nName: NoRec\nVersion: 1.0\n")
+
+    old_sys_path = list(sys.path)
+    try:
+        sys.path = [str(site)]
+        idx = _collector._DistIndex()
+        idx._build()
+    finally:
+        sys.path = old_sys_path
+
+    assert idx.lookup(str(mod_file)) == ("pkg-comma", "2.0")
+    assert idx.modified(str(mod_file)) is False
+    assert idx._has_recordless is True
+    mod_file.write_bytes(b"X = 99\n")
+    try:
+        sys.path = [str(site)]
+        idx2 = _collector._DistIndex()
+        idx2._build()
+    finally:
+        sys.path = old_sys_path
+    assert idx2.modified(str(mod_file)) is True
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork-per-file batch requires Unix os.fork")
+def test_batch_runner_isolation_exit_codes_and_jsonl_parity(project, tmp_path):
+    """_batch.py isolates per-file state across forked children, records exact
+    exit codes (0, 1, 5), and matches standalone pytest -p vci_pytest JSONL output."""
+    dst = tmp_path / "batch-proj"
+    shutil.copytree(project, dst, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+
+    # Add tests proving cross-file isolation + fail + no-tests-collected (exit 5).
+    (dst / "tests" / "test_mutate.py").write_text(
+        "import os, sys, types\n"
+        "os.environ['VCI_BATCH_LEAK'] = '1'\n"
+        "sys.modules['vci_batch_fake_mod'] = types.ModuleType('vci_batch_fake_mod')\n"
+        "def test_mutate():\n"
+        "    assert os.environ['VCI_BATCH_LEAK'] == '1'\n"
+    )
+    (dst / "tests" / "test_clean.py").write_text(
+        "import os, sys\n"
+        "def test_no_leak():\n"
+        "    assert 'VCI_BATCH_LEAK' not in os.environ\n"
+        "    assert 'vci_batch_fake_mod' not in sys.modules\n"
+    )
+    (dst / "tests" / "test_fail.py").write_text("def test_fail():\n    assert 1 == 2\n")
+    (dst / "tests" / "test_empty.py").write_text("# no tests here\n")
+
+    # Standalone reference for tests/test_a.py.
+    ref_out = tmp_path / "ref-out"
+    p_ref = run(dst, ["tests/test_a.py"], ref_out, tmp_path / "ref-tmp")
+    assert p_ref.returncode == 0, p_ref.stdout + p_ref.stderr
+    ref_rec = one(load(ref_out))
+
+    # Run _batch.py with jobs=1 (sequential reuse of parent) and jobs=3 (parallel).
+    batch_script = PLUGIN_DIR / "vci_pytest" / "_batch.py"
+    out_root = tmp_path / "batch-out"
+    log_root = tmp_path / "batch-logs"
+    out_root.mkdir()
+    log_root.mkdir()
+    files = [
+        "tests/test_a.py",
+        "tests/test_mutate.py",
+        "tests/test_clean.py",
+        "tests/test_fail.py",
+        "tests/test_empty.py",
+    ]
+    cfg = tmp_path / "batch.cfg"
+    bin_dir = str(Path(sys.executable).parent)
+    cfg.write_text("\n".join([bin_dir, str(out_root), str(log_root), "2", *files]) + "\n")
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PLUGIN_DIR)
+    env["TMPDIR"] = str(tmp_path / "batch-tmp")
+    env["PYTHONPYCACHEPREFIX"] = str(tmp_path / "batch-pyc")
+    (tmp_path / "batch-tmp").mkdir()
+    (tmp_path / "batch-pyc").mkdir()
+    p = subprocess.run(
+        [sys.executable, str(batch_script), str(cfg)],
+        cwd=dst,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert p.returncode == 0, p.stdout + p.stderr
+
+    results = {}
+    for line in (log_root / "results.tsv").read_text().splitlines():
+        idx_s, code_s = line.split("\t")
+        results[int(idx_s)] = int(code_s)
+    assert results == {0: 0, 1: 0, 2: 0, 3: 1, 4: 5}
+
+    batch_rec = one(load(out_root / "u0"))
+    assert batch_rec.modules == ref_rec.modules
+    assert batch_rec.reads == ref_rec.reads
+    assert batch_rec.stats == ref_rec.stats
+    assert batch_rec.probes == ref_rec.probes
+    assert batch_rec.writes == ref_rec.writes
+    assert batch_rec.env == ref_rec.env
+    assert batch_rec.externals == ref_rec.externals
+    assert batch_rec.taints == ref_rec.taints
+    assert {k: v for k, v in batch_rec.result.items() if k != "durationMs"} == {
+        k: v for k, v in ref_rec.result.items() if k != "durationMs"
+    }

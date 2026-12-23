@@ -608,6 +608,25 @@ impl PytestAdapter {
     }
 
     fn run_probe(&self, env: &ChildEnv) -> Result<EnvProbe, AdapterError> {
+        let stat_key = self.probe_stat_lookup_key(env);
+        let stat_dirs = if stat_key.is_some() {
+            probe_cache_dirs(
+                &self.project_dir,
+                &self.raw_project_dir,
+                env,
+                PYTEST_PROBE_STAT_CACHE_BUCKET,
+            )
+        } else {
+            Vec::new()
+        };
+        if let Some(skey) = stat_key.as_deref()
+            && !stat_dirs.is_empty()
+            && let Some(probe) =
+                read_pytest_probe_stat_cache(&stat_dirs, skey, &self.project_dir, &self.uv, env)
+        {
+            return Ok(probe);
+        }
+
         let cache_key = self.probe_cache_key(env);
         let cache_dirs = if cache_key.is_some() {
             probe_cache_dirs(
@@ -620,8 +639,20 @@ impl PytestAdapter {
             Vec::new()
         };
         if let Some(key) = cache_key.as_deref()
-            && let Some(probe) = read_pytest_probe_cache(&cache_dirs, key)
+            && let Some((probe, entry, cache_path)) =
+                read_pytest_probe_cache_with_entry(&cache_dirs, key)
         {
+            if let Some(skey) = stat_key.as_deref()
+                && !stat_dirs.is_empty()
+            {
+                self.write_pytest_probe_stat_cache_from_entry(
+                    &stat_dirs,
+                    skey,
+                    env,
+                    &cache_path,
+                    &entry,
+                );
+            }
             return Ok(probe);
         }
 
@@ -632,8 +663,18 @@ impl PytestAdapter {
         if let Some((probe, line, deps)) = self.try_direct_venv_probe(env, &script) {
             if let Some(key) = cache_key.as_deref()
                 && !cache_dirs.is_empty()
+                && let Some((cache_path, entry)) =
+                    write_pytest_probe_cache(&cache_dirs, key, &line, &deps)
+                && let Some(skey) = stat_key.as_deref()
+                && !stat_dirs.is_empty()
             {
-                write_pytest_probe_cache(&cache_dirs, key, &line, &deps);
+                self.write_pytest_probe_stat_cache_from_entry(
+                    &stat_dirs,
+                    skey,
+                    env,
+                    &cache_path,
+                    &entry,
+                );
             }
             return Ok(probe);
         }
@@ -665,10 +706,46 @@ impl PytestAdapter {
                 .rev()
                 .find_map(|l| l.strip_prefix("VCI-PROBE-DEPS "))
             && let Ok(deps) = serde_json::from_str::<PytestProbeDeps>(deps_line)
+            && let Some((cache_path, entry)) =
+                write_pytest_probe_cache(&cache_dirs, key, line, &deps)
+            && let Some(skey) = stat_key.as_deref()
+            && !stat_dirs.is_empty()
         {
-            write_pytest_probe_cache(&cache_dirs, key, line, &deps);
+            self.write_pytest_probe_stat_cache_from_entry(
+                &stat_dirs,
+                skey,
+                env,
+                &cache_path,
+                &entry,
+            );
         }
         Ok(probe)
+    }
+
+    fn direct_venv_pytest_cmd(
+        &self,
+        venv: &VerifiedDirectVenv,
+        env: &ChildEnv,
+        pycache: &Utf8Path,
+    ) -> Option<Command> {
+        let new_path =
+            prepend_path_dir(venv.bin_dir.as_std_path(), env_var(env, "PATH").as_deref())?;
+        let mut cmd = if cfg!(windows) {
+            Command::new(venv.pytest_script.as_str())
+        } else {
+            let mut c = Command::new(venv.py_exe.as_str());
+            c.arg(venv.pytest_script.as_str());
+            c
+        };
+        cmd.current_dir(&self.project_dir).stdin(Stdio::null());
+        apply_env(&mut cmd, env);
+        cmd.env("PATH", new_path)
+            .env("VIRTUAL_ENV", venv.canon_venv.as_str())
+            .env_remove("PYTHONPATH")
+            .env_remove("UV_ENV_FILE")
+            .env("UV_NO_ENV_FILE", "1")
+            .env("PYTHONPYCACHEPREFIX", pycache.as_str());
+        Some(cmd)
     }
 
     fn run_one(
@@ -677,13 +754,21 @@ impl PytestAdapter {
         file: &str,
         env: &ChildEnv,
         pycache: &Utf8Path,
+        direct: Option<&VerifiedDirectVenv>,
     ) -> Result<OneRun, AdapterError> {
         let out_dir = tempfile::Builder::new().prefix("vci-out-").tempdir()?;
         let out_p = utf8_tmp(&out_dir)?;
-        let mut cmd = self.uv_run(env, pycache);
-        cmd.args(["pytest", "-p", PLUGIN_MODULE])
-            .arg(file_arg(file))
-            .env("PYTHONPATH", plugin.as_str())
+        let mut cmd = if let Some(venv) = direct
+            && let Some(mut c) = self.direct_venv_pytest_cmd(venv, env, pycache)
+        {
+            c.args(["-p", PLUGIN_MODULE]).arg(file_arg(file));
+            c
+        } else {
+            let mut c = self.uv_run(env, pycache);
+            c.args(["pytest", "-p", PLUGIN_MODULE]).arg(file_arg(file));
+            c
+        };
+        cmd.env("PYTHONPATH", plugin.as_str())
             .env("VCI_OUT", out_p.as_str());
         let out = cmd.output().map_err(|e| self.not_installed(e))?;
         let mut log = format!(
@@ -700,15 +785,24 @@ impl PytestAdapter {
         Ok((out.status.code(), files, log))
     }
 
-    /// `uv run pytest <file>` without collection; output captured.
+    /// `pytest <file>` without collection; output captured.
     fn run_one_plain(
         &self,
         file: &str,
         env: &ChildEnv,
         pycache: &Utf8Path,
+        direct: Option<&VerifiedDirectVenv>,
     ) -> Result<OneRun, AdapterError> {
-        let mut cmd = self.uv_run(env, pycache);
-        cmd.arg("pytest").arg(file_arg(file));
+        let mut cmd = if let Some(venv) = direct
+            && let Some(mut c) = self.direct_venv_pytest_cmd(venv, env, pycache)
+        {
+            c.arg(file_arg(file));
+            c
+        } else {
+            let mut c = self.uv_run(env, pycache);
+            c.arg("pytest").arg(file_arg(file));
+            c
+        };
         let out = cmd.output().map_err(|e| self.not_installed(e))?;
         let mut log = format!(
             "vci: {} (exit {})\n",
@@ -723,11 +817,178 @@ impl PytestAdapter {
         Ok((out.status.code(), vec![], log))
     }
 
-    /// Warnings about the interpreter (printed by `vci run`).
-    fn interpreter_warnings(&self, env: &ChildEnv) -> Vec<String> {
-        let Ok(p) = self.probe(env) else {
-            return vec![];
+    /// Boot the verified `.venv` interpreter and pytest built-ins once, then
+    /// fork one isolated child process per file (up to `jobs` in parallel).
+    /// Returns `None` on any setup/coordinator error so callers fall back
+    /// cleanly to [`per_file_pytest`].
+    #[cfg(unix)]
+    fn run_batch_direct(
+        &self,
+        ctx: &DirectBatchCtx<'_>,
+        files: &[String],
+        jobs: usize,
+        collect: bool,
+    ) -> Option<Result<RunOutput, AdapterError>> {
+        let venv = ctx.venv;
+        let plugin = ctx.plugin;
+        let env = ctx.env;
+        let pycache = ctx.pycache;
+        if files.len() < 2
+            || non_empty_env(env, "PYTEST_DEBUG")
+            || files.iter().any(|f| f.contains('\n') || f.contains('\r'))
+        {
+            return None;
+        }
+        let batch_script = plugin.join(PLUGIN_MODULE).join("_batch.py");
+        if !batch_script.is_file() {
+            return None;
+        }
+        let new_path =
+            prepend_path_dir(venv.bin_dir.as_std_path(), env_var(env, "PATH").as_deref())?;
+        let tmp = tempfile::Builder::new()
+            .prefix("vci-py-batch-")
+            .tempdir()
+            .ok()?;
+        let base = utf8_tmp(&tmp).ok()?;
+        let out_root = base.join("out");
+        let log_root = base.join("logs");
+        if collect {
+            std::fs::create_dir_all(&out_root).ok()?;
+        }
+        std::fs::create_dir_all(&log_root).ok()?;
+
+        let cfg_path = base.join("batch.cfg");
+        let mut cfg = String::new();
+        cfg.push_str(venv.bin_dir.as_str());
+        cfg.push('\n');
+        if collect {
+            cfg.push_str(out_root.as_str());
+        }
+        cfg.push('\n');
+        cfg.push_str(log_root.as_str());
+        cfg.push('\n');
+        cfg.push_str(&jobs.min(files.len()).max(1).to_string());
+        cfg.push('\n');
+        for f in files {
+            cfg.push_str(&file_arg(f));
+            cfg.push('\n');
+        }
+        std::fs::write(&cfg_path, cfg).ok()?;
+
+        let mut cmd = Command::new(venv.py_exe.as_str());
+        cmd.current_dir(&self.project_dir)
+            .arg(batch_script.as_str())
+            .arg(cfg_path.as_str())
+            .stdin(Stdio::null());
+        apply_env(&mut cmd, env);
+        cmd.env("PATH", new_path)
+            .env("VIRTUAL_ENV", venv.canon_venv.as_str())
+            .env_remove("PYTHONPATH")
+            .env_remove("UV_ENV_FILE")
+            .env("UV_NO_ENV_FILE", "1")
+            .env("PYTHONPYCACHEPREFIX", pycache.as_str());
+        if collect {
+            cmd.env("PYTHONPATH", plugin.as_str());
+        }
+
+        let out = {
+            let _s = vci_core::span!(
+                info,
+                "vci.adapter.tool",
+                tool = "python (direct venv fork-batch)"
+            );
+            cmd.output().ok()?
         };
+        if !out.status.success() {
+            return None;
+        }
+
+        let res_text = std::fs::read_to_string(log_root.join("results.tsv")).ok()?;
+        let mut codes: Vec<Option<Option<i32>>> = vec![None; files.len()];
+        for line in res_text.lines() {
+            let (idx_s, code_s) = line.split_once('\t')?;
+            let idx: usize = idx_s.parse().ok()?;
+            if idx >= files.len() {
+                return None;
+            }
+            let code = if code_s == "signal" {
+                None
+            } else {
+                Some(code_s.parse::<i32>().ok()?)
+            };
+            codes[idx] = Some(code);
+        }
+        if codes.iter().any(Option::is_none) {
+            return None;
+        }
+
+        let mut exit = Some(0);
+        let mut observed = Vec::new();
+        for (i, file) in files.iter().enumerate() {
+            let raw_code = codes[i].unwrap();
+            let norm_code = if raw_code == Some(NO_TESTS_COLLECTED) {
+                Some(0)
+            } else {
+                raw_code
+            };
+            let code_label = raw_code.map_or_else(|| "signal".to_owned(), |c| c.to_string());
+            let mut log = format!(
+                "vci: {} {} (exit {code_label})\n",
+                venv.pytest_script,
+                file_arg(file)
+            )
+            .into_bytes();
+            if let Ok(bytes) = std::fs::read(log_root.join(format!("{i}.log"))) {
+                log.extend_from_slice(&bytes);
+            }
+            let _ = std::io::stderr().write_all(&log);
+
+            match norm_code {
+                Some(0) => {}
+                None => exit = None,
+                Some(c) => {
+                    if exit == Some(0) {
+                        exit = Some(c);
+                    }
+                }
+            }
+            if collect {
+                match parse_jsonl_dir(&out_root.join(format!("u{i}"))) {
+                    Ok(obs) => observed.extend(obs),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        }
+        Some(Ok(RunOutput {
+            exit_code: exit,
+            files: observed,
+        }))
+    }
+
+    /// Resolve `uv python dir` with a stat-validated cache (stored alongside
+    /// the pytest stat probe cache, outside the repo) so warm `vci plan` and
+    /// `vci run` do not spawn a `uv` subprocess just to check whether the
+    /// interpreter is uv-managed.
+    fn uv_python_dir(&self, env: &ChildEnv) -> Option<String> {
+        let cache_key = self.uv_python_dir_cache_key(env);
+        let cache_dirs = if cache_key.is_some() {
+            probe_cache_dirs(
+                &self.project_dir,
+                &self.raw_project_dir,
+                env,
+                PYTEST_PROBE_STAT_CACHE_BUCKET,
+            )
+        } else {
+            Vec::new()
+        };
+        if let Some(key) = cache_key.as_deref()
+            && !cache_dirs.is_empty()
+            && let Some(dir) =
+                read_uv_python_dir_cache(&cache_dirs, key, &self.project_dir, &self.uv, env)
+        {
+            return Some(dir);
+        }
+
         let mut cmd = Command::new(&self.uv);
         cmd.current_dir(&self.project_dir)
             .args(["python", "dir"])
@@ -738,7 +999,135 @@ impl PytestAdapter {
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())?;
+
+        if let Some(key) = cache_key.as_deref()
+            && !cache_dirs.is_empty()
+        {
+            self.write_uv_python_dir_cache(&cache_dirs, key, env, &managed_dir);
+        }
+        Some(managed_dir)
+    }
+
+    fn uv_python_dir_cache_key(&self, env: &ChildEnv) -> Option<String> {
+        if !cfg!(unix) || probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE") {
+            return None;
+        }
+        let mut h = Sha256::new();
+        h.update(b"vci-uv-python-dir-v1\0");
+        h.update(std::env::consts::OS.as_bytes());
+        h.update(b"\0");
+        h.update(std::env::consts::ARCH.as_bytes());
+        h.update(b"\0");
+        h.update(self.project_dir.as_str().as_bytes());
+        h.update(b"\0");
+        let uv_bytes = os_bytes(&self.uv);
+        h.update((uv_bytes.len() as u64).to_le_bytes());
+        h.update(&uv_bytes);
+        h.update(b"\0");
+        hash_pytest_probe_env(&mut h, env);
+        hash_env_matching(&mut h, env, |k| {
+            matches!(k, "APPDATA" | "LOCALAPPDATA" | "USERPROFILE")
+        });
+        Some(hex::encode(h.finalize()))
+    }
+
+    fn collect_uv_config_stats(&self, env: &ChildEnv) -> Option<(String, OptionalPathStats)> {
+        let mut out: OptionalPathStats = Vec::new();
+        let push_optional = |out: &mut OptionalPathStats, path: &Path| -> Option<()> {
+            match std::fs::symlink_metadata(path) {
+                Ok(m) if m.file_type().is_symlink() => None,
+                Ok(_) => {
+                    let st = stat_fingerprint(path)?;
+                    out.push((path.to_string_lossy().into_owned(), Some(st)));
+                    Some(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    out.push((path.to_string_lossy().into_owned(), None));
+                    Some(())
+                }
+                Err(_) => None,
+            }
+        };
+        let git_repo = find_git_repo(&self.project_dir);
+        let stop_root = git_repo
+            .as_ref()
+            .map(|g| g.root.as_path())
+            .unwrap_or(self.project_dir.as_path());
+        for dir in self.project_dir.ancestors() {
+            for name in ["pyproject.toml", "uv.toml"] {
+                push_optional(&mut out, dir.join(name).as_std_path())?;
+            }
+            if dir == stop_root {
+                break;
+            }
+        }
+        if let Some(cfg) = env_var(env, "UV_CONFIG_FILE")
+            && !cfg.is_empty()
+        {
+            push_optional(&mut out, Path::new(&cfg))?;
+        }
+        if let Some(xdg_cfg) = env_var(env, "XDG_CONFIG_HOME")
+            && !xdg_cfg.is_empty()
+        {
+            let p = PathBuf::from(xdg_cfg).join("uv").join("uv.toml");
+            push_optional(&mut out, &p)?;
+        }
+        if let Some(home) = env_var(env, "HOME")
+            && !home.is_empty()
+        {
+            let p = PathBuf::from(home)
+                .join(".config")
+                .join("uv")
+                .join("uv.toml");
+            push_optional(&mut out, &p)?;
+        }
+        Some((stop_root.to_string(), out))
+    }
+
+    fn write_uv_python_dir_cache(
+        &self,
+        dirs: &[Utf8PathBuf],
+        key: &str,
+        env: &ChildEnv,
+        managed_dir: &str,
+    ) {
+        if !cfg!(unix) {
+            return;
+        }
+        let Some(uv_bin) = resolve_native_executable(&self.uv, env) else {
+            return;
+        };
+        let Some((stop_root, config_stats)) = self.collect_uv_config_stats(env) else {
+            return;
+        };
+        let Some(now) = current_unix_time() else {
+            return;
+        };
+        if !stat_is_stable_for_cache(&uv_bin.stat, now)
+            || config_stats
+                .iter()
+                .filter_map(|(_, st)| st.as_ref())
+                .any(|st| !stat_is_stable_for_cache(st, now))
+        {
+            return;
+        }
+        let entry = UvPythonDirCacheEntry {
+            stop_root,
+            uv_canonical_path: uv_bin.canonical_path,
+            uv_stat: uv_bin.stat,
+            config_stats,
+            managed_dir: managed_dir.to_owned(),
+        };
+        write_checked_cache(dirs, key, &entry);
+    }
+
+    /// Warnings about the interpreter (printed by `vci run`).
+    fn interpreter_warnings(&self, env: &ChildEnv) -> Vec<String> {
+        let Ok(p) = self.probe(env) else {
+            return vec![];
+        };
+        let managed_dir = self.uv_python_dir(env);
         let canon = |s: &str| {
             Utf8Path::new(s)
                 .canonicalize_utf8()
@@ -1321,6 +1710,211 @@ impl PytestAdapter {
         PycacheDir::fresh_temp()
     }
 
+    fn probe_stat_lookup_key(&self, env: &ChildEnv) -> Option<String> {
+        if !cfg!(unix) || probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE") {
+            return None;
+        }
+        let mut h = Sha256::new();
+        h.update(b"vci-pytest-probe-stat-v1\0");
+        h.update(std::env::consts::OS.as_bytes());
+        h.update(b"\0");
+        h.update(std::env::consts::ARCH.as_bytes());
+        h.update(b"\0");
+        h.update(probe_script_sha256());
+        h.update(b"\0");
+        h.update(self.project_dir.as_str().as_bytes());
+        h.update(b"\0");
+        let uv_bytes = os_bytes(&self.uv);
+        h.update((uv_bytes.len() as u64).to_le_bytes());
+        h.update(&uv_bytes);
+        h.update(b"\0");
+        hash_pytest_probe_env(&mut h, env);
+        Some(hex::encode(h.finalize()))
+    }
+
+    /// Collect canonical paths and stat fingerprints for every input file that
+    /// `probe_cache_key` reads or checks for absence. Used only after
+    /// `probe_cache_key` has already validated `pyproject.toml` (no
+    /// `[tool.uv.workspace]` or `[tool.uv.sources]`) and `uv.lock`.
+    fn collect_probe_input_stats(&self, env: &ChildEnv) -> Option<(String, OptionalPathStats)> {
+        let mut out: OptionalPathStats = Vec::new();
+        let push_required = |out: &mut OptionalPathStats, path: &Path| -> Option<()> {
+            let st = stat_non_symlink(path)?;
+            out.push((path.to_string_lossy().into_owned(), Some(st)));
+            Some(())
+        };
+        let push_optional = |out: &mut OptionalPathStats, path: &Path| -> Option<()> {
+            match std::fs::symlink_metadata(path) {
+                Ok(m) if m.file_type().is_symlink() => None,
+                Ok(_) => {
+                    let st = stat_fingerprint(path)?;
+                    out.push((path.to_string_lossy().into_owned(), Some(st)));
+                    Some(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    out.push((path.to_string_lossy().into_owned(), None));
+                    Some(())
+                }
+                Err(_) => None,
+            }
+        };
+
+        push_required(
+            &mut out,
+            self.project_dir.join("pyproject.toml").as_std_path(),
+        )?;
+
+        let git_repo = find_git_repo(&self.project_dir);
+        let stop_root = git_repo
+            .as_ref()
+            .map(|g| g.root.as_path())
+            .unwrap_or(self.project_dir.as_path());
+
+        let mut uv_lock_dir: Option<Utf8PathBuf> = None;
+        for dir in self.project_dir.ancestors() {
+            let lock_p = dir.join("uv.lock");
+            if lock_p.is_file() {
+                push_required(&mut out, lock_p.as_std_path())?;
+                uv_lock_dir = Some(dir.to_owned());
+                break;
+            } else {
+                push_optional(&mut out, lock_p.as_std_path())?;
+            }
+            if dir == stop_root {
+                break;
+            }
+        }
+        let uv_lock_dir = uv_lock_dir?;
+        if uv_lock_dir != self.project_dir {
+            push_optional(&mut out, uv_lock_dir.join("pyproject.toml").as_std_path())?;
+        }
+
+        for dir in self.project_dir.ancestors() {
+            for name in [".python-version", ".python-versions", "uv.toml"] {
+                push_optional(&mut out, dir.join(name).as_std_path())?;
+            }
+            if dir == stop_root {
+                break;
+            }
+        }
+
+        if let Some(cfg) = env_var(env, "UV_CONFIG_FILE")
+            && !cfg.is_empty()
+        {
+            push_required(&mut out, Path::new(&cfg))?;
+        }
+        if let Some(xdg_cfg) = env_var(env, "XDG_CONFIG_HOME")
+            && !xdg_cfg.is_empty()
+        {
+            let p = PathBuf::from(xdg_cfg).join("uv").join("uv.toml");
+            push_optional(&mut out, &p)?;
+        }
+        if let Some(home) = env_var(env, "HOME")
+            && !home.is_empty()
+        {
+            let p = PathBuf::from(home)
+                .join(".config")
+                .join("uv")
+                .join("uv.toml");
+            push_optional(&mut out, &p)?;
+        }
+
+        Some((stop_root.to_string(), out))
+    }
+
+    fn write_pytest_probe_stat_cache_from_entry(
+        &self,
+        stat_dirs: &[Utf8PathBuf],
+        stat_key: &str,
+        env: &ChildEnv,
+        content_cache_path: &Utf8Path,
+        entry: &PytestCacheEntry,
+    ) {
+        if !cfg!(unix) {
+            return;
+        }
+        let Some(uv_bin) = resolve_native_executable(&self.uv, env) else {
+            return;
+        };
+        let Some((stop_root, input_stats)) = self.collect_probe_input_stats(env) else {
+            return;
+        };
+        let Some(content_cache_stat) = stat_fingerprint(content_cache_path.as_std_path()) else {
+            return;
+        };
+        let pyvenv_cfg_stat = if entry.pyvenv_cfg_path.is_empty() {
+            None
+        } else {
+            let Some(st) = stat_non_symlink(Path::new(&entry.pyvenv_cfg_path)) else {
+                return;
+            };
+            Some(st)
+        };
+        let mut sys_path_stats = Vec::with_capacity(entry.sys_path_checks.len());
+        for check in &entry.sys_path_checks {
+            match check.dir_digest {
+                None => sys_path_stats.push(PytestSysPathStatCheck {
+                    path: check.path.clone(),
+                    dir_stat: None,
+                    child_stats: Vec::new(),
+                }),
+                Some(_) => {
+                    let Some(sc) = dir_dist_stat_check(Path::new(&check.path)) else {
+                        return;
+                    };
+                    sys_path_stats.push(sc);
+                }
+            }
+        }
+
+        let Some(now) = current_unix_time() else {
+            return;
+        };
+        if !stat_is_stable_for_cache(&uv_bin.stat, now)
+            || !stat_is_stable_for_cache(&entry.executable.stat, now)
+            || pyvenv_cfg_stat
+                .as_ref()
+                .is_some_and(|st| !stat_is_stable_for_cache(st, now))
+            || input_stats
+                .iter()
+                .filter_map(|(_, st)| st.as_ref())
+                .any(|st| !stat_is_stable_for_cache(st, now))
+            || entry
+                .ext_files
+                .iter()
+                .any(|(_, st)| !stat_is_stable_for_cache(st, now))
+            || sys_path_stats.iter().any(|sc| {
+                sc.dir_stat
+                    .as_ref()
+                    .is_some_and(|st| !stat_is_stable_for_cache(st, now))
+                    || sc
+                        .child_stats
+                        .iter()
+                        .any(|(_, st)| !stat_is_stable_for_cache(st, now))
+            })
+        {
+            return;
+        }
+
+        let stat_entry = PytestStatCacheEntry {
+            stop_root,
+            content_cache_path: content_cache_path.to_string(),
+            content_cache_stat,
+            uv_canonical_path: uv_bin.canonical_path,
+            uv_stat: uv_bin.stat,
+            input_stats,
+            pyvenv_cfg_path: entry.pyvenv_cfg_path.clone(),
+            pyvenv_cfg_stat,
+            sys_executable: entry.sys_executable.clone(),
+            executable_canonical_path: entry.executable.canonical_path.clone(),
+            executable_stat: entry.executable.stat.clone(),
+            ext_files: entry.ext_files.clone(),
+            sys_path_stats,
+            probe_line: entry.probe_line.clone(),
+        };
+        write_checked_cache(stat_dirs, stat_key, &stat_entry);
+    }
+
     fn probe_cache_key(&self, env: &ChildEnv) -> Option<String> {
         if probe_cache_disabled(env, "VCI_PYTEST_PROBE_CACHE") {
             return None;
@@ -1416,48 +2010,21 @@ impl PytestAdapter {
             hash_optional_file(&mut h, "home/uv.toml", &p).ok()?;
         }
 
-        hash_env_matching(&mut h, env, |k| {
-            matches!(
-                k,
-                "UV" | "VIRTUAL_ENV"
-                    | "CONDA_PREFIX"
-                    | "CONDA_DEFAULT_ENV"
-                    | "PATH"
-                    | "HOME"
-                    | "XDG_CACHE_HOME"
-                    | "XDG_CONFIG_HOME"
-                    | "XDG_DATA_HOME"
-                    | "LD_LIBRARY_PATH"
-                    | "LD_PRELOAD"
-                    | "DYLD_LIBRARY_PATH"
-                    | "DYLD_FALLBACK_LIBRARY_PATH"
-                    | "DYLD_INSERT_LIBRARIES"
-            ) || (k.starts_with("UV_") && !matches!(k, "UV_ENV_FILE" | "UV_NO_ENV_FILE"))
-                || (k.starts_with("PYTHON")
-                    && !matches!(
-                        k,
-                        "PYTHONPATH" | "PYTHONPYCACHEPREFIX" | "PYTHONDONTWRITEBYTECODE"
-                    ))
-        });
+        hash_pytest_probe_env(&mut h, env);
 
         Some(hex::encode(h.finalize()))
     }
 
-    /// Cold-start fast-path when the warm probe cache misses (e.g. a fresh CI
-    /// runner where `uv sync --locked` already populated `.venv`): if `.venv`
-    /// is verified to match `pyproject.toml` and `uv.lock` with `--locked` and
-    /// `--exact` parity (and no overriding `uv` config/env is active), run
-    /// `.venv/bin/python <script>` directly instead of spawning `uv run`.
-    /// Returns `None` on any deviation or mismatch so the caller falls back to
-    /// `uv run --locked --exact --no-env-file`.
-    fn try_direct_venv_probe(
+    /// Verify that `.venv` in `self.project_dir` matches `pyproject.toml` and
+    /// `uv.lock` with `--locked` and `--exact` parity and no overriding `uv`
+    /// config/env is active. When `require_pytest_script` is true, also
+    /// verifies `.venv/bin/pytest` (or `Scripts/pytest.exe`) is present and
+    /// valid for direct execution without spawning `uv run`.
+    fn verify_direct_venv(
         &self,
         env: &ChildEnv,
-        script: &Utf8Path,
-    ) -> Option<(EnvProbe, String, PytestProbeDeps)> {
-        if direct_venv_probe_disabled(env) {
-            return None;
-        }
+        require_pytest_script: bool,
+    ) -> Option<VerifiedDirectVenv> {
         // Never bypass a custom VCI_UV wrapper; require native `uv` on PATH so
         // missing-uv errors still surface through `not_installed`.
         if self.uv != OsStr::new("uv") {
@@ -1497,16 +2064,22 @@ impl PytestAdapter {
             return None;
         }
 
-        let (bin_dir, py_exe) = if cfg!(windows) {
+        let (bin_dir, py_exe, pytest_script) = if cfg!(windows) {
             let b = canon_venv.join("Scripts");
             let e = b.join("python.exe");
-            (b, e)
+            let p = b.join("pytest.exe");
+            (b, e, p)
         } else {
             let b = canon_venv.join("bin");
             let e = b.join("python");
-            (b, e)
+            let p = b.join("pytest");
+            (b, e, p)
         };
         native_binary_identity_at(py_exe.as_std_path())?;
+
+        if require_pytest_script && !pytest_console_script_valid(pytest_script.as_std_path()) {
+            return None;
+        }
 
         let expected_dists = verify_pyproject_lock_and_expected_dists(&self.project_dir, py_ver)?;
         let installed_dists = read_exact_venv_site_packages(&canon_venv, py_ver)?;
@@ -1514,14 +2087,48 @@ impl PytestAdapter {
             return None;
         }
 
-        let mut cmd = Command::new(py_exe.as_str());
+        Some(VerifiedDirectVenv {
+            canon_venv,
+            bin_dir,
+            py_exe,
+            pytest_script,
+            expected_dists,
+        })
+    }
+
+    fn verified_direct_venv_for_run(&self, env: &ChildEnv) -> Option<VerifiedDirectVenv> {
+        if direct_venv_run_disabled(env) {
+            return None;
+        }
+        self.verify_direct_venv(env, true)
+    }
+
+    /// Cold-start fast-path when the warm probe cache misses (e.g. a fresh CI
+    /// runner where `uv sync --locked` already populated `.venv`): if `.venv`
+    /// is verified to match `pyproject.toml` and `uv.lock` with `--locked` and
+    /// `--exact` parity (and no overriding `uv` config/env is active), run
+    /// `.venv/bin/python <script>` directly instead of spawning `uv run`.
+    /// Returns `None` on any deviation or mismatch so the caller falls back to
+    /// `uv run --locked --exact --no-env-file`.
+    fn try_direct_venv_probe(
+        &self,
+        env: &ChildEnv,
+        script: &Utf8Path,
+    ) -> Option<(EnvProbe, String, PytestProbeDeps)> {
+        if direct_venv_probe_disabled(env) {
+            return None;
+        }
+        let venv = self.verify_direct_venv(env, false)?;
+
+        let mut cmd = Command::new(venv.py_exe.as_str());
         cmd.current_dir(&self.project_dir)
             .arg(script.as_str())
             .stdin(Stdio::null());
         apply_env(&mut cmd, env);
-        let new_path = prepend_path_dir(bin_dir.as_std_path(), env_var(env, "PATH").as_deref())?;
+        let new_path =
+            prepend_path_dir(venv.bin_dir.as_std_path(), env_var(env, "PATH").as_deref())?;
         cmd.env("PATH", new_path)
-            .env("VIRTUAL_ENV", canon_venv.as_str())
+            .env("VIRTUAL_ENV", venv.canon_venv.as_str())
             .env_remove("PYTHONPATH")
             .env_remove("PYTHONPYCACHEPREFIX")
             .env_remove("UV_ENV_FILE")
@@ -1556,19 +2163,106 @@ impl PytestAdapter {
         // `importlib.metadata` reported the exact distribution set `uv.lock`
         // predicted. Otherwise fall back to `uv run`.
         let reported_prefix = Utf8Path::new(&probe.prefix).canonicalize_utf8().ok()?;
-        if reported_prefix != canon_venv || probe.dists != expected_dists {
+        if reported_prefix != venv.canon_venv || probe.dists != venv.expected_dists {
             return None;
         }
         Some((probe, line, deps))
     }
 }
 
+#[derive(Debug, Clone)]
+struct VerifiedDirectVenv {
+    canon_venv: Utf8PathBuf,
+    bin_dir: Utf8PathBuf,
+    py_exe: Utf8PathBuf,
+    pytest_script: Utf8PathBuf,
+    expected_dists: BTreeMap<String, Vec<String>>,
+}
+
+#[cfg(unix)]
+struct DirectBatchCtx<'a> {
+    venv: &'a VerifiedDirectVenv,
+    plugin: &'a Utf8Path,
+    env: &'a ChildEnv,
+    pycache: &'a Utf8Path,
+}
+
+type OptionalPathStats = Vec<(String, Option<StatFingerprint>)>;
+
 const PYTEST_DIRECT_PROBE_ENV: &str = "VCI_PYTEST_DIRECT_PROBE";
+const PYTEST_DIRECT_RUN_ENV: &str = "VCI_PYTEST_DIRECT_RUN";
+const PYTEST_BATCH_ENV: &str = "VCI_PYTEST_BATCH";
+
+fn probe_script_sha256() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| Sha256::digest(PROBE_SCRIPT.as_bytes()).into())
+}
+
+fn hash_pytest_probe_env(h: &mut Sha256, env: &ChildEnv) {
+    hash_env_matching(h, env, |k| {
+        matches!(
+            k,
+            "UV" | "VIRTUAL_ENV"
+                | "CONDA_PREFIX"
+                | "CONDA_DEFAULT_ENV"
+                | "PATH"
+                | "HOME"
+                | "XDG_CACHE_HOME"
+                | "XDG_CONFIG_HOME"
+                | "XDG_DATA_HOME"
+                | "LD_LIBRARY_PATH"
+                | "LD_PRELOAD"
+                | "DYLD_LIBRARY_PATH"
+                | "DYLD_FALLBACK_LIBRARY_PATH"
+                | "DYLD_INSERT_LIBRARIES"
+        ) || (k.starts_with("UV_") && !matches!(k, "UV_ENV_FILE" | "UV_NO_ENV_FILE"))
+            || (k.starts_with("PYTHON")
+                && !matches!(
+                    k,
+                    "PYTHONPATH" | "PYTHONPYCACHEPREFIX" | "PYTHONDONTWRITEBYTECODE"
+                ))
+    });
+}
 
 fn direct_venv_probe_disabled(env: &ChildEnv) -> bool {
     let is_zero = |v: Option<OsString>| v.as_deref() == Some(OsStr::new("0"));
     is_zero(env_var(env, PYTEST_DIRECT_PROBE_ENV))
         || is_zero(std::env::var_os(PYTEST_DIRECT_PROBE_ENV))
+}
+
+fn direct_venv_run_disabled(env: &ChildEnv) -> bool {
+    let is_zero = |v: Option<OsString>| v.as_deref() == Some(OsStr::new("0"));
+    is_zero(env_var(env, PYTEST_DIRECT_RUN_ENV)) || is_zero(std::env::var_os(PYTEST_DIRECT_RUN_ENV))
+}
+
+fn should_use_pytest_batch(file_count: usize, jobs: usize, env: &ChildEnv) -> bool {
+    if !cfg!(unix) || file_count < 2 {
+        return false;
+    }
+    let val = env_var(env, PYTEST_BATCH_ENV).or_else(|| std::env::var_os(PYTEST_BATCH_ENV));
+    match val.as_deref().and_then(OsStr::to_str) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => file_count > jobs,
+    }
+}
+
+fn pytest_console_script_valid(path: &Path) -> bool {
+    if cfg!(windows) {
+        return path.is_file();
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 4096 {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    text.starts_with("#!")
+        && (text.contains("from _pytest.config import _console_main")
+            || text.contains("from pytest import console_main"))
 }
 
 fn non_empty_env(env: &ChildEnv, key: &str) -> bool {
@@ -2331,6 +3025,7 @@ fn read_exact_venv_site_packages(
 }
 
 const PYTEST_PROBE_CACHE_BUCKET: &str = "pytest-probe-v1";
+const PYTEST_PROBE_STAT_CACHE_BUCKET: &str = "pytest-probe-stat-v1";
 const PROBE_CACHE_ENVELOPE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2520,10 +3215,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-pub(crate) fn resolve_native_executable(
-    program: &OsStr,
-    env: &ChildEnv,
-) -> Option<NativeBinaryIdentity> {
+fn resolve_executable_path(program: &OsStr, env: &ChildEnv) -> Option<PathBuf> {
     let p = Path::new(program);
     let has_sep = program.to_string_lossy().contains(['/', '\\']);
     let resolved = if has_sep {
@@ -2549,6 +3241,14 @@ pub(crate) fn resolve_native_executable(
     if !is_executable_file(&resolved) {
         return None;
     }
+    Some(resolved)
+}
+
+pub(crate) fn resolve_native_executable(
+    program: &OsStr,
+    env: &ChildEnv,
+) -> Option<NativeBinaryIdentity> {
+    let resolved = resolve_executable_path(program, env)?;
     native_binary_identity_at(&resolved)
 }
 
@@ -2699,6 +3399,13 @@ pub(crate) fn read_checked_cache<T: for<'de> Deserialize<'de>>(
     dirs: &[Utf8PathBuf],
     key: &str,
 ) -> Option<T> {
+    read_checked_cache_with_path(dirs, key).map(|(entry, _)| entry)
+}
+
+fn read_checked_cache_with_path<T: for<'de> Deserialize<'de>>(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+) -> Option<(T, Utf8PathBuf)> {
     let fname = format!("{key}.json");
     for dir in dirs {
         let path = dir.join(&fname);
@@ -2716,25 +3423,29 @@ pub(crate) fn read_checked_cache<T: for<'de> Deserialize<'de>>(
             continue;
         }
         if let Ok(entry) = serde_json::from_str::<T>(&env.payload) {
-            return Some(entry);
+            return Some((entry, path));
         }
     }
     None
 }
 
 pub(crate) fn write_checked_cache<T: Serialize>(dirs: &[Utf8PathBuf], key: &str, entry: &T) {
-    let Ok(payload) = serde_json::to_string(entry) else {
-        return;
-    };
+    let _ = write_checked_cache_returning_path(dirs, key, entry);
+}
+
+fn write_checked_cache_returning_path<T: Serialize>(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    entry: &T,
+) -> Option<Utf8PathBuf> {
+    let payload = serde_json::to_string(entry).ok()?;
     let sha256 = hex::encode(Sha256::digest(payload.as_bytes()));
     let envelope = CheckedCacheEnvelope {
         version: PROBE_CACHE_ENVELOPE_VERSION,
         sha256,
         payload,
     };
-    let Ok(bytes) = serde_json::to_vec(&envelope) else {
-        return;
-    };
+    let bytes = serde_json::to_vec(&envelope).ok()?;
     let fname = format!("{key}.json");
     for dir in dirs {
         if std::fs::create_dir_all(dir).is_err() {
@@ -2746,10 +3457,12 @@ pub(crate) fn write_checked_cache<T: Serialize>(dirs: &[Utf8PathBuf], key: &str,
         if tmp.write_all(&bytes).is_err() {
             continue;
         }
-        if tmp.persist(dir.join(&fname)).is_ok() {
-            return;
+        let dest = dir.join(&fname);
+        if tmp.persist(&dest).is_ok() {
+            return Some(dest);
         }
     }
+    None
 }
 
 #[derive(Debug, Deserialize)]
@@ -2845,8 +3558,304 @@ fn dir_dist_fingerprint(dir: &Path) -> Option<String> {
     Some(hex::encode(h.finalize()))
 }
 
-fn read_pytest_probe_cache(dirs: &[Utf8PathBuf], key: &str) -> Option<EnvProbe> {
-    let entry: PytestCacheEntry = read_checked_cache(dirs, key)?;
+#[derive(Debug, Serialize, Deserialize)]
+struct PytestSysPathStatCheck {
+    path: String,
+    /// `None` means the path must be absent; `Some(stat)` checks the directory
+    /// inode itself (invalidating on any entry added/removed/renamed inside).
+    dir_stat: Option<StatFingerprint>,
+    /// Stats of every hook/metadata file and `.dist-info`/`.egg-info`/`.egg`
+    /// entry inside `path` that [`dir_dist_fingerprint`] hashes.
+    child_stats: Vec<(String, StatFingerprint)>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct UvPythonDirCacheEntry {
+    stop_root: String,
+    uv_canonical_path: String,
+    uv_stat: StatFingerprint,
+    config_stats: Vec<(String, Option<StatFingerprint>)>,
+    managed_dir: String,
+}
+
+fn read_uv_python_dir_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    project_dir: &Utf8Path,
+    uv: &OsStr,
+    env: &ChildEnv,
+) -> Option<String> {
+    if !cfg!(unix) {
+        return None;
+    }
+    let entry: UvPythonDirCacheEntry = read_checked_cache(dirs, key)?;
+    let cur_stop = find_git_repo(project_dir)
+        .map(|g| g.root)
+        .unwrap_or_else(|| project_dir.to_owned());
+    if cur_stop.as_str() != entry.stop_root {
+        return None;
+    }
+    let uv_resolved = resolve_executable_path(uv, env)?;
+    let uv_canon = std::fs::canonicalize(&uv_resolved).ok()?;
+    if looks_like_shim_path(&uv_resolved, &uv_canon) {
+        return None;
+    }
+    if uv_canon.to_string_lossy() != entry.uv_canonical_path {
+        return None;
+    }
+    if stat_fingerprint(&uv_canon).as_ref() != Some(&entry.uv_stat) {
+        return None;
+    }
+    for (path, expected) in &entry.config_stats {
+        let p = Path::new(path);
+        match expected {
+            None => match std::fs::symlink_metadata(p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return None,
+            },
+            Some(exp) => {
+                if stat_non_symlink(p).as_ref() != Some(exp) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(entry.managed_dir)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PytestStatCacheEntry {
+    stop_root: String,
+    content_cache_path: String,
+    content_cache_stat: StatFingerprint,
+    uv_canonical_path: String,
+    uv_stat: StatFingerprint,
+    input_stats: Vec<(String, Option<StatFingerprint>)>,
+    pyvenv_cfg_path: String,
+    pyvenv_cfg_stat: Option<StatFingerprint>,
+    sys_executable: String,
+    executable_canonical_path: String,
+    executable_stat: StatFingerprint,
+    ext_files: Vec<(String, StatFingerprint)>,
+    sys_path_stats: Vec<PytestSysPathStatCheck>,
+    probe_line: String,
+}
+
+fn current_unix_time() -> Option<(i64, u32)> {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some((i64::try_from(dur.as_secs()).ok()?, dur.subsec_nanos()))
+}
+
+/// Racy-timestamp guard for stat-keyed caching (modeled after racy-git):
+/// refuse to trust a stat fingerprint when the file's latest mtime/ctime is
+/// in the future or within the coarse kernel clock tick window of `now`
+/// (20 ms on sub-second filesystems, 2 s on coarse 1-second filesystems).
+fn stat_is_stable_for_cache(st: &StatFingerprint, now: (i64, u32)) -> bool {
+    if !cfg!(unix) {
+        return false;
+    }
+    let m = (st.mtime_sec, st.mtime_nsec);
+    let c = (st.ctime_sec, st.ctime_nsec);
+    let latest = if m >= c { m } else { c };
+    if latest > now {
+        return false;
+    }
+    if st.mtime_nsec == 0 && st.ctime_nsec == 0 {
+        return now.0.saturating_sub(latest.0) >= 2;
+    }
+    let diff_sec = now.0.saturating_sub(latest.0);
+    if diff_sec >= 1 {
+        return true;
+    }
+    let diff_ns = now.1.saturating_sub(latest.1);
+    diff_ns >= 20_000_000
+}
+
+fn stat_non_symlink(path: &Path) -> Option<StatFingerprint> {
+    let lmeta = std::fs::symlink_metadata(path).ok()?;
+    if lmeta.file_type().is_symlink() {
+        return None;
+    }
+    stat_fingerprint(path)
+}
+
+/// Capture stat checks for a `sys.path` directory equivalent in invalidation
+/// coverage to [`dir_dist_fingerprint`]: the directory's own stat (catches any
+/// child add/remove/rename) plus stats of every `.pth`, `sitecustomize.py`,
+/// `usercustomize.py`, `.dist-info`/`.egg-info`/`.egg` entry and its metadata
+/// file. Bails out (`None`) on any symlinked metadata/hook entry so callers
+/// fall back cleanly to content hashing.
+fn dir_dist_stat_check(dir: &Path) -> Option<PytestSysPathStatCheck> {
+    let dir_stat = stat_fingerprint(dir)?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut child_stats: Vec<(String, StatFingerprint)> = Vec::new();
+    let mut push = |p: &Path| -> Option<()> {
+        let st = stat_non_symlink(p)?;
+        child_stats.push((p.to_string_lossy().into_owned(), st));
+        Some(())
+    };
+    for ent in entries {
+        let ent = ent.ok()?;
+        let name = ent.file_name();
+        let low = name.to_string_lossy().to_ascii_lowercase();
+        let full = dir.join(&name);
+        if low.ends_with(".pth") || low == "sitecustomize.py" || low == "usercustomize.py" {
+            if full.is_file() {
+                push(&full)?;
+            }
+        } else if low.ends_with(".dist-info") || low.ends_with(".egg-info") {
+            if full.is_dir() {
+                push(&full)?;
+                for leaf in ["METADATA", "PKG-INFO"] {
+                    let cand = full.join(leaf);
+                    if cand.is_file() {
+                        push(&cand)?;
+                        break;
+                    }
+                }
+            } else if full.is_file() && low.ends_with(".egg-info") {
+                push(&full)?;
+            }
+        } else if low.ends_with(".egg") && full.is_dir() {
+            push(&full)?;
+            let egg_info = full.join("EGG-INFO");
+            if egg_info.is_dir() {
+                push(&egg_info)?;
+                let pkg = egg_info.join("PKG-INFO");
+                if pkg.is_file() {
+                    push(&pkg)?;
+                }
+            } else if egg_info.is_file() {
+                push(&egg_info)?;
+            }
+        }
+    }
+    child_stats.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(PytestSysPathStatCheck {
+        path: dir.to_string_lossy().into_owned(),
+        dir_stat: Some(dir_stat),
+        child_stats,
+    })
+}
+
+fn read_pytest_probe_stat_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    project_dir: &Utf8Path,
+    uv: &OsStr,
+    env: &ChildEnv,
+) -> Option<EnvProbe> {
+    if !cfg!(unix) {
+        return None;
+    }
+    let entry: PytestStatCacheEntry = read_checked_cache(dirs, key)?;
+    let cur_stop = find_git_repo(project_dir)
+        .map(|g| g.root)
+        .unwrap_or_else(|| project_dir.to_owned());
+    if cur_stop.as_str() != entry.stop_root {
+        return None;
+    }
+
+    // Ensure the underlying content-keyed cache file is still intact and unmodified.
+    if stat_fingerprint(Path::new(&entry.content_cache_path)).as_ref()
+        != Some(&entry.content_cache_stat)
+    {
+        return None;
+    }
+
+    // Verify `uv` resolves to the exact same canonical binary and stat without
+    // reading 8 KiB of the binary on every warm plan.
+    let uv_resolved = resolve_executable_path(uv, env)?;
+    let uv_canon = std::fs::canonicalize(&uv_resolved).ok()?;
+    if looks_like_shim_path(&uv_resolved, &uv_canon) {
+        return None;
+    }
+    if uv_canon.to_string_lossy() != entry.uv_canonical_path {
+        return None;
+    }
+    if stat_fingerprint(&uv_canon).as_ref() != Some(&entry.uv_stat) {
+        return None;
+    }
+
+    // Verify every probe input file (`pyproject.toml`, `uv.lock`, `.python-version`,
+    // `uv.toml`, etc.) matches its recorded presence/stat fingerprint.
+    for (path, expected) in &entry.input_stats {
+        let p = Path::new(path);
+        match expected {
+            None => match std::fs::symlink_metadata(p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return None,
+            },
+            Some(exp) => {
+                if stat_non_symlink(p).as_ref() != Some(exp) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    // Verify `.venv/pyvenv.cfg` stat.
+    if !entry.pyvenv_cfg_path.is_empty() {
+        let exp = entry.pyvenv_cfg_stat.as_ref()?;
+        if stat_non_symlink(Path::new(&entry.pyvenv_cfg_path)).as_ref() != Some(exp) {
+            return None;
+        }
+    } else if entry.pyvenv_cfg_stat.is_some() {
+        return None;
+    }
+
+    // Verify interpreter symlink/canonical path and binary stat.
+    if entry.sys_executable.is_empty() {
+        return None;
+    }
+    let py_orig = Path::new(&entry.sys_executable);
+    let py_canon = std::fs::canonicalize(py_orig).ok()?;
+    if looks_like_shim_path(py_orig, &py_canon) {
+        return None;
+    }
+    if py_canon.to_string_lossy() != entry.executable_canonical_path {
+        return None;
+    }
+    if stat_fingerprint(&py_canon).as_ref() != Some(&entry.executable_stat) {
+        return None;
+    }
+
+    for (path, expected_stat) in &entry.ext_files {
+        if stat_fingerprint(Path::new(path)).as_ref() != Some(expected_stat) {
+            return None;
+        }
+    }
+
+    for check in &entry.sys_path_stats {
+        let p = Path::new(&check.path);
+        match &check.dir_stat {
+            None => match std::fs::symlink_metadata(p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return None,
+            },
+            Some(exp_dir_stat) => {
+                if stat_fingerprint(p).as_ref() != Some(exp_dir_stat) {
+                    return None;
+                }
+                for (child_path, exp_child_stat) in &check.child_stats {
+                    if stat_non_symlink(Path::new(child_path)).as_ref() != Some(exp_child_stat) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    parse_probe(&entry.probe_line).ok()
+}
+
+fn read_pytest_probe_cache_with_entry(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+) -> Option<(EnvProbe, PytestCacheEntry, Utf8PathBuf)> {
+    let (entry, path): (PytestCacheEntry, Utf8PathBuf) = read_checked_cache_with_path(dirs, key)?;
     if !entry.pyvenv_cfg_path.is_empty() {
         let bytes = std::fs::read(&entry.pyvenv_cfg_path).ok()?;
         let got = hex::encode(Sha256::digest(&bytes));
@@ -2887,7 +3896,8 @@ fn read_pytest_probe_cache(dirs: &[Utf8PathBuf], key: &str) -> Option<EnvProbe> 
         }
     }
 
-    parse_probe(&entry.probe_line).ok()
+    let probe = parse_probe(&entry.probe_line).ok()?;
+    Some((probe, entry, path))
 }
 
 fn write_pytest_probe_cache(
@@ -2895,30 +3905,24 @@ fn write_pytest_probe_cache(
     key: &str,
     probe_line: &str,
     deps: &PytestProbeDeps,
-) {
+) -> Option<(Utf8PathBuf, PytestCacheEntry)> {
     if deps.has_zip_path || deps.sys_executable.is_empty() || deps.executable.is_empty() {
-        return;
+        return None;
     }
-    let Some(executable) = native_binary_identity_at(Path::new(&deps.sys_executable)) else {
-        return;
-    };
+    let executable = native_binary_identity_at(Path::new(&deps.sys_executable))?;
     if executable.canonical_path != deps.executable {
-        return;
+        return None;
     }
     let pyvenv_cfg_sha256 = if deps.pyvenv_cfg.is_empty() {
         None
     } else {
-        let Ok(bytes) = std::fs::read(&deps.pyvenv_cfg) else {
-            return;
-        };
+        let bytes = std::fs::read(&deps.pyvenv_cfg).ok()?;
         Some(hex::encode(Sha256::digest(&bytes)))
     };
 
     let mut ext_files = Vec::with_capacity(deps.ext_files.len());
     for f in &deps.ext_files {
-        let Some(st) = stat_fingerprint(Path::new(f)) else {
-            return;
-        };
+        let st = stat_fingerprint(Path::new(f))?;
         ext_files.push((f.clone(), st));
     }
 
@@ -2930,15 +3934,13 @@ fn write_pytest_probe_cache(
                 dir_digest: None,
             }),
             "dir" => {
-                let Some(digest) = dir_dist_fingerprint(Path::new(&item.path)) else {
-                    return;
-                };
+                let digest = dir_dist_fingerprint(Path::new(&item.path))?;
                 sys_path_checks.push(PytestSysPathCheck {
                     path: item.path.clone(),
                     dir_digest: Some(digest),
                 });
             }
-            _ => return,
+            _ => return None,
         }
     }
 
@@ -2951,7 +3953,8 @@ fn write_pytest_probe_cache(
         sys_path_checks,
         ext_files,
     };
-    write_checked_cache(dirs, key, &entry);
+    let path = write_checked_cache_returning_path(dirs, key, &entry)?;
+    Some((path, entry))
 }
 
 impl Adapter for PytestAdapter {
@@ -3053,27 +4056,80 @@ impl Adapter for PytestAdapter {
 
     /// One `pytest` process per file, at most [`pytest_jobs`] at a time,
     /// sharing one persistent external bytecode directory whose repository
-    /// subtree was purged before workers start. Each process's output is
-    /// written to stderr as one block when it ends. The exit code is
-    /// [`per_file_pytest`]'s.
+    /// subtree was purged before workers start. When `.venv` is verified to
+    /// match `pyproject.toml` and `uv.lock` (`--locked` + `--exact` parity),
+    /// runs `.venv/bin/python .venv/bin/pytest` directly without spawning `uv`,
+    /// and uses a fork-per-file batch worker on Unix when `files.len() > jobs`
+    /// (or `VCI_PYTEST_BATCH=1`). Each process's output is written to stderr as
+    /// one block when it ends. The exit code is [`per_file_pytest`]'s.
     fn run_collect(&self, files: &[String], env: &ChildEnv) -> Result<RunOutput, AdapterError> {
         let plugin = self.plugin_dir()?;
         let pyc = self.prepare_pycache(env)?;
-        per_file_pytest(files, |f| self.run_one(&plugin, f, env, pyc.path()))
+        let direct = self.verified_direct_venv_for_run(env);
+        #[cfg(unix)]
+        if let Some(venv) = direct.as_ref() {
+            let jobs = pytest_jobs();
+            let ctx = DirectBatchCtx {
+                venv,
+                plugin: &plugin,
+                env,
+                pycache: pyc.path(),
+            };
+            if should_use_pytest_batch(files.len(), jobs, env)
+                && let Some(res) = self.run_batch_direct(&ctx, files, jobs, true)
+            {
+                return res;
+            }
+        }
+        per_file_pytest(files, |f| {
+            self.run_one(&plugin, f, env, pyc.path(), direct.as_ref())
+        })
     }
 
-    /// With files: one `uv run pytest <file>` per file (in parallel, like
-    /// `run_collect`), so CI runs each file with the same isolation the
+    /// With files: one isolated `pytest <file>` process per file (in parallel,
+    /// like `run_collect`), so CI runs each file with the same isolation the
     /// attestations were made with (one file's module-level side effects never
     /// reach another). Without files: the whole suite in one process.
     fn run_plain(&self, files: &[String], env: &ChildEnv) -> Result<Option<i32>, AdapterError> {
         let pyc = self.prepare_pycache(env)?;
+        let direct = self.verified_direct_venv_for_run(env);
         if files.is_empty() {
-            let mut cmd = self.uv_run(env, pyc.path());
-            cmd.arg("pytest").stdout(std::io::stderr());
+            let mut cmd = if let Some(venv) = direct.as_ref()
+                && let Some(c) = self.direct_venv_pytest_cmd(venv, env, pyc.path())
+            {
+                c
+            } else {
+                let mut c = self.uv_run(env, pyc.path());
+                c.arg("pytest");
+                c
+            };
+            cmd.stdout(std::io::stderr());
             return Ok(cmd.status().map_err(|e| self.not_installed(e))?.code());
         }
-        Ok(per_file_pytest(files, |f| self.run_one_plain(f, env, pyc.path()))?.exit_code)
+        #[cfg(unix)]
+        if let Some(venv) = direct.as_ref() {
+            let jobs = pytest_jobs();
+            if should_use_pytest_batch(files.len(), jobs, env)
+                && let Ok(plugin) = self.plugin_dir()
+                && let Some(res) = self.run_batch_direct(
+                    &DirectBatchCtx {
+                        venv,
+                        plugin: &plugin,
+                        env,
+                        pycache: pyc.path(),
+                    },
+                    files,
+                    jobs,
+                    false,
+                )
+            {
+                return Ok(res?.exit_code);
+            }
+        }
+        Ok(per_file_pytest(files, |f| {
+            self.run_one_plain(f, env, pyc.path(), direct.as_ref())
+        })?
+        .exit_code)
     }
 }
 
@@ -3755,5 +4811,377 @@ mod tests {
         .unwrap();
         std::fs::copy(demo.join("uv.lock"), cdir.join("uv.lock")).unwrap();
         assert!(verify_pyproject_lock_and_expected_dists(&cdir, (3, 14, 4)).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_is_stable_for_cache_rejects_future_and_racy_timestamps() {
+        let mk = |ms: i64, mns: u32, cs: i64, cns: u32| StatFingerprint {
+            dev: 1,
+            ino: 2,
+            size: 100,
+            mtime_sec: ms,
+            mtime_nsec: mns,
+            ctime_sec: cs,
+            ctime_nsec: cns,
+            mode: 0o100644,
+        };
+        let now = (1_700_000_010, 500_000_000);
+        // Future mtime or ctime is rejected.
+        assert!(!stat_is_stable_for_cache(
+            &mk(1_700_000_011, 0, 1_700_000_000, 1),
+            now
+        ));
+        assert!(!stat_is_stable_for_cache(
+            &mk(1_700_000_000, 1, 1_700_000_010, 600_000_000),
+            now
+        ));
+        // Sub-second filesystem: < 20 ms old rejected, >= 20 ms accepted.
+        assert!(!stat_is_stable_for_cache(
+            &mk(1_700_000_010, 480_000_001, 1_700_000_000, 1),
+            now
+        ));
+        assert!(stat_is_stable_for_cache(
+            &mk(1_700_000_010, 480_000_000, 1_700_000_000, 1),
+            now
+        ));
+        // Coarse 1-second filesystem (both nsec == 0): < 2 s rejected, >= 2 s accepted.
+        assert!(!stat_is_stable_for_cache(
+            &mk(1_700_000_009, 0, 1_700_000_009, 0),
+            now
+        ));
+        assert!(stat_is_stable_for_cache(
+            &mk(1_700_000_008, 0, 1_700_000_008, 0),
+            now
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pytest_stat_probe_cache_hits_and_invalidates_on_every_input_change() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let repo = base.join("repo");
+        let proj = repo.join("app");
+        let site = proj.join(".venv/lib/python3.14/site-packages");
+        let dist = site.join("pytest-9.1.1.dist-info");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(proj.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        std::fs::write(proj.join("uv.lock"), "version = 1\n").unwrap();
+        std::fs::write(proj.join(".python-version"), "3.14.4\n").unwrap();
+        std::fs::write(proj.join(".venv/pyvenv.cfg"), "version_info = 3.14.4\n").unwrap();
+        std::fs::write(dist.join("METADATA"), "Name: pytest\nVersion: 9.1.1\n").unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let mut a = PytestAdapter::new(&proj);
+        a.uv = exe.clone().into_os_string();
+
+        let xdg = base.join("xdg");
+        let env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()),
+            ("UV_PYTHON_PREFERENCE".into(), "only-managed".into()),
+        ]);
+
+        let probe_line = serde_json::json!({
+            "python": "3.14.4",
+            "implementation": "cpython",
+            "pytest": "9.1.1",
+            "dists": { "pytest": ["9.1.1"] },
+            "libs": "sqlite=3.49.1",
+            "basePrefix": "/uv/py",
+            "prefix": proj.join(".venv").as_str(),
+            "execPrefix": proj.join(".venv").as_str(),
+            "executable": exe.to_string_lossy(),
+            "cacheTag": "cpython-314",
+        })
+        .to_string();
+        let deps = PytestProbeDeps {
+            sys_path: vec![PytestSysPathDep {
+                path: site.to_string(),
+                kind: "dir".into(),
+            }],
+            has_zip_path: false,
+            pyvenv_cfg: proj.join(".venv/pyvenv.cfg").to_string(),
+            sys_executable: exe.to_string_lossy().into_owned(),
+            executable: exe.to_string_lossy().into_owned(),
+            ext_files: vec![],
+        };
+
+        // Wait past the 20 ms racy-timestamp guard so stat cache writes cleanly.
+        std::thread::sleep(std::time::Duration::from_millis(35));
+
+        let cdirs = probe_cache_dirs(&proj, &proj, &env, PYTEST_PROBE_CACHE_BUCKET);
+        let sdirs = probe_cache_dirs(&proj, &proj, &env, PYTEST_PROBE_STAT_CACHE_BUCKET);
+        let ckey = a.probe_cache_key(&env).expect("content key");
+        let skey = a.probe_stat_lookup_key(&env).expect("stat key");
+
+        let write_both = || {
+            let (cpath, entry) =
+                write_pytest_probe_cache(&cdirs, &ckey, &probe_line, &deps).expect("write content");
+            a.write_pytest_probe_stat_cache_from_entry(&sdirs, &skey, &env, &cpath, &entry);
+            cpath
+        };
+
+        let _ = write_both();
+        let hit = read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env)
+            .expect("warm stat cache hit");
+        assert_eq!(hit.versions.runner, "9.1.1");
+        assert_eq!(hit.versions.python, "3.14.4");
+
+        // Updating `.git/` directory mtime must NOT invalidate the stat cache.
+        std::fs::write(repo.join(".git/vci-marker"), b"1").unwrap();
+        std::fs::remove_file(repo.join(".git/vci-marker")).unwrap();
+        assert!(
+            read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_some(),
+            ".git directory mtime churn must not bust stat cache"
+        );
+
+        // Changing env changes lookup key.
+        let env2: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()),
+            ("UV_PYTHON_PREFERENCE".into(), "only-managed".into()),
+            ("PYTHONUTF8".into(), "1".into()),
+        ]);
+        assert_ne!(a.probe_stat_lookup_key(&env2).unwrap(), skey);
+
+        // 1. Editing pyproject.toml invalidates stat cache.
+        std::fs::write(
+            proj.join("pyproject.toml"),
+            "[project]\nname = \"app\"\n# edit\n",
+        )
+        .unwrap();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let _ = write_both();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_some());
+
+        // 2. Editing uv.lock invalidates stat cache.
+        std::fs::write(proj.join("uv.lock"), "version = 1\n# lock-edit\n").unwrap();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let _ = write_both();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_some());
+
+        // 3. Editing .python-version invalidates stat cache.
+        std::fs::write(proj.join(".python-version"), "3.14.5\n").unwrap();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let _ = write_both();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_some());
+
+        // 4. Adding uv.toml invalidates stat cache.
+        std::fs::write(proj.join("uv.toml"), "offline = true\n").unwrap();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_none());
+        std::fs::remove_file(proj.join("uv.toml")).unwrap();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_some());
+
+        // 5. Editing .venv/pyvenv.cfg invalidates stat cache.
+        std::fs::write(proj.join(".venv/pyvenv.cfg"), "version_info = 3.14.5\n").unwrap();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let _ = write_both();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_some());
+
+        // 6. Editing site-packages METADATA invalidates stat cache.
+        std::fs::write(dist.join("METADATA"), "Name: pytest\nVersion: 9.1.2\n").unwrap();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let _ = write_both();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_some());
+
+        // 7. Adding an extra .pth file in site-packages invalidates stat cache.
+        std::fs::write(site.join("extra.pth"), "/tmp\n").unwrap();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_none());
+        std::fs::remove_file(site.join("extra.pth")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let cpath = write_both();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_some());
+
+        // 8. Corrupting or deleting pytest-probe-v1/<content_key>.json invalidates stat cache.
+        std::fs::write(&cpath, "not json\n").unwrap();
+        assert!(read_pytest_probe_stat_cache(&sdirs, &skey, &proj, &a.uv, &env).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uv_python_dir_cache_hits_and_invalidates_on_config_or_env() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let repo = base.join("repo");
+        let proj = repo.join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let mut a = PytestAdapter::new(&proj);
+        a.uv = exe.into_os_string();
+
+        let xdg = base.join("xdg");
+        let env: ChildEnv = Some(vec![("XDG_CACHE_HOME".into(), xdg.into_os_string())]);
+        std::thread::sleep(std::time::Duration::from_millis(35));
+
+        let dirs = probe_cache_dirs(&proj, &proj, &env, PYTEST_PROBE_STAT_CACHE_BUCKET);
+        let key = a.uv_python_dir_cache_key(&env).expect("key");
+        a.write_uv_python_dir_cache(&dirs, &key, &env, "/opt/uv/python");
+        assert_eq!(
+            read_uv_python_dir_cache(&dirs, &key, &proj, &a.uv, &env).as_deref(),
+            Some("/opt/uv/python")
+        );
+
+        // .git directory mtime update does not bust cache.
+        std::fs::write(repo.join(".git/tmp"), b"x").unwrap();
+        std::fs::remove_file(repo.join(".git/tmp")).unwrap();
+        assert_eq!(
+            read_uv_python_dir_cache(&dirs, &key, &proj, &a.uv, &env).as_deref(),
+            Some("/opt/uv/python")
+        );
+
+        // Adding uv.toml invalidates cache.
+        std::fs::write(proj.join("uv.toml"), "python-install-dir = \"/other\"\n").unwrap();
+        assert!(read_uv_python_dir_cache(&dirs, &key, &proj, &a.uv, &env).is_none());
+
+        // Changing UV_PYTHON_INSTALL_DIR changes key.
+        let env2: ChildEnv = Some(vec![("UV_PYTHON_INSTALL_DIR".into(), "/custom".into())]);
+        assert_ne!(a.uv_python_dir_cache_key(&env2).unwrap(), key);
+    }
+
+    #[test]
+    fn direct_venv_run_checks_console_script_batch_heuristic_and_fallbacks() {
+        // Console script validation.
+        let t = tempfile::tempdir().unwrap();
+        let good = t.path().join("pytest-good");
+        std::fs::write(
+            &good,
+            "#!/venv/bin/python\nfrom pytest import console_main\nconsole_main()\n",
+        )
+        .unwrap();
+        assert!(pytest_console_script_valid(&good));
+
+        let bad = t.path().join("pytest-bad");
+        std::fs::write(&bad, "#!/bin/sh\necho tampered\n").unwrap();
+        if !cfg!(windows) {
+            assert!(!pytest_console_script_valid(&bad));
+        }
+        assert!(!pytest_console_script_valid(&t.path().join("missing")));
+
+        // Batch threshold & env override heuristic.
+        let clean: ChildEnv = Some(vec![]);
+        let force_on: ChildEnv = Some(vec![(PYTEST_BATCH_ENV.into(), "1".into())]);
+        let force_off: ChildEnv = Some(vec![(PYTEST_BATCH_ENV.into(), "0".into())]);
+        assert!(!should_use_pytest_batch(1, 4, &force_on));
+        assert!(!should_use_pytest_batch(4, 4, &clean));
+        assert_eq!(should_use_pytest_batch(5, 4, &clean), cfg!(unix));
+        assert_eq!(should_use_pytest_batch(2, 4, &force_on), cfg!(unix));
+        assert!(!should_use_pytest_batch(8, 4, &force_off));
+
+        // Direct venv run fallback when .venv is missing.
+        let missing_venv = Utf8PathBuf::from_path_buf(t.path().join("no-venv")).unwrap();
+        std::fs::create_dir_all(&missing_venv).unwrap();
+        std::fs::write(
+            missing_venv.join("pyproject.toml"),
+            "[project]\nname = \"x\"\n",
+        )
+        .unwrap();
+        std::fs::write(missing_venv.join("uv.lock"), "version = 1\n").unwrap();
+        let a_missing = PytestAdapter::new(&missing_venv);
+        assert!(a_missing.verified_direct_venv_for_run(&None).is_none());
+
+        // On synced demo/pytest-app, direct run verifies cleanly and respects opt-out & overrides.
+        let demo = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("demo/pytest-app");
+        if !demo.join(".venv/pyvenv.cfg").is_file()
+            || Command::new("uv").arg("--version").output().is_err()
+        {
+            return;
+        }
+        let adapter = PytestAdapter::new(&demo);
+        assert!(adapter.verified_direct_venv_for_run(&None).is_some());
+
+        let mut opt_out: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        opt_out.push((PYTEST_DIRECT_RUN_ENV.into(), "0".into()));
+        assert!(
+            adapter
+                .verified_direct_venv_for_run(&Some(opt_out))
+                .is_none()
+        );
+
+        let mut with_venv: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        with_venv.push(("VIRTUAL_ENV".into(), "/tmp/other".into()));
+        assert!(
+            adapter
+                .verified_direct_venv_for_run(&Some(with_venv))
+                .is_none()
+        );
+
+        let mut custom_uv = PytestAdapter::new(&demo);
+        custom_uv.uv = "/usr/bin/env".into();
+        assert!(custom_uv.verified_direct_venv_for_run(&None).is_none());
+    }
+
+    #[test]
+    fn direct_venv_and_fork_batch_match_uv_run_attestation_parity() {
+        let demo = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("demo/pytest-app");
+        if !demo.join(".venv/pyvenv.cfg").is_file()
+            || Command::new("uv").arg("--version").output().is_err()
+        {
+            return;
+        }
+        let files: Vec<String> = vec![
+            "tests/test_a.py".into(),
+            "tests/test_b.py".into(),
+            "tests/test_c.py".into(),
+            "tests/test_d.py".into(),
+        ];
+
+        let run_with = |extra: &[(&str, &str)]| {
+            let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.to_str(),
+                        Some(PYTEST_DIRECT_RUN_ENV | PYTEST_BATCH_ENV | "VIRTUAL_ENV")
+                    )
+                })
+                .collect();
+            for (k, v) in extra {
+                vars.push((OsString::from(k), OsString::from(v)));
+            }
+            let adapter = PytestAdapter::new(&demo);
+            let mut out = adapter.run_collect(&files, &Some(vars)).unwrap();
+            assert_eq!(out.exit_code, Some(0));
+            assert_eq!(out.files.len(), 4);
+            for obs in &mut out.files {
+                if let Some(res) = obs.result.as_mut() {
+                    res.duration_ms = 0;
+                }
+            }
+            out.files
+        };
+
+        let uv_obs = run_with(&[(PYTEST_DIRECT_RUN_ENV, "0")]);
+        let direct_obs = run_with(&[(PYTEST_BATCH_ENV, "0")]);
+        assert_eq!(
+            direct_obs, uv_obs,
+            "direct .venv run must produce 100% identical Observed records to uv run"
+        );
+
+        #[cfg(unix)]
+        {
+            let batch_obs = run_with(&[(PYTEST_BATCH_ENV, "1")]);
+            assert_eq!(
+                batch_obs, uv_obs,
+                "fork-per-file batch run must produce 100% identical Observed records to uv run"
+            );
+        }
     }
 }
