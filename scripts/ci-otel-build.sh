@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Start or wait for otel-build's release compile (and the collector image
-# pull) so the demo toolchains can install while cargo is still running.
+# Manage otel-build's lean workspace-crate cache (content-hashed mtime
+# restoration) and start or wait for the release compile + collector image pull
+# so the demo toolchains install while cargo is still running.
 #
 # Usage:
+#   scripts/ci-otel-build.sh prepare-cache
 #   scripts/ci-otel-build.sh start
 #   scripts/ci-otel-build.sh wait
 set -euo pipefail
@@ -11,7 +13,281 @@ cmd=${1:-}
 dir=${RUNNER_TEMP:-/tmp}/otel-build
 mkdir -p "$dir"
 
+MANIFEST="target/release/.vci-ci-src-manifest.tsv"
+
+prepare_cache() {
+  # Remove any stale workspace artifacts restored by Swatinem/rust-cache so
+  # the workspace cache layer restores a single clean generation of the 10
+  # workspace crates without old-hash leftovers.
+  rm -rf \
+    target/release/vci \
+    target/release/vci.d \
+    target/release/build/vci-* \
+    target/release/deps/vci-* \
+    target/release/deps/vci_* \
+    target/release/deps/libvci_* \
+    target/release/.fingerprint/vci-* \
+    "$MANIFEST"
+
+  python3 - <<'PY'
+import hashlib, os, subprocess
+
+def git_files(paths):
+    out = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *paths]
+    )
+    files = sorted({p.decode() for p in out.split(b"\0") if p})
+    return [f for f in files if os.path.isfile(f)]
+
+def hash_files(paths):
+    h = hashlib.sha256()
+    for rel in paths:
+        h.update(rel.encode())
+        h.update(b"\0")
+        with open(rel, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+rustc_vv = subprocess.check_output(["rustc", "-vV"])
+rustc_hash = hashlib.sha256(rustc_vv).hexdigest()[:16]
+
+lock_inputs = ["Cargo.toml", "Cargo.lock"]
+for entry in sorted(os.listdir("crates")):
+    manifest = os.path.join("crates", entry, "Cargo.toml")
+    if os.path.isfile(manifest):
+        lock_inputs.append(manifest)
+lock_hash = hash_files(lock_inputs)
+
+src_inputs = git_files([
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates",
+    "examples",
+    "js/vitest-plugin/src/node-test/list.js",
+])
+src_hash = hash_files(src_inputs)
+
+runner_os = os.environ.get("RUNNER_OS", "Linux")
+restore_key = f"otel-ws-v2-{runner_os}-{rustc_hash}-{lock_hash}-"
+key = f"{restore_key}{src_hash}"
+print(f"key={key}")
+print(f"restore_key={restore_key}")
+PY
+}
+
+restore_mtimes() {
+  if [ ! -f "$MANIFEST" ]; then
+    echo "ci-otel-build: no workspace source manifest (cold workspace build)"
+    return 0
+  fi
+
+  python3 - "$MANIFEST" <<'PY'
+import hashlib, os, subprocess, sys, time
+
+manifest = sys.argv[1]
+saved_src = {}
+saved_art = {}
+max_ns = 0
+
+with open(manifest, "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.rstrip("\n")
+        if not line:
+            continue
+        kind, digest, ns_str, rel = line.split("\t", 3)
+        ns = int(ns_str)
+        if ns > max_ns:
+            max_ns = ns
+        if kind == "SRC":
+            saved_src[rel] = (digest, ns)
+        elif kind == "ART":
+            saved_art[rel] = ns
+
+# GNU tar truncates mtimes to whole seconds; restore exact nanosecond mtimes on
+# cached workspace fingerprints and artifacts so Cargo compares against the
+# exact timestamps recorded during the cached build.
+art_restored = 0
+for rel, ns in saved_art.items():
+    if os.path.isfile(rel):
+        os.utime(rel, ns=(ns, ns))
+        art_restored += 1
+
+out = subprocess.check_output([
+    "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+    "Cargo.toml", "Cargo.lock", "crates", "examples", "js/vitest-plugin/src/node-test/list.js",
+])
+current_files = {p.decode() for p in out.split(b"\0") if p}
+# Also inspect any additional repo-relative inputs captured from rustc .d files.
+for rel in saved_src:
+    if os.path.isfile(rel):
+        current_files.add(rel)
+
+current_files = sorted(
+    rel for rel in current_files
+    if os.path.isfile(rel) and not rel.startswith("demo/") and not rel.startswith("target/")
+)
+
+bump_ns = max(time.time_ns(), max_ns + 2_000_000_000)
+restored = 0
+changed = 0
+deleted = 0
+
+for rel in current_files:
+    h = hashlib.sha256()
+    with open(rel, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    digest = h.hexdigest()
+    prev = saved_src.get(rel)
+    if prev is not None and prev[0] == digest:
+        os.utime(rel, ns=(prev[1], prev[1]))
+        restored += 1
+    else:
+        os.utime(rel, ns=(bump_ns, bump_ns))
+        changed += 1
+
+touched_manifests = set()
+for rel in saved_src:
+    if not os.path.exists(rel):
+        deleted += 1
+        parts = rel.split("/")
+        if len(parts) >= 3 and parts[0] == "crates":
+            crate_toml = os.path.join("crates", parts[1], "Cargo.toml")
+            if os.path.isfile(crate_toml) and crate_toml not in touched_manifests:
+                os.utime(crate_toml, ns=(bump_ns, bump_ns))
+                touched_manifests.add(crate_toml)
+
+print(
+    f"ci-otel-build: restored mtimes for {restored}/{len(current_files)} source file(s) "
+    f"and {art_restored} artifact(s) ({changed} changed, {deleted} deleted)"
+)
+PY
+}
+
+save_manifest() {
+  python3 - "$MANIFEST" <<'PY'
+import glob, hashlib, os, subprocess, sys
+
+manifest = sys.argv[1]
+repo_root = os.path.realpath(".")
+
+def parse_dep_file(path):
+    deps = []
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    # Join backslash-newline continuations and read RHS of Makefile rules.
+    text = text.replace("\\\n", " ")
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        _, rhs = line.split(":", 1)
+        tok = []
+        i = 0
+        n = len(rhs)
+        while i < n:
+            c = rhs[i]
+            if c == "\\" and i + 1 < n and rhs[i + 1] == " ":
+                tok.append(" ")
+                i += 2
+            elif c.isspace():
+                if tok:
+                    deps.append("".join(tok))
+                    tok = []
+                i += 1
+            else:
+                tok.append(c)
+                i += 1
+        if tok:
+            deps.append("".join(tok))
+    return deps
+
+out = subprocess.check_output([
+    "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+    "Cargo.toml", "Cargo.lock", "crates", "examples", "js/vitest-plugin/src/node-test/list.js",
+])
+src_files = {p.decode() for p in out.split(b"\0") if p}
+
+dep_files = set(
+    glob.glob("target/release/vci.d")
+    + glob.glob("target/release/deps/vci-*.d")
+    + glob.glob("target/release/deps/vci_*.d")
+)
+for build_dir in glob.glob("target/release/build/vci-*"):
+    for dp, _, fns in os.walk(build_dir):
+        for fn in fns:
+            if fn.endswith(".d"):
+                dep_files.add(os.path.join(dp, fn))
+
+for dep_path in sorted(dep_files):
+    for raw in parse_dep_file(dep_path):
+        real = os.path.realpath(raw)
+        if not real.startswith(repo_root + os.sep):
+            continue
+        rel = os.path.relpath(real, repo_root)
+        if rel.startswith("target/") or rel.startswith("demo/") or not os.path.isfile(rel):
+            continue
+        src_files.add(rel)
+
+lines = []
+for rel in sorted(p for p in src_files if os.path.isfile(p)):
+    st = os.stat(rel)
+    h = hashlib.sha256()
+    with open(rel, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    lines.append(f"SRC\t{h.hexdigest()}\t{st.st_mtime_ns}\t{rel}\n")
+
+art_paths = set()
+for pat in (
+    "target/release/vci",
+    "target/release/vci.d",
+    "target/release/deps/vci-*",
+    "target/release/deps/vci_*",
+    "target/release/deps/libvci_*",
+):
+    for p in glob.glob(pat):
+        if os.path.isfile(p):
+            art_paths.add(p)
+
+for dir_pat in (
+    "target/release/build/vci-*",
+    "target/release/.fingerprint/vci-*",
+):
+    for d in glob.glob(dir_pat):
+        for dp, _, fns in os.walk(d):
+            for fn in fns:
+                full = os.path.join(dp, fn)
+                if os.path.isfile(full):
+                    art_paths.add(full)
+
+for rel in sorted(art_paths):
+    st = os.stat(rel)
+    lines.append(f"ART\t-\t{st.st_mtime_ns}\t{rel}\n")
+
+tmp = manifest + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.writelines(lines)
+os.replace(tmp, manifest)
+print(
+    f"ci-otel-build: recorded manifest for {sum(1 for l in lines if l.startswith('SRC'))} source file(s) "
+    f"and {sum(1 for l in lines if l.startswith('ART'))} workspace artifact(s)"
+)
+PY
+}
+
 start() {
+  restore_mtimes
   : >"$dir/build.log"
   rm -f "$dir/build.status" "$dir/pull.status"
   # nohup: GitHub Actions ends the step's process group when the step exits.
@@ -58,13 +334,15 @@ wait_done() {
     fi
   fi
   test -x target/release/vci
+  save_manifest
 }
 
 case "$cmd" in
+  prepare-cache) prepare_cache ;;
   start) start ;;
   wait) wait_done ;;
   *)
-    echo "usage: scripts/ci-otel-build.sh start|wait" >&2
+    echo "usage: scripts/ci-otel-build.sh prepare-cache|start|wait" >&2
     exit 2
     ;;
 esac
