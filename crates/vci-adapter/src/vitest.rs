@@ -2538,7 +2538,7 @@ mod static_list {
 
     fn plain(s: &str) -> bool {
         !s.is_empty()
-            && !matches!(s, "." | "..")
+            && !matches!(s, "." | ".." | ".git" | "node_modules")
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     }
@@ -2576,9 +2576,11 @@ mod static_list {
                 "}",
                 "from",
                 module,
+                ";",
                 rest @ ..,
             ] if literal(module) == Some("vitest/config") => {
-                let rest = rest.strip_prefix(&[";"]).unwrap_or(rest);
+                // Require an explicit statement boundary rather than trying
+                // to implement JS automatic semicolon insertion.
                 rest.strip_prefix(&["export", "default", "defineConfig", "("])?
                     .strip_suffix(&[")"])?
             }
@@ -2776,6 +2778,7 @@ mod static_list {
             "export default { test: { include: [process.env.SUITE] } }",
             "export default { test: { include: [`${suite}/**/*.ts`] } }",
             "export default { test: { include: ['../other/a.ts'] } }",
+            "export default { test: { include: ['node_modules/a.ts'] } }",
             "export default { test: { include: ['!src/**/*.ts'] } }",
             "export default { test: { include: ['**/*.{tsx,ts}'] } }",
             "export default { test: { exclude: ['dist/**'] } }",
@@ -2788,6 +2791,7 @@ mod static_list {
             "export default { plugins: [custom()] }",
             "export default { test: {}, test: {} }",
             "import {} from './side-effect'; export default {}",
+            "import {defineConfig} from 'vitest/config' export default defineConfig({})",
             "export default defineConfig({})",
             "export default {}; /*",
             "export default {}; // comment\rdoSomething()",
