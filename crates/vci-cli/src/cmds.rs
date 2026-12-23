@@ -2504,7 +2504,7 @@ pub fn prune(args: PruneArgs) -> Result<i32> {
         let mut p = if store.caps().columns {
             prune_by_columns(&*store, &policy, now)?
         } else {
-            prune_by_values(&*store, &policy, now)?
+            prune_by_values_with_repo(Some(&repo), &*store, &policy, now)?
         };
         let doomed = std::mem::take(&mut p.doomed);
         apply_removals(&*store, dry_run, doomed)?;
@@ -2670,10 +2670,19 @@ fn apply_removals(
     if doomed.is_empty() {
         return Ok(());
     }
-    let envs: Vec<StoredEnvelope> = doomed.iter().map(|(e, _)| e.clone()).collect();
+    let labels: Vec<(String, String, &'static str)> = doomed
+        .iter()
+        .map(|(e, note)| (e.target.clone(), e.key.clone(), *note))
+        .collect();
+    let envs: Vec<StoredEnvelope> = doomed.into_iter().map(|(e, _)| e).collect();
+    let batch = store.batch()?;
     store.remove(envs)?;
-    for (e, note) in &doomed {
-        println!("removed {} {}{note}", e.target, e.key);
+    let warnings = batch.finish()?;
+    for w in warnings {
+        eprintln!("vci prune: warning: {w}");
+    }
+    for (target, key, note) in labels {
+        println!("removed {target} {key}{note}");
     }
     Ok(())
 }
@@ -2861,11 +2870,54 @@ fn record_object_ref(
     }
 }
 
+struct PruneDecoded {
+    has_error: bool,
+    info: Option<(EnvelopeMeta, u8)>,
+    obj_refs: vci_store::key::ObjectRefs,
+    unreadable_manifest_ref: Option<String>,
+}
+
+fn decode_for_prune(scratch: &mut Vec<u8>, e: &StoredEnvelope, bytes: &[u8]) -> PruneDecoded {
+    let has_error = e.error.is_some() || e.not_fetched();
+    if has_error {
+        return PruneDecoded {
+            has_error: true,
+            info: None,
+            obj_refs: vci_store::key::ObjectRefs::Unknown,
+            unreadable_manifest_ref: None,
+        };
+    }
+    let (info, obj_refs) = prune_record_info_with_buf(bytes, scratch);
+    let unreadable_manifest_ref = if info.is_none() {
+        unreadable_manifest_ref(bytes)
+    } else {
+        None
+    };
+    PruneDecoded {
+        has_error: false,
+        info,
+        obj_refs,
+        unreadable_manifest_ref,
+    }
+}
+
 /// The attestations pass over every value (a store without listing
 /// columns, git-meta): every value is read once, collecting both manifest
 /// references and format-3 object references so [`prune_objects`] does not
 /// re-scan the entire store.
+#[cfg(test)]
 fn prune_by_values(store: &dyn AttestationStore, policy: &Policy, now: i64) -> Result<Pruned> {
+    prune_by_values_with_repo(None, store, policy, now)
+}
+
+fn prune_by_values_with_repo(
+    repo: Option<&vci_git::Repo>,
+    store: &dyn AttestationStore,
+    policy: &Policy,
+    now: i64,
+) -> Result<Pruned> {
+    use rayon::prelude::*;
+
     let _s = vci_core::span!(info, "vci.prune.by_values");
     let mut p = Pruned {
         referenced: Some(BTreeSet::new()),
@@ -2890,36 +2942,47 @@ fn prune_by_values(store: &dyn AttestationStore, policy: &Policy, now: i64) -> R
             false
         }
     };
+    let is_git_meta = store.exchange().is_some() && store.kind() == "git-meta";
+    let decoded: Vec<(StoredEnvelope, PruneDecoded)> = if let Some(repo) = repo
+        && is_git_meta
+    {
+        vci_git::GitMetaStore::new(repo.clone()).scan_all_with(Vec::new, |scratch, e, bytes| {
+            decode_for_prune(scratch, e, bytes)
+        })?
+    } else {
+        store
+            .read_all()?
+            .into_par_iter()
+            .map_init(Vec::new, |scratch, mut e| {
+                let d = decode_for_prune(scratch, &e, &e.bytes);
+                e.bytes = Vec::new();
+                (e, d)
+            })
+            .collect()
+    };
     let mut obj_buckets = ObjectRefBuckets::new();
     let mut current: Vec<Current> = Vec::new();
-    for e in store.read_all()? {
-        let has_error = e.error.is_some() || e.not_fetched();
+    for (e, d) in decoded {
         if e.error.is_some() {
             p.referenced = None;
         }
-        let (info, obj_refs) = if has_error {
-            (None, vci_store::key::ObjectRefs::Unknown)
-        } else {
-            prune_record_info(&e.bytes)
-        };
-        match info {
+        match d.info {
             Some((m, _)) if m.expires_at <= now => {
-                record_object_ref(&mut obj_buckets.doomed, has_error, obj_refs);
+                record_object_ref(&mut obj_buckets.doomed, d.has_error, d.obj_refs);
                 p.expire(e);
             }
             Some((m, format)) => {
                 p.kept += 1;
-                current.push((m, e, format, Some(obj_refs)));
+                current.push((m, e, format, Some(d.obj_refs)));
             }
             None => {
-                record_object_ref(&mut obj_buckets.kept, has_error, obj_refs);
+                record_object_ref(&mut obj_buckets.kept, d.has_error, d.obj_refs);
                 p.unreadable += 1;
                 p.format_one_left += 1;
                 // Left alone, so whatever it references stays: the
                 // manifest it names when that much can be read, else none
                 // is removed.
-                let r = unreadable_manifest_ref(&e.bytes);
-                match (r, p.referenced.as_mut()) {
+                match (d.unreadable_manifest_ref, p.referenced.as_mut()) {
                     (Some(r), Some(set)) => {
                         set.insert(r);
                     }
@@ -3264,7 +3327,9 @@ fn prune_manifests(
     // such reference kept all 24,681 manifests).
     if let Some(set) = referenced.as_mut() {
         let roots: Vec<&str> = set.iter().map(String::as_str).collect();
-        let _ = store.prefetch(Prefetch::Manifests { roots: &roots });
+        if !roots.is_empty() {
+            let _ = store.prefetch(Prefetch::Manifests { roots: &roots });
+        }
         let mut bases = BTreeSet::new();
         for r in set.iter() {
             let stored = store.manifest(r)?;
@@ -3486,8 +3551,294 @@ struct BorrowedSignature<'a> {
     sig: std::borrow::Cow<'a, str>,
 }
 
+/// Tolerant optional string that ignores non-string JSON values without
+/// allocating a `serde_json::Value` DOM.
+#[derive(Default)]
+struct OptStr(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for OptStr {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<OptStr, E> {
+                Ok(OptStr(Some(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(
+                self,
+                v: String,
+            ) -> std::result::Result<OptStr, E> {
+                Ok(OptStr(Some(v)))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<OptStr, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<OptStr, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<OptStr, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<OptStr, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<OptStr, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<OptStr, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> std::result::Result<OptStr, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<OptStr, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<OptStr, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(OptStr(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Tolerant optional `u64` that ignores non-integer JSON values without
+/// allocating a `serde_json::Value` DOM.
+#[derive(Default)]
+struct OptU64(Option<u64>);
+
+impl<'de> serde::Deserialize<'de> for OptU64 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptU64;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<OptU64, E> {
+                Ok(OptU64(Some(v)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<OptU64, E> {
+                Ok(OptU64(u64::try_from(v).ok()))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<OptU64, E> {
+                Ok(OptU64(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<OptU64, E> {
+                Ok(OptU64(None))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<OptU64, E> {
+                Ok(OptU64(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<OptU64, E> {
+                Ok(OptU64(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<OptU64, E> {
+                Ok(OptU64(None))
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> std::result::Result<OptU64, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<OptU64, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptU64(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<OptU64, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(OptU64(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Narrow projection of `predicate.toolchain` (`os`, `arch` only) that skips
+/// large gem/package arrays and tolerates non-object values.
+#[derive(Default)]
+struct OptToolchain {
+    os: Option<String>,
+    arch: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for OptToolchain {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptToolchain;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<OptToolchain, A::Error> {
+                let mut out = OptToolchain::default();
+                while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "os" => out.os = map.next_value::<OptStr>()?.0,
+                        "arch" => out.arch = map.next_value::<OptStr>()?.0,
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<OptToolchain, E> {
+                Ok(OptToolchain::default())
+            }
+            fn visit_i64<E: serde::de::Error>(
+                self,
+                _: i64,
+            ) -> std::result::Result<OptToolchain, E> {
+                Ok(OptToolchain::default())
+            }
+            fn visit_u64<E: serde::de::Error>(
+                self,
+                _: u64,
+            ) -> std::result::Result<OptToolchain, E> {
+                Ok(OptToolchain::default())
+            }
+            fn visit_f64<E: serde::de::Error>(
+                self,
+                _: f64,
+            ) -> std::result::Result<OptToolchain, E> {
+                Ok(OptToolchain::default())
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                _: &str,
+            ) -> std::result::Result<OptToolchain, E> {
+                Ok(OptToolchain::default())
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<OptToolchain, E> {
+                Ok(OptToolchain::default())
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<OptToolchain, E> {
+                Ok(OptToolchain::default())
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> std::result::Result<OptToolchain, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<OptToolchain, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptToolchain::default())
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Narrow projection of `predicate.result` (`durationMs` only) that tolerates
+/// non-object values without allocating a DOM.
+#[derive(Default)]
+struct OptResult {
+    duration_ms: Option<u64>,
+}
+
+impl<'de> serde::Deserialize<'de> for OptResult {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptResult;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<OptResult, A::Error> {
+                let mut out = OptResult::default();
+                while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "durationMs" => out.duration_ms = map.next_value::<OptU64>()?.0,
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<OptResult, E> {
+                Ok(OptResult::default())
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<OptResult, E> {
+                Ok(OptResult::default())
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<OptResult, E> {
+                Ok(OptResult::default())
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<OptResult, E> {
+                Ok(OptResult::default())
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<OptResult, E> {
+                Ok(OptResult::default())
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<OptResult, E> {
+                Ok(OptResult::default())
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<OptResult, E> {
+                Ok(OptResult::default())
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> std::result::Result<OptResult, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<OptResult, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptResult::default())
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 /// Narrow projection of an in-toto statement so metadata extraction skips
-/// large format-1 fields (`manifest`, `subject`) without allocating a DOM.
+/// large format-1 fields (`manifest`, `subject`, `toolchain` package lists)
+/// without allocating a DOM.
 #[derive(serde::Deserialize)]
 struct MetaStatement {
     #[serde(default)]
@@ -3497,55 +3848,43 @@ struct MetaStatement {
 #[derive(serde::Deserialize)]
 struct MetaPredicate {
     #[serde(rename = "testId", default)]
-    test_id: Option<serde_json::Value>,
+    test_id: OptStr,
     #[serde(rename = "issuedAt", default)]
-    issued_at: Option<serde_json::Value>,
+    issued_at: OptStr,
     #[serde(rename = "expiresAt", default)]
-    expires_at: Option<serde_json::Value>,
+    expires_at: OptStr,
     #[serde(default)]
-    commit: Option<serde_json::Value>,
+    commit: OptStr,
     #[serde(default)]
-    toolchain: Option<serde_json::Value>,
+    toolchain: OptToolchain,
     #[serde(rename = "manifestRef", default)]
-    manifest_ref: Option<serde_json::Value>,
+    manifest_ref: OptStr,
     #[serde(default)]
-    result: Option<serde_json::Value>,
+    result: OptResult,
     #[serde(default)]
-    tree: Option<serde_json::Value>,
+    tree: OptStr,
     #[serde(default)]
-    hdr: Option<serde_json::Value>,
+    hdr: OptStr,
     #[serde(default)]
-    tables: Option<serde_json::Value>,
+    tables: OptStr,
 }
 
-fn predicate_meta(p: &MetaPredicate, format_one: bool) -> Option<EnvelopeMeta> {
-    fn str_opt(v: &Option<serde_json::Value>) -> Option<&str> {
-        v.as_ref().and_then(serde_json::Value::as_str)
-    }
-    let test_id = str_opt(&p.test_id)?.to_owned();
-    let issued_at = parse_rfc3339(str_opt(&p.issued_at)?).ok()?;
-    let expires_at = parse_rfc3339(str_opt(&p.expires_at)?).ok()?;
-    let commit = str_opt(&p.commit).unwrap_or_default().to_owned();
+fn predicate_meta(p: &mut MetaPredicate, format_one: bool) -> Option<EnvelopeMeta> {
+    let test_id = p.test_id.0.take()?;
+    let issued_at = parse_rfc3339(p.issued_at.0.as_deref()?).ok()?;
+    let expires_at = parse_rfc3339(p.expires_at.0.as_deref()?).ok()?;
+    let commit = p.commit.0.take().unwrap_or_default();
     let (os, arch, manifest_ref) = if format_one {
-        let os = p
-            .toolchain
-            .as_ref()
-            .and_then(|t| t["os"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let arch = p
-            .toolchain
-            .as_ref()
-            .and_then(|t| t["arch"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let manifest_ref = str_opt(&p.manifest_ref).map(str::to_owned);
-        (os, arch, manifest_ref)
+        (
+            p.toolchain.os.take().unwrap_or_default(),
+            p.toolchain.arch.take().unwrap_or_default(),
+            p.manifest_ref.0.take(),
+        )
     } else {
         (String::new(), String::new(), None)
     };
-    let duration_ms = p.result.as_ref().and_then(|r| r["durationMs"].as_u64());
-    let tree = str_opt(&p.tree).map(str::to_owned);
+    let duration_ms = p.result.duration_ms;
+    let tree = p.tree.0.take();
     Some(EnvelopeMeta {
         test_id,
         issued_at,
@@ -3564,8 +3903,8 @@ fn frame_object_refs(st: &MetaStatement, descriptor: &[u8]) -> vci_store::key::O
         return vci_store::key::ObjectRefs::Unknown;
     };
     let mut ids = Vec::with_capacity(3);
-    for field in [&p.hdr, &p.tables] {
-        match field.as_ref().and_then(serde_json::Value::as_str) {
+    for field in [&p.hdr.0, &p.tables.0] {
+        match field.as_deref() {
             Some(id) if vci_store::key::is_object_id(id) => ids.push(id.to_owned()),
             _ => return vci_store::key::ObjectRefs::Unknown,
         }
@@ -3579,34 +3918,44 @@ fn frame_object_refs(st: &MetaStatement, descriptor: &[u8]) -> vci_store::key::O
     vci_store::key::ObjectRefs::Named(ids)
 }
 
-/// Decode a stored record once for [`prune_by_values`], returning both its
-/// metadata/format and its format-3 object references.
-fn prune_record_info(bytes: &[u8]) -> (Option<(EnvelopeMeta, u8)>, vci_store::key::ObjectRefs) {
+/// Decode a stored record once for [`prune_by_values`], reusing `scratch` for
+/// format-1 base64 decoding and returning both metadata/format and format-3
+/// object references.
+fn prune_record_info_with_buf(
+    bytes: &[u8],
+    scratch: &mut Vec<u8>,
+) -> (Option<(EnvelopeMeta, u8)>, vci_store::key::ObjectRefs) {
     match decode_record(bytes) {
         Ok(Record::FormatOne(b)) => (
-            envelope_meta(b).map(|m| (m, 1)),
+            envelope_meta_with_buf(b, scratch).map(|m| (m, 1)),
             vci_store::key::ObjectRefs::FormatOne,
         ),
         Ok(Record::FormatThree(frame)) => {
-            let Ok(st) = serde_json::from_slice::<MetaStatement>(&frame.statement) else {
+            let Ok(mut st) = serde_json::from_slice::<MetaStatement>(&frame.statement) else {
                 return (None, vci_store::key::ObjectRefs::Unknown);
             };
             let refs = frame_object_refs(&st, &frame.descriptor);
-            let meta = st.predicate.as_ref().and_then(|p| predicate_meta(p, false));
+            let meta = st.predicate.as_mut().and_then(|p| predicate_meta(p, false));
             (meta.map(|m| (m, 3)), refs)
         }
         Err(_) => (None, vci_store::key::ObjectRefs::Unknown),
     }
 }
 
-pub(crate) fn envelope_meta(bytes: &[u8]) -> Option<EnvelopeMeta> {
+fn envelope_meta_with_buf(bytes: &[u8], scratch: &mut Vec<u8>) -> Option<EnvelopeMeta> {
     use base64::Engine as _;
     let env: BorrowedEnvelope<'_> = serde_json::from_slice(bytes).ok()?;
-    let payload = base64::engine::general_purpose::STANDARD
-        .decode(env.payload.as_bytes())
+    scratch.clear();
+    base64::engine::general_purpose::STANDARD
+        .decode_vec(env.payload.as_bytes(), scratch)
         .ok()?;
-    let st: MetaStatement = serde_json::from_slice(&payload).ok()?;
-    predicate_meta(st.predicate.as_ref()?, true)
+    let mut st: MetaStatement = serde_json::from_slice(scratch).ok()?;
+    predicate_meta(st.predicate.as_mut()?, true)
+}
+
+pub(crate) fn envelope_meta(bytes: &[u8]) -> Option<EnvelopeMeta> {
+    let mut scratch = Vec::new();
+    envelope_meta_with_buf(bytes, &mut scratch)
 }
 
 /// [`envelope_meta`] of a stored record of either format, told apart by
@@ -3624,8 +3973,8 @@ pub(crate) fn record_meta(bytes: &[u8]) -> Option<EnvelopeMeta> {
 }
 
 fn frame_meta(frame: &vci_core::Frame) -> Option<EnvelopeMeta> {
-    let st: MetaStatement = serde_json::from_slice(&frame.statement).ok()?;
-    predicate_meta(st.predicate.as_ref()?, false)
+    let mut st: MetaStatement = serde_json::from_slice(&frame.statement).ok()?;
+    predicate_meta(st.predicate.as_mut()?, false)
 }
 
 /// What a backend's `upgrade_finish` came to ([`store_upgrade`]), in one
@@ -4706,5 +5055,192 @@ mod tests {
             ("", "", "")
         );
         assert_eq!((m.manifest_ref, m.duration_ms, m.tree), (None, None, None));
+
+        // Valid os/arch/durationMs beside large unknown toolchain/result fields
+        // and non-matching types (arrays, objects, negative ints, floats).
+        let payload2 = serde_json::to_vec(&serde_json::json!({
+            "_type": "https://in-toto.io/Statement/v1",
+            "predicate": {
+                "testId": "src/b.test.ts",
+                "issuedAt": rfc3339(3_000),
+                "expiresAt": rfc3339(4_000),
+                "commit": ["bad", "array"],
+                "toolchain": {
+                    "os": "linux",
+                    "arch": "x86_64",
+                    "gems": ["rails==8.0.0", "rspec==3.13.0"],
+                    "nested": {"a": [1, 2, 3]}
+                },
+                "manifestRef": {"not": "a string"},
+                "result": {"state": "passed", "durationMs": 42, "extra": [true, null]},
+                "tree": "deadbeef"
+            }
+        }))
+        .unwrap();
+        let env2 = serde_json::to_vec(&serde_json::json!({
+            "payloadType": vci_attest::PAYLOAD_TYPE,
+            "payload": base64::engine::general_purpose::STANDARD.encode(&payload2),
+            "signatures": [{"keyid": "", "sig": "AA=="}]
+        }))
+        .unwrap();
+        let m2 = envelope_meta(&env2).expect("extracts valid fields while skipping extras");
+        assert_eq!(m2.test_id, "src/b.test.ts");
+        assert_eq!((m2.issued_at, m2.expires_at), (3_000, 4_000));
+        assert_eq!(
+            (m2.commit.as_str(), m2.os.as_str(), m2.arch.as_str()),
+            ("", "linux", "x86_64")
+        );
+        assert_eq!(m2.manifest_ref, None);
+        assert_eq!(m2.duration_ms, Some(42));
+        assert_eq!(m2.tree.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn apply_removals_wraps_remove_in_store_batch() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct BatchEndHook {
+            finished: Arc<AtomicUsize>,
+            fail: bool,
+        }
+        impl vci_store::BatchEnd for BatchEndHook {
+            fn finish(self: Box<Self>) -> Result<Vec<String>, vci_store::StoreError> {
+                self.finished.fetch_add(1, Ordering::SeqCst);
+                if self.fail {
+                    Err(vci_store::StoreError::invalid(
+                        "batch",
+                        "",
+                        "simulated commit failure",
+                    ))
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        }
+
+        struct BatchTrackingStore {
+            inner: crate::store::mem::MemStore,
+            batches_opened: AtomicUsize,
+            batches_finished: Arc<AtomicUsize>,
+            remove_saw_open_batch: AtomicBool,
+            fail_finish: bool,
+        }
+        impl AttestationStore for BatchTrackingStore {
+            fn kind(&self) -> &'static str {
+                self.inner.kind()
+            }
+            fn location(&self) -> String {
+                self.inner.location()
+            }
+            fn caps(&self) -> vci_store::Caps {
+                self.inner.caps()
+            }
+            fn status(&self) -> Result<vci_store::StoreStatus, vci_store::StoreError> {
+                self.inner.status()
+            }
+            fn list_units(
+                &self,
+                test_ids: &[&str],
+            ) -> Result<Vec<Vec<StoredEnvelope>>, vci_store::StoreError> {
+                self.inner.list_units(test_ids)
+            }
+            fn list_all(&self) -> Result<Vec<StoredEnvelope>, vci_store::StoreError> {
+                self.inner.list_all()
+            }
+            fn read_values(
+                &self,
+                envs: &mut [&mut StoredEnvelope],
+            ) -> Result<(), vci_store::StoreError> {
+                self.inner.read_values(envs)
+            }
+            fn manifest(
+                &self,
+                root: &str,
+            ) -> Result<Option<vci_store::StoredManifest>, vci_store::StoreError> {
+                self.inner.manifest(root)
+            }
+            fn manifest_roots(&self) -> Result<Vec<String>, vci_store::StoreError> {
+                self.inner.manifest_roots()
+            }
+            fn put(
+                &self,
+                att: &vci_store::NewAttestation<'_>,
+            ) -> Result<StoredEnvelope, vci_store::StoreError> {
+                self.inner.put(att)
+            }
+            fn put_manifest(
+                &self,
+                root: &str,
+                bytes: &[u8],
+            ) -> Result<bool, vci_store::StoreError> {
+                self.inner.put_manifest(root, bytes)
+            }
+            fn remove(
+                &self,
+                doomed: Vec<StoredEnvelope>,
+            ) -> Result<Vec<StoredEnvelope>, vci_store::StoreError> {
+                let opened = self.batches_opened.load(Ordering::SeqCst);
+                let finished = self.batches_finished.load(Ordering::SeqCst);
+                self.remove_saw_open_batch
+                    .store(opened > finished, Ordering::SeqCst);
+                self.inner.remove(doomed)
+            }
+            fn remove_manifests(&self, roots: &[&str]) -> Result<usize, vci_store::StoreError> {
+                self.inner.remove_manifests(roots)
+            }
+            fn batch(&self) -> Result<vci_store::WriteBatch, vci_store::StoreError> {
+                self.batches_opened.fetch_add(1, Ordering::SeqCst);
+                Ok(vci_store::WriteBatch::deferred(Box::new(BatchEndHook {
+                    finished: Arc::clone(&self.batches_finished),
+                    fail: self.fail_finish,
+                })))
+            }
+        }
+
+        let make = |fail_finish: bool| {
+            let inner = crate::store::mem::MemStore::new();
+            let signer = "2".repeat(16);
+            let mut doomed = Vec::new();
+            for i in 1..=3u8 {
+                let sk = format!("{i:02x}").repeat(32);
+                let att = vci_store::NewAttestation::for_test(
+                    "src/a.test.ts",
+                    &signer,
+                    &sk,
+                    None,
+                    b"payload",
+                );
+                let e = inner.put(&att).unwrap();
+                doomed.push((e, ""));
+            }
+            let store = BatchTrackingStore {
+                inner,
+                batches_opened: AtomicUsize::new(0),
+                batches_finished: Arc::new(AtomicUsize::new(0)),
+                remove_saw_open_batch: AtomicBool::new(false),
+                fail_finish,
+            };
+            (store, doomed)
+        };
+
+        // Dry run opens no batch.
+        let (s, doomed) = make(false);
+        apply_removals(&s, true, doomed).unwrap();
+        assert_eq!(s.batches_opened.load(Ordering::SeqCst), 0);
+
+        // Real removal wraps store.remove inside an open batch and commits it.
+        let (s, doomed) = make(false);
+        apply_removals(&s, false, doomed).unwrap();
+        assert_eq!(s.batches_opened.load(Ordering::SeqCst), 1);
+        assert_eq!(s.batches_finished.load(Ordering::SeqCst), 1);
+        assert!(s.remove_saw_open_batch.load(Ordering::SeqCst));
+        assert_eq!(s.inner.list_all().unwrap().len(), 0);
+
+        // Commit failure from batch.finish propagates as Err.
+        let (s, doomed) = make(true);
+        assert!(apply_removals(&s, false, doomed).is_err());
+        assert_eq!(s.batches_opened.load(Ordering::SeqCst), 1);
+        assert_eq!(s.batches_finished.load(Ordering::SeqCst), 1);
     }
 }

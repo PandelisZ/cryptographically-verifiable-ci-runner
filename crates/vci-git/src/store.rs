@@ -23,18 +23,21 @@
 //!   back.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use git_meta_lib::Target;
+use git_meta_lib::{Target, TargetType};
+use gix::objs::Find as _;
 use vci_core::ObjectKind;
 use vci_store::key::object_key;
 use vci_store::select::Selection;
 use vci_store::{
     AttestationStore, BackendFactory, BatchEnd, Caps, EMPTY_VALUE, Exchange, FetchOutcome,
-    Hydration, MAX_OBJECTS_ANSWER, ManifestRef, NewAttestation, NewObject, OBJECT_GRACE,
-    ObjectSize, OpenContext, Prefetch, PushMode, PushOutcome, StoreError, StoreStatus,
-    StoredEnvelope, StoredManifest, StoredObject, WriteBatch, key,
+    Hydration, MAX_OBJECTS_ANSWER, ManifestRef, NOT_FETCHED, NewAttestation, NewObject,
+    OBJECT_GRACE, ObjectSize, OpenContext, Prefetch, PushMode, PushOutcome, StoreError,
+    StoreStatus, StoredEnvelope, StoredManifest, StoredObject, WriteBatch, key,
 };
 
 use crate::GitError;
@@ -238,8 +241,258 @@ impl GitMetaStore {
             return Ok((ids, 0));
         }
         let keys: Vec<String> = rows.iter().map(|r| object_key(r.kind, &r.id)).collect();
-        let removed = self.attest_store().remove_object_keys(keys)?;
+        let removed = if keys.len() > 1 {
+            self.with_batch(|st| st.remove_object_keys(keys))?
+        } else {
+            self.attest_store().remove_object_keys(keys)?
+        };
         Ok((ids, removed))
+    }
+
+    /// Run a write closure inside a git-meta write batch (joining any outer
+    /// batch already open on this thread), committing once when this call
+    /// opens the outermost batch.
+    fn with_batch<T>(
+        &self,
+        f: impl FnOnce(&AttestStore<'_>) -> Result<T, GitError>,
+    ) -> Result<T, StoreError> {
+        let st = self.attest_store();
+        let guard = st.batch()?;
+        let out = f(&st)?;
+        let _warnings = guard.finish()?;
+        Ok(out)
+    }
+
+    /// Scan every stored attestation in parallel (using per-worker `gix` ODB
+    /// handles when eligible, falling back to [`AttestStore::list`]), running
+    /// `f(state, &env, bytes)` on each record's decoded bytes without retaining
+    /// `env.bytes` in memory.
+    ///
+    /// Returned envelopes are sorted by `(target, key)` (matching
+    /// [`AttestationStore::read_all`]), with `env.bytes` empty and
+    /// `env.error` populated identically to [`AttestationStore::read_all`].
+    pub fn scan_all_with<S, T: Send>(
+        &self,
+        init: impl Fn() -> S + Sync,
+        f: impl Fn(&mut S, &StoredEnvelope, &[u8]) -> T + Sync,
+    ) -> Result<Vec<(StoredEnvelope, T)>, StoreError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "scan_all");
+        if let Some(rows) = self.load_all_rows()?
+            && let Some(done) =
+                self.scan_rows_parallel(rows, &init, &|state, env, bytes| f(state, env, bytes))
+        {
+            return Ok(done);
+        }
+        let mut all = self.attest_store().list(None)?;
+        all.iter_mut().for_each(settle);
+        let mut state = init();
+        Ok(all
+            .into_iter()
+            .map(|mut e| {
+                let val = f(&mut state, &e, &e.bytes);
+                e.bytes = Vec::new();
+                (e, val)
+            })
+            .collect())
+    }
+
+    /// Load every attestation metadata row from SQLite without reading git
+    /// blobs yet, returning `None` when the caller should fall back to
+    /// [`AttestStore::list`].
+    fn load_all_rows(&self) -> Result<Option<Vec<(StoredEnvelope, RawValue)>>, StoreError> {
+        if crate::meta::reads_promised_blobs(self.repo.root())
+            || crate::gix_read::has_scrubbed_git_env()
+        {
+            return Ok(None);
+        }
+        let db_path = self.attest_store().store_path()?;
+        let Some(opened) = open_sqlite_readonly(&db_path) else {
+            return Ok(None);
+        };
+        let Some(db) = opened else {
+            return Ok(Some(Vec::new()));
+        };
+        let prefix = format!("{}:", key::KEY_PREFIX);
+        let len = prefix.len() as i64;
+        let Ok(mut stmt) = db.prepare(
+            "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised
+             FROM metadata WHERE substr(key, 1, ?1) = ?2",
+        ) else {
+            return Ok(None);
+        };
+        let Ok(rows) = stmt.query_map(rusqlite::params![len, prefix], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, bool>(5)?,
+                r.get::<_, bool>(6)?,
+            ))
+        }) else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        for row in rows {
+            let Ok((ty, target_value, row_key, value, value_type, is_git_ref, is_promised)) = row
+            else {
+                return Ok(None);
+            };
+            let Ok(ty) = TargetType::from_str(&ty) else {
+                continue;
+            };
+            if value_type != "string" {
+                continue;
+            }
+            let Some((tk, signer, sk)) = key::parse_key(&row_key) else {
+                continue;
+            };
+            let test_key = tk.to_owned();
+            let signer = signer.to_owned();
+            let storage_key = sk.to_owned();
+            let target = if ty == TargetType::Project {
+                Target::project()
+            } else {
+                Target::from_parts(ty, Some(target_value))
+            };
+            let hint = vci_store::parse_key_hint(&row_key);
+            let env = StoredEnvelope {
+                target: crate::meta::target_label(&target),
+                key: row_key,
+                test_key,
+                signer,
+                storage_key,
+                issued: hint.as_ref().map(|h| h.issued),
+                tree: hint.and_then(|h| h.tree),
+                bytes: Vec::new(),
+                error: None,
+            };
+            let raw = if is_promised {
+                RawValue::Promised
+            } else if is_git_ref {
+                RawValue::Blob(value.trim().to_owned())
+            } else {
+                RawValue::Inline(value)
+            };
+            out.push((env, raw));
+        }
+        Ok(Some(out))
+    }
+
+    /// Decode `rows` across worker threads (each with its own `gix` ODB
+    /// handle and decompression buffer) using dynamic work stealing. Returns
+    /// `None` if an ODB error requires falling back to `git cat-file`.
+    fn scan_rows_parallel<S, T: Send>(
+        &self,
+        rows: Vec<(StoredEnvelope, RawValue)>,
+        init: &(impl Fn() -> S + Sync),
+        f: &(impl Fn(&mut S, &mut StoredEnvelope, &[u8]) -> T + Sync),
+    ) -> Option<Vec<(StoredEnvelope, T)>> {
+        if rows.is_empty() {
+            return Some(Vec::new());
+        }
+        let has_blobs = rows.iter().any(|(_, v)| matches!(v, RawValue::Blob(_)));
+        let base_odb = if has_blobs {
+            Some(open_odb(self.repo.root())?)
+        } else {
+            None
+        };
+        let total = rows.len();
+        let workers = if total < 4 {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(total)
+                .min(8)
+        };
+        let mut results: Vec<(StoredEnvelope, T)> = if workers <= 1 {
+            let mut odb = base_odb;
+            let mut buf = Vec::new();
+            let mut str_scratch = String::new();
+            let mut state = init();
+            let mut out = Vec::with_capacity(total);
+            for (mut env, raw) in rows {
+                let val = process_raw_row(
+                    &mut odb,
+                    &mut buf,
+                    &mut str_scratch,
+                    &mut state,
+                    &mut env,
+                    raw,
+                    f,
+                )?;
+                out.push((env, val));
+            }
+            out
+        } else {
+            let slots: Vec<Mutex<Option<(StoredEnvelope, RawValue)>>> =
+                rows.into_iter().map(|r| Mutex::new(Some(r))).collect();
+            let next = AtomicUsize::new(0);
+            let fallback = AtomicBool::new(false);
+            let chunks: Vec<Vec<(StoredEnvelope, T)>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let mut odb = base_odb.clone();
+                        let slots = &slots;
+                        let next = &next;
+                        let fallback = &fallback;
+                        scope.spawn(move || {
+                            let mut buf = Vec::new();
+                            let mut str_scratch = String::new();
+                            let mut state = init();
+                            let mut local = Vec::new();
+                            loop {
+                                if fallback.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= slots.len() {
+                                    break;
+                                }
+                                let Some((mut env, raw)) =
+                                    slots[idx].lock().unwrap_or_else(|p| p.into_inner()).take()
+                                else {
+                                    continue;
+                                };
+                                match process_raw_row(
+                                    &mut odb,
+                                    &mut buf,
+                                    &mut str_scratch,
+                                    &mut state,
+                                    &mut env,
+                                    raw,
+                                    f,
+                                ) {
+                                    Some(val) => local.push((env, val)),
+                                    None => {
+                                        fallback.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("scan_rows_parallel worker panicked"))
+                    .collect()
+            });
+            if fallback.load(Ordering::Relaxed) {
+                return None;
+            }
+            let mut merged = Vec::with_capacity(total);
+            for chunk in chunks {
+                merged.extend(chunk);
+            }
+            merged
+        };
+        results.sort_by(|(a, _), (b, _)| (&a.target, &a.key).cmp(&(&b.target, &b.key)));
+        Some(results)
     }
 
     /// Remove the run-state links ([`vci_store::key::run_state_key`]) of
@@ -260,7 +513,156 @@ impl GitMetaStore {
                     .is_some_and(|(_, h, _)| !runs.contains(&vci_store::hint_segment(&h)))
             })
             .collect();
-        Ok(self.attest_store().remove_run_state_keys(stale)?)
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        if stale.len() > 1 {
+            self.with_batch(|st| st.remove_run_state_keys(stale))
+        } else {
+            Ok(self.attest_store().remove_run_state_keys(stale)?)
+        }
+    }
+}
+
+enum RawValue {
+    Promised,
+    Blob(String),
+    Inline(String),
+}
+
+fn open_sqlite_readonly(path: &camino::Utf8Path) -> Option<Option<rusqlite::Connection>> {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+        Ok(m) if m.len() == 0 => return Some(None),
+        Ok(_) => {}
+    }
+    use rusqlite::OpenFlags;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let has_table = |c: &rusqlite::Connection| -> rusqlite::Result<bool> {
+        c.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'metadata'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+    };
+    let try_open = |spec: &str| -> rusqlite::Result<(rusqlite::Connection, bool)> {
+        let c = rusqlite::Connection::open_with_flags(spec, flags)?;
+        c.busy_timeout(Duration::from_secs(5))?;
+        let t = has_table(&c)?;
+        Ok((c, t))
+    };
+    let uri = |immutable: bool| {
+        let mut p = String::from("file:");
+        for ch in path.as_str().chars() {
+            match ch {
+                '%' => p.push_str("%25"),
+                '?' => p.push_str("%3f"),
+                '#' => p.push_str("%23"),
+                c => p.push(c),
+            }
+        }
+        if immutable {
+            p.push_str("?immutable=1");
+        }
+        p
+    };
+    let opened = try_open(&uri(false))
+        .or_else(|_| try_open(&uri(true)))
+        .ok()?;
+    Some(opened.1.then_some(opened.0))
+}
+
+fn open_odb(root: &camino::Utf8Path) -> Option<gix::OdbHandleArc> {
+    let repo = gix::open_opts(root.as_std_path(), gix::open::Options::isolated()).ok()?;
+    if repo.object_hash() != gix::hash::Kind::Sha1 {
+        return None;
+    }
+    let mut odb = repo.objects.into_arc().ok()?;
+    odb.refresh_never();
+    Some(odb)
+}
+
+fn unwrap_stored_bytes<'a>(raw: &'a [u8], scratch: &'a mut String) -> &'a [u8] {
+    match std::str::from_utf8(raw) {
+        Ok(s) => {
+            if !s
+                .trim_start_matches([' ', '\t', '\n', '\r'])
+                .starts_with('"')
+            {
+                return raw;
+            }
+            if let Ok(unwrapped) = serde_json::from_str::<String>(s) {
+                *scratch = unwrapped;
+                return scratch.as_bytes();
+            }
+            raw
+        }
+        Err(_) => {
+            *scratch = String::from_utf8_lossy(raw).into_owned();
+            if scratch
+                .trim_start_matches([' ', '\t', '\n', '\r'])
+                .starts_with('"')
+                && let Ok(unwrapped) = serde_json::from_str::<String>(scratch)
+            {
+                *scratch = unwrapped;
+            }
+            scratch.as_bytes()
+        }
+    }
+}
+
+fn process_raw_row<S, T>(
+    odb: &mut Option<gix::OdbHandleArc>,
+    buf: &mut Vec<u8>,
+    str_scratch: &mut String,
+    state: &mut S,
+    env: &mut StoredEnvelope,
+    raw: RawValue,
+    f: &(impl Fn(&mut S, &mut StoredEnvelope, &[u8]) -> T + Sync),
+) -> Option<T> {
+    match raw {
+        RawValue::Promised => {
+            env.set_error(NOT_FETCHED);
+            Some(f(state, env, &[]))
+        }
+        RawValue::Inline(s) => {
+            let bytes = unwrap_stored_bytes(s.as_bytes(), str_scratch);
+            if bytes.is_empty() {
+                env.set_error(EMPTY_VALUE);
+                Some(f(state, env, &[]))
+            } else {
+                Some(f(state, env, bytes))
+            }
+        }
+        RawValue::Blob(oid) => {
+            let id = gix::ObjectId::from_hex(oid.as_bytes()).ok()?;
+            let odb = odb.as_mut()?;
+            buf.clear();
+            match odb.try_find(&id, buf) {
+                Ok(Some(data)) if data.kind == gix::objs::Kind::Blob => {
+                    let bytes = unwrap_stored_bytes(data.data, str_scratch);
+                    if bytes.is_empty() {
+                        env.set_error(EMPTY_VALUE);
+                        Some(f(state, env, &[]))
+                    } else {
+                        Some(f(state, env, bytes))
+                    }
+                }
+                Ok(Some(data)) => {
+                    env.set_error(format!("{oid} is a {} (expected blob)", data.kind));
+                    Some(f(state, env, &[]))
+                }
+                Ok(None) => {
+                    env.set_error(format!("blob {oid} is missing from the object database"));
+                    Some(f(state, env, &[]))
+                }
+                Err(_) => None,
+            }
+        }
     }
 }
 
@@ -375,13 +777,30 @@ impl AttestationStore for GitMetaStore {
     }
 
     fn remove(&self, doomed: Vec<StoredEnvelope>) -> Result<Vec<StoredEnvelope>, StoreError> {
-        Ok(self.attest_store().remove_envelopes(doomed)?)
+        if doomed.is_empty() {
+            return Ok(doomed);
+        }
+        if doomed.len() > 1 {
+            self.with_batch(|st| st.remove_envelopes(doomed))
+        } else {
+            Ok(self.attest_store().remove_envelopes(doomed)?)
+        }
     }
 
     fn remove_manifests(&self, roots: &[&str]) -> Result<usize, StoreError> {
-        Ok(self
-            .attest_store()
-            .remove_manifests(roots.iter().copied())?)
+        for root in roots {
+            key::check_hex("input root", root)?;
+        }
+        if roots.is_empty() {
+            return Ok(0);
+        }
+        if roots.len() > 1 {
+            self.with_batch(|st| st.remove_manifests(roots.iter().copied()))
+        } else {
+            Ok(self
+                .attest_store()
+                .remove_manifests(roots.iter().copied())?)
+        }
     }
 
     /// One listing of the object keys and one lookup per object held, on a
@@ -500,7 +919,14 @@ impl AttestationStore for GitMetaStore {
             .iter()
             .map(|r| object_key(r.kind, &r.id))
             .collect();
-        Ok(self.attest_store().remove_object_keys(keys)?)
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        if keys.len() > 1 {
+            self.with_batch(|st| st.remove_object_keys(keys))
+        } else {
+            Ok(self.attest_store().remove_object_keys(keys)?)
+        }
     }
 
     /// [`GitMetaStore::orphans`] over every object, their ids sorted.
@@ -527,7 +953,13 @@ impl AttestationStore for GitMetaStore {
             .filter(|r| r.kind == ObjectKind::State && r.put_at < cutoff)
             .map(|r| object_key(r.kind, &r.id))
             .collect();
-        let removed = self.attest_store().remove_object_keys(keys)?;
+        let removed = if keys.is_empty() {
+            0
+        } else if keys.len() > 1 {
+            self.with_batch(|st| st.remove_object_keys(keys))?
+        } else {
+            self.attest_store().remove_object_keys(keys)?
+        };
         // Housekeeping: a link left behind costs a key, never a verdict, so
         // a failure here is not the prune's.
         let _ = self.prune_run_state_links();
@@ -806,8 +1238,19 @@ impl AttestationStore for GitMetaStore {
         Ok(units)
     }
 
-    /// Every record and its value in one pass (`AttestStore::list(None)`).
+    /// Every record and its value in one pass (parallel `gix` blob reads when
+    /// eligible, falling back to `AttestStore::list(None)`).
     fn read_all(&self) -> Result<Vec<StoredEnvelope>, StoreError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "reader.all");
+        if let Some(rows) = self.load_all_rows()?
+            && let Some(done) = self.scan_rows_parallel(rows, &|| (), &|_, env, bytes| {
+                if env.error.is_none() {
+                    env.bytes = bytes.to_vec();
+                }
+            })
+        {
+            return Ok(done.into_iter().map(|(e, ())| e).collect());
+        }
         let mut all = self.attest_store().list(None)?;
         all.iter_mut().for_each(settle);
         Ok(all)
