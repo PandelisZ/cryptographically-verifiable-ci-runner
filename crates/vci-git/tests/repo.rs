@@ -321,3 +321,159 @@ fn moved_on_only_along_one_line_of_history() {
     );
     assert!(!shallow.moved_on(&"0".repeat(40), &head).unwrap());
 }
+
+#[test]
+fn discover_bare_worktree_and_inside_git_dir() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let root = base.join("main");
+    std::fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "t"]);
+    git(&root, &["config", "user.email", "t@example.com"]);
+    write(&root, "a.txt", "alpha\n");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+
+    assert!(matches!(
+        Repo::discover(&root.join(".git")),
+        Err(GitError::NotARepo { .. })
+    ));
+
+    let wt = base.join("linked-wt");
+    git(&root, &["worktree", "add", "-q", "-b", "wt", wt.as_str()]);
+    let wt_repo = Repo::discover(&wt).unwrap();
+    assert_eq!(
+        wt_repo.root().canonicalize_utf8().unwrap(),
+        wt.canonicalize_utf8().unwrap()
+    );
+    assert_eq!(
+        wt_repo.linked_worktree_common_dir().unwrap(),
+        root.join(".git").canonicalize_utf8().unwrap()
+    );
+    assert_eq!(
+        wt_repo.common_git_dir().unwrap(),
+        root.join(".git").canonicalize_utf8().unwrap()
+    );
+    assert!(wt_repo.work_tree().is_some());
+
+    let bare = base.join("bare.git");
+    git(
+        &base,
+        &["clone", "-q", "--bare", root.as_str(), bare.as_str()],
+    );
+    let bare_repo = Repo::discover(&bare).unwrap();
+    assert_eq!(bare_repo.work_tree(), None);
+    assert_eq!(
+        bare_repo.git_dir().unwrap(),
+        bare.canonicalize_utf8().unwrap()
+    );
+    assert_eq!(
+        bare_repo.head_commit().unwrap(),
+        git(&root, &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
+fn submodules_and_code_partial_clone_show_file_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let root = base.join("main");
+    let sub = base.join("sub");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "t"]);
+    git(&root, &["config", "user.email", "t@example.com"]);
+    write(&root, "a.txt", "alpha\n");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+
+    git(&sub, &["init", "-q", "-b", "main"]);
+    git(&sub, &["config", "user.name", "t"]);
+    git(&sub, &["config", "user.email", "t@example.com"]);
+    write(&sub, "s.txt", "sub-content\n");
+    git(&sub, &["add", "."]);
+    git(&sub, &["commit", "-q", "-m", "sub"]);
+
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub.as_str(),
+            "deps/sub",
+        ],
+    );
+    git(&root, &["commit", "-q", "-m", "add submodule"]);
+
+    let repo = Repo::discover(&root).unwrap();
+    let subs = repo.submodules().unwrap();
+    assert_eq!(subs, vec![repo.root().join("deps/sub")]);
+    let sub_repo = Repo::discover(&repo.root().join("deps/sub")).unwrap();
+    assert_eq!(sub_repo.root(), repo.root().join("deps/sub"));
+    assert_eq!(sub_repo.linked_worktree_common_dir(), None);
+    assert!(matches!(
+        repo.show_file("HEAD", "deps/sub"),
+        Err(GitError::NotAFile { ref kind, .. }) if kind == "commit"
+    ));
+
+    // Code partial clone (`--filter=blob:none`): reading a file from an older
+    // commit whose blob was not checked out must still succeed via git fallback.
+    let remote = base.join("remote.git");
+    git(
+        &base,
+        &["clone", "-q", "--bare", root.as_str(), remote.as_str()],
+    );
+    git(&remote, &["config", "uploadpack.allowFilter", "true"]);
+    let old_commit = git(&root, &["rev-parse", "HEAD^1"]);
+    write(&root, "a.txt", "newer-a\n");
+    git(&root, &["commit", "-q", "-am", "update a"]);
+    git(&root, &["push", "-q", remote.as_str(), "main"]);
+
+    let partial = base.join("partial");
+    git(
+        &base,
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            &format!("file://{remote}"),
+            partial.as_str(),
+        ],
+    );
+    let partial_repo = Repo::discover(&partial).unwrap();
+    assert_eq!(
+        partial_repo
+            .show_file(&old_commit, "a.txt")
+            .unwrap()
+            .unwrap(),
+        b"alpha\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn top_file_at_ref_tips_rejects_symlink_and_collects_distinct() {
+    let (_t, root) = init_repo();
+    let repo = Repo::discover(&root).unwrap();
+    let mut got = repo.top_file_at_ref_tips("a.txt").unwrap();
+    assert_eq!(got, vec![Some(b"alpha\n".to_vec())]);
+
+    git(&root, &["checkout", "-q", "-b", "other"]);
+    std::fs::remove_file(root.join("a.txt")).unwrap();
+    std::os::unix::fs::symlink("dir/b.txt", root.join("a.txt")).unwrap();
+    git(&root, &["add", "a.txt"]);
+    git(&root, &["commit", "-q", "-m", "symlink a.txt"]);
+    assert!(matches!(
+        repo.top_file_at_ref_tips("a.txt"),
+        Err(GitError::Meta(ref m)) if m.contains("not a regular file")
+    ));
+    git(&root, &["checkout", "-q", "main"]);
+    git(&root, &["branch", "-D", "other"]);
+    got = repo.top_file_at_ref_tips("missing.txt").unwrap();
+    assert_eq!(got, vec![None]);
+}
