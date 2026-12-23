@@ -71,9 +71,9 @@ use sha2::{Digest as _, Sha256};
 
 use crate::golang::normalise;
 use crate::pytest::{
-    NativeBinaryIdentity, StatFingerprint, hash_env_matching, hash_optional_file,
-    hash_required_file, native_binary_identity_at, probe_cache_dirs, probe_cache_disabled,
-    read_checked_cache, resolve_native_executable, stat_fingerprint, write_checked_cache,
+    NativeBinaryIdentity, StatFingerprint, env_var_pub, hash_env_matching, hash_required_file,
+    native_binary_identity_at, probe_cache_dirs, probe_cache_disabled, read_checked_cache,
+    resolve_native_executable, stat_fingerprint, write_checked_cache,
 };
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -2440,12 +2440,19 @@ impl RunCtx {
 }
 
 const CARGO_PROBE_CACHE_ENV: &str = "VCI_CARGO_PROBE_CACHE";
-const CARGO_PROBE_CACHE_BUCKET: &str = "cargo-probe-v1";
-const CARGO_WORKSPACE_CACHE_BUCKET: &str = "cargo-workspace-v1";
-const CARGO_PROXY_ENV_CACHE_BUCKET: &str = "cargo-proxy-env-v1";
+const CARGO_PROBE_CACHE_BUCKET: &str = "cargo-probe-v2";
+const CARGO_WORKSPACE_CACHE_BUCKET: &str = "cargo-workspace-v2";
+const CARGO_PROXY_ENV_CACHE_BUCKET: &str = "cargo-proxy-env-v2";
 const CARGO_CRATE_TREE_CACHE_BUCKET: &str = "cargo-crate-tree-v1";
 const CARGO_MAX_RUSTUP_TOOLCHAINS: usize = 64;
 const CARGO_MAX_GLOB_ENTRIES: usize = 1024;
+const WORKSPACE_ROOT_TOKEN: &str = "<VCI_WS_ROOT>";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CargoCacheKey {
+    key: String,
+    portable: bool,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CargoProxyEnvCacheEntry {
@@ -2468,16 +2475,23 @@ struct CargoProbeCacheEntry {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+enum TargetDirSpec {
+    Rel(String),
+    Abs(String),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct CargoMemberCheck {
-    dir: String,
+    rel_dir: String,
     manifest_sha256: String,
     auto_targets_digest: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CargoWorkspaceCacheEntry {
+    fixed_root: Option<String>,
     meta: Metadata,
-    root: String,
+    target_dir: TargetDirSpec,
     member_checks: Vec<CargoMemberCheck>,
 }
 
@@ -2574,26 +2588,515 @@ fn hash_stat_opt(hasher: &mut Sha256, tag: &str, path: &Path) -> Option<()> {
     Some(())
 }
 
-fn hash_rustup_context(hasher: &mut Sha256, project_dir: &Utf8Path, env: &ChildEnv) -> Option<()> {
-    for d in project_dir.ancestors() {
-        hash_optional_file(
-            hasher,
-            "rust-toolchain.toml",
-            d.join("rust-toolchain.toml").as_std_path(),
-        )
-        .ok()?;
-        hash_optional_file(
-            hasher,
-            "rust-toolchain",
-            d.join("rust-toolchain").as_std_path(),
-        )
-        .ok()?;
+/// XDG-first cache directories for portable Cargo adapter caches:
+/// 1. Explicit `$XDG_CACHE_HOME/vci/<bucket>` (when set and outside working tree),
+///    OR `$HOME/.cache/vci/<bucket>` (`$LOCALAPPDATA/vci/<bucket>` on Windows)
+///    when `XDG_CACHE_HOME` is unset and outside working tree.
+/// 2. `<git-common-dir>/vci/<bucket>` fallback.
+fn cargo_xdg_cache_dirs(
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    env: &ChildEnv,
+    bucket: &str,
+) -> Vec<Utf8PathBuf> {
+    let mut dirs = probe_cache_dirs(project_dir, raw_project_dir, env, bucket);
+    let explicit_xdg_dir = env_var_pub(env, "XDG_CACHE_HOME").and_then(|v| {
+        let p = PathBuf::from(v);
+        if p.is_absolute() {
+            Utf8PathBuf::from_path_buf(p)
+                .ok()
+                .map(|u| u.join("vci").join(bucket))
+        } else {
+            None
+        }
+    });
+    let default_user_dir = {
+        #[cfg(windows)]
+        let base = env_var_pub(env, "LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(not(windows))]
+        let base = env_var_pub(env, "HOME").map(|h| PathBuf::from(h).join(".cache"));
+        base.filter(|p| p.is_absolute())
+            .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
+            .map(|u| u.join("vci").join(bucket))
+    };
+
+    if let Some(xdg) = explicit_xdg_dir
+        && dirs.first() == Some(&xdg)
+    {
+        if let Some(def) = default_user_dir
+            && def != xdg
+        {
+            dirs.retain(|d| d != &def);
+        }
+        return dirs;
     }
+
+    if let Some(def) = default_user_dir
+        && let Some(pos) = dirs.iter().position(|d| d == &def)
+        && pos > 0
+    {
+        let user_cache = dirs.remove(pos);
+        dirs.insert(0, user_cache);
+    }
+    dirs
+}
+
+fn is_inside_clone(
+    path: &Path,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+) -> bool {
+    let roots = [
+        project_dir.as_std_path(),
+        raw_project_dir.as_std_path(),
+        repo_root.as_std_path(),
+    ];
+    if roots.iter().any(|r| path.starts_with(r)) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path)
+        && roots.iter().any(|r| canon.starts_with(r))
+    {
+        return true;
+    }
+    false
+}
+
+fn contains_clone_path(
+    s: &str,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+) -> bool {
+    [
+        project_dir.as_str(),
+        raw_project_dir.as_str(),
+        repo_root.as_str(),
+    ]
+    .into_iter()
+    .filter(|r| !r.is_empty() && *r != "/")
+    .any(|r| s.contains(r))
+}
+
+fn is_clean_portable_ws_root(root: &Utf8Path) -> bool {
+    #[cfg(unix)]
+    {
+        let s = root.as_str();
+        s.starts_with('/')
+            && !s.ends_with('/')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~'))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        false
+    }
+}
+
+fn path_starts_with_override(project: &Path, override_path: &Path) -> bool {
+    if project.starts_with(override_path) {
+        return true;
+    }
+    if let Ok(canon_ov) = std::fs::canonicalize(override_path)
+        && project.starts_with(&canon_ov)
+    {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        if let (Some(p_str), Some(ov_str)) = (project.to_str(), override_path.to_str()) {
+            let p_low = p_str.to_ascii_lowercase();
+            let ov_low = ov_str.to_ascii_lowercase();
+            if Path::new(&p_low).starts_with(Path::new(&ov_low)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn hash_toml_value(hasher: &mut Sha256, val: &toml::Value) {
+    match val {
+        toml::Value::String(s) => {
+            hasher.update(b"S");
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        toml::Value::Integer(n) => {
+            hasher.update(b"I");
+            hasher.update(n.to_le_bytes());
+        }
+        toml::Value::Float(f) => {
+            hasher.update(b"F");
+            hasher.update(f.to_bits().to_le_bytes());
+        }
+        toml::Value::Boolean(b) => {
+            hasher.update(if *b { b"B1" } else { b"B0" });
+        }
+        toml::Value::Datetime(dt) => {
+            let s = dt.to_string();
+            hasher.update(b"D");
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        toml::Value::Array(arr) => {
+            hasher.update(b"A");
+            hasher.update((arr.len() as u64).to_le_bytes());
+            for item in arr {
+                hash_toml_value(hasher, item);
+            }
+        }
+        toml::Value::Table(tab) => {
+            hasher.update(b"T");
+            let sorted: BTreeMap<&str, &toml::Value> =
+                tab.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            hasher.update((sorted.len() as u64).to_le_bytes());
+            for (k, v) in sorted {
+                hasher.update((k.len() as u64).to_le_bytes());
+                hasher.update(k.as_bytes());
+                hash_toml_value(hasher, v);
+            }
+        }
+    }
+    hasher.update(b"\0");
+}
+
+fn read_optional_for_cache(path: &Path, portable: &mut bool) -> Option<Option<Vec<u8>>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                *portable = false;
+            }
+            let bytes = std::fs::read(path).ok()?;
+            Some(Some(bytes))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+fn hash_opt_bytes(hasher: &mut Sha256, label: &str, bytes: Option<&[u8]>) {
+    hasher.update(label.as_bytes());
+    hasher.update(b"\0");
+    match bytes {
+        Some(b) => {
+            hasher.update(b"F");
+            hasher.update((b.len() as u64).to_le_bytes());
+            hasher.update(b);
+            hasher.update(b"\0");
+        }
+        None => hasher.update(b"A\0"),
+    }
+}
+
+fn config_has_include(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| toml::from_str::<toml::Table>(s).ok())
+    {
+        Some(table) => table.contains_key("include"),
+        None => true,
+    }
+}
+
+fn relativize_pkg_id(id: &str, old_root: &Utf8Path) -> Option<String> {
+    let needle = format!("path+file://{old_root}");
+    let pos = id.find(&needle)?;
+    let after = &id[pos + needle.len()..];
+    if !after.is_empty()
+        && !after.starts_with('/')
+        && !after.starts_with('#')
+        && !after.starts_with(')')
+    {
+        return None;
+    }
+    if id[..pos].contains(old_root.as_str()) || after.contains(old_root.as_str()) {
+        return None;
+    }
+    let mut out = String::with_capacity(id.len());
+    out.push_str(&id[..pos]);
+    out.push_str("path+file://");
+    out.push_str(WORKSPACE_ROOT_TOKEN);
+    out.push_str(after);
+    Some(out)
+}
+
+fn rebase_pkg_id(tpl: &str, new_root: &Utf8Path) -> Option<String> {
+    let token = format!("path+file://{WORKSPACE_ROOT_TOKEN}");
+    let pos = tpl.find(&token)?;
+    let after = &tpl[pos + token.len()..];
+    if after.contains(WORKSPACE_ROOT_TOKEN) {
+        return None;
+    }
+    let mut out = String::with_capacity(tpl.len() + new_root.as_str().len());
+    out.push_str(&tpl[..pos]);
+    out.push_str("path+file://");
+    out.push_str(new_root.as_str());
+    out.push_str(after);
+    Some(out)
+}
+
+fn relativize_metadata(
+    meta: &Metadata,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+) -> Option<(Metadata, TargetDirSpec)> {
+    let td = Utf8Path::new(&meta.target_directory);
+    if std::fs::symlink_metadata(td.as_std_path()).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let target_spec = if let Ok(rel) = td.strip_prefix(project_dir) {
+        TargetDirSpec::Rel(rel.to_string())
+    } else if !is_inside_clone(td.as_std_path(), project_dir, raw_project_dir, repo_root) {
+        TargetDirSpec::Abs(td.to_string())
+    } else {
+        return None;
+    };
+
+    let mut workspace_members = Vec::with_capacity(meta.workspace_members.len());
+    for m in &meta.workspace_members {
+        let rel = relativize_pkg_id(m, project_dir)?;
+        if contains_clone_path(&rel, project_dir, raw_project_dir, repo_root) {
+            return None;
+        }
+        workspace_members.push(rel);
+    }
+
+    let mut packages = Vec::with_capacity(meta.packages.len());
+    for pkg in &meta.packages {
+        let id = relativize_pkg_id(&pkg.id, project_dir)?;
+        if contains_clone_path(&id, project_dir, raw_project_dir, repo_root) {
+            return None;
+        }
+        let manifest_path = Utf8Path::new(&pkg.manifest_path)
+            .strip_prefix(project_dir)
+            .ok()?
+            .to_string();
+        let mut dependencies = Vec::with_capacity(pkg.dependencies.len());
+        for dep in &pkg.dependencies {
+            let mut dep = dep.clone();
+            if let Some(p) = &dep.path {
+                dep.path = Some(Utf8Path::new(p).strip_prefix(project_dir).ok()?.to_string());
+            }
+            dependencies.push(dep);
+        }
+        let opt_fields = [
+            pkg.description.as_deref(),
+            pkg.homepage.as_deref(),
+            pkg.repository.as_deref(),
+            pkg.license.as_deref(),
+            pkg.license_file.as_deref(),
+            pkg.rust_version.as_deref(),
+            pkg.readme.as_deref(),
+        ];
+        if contains_clone_path(&pkg.name, project_dir, raw_project_dir, repo_root)
+            || contains_clone_path(&pkg.version, project_dir, raw_project_dir, repo_root)
+            || pkg
+                .authors
+                .iter()
+                .any(|a| contains_clone_path(a, project_dir, raw_project_dir, repo_root))
+            || opt_fields
+                .into_iter()
+                .flatten()
+                .any(|s| contains_clone_path(s, project_dir, raw_project_dir, repo_root))
+        {
+            return None;
+        }
+        packages.push(Package {
+            id,
+            name: pkg.name.clone(),
+            version: pkg.version.clone(),
+            manifest_path,
+            targets: pkg.targets.clone(),
+            features: pkg.features.clone(),
+            dependencies,
+            authors: pkg.authors.clone(),
+            description: pkg.description.clone(),
+            homepage: pkg.homepage.clone(),
+            repository: pkg.repository.clone(),
+            license: pkg.license.clone(),
+            license_file: pkg.license_file.clone(),
+            rust_version: pkg.rust_version.clone(),
+            readme: pkg.readme.clone(),
+        });
+    }
+
+    Some((
+        Metadata {
+            packages,
+            workspace_members,
+            workspace_root: WORKSPACE_ROOT_TOKEN.to_owned(),
+            target_directory: String::new(),
+        },
+        target_spec,
+    ))
+}
+
+fn rebase_metadata(
+    meta: Metadata,
+    target_spec: &TargetDirSpec,
+    new_root: &Utf8Path,
+) -> Option<Metadata> {
+    let target_directory = match target_spec {
+        TargetDirSpec::Rel(rel) => {
+            if rel.is_empty() {
+                new_root.to_string()
+            } else {
+                new_root.join(rel).to_string()
+            }
+        }
+        TargetDirSpec::Abs(abs) => abs.clone(),
+    };
+    let mut workspace_members = Vec::with_capacity(meta.workspace_members.len());
+    for m in &meta.workspace_members {
+        workspace_members.push(rebase_pkg_id(m, new_root)?);
+    }
+    let mut packages = Vec::with_capacity(meta.packages.len());
+    for mut pkg in meta.packages {
+        pkg.id = rebase_pkg_id(&pkg.id, new_root)?;
+        pkg.manifest_path = new_root.join(&pkg.manifest_path).to_string();
+        for dep in &mut pkg.dependencies {
+            if let Some(rel) = &dep.path {
+                dep.path = Some(if rel.is_empty() {
+                    new_root.to_string()
+                } else {
+                    new_root.join(rel).to_string()
+                });
+            }
+        }
+        packages.push(pkg);
+    }
+    Some(Metadata {
+        packages,
+        workspace_members,
+        workspace_root: new_root.to_string(),
+        target_directory,
+    })
+}
+
+fn hash_rustup_context(hasher: &mut Sha256, project_dir: &Utf8Path, env: &ChildEnv) -> Option<()> {
+    let repo_root = repo_root_of(project_dir);
+    hash_rustup_context_portable(hasher, project_dir, project_dir, &repo_root, env).map(|_| ())
+}
+
+fn hash_rustup_context_portable(
+    hasher: &mut Sha256,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    env: &ChildEnv,
+) -> Option<bool> {
+    let mut portable = true;
+    hasher.update(b"rust-toolchains:\0");
+    for d in project_dir.ancestors() {
+        let toml_bytes =
+            read_optional_for_cache(d.join("rust-toolchain.toml").as_std_path(), &mut portable)?;
+        let plain_bytes =
+            read_optional_for_cache(d.join("rust-toolchain").as_std_path(), &mut portable)?;
+        if toml_bytes.is_none() && plain_bytes.is_none() {
+            continue;
+        }
+        hasher.update(b"dir\0");
+        hash_opt_bytes(hasher, "rust-toolchain.toml", toml_bytes.as_deref());
+        hash_opt_bytes(hasher, "rust-toolchain", plain_bytes.as_deref());
+    }
+    hasher.update(b"end-rust-toolchains\0");
+
     let Some(rh) = rustup_home(env) else {
         hasher.update(b"rustup-home=none\0");
-        return Some(());
+        return Some(portable);
     };
-    hash_optional_file(hasher, "rustup-settings", &rh.join("settings.toml")).ok()?;
+    if is_inside_clone(&rh, project_dir, raw_project_dir, repo_root) {
+        portable = false;
+    }
+
+    let settings_path = rh.join("settings.toml");
+    match std::fs::read(&settings_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            hasher.update(b"rustup-settings=absent\0");
+            hash_str(hasher, "rustup-override", "none");
+        }
+        Err(_) => return None,
+        Ok(bytes) => {
+            match std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|s| toml::from_str::<toml::Table>(s).ok())
+            {
+                None => {
+                    // Fail closed: unparseable settings.toml forces project-scoped key.
+                    portable = false;
+                    hasher.update(b"rustup-settings=raw\0");
+                    hasher.update((bytes.len() as u64).to_le_bytes());
+                    hasher.update(&bytes);
+                    hasher.update(b"\0");
+                    hash_str(hasher, "rustup-override", "unparseable");
+                }
+                Some(mut table) => {
+                    let overrides = table.remove("overrides");
+                    hasher.update(b"rustup-settings=parsed\0");
+                    hash_toml_value(hasher, &toml::Value::Table(table));
+                    match overrides {
+                        None => {
+                            hash_str(hasher, "rustup-override", "none");
+                        }
+                        Some(toml::Value::Table(ov_table)) => {
+                            let mut matched: Vec<(&str, &str)> = Vec::new();
+                            let mut malformed = false;
+                            for (k, v) in &ov_table {
+                                let Some(val) = v.as_str() else {
+                                    malformed = true;
+                                    break;
+                                };
+                                let ov_path = Path::new(k);
+                                if !ov_path.is_absolute() {
+                                    malformed = true;
+                                    break;
+                                }
+                                if path_starts_with_override(project_dir.as_std_path(), ov_path)
+                                    || path_starts_with_override(
+                                        raw_project_dir.as_std_path(),
+                                        ov_path,
+                                    )
+                                {
+                                    matched.push((k.as_str(), val));
+                                }
+                            }
+                            if malformed {
+                                portable = false;
+                                hasher.update(b"rustup-settings-raw=");
+                                hasher.update((bytes.len() as u64).to_le_bytes());
+                                hasher.update(&bytes);
+                                hasher.update(b"\0");
+                                hash_str(hasher, "rustup-override", "malformed");
+                            } else if matched.is_empty() {
+                                hash_str(hasher, "rustup-override", "none");
+                            } else {
+                                portable = false;
+                                matched.sort();
+                                hash_str(hasher, "rustup-override", "matched");
+                                for (k, v) in matched {
+                                    hash_str(hasher, "ov-path", k);
+                                    hash_str(hasher, "ov-tc", v);
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            portable = false;
+                            hasher.update(b"rustup-settings-raw=");
+                            hasher.update((bytes.len() as u64).to_le_bytes());
+                            hasher.update(&bytes);
+                            hasher.update(b"\0");
+                            hash_str(hasher, "rustup-override", "malformed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let tc_dir = rh.join("toolchains");
     if tc_dir.is_dir() {
         let mut names: Vec<String> = Vec::new();
@@ -2616,29 +3119,109 @@ fn hash_rustup_context(hasher: &mut Sha256, project_dir: &Utf8Path, env: &ChildE
     } else {
         hasher.update(b"rustup-toolchains=absent\0");
     }
-    Some(())
+    Some(portable)
 }
 
 fn hash_cargo_configs(hasher: &mut Sha256, project_dir: &Utf8Path, env: &ChildEnv) -> Option<()> {
-    for d in project_dir.ancestors() {
-        hash_optional_file(
-            hasher,
-            "cargo-config.toml",
-            d.join(".cargo/config.toml").as_std_path(),
-        )
-        .ok()?;
-        hash_optional_file(
-            hasher,
-            "cargo-config",
-            d.join(".cargo/config").as_std_path(),
-        )
-        .ok()?;
+    let repo_root = repo_root_of(project_dir);
+    hash_cargo_configs_portable(hasher, project_dir, project_dir, &repo_root, env).map(|_| ())
+}
+
+fn hash_cargo_configs_portable(
+    hasher: &mut Sha256,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    env: &ChildEnv,
+) -> Option<bool> {
+    let mut portable = true;
+    let ch = cargo_home(env);
+    if let Some(ref ch_path) = ch
+        && is_inside_clone(ch_path, project_dir, raw_project_dir, repo_root)
+    {
+        portable = false;
     }
-    if let Some(ch) = cargo_home(env) {
-        hash_optional_file(hasher, "cargo-home-config.toml", &ch.join("config.toml")).ok()?;
-        hash_optional_file(hasher, "cargo-home-config", &ch.join("config")).ok()?;
+    let ch_canon_files: BTreeSet<PathBuf> = ch
+        .as_ref()
+        .map(|h| {
+            ["config.toml", "config"]
+                .into_iter()
+                .filter_map(|n| std::fs::canonicalize(h.join(n)).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    hasher.update(b"cargo-configs:\0");
+    for (depth, d) in project_dir.ancestors().enumerate() {
+        let dot_cargo = d.join(".cargo");
+        match std::fs::symlink_metadata(dot_cargo.as_std_path()) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    portable = false;
+                    let Ok(target_meta) = std::fs::metadata(dot_cargo.as_std_path()) else {
+                        return None;
+                    };
+                    if !target_meta.is_dir() {
+                        continue;
+                    }
+                } else if !meta.is_dir() {
+                    continue;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+        let inside = d.starts_with(repo_root);
+        for name in ["config.toml", "config"] {
+            let p = dot_cargo.join(name);
+            let Some(bytes) = read_optional_for_cache(p.as_std_path(), &mut portable)? else {
+                continue;
+            };
+            let canon = std::fs::canonicalize(p.as_std_path()).ok()?;
+            if !seen.insert(canon.clone()) {
+                continue;
+            }
+            if config_has_include(&bytes) {
+                portable = false;
+            }
+            if inside {
+                hasher.update(b"in\0");
+                hasher.update((depth as u64).to_le_bytes());
+            } else if ch_canon_files.contains(&canon) {
+                hasher.update(b"cargo-home\0");
+            } else {
+                hasher.update(b"outside\0");
+                hash_str(hasher, "path", &canon.to_string_lossy());
+            }
+            hash_str(hasher, name, "");
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+            hasher.update(b"\0");
+        }
     }
-    Some(())
+    if let Some(ch_path) = ch {
+        for name in ["config.toml", "config"] {
+            let p = ch_path.join(name);
+            let Some(bytes) = read_optional_for_cache(&p, &mut portable)? else {
+                continue;
+            };
+            let canon = std::fs::canonicalize(&p).ok()?;
+            if !seen.insert(canon) {
+                continue;
+            }
+            if config_has_include(&bytes) {
+                portable = false;
+            }
+            hasher.update(b"cargo-home\0");
+            hash_str(hasher, name, "");
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+            hasher.update(b"\0");
+        }
+    }
+    hasher.update(b"end-cargo-configs\0");
+    Some(portable)
 }
 
 fn sha256_file_hex(path: &Path) -> Option<String> {
@@ -2804,44 +3387,78 @@ fn member_auto_targets_digest(dir: &Path) -> Option<String> {
 }
 
 impl CargoAdapter {
-    fn probe_cache_key(&self, env: &ChildEnv, rustc: &OsStr) -> Option<String> {
+    fn cache_dirs_for(&self, env: &ChildEnv, bucket: &str, portable: bool) -> Vec<Utf8PathBuf> {
+        if portable {
+            cargo_xdg_cache_dirs(&self.project_dir, &self.raw_project_dir, env, bucket)
+        } else {
+            probe_cache_dirs(&self.project_dir, &self.raw_project_dir, env, bucket)
+        }
+    }
+
+    fn probe_cache_key(&self, env: &ChildEnv, rustc: &OsStr) -> Option<CargoCacheKey> {
         if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) {
             return None;
         }
         let cargo_id = resolve_native_executable(&self.cargo, env)?;
         let rustc_id = resolve_native_executable(rustc, env)?;
+        let repo_root = repo_root_of(&self.project_dir);
+
+        let mut portable = !is_inside_clone(
+            Path::new(&cargo_id.canonical_path),
+            &self.project_dir,
+            &self.raw_project_dir,
+            &repo_root,
+        ) && !is_inside_clone(
+            Path::new(&rustc_id.canonical_path),
+            &self.project_dir,
+            &self.raw_project_dir,
+            &repo_root,
+        );
 
         let mut hasher = Sha256::new();
-        hasher.update(b"vci-cargo-probe-v1\0");
+        hasher.update(b"vci-cargo-probe-v2\0");
         hash_str(&mut hasher, "os", std::env::consts::OS);
         hash_str(&mut hasher, "arch", std::env::consts::ARCH);
-        hash_str(&mut hasher, "project", self.project_dir.as_str());
-        hash_str(
-            &mut hasher,
-            "repo",
-            repo_root_of(&self.project_dir).as_str(),
-        );
         hasher.update(serde_json::to_vec(&cargo_id).ok()?);
         hasher.update(b"\0");
         hasher.update(serde_json::to_vec(&rustc_id).ok()?);
         hasher.update(b"\0");
 
         if is_rustup_proxy(&cargo_id) || is_rustup_proxy(&rustc_id) {
-            hash_rustup_context(&mut hasher, &self.project_dir, env)?;
+            portable &= hash_rustup_context_portable(
+                &mut hasher,
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+                env,
+            )?;
         }
-        hash_cargo_configs(&mut hasher, &self.project_dir, env)?;
-        hash_env_matching(&mut hasher, env, cargo_probe_env_relevant);
-        Some(hex::encode(hasher.finalize()))
-    }
-
-    fn read_probe_cache(&self, key: &str, env: &ChildEnv) -> Option<Probe> {
-        let dirs = probe_cache_dirs(
+        portable &= hash_cargo_configs_portable(
+            &mut hasher,
             &self.project_dir,
             &self.raw_project_dir,
+            &repo_root,
             env,
-            CARGO_PROBE_CACHE_BUCKET,
-        );
-        let entry = read_checked_cache::<CargoProbeCacheEntry>(&dirs, key)?;
+        )?;
+        hash_env_matching(&mut hasher, env, cargo_probe_env_relevant);
+
+        if portable {
+            hash_str(&mut hasher, "scope", "portable");
+        } else {
+            hash_str(&mut hasher, "scope", "project");
+            hash_str(&mut hasher, "project", self.project_dir.as_str());
+            hash_str(&mut hasher, "raw-project", self.raw_project_dir.as_str());
+            hash_str(&mut hasher, "repo", repo_root.as_str());
+        }
+        Some(CargoCacheKey {
+            key: hex::encode(hasher.finalize()),
+            portable,
+        })
+    }
+
+    fn read_probe_cache(&self, key: &CargoCacheKey, env: &ChildEnv) -> Option<Probe> {
+        let dirs = self.cache_dirs_for(env, CARGO_PROBE_CACHE_BUCKET, key.portable);
+        let entry = read_checked_cache::<CargoProbeCacheEntry>(&dirs, &key.key)?;
         if stat_fingerprint(Path::new(&entry.sysroot))? != entry.sysroot_stat {
             return None;
         }
@@ -2870,7 +3487,39 @@ impl CargoAdapter {
         })
     }
 
-    fn write_probe_cache(&self, key: &str, env: &ChildEnv, probe: &Probe) {
+    fn write_probe_cache(&self, key: &CargoCacheKey, env: &ChildEnv, probe: &Probe) {
+        if key.portable {
+            let repo_root = repo_root_of(&self.project_dir);
+            if is_inside_clone(
+                probe.sysroot.as_std_path(),
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+            ) {
+                return;
+            }
+            if probe.rustflags.iter().any(|f| {
+                f.starts_with('@')
+                    || contains_clone_path(f, &self.project_dir, &self.raw_project_dir, &repo_root)
+            }) {
+                return;
+            }
+            if probe.versions.rust_cfg.iter().any(|c| {
+                contains_clone_path(c, &self.project_dir, &self.raw_project_dir, &repo_root)
+            }) || contains_clone_path(
+                &probe.versions.runner,
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+            ) || contains_clone_path(
+                &probe.versions.cargo,
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+            ) {
+                return;
+            }
+        }
         let Some(sysroot_stat) = stat_fingerprint(probe.sysroot.as_std_path()) else {
             return;
         };
@@ -2899,31 +3548,33 @@ impl CargoAdapter {
             sysroot_rustc,
             sysroot_cargo,
         };
-        let dirs = probe_cache_dirs(
-            &self.project_dir,
-            &self.raw_project_dir,
-            env,
-            CARGO_PROBE_CACHE_BUCKET,
-        );
-        write_checked_cache(&dirs, key, &entry);
+        let dirs = self.cache_dirs_for(env, CARGO_PROBE_CACHE_BUCKET, key.portable);
+        write_checked_cache(&dirs, &key.key, &entry);
     }
 
-    fn proxy_env_cache_key(&self, env: &ChildEnv, sysroot: &Utf8Path) -> Option<String> {
+    fn proxy_env_cache_key(&self, env: &ChildEnv, sysroot: &Utf8Path) -> Option<CargoCacheKey> {
         if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) {
             return None;
         }
         let cargo_id = resolve_native_executable(&self.cargo, env)?;
         let sysroot_stat = stat_fingerprint(sysroot.as_std_path())?;
+        let repo_root = repo_root_of(&self.project_dir);
+        let mut portable = !is_inside_clone(
+            Path::new(&cargo_id.canonical_path),
+            &self.project_dir,
+            &self.raw_project_dir,
+            &repo_root,
+        ) && !is_inside_clone(
+            sysroot.as_std_path(),
+            &self.project_dir,
+            &self.raw_project_dir,
+            &repo_root,
+        );
+
         let mut hasher = Sha256::new();
-        hasher.update(b"vci-cargo-proxy-env-v1\0");
+        hasher.update(b"vci-cargo-proxy-env-v2\0");
         hash_str(&mut hasher, "os", std::env::consts::OS);
         hash_str(&mut hasher, "arch", std::env::consts::ARCH);
-        hash_str(&mut hasher, "project", self.project_dir.as_str());
-        hash_str(
-            &mut hasher,
-            "repo",
-            repo_root_of(&self.project_dir).as_str(),
-        );
         hasher.update(serde_json::to_vec(&cargo_id).ok()?);
         hasher.update(b"\0");
         hash_str(&mut hasher, "sysroot", sysroot.as_str());
@@ -2935,7 +3586,13 @@ impl CargoAdapter {
             hasher.update(serde_json::to_vec(&id).ok()?);
             hasher.update(b"\0");
         }
-        hash_rustup_context(&mut hasher, &self.project_dir, env)?;
+        portable &= hash_rustup_context_portable(
+            &mut hasher,
+            &self.project_dir,
+            &self.raw_project_dir,
+            &repo_root,
+            env,
+        )?;
         hash_env_matching(&mut hasher, env, |k| {
             matches!(
                 k,
@@ -2949,19 +3606,25 @@ impl CargoAdapter {
             ) || k.starts_with("RUSTUP_")
                 || k.starts_with("CARGO_")
         });
-        Some(hex::encode(hasher.finalize()))
+        if portable {
+            hash_str(&mut hasher, "scope", "portable");
+        } else {
+            hash_str(&mut hasher, "scope", "project");
+            hash_str(&mut hasher, "project", self.project_dir.as_str());
+            hash_str(&mut hasher, "raw-project", self.raw_project_dir.as_str());
+            hash_str(&mut hasher, "repo", repo_root.as_str());
+        }
+        Some(CargoCacheKey {
+            key: hex::encode(hasher.finalize()),
+            portable,
+        })
     }
 
     fn proxy_env_cached(&self, env: &ChildEnv, sysroot: &Utf8Path) -> Vec<(String, String)> {
         let key = self.proxy_env_cache_key(env, sysroot);
         if let Some(ref k) = key {
-            let dirs = probe_cache_dirs(
-                &self.project_dir,
-                &self.raw_project_dir,
-                env,
-                CARGO_PROXY_ENV_CACHE_BUCKET,
-            );
-            if let Some(entry) = read_checked_cache::<CargoProxyEnvCacheEntry>(&dirs, k)
+            let dirs = self.cache_dirs_for(env, CARGO_PROXY_ENV_CACHE_BUCKET, k.portable);
+            if let Some(entry) = read_checked_cache::<CargoProxyEnvCacheEntry>(&dirs, &k.key)
                 && entry.sysroot == sysroot.as_str()
                 && stat_fingerprint(Path::new(&entry.sysroot)).as_ref() == Some(&entry.sysroot_stat)
             {
@@ -2974,45 +3637,62 @@ impl CargoAdapter {
         if let Some(ref k) = key
             && let Some(sysroot_stat) = stat_fingerprint(sysroot.as_std_path())
         {
-            let dirs = probe_cache_dirs(
-                &self.project_dir,
-                &self.raw_project_dir,
-                env,
-                CARGO_PROXY_ENV_CACHE_BUCKET,
-            );
-            let entry = CargoProxyEnvCacheEntry {
-                sysroot: sysroot.to_string(),
-                sysroot_stat,
-                proxy_env: out.clone(),
-            };
-            write_checked_cache(&dirs, k, &entry);
+            let repo_root = repo_root_of(&self.project_dir);
+            let leaks_clone = k.portable
+                && out.iter().any(|(_, v)| {
+                    contains_clone_path(v, &self.project_dir, &self.raw_project_dir, &repo_root)
+                });
+            if !leaks_clone {
+                let dirs = self.cache_dirs_for(env, CARGO_PROXY_ENV_CACHE_BUCKET, k.portable);
+                let entry = CargoProxyEnvCacheEntry {
+                    sysroot: sysroot.to_string(),
+                    sysroot_stat,
+                    proxy_env: out.clone(),
+                };
+                write_checked_cache(&dirs, &k.key, &entry);
+            }
         }
         out
     }
 
-    fn workspace_cache_key(&self, env: &ChildEnv) -> Option<String> {
+    fn workspace_cache_key(&self, env: &ChildEnv) -> Option<CargoCacheKey> {
         if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) {
             return None;
         }
         let cargo_id = resolve_native_executable(&self.cargo, env)?;
+        let repo_root = repo_root_of(&self.project_dir);
+
+        let mut portable = is_clean_portable_ws_root(&self.project_dir)
+            && !is_inside_clone(
+                Path::new(&cargo_id.canonical_path),
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+            );
 
         let mut hasher = Sha256::new();
-        hasher.update(b"vci-cargo-workspace-v1\0");
+        hasher.update(b"vci-cargo-workspace-v2\0");
         hash_str(&mut hasher, "os", std::env::consts::OS);
         hash_str(&mut hasher, "arch", std::env::consts::ARCH);
-        hash_str(&mut hasher, "project", self.project_dir.as_str());
-        hash_str(
-            &mut hasher,
-            "repo",
-            repo_root_of(&self.project_dir).as_str(),
-        );
         hasher.update(serde_json::to_vec(&cargo_id).ok()?);
         hasher.update(b"\0");
 
         if is_rustup_proxy(&cargo_id) {
-            hash_rustup_context(&mut hasher, &self.project_dir, env)?;
+            portable &= hash_rustup_context_portable(
+                &mut hasher,
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+                env,
+            )?;
         }
-        hash_cargo_configs(&mut hasher, &self.project_dir, env)?;
+        portable &= hash_cargo_configs_portable(
+            &mut hasher,
+            &self.project_dir,
+            &self.raw_project_dir,
+            &repo_root,
+            env,
+        )?;
         hash_env_matching(&mut hasher, env, cargo_probe_env_relevant);
 
         let root_manifest = self.project_dir.join("Cargo.toml");
@@ -3032,51 +3712,76 @@ impl CargoAdapter {
                 }
             }
         } else {
+            let mut found_ancestor = false;
+            hasher.update(b"ancestor-cargo-tomls:\0");
             for ancestor in self.project_dir.ancestors().skip(1) {
-                hash_optional_file(
-                    &mut hasher,
-                    "ancestor-cargo-toml",
-                    ancestor.join("Cargo.toml").as_std_path(),
-                )
-                .ok()?;
+                let p = ancestor.join("Cargo.toml");
+                if let Some(bytes) = read_optional_for_cache(p.as_std_path(), &mut portable)? {
+                    found_ancestor = true;
+                    portable = false;
+                    hash_opt_bytes(&mut hasher, "ancestor-cargo-toml", Some(&bytes));
+                }
             }
+            if !found_ancestor {
+                hasher.update(b"none\0");
+            }
+            hasher.update(b"end-ancestor-cargo-tomls\0");
         }
 
-        Some(hex::encode(hasher.finalize()))
+        if portable {
+            hash_str(&mut hasher, "scope", "portable");
+        } else {
+            hash_str(&mut hasher, "scope", "project");
+            hash_str(&mut hasher, "project", self.project_dir.as_str());
+            hash_str(&mut hasher, "raw-project", self.raw_project_dir.as_str());
+            hash_str(&mut hasher, "repo", repo_root.as_str());
+        }
+
+        Some(CargoCacheKey {
+            key: hex::encode(hasher.finalize()),
+            portable,
+        })
     }
 
-    fn read_workspace_cache(&self, key: &str, env: &ChildEnv) -> Option<Workspace> {
+    fn read_workspace_cache(&self, key: &CargoCacheKey, env: &ChildEnv) -> Option<Workspace> {
         if !self.project_dir.join("Cargo.lock").is_file() {
             return None;
         }
-        let dirs = probe_cache_dirs(
-            &self.project_dir,
-            &self.raw_project_dir,
-            env,
-            CARGO_WORKSPACE_CACHE_BUCKET,
-        );
-        let entry = read_checked_cache::<CargoWorkspaceCacheEntry>(&dirs, key)?;
-        if entry.root != self.project_dir.as_str() {
-            return None;
-        }
+        let dirs = self.cache_dirs_for(env, CARGO_WORKSPACE_CACHE_BUCKET, key.portable);
+        let entry = read_checked_cache::<CargoWorkspaceCacheEntry>(&dirs, &key.key)?;
+        let meta = if key.portable {
+            if entry.fixed_root.is_some() || !is_clean_portable_ws_root(&self.project_dir) {
+                return None;
+            }
+            rebase_metadata(entry.meta, &entry.target_dir, &self.project_dir)?
+        } else {
+            if entry.fixed_root.as_deref() != Some(self.project_dir.as_str()) {
+                return None;
+            }
+            entry.meta
+        };
         for check in &entry.member_checks {
-            let mdir = Path::new(&check.dir);
-            if sha256_file_hex(&mdir.join("Cargo.toml"))? != check.manifest_sha256 {
+            let mdir = if check.rel_dir.is_empty() {
+                self.project_dir.clone()
+            } else {
+                self.project_dir.join(&check.rel_dir)
+            };
+            if sha256_file_hex(mdir.join("Cargo.toml").as_std_path())? != check.manifest_sha256 {
                 return None;
             }
-            if member_auto_targets_digest(mdir)? != check.auto_targets_digest {
+            if member_auto_targets_digest(mdir.as_std_path())? != check.auto_targets_digest {
                 return None;
             }
         }
-        let target_dir = canonical(Utf8Path::new(&entry.meta.target_directory));
+        let target_dir = canonical(Utf8Path::new(&meta.target_directory));
         Some(Workspace {
-            meta: entry.meta,
-            root: Utf8PathBuf::from(entry.root),
+            meta,
+            root: self.project_dir.clone(),
             target_dir,
         })
     }
 
-    fn write_workspace_cache(&self, key: &str, env: &ChildEnv, ws: &Workspace) {
+    fn write_workspace_cache(&self, key: &CargoCacheKey, env: &ChildEnv, ws: &Workspace) {
         let member_ids: BTreeSet<&str> = ws
             .meta
             .workspace_members
@@ -3092,6 +3797,9 @@ impl CargoAdapter {
             let Some(mdir) = manifest.parent() else {
                 return;
             };
+            let Ok(rel_dir) = mdir.strip_prefix(&self.project_dir) else {
+                return;
+            };
             let Some(manifest_sha256) = sha256_file_hex(manifest.as_std_path()) else {
                 return;
             };
@@ -3099,23 +3807,37 @@ impl CargoAdapter {
                 return;
             };
             member_checks.push(CargoMemberCheck {
-                dir: mdir.to_string(),
+                rel_dir: rel_dir.to_string(),
                 manifest_sha256,
                 auto_targets_digest,
             });
         }
-        let entry = CargoWorkspaceCacheEntry {
-            meta: ws.meta.clone(),
-            root: ws.root.to_string(),
-            member_checks,
+        let entry = if key.portable {
+            let repo_root = repo_root_of(&self.project_dir);
+            let Some((meta, target_dir)) = relativize_metadata(
+                &ws.meta,
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+            ) else {
+                return;
+            };
+            CargoWorkspaceCacheEntry {
+                fixed_root: None,
+                meta,
+                target_dir,
+                member_checks,
+            }
+        } else {
+            CargoWorkspaceCacheEntry {
+                fixed_root: Some(ws.root.to_string()),
+                meta: ws.meta.clone(),
+                target_dir: TargetDirSpec::Abs(ws.meta.target_directory.clone()),
+                member_checks,
+            }
         };
-        let dirs = probe_cache_dirs(
-            &self.project_dir,
-            &self.raw_project_dir,
-            env,
-            CARGO_WORKSPACE_CACHE_BUCKET,
-        );
-        write_checked_cache(&dirs, key, &entry);
+        let dirs = self.cache_dirs_for(env, CARGO_WORKSPACE_CACHE_BUCKET, key.portable);
+        write_checked_cache(&dirs, &key.key, &entry);
     }
 }
 
@@ -3863,5 +4585,521 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         off_vars.push((OsString::from("VCI_CARGO_PROBE_CACHE"), OsString::from("0")));
         let off_env: ChildEnv = Some(off_vars);
         assert!(a3.proxy_env_cache_key(&off_env, &probe.sysroot).is_none());
+    }
+
+    #[test]
+    fn cargo_xdg_cache_dirs_prefers_xdg_and_home_over_git_common_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let repo = base.join("repo");
+        let home = base.join("home");
+        let xdg = base.join("custom-xdg");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+
+        // Without XDG_CACHE_HOME: $HOME/.cache/vci/<bucket> precedes .git/vci/<bucket>.
+        let env_home: ChildEnv = Some(vec![("HOME".into(), home.as_str().into())]);
+        let dirs_home = cargo_xdg_cache_dirs(&repo, &repo, &env_home, CARGO_PROBE_CACHE_BUCKET);
+        assert_eq!(
+            dirs_home.first().unwrap(),
+            &home.join(".cache/vci").join(CARGO_PROBE_CACHE_BUCKET)
+        );
+        assert_eq!(
+            dirs_home.get(1).unwrap(),
+            &repo.join(".git/vci").join(CARGO_PROBE_CACHE_BUCKET)
+        );
+
+        // With explicit XDG_CACHE_HOME: XDG comes first, git-common-dir second,
+        // and $HOME/.cache is omitted per XDG spec.
+        let env_xdg: ChildEnv = Some(vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+        ]);
+        let dirs_xdg = cargo_xdg_cache_dirs(&repo, &repo, &env_xdg, CARGO_PROBE_CACHE_BUCKET);
+        assert_eq!(
+            dirs_xdg.first().unwrap(),
+            &xdg.join("vci").join(CARGO_PROBE_CACHE_BUCKET)
+        );
+        assert_eq!(
+            dirs_xdg.get(1).unwrap(),
+            &repo.join(".git/vci").join(CARGO_PROBE_CACHE_BUCKET)
+        );
+        assert!(
+            !dirs_xdg.contains(&home.join(".cache/vci").join(CARGO_PROBE_CACHE_BUCKET)),
+            "explicit XDG_CACHE_HOME must supersede $HOME/.cache: {dirs_xdg:?}"
+        );
+
+        // XDG_CACHE_HOME inside working tree is rejected and falls back to $HOME/.cache first.
+        let env_inside: ChildEnv = Some(vec![
+            ("HOME".into(), home.as_str().into()),
+            (
+                "XDG_CACHE_HOME".into(),
+                repo.join("inside-xdg").as_str().into(),
+            ),
+        ]);
+        let dirs_inside = cargo_xdg_cache_dirs(&repo, &repo, &env_inside, CARGO_PROBE_CACHE_BUCKET);
+        assert_eq!(
+            dirs_inside.first().unwrap(),
+            &home.join(".cache/vci").join(CARGO_PROBE_CACHE_BUCKET)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_probe_and_workspace_caches_hit_across_fresh_clones_zero_spawns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let clone_a = root.join("clone-a");
+        // Intentionally nested deeper to test ancestor-depth invariance.
+        let clone_b = root.join("deep/nested/clone-b");
+        let xdg = root.join("xdg-cache");
+        let home = root.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let make_clone = |dir: &Utf8Path| {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::create_dir_all(dir.join("a/src")).unwrap();
+            std::fs::create_dir_all(dir.join("d/src")).unwrap();
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"d\"]\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("a/Cargo.toml"),
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("a/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+            std::fs::write(
+                dir.join("d/Cargo.toml"),
+                "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("d/src/lib.rs"), "#[test] fn ok_d() {}\n").unwrap();
+        };
+        make_clone(&clone_a);
+        make_clone(&clone_b);
+        assert!(
+            Command::new("cargo")
+                .args(["generate-lockfile", "--offline"])
+                .current_dir(&clone_a)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::copy(clone_a.join("Cargo.lock"), clone_b.join("Cargo.lock")).unwrap();
+
+        let mut base_vars: Vec<(OsString, OsString)> = vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+            ("CARGO_NET_OFFLINE".into(), "true".into()),
+        ];
+        for k in ["PATH", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"] {
+            if let Some(v) = std::env::var_os(k) {
+                base_vars.push((k.into(), v));
+            }
+        }
+        let env: ChildEnv = Some(base_vars.clone());
+
+        // Cold run on clone_a populates portable XDG probe + workspace + proxy_env caches.
+        let a = CargoAdapter::new(&clone_a);
+        let pk_a = a.probe_cache_key(&env, &a.rustc_for(&env)).unwrap();
+        let wk_a = a.workspace_cache_key(&env).unwrap();
+        assert!(pk_a.portable, "clone_a probe key should be portable");
+        assert!(wk_a.portable, "clone_a workspace key should be portable");
+        let tv_a = a.tool_versions_with_env(&env).unwrap();
+        let files_a = a.list_test_files(&env).unwrap();
+        let probe_a = a.probe(&env).unwrap();
+        let ws_a = a.workspace(&env).unwrap();
+        let pek_a = a.proxy_env_cache_key(&env, &probe_a.sysroot).unwrap();
+        assert!(pek_a.portable, "clone_a proxy_env key should be portable");
+        let pe_a = a.proxy_env_cached(&env, &probe_a.sysroot);
+
+        // Verify portable XDG cache entries exist and contain zero clone_a paths.
+        let probe_cache_file = xdg
+            .join("vci")
+            .join(CARGO_PROBE_CACHE_BUCKET)
+            .join(format!("{}.json", pk_a.key));
+        let ws_cache_file = xdg
+            .join("vci")
+            .join(CARGO_WORKSPACE_CACHE_BUCKET)
+            .join(format!("{}.json", wk_a.key));
+        let pe_cache_file = xdg
+            .join("vci")
+            .join(CARGO_PROXY_ENV_CACHE_BUCKET)
+            .join(format!("{}.json", pek_a.key));
+        for f in [&probe_cache_file, &ws_cache_file, &pe_cache_file] {
+            let json = std::fs::read_to_string(f).unwrap();
+            assert!(
+                !json.contains(clone_a.as_str()),
+                "portable cache {f} must not embed clone path: {json}"
+            );
+        }
+
+        // Fresh clone_b at a different depth must hit all XDG caches without warming cargo.
+        let b = CargoAdapter::new(&clone_b);
+        let pk_b = b.probe_cache_key(&env, &b.rustc_for(&env)).unwrap();
+        let wk_b = b.workspace_cache_key(&env).unwrap();
+        let pek_b = b.proxy_env_cache_key(&env, &probe_a.sysroot).unwrap();
+        assert_eq!(pk_a, pk_b);
+        assert_eq!(wk_a, wk_b);
+        assert_eq!(pek_a, pek_b);
+        let tv_b = b.tool_versions_with_env(&env).unwrap();
+        let files_b = b.list_test_files(&env).unwrap();
+        let ws_b = b.workspace(&env).unwrap();
+        let pe_b = b.proxy_env_cached(&env, &probe_a.sysroot);
+        assert_eq!(tv_a, tv_b);
+        assert_eq!(pe_a, pe_b);
+        assert_eq!(files_a.len(), files_b.len());
+        assert!(
+            files_b.iter().all(|f| f.abs.starts_with(&clone_b)),
+            "rebased test files must point into clone_b: {files_b:?}"
+        );
+        assert_eq!(ws_b.root, clone_b);
+        assert_eq!(ws_b.target_dir, clone_b.join("target"));
+        let pkg_d = ws_b.meta.packages.iter().find(|p| p.name == "d").unwrap();
+        assert_eq!(pkg_d.manifest_path, clone_b.join("d/Cargo.toml").as_str());
+        assert_eq!(
+            pkg_d.dependencies[0].path.as_deref(),
+            Some(clone_b.join("a").as_str())
+        );
+        assert!(
+            b.warmed.get().is_none(),
+            "fresh clone XDG hit should not warm cargo"
+        );
+
+        // Poisoned native binaries (any spawn fails): proves strictly ZERO cargo/rustc spawns on clone_b.
+        let poison_dir = root.join("poison-bin");
+        let poison_xdg = root.join("poison-xdg");
+        std::fs::create_dir_all(&poison_dir).unwrap();
+        std::fs::create_dir_all(&poison_xdg).unwrap();
+        let self_exe = std::env::current_exe().unwrap();
+        let poison_cargo = poison_dir.join("cargo");
+        let poison_rustc = poison_dir.join("rustc");
+        std::fs::copy(&self_exe, &poison_cargo).unwrap();
+        std::fs::copy(&self_exe, &poison_rustc).unwrap();
+        let poison_env: ChildEnv = Some(vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), poison_xdg.as_str().into()),
+            ("RUSTC".into(), poison_rustc.as_str().into()),
+            (
+                "CARGO_HOME".into(),
+                root.join("no-cargo-home").as_str().into(),
+            ),
+        ]);
+        let pa = CargoAdapter {
+            raw_project_dir: clone_a.clone(),
+            project_dir: clone_a.clone(),
+            cargo: poison_cargo.clone().into_os_string(),
+            probe: OnceLock::new(),
+            workspace: OnceLock::new(),
+            warmed: OnceLock::new(),
+        };
+        let pb = CargoAdapter {
+            raw_project_dir: clone_b.clone(),
+            project_dir: clone_b.clone(),
+            cargo: poison_cargo.into_os_string(),
+            probe: OnceLock::new(),
+            workspace: OnceLock::new(),
+            warmed: OnceLock::new(),
+        };
+        let ppk_a = pa
+            .probe_cache_key(&poison_env, &pa.rustc_for(&poison_env))
+            .unwrap();
+        let pwk_a = pa.workspace_cache_key(&poison_env).unwrap();
+        assert!(ppk_a.portable && pwk_a.portable);
+        pa.write_probe_cache(&ppk_a, &poison_env, &probe_a);
+        pa.write_workspace_cache(&pwk_a, &poison_env, &ws_a);
+        // Any spawn of poison_cargo/poison_rustc would fail immediately with AdapterError.
+        assert_eq!(pb.tool_versions_with_env(&poison_env).unwrap(), tv_a);
+        assert_eq!(
+            pb.list_test_files(&poison_env).unwrap().len(),
+            files_a.len()
+        );
+        assert!(pb.warmed.get().is_none());
+
+        // Without XDG_CACHE_HOME, $HOME/.cache/vci/ is preferred over .git/vci/ so fresh clones hit.
+        let env_no_xdg: ChildEnv = Some(
+            base_vars
+                .into_iter()
+                .filter(|(k, _)| k != "XDG_CACHE_HOME")
+                .collect(),
+        );
+        let a_home = CargoAdapter::new(&clone_a);
+        let _ = a_home.tool_versions_with_env(&env_no_xdg).unwrap();
+        let _ = a_home.list_test_files(&env_no_xdg).unwrap();
+        let b_home = CargoAdapter::new(&clone_b);
+        assert_eq!(b_home.tool_versions_with_env(&env_no_xdg).unwrap(), tv_a);
+        assert_eq!(
+            b_home.list_test_files(&env_no_xdg).unwrap().len(),
+            files_a.len()
+        );
+        assert!(
+            b_home.warmed.get().is_none(),
+            "unset XDG_CACHE_HOME must share $HOME/.cache across clones without spawning cargo"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_probe_cache_fails_closed_on_rustup_overrides_and_malformed_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let clone_a = root.join("parent-a/clone-a");
+        let clone_b = root.join("clone-b");
+        let rustup_home = root.join("rustup-home");
+        let bin_dir = root.join("rustup-bin");
+        std::fs::create_dir_all(clone_a.join(".git")).unwrap();
+        std::fs::create_dir_all(clone_b.join(".git")).unwrap();
+        std::fs::create_dir_all(rustup_home.join("toolchains/stable/bin")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Create a native rustup proxy binary (canonical file stem == "rustup") with symlinks.
+        let self_exe = std::env::current_exe().unwrap();
+        let rustup_bin = bin_dir.join("rustup");
+        std::fs::copy(&self_exe, &rustup_bin).unwrap();
+        std::os::unix::fs::symlink(&rustup_bin, bin_dir.join("cargo")).unwrap();
+        std::os::unix::fs::symlink(&rustup_bin, bin_dir.join("rustc")).unwrap();
+        std::fs::copy(&self_exe, rustup_home.join("toolchains/stable/bin/cargo")).unwrap();
+        std::fs::copy(&self_exe, rustup_home.join("toolchains/stable/bin/rustc")).unwrap();
+
+        let make_adapter = |dir: &Utf8Path| CargoAdapter {
+            raw_project_dir: dir.to_owned(),
+            project_dir: dir.to_owned(),
+            cargo: bin_dir.join("cargo").into_os_string(),
+            probe: OnceLock::new(),
+            workspace: OnceLock::new(),
+            warmed: OnceLock::new(),
+        };
+        let a = make_adapter(&clone_a);
+        let b = make_adapter(&clone_b);
+        let rustc = bin_dir.join("rustc").into_os_string();
+        let env: ChildEnv = Some(vec![
+            ("RUSTUP_HOME".into(), rustup_home.as_str().into()),
+            ("CARGO_HOME".into(), root.join("cargo-home").as_str().into()),
+            ("HOME".into(), root.join("home").as_str().into()),
+        ]);
+
+        // 1. Absent settings.toml -> both clones share the exact same portable key.
+        let ka_absent = a.probe_cache_key(&env, &rustc).unwrap();
+        let kb_absent = b.probe_cache_key(&env, &rustc).unwrap();
+        assert!(ka_absent.portable && kb_absent.portable);
+        assert_eq!(ka_absent, kb_absent);
+
+        // 2. Unrelated [overrides] entry -> both clones still share the exact same portable key.
+        let settings = rustup_home.join("settings.toml");
+        std::fs::write(
+            &settings,
+            "version = \"12\"\ndefault_toolchain = \"stable\"\n\n[overrides]\n\"/some/other/dir\" = \"nightly\"\n",
+        )
+        .unwrap();
+        let ka_unrel = a.probe_cache_key(&env, &rustc).unwrap();
+        let kb_unrel = b.probe_cache_key(&env, &rustc).unwrap();
+        assert!(ka_unrel.portable && kb_unrel.portable);
+        assert_eq!(ka_unrel, kb_unrel);
+
+        // 3. Matching [overrides] on clone_a's ancestor -> clone_a fails closed (non-portable),
+        //    clone_b stays portable, and their keys differ.
+        std::fs::write(
+            &settings,
+            format!(
+                "version = \"12\"\ndefault_toolchain = \"stable\"\n\n[overrides]\n\"{}\" = \"nightly\"\n",
+                root.join("parent-a")
+            ),
+        )
+        .unwrap();
+        let ka_ov = a.probe_cache_key(&env, &rustc).unwrap();
+        let kb_ov = b.probe_cache_key(&env, &rustc).unwrap();
+        assert!(
+            !ka_ov.portable,
+            "matching ancestor override must fail closed"
+        );
+        assert!(kb_ov.portable, "non-matching clone stays portable");
+        assert_ne!(ka_ov.key, kb_ov.key);
+        // Unrelated override change does not churn clone_b's portable key!
+        assert_eq!(kb_ov, kb_unrel);
+
+        // 4. Exact matching [overrides] on clone_a -> clone_a fails closed.
+        std::fs::write(
+            &settings,
+            format!(
+                "version = \"12\"\ndefault_toolchain = \"stable\"\n\n[overrides]\n\"{clone_a}\" = \"nightly\"\n"
+            ),
+        )
+        .unwrap();
+        let ka_exact = a.probe_cache_key(&env, &rustc).unwrap();
+        assert!(!ka_exact.portable);
+        assert_ne!(ka_exact.key, kb_ov.key);
+
+        // 5. Malformed TOML in settings.toml -> BOTH clones fail closed with distinct keys.
+        std::fs::write(&settings, "default_toolchain = [unclosed").unwrap();
+        let ka_bad = a.probe_cache_key(&env, &rustc).unwrap();
+        let kb_bad = b.probe_cache_key(&env, &rustc).unwrap();
+        assert!(!ka_bad.portable && !kb_bad.portable);
+        assert_ne!(ka_bad.key, kb_bad.key);
+
+        // 6. Non-table [overrides], non-string override value, and relative override path -> fail closed.
+        for bad_settings in [
+            "overrides = \"not-a-table\"\n",
+            "[overrides]\n\"/tmp/x\" = 123\n",
+            "[overrides]\n\"relative/dir\" = \"nightly\"\n",
+        ] {
+            std::fs::write(&settings, bad_settings).unwrap();
+            let ka_m = a.probe_cache_key(&env, &rustc).unwrap();
+            let kb_m = b.probe_cache_key(&env, &rustc).unwrap();
+            assert!(!ka_m.portable && !kb_m.portable, "{bad_settings}");
+            assert_ne!(ka_m.key, kb_m.key, "{bad_settings}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_probe_cache_invalidates_on_toolchain_config_rustflags_and_rustc_stat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let repo = root.join("repo");
+        let rustup_home = root.join("rustup-home");
+        let bin_dir = root.join("rustup-bin");
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(rustup_home.join("toolchains/stable/bin")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+
+        let self_exe = std::env::current_exe().unwrap();
+        let rustup_bin = bin_dir.join("rustup");
+        std::fs::copy(&self_exe, &rustup_bin).unwrap();
+        std::os::unix::fs::symlink(&rustup_bin, bin_dir.join("cargo")).unwrap();
+        std::os::unix::fs::symlink(&rustup_bin, bin_dir.join("rustc")).unwrap();
+        let tc_cargo = rustup_home.join("toolchains/stable/bin/cargo");
+        let tc_rustc = rustup_home.join("toolchains/stable/bin/rustc");
+        std::fs::copy(&self_exe, &tc_cargo).unwrap();
+        std::fs::copy(&self_exe, &tc_rustc).unwrap();
+
+        let a = CargoAdapter {
+            raw_project_dir: repo.clone(),
+            project_dir: repo.clone(),
+            cargo: bin_dir.join("cargo").into_os_string(),
+            probe: OnceLock::new(),
+            workspace: OnceLock::new(),
+            warmed: OnceLock::new(),
+        };
+        let rustc = bin_dir.join("rustc").into_os_string();
+        let base_vars: Vec<(OsString, OsString)> = vec![
+            ("RUSTUP_HOME".into(), rustup_home.as_str().into()),
+            ("CARGO_HOME".into(), root.join("cargo-home").as_str().into()),
+            ("HOME".into(), root.join("home").as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+        ];
+        let env: ChildEnv = Some(base_vars.clone());
+
+        let k0 = a.probe_cache_key(&env, &rustc).unwrap();
+        assert!(k0.portable);
+
+        // 1. rust-toolchain.toml change invalidates key.
+        std::fs::write(
+            repo.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.95.0\"\n",
+        )
+        .unwrap();
+        let k_tc1 = a.probe_cache_key(&env, &rustc).unwrap();
+        assert!(k_tc1.portable);
+        assert_ne!(k0.key, k_tc1.key);
+        std::fs::write(
+            repo.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.96.0\"\n",
+        )
+        .unwrap();
+        let k_tc2 = a.probe_cache_key(&env, &rustc).unwrap();
+        assert_ne!(k_tc1.key, k_tc2.key);
+
+        // 2. .cargo/config.toml change invalidates key, and inside vs outside repo differ.
+        std::fs::create_dir_all(repo.join(".cargo")).unwrap();
+        let cfg_bytes = "[build]\nrustflags = [\"-Dwarnings\"]\n";
+        std::fs::write(repo.join(".cargo/config.toml"), cfg_bytes).unwrap();
+        let k_cfg_in = a.probe_cache_key(&env, &rustc).unwrap();
+        assert!(k_cfg_in.portable);
+        assert_ne!(k_tc2.key, k_cfg_in.key);
+
+        // Move the exact same config outside the repo -> key must differ (config_problems differs!).
+        std::fs::remove_file(repo.join(".cargo/config.toml")).unwrap();
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::write(root.join(".cargo/config.toml"), cfg_bytes).unwrap();
+        let k_cfg_out = a.probe_cache_key(&env, &rustc).unwrap();
+        assert_ne!(k_cfg_in.key, k_cfg_out.key);
+        std::fs::remove_file(root.join(".cargo/config.toml")).unwrap();
+
+        // Config with `include = [...]` fails closed to non-portable.
+        std::fs::write(
+            repo.join(".cargo/config.toml"),
+            "include = [\"extra.toml\"]\n",
+        )
+        .unwrap();
+        let k_inc = a.probe_cache_key(&env, &rustc).unwrap();
+        assert!(!k_inc.portable, "config with include must fail closed");
+        std::fs::remove_file(repo.join(".cargo/config.toml")).unwrap();
+
+        // Symlinked .cargo/config.toml fails closed to non-portable.
+        std::fs::write(root.join("shared-cfg.toml"), cfg_bytes).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("shared-cfg.toml"),
+            repo.join(".cargo/config.toml"),
+        )
+        .unwrap();
+        let k_sym = a.probe_cache_key(&env, &rustc).unwrap();
+        assert!(!k_sym.portable, "symlinked config must fail closed");
+        std::fs::remove_file(repo.join(".cargo/config.toml")).unwrap();
+
+        // 3. RUSTFLAGS env change invalidates key.
+        let mut rf_vars = base_vars.clone();
+        rf_vars.push(("RUSTFLAGS".into(), "--cfg extra_flag".into()));
+        let rf_env: ChildEnv = Some(rf_vars);
+        let k_rf = a.probe_cache_key(&rf_env, &rustc).unwrap();
+        assert_ne!(k_tc2.key, k_rf.key);
+
+        // 4. rustc binary stat change invalidates BOTH probe_cache_key AND read_probe_cache.
+        let probe = Probe {
+            versions: ToolVersions {
+                runner: "1.95.0 abc LLVM 20".into(),
+                cargo: "1.95.0 def".into(),
+                rust_host: "x86_64-unknown-linux-gnu".into(),
+                rust_cfg: vec!["unix".into()],
+                ..Default::default()
+            },
+            sysroot: rustup_home.join("toolchains/stable"),
+            rustflags: vec![],
+        };
+        a.write_probe_cache(&k_tc2, &env, &probe);
+        assert!(a.read_probe_cache(&k_tc2, &env).is_some());
+
+        // Response-file rustflags (@args) must never be written to a portable entry.
+        let rsp_probe = Probe {
+            rustflags: vec!["@flags.rsp".into()],
+            ..probe.clone()
+        };
+        let rsp_key = CargoCacheKey {
+            key: "rsp-test-key".into(),
+            portable: true,
+        };
+        a.write_probe_cache(&rsp_key, &env, &rsp_probe);
+        assert!(a.read_probe_cache(&rsp_key, &env).is_none());
+
+        // Mutate rustc binary (append bytes -> size & stat fingerprint change while staying valid ELF/Mach-O).
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&tc_rustc)
+                .unwrap();
+            f.write_all(b"v2-stat-bump").unwrap();
+        }
+        let k_after_rustc = a.probe_cache_key(&env, &rustc).unwrap();
+        assert_ne!(k_tc2.key, k_after_rustc.key);
+        assert!(
+            a.read_probe_cache(&k_tc2, &env).is_none(),
+            "read_probe_cache must reject stale entry after rustc binary stat change"
+        );
     }
 }
