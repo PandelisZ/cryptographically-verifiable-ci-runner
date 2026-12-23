@@ -823,6 +823,22 @@ struct BuildRun {
     env: Vec<(String, String)>,
 }
 
+/// Locate the captured stdout file of a build script next to its `OUT_DIR`:
+/// `<parent>/output` in classic Cargo target layouts, or `<parent>/run/stdout`
+/// in Cargo 1.100+ build-dir layouts.
+fn build_script_output(out_dir: &Utf8Path) -> Option<Utf8PathBuf> {
+    let parent = out_dir.parent()?;
+    let classic = parent.join("output");
+    if classic.is_file() {
+        return Some(classic);
+    }
+    let new_layout = parent.join("run/stdout");
+    if new_layout.is_file() {
+        return Some(new_layout);
+    }
+    Some(classic)
+}
+
 /// Split cargo's stdout into JSON messages and everything else (the test
 /// harness's output).
 fn split_messages(stdout: &str) -> (Vec<Artifact>, Vec<BuildRun>, String) {
@@ -2006,11 +2022,7 @@ impl CargoAdapter {
         }
         // Build scripts: declared inputs, and native libraries.
         for r in runs {
-            let output = r
-                .out_dir
-                .parent()
-                .map(|d| d.join("output"))
-                .unwrap_or_default();
+            let output = build_script_output(&r.out_dir).unwrap_or_default();
             let decl = match std::fs::read_to_string(&output) {
                 Ok(t) => depinfo::parse_build_output(&t),
                 Err(e) => {
@@ -3445,6 +3457,29 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert_eq!(runs[0].out_dir, Utf8PathBuf::from("/t/build/c-2/out"));
         assert!(text.contains("{\"not\":\"a message\"}"));
         assert!(text.contains("test result: ok."));
+    }
+
+    #[test]
+    fn build_script_output_supports_classic_and_new_cargo_layouts() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(t.path()).unwrap();
+
+        let classic_out = root.join("classic/out");
+        std::fs::create_dir_all(&classic_out).unwrap();
+        std::fs::write(root.join("classic/output"), "cargo::rerun-if-changed=a").unwrap();
+        assert_eq!(
+            build_script_output(&classic_out),
+            Some(root.join("classic/output"))
+        );
+
+        let new_out = root.join("new/out");
+        std::fs::create_dir_all(&new_out).unwrap();
+        std::fs::create_dir_all(root.join("new/run")).unwrap();
+        std::fs::write(root.join("new/run/stdout"), "cargo::rerun-if-changed=b").unwrap();
+        assert_eq!(
+            build_script_output(&new_out),
+            Some(root.join("new/run/stdout"))
+        );
     }
 
     #[test]

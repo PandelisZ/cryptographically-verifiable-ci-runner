@@ -744,7 +744,7 @@ pub(crate) fn build_receipt(
 
     let mut out_dirs: BTreeMap<Utf8PathBuf, String> = BTreeMap::new();
     for r in &runs {
-        let output = r.out_dir.parent()?.join("output");
+        let output = super::build_script_output(&r.out_dir)?;
         if !output.starts_with(&ctx.target_dir) {
             return None;
         }
@@ -1518,18 +1518,30 @@ fn checks_c() {
         let env2 = test_env(&[("APP_MODE", "other")]);
         assert!(is_c_dirty(&env2));
 
-        // 5) Tampering with a compiled artifact in target/vci.
-        let deps = ws.join("target/vci/debug/deps");
-        let bin = std::fs::read_dir(&deps)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .find(|p| {
-                p.file_name()
+        // 5) Tampering with a compiled artifact in target/vci
+        // (supports both classic `debug/deps/` and Cargo 1.100+ `debug/build/<pkg>/<hash>/out/`).
+        fn find_c_bin(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+            for ent in std::fs::read_dir(dir).ok()?.filter_map(Result::ok) {
+                let p = ent.path();
+                if p.is_dir() {
+                    if let Some(found) = find_c_bin(&p) {
+                        return Some(found);
+                    }
+                } else if p
+                    .parent()
+                    .and_then(|d| d.file_name())
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("c-") && !n.contains('.'))
-            })
-            .expect("c test binary");
+                    .is_some_and(|n| n == "deps" || n == "out")
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("c-") && !n.contains('.'))
+                {
+                    return Some(p);
+                }
+            }
+            None
+        }
+        let bin = find_c_bin(ws.join("target/vci/debug").as_std_path()).expect("c test binary");
         std::fs::write(&bin, b"corrupted").unwrap();
         assert!(is_c_dirty(&env));
         // Clean rebuild restores passing run.
