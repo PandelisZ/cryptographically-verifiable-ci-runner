@@ -462,6 +462,16 @@ fn snapshot_lock() -> std::sync::MutexGuard<'static, BTreeMap<Utf8PathBuf, Snaps
     KEY_SNAPSHOTS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+#[doc(hidden)]
+pub fn clear_snapshot_cache_for_test(root: &Utf8Path) {
+    snapshot_lock().remove(root);
+}
+
+#[doc(hidden)]
+pub fn snapshot_cache_len_for_test(root: &Utf8Path) -> usize {
+    snapshot_lock().get(root).map_or(0, Vec::len)
+}
+
 fn promised_read_lock() -> std::sync::MutexGuard<'static, BTreeSet<Utf8PathBuf>> {
     READ_PROMISED_BLOBS
         .lock()
@@ -506,17 +516,7 @@ fn cached_snapshot(root: &Utf8Path, commit: &str) -> Option<KeySnapshot> {
         .map(|(_, snap)| snap.as_ref().clone())
 }
 
-fn snapshot_blob(root: &Utf8Path, target: &Target, key: &str) -> Option<String> {
-    let needs_load = snapshot_lock().get(root).is_none_or(|list| list.is_empty());
-    if needs_load && let Ok(repo) = crate::Repo::discover(root) {
-        let store = AttestStore::new(&repo);
-        if let Ok(ns) = store.namespace()
-            && let Ok(Some(local)) = store.read_ref(&format!("refs/{ns}/local/main"))
-            && let Ok(snap) = store.snapshot_keys(&local)
-        {
-            remember_snapshot(root, &local, &snap);
-        }
-    }
+fn cached_snapshot_blob(root: &Utf8Path, target: &Target, key: &str) -> Option<String> {
     let guard = snapshot_lock();
     let (_, snap) = guard.get(root)?.first()?;
     let k = Key {
@@ -525,6 +525,43 @@ fn snapshot_blob(root: &Utf8Path, target: &Target, key: &str) -> Option<String> 
         key: key.to_owned(),
     };
     snap.value_blobs.get(&k).cloned()
+}
+
+fn local_meta_commit_fast(store: &AttestStore<'_>) -> Option<String> {
+    let ns = store.namespace().ok()?;
+    let local_ref = format!("refs/{ns}/local/main");
+    if let Ok(store_dir) = store.store_dir()
+        && let Ok(text) = std::fs::read_to_string(store_dir.join(&local_ref))
+    {
+        let trimmed = text.trim();
+        if is_oid(trimmed) {
+            return Some(trimmed.to_owned());
+        }
+    }
+    store.read_ref(&local_ref).ok().flatten()
+}
+
+fn snapshot_blob(root: &Utf8Path, target: &Target, key: &str) -> Option<String> {
+    if let Some(oid) = cached_snapshot_blob(root, target, key) {
+        return Some(oid);
+    }
+    let needs_load = snapshot_lock().get(root).is_none_or(|list| list.is_empty());
+    if needs_load && let Ok(repo) = crate::Repo::discover(root) {
+        let store = AttestStore::new(&repo);
+        if let Some(local) = local_meta_commit_fast(&store) {
+            if let Ok(path) = git_meta_lib::tree_paths::tree_path(target, key)
+                && let Some(mut reader) = crate::gix_read::BlobReader::open(root)
+                && let Some(root_tree) = reader.commit_tree_id(&local)
+                && let Some(found) = reader.lookup_blob_in_tree(root_tree, &path)
+            {
+                return found;
+            }
+            if let Ok(snap) = store.snapshot_keys(&local) {
+                remember_snapshot(root, &local, &snap);
+            }
+        }
+    }
+    cached_snapshot_blob(root, target, key)
 }
 
 /// The notes this process printed about a linked worktree's store left by
@@ -569,6 +606,54 @@ pub struct AttestStore<'a> {
     repo: &'a Repo,
 }
 
+/// Which auxiliary git-meta tables held rows when a write batch's `BEGIN
+/// IMMEDIATE` transaction opened. Batched vci writes never insert into these
+/// tables, so empty ones skip their per-key cleanup `DELETE`s.
+#[derive(Clone, Copy)]
+struct BatchTables {
+    has_list_values: bool,
+    has_set_values: bool,
+    has_list_tombstones: bool,
+    has_set_tombstones: bool,
+}
+
+impl Default for BatchTables {
+    fn default() -> Self {
+        Self {
+            has_list_values: true,
+            has_set_values: true,
+            has_list_tombstones: true,
+            has_set_tombstones: true,
+        }
+    }
+}
+
+impl BatchTables {
+    fn inspect(db: &rusqlite::Connection) -> Self {
+        let exists = |sql: &str| {
+            db.query_row(sql, [], |r| r.get::<_, bool>(0))
+                .unwrap_or(true)
+        };
+        Self {
+            has_list_values: exists("SELECT EXISTS (SELECT 1 FROM list_values)"),
+            has_set_values: exists("SELECT EXISTS (SELECT 1 FROM set_values)"),
+            has_list_tombstones: exists(
+                "SELECT EXISTS (SELECT 1 FROM tombstones WHERE tombstone_type = 'list_entry')",
+            ),
+            has_set_tombstones: exists(
+                "SELECT EXISTS (SELECT 1 FROM tombstones WHERE tombstone_type = 'set_member')",
+            ),
+        }
+    }
+}
+
+struct BatchStamp {
+    target: Target,
+    key: String,
+    log_rowid: Option<i64>,
+    log_ts: Option<i64>,
+}
+
 /// The session and store connection a batch of writes on this thread
 /// shares ([`AttestStore::batch`], 2.7.15), for the repository whose root
 /// is the first field.
@@ -585,9 +670,11 @@ struct BatchConns {
     depth: usize,
     /// Whether the transaction is open on `db`.
     open: bool,
+    /// Auxiliary table presence observed once the transaction began.
+    tables: BatchTables,
     /// The keys written, stamped once the transaction has committed (see
     /// [`AttestStore::stamp_written`]).
-    stamps: Vec<(Target, String)>,
+    stamps: Vec<BatchStamp>,
     /// Why the batch cannot commit: SQLite rolled its transaction back.
     broken: Option<String>,
 }
@@ -648,16 +735,21 @@ impl BatchGuard {
         if !open {
             return Ok(Vec::new());
         }
+        let _s = vci_core::span!(
+            info,
+            "vci.git_meta",
+            op = "batch_finish",
+            stamps = stamps.len()
+        );
         if let Err(e) = db.execute_batch("COMMIT") {
             let _ = db.execute_batch("ROLLBACK");
             return Err(write_err(e));
         }
-        let written: Vec<(&Target, &str)> = stamps.iter().map(|(t, k)| (t, k.as_str())).collect();
-        let warnings = match AttestStore::stamp_on(&path, &mut db, &written) {
+        let warnings = match AttestStore::stamp_batch(&path, &mut db, &stamps) {
             Ok(()) => Vec::new(),
             Err(e) => vec![format!(
                 "stamping the {} write(s) of the batch after its commit: {e}; they are stored, but a push that ran during the batch may have left them out",
-                written.len()
+                stamps.len()
             )],
         };
         // Empty the write-ahead log (best effort, waiting briefly for
@@ -727,15 +819,17 @@ fn current_is(
     })
 }
 
-/// git-meta's `set` of the string `text` under `key` on `target`.
+/// git-meta's `set` of the string `text` under `key` on `target`, returning
+/// the inserted `metadata_log` rowid.
 fn set_string_sql(
     db: &rusqlite::Connection,
+    tables: BatchTables,
     target: &Target,
     key: &str,
     text: &str,
     email: &str,
     timestamp: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<i64> {
     let ty = target.target_type().as_str();
     let value = target.value().unwrap_or("");
     let json = serde_json::to_string(text)
@@ -747,39 +841,50 @@ fn set_string_sql(
          SET value = excluded.value, value_type = 'string', last_timestamp = excluded.last_timestamp, is_git_ref = excluded.is_git_ref, is_promised = 0, source_ref = NULL",
     )?
     .execute(rusqlite::params![ty, value, key, json, timestamp, 0i64])?;
-    let id: i64 = db
-        .prepare_cached(
-            "SELECT rowid FROM metadata WHERE target_type = ?1 AND target_value = ?2 AND key = ?3",
+    if tables.has_list_values || tables.has_set_values {
+        let id: i64 = db
+            .prepare_cached(
+                "SELECT rowid FROM metadata WHERE target_type = ?1 AND target_value = ?2 AND key = ?3",
+            )?
+            .query_row(rusqlite::params![ty, value, key], |r| r.get(0))?;
+        if tables.has_list_values {
+            db.prepare_cached("DELETE FROM list_values WHERE metadata_id = ?1")?
+                .execute([id])?;
+        }
+        if tables.has_set_values {
+            db.prepare_cached("DELETE FROM set_values WHERE metadata_id = ?1")?
+                .execute([id])?;
+        }
+    }
+    if tables.has_set_tombstones {
+        db.prepare_cached(
+            "DELETE FROM tombstones WHERE tombstone_type = 'set_member' AND target_type = ?1 AND target_value = ?2 AND key = ?3",
         )?
-        .query_row(rusqlite::params![ty, value, key], |r| r.get(0))?;
-    db.prepare_cached("DELETE FROM list_values WHERE metadata_id = ?1")?
-        .execute([id])?;
-    db.prepare_cached("DELETE FROM set_values WHERE metadata_id = ?1")?
-        .execute([id])?;
-    db.prepare_cached(
-        "DELETE FROM tombstones WHERE tombstone_type = 'set_member' AND target_type = ?1 AND target_value = ?2 AND key = ?3",
-    )?
-    .execute(rusqlite::params![ty, value, key])?;
+        .execute(rusqlite::params![ty, value, key])?;
+    }
     db.prepare_cached(
         "INSERT INTO metadata_log (target_type, target_value, key, value, value_type, operation, email, timestamp)
          VALUES (?1, ?2, ?3, ?4, ?5, 'set', ?6, ?7)",
     )?
     .execute(rusqlite::params![ty, value, key, json, "string", email, timestamp])?;
+    let log_rowid = db.last_insert_rowid();
     db.prepare_cached(
         "DELETE FROM tombstones WHERE tombstone_type = 'metadata' AND target_type = ?1 AND target_value = ?2 AND key = ?3",
     )?
     .execute(rusqlite::params![ty, value, key])?;
-    Ok(())
+    Ok(log_rowid)
 }
 
-/// git-meta's `remove` of `key` on `target`: whether it existed.
+/// git-meta's `remove` of `key` on `target`: `Some(metadata_log_rowid)` when
+/// the row existed and was removed.
 fn remove_key_sql(
     db: &rusqlite::Connection,
+    tables: BatchTables,
     target: &Target,
     key: &str,
     email: &str,
     timestamp: i64,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<i64>> {
     use rusqlite::OptionalExtension as _;
     let ty = target.target_type().as_str();
     let value = target.value().unwrap_or("");
@@ -790,18 +895,22 @@ fn remove_key_sql(
         .query_row(rusqlite::params![ty, value, key], |r| r.get(0))
         .optional()?;
     let Some(id) = id else {
-        return Ok(false);
+        return Ok(None);
     };
-    db.prepare_cached("DELETE FROM list_values WHERE metadata_id = ?1")?
-        .execute([id])?;
-    db.prepare_cached("DELETE FROM set_values WHERE metadata_id = ?1")?
-        .execute([id])?;
+    if tables.has_list_values {
+        db.prepare_cached("DELETE FROM list_values WHERE metadata_id = ?1")?
+            .execute([id])?;
+    }
+    if tables.has_set_values {
+        db.prepare_cached("DELETE FROM set_values WHERE metadata_id = ?1")?
+            .execute([id])?;
+    }
     if db
         .prepare_cached("DELETE FROM metadata WHERE rowid = ?1")?
         .execute([id])?
         == 0
     {
-        return Ok(false);
+        return Ok(None);
     }
     db.prepare_cached(
         "INSERT INTO tombstones (tombstone_type, target_type, target_value, key, entry_id, value, timestamp, email)
@@ -810,17 +919,19 @@ fn remove_key_sql(
          SET timestamp = excluded.timestamp, email = excluded.email",
     )?
     .execute(rusqlite::params![ty, value, key, timestamp, email])?;
-    db.prepare_cached(
-        "DELETE FROM tombstones
-         WHERE tombstone_type = 'list_entry' AND target_type = ?1 AND target_value = ?2 AND key = ?3",
-    )?
-    .execute(rusqlite::params![ty, value, key])?;
+    if tables.has_list_tombstones {
+        db.prepare_cached(
+            "DELETE FROM tombstones
+             WHERE tombstone_type = 'list_entry' AND target_type = ?1 AND target_value = ?2 AND key = ?3",
+        )?
+        .execute(rusqlite::params![ty, value, key])?;
+    }
     db.prepare_cached(
         "INSERT INTO metadata_log (target_type, target_value, key, value, value_type, operation, email, timestamp)
          VALUES (?1, ?2, ?3, '', '', 'rm', ?4, ?5)",
     )?
     .execute(rusqlite::params![ty, value, key, email, timestamp])?;
-    Ok(true)
+    Ok(Some(db.last_insert_rowid()))
 }
 
 /// Move the time of `key`'s last write on `target` to `timestamp` without
@@ -846,29 +957,33 @@ fn touch_sql(
     Ok(n > 0)
 }
 
-/// [`set_string_sql`] of a key git-meta accepts (its `validate_key`).
+/// [`set_string_sql`] of a key git-meta accepts (its `validate_key`),
+/// returning the inserted `metadata_log` rowid.
 fn set_string(
     db: &rusqlite::Connection,
+    tables: BatchTables,
     target: &Target,
     key: &str,
     text: &str,
     email: &str,
     timestamp: i64,
-) -> Result<(), GitError> {
+) -> Result<i64, GitError> {
     git_meta_lib::types::validate_key(key).map_err(meta_err)?;
-    set_string_sql(db, target, key, text, email, timestamp).map_err(write_err)
+    set_string_sql(db, tables, target, key, text, email, timestamp).map_err(write_err)
 }
 
-/// [`remove_key_sql`] of a key git-meta accepts (its `validate_key`).
+/// [`remove_key_sql`] of a key git-meta accepts (its `validate_key`),
+/// returning the inserted `metadata_log` rowid when the row existed.
 fn remove_key(
     db: &rusqlite::Connection,
+    tables: BatchTables,
     target: &Target,
     key: &str,
     email: &str,
     timestamp: i64,
-) -> Result<bool, GitError> {
+) -> Result<Option<i64>, GitError> {
     git_meta_lib::types::validate_key(key).map_err(meta_err)?;
-    remove_key_sql(db, target, key, email, timestamp).map_err(write_err)
+    remove_key_sql(db, tables, target, key, email, timestamp).map_err(write_err)
 }
 
 /// [`AttestStore::put_keyed`] inside a batch: the same inputs' keys found
@@ -878,11 +993,12 @@ fn remove_key(
 #[allow(clippy::too_many_arguments)]
 fn batch_put(
     db: &rusqlite::Connection,
+    tables: BatchTables,
     session: &Session,
     (target, test_key, signer, storage_key): (&Target, &str, &str, &str),
     hint: Option<&KeyHint>,
     text: &str,
-    written: &mut Vec<(Target, String)>,
+    written: &mut Vec<BatchStamp>,
 ) -> Result<String, GitError> {
     let prefix = format!("{KEY_PREFIX}:{test_key}:");
     let mut same_inputs: Vec<String> = db
@@ -920,13 +1036,23 @@ fn batch_put(
     };
     let now = now_ms();
     for other in same_inputs.iter().filter(|k| **k != key) {
-        if remove_key(db, target, other, session.email(), now)? {
-            written.push((target.clone(), other.clone()));
+        if let Some(rowid) = remove_key(db, tables, target, other, session.email(), now)? {
+            written.push(BatchStamp {
+                target: target.clone(),
+                key: other.clone(),
+                log_rowid: Some(rowid),
+                log_ts: Some(now),
+            });
         }
     }
     if !current_is(db, session, target, &key, text)? {
-        set_string(db, target, &key, text, session.email(), now)?;
-        written.push((target.clone(), key.clone()));
+        let rowid = set_string(db, tables, target, &key, text, session.email(), now)?;
+        written.push(BatchStamp {
+            target: target.clone(),
+            key: key.clone(),
+            log_rowid: Some(rowid),
+            log_ts: Some(now),
+        });
     }
     Ok(key)
 }
@@ -1104,6 +1230,9 @@ pub struct Reader {
     db: Option<(Utf8PathBuf, rusqlite::Connection)>,
     root: Utf8PathBuf,
     gix_blobs: RefCell<Option<Option<crate::gix_read::BlobReader>>>,
+    /// Root tree OID of `refs/{ns}/local/main`, resolved lazily for single-key
+    /// promised-row lookups when `KEY_SNAPSHOTS` is empty.
+    local_tree: RefCell<Option<Option<gix::ObjectId>>>,
     blobs: RefCell<Option<CatFile>>,
     /// After `git cat-file` first died on a value: which of the store's
     /// fetched values the object database holds (2.6.2). A value it lacks
@@ -1248,12 +1377,23 @@ struct Row {
     is_promised: bool,
 }
 
+/// One string row returned by [`Reader::string_rows_for_keys`].
+struct KeyStringRow {
+    target_type: String,
+    target_value: String,
+    key: String,
+    value: String,
+    is_git_ref: bool,
+    is_promised: bool,
+}
+
 impl Reader {
     fn open(root: &Utf8Path, db_path: Utf8PathBuf) -> Result<Self, GitError> {
         let empty = |root: &Utf8Path| Reader {
             db: None,
             root: root.to_owned(),
             gix_blobs: RefCell::new(None),
+            local_tree: RefCell::new(None),
             blobs: RefCell::new(None),
             present: RefCell::new(None),
             promised_present: RefCell::new(None),
@@ -1315,6 +1455,7 @@ impl Reader {
                 db: Some((db_path, c)),
                 root: root.to_owned(),
                 gix_blobs: RefCell::new(None),
+                local_tree: RefCell::new(None),
                 blobs: RefCell::new(None),
                 present: RefCell::new(None),
                 promised_present: RefCell::new(None),
@@ -1327,6 +1468,50 @@ impl Reader {
     /// attested or fetched here).
     pub fn has_store(&self) -> bool {
         self.db.is_some()
+    }
+
+    /// Look up specific `(target_type, target_value, key)` string rows via the
+    /// primary index (`target_type, target_value, key`) instead of scanning
+    /// every attestation row in `metadata`.
+    fn string_rows_for_keys(
+        &self,
+        keys: &BTreeSet<(String, String, String)>,
+    ) -> Result<Vec<KeyStringRow>, GitError> {
+        use rusqlite::OptionalExtension as _;
+        let Some((path, db)) = &self.db else {
+            return Ok(Vec::new());
+        };
+        READER_QUERIES.with(|n| n.set(n.get() + 1));
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT value, is_git_ref, is_promised FROM metadata
+                 WHERE target_type = ?1 AND target_value = ?2 AND key = ?3 AND value_type = 'string'",
+            )
+            .map_err(|e| sql_err(path, e))?;
+        let mut out = Vec::with_capacity(keys.len());
+        for (ty, tv, k) in keys {
+            if let Some((value, is_git_ref, is_promised)) = stmt
+                .query_row(rusqlite::params![ty, tv, k], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                })
+                .optional()
+                .map_err(|e| sql_err(path, e))?
+            {
+                out.push(KeyStringRow {
+                    target_type: ty.clone(),
+                    target_value: tv.clone(),
+                    key: k.clone(),
+                    value,
+                    is_git_ref,
+                    is_promised,
+                });
+            }
+        }
+        Ok(out)
     }
 
     fn rows(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<Row>, GitError> {
@@ -1459,11 +1644,46 @@ impl Reader {
         raw.map(|s| unwrap_stored_string(s).into_bytes())
     }
 
+    /// Root tree OID of `refs/{ns}/local/main`, resolved once per `Reader`
+    /// so promised-row lookups walk only the 3–4 tree objects along a key's
+    /// path instead of listing the whole tree.
+    fn local_tree_id(&self) -> Option<gix::ObjectId> {
+        if let Some(cached) = *self.local_tree.borrow() {
+            return cached;
+        }
+        let resolved = crate::Repo::discover(&self.root)
+            .ok()
+            .and_then(|repo| local_meta_commit_fast(&AttestStore::new(&repo)))
+            .and_then(|local| {
+                let mut slot = self.gix_blobs.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(crate::gix_read::BlobReader::open(&self.root));
+                }
+                let reader = slot.as_mut().and_then(Option::as_mut)?;
+                reader.commit_tree_id(&local)
+            });
+        *self.local_tree.borrow_mut() = Some(resolved);
+        resolved
+    }
+
     /// The blob id of a promised row, when this plan is reading blobs that
     /// prefetch already brought in and hydrate has not resolved the row yet.
     fn promised_blob(&self, target: &Target, key: &str) -> Option<String> {
         if !reads_promised_blobs(&self.root) {
             return None;
+        }
+        if let Some(oid) = cached_snapshot_blob(&self.root, target, key) {
+            return is_oid(&oid).then_some(oid);
+        }
+        if let Some(root_tree) = self.local_tree_id()
+            && let Ok(path) = git_meta_lib::tree_paths::tree_path(target, key)
+        {
+            let mut slot = self.gix_blobs.borrow_mut();
+            if let Some(reader) = slot.as_mut().and_then(Option::as_mut)
+                && let Some(found) = reader.lookup_blob_in_tree(root_tree, &path)
+            {
+                return found.filter(|o| is_oid(o));
+            }
         }
         snapshot_blob(&self.root, target, key).filter(|o| is_oid(o))
     }
@@ -1471,6 +1691,17 @@ impl Reader {
     /// Whether a promised row's blob is in the object database. Nothing is
     /// fetched.
     fn promised_blob_here(&self, oid: &str) -> bool {
+        {
+            let mut slot = self.gix_blobs.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(crate::gix_read::BlobReader::open(&self.root));
+            }
+            if let Some(reader) = slot.as_ref().and_then(Option::as_ref)
+                && let Some(present) = reader.has_blob(oid)
+            {
+                return present;
+            }
+        }
         if self.promised_present.borrow().is_none() {
             let oids: Vec<String> = snapshot_lock()
                 .get(&self.root)
@@ -1917,15 +2148,8 @@ impl Reader {
                     continue;
                 }
                 found = Some(if promised {
-                    match reads_promised_blobs(&self.root)
-                        .then(|| {
-                            snapshot_blob(&self.root, &Target::project(), &object_key(kind, id))
-                        })
-                        .flatten()
-                    {
-                        Some(oid) if is_oid(&oid) && self.promised_blob_here(&oid) => {
-                            ObjectSizeRow::Blob(oid)
-                        }
+                    match self.promised_blob(&Target::project(), &object_key(kind, id)) {
+                        Some(oid) if self.promised_blob_here(&oid) => ObjectSizeRow::Blob(oid),
                         _ => ObjectSizeRow::NotFetched,
                     }
                 } else if git_ref {
@@ -2013,6 +2237,20 @@ impl Reader {
             |r| r.get::<_, i64>(0),
         )
         .map(|n| n.max(0) as usize)
+        .map_err(|e| sql_err(path, e))
+    }
+
+    /// Whether the store holds at least one promised row (stops at the first
+    /// matching row instead of scanning the whole table).
+    fn has_promised(&self) -> Result<bool, GitError> {
+        let Some((path, db)) = &self.db else {
+            return Ok(false);
+        };
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM metadata WHERE is_promised = 1)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
         .map_err(|e| sql_err(path, e))
     }
 
@@ -2753,6 +2991,7 @@ impl<'a> AttestStore<'a> {
                 db,
                 depth: 1,
                 open: false,
+                tables: BatchTables::default(),
                 stamps: Vec::new(),
                 broken: None,
             })
@@ -2772,8 +3011,9 @@ impl<'a> AttestStore<'a> {
         &self,
         f: impl FnOnce(
             &rusqlite::Connection,
+            BatchTables,
             &Session,
-            &mut Vec<(Target, String)>,
+            &mut Vec<BatchStamp>,
         ) -> Result<T, GitError>,
     ) -> Option<Result<T, GitError>> {
         BATCH.with(|b| {
@@ -2783,6 +3023,7 @@ impl<'a> AttestStore<'a> {
                 session,
                 db,
                 open,
+                tables,
                 stamps,
                 broken,
                 ..
@@ -2791,14 +3032,15 @@ impl<'a> AttestStore<'a> {
             if let Some(why) = broken {
                 return Some(Err(GitError::Store(why.clone())));
             }
-            let begin = if *open {
+            let was_open = *open;
+            let begin = if was_open {
                 "SAVEPOINT vci_write"
             } else {
-                // The savepoints' journal in memory, and a page cache that
-                // holds the whole batch: each write's savepoint otherwise
-                // copied its pages to a temporary file, and the cache
-                // spilled into the WAL, most of the time a batch took.
-                "PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536; BEGIN IMMEDIATE; SAVEPOINT vci_write"
+                // The savepoints' journal in memory, a page cache that
+                // holds the whole batch, and autocheckpoint disabled so
+                // COMMIT does not trigger a checkpoint right before
+                // BatchGuard::end runs `PRAGMA wal_checkpoint(TRUNCATE)`.
+                "PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536; PRAGMA wal_autocheckpoint = 0; BEGIN IMMEDIATE; SAVEPOINT vci_write"
             };
             if let Err(e) = db.execute_batch(begin) {
                 if !db.is_autocommit() {
@@ -2807,9 +3049,12 @@ impl<'a> AttestStore<'a> {
                 *open = false;
                 return Some(Err(write_err(e)));
             }
+            if !was_open {
+                *tables = BatchTables::inspect(db);
+            }
             *open = true;
             let mut written = Vec::new();
-            let mut out = f(db, session, &mut written);
+            let mut out = f(db, *tables, session, &mut written);
             let end = match &out {
                 Ok(_) => db.execute_batch("RELEASE vci_write"),
                 Err(_) => db.execute_batch("ROLLBACK TO vci_write; RELEASE vci_write"),
@@ -3213,9 +3458,10 @@ impl<'a> AttestStore<'a> {
             reason: "must be UTF-8",
         })?;
         validate::hex_id("test_key", test_key)?;
-        if let Some(r) = self.in_batch(|db, session, written| {
+        if let Some(r) = self.in_batch(|db, tables, session, written| {
             batch_put(
                 db,
+                tables,
                 session,
                 (target, test_key, signer, storage_key),
                 hint,
@@ -3310,31 +3556,71 @@ impl<'a> AttestStore<'a> {
         // resolves them: the blob id comes from the metadata tree, not from
         // the row (a promised row's value is empty).
         let mut promised_oids: BTreeMap<(String, String, String), String> = BTreeMap::new();
+        let mut uncached_promised: Vec<((String, String, String), Target, String)> = Vec::new();
         let read_promised = reads_promised_blobs(self.repo.root());
-        // Attestation rows only: the input manifests are string rows too,
-        // with their value inline (up to 150 KB each on vex), and a scan
-        // that returned them read hundreds of megabytes (2.7.23).
-        let prefix = format!("{KEY_PREFIX}:");
-        let len = prefix.len() as i64;
-        for row in self.reader()?.rows(
-            "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised \
-             FROM metadata WHERE value_type = 'string' AND substr(key, 1, ?1) = ?2",
-            &[&len, &prefix],
-        )? {
-            let key = (
-                row.target.target_type().as_str().to_owned(),
-                row.target.value().unwrap_or("").to_owned(),
-                row.key.clone(),
-            );
-            if keys.contains(&key) {
-                if read_promised
-                    && row.is_promised
-                    && let Some(oid) = snapshot_blob(self.repo.root(), &row.target, &row.key)
+        for KeyStringRow {
+            target_type: ty_s,
+            target_value: tv,
+            key: raw_key,
+            value,
+            is_git_ref,
+            is_promised,
+        } in self.reader()?.string_rows_for_keys(&keys)?
+        {
+            let key = (ty_s.clone(), tv.clone(), raw_key.clone());
+            if read_promised
+                && is_promised
+                && let Ok(ty) = TargetType::from_str(&ty_s)
+            {
+                let target = if ty == TargetType::Project {
+                    Target::project()
+                } else {
+                    Target::from_parts(ty, Some(tv))
+                };
+                if let Some(oid) = cached_snapshot_blob(self.repo.root(), &target, &raw_key) {
+                    if is_oid(&oid) {
+                        promised_oids.insert(key.clone(), oid);
+                    }
+                } else {
+                    uncached_promised.push((key.clone(), target, raw_key));
+                }
+            }
+            rows.insert(key, (is_git_ref, is_promised, value));
+        }
+        // Resolve promised rows without listing the whole metadata tree when
+        // KEY_SNAPSHOTS is empty (warm plan with prefetch stamp hit): walk
+        // only the 3–4 tree objects along each key's canonical path via one
+        // shared gix BlobReader, then reuse that same BlobReader for the
+        // blob reads below.
+        let mut gix_reader: Option<crate::gix_read::BlobReader> = None;
+        if !uncached_promised.is_empty() {
+            let mut fallback: Vec<((String, String, String), Target, String)> = Vec::new();
+            let root_tree = local_meta_commit_fast(self).and_then(|local| {
+                gix_reader = crate::gix_read::BlobReader::open(self.repo.root());
+                gix_reader.as_mut()?.commit_tree_id(&local)
+            });
+            if let (Some(reader), Some(root_tree)) = (gix_reader.as_mut(), root_tree) {
+                for (key, target, raw_key) in uncached_promised {
+                    match git_meta_lib::tree_paths::tree_path(&target, &raw_key)
+                        .ok()
+                        .and_then(|p| reader.lookup_blob_in_tree(root_tree, &p))
+                    {
+                        Some(Some(oid)) if is_oid(&oid) => {
+                            promised_oids.insert(key, oid);
+                        }
+                        Some(_) => {}
+                        None => fallback.push((key, target, raw_key)),
+                    }
+                }
+            } else {
+                fallback = uncached_promised;
+            }
+            for (key, target, raw_key) in fallback {
+                if let Some(oid) = snapshot_blob(self.repo.root(), &target, &raw_key)
                     && is_oid(&oid)
                 {
-                    promised_oids.insert(key.clone(), oid);
+                    promised_oids.insert(key, oid);
                 }
-                rows.insert(key, (row.is_git_ref, row.is_promised, row.value));
             }
         }
         part("scan the store's rows");
@@ -3345,7 +3631,14 @@ impl<'a> AttestStore<'a> {
             .filter(|o| is_oid(o))
             .collect();
         oids.extend(promised_oids.values().cloned());
-        let blobs = self.read_blobs(&oids)?;
+        let blobs = if let Some(mut reader) = gix_reader {
+            match reader.read_blobs(&oids) {
+                Some(b) => b,
+                None => self.read_blobs(&oids)?,
+            }
+        } else {
+            self.read_blobs(&oids)?
+        };
         part(&format!("read {} blobs", blobs.len()));
         for e in envs {
             let t = Target::parse(&e.target).map_err(meta_err)?;
@@ -3430,12 +3723,19 @@ impl<'a> AttestStore<'a> {
             return Ok(doomed);
         }
         let mut doomed = Some(doomed);
-        let batched = self.in_batch(|db, session, written| {
+        let batched = self.in_batch(|db, tables, session, written| {
+            let now = now_ms();
             let mut removed = Vec::new();
             for e in doomed.take().unwrap_or_default() {
                 let target = Target::parse(&e.target).map_err(meta_err)?;
-                if remove_key(db, &target, &e.key, session.email(), now_ms())? {
-                    written.push((target, e.key.clone()));
+                if let Some(rowid) = remove_key(db, tables, &target, &e.key, session.email(), now)?
+                {
+                    written.push(BatchStamp {
+                        target,
+                        key: e.key.clone(),
+                        log_rowid: Some(rowid),
+                        log_ts: Some(now),
+                    });
                     removed.push(e);
                 }
             }
@@ -3490,7 +3790,7 @@ impl<'a> AttestStore<'a> {
             reason: "must be UTF-8",
         })?;
         let key = manifest_key(root);
-        let batched = self.in_batch(|db, session, written| {
+        let batched = self.in_batch(|db, tables, session, written| {
             clock(0, t);
             let t = std::time::Instant::now();
             let project = Target::project();
@@ -3500,8 +3800,14 @@ impl<'a> AttestStore<'a> {
                 return Ok(false);
             }
             let t = std::time::Instant::now();
-            set_string(db, &project, &key, text, session.email(), now_ms())?;
-            written.push((project, key.clone()));
+            let now = now_ms();
+            let rowid = set_string(db, tables, &project, &key, text, session.email(), now)?;
+            written.push(BatchStamp {
+                target: project,
+                key: key.clone(),
+                log_rowid: Some(rowid),
+                log_ts: Some(now),
+            });
             clock(2, t);
             Ok(true)
         });
@@ -3566,13 +3872,19 @@ impl<'a> AttestStore<'a> {
     pub fn remove_manifest(&self, root: &str) -> Result<bool, GitError> {
         validate::hex_id("input root", root)?;
         let key = manifest_key(root);
-        if let Some(r) = self.in_batch(|db, session, written| {
+        if let Some(r) = self.in_batch(|db, tables, session, written| {
             let project = Target::project();
-            let removed = remove_key(db, &project, &key, session.email(), now_ms())?;
-            if removed {
-                written.push((project, key.clone()));
+            let now = now_ms();
+            let removed = remove_key(db, tables, &project, &key, session.email(), now)?;
+            if let Some(rowid) = removed {
+                written.push(BatchStamp {
+                    target: project,
+                    key: key.clone(),
+                    log_rowid: Some(rowid),
+                    log_ts: Some(now),
+                });
             }
-            Ok(removed)
+            Ok(removed.is_some())
         }) {
             return r;
         }
@@ -3608,13 +3920,18 @@ impl<'a> AttestStore<'a> {
         if keys.is_empty() {
             return Ok(0);
         }
-        let batched = self.in_batch(|db, session, written| {
+        let batched = self.in_batch(|db, tables, session, written| {
             let project = Target::project();
             let now = now_ms();
             let mut n = 0;
             for key in &keys {
-                if remove_key(db, &project, key, session.email(), now)? {
-                    written.push((project.clone(), key.clone()));
+                if let Some(rowid) = remove_key(db, tables, &project, key, session.email(), now)? {
+                    written.push(BatchStamp {
+                        target: project.clone(),
+                        key: key.clone(),
+                        log_rowid: Some(rowid),
+                        log_ts: Some(now),
+                    });
                     n += 1;
                 }
             }
@@ -3663,7 +3980,7 @@ impl<'a> AttestStore<'a> {
             return Ok(0);
         }
         let project = Target::project();
-        let batched = self.in_batch(|db, session, written| {
+        let batched = self.in_batch(|db, tables, session, written| {
             let now = now_ms();
             let mut new = 0;
             for (kind, id, text) in objects {
@@ -3671,8 +3988,13 @@ impl<'a> AttestStore<'a> {
                 if current_is(db, session, &project, &key, text)? {
                     touch_sql(db, &project, &key, now).map_err(write_err)?;
                 } else {
-                    set_string(db, &project, &key, text, session.email(), now)?;
-                    written.push((project.clone(), key));
+                    let rowid = set_string(db, tables, &project, &key, text, session.email(), now)?;
+                    written.push(BatchStamp {
+                        target: project.clone(),
+                        key,
+                        log_rowid: Some(rowid),
+                        log_ts: Some(now),
+                    });
                     new += 1;
                 }
             }
@@ -3731,13 +4053,18 @@ impl<'a> AttestStore<'a> {
             return Ok(0);
         }
         let project = Target::project();
-        let batched = self.in_batch(|db, session, written| {
+        let batched = self.in_batch(|db, tables, session, written| {
             let now = now_ms();
             let mut new = 0;
             for (key, state) in links {
                 if !current_is(db, session, &project, key, state)? {
-                    set_string(db, &project, key, state, session.email(), now)?;
-                    written.push((project.clone(), key.clone()));
+                    let rowid = set_string(db, tables, &project, key, state, session.email(), now)?;
+                    written.push(BatchStamp {
+                        target: project.clone(),
+                        key: key.clone(),
+                        log_rowid: Some(rowid),
+                        log_ts: Some(now),
+                    });
                     new += 1;
                 }
             }
@@ -3795,7 +4122,7 @@ impl<'a> AttestStore<'a> {
         let guard = self.batch()?;
         let mut out = (0, 0);
         for chunk in keys.chunks(REMOVE_CHUNK) {
-            let r = self.in_batch(|db, session, written| {
+            let r = self.in_batch(|db, tables, session, written| {
                 use rusqlite::OptionalExtension as _;
                 let project = Target::project();
                 let now = now_ms();
@@ -3817,11 +4144,19 @@ impl<'a> AttestStore<'a> {
                     match at {
                         None => {}
                         Some(at) if at >= before => touched += 1,
-                        Some(_) if remove_key(db, &project, key, session.email(), now)? => {
-                            written.push((project.clone(), key.clone()));
-                            n += 1;
+                        Some(_) => {
+                            if let Some(rowid) =
+                                remove_key(db, tables, &project, key, session.email(), now)?
+                            {
+                                written.push(BatchStamp {
+                                    target: project.clone(),
+                                    key: key.clone(),
+                                    log_rowid: Some(rowid),
+                                    log_ts: Some(now),
+                                });
+                                n += 1;
+                            }
                         }
-                        Some(_) => {}
                     }
                 }
                 Ok((n, touched))
@@ -3998,7 +4333,7 @@ impl<'a> AttestStore<'a> {
         }
         let _advert = DropAdvert { store: self };
         let reader = self.reader()?;
-        if reader.promised()? == 0 {
+        if !reader.has_promised()? {
             return Ok(Hydration::default());
         }
         // Fast path: if every hinted/manifest/object blob for the current
@@ -5059,7 +5394,11 @@ impl<'a> AttestStore<'a> {
     /// covering a commit it covered). `None` when unknown.
     fn covered_commit(&self) -> Option<String> {
         let (_, db) = self.db_rw().ok()??;
-        Self::cover_schema(&db).ok()?;
+        Self::covered_commit_on(&db)
+    }
+
+    fn covered_commit_on(db: &rusqlite::Connection) -> Option<String> {
+        Self::cover_schema(db).ok()?;
         let local = db
             .query_row("SELECT local FROM vci_cover LIMIT 1", [], |r| {
                 r.get::<_, String>(0)
@@ -5602,8 +5941,12 @@ impl<'a> AttestStore<'a> {
             let mut b = b.borrow_mut();
             match b.as_mut() {
                 Some(c) if c.root == self.repo.root() && c.open => {
-                    c.stamps
-                        .extend(written.iter().map(|(t, k)| ((*t).clone(), (*k).to_owned())));
+                    c.stamps.extend(written.iter().map(|(t, k)| BatchStamp {
+                        target: (*t).clone(),
+                        key: (*k).to_owned(),
+                        log_rowid: None,
+                        log_ts: None,
+                    }));
                     Some(Ok(()))
                 }
                 Some(c) if c.root == self.repo.root() => {
@@ -5624,11 +5967,94 @@ impl<'a> AttestStore<'a> {
         Self::stamp_on(&path, &mut db, &written)
     }
 
+    /// Stamp a finished batch's `metadata_log` rows directly by recorded
+    /// `rowid` (`INTEGER PRIMARY KEY`), avoiding per-key temp-B-tree
+    /// subqueries on `metadata_log`, and skipping the transaction entirely
+    /// when every write's recorded timestamp is already `>= now`.
+    fn stamp_batch(
+        path: &Utf8Path,
+        db: &mut rusqlite::Connection,
+        stamps: &[BatchStamp],
+    ) -> Result<(), GitError> {
+        if stamps.is_empty() {
+            return Ok(());
+        }
+        let now = now_ms();
+        // Keep only the latest write per (target, key), preserving the
+        // semantics of `ORDER BY timestamp DESC, rowid DESC LIMIT 1`.
+        #[derive(Clone, Copy)]
+        struct StampEntry {
+            log_rowid: Option<i64>,
+            log_ts: Option<i64>,
+        }
+        let mut dedup: HashMap<(&str, &str, &str), StampEntry> =
+            HashMap::with_capacity(stamps.len());
+        for s in stamps {
+            let k = (
+                s.target.target_type().as_str(),
+                s.target.value().unwrap_or(""),
+                s.key.as_str(),
+            );
+            dedup.insert(
+                k,
+                StampEntry {
+                    log_rowid: s.log_rowid,
+                    log_ts: s.log_ts,
+                },
+            );
+        }
+        let needs_update = dedup
+            .values()
+            .any(|e| e.log_rowid.is_none() || e.log_ts.is_none_or(|t| t < now));
+        if !needs_update {
+            return Ok(());
+        }
+        let tx = db.transaction().map_err(|e| sql_err(path, e))?;
+        {
+            let mut by_rowid = tx
+                .prepare(
+                    "UPDATE metadata_log SET timestamp = ?1 WHERE rowid = ?2 AND timestamp < ?1",
+                )
+                .map_err(|e| sql_err(path, e))?;
+            let mut by_key: Option<rusqlite::Statement<'_>> = None;
+            for ((ty, val, key), entry) in dedup {
+                if let Some(id) = entry.log_rowid {
+                    if entry.log_ts.is_none_or(|t| t < now) {
+                        by_rowid
+                            .execute(rusqlite::params![now, id])
+                            .map_err(|e| sql_err(path, e))?;
+                    }
+                } else {
+                    let stmt = match by_key.as_mut() {
+                        Some(s) => s,
+                        None => by_key.insert(
+                            tx.prepare(
+                                "UPDATE metadata_log SET timestamp = ?1
+                                 WHERE rowid = (
+                                     SELECT rowid FROM metadata_log
+                                     WHERE target_type = ?2 AND target_value = ?3 AND key = ?4
+                                     ORDER BY timestamp DESC, rowid DESC LIMIT 1
+                                 ) AND timestamp < ?1",
+                            )
+                            .map_err(|e| sql_err(path, e))?,
+                        ),
+                    };
+                    stmt.execute(rusqlite::params![now, ty, val, key])
+                        .map_err(|e| sql_err(path, e))?;
+                }
+            }
+        }
+        tx.commit().map_err(|e| sql_err(path, e))
+    }
+
     fn stamp_on(
         path: &Utf8Path,
         db: &mut rusqlite::Connection,
         written: &[(&Target, &str)],
     ) -> Result<(), GitError> {
+        if written.is_empty() {
+            return Ok(());
+        }
         let now = now_ms();
         let tx = db.transaction().map_err(|e| sql_err(path, e))?;
         {
@@ -5757,13 +6183,23 @@ impl<'a> AttestStore<'a> {
             return Ok(gate(None)?.then_some(0));
         }
         let oids: BTreeSet<String> = entries.values().cloned().collect();
-        let sizes = self.present_sizes(&oids)?;
-        let small: BTreeSet<String> = sizes
-            .iter()
-            .filter(|(_, n)| usize::try_from(**n).is_ok_and(|n| n <= inline_max))
-            .map(|(o, _)| o.clone())
-            .collect();
-        let read = self.read_blobs(&small)?;
+        let (sizes, read) = match crate::gix_read::present_sizes_and_read_small(
+            self.repo.root(),
+            &oids,
+            inline_max,
+        ) {
+            Some(found) => (found.sizes, found.small),
+            None => {
+                let sizes = self.present_sizes(&oids)?;
+                let small: BTreeSet<String> = sizes
+                    .iter()
+                    .filter(|(_, n)| usize::try_from(**n).is_ok_and(|n| n <= inline_max))
+                    .map(|(o, _)| o.clone())
+                    .collect();
+                let read = self.read_blobs(&small)?;
+                (sizes, read)
+            }
+        };
         let Some((path, db)) = self.db_rw()? else {
             return Err(GitError::Store(
                 "the git-meta store does not exist".to_owned(),
@@ -6000,7 +6436,7 @@ impl<'a> AttestStore<'a> {
         };
         let oid_strs: Vec<&str> = oids.iter().map(|o| o.as_str()).collect();
         let mut ensure_promisor = || self.ensure_no_lazy_fetch_remote();
-        let mut index_pack = |pack: &[u8], promisor: bool| -> Result<(), GitError> {
+        let index_pack = |pack: &[u8], promisor: bool| -> Result<(), GitError> {
             let mut cmd = self
                 .repo
                 .git()
@@ -6017,7 +6453,7 @@ impl<'a> AttestStore<'a> {
             &remote_url,
             &oid_strs,
             &mut ensure_promisor,
-            &mut index_pack,
+            &index_pack,
         )
         .is_some()
     }
@@ -6614,7 +7050,11 @@ impl<'a> AttestStore<'a> {
         let Ok(Some((_, db))) = self.db_rw() else {
             return false;
         };
-        if Self::complete_schema(&db).is_err() {
+        Self::known_complete_on(&db, commit)
+    }
+
+    fn known_complete_on(db: &rusqlite::Connection, commit: &str) -> bool {
+        if Self::complete_schema(db).is_err() {
             return false;
         }
         db.query_row(
@@ -9573,7 +10013,7 @@ impl<'a> AttestStore<'a> {
         let t = std::time::Instant::now();
         let coalesced = if first && let Ok(Some(remote_url)) = self.remote_url(name) {
             let mut ensure_promisor = || self.ensure_no_lazy_fetch_remote();
-            let mut index_pack = |pack: &[u8], promisor: bool| -> Result<(), GitError> {
+            let index_pack = |pack: &[u8], promisor: bool| -> Result<(), GitError> {
                 let mut cmd = self
                     .repo
                     .git()
@@ -9591,15 +10031,21 @@ impl<'a> AttestStore<'a> {
                 &remote_ref,
                 ahead.is_none(),
                 &mut ensure_promisor,
-                &mut index_pack,
+                &index_pack,
             )
         } else {
             None
         };
+        let mut preloaded_listing: Option<(String, String, Vec<u8>)> = None;
+        let mut tip_complete = false;
         let found = match coalesced {
             Some(crate::fetch_v2::ColdFetchOutcome::MissingRef) => false,
-            Some(crate::fetch_v2::ColdFetchOutcome::Fetched { tip }) => {
+            Some(crate::fetch_v2::ColdFetchOutcome::Fetched { tip, tree_listing }) => {
                 self.update_ref(&tracking, &tip, "vci: coalesced metadata fetch")?;
+                if let Some((tree, listing)) = tree_listing {
+                    preloaded_listing = Some((tip, tree, listing));
+                    tip_complete = true;
+                }
                 true
             }
             None => {
@@ -9626,13 +10072,13 @@ impl<'a> AttestStore<'a> {
             self.cas_ref(&tracking, None, stale, "vci: remote metadata ref absent")?;
         }
         failpoint("fetch-after-git-fetch");
-        // Verify tip tree completeness; if `gix_read::commit_ls_tree_recursive`
-        // succeeds in one pass, the tree is already locally complete and we
-        // reuse its listing directly in `snapshot_keys` (avoiding a duplicate
-        // recursive tree walk and a second `gix` open).
-        let mut preloaded_listing: Option<(String, String, Vec<u8>)> = None;
-        let mut tip_complete = false;
-        if found && let Some(tip) = self.read_ref(&tracking)? {
+        // Verify tip tree completeness; if `try_cold_fetch` already decoded
+        // the tip pack's complete tree in memory, reuse it directly without
+        // reopening the ODB or re-walking the tree.
+        if found
+            && !tip_complete
+            && let Some(tip) = self.read_ref(&tracking)?
+        {
             let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.complete_tip_tree");
             let t = std::time::Instant::now();
             if self.known_complete(&tip) {
@@ -10492,9 +10938,13 @@ impl<'a> AttestStore<'a> {
         self.commit_count(&tip).map(Some)
     }
 
-    /// How many commits `commit`'s history holds (`git rev-list --count`;
-    /// a fetch takes every commit, never a shallow history).
+    /// How many commits `commit`'s history holds (in-process via `gix`,
+    /// falling back to `git rev-list --count`; a fetch takes every commit,
+    /// never a shallow history).
     fn commit_count(&self, commit: &str) -> Result<u64, GitError> {
+        if let Some(n) = crate::gix_read::rev_list_count(self.repo.root(), commit) {
+            return Ok(n);
+        }
         let n = self
             .repo
             .git()
@@ -10644,7 +11094,8 @@ impl<'a> AttestStore<'a> {
         if old.is_empty() {
             return Ok((out, None));
         }
-        let was_covered = local.is_some() && self.covered_commit().as_deref() == local;
+        let was_covered = local.is_some() && Self::covered_commit_on(&db).as_deref() == local;
+        let was_complete = local.is_some_and(|l| Self::known_complete_on(&db, l));
         // Collect only the tombstone paths actually present in `local`'s tree.
         let remove_paths: Vec<String> = match local {
             None => Vec::new(),
@@ -10773,7 +11224,7 @@ impl<'a> AttestStore<'a> {
         // Built from a complete tree, so complete: checked by its difference
         // from an older commit, it would list every record dropped (25 s for
         // vex's 360,000).
-        let mark_complete = self.known_complete(local).then_some(commit.as_str());
+        let mark_complete = was_complete.then_some(commit.as_str());
         let covered = was_covered.then_some(commit.as_str());
         self.record_post_materialize_meta(mark_complete, covered);
         Ok((out, Some(commit)))
@@ -11123,7 +11574,39 @@ impl<'a> AttestStore<'a> {
             std::thread::scope(|s| {
                 let fetching = s.spawn(|| {
                     let t = std::time::Instant::now();
-                    (self.ensure_blobs_with(remote, &oids, false), t.elapsed())
+                    if oids.is_empty() {
+                        return (
+                            Ok((BTreeSet::new(), 0, None)),
+                            Some(BTreeMap::new()),
+                            t.elapsed(),
+                        );
+                    }
+                    // Fast path: when `fetch_v2` already fetched the tombstone
+                    // blobs, read all of them in one `gix` pass instead of
+                    // opening the ODB once for `present_sizes` and a second
+                    // time for `read_blobs`.
+                    if let Some(read) = crate::gix_read::read_blobs(self.repo.root(), &oids) {
+                        if read.len() == oids.len() {
+                            return (Ok((oids.clone(), 0, None)), Some(read), t.elapsed());
+                        }
+                        let missing: BTreeSet<String> = oids
+                            .iter()
+                            .filter(|o| !read.contains_key(*o))
+                            .cloned()
+                            .collect();
+                        let res = self.ensure_blobs_with(remote, &missing, false).map(
+                            |(mut have, fetched_n, err)| {
+                                have.extend(read.keys().cloned());
+                                (have, fetched_n, err)
+                            },
+                        );
+                        return (res, Some(read), t.elapsed());
+                    }
+                    (
+                        self.ensure_blobs_with(remote, &oids, false),
+                        None,
+                        t.elapsed(),
+                    )
                 });
                 let mut fetching = Some(fetching);
                 let mut fetched = None;
@@ -11131,7 +11614,7 @@ impl<'a> AttestStore<'a> {
                     fetched = Some(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
                 }
                 self.mark_values_gated(&values, &to_commit, now, inline_max, |tx_ctx| {
-                    let (got, took) = match (fetched, fetching) {
+                    let (got, pre_read, took) = match (fetched, fetching) {
                         (Some(f), _) => f,
                         (None, Some(h)) => {
                             h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
@@ -11146,7 +11629,21 @@ impl<'a> AttestStore<'a> {
                         records = Some(Records::NotFetched(e));
                         return Ok(false);
                     }
-                    let read = self.read_blobs(&oids)?;
+                    let read = match pre_read {
+                        Some(map) if map.len() == oids.len() => map,
+                        Some(mut map) => {
+                            let need: BTreeSet<String> = oids
+                                .iter()
+                                .filter(|o| !map.contains_key(*o))
+                                .cloned()
+                                .collect();
+                            if !need.is_empty() {
+                                map.extend(self.read_blobs(&need)?);
+                            }
+                            map
+                        }
+                        None => self.read_blobs(&oids)?,
+                    };
                     let tombstone = |oid: &String| {
                         read.get(oid)
                             .and_then(|b| serde_json::from_slice::<Tombstone>(b).ok())

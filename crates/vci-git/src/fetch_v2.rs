@@ -59,8 +59,12 @@ pub(crate) enum ColdFetchOutcome {
     /// The remote definitively reported that `remote_ref` does not exist.
     MissingRef,
     /// `remote_ref` was fetched at `tip`, its pack(s) indexed, and
-    /// `tracking_ref` updated.
-    Fetched { tip: String },
+    /// `tracking_ref` updated. `tree_listing` carries `(tree_oid, ls_tree_z)`
+    /// when `tip`'s complete tree was already verified in memory from the pack.
+    Fetched {
+        tip: String,
+        tree_listing: Option<(String, Vec<u8>)>,
+    },
 }
 
 #[derive(Debug, Default, Clone)]
@@ -115,7 +119,7 @@ impl Capabilities {
 /// Returns `None` when the transport, configuration, or remote server is not
 /// eligible (or fails unexpectedly), signalling the caller to fall back to the
 /// standard `git fetch` path.
-type PackIndexer<'a> = &'a mut dyn FnMut(&[u8], bool) -> Result<(), GitError>;
+type PackIndexer<'a> = &'a (dyn Fn(&[u8], bool) -> Result<(), GitError> + Sync);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_cold_fetch(
@@ -425,12 +429,17 @@ fn missing_tombstone_oids(root: &Utf8Path, tip: &str) -> Option<Vec<String>> {
     Some(missing)
 }
 
-fn missing_tombstone_oids_from_pack(
+struct TipPackInfo {
+    has_parents: bool,
+    tree_oid: String,
+    listing: Vec<u8>,
+    tombstones: BTreeSet<String>,
+}
+
+fn missing_tombstone_oids_from_set(
     root: &Utf8Path,
-    tip_pack: &[u8],
-    tip: &str,
+    tombstones: &BTreeSet<String>,
 ) -> Option<Vec<String>> {
-    let tombstones = extract_tombstones_from_pack(tip_pack, tip)?;
     if tombstones.is_empty() {
         return Some(Vec::new());
     }
@@ -439,13 +448,19 @@ fn missing_tombstone_oids_from_pack(
     Some(missing)
 }
 
+#[cfg(test)]
+fn extract_tombstones_from_pack(pack: &[u8], tip: &str) -> Option<BTreeSet<String>> {
+    inspect_tip_pack(pack, tip).map(|info| info.tombstones)
+}
+
 /// Decode a self-contained packfile (such as the `deepen 1 + blob:none` tip
-/// pack) in memory and return every blob OID under any `__tombstones` subtree
-/// of `tip`'s root tree, without touching `.git/objects/pack` or repo config.
+/// pack) in memory and return `tip`'s parent presence, root tree OID, full
+/// `ls-tree -r -z` listing, and every blob OID under any `__tombstones`
+/// subtree, without touching `.git/objects/pack` or repo config.
 ///
 /// Returns `None` on any unexpected pack format or external delta base so the
 /// caller falls back cleanly to inspecting the indexed ODB.
-fn extract_tombstones_from_pack(pack: &[u8], tip: &str) -> Option<BTreeSet<String>> {
+fn inspect_tip_pack(pack: &[u8], tip: &str) -> Option<TipPackInfo> {
     if pack.len() < 32 || &pack[..4] != b"PACK" {
         return None;
     }
@@ -511,11 +526,26 @@ fn extract_tombstones_from_pack(pack: &[u8], tip: &str) -> Option<BTreeSet<Strin
         return None;
     }
     let commit = gix::objs::CommitRef::from_bytes(commit_data, gix::hash::Kind::Sha1).ok()?;
+    let has_parents = commit.parents().next().is_some();
     let root_tree = commit.tree();
 
-    let mut out = BTreeSet::new();
-    walk_in_memory_tombstones(&by_oid, root_tree, false, &mut out)?;
-    Some(out)
+    let mut tombstones = BTreeSet::new();
+    let mut listing = Vec::new();
+    let mut prefix = Vec::new();
+    walk_in_memory_tree(
+        &by_oid,
+        root_tree,
+        false,
+        &mut prefix,
+        &mut listing,
+        &mut tombstones,
+    )?;
+    Some(TipPackInfo {
+        has_parents,
+        tree_oid: root_tree.to_hex().to_string(),
+        listing,
+        tombstones,
+    })
 }
 
 fn decompress_pack_entry(
@@ -637,25 +667,72 @@ fn apply_pack_delta(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
     (out.len() == target_len).then_some(out)
 }
 
-fn walk_in_memory_tombstones(
+fn format_mode(mode: gix::objs::tree::EntryMode) -> &'static [u8] {
+    use gix::objs::tree::EntryKind;
+    match mode.kind() {
+        EntryKind::Tree => b"040000",
+        EntryKind::Blob => b"100644",
+        EntryKind::BlobExecutable => b"100755",
+        EntryKind::Link => b"120000",
+        EntryKind::Commit => b"160000",
+    }
+}
+
+fn format_kind(mode: gix::objs::tree::EntryMode) -> &'static [u8] {
+    use gix::objs::tree::EntryKind;
+    match mode.kind() {
+        EntryKind::Tree => b"tree",
+        EntryKind::Commit => b"commit",
+        EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => b"blob",
+    }
+}
+
+fn walk_in_memory_tree(
     objects: &HashMap<gix::ObjectId, (gix::objs::Kind, Vec<u8>)>,
     tree_id: gix::ObjectId,
     under_tombstones: bool,
-    out: &mut BTreeSet<String>,
+    prefix: &mut Vec<u8>,
+    listing: &mut Vec<u8>,
+    tombstones: &mut BTreeSet<String>,
 ) -> Option<()> {
     let (kind, data) = objects.get(&tree_id)?;
     if *kind != gix::objs::Kind::Tree {
         return None;
     }
     let tree = gix::objs::TreeRef::from_bytes(data, gix::hash::Kind::Sha1).ok()?;
+    let base_len = prefix.len();
     for entry in tree.entries {
+        prefix.truncate(base_len);
+        if base_len > 0 {
+            prefix.push(b'/');
+        }
+        prefix.extend_from_slice(entry.filename.as_ref());
         if entry.mode.is_tree() {
             let next_tomb = under_tombstones || entry.filename.as_bytes() == b"__tombstones";
-            walk_in_memory_tombstones(objects, entry.oid.to_owned(), next_tomb, out)?;
-        } else if under_tombstones && !entry.mode.is_commit() {
-            out.insert(entry.oid.to_hex().to_string());
+            walk_in_memory_tree(
+                objects,
+                entry.oid.to_owned(),
+                next_tomb,
+                prefix,
+                listing,
+                tombstones,
+            )?;
+        } else {
+            let hex = entry.oid.to_hex().to_string();
+            listing.extend_from_slice(format_mode(entry.mode));
+            listing.push(b' ');
+            listing.extend_from_slice(format_kind(entry.mode));
+            listing.push(b' ');
+            listing.extend_from_slice(hex.as_bytes());
+            listing.push(b'\t');
+            listing.extend_from_slice(prefix);
+            listing.push(0);
+            if under_tombstones && !entry.mode.is_commit() {
+                tombstones.insert(hex);
+            }
         }
     }
+    prefix.truncate(base_len);
     Some(())
 }
 
@@ -793,14 +870,17 @@ fn local_cold_fetch(
             let tip_pack = read_fetch_pack_stream(&mut reader)?;
             let commits_pack = read_fetch_pack_stream(&mut reader)?;
 
-            // When standalone `vci fetch` needs tombstones and the single
-            // request fits safely inside the pipe buffer, send it before
-            // indexing `tip_pack` and `commits_pack` so `git upload-pack`
+            // Decode `tip_pack` once in memory to learn whether `tip` has
+            // parents, capture the complete `ls-tree -r -z` listing (avoiding a
+            // second ODB tree walk in `fetch.complete_tip_tree`), and pipeline
+            // missing tombstone blobs onto `upload-pack`'s stdin so the remote
             // builds the tombstone pack concurrently with local `index-pack`.
+            let tip_info = inspect_tip_pack(&tip_pack, &tip);
             let mut pipelined_tombstones = false;
             let mut tombstones_already_known = false;
             if fetch_tombstones
-                && let Some(missing) = missing_tombstone_oids_from_pack(root, &tip_pack, &tip)
+                && let Some(info) = &tip_info
+                && let Some(missing) = missing_tombstone_oids_from_set(root, &info.tombstones)
             {
                 if missing.is_empty() {
                     tombstones_already_known = true;
@@ -818,17 +898,35 @@ fn local_cold_fetch(
             }
 
             ensure_promisor().ok()?;
-            index_non_empty_pack(&tip_pack, true, index_pack)?;
-            let info = gix_read::commit_info(root, &tip)??;
-            if !info.parents.is_empty() {
-                index_non_empty_pack(&commits_pack, true, index_pack)?;
-            }
-
-            if pipelined_tombstones {
-                if let Some(tomb_pack) = read_fetch_pack_stream(&mut reader) {
+            let indexed = std::thread::scope(|scope| {
+                let tip_handle = scope.spawn(|| index_non_empty_pack(&tip_pack, true, index_pack));
+                let commits_handle = tip_info
+                    .as_ref()
+                    .is_some_and(|i| i.has_parents)
+                    .then(|| scope.spawn(|| index_non_empty_pack(&commits_pack, true, index_pack)));
+                if pipelined_tombstones && let Some(tomb_pack) = read_fetch_pack_stream(&mut reader)
+                {
                     let _ = index_non_empty_pack(&tomb_pack, true, index_pack);
                 }
-            } else if fetch_tombstones
+                let tip_ok = tip_handle.join().ok().flatten().is_some();
+                let commits_ok = match commits_handle {
+                    Some(h) => h.join().ok().flatten().is_some(),
+                    None => true,
+                };
+                tip_ok && commits_ok
+            });
+            if !indexed {
+                return None;
+            }
+            if tip_info.is_none() {
+                let info = gix_read::commit_info(root, &tip)??;
+                if !info.parents.is_empty() {
+                    index_non_empty_pack(&commits_pack, true, index_pack)?;
+                }
+            }
+
+            if !pipelined_tombstones
+                && fetch_tombstones
                 && !tombstones_already_known
                 && let Some(missing) = missing_tombstone_oids(root, &tip)
                 && !missing.is_empty()
@@ -850,6 +948,8 @@ fn local_cold_fetch(
                     }
                 }
             }
+            let tree_listing = tip_info.map(|i| (i.tree_oid, i.listing));
+            Some(ColdFetchOutcome::Fetched { tip, tree_listing })
         } else {
             // Non-partial server (e.g. `uploadpack.allowFilter = false`): fetch the
             // full pack on the already-open session in one command.
@@ -860,9 +960,11 @@ fn local_cold_fetch(
             stdin.flush().ok()?;
             let full_pack = read_fetch_pack_stream(&mut reader)?;
             index_non_empty_pack(&full_pack, false, index_pack)?;
+            Some(ColdFetchOutcome::Fetched {
+                tip,
+                tree_listing: None,
+            })
         }
-
-        Some(ColdFetchOutcome::Fetched { tip })
     })();
 
     // Signal clean EOF to `git upload-pack` and reap child.
@@ -1175,6 +1277,10 @@ fn https_cold_fetch(
             tip: String,
             tip_pack: Vec<u8>,
             commits_pack: Vec<u8>,
+            /// `Some(has_parents)` when `tip_pack` was decoded in memory.
+            tip_has_parents: Option<bool>,
+            /// `(tree_oid, ls_tree_z)` captured while decoding `tip_pack`.
+            tree_listing: Option<(String, Vec<u8>)>,
             /// `true` when the network thread already determined tombstone
             /// OIDs from `tip_pack` and started any tombstone HTTP/2 streams
             /// (overlapping with `commits_pack` and local `index-pack`).
@@ -1380,24 +1486,31 @@ fn https_cold_fetch(
 
                 let mut tomb_set: Option<tokio::task::JoinSet<Option<Vec<u8>>>> = None;
                 let mut tombstones_started = false;
-                if fetch_tombstones {
+                let tip_info = {
                     let _s = vci_core::span!(debug, "vci.fetch_v2", phase = "extract_tombstones");
-                    if let Some(missing) =
-                        missing_tombstone_oids_from_pack(&root_owned, &tip_pack, &tip)
-                    {
-                        tombstones_started = true;
-                        if !missing.is_empty() {
-                            tomb_set = Some(spawn_chunked_blob_fetches(
-                                &session.client,
-                                &target_owned,
-                                &upload_path,
-                                &caps,
-                                &missing,
-                                TOMBSTONE_CHUNK,
-                            ));
-                        }
+                    inspect_tip_pack(&tip_pack, &tip)
+                };
+                if fetch_tombstones
+                    && let Some(info) = &tip_info
+                    && let Some(missing) =
+                        missing_tombstone_oids_from_set(&root_owned, &info.tombstones)
+                {
+                    tombstones_started = true;
+                    if !missing.is_empty() {
+                        tomb_set = Some(spawn_chunked_blob_fetches(
+                            &session.client,
+                            &target_owned,
+                            &upload_path,
+                            &caps,
+                            &missing,
+                            TOMBSTONE_CHUNK,
+                        ));
                     }
                 }
+                let (tip_has_parents, tree_listing) = match tip_info {
+                    Some(info) => (Some(info.has_parents), Some((info.tree_oid, info.listing))),
+                    None => (None, None),
+                };
 
                 // Require the `tree:0` pack before letting the main thread
                 // touch repo config or ODB: if the server refused tree filters,
@@ -1425,6 +1538,8 @@ fn https_cold_fetch(
                         tip,
                         tip_pack,
                         commits_pack,
+                        tip_has_parents,
+                        tree_listing,
                         tombstones_started,
                     }))
                     .is_err()
@@ -1491,33 +1606,61 @@ fn https_cold_fetch(
                 NetPhase::Full { tip, full_pack } => {
                     ensure_promisor().ok()?;
                     index_non_empty_pack(&full_pack, false, index_pack)?;
-                    Some(ColdFetchOutcome::Fetched { tip })
+                    Some(ColdFetchOutcome::Fetched {
+                        tip,
+                        tree_listing: None,
+                    })
                 }
                 NetPhase::Partial {
                     tip,
                     tip_pack,
                     commits_pack,
+                    tip_has_parents,
+                    tree_listing,
                     tombstones_started,
                 } => {
                     ensure_promisor().ok()?;
-                    index_non_empty_pack(&tip_pack, true, index_pack)?;
-                    let info = gix_read::commit_info(root, &tip)??;
-                    if !info.parents.is_empty() {
-                        index_non_empty_pack(&commits_pack, true, index_pack)?;
+                    let indexed = std::thread::scope(|idx_scope| {
+                        let tip_handle =
+                            idx_scope.spawn(|| index_non_empty_pack(&tip_pack, true, index_pack));
+                        let commits_handle = (tip_has_parents == Some(true)).then(|| {
+                            idx_scope
+                                .spawn(|| index_non_empty_pack(&commits_pack, true, index_pack))
+                        });
+                        if fetch_tombstones && tombstones_started {
+                            for pack in &tomb_rx {
+                                if index_non_empty_pack(&pack, true, index_pack).is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                        let tip_ok = tip_handle.join().ok().flatten().is_some();
+                        let commits_ok = match commits_handle {
+                            Some(h) => h.join().ok().flatten().is_some(),
+                            None => true,
+                        };
+                        tip_ok && commits_ok
+                    });
+                    if !indexed {
+                        return None;
+                    }
+                    if tip_has_parents.is_none() {
+                        let info = gix_read::commit_info(root, &tip)??;
+                        if !info.parents.is_empty() {
+                            index_non_empty_pack(&commits_pack, true, index_pack)?;
+                        }
                     }
 
-                    if fetch_tombstones {
-                        if !tombstones_started {
-                            let missing = missing_tombstone_oids(root, &tip).unwrap_or_default();
-                            let _ = fallback_tx.send(missing);
-                        }
+                    if fetch_tombstones && !tombstones_started {
+                        let missing = missing_tombstone_oids(root, &tip).unwrap_or_default();
+                        let _ = fallback_tx.send(missing);
                         for pack in tomb_rx {
                             if index_non_empty_pack(&pack, true, index_pack).is_none() {
                                 break;
                             }
                         }
                     }
-                    Some(ColdFetchOutcome::Fetched { tip })
+                    Some(ColdFetchOutcome::Fetched { tip, tree_listing })
                 }
             }
         })();
@@ -1791,5 +1934,58 @@ mod tests {
         // Invalid or truncated packs return None cleanly for fallback.
         assert!(extract_tombstones_from_pack(b"not a pack", &tip).is_none());
         assert!(extract_tombstones_from_pack(&pack[..pack.len() / 2], &tip).is_none());
+
+        // inspect_tip_pack must produce ls-tree -r -z --full-tree byte-for-byte
+        // parity and accurately report root-commit has_parents == false.
+        let info = inspect_tip_pack(&pack, &tip).expect("inspect_tip_pack root");
+        assert!(!info.has_parents);
+        assert_eq!(
+            info.tree_oid,
+            run(&["rev-parse", &format!("{tip}^{{tree}}")])
+        );
+        let git_ls_z = Command::new("git")
+            .current_dir(tmp.path())
+            .args(["ls-tree", "-r", "-z", "--full-tree", &tip])
+            .output()
+            .unwrap()
+            .stdout;
+        assert_eq!(info.listing, git_ls_z);
+
+        // Second commit with parent must report has_parents == true.
+        std::fs::write(tmp.path().join("project/a/normal/__value"), b"val2").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "c2"]);
+        let tip2 = run(&["rev-parse", "HEAD"]);
+        let revs2 = run(&[
+            "rev-list",
+            "-n",
+            "1",
+            "--objects",
+            "--filter=blob:none",
+            &tip2,
+        ]);
+        let mut pack_child2 = Command::new("git")
+            .current_dir(tmp.path())
+            .args(["pack-objects", "--stdout", "-q"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        pack_child2
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(revs2.as_bytes())
+            .unwrap();
+        let pack2 = pack_child2.wait_with_output().unwrap().stdout;
+        let info2 = inspect_tip_pack(&pack2, &tip2).expect("inspect_tip_pack child");
+        assert!(info2.has_parents);
+        let git_ls_z2 = Command::new("git")
+            .current_dir(tmp.path())
+            .args(["ls-tree", "-r", "-z", "--full-tree", &tip2])
+            .output()
+            .unwrap()
+            .stdout;
+        assert_eq!(info2.listing, git_ls_z2);
     }
 }

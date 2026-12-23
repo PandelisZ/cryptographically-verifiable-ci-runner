@@ -1184,3 +1184,56 @@ fn remove_is_transactional_and_rolls_back_on_error() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].key, envs[5].key);
 }
+
+/// A batch that overwrites the same key more than once stamps only the latest
+/// `metadata_log` entry for that key (matching `ORDER BY timestamp DESC,
+/// rowid DESC LIMIT 1`), leaves a 0-byte WAL, and advances the timestamp past
+/// the pre-commit write time.
+#[test]
+fn batch_rowid_stamping_deduplicates_repeated_writes_to_same_key() {
+    let (_t, root) = init_repo();
+    let gs = GitMetaStore::new(repo(&root));
+    let m1 = hex64(0xe1);
+    let m2 = hex64(0xe2);
+    gs.put_manifest(&m1, &manifest("seed")).unwrap();
+
+    let batch = gs.batch().unwrap();
+    let sk = hex64(7);
+    gs.put_for_test(A, S1, &sk, None, &env("first", &m1))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    gs.put_for_test(A, S1, &sk, None, &env("second", &m2))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let finish_start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(batch.finish().unwrap().is_empty());
+
+    let wal = root.join(".git/git-meta.sqlite-wal");
+    assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+
+    let db = rusqlite::Connection::open(root.join(".git/git-meta.sqlite")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT rowid, timestamp FROM metadata_log WHERE key LIKE 'vci:attestation:%' ORDER BY rowid ASC")
+        .unwrap();
+    let entries: Vec<(i64, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        entries.len(),
+        2,
+        "expected 2 log rows for overwritten key: {entries:?}"
+    );
+    assert!(
+        entries[0].1 < finish_start,
+        "earlier log row should not be restamped: {entries:?} vs {finish_start}"
+    );
+    assert!(
+        entries[1].1 >= finish_start,
+        "latest log row should be stamped at finish: {entries:?} vs {finish_start}"
+    );
+}

@@ -5,7 +5,7 @@
 //! or missing objects) falls back cleanly to the `git` CLI.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -49,10 +49,11 @@ pub(crate) struct CommitInfo {
     pub committer_time: i64,
 }
 
-/// Reusable in-process blob reader for `meta::Reader` (`Send` via `OdbHandleArc`).
+/// Reusable in-process blob and tree reader for `meta::Reader` (`Send` via `OdbHandleArc`).
 pub(crate) struct BlobReader {
     odb: gix::OdbHandleArc,
     buf: Vec<u8>,
+    tree_cache: HashMap<gix::ObjectId, Vec<u8>>,
 }
 
 impl BlobReader {
@@ -63,7 +64,18 @@ impl BlobReader {
         Some(Self {
             odb,
             buf: Vec::new(),
+            tree_cache: HashMap::new(),
         })
+    }
+
+    /// Whether `oid_hex` exists locally as a blob, without ever lazy fetching.
+    pub(crate) fn has_blob(&self, oid_hex: &str) -> Option<bool> {
+        let id = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
+        match self.odb.try_header(&id) {
+            Ok(Some(h)) => Some(h.kind == Kind::Blob),
+            Ok(None) => Some(false),
+            Err(_) => None,
+        }
     }
 
     /// Read a blob by hex OID without ever triggering a lazy fetch.
@@ -81,6 +93,94 @@ impl BlobReader {
             ))),
             Err(_) => None,
         }
+    }
+
+    /// Read every blob in `oids` that is present locally using this already-open ODB.
+    pub(crate) fn read_blobs(
+        &mut self,
+        oids: &BTreeSet<String>,
+    ) -> Option<BTreeMap<String, Vec<u8>>> {
+        let mut out = BTreeMap::new();
+        for o in oids {
+            let Ok(id) = gix::ObjectId::from_hex(o.as_bytes()) else {
+                continue;
+            };
+            self.buf.clear();
+            match self.odb.try_find(&id, &mut self.buf) {
+                Ok(Some(data)) if data.kind == Kind::Blob => {
+                    out.insert(o.clone(), data.data.to_vec());
+                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(_) => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Resolve `commit_oid`'s root tree object id without lazy fetching.
+    pub(crate) fn commit_tree_id(&mut self, commit_oid: &str) -> Option<gix::ObjectId> {
+        let id = gix::ObjectId::from_hex(commit_oid.as_bytes()).ok()?;
+        self.buf.clear();
+        match self.odb.try_find(&id, &mut self.buf) {
+            Ok(Some(data)) if data.kind == Kind::Commit => {
+                gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1)
+                    .ok()
+                    .map(|c| c.tree())
+            }
+            _ => None,
+        }
+    }
+
+    /// Look up `path` (slash-separated) under `root_tree`, caching intermediate
+    /// tree objects so lookups sharing prefixes read each subtree once.
+    ///
+    /// Returns `Some(Some(hex_oid))` if found as a blob, `Some(None)` if the
+    /// path is definitely absent or not a blob, or `None` if an intermediate
+    /// tree is missing or unreadable.
+    pub(crate) fn lookup_blob_in_tree(
+        &mut self,
+        root_tree: gix::ObjectId,
+        path: &str,
+    ) -> Option<Option<String>> {
+        let mut parts = path.split('/').peekable();
+        let mut cur = root_tree;
+        while let Some(part) = parts.next() {
+            if part.is_empty() {
+                return Some(None);
+            }
+            if !self.tree_cache.contains_key(&cur) {
+                self.buf.clear();
+                match self.odb.try_find(&cur, &mut self.buf) {
+                    Ok(Some(data)) if data.kind == Kind::Tree => {
+                        self.tree_cache.insert(cur, data.data.to_vec());
+                    }
+                    _ => return None,
+                }
+            }
+            let raw = self.tree_cache.get(&cur)?;
+            let tree = gix::objs::TreeRef::from_bytes(raw, gix::hash::Kind::Sha1).ok()?;
+            let mut found = None;
+            for entry in tree.entries {
+                if entry.filename.as_bytes() == part.as_bytes() {
+                    found = Some((entry.mode, entry.oid.to_owned()));
+                    break;
+                }
+            }
+            let Some((mode, oid)) = found else {
+                return Some(None);
+            };
+            if parts.peek().is_some() {
+                if !mode.is_tree() {
+                    return Some(None);
+                }
+                cur = oid;
+            } else if !mode.is_tree() && !mode.is_commit() {
+                return Some(Some(oid.to_hex().to_string()));
+            } else {
+                return Some(None);
+            }
+        }
+        Some(None)
     }
 }
 
@@ -578,6 +678,48 @@ pub(crate) fn read_blobs(
         }
     }
     Some(out)
+}
+
+pub(crate) struct PresentAndSmall {
+    pub(crate) sizes: BTreeMap<String, u64>,
+    pub(crate) small: BTreeMap<String, Vec<u8>>,
+}
+
+/// Read the size of every locally-present blob in `oids`, and simultaneously
+/// read the bytes of those whose size is `<= inline_max`, in a single isolated
+/// `gix` open (without ever lazy fetching).
+pub(crate) fn present_sizes_and_read_small(
+    root: &Utf8Path,
+    oids: &BTreeSet<String>,
+    inline_max: usize,
+) -> Option<PresentAndSmall> {
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let mut sizes = BTreeMap::new();
+    let mut small = BTreeMap::new();
+    let mut buf = Vec::new();
+    for o in oids {
+        let id = gix::ObjectId::from_hex(o.as_bytes()).ok()?;
+        match odb.try_header(&id) {
+            Ok(Some(h)) if h.kind == Kind::Blob => {
+                sizes.insert(o.clone(), h.size);
+                if usize::try_from(h.size).is_ok_and(|n| n <= inline_max) {
+                    buf.clear();
+                    match odb.try_find(&id, &mut buf) {
+                        Ok(Some(data)) if data.kind == Kind::Blob => {
+                            small.insert(o.clone(), data.data.to_vec());
+                        }
+                        Ok(_) => {}
+                        Err(_) => return None,
+                    }
+                }
+            }
+            Ok(Some(_)) | Ok(None) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(PresentAndSmall { sizes, small })
 }
 
 /// All subtrees reachable from `tree_oid` (including `tree_oid` itself) that
@@ -1226,6 +1368,38 @@ pub(crate) fn merge_base(root: &Utf8Path, a: &str, b: &str) -> Option<Option<Str
         Err(gix::repository::merge_base::Error::NotFound { .. }) => Some(None),
         Err(_) => None,
     }
+}
+
+/// Count commits reachable from `commit_oid` (`git rev-list --count <commit>`),
+/// without ever lazy fetching. Returns `None` if any reachable commit is
+/// missing or unreadable so the caller falls back to `git rev-list`.
+pub(crate) fn rev_list_count(root: &Utf8Path, commit_oid: &str) -> Option<u64> {
+    let start = gix::ObjectId::from_hex(commit_oid.as_bytes()).ok()?;
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let mut seen: HashSet<gix::ObjectId> = HashSet::new();
+    let mut stack = vec![start];
+    let mut buf = Vec::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        buf.clear();
+        match odb.try_find(&id, &mut buf) {
+            Ok(Some(data)) if data.kind == Kind::Commit => {
+                let commit =
+                    gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+                for parent in commit.parents() {
+                    if !seen.contains(&parent) {
+                        stack.push(parent);
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(seen.len() as u64)
 }
 
 /// Count commits in `exclude..include`, stopping early once `count > limit`.
@@ -4697,5 +4871,83 @@ mod tests {
         run_git(dir, &["repack", "-adq"]);
         let sig2 = pack_dir_signature(&u).unwrap();
         assert_ne!(sig1, sig2);
+    }
+
+    #[test]
+    fn blob_reader_tree_lookup_present_sizes_small_and_rev_list_count_match_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let u = Utf8PathBuf::from_path_buf(dir.to_path_buf()).unwrap();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        run_git(dir, &["config", "user.name", "t"]);
+        run_git(dir, &["config", "user.email", "t@e"]);
+
+        std::fs::create_dir_all(dir.join("a/b/c")).unwrap();
+        std::fs::write(dir.join("a/b/c/small.txt"), b"tiny").unwrap();
+        std::fs::write(dir.join("a/b/c/big.txt"), vec![b'x'; 256]).unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "c1"]);
+        let c1 = run_git(dir, &["rev-parse", "HEAD"]);
+
+        // Create a branch + merge commit to verify DAG dedup in rev_list_count.
+        run_git(dir, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(dir.join("side.txt"), b"side").unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "side1"]);
+        run_git(dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("main2.txt"), b"main2").unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "main2"]);
+        run_git(dir, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+        let head = run_git(dir, &["rev-parse", "HEAD"]);
+
+        let git_count: u64 = run_git(dir, &["rev-list", "--count", &head])
+            .parse()
+            .unwrap();
+        assert_eq!(rev_list_count(&u, &head), Some(git_count));
+        assert_eq!(rev_list_count(&u, &c1), Some(1));
+
+        let small_oid = run_git(dir, &["rev-parse", &format!("{head}:a/b/c/small.txt")]);
+        let big_oid = run_git(dir, &["rev-parse", &format!("{head}:a/b/c/big.txt")]);
+        let missing_oid = "0".repeat(40);
+
+        let mut reader = BlobReader::open(&u).expect("open BlobReader");
+        let root_tree = reader.commit_tree_id(&head).expect("commit_tree_id");
+        assert_eq!(
+            reader.lookup_blob_in_tree(root_tree, "a/b/c/small.txt"),
+            Some(Some(small_oid.clone()))
+        );
+        assert_eq!(
+            reader.lookup_blob_in_tree(root_tree, "a/b/c/big.txt"),
+            Some(Some(big_oid.clone()))
+        );
+        assert_eq!(
+            reader.lookup_blob_in_tree(root_tree, "a/b/c/nope.txt"),
+            Some(None)
+        );
+        assert_eq!(reader.lookup_blob_in_tree(root_tree, "a/b"), Some(None));
+        assert_eq!(reader.has_blob(&small_oid), Some(true));
+        assert_eq!(reader.has_blob(&missing_oid), Some(false));
+
+        let want: BTreeSet<String> = [small_oid.clone(), big_oid.clone(), missing_oid.clone()]
+            .into_iter()
+            .collect();
+        let blobs = reader.read_blobs(&want).expect("read_blobs");
+        assert_eq!(blobs.get(&small_oid).map(Vec::as_slice), Some(&b"tiny"[..]));
+        assert_eq!(blobs.get(&big_oid).map(Vec::len), Some(256));
+        assert!(!blobs.contains_key(&missing_oid));
+
+        let PresentAndSmall {
+            sizes,
+            small: small_read,
+        } = present_sizes_and_read_small(&u, &want, 16).expect("present_sizes_and_read_small");
+        assert_eq!(sizes.get(&small_oid), Some(&4));
+        assert_eq!(sizes.get(&big_oid), Some(&256));
+        assert!(!sizes.contains_key(&missing_oid));
+        assert_eq!(
+            small_read.get(&small_oid).map(Vec::as_slice),
+            Some(&b"tiny"[..])
+        );
+        assert!(!small_read.contains_key(&big_oid));
     }
 }

@@ -1807,3 +1807,106 @@ fn prefetch_stamp_skips_warm_rescan_and_invalidates_on_pack_loss_or_new_fetch() 
     assert_eq!(hyd_c.resolved, 1, "{hyd_c:?}");
     assert!(sf.list(Some(C)).unwrap()[0].error.is_none());
 }
+
+/// Warm-plan promised-row reads with an empty in-process `KEY_SNAPSHOTS` cache
+/// (the exact state after `vci_prefetch_stamp` hits in a fresh process):
+/// `read_values`, `Reader::object`, and `Reader::object_size_rows` resolve
+/// locally-present promised blobs via direct single-path tree lookup without
+/// populating `KEY_SNAPSHOTS`, while still reporting `NOT_FETCHED` for any
+/// promised row whose blob is genuinely absent from the object database.
+#[test]
+fn warm_promised_reads_resolve_without_populating_full_snapshot_cache() {
+    use vci_core::ObjectKind;
+    use vci_git::KeyHint;
+    use vci_git::meta::ObjectSizeRow;
+
+    let w = lazy_world(1);
+    let rw = repo(&w.clones[0]);
+    let sw = AttestStore::new(&rw);
+
+    let m = hex64(0xe5);
+    sw.put_manifest(&m, &manifest("warm-promised")).unwrap();
+    let obj_id = hex64(0xd5);
+    let obj_text = "d2FybS1wcm9taXNlZC1vYmplY3QtcGF5bG9hZA==".to_owned();
+    sw.put_objects(&[(ObjectKind::Hdr, obj_id.clone(), obj_text.clone())])
+        .unwrap();
+    let hint_a = KeyHint {
+        issued: 500,
+        tree: Some("0123456789abcdef".to_owned()),
+    };
+    let a_bytes = env("warm-a", &m);
+    let b_bytes = env("warm-b-unhinted", &m);
+    sw.put_hinted(A, S1, &hex64(1), Some(&hint_a), &a_bytes)
+        .unwrap();
+    // Unhinted attestation stays un-fetched by `prefetch_ahead`, so its blob
+    // remains absent from the partial clone's ODB (promisor soundness check).
+    sw.put(B, S1, &hex64(2), &b_bytes).unwrap();
+    assert_eq!(sw.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+
+    let f = fresh_clone(&w, "warm-promised-reader");
+    let rf = repo(&f);
+    let sf = AttestStore::new(&rf);
+    assert!(sf.fetch(Some("origin")).unwrap().found);
+
+    // Prefetch downloads hinted A + manifest + object, leaving rows promised.
+    let h = sf.prefetch_ahead().unwrap();
+    assert!(h.error.is_none(), "{h:?}");
+
+    // Simulate a fresh warm-plan process: empty in-process KEY_SNAPSHOTS,
+    // prefetch stamp hits without populating KEY_SNAPSHOTS.
+    vci_git::meta::clear_snapshot_cache_for_test(&f);
+    let h_warm = sf.prefetch_ahead().unwrap();
+    assert_eq!((h_warm.fetched, h_warm.resolved), (0, 0));
+    assert_eq!(vci_git::meta::snapshot_cache_len_for_test(&f), 0);
+
+    struct ResetPromised<'a>(&'a camino::Utf8Path);
+    impl Drop for ResetPromised<'_> {
+        fn drop(&mut self) {
+            vci_git::meta::set_read_promised_blobs(self.0, false);
+        }
+    }
+    vci_git::meta::set_read_promised_blobs(&f, true);
+    let _reset = ResetPromised(&f);
+
+    // 1. `read_values` resolves promised A (blob present) and marks promised B
+    //    (blob absent) as NOT_FETCHED — without triggering snapshot_keys().
+    let reader = sf.reader().unwrap();
+    let mut envs = reader.candidates(A).unwrap();
+    envs.extend(reader.candidates(B).unwrap());
+    assert_eq!(envs.len(), 2);
+    sf.read_values(&mut envs).unwrap();
+    let env_a = envs
+        .iter()
+        .find(|e| e.test_key == vci_core::test_key(A))
+        .unwrap();
+    let env_b = envs
+        .iter()
+        .find(|e| e.test_key == vci_core::test_key(B))
+        .unwrap();
+    assert_eq!(env_a.error, None);
+    assert_eq!(env_a.bytes, a_bytes);
+    assert_eq!(env_b.error.as_deref(), Some(vci_store::NOT_FETCHED));
+    assert_eq!(
+        vci_git::meta::snapshot_cache_len_for_test(&f),
+        0,
+        "read_values must not trigger full snapshot_keys() on promised rows"
+    );
+
+    // 2. `Reader::object_size_rows` and `Reader::object` also resolve the
+    //    promised format-3 object without triggering snapshot_keys().
+    let sizes = reader.object_size_rows(&[obj_id.as_str()]).unwrap();
+    assert!(
+        matches!(sizes.as_slice(), [Some(ObjectSizeRow::Blob(_))]),
+        "expected promised object blob, got {sizes:?}"
+    );
+    let got_obj = reader.object(ObjectKind::Hdr, &obj_id).unwrap();
+    assert_eq!(
+        got_obj.expect("object row").expect("readable object"),
+        obj_text.as_bytes()
+    );
+    assert_eq!(
+        vci_git::meta::snapshot_cache_len_for_test(&f),
+        0,
+        "Reader object/size lookups must not trigger full snapshot_keys()"
+    );
+}
