@@ -34,7 +34,6 @@ their lookups added at the end.
 from __future__ import annotations
 
 import importlib.machinery
-import importlib.metadata
 import json
 import os
 import platform
@@ -1064,10 +1063,108 @@ class _DistIndex:
         self._dists = dists
         self._files = None
         self._pkgs = None
+        self._has_recordless = False
         self._verified: dict = {}
 
     def _build(self):
-        self._files = {}
+        self._has_recordless = False
+        if self._dists is not None:
+            self._has_recordless = True
+            self._build_importlib()
+            return
+        files = {}
+        seen_dirs = set()
+        need_fallback = False
+        for sp in sys.path:
+            if not sp:
+                continue
+            ap = os.path.normpath(os.path.abspath(sp))
+            if ap in seen_dirs:
+                continue
+            seen_dirs.add(ap)
+            try:
+                entries = os.listdir(ap)
+            except OSError:
+                if os.path.isfile(ap):
+                    need_fallback = True
+                continue
+            prefix = ap + os.sep
+            for entry in entries:
+                low = entry.lower()
+                if low.endswith((".egg-info", ".egg")):
+                    need_fallback = True
+                    continue
+                if not low.endswith(".dist-info"):
+                    continue
+                dpath = prefix + entry
+                meta = dpath + os.sep + "METADATA"
+                if not os.path.isfile(meta):
+                    meta = dpath + os.sep + "PKG-INFO"
+                    if not os.path.isfile(meta):
+                        need_fallback = True
+                        continue
+                rec = dpath + os.sep + "RECORD"
+                if not os.path.isfile(rec):
+                    self._has_recordless = True
+                    continue
+                name = ver = None
+                try:
+                    with open(meta, "rb") as mf:
+                        for raw in mf:
+                            if raw in (b"\n", b"\r\n", b""):
+                                break
+                            if raw[:1] in (b" ", b"\t"):
+                                continue
+                            if raw[:5].lower() == b"name:" and name is None:
+                                name = _norm_dist(raw[5:].decode("utf-8", "replace").strip())
+                            elif raw[:8].lower() == b"version:" and ver is None:
+                                ver = raw[8:].decode("utf-8", "replace").strip()
+                            if name and ver:
+                                break
+                except OSError:
+                    need_fallback = True
+                    continue
+                if not name or not ver:
+                    need_fallback = True
+                    continue
+                try:
+                    with open(rec, "r", encoding="utf-8", errors="replace") as rf:
+                        text = rf.read()
+                except OSError:
+                    need_fallback = True
+                    continue
+                if '"' in text:
+                    import csv
+
+                    rows = csv.reader(text.splitlines())
+                else:
+                    rows = (line.split(",") for line in text.splitlines() if line)
+                for row in rows:
+                    if not row or not row[0]:
+                        continue
+                    rel = row[0]
+                    if os.path.isabs(rel):
+                        p = os.path.normpath(rel)
+                    elif ".." in rel or "//" in rel or rel.startswith("./"):
+                        p = os.path.normpath(prefix + rel)
+                    else:
+                        p = prefix + (rel if os.sep == "/" else rel.replace("/", os.sep))
+                    spec = None
+                    if len(row) > 1 and row[1] and "=" in row[1]:
+                        mode, val = row[1].split("=", 1)
+                        if mode:
+                            spec = (mode, val)
+                    files.setdefault(p, (name, ver, spec))
+        self._files = files
+        if need_fallback:
+            self._has_recordless = True
+            self._build_importlib(merge=True)
+
+    def _build_importlib(self, merge=False):
+        import importlib.metadata
+
+        if not merge:
+            self._files = {}
         dists = self._dists if self._dists is not None else importlib.metadata.distributions()
         for dist in dists:
             try:
@@ -1125,6 +1222,12 @@ class _DistIndex:
 
     def lookup_module(self, modname: str):
         """Fallback via packages_distributions (only for dists without a RECORD)."""
+        if self._files is None:
+            self._build()
+        if not self._has_recordless:
+            return None
+        import importlib.metadata
+
         if self._pkgs is None:
             try:
                 self._pkgs = importlib.metadata.packages_distributions()
