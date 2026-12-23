@@ -1040,6 +1040,8 @@ jobs:
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the store CLI test compile
         run: scripts/ci-bg.sh wait store-cli-compile
+      - name: Warm the Go build cache
+        run: scripts/ci-warm-gocache.sh
       - name: Wait for PostgreSQL and sqld 0.24.32
         run: scripts/ci-bg.sh wait store-cli-services
       - name: Stores end to end (SQLite, PostgreSQL, git-meta)
@@ -1076,6 +1078,8 @@ jobs:
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the libSQL store CLI test compile
         run: scripts/ci-bg.sh wait store-cli-compile
+      - name: Warm the Go build cache
+        run: scripts/ci-warm-gocache.sh
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
       - name: libSQL store end to end
@@ -1113,6 +1117,8 @@ jobs:
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the credential test compile
         run: scripts/ci-bg.sh wait credential-compile
+      - name: Warm the Go build cache
+        run: scripts/ci-warm-gocache.sh
       - name: Store selection and libSQL tokens against a server that checks them
         run: scripts/ci-credential-tests.sh
 
