@@ -36,7 +36,7 @@ use crate::vitest::apply_env;
 const DIRECT_PROBE_ENV: &str = "VCI_RAILS_DIRECT_PROBE";
 const FAST_BUNDLE_ENV: &str = "VCI_RAILS_FAST_BUNDLE";
 const RAILS_DIRECT_PROBE_CACHE_BUCKET: &str = "rails-direct-probe-v2";
-const RAILS_FAST_BUNDLE_CACHE_BUCKET: &str = "rails-fast-bundle-v1";
+const RAILS_FAST_BUNDLE_CACHE_BUCKET: &str = "rails-fast-bundle-v2";
 const RUBY_PROBE_FILE: &str = "vci_probe.rb";
 const RSPEC_GEMS: &[&str] = &[
     "rspec-core",
@@ -1978,11 +1978,201 @@ pub(crate) struct TrackedFileEntry {
     pub(crate) sha256: Option<String>,
 }
 
-fn is_stat_racy(st: &StatFingerprint, written_at_sec: i64) -> bool {
+pub(crate) fn is_stat_racy(st: &StatFingerprint, written_at_sec: i64) -> bool {
     st.mtime_sec >= written_at_sec
         || st.ctime_sec >= written_at_sec
         || (st.mtime_nsec == 0 && st.mtime_sec.saturating_add(1) >= written_at_sec)
         || (st.ctime_nsec == 0 && st.ctime_sec.saturating_add(1) >= written_at_sec)
+}
+
+/// Path representation that stays identical across fresh clones/worktrees for
+/// files inside `project_dir` or `repo_root` while keeping external system
+/// paths absolute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum RelocatablePath {
+    Project(String),
+    Repo(String),
+    Absolute(String),
+}
+
+impl RelocatablePath {
+    pub(crate) fn from_path(
+        path: &Path,
+        project_dir: &Utf8Path,
+        repo_root: &Utf8Path,
+    ) -> Option<Self> {
+        if let Some(rel) = strip_prefix_flexible(path, project_dir.as_std_path()) {
+            return Some(Self::Project(rel.to_str()?.to_owned()));
+        }
+        if repo_root != project_dir
+            && let Some(rel) = strip_prefix_flexible(path, repo_root.as_std_path())
+        {
+            return Some(Self::Repo(rel.to_str()?.to_owned()));
+        }
+        Some(Self::Absolute(path.to_str()?.to_owned()))
+    }
+
+    pub(crate) fn resolve(&self, project_dir: &Utf8Path, repo_root: &Utf8Path) -> PathBuf {
+        match self {
+            Self::Project(rel) if rel.is_empty() => project_dir.as_std_path().to_path_buf(),
+            Self::Project(rel) => project_dir.as_std_path().join(rel),
+            Self::Repo(rel) if rel.is_empty() => repo_root.as_std_path().to_path_buf(),
+            Self::Repo(rel) => repo_root.as_std_path().join(rel),
+            Self::Absolute(abs) => PathBuf::from(abs),
+        }
+    }
+
+    pub(crate) fn is_in_repo(&self) -> bool {
+        matches!(self, Self::Project(_) | Self::Repo(_))
+    }
+
+    pub(crate) fn hash_into(&self, h: &mut Sha256) {
+        match self {
+            Self::Project(rel) => {
+                h.update(b"P\0");
+                h.update(rel.as_bytes());
+                h.update(b"\0");
+            }
+            Self::Repo(rel) => {
+                h.update(b"R\0");
+                h.update(rel.as_bytes());
+                h.update(b"\0");
+            }
+            Self::Absolute(abs) => {
+                h.update(b"A\0");
+                h.update(abs.as_bytes());
+                h.update(b"\0");
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RelocatableTrackedFile {
+    pub(crate) path: RelocatablePath,
+    pub(crate) origin_path: String,
+    pub(crate) stat: StatFingerprint,
+    #[serde(default)]
+    pub(crate) sha256: Option<String>,
+}
+
+pub(crate) fn collect_relocatable_tracked_file_at(
+    path: &Path,
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    reject_symlinks: bool,
+    written_at_sec: i64,
+) -> Option<RelocatableTrackedFile> {
+    let rpath = RelocatablePath::from_path(path, project_dir, repo_root)?;
+    if reject_symlinks {
+        let lmeta = std::fs::symlink_metadata(path).ok()?;
+        if !lmeta.file_type().is_file() {
+            return None;
+        }
+    }
+    let stat = stat_fingerprint(path)?;
+    #[cfg(unix)]
+    if (stat.mode & 0o170000) != 0o100000 {
+        return None;
+    }
+    #[cfg(not(unix))]
+    if !path.is_file() {
+        return None;
+    }
+    let sha256 = if rpath.is_in_repo() || is_stat_racy(&stat, written_at_sec) {
+        Some(sha256_file_hex(path)?)
+    } else {
+        None
+    };
+    Some(RelocatableTrackedFile {
+        path: rpath,
+        origin_path: path.to_string_lossy().into_owned(),
+        stat,
+        sha256,
+    })
+}
+
+pub(crate) fn verify_relocatable_tracked_file(
+    entry: &RelocatableTrackedFile,
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    written_at_sec: i64,
+    reject_symlinks: bool,
+) -> bool {
+    let resolved = entry.path.resolve(project_dir, repo_root);
+    if reject_symlinks {
+        let Ok(lmeta) = std::fs::symlink_metadata(&resolved) else {
+            return false;
+        };
+        if !lmeta.file_type().is_file() {
+            return false;
+        }
+    }
+    let Some(st) = stat_fingerprint(&resolved) else {
+        return false;
+    };
+    #[cfg(unix)]
+    if (st.mode & 0o170000) != 0o100000 {
+        return false;
+    }
+    let same_origin =
+        !entry.origin_path.is_empty() && resolved.to_string_lossy().as_ref() == entry.origin_path;
+    if same_origin && st == entry.stat && !is_stat_racy(&st, written_at_sec) {
+        return true;
+    }
+    if st.size != entry.stat.size {
+        return false;
+    }
+    let Some(expected_sha256) = entry.sha256.as_deref() else {
+        return false;
+    };
+    let Some(actual_sha256) = sha256_file_hex(&resolved) else {
+        return false;
+    };
+    actual_sha256 == expected_sha256
+}
+
+/// Deterministic SHA-256 of immediate directory entries (sorted `(name, kind,
+/// size)`), independent of inodes, timestamps, and absolute parent paths.
+pub(crate) fn hash_dir_immediate_entries(dir: &Path) -> Option<String> {
+    let meta = std::fs::metadata(dir).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        entries.push((name, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = Sha256::new();
+    h.update(b"vci-dir-entries-v1\0");
+    h.update((entries.len() as u64).to_le_bytes());
+    for (name, path) in entries {
+        let lmeta = std::fs::symlink_metadata(&path).ok()?;
+        let ft = lmeta.file_type();
+        h.update((name.len() as u64).to_le_bytes());
+        h.update(name.as_bytes());
+        h.update(b"\0");
+        if ft.is_dir() {
+            h.update(b"D\0");
+        } else if ft.is_file() {
+            h.update(b"F");
+            h.update(lmeta.len().to_le_bytes());
+            h.update(b"\0");
+        } else if ft.is_symlink() {
+            let target = std::fs::read_link(&path).ok()?;
+            let tstr = target.to_string_lossy();
+            h.update(b"L");
+            h.update((tstr.len() as u64).to_le_bytes());
+            h.update(tstr.as_bytes());
+            h.update(b"\0");
+        } else {
+            return None;
+        }
+    }
+    Some(hex::encode(h.finalize()))
 }
 
 pub(crate) fn collect_tracked_file_at(
@@ -2015,10 +2205,6 @@ pub(crate) fn collect_tracked_file_at(
         stat,
         sha256,
     })
-}
-
-pub(crate) fn collect_tracked_file(path: &Path, reject_symlinks: bool) -> Option<TrackedFileEntry> {
-    collect_tracked_file_at(path, reject_symlinks, current_unix_secs())
 }
 
 pub(crate) fn verify_tracked_file(
@@ -2277,7 +2463,7 @@ fn locate_sqlite_gem_root(
     None
 }
 
-fn strip_prefix_flexible(path: &Path, root: &Path) -> Option<PathBuf> {
+pub(crate) fn strip_prefix_flexible(path: &Path, root: &Path) -> Option<PathBuf> {
     if let Ok(rel) = path.strip_prefix(root) {
         return Some(rel.to_path_buf());
     }
@@ -2302,7 +2488,7 @@ fn path_inside_any(path: &Path, roots: &[&Path]) -> bool {
     false
 }
 
-fn sha256_file_hex(path: &Path) -> Option<String> {
+pub(crate) fn sha256_file_hex(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     Some(hex::encode(Sha256::digest(&bytes)))
 }
@@ -2601,37 +2787,164 @@ fn hash_optional_bytes(h: &mut Sha256, label: &str, path: &Path) -> Option<()> {
     }
 }
 
-fn hash_stat_fp(h: &mut Sha256, st: &StatFingerprint) {
-    h.update(st.size.to_le_bytes());
-    h.update(st.mtime_sec.to_le_bytes());
-    h.update(st.mtime_nsec.to_le_bytes());
-    h.update(st.ctime_sec.to_le_bytes());
-    h.update(st.ctime_nsec.to_le_bytes());
-    h.update(st.ino.to_le_bytes());
-    h.update(st.dev.to_le_bytes());
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FastBundleMeta {
+    written_at_sec: i64,
+    files: Vec<RelocatableTrackedFile>,
 }
 
-fn hash_spec_dir(h: &mut Sha256, dir: &Path) -> Option<()> {
-    let dir_st = stat_fingerprint(dir)?;
+fn hash_spec_dir_shape_portable(
+    h: &mut Sha256,
+    dir: &Path,
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    tracked_paths: &mut Vec<PathBuf>,
+) -> Option<()> {
+    let rpath = RelocatablePath::from_path(dir, project_dir, repo_root)?;
+    let meta = std::fs::metadata(dir).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
     h.update(b"specdir\0");
-    h.update(dir.to_string_lossy().as_bytes());
-    h.update(b"\0");
-    hash_stat_fp(h, &dir_st);
+    rpath.hash_into(h);
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name().into_string().ok()?;
         entries.push((name, entry.path()));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     h.update((entries.len() as u64).to_le_bytes());
     for (name, path) in entries {
-        let st = stat_fingerprint(&path)?;
+        let lmeta = std::fs::symlink_metadata(&path).ok()?;
+        if !lmeta.file_type().is_file() {
+            return None;
+        }
+        h.update((name.len() as u64).to_le_bytes());
         h.update(name.as_bytes());
         h.update(b"\0");
-        hash_stat_fp(h, &st);
+        h.update(lmeta.len().to_le_bytes());
+        h.update(b"\0");
+        tracked_paths.push(path);
     }
     Some(())
+}
+
+fn is_ext_build_log(name: &str) -> bool {
+    matches!(name, "mkmf.log" | "gem_make.out")
+}
+
+fn hash_ext_dir_shape_recursive(
+    h: &mut Sha256,
+    dir: &Path,
+    tracked_paths: &mut Vec<PathBuf>,
+) -> Option<()> {
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        if is_ext_build_log(&name) {
+            continue;
+        }
+        entries.push((name, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    h.update((entries.len() as u64).to_le_bytes());
+    for (name, path) in entries {
+        let lmeta = std::fs::symlink_metadata(&path).ok()?;
+        let ft = lmeta.file_type();
+        h.update((name.len() as u64).to_le_bytes());
+        h.update(name.as_bytes());
+        h.update(b"\0");
+        if ft.is_dir() {
+            h.update(b"D\0");
+            hash_ext_dir_shape_recursive(h, &path, tracked_paths)?;
+        } else if ft.is_file() {
+            if name == "gem.build_complete" {
+                h.update(b"C");
+                h.update(lmeta.len().to_le_bytes());
+                h.update(b"\0");
+                tracked_paths.push(path);
+            } else {
+                h.update(b"F");
+                h.update(lmeta.len().to_le_bytes());
+                h.update(b"\0");
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn hash_ext_dir_shape_portable(
+    h: &mut Sha256,
+    dir: &Path,
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    tracked_paths: &mut Vec<PathBuf>,
+) -> Option<()> {
+    let rpath = RelocatablePath::from_path(dir, project_dir, repo_root)?;
+    let meta = std::fs::metadata(dir).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    h.update(b"extdir\0");
+    rpath.hash_into(h);
+    hash_ext_dir_shape_recursive(h, dir, tracked_paths)
+}
+
+fn build_fast_bundle_meta(
+    tracked_paths: &[PathBuf],
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+) -> Option<FastBundleMeta> {
+    let written_at_sec = current_unix_secs();
+    let mut files = Vec::with_capacity(tracked_paths.len());
+    for p in tracked_paths {
+        files.push(collect_relocatable_tracked_file_at(
+            p,
+            project_dir,
+            repo_root,
+            true,
+            written_at_sec,
+        )?);
+    }
+    Some(FastBundleMeta {
+        written_at_sec,
+        files,
+    })
+}
+
+fn verify_fast_bundle_meta(
+    meta: &FastBundleMeta,
+    tracked_paths: &[PathBuf],
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+) -> Option<bool> {
+    if meta.files.len() != tracked_paths.len() {
+        return None;
+    }
+    let mut relocated = false;
+    for (tracked, expected_path) in meta.files.iter().zip(tracked_paths.iter()) {
+        let resolved = tracked.path.resolve(project_dir, repo_root);
+        if resolved != *expected_path {
+            return None;
+        }
+        if !verify_relocatable_tracked_file(
+            tracked,
+            project_dir,
+            repo_root,
+            meta.written_at_sec,
+            true,
+        ) {
+            return None;
+        }
+        if tracked.origin_path != resolved.to_string_lossy() {
+            relocated = true;
+        }
+    }
+    Some(relocated)
 }
 
 fn collect_bundle_spec_and_ext_dirs(
@@ -2746,18 +3059,36 @@ pub(crate) fn resolve_fast_bundle(input: &FastBundleInput<'_>) -> Option<FastBun
 
     let collector_bytes = std::fs::read(input.collector).ok()?;
 
+    let rel_project = RelocatablePath::from_path(
+        input.project_dir.as_std_path(),
+        input.repo_root,
+        input.repo_root,
+    )?;
+    let rel_gemfile = RelocatablePath::from_path(
+        input.gemfile.as_std_path(),
+        input.project_dir,
+        input.repo_root,
+    )?;
+
     let mut h = Sha256::new();
-    h.update(b"vci-rails-fast-bundle-v1\0");
+    h.update(b"vci-rails-fast-bundle-v2\0");
     h.update(std::env::consts::OS.as_bytes());
     h.update(b"\0");
     h.update(std::env::consts::ARCH.as_bytes());
     h.update(b"\0");
-    h.update(input.project_dir.as_str().as_bytes());
-    h.update(b"\0");
-    h.update(input.repo_root.as_str().as_bytes());
-    h.update(b"\0");
-    h.update(input.gemfile.as_str().as_bytes());
-    h.update(b"\0");
+    rel_project.hash_into(&mut h);
+    rel_gemfile.hash_into(&mut h);
+    h.update(if bundle_cfg.isolated {
+        b"I1\0"
+    } else {
+        b"I0\0"
+    });
+    if let Some(bp) = bundle_cfg.path.as_deref() {
+        h.update(b"B1\0");
+        RelocatablePath::from_path(bp, input.project_dir, input.repo_root)?.hash_into(&mut h);
+    } else {
+        h.update(b"B0\0");
+    }
     ruby_bin.hash_into(&mut h);
 
     h.update(b"collector\0");
@@ -2805,15 +3136,24 @@ pub(crate) fn resolve_fast_bundle(input: &FastBundleInput<'_>) -> Option<FastBun
         hash_optional_bytes(&mut h, "HOME/.gemrc", &home_p.join(".gemrc"))?;
     }
 
+    let mut tracked_paths = Vec::new();
     for sd in &spec_dirs {
-        hash_spec_dir(&mut h, sd)?;
+        hash_spec_dir_shape_portable(
+            &mut h,
+            sd,
+            input.project_dir,
+            input.repo_root,
+            &mut tracked_paths,
+        )?;
     }
     for ed in &ext_dirs {
-        let st = stat_fingerprint(ed)?;
-        h.update(b"extdir\0");
-        h.update(ed.to_string_lossy().as_bytes());
-        h.update(b"\0");
-        hash_stat_fp(&mut h, &st);
+        hash_ext_dir_shape_portable(
+            &mut h,
+            ed,
+            input.project_dir,
+            input.repo_root,
+            &mut tracked_paths,
+        )?;
     }
 
     hash_env_matching(&mut h, input.env, |k| {
@@ -2828,7 +3168,6 @@ pub(crate) fn resolve_fast_bundle(input: &FastBundleInput<'_>) -> Option<FastBun
                 | "TZDIR"
                 | "XDG_CONFIG_HOME"
                 | "XDG_DATA_HOME"
-                | "XDG_CACHE_HOME"
                 | "LD_LIBRARY_PATH"
                 | "LD_PRELOAD"
                 | "DYLD_LIBRARY_PATH"
@@ -2866,12 +3205,55 @@ pub(crate) fn resolve_fast_bundle(input: &FastBundleInput<'_>) -> Option<FastBun
     })?;
 
     let cache_path = dir.join(format!("{key}.bin"));
-    let hit = cache_path.is_file() && verify_fast_bundle_envelope(cache_path.as_std_path());
+    let meta_dirs = [dir];
+    let meta_key = format!("{key}.meta");
+    let mut hit = false;
+    let mut meta_valid = false;
+    if cache_path.is_file()
+        && verify_fast_bundle_envelope(cache_path.as_std_path())
+        && let Some(meta) = read_checked_cache::<FastBundleMeta>(&meta_dirs, &meta_key)
+        && let Some(relocated) =
+            verify_fast_bundle_meta(&meta, &tracked_paths, input.project_dir, input.repo_root)
+    {
+        hit = true;
+        meta_valid = true;
+        if relocated
+            && let Some(refreshed) =
+                build_fast_bundle_meta(&tracked_paths, input.project_dir, input.repo_root)
+        {
+            write_checked_cache(&meta_dirs, &meta_key, &refreshed);
+        }
+    }
+    if !hit {
+        // Check if existing meta still matches current tracked_paths (e.g. only
+        // the .bin file is missing or tampered); otherwise remove stale .bin
+        // before updating the sidecar so a stale snapshot can never pair with
+        // newer metadata.
+        if !meta_valid
+            && read_checked_cache::<FastBundleMeta>(&meta_dirs, &meta_key)
+                .and_then(|meta| {
+                    verify_fast_bundle_meta(
+                        &meta,
+                        &tracked_paths,
+                        input.project_dir,
+                        input.repo_root,
+                    )
+                })
+                .is_none()
+        {
+            let _ = std::fs::remove_file(cache_path.as_std_path());
+            if let Some(fresh_meta) =
+                build_fast_bundle_meta(&tracked_paths, input.project_dir, input.repo_root)
+            {
+                write_checked_cache(&meta_dirs, &meta_key, &fresh_meta);
+            }
+        }
+    }
     Some(FastBundleConfig { cache_path, hit })
 }
 
 fn verify_fast_bundle_envelope(path: &Path) -> bool {
-    const MAGIC: &[u8] = b"VCI-FAST-BUNDLE-V1\n";
+    const MAGIC: &[u8] = b"VCI-FAST-BUNDLE-V2\n";
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };
@@ -3743,7 +4125,7 @@ BUNDLED WITH
         // Write valid SHA-256 enveloped snapshot -> hit == true.
         let body = b"fake-marshal-payload";
         let sha = hex::encode(Sha256::digest(body));
-        let mut raw = format!("VCI-FAST-BUNDLE-V1\n{sha}\n").into_bytes();
+        let mut raw = format!("VCI-FAST-BUNDLE-V2\n{sha}\n").into_bytes();
         raw.extend_from_slice(body);
         std::fs::create_dir_all(first.cache_path.parent().unwrap()).unwrap();
         std::fs::write(&first.cache_path, &raw).unwrap();
@@ -3770,5 +4152,163 @@ BUNDLED WITH
         let after_spec = resolve_fast_bundle(&input).expect("eligible");
         assert_ne!(after_spec.cache_path, first.cache_path);
         assert!(!after_spec.hit);
+    }
+
+    #[test]
+    fn fast_bundle_key_and_hit_are_relocatable_across_clones_and_fail_closed() {
+        use std::ffi::OsString;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let cache = base.join("xdg-cache");
+        let outdir = base.join("out");
+        let tmpdir = base.join("tmp");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&outdir).unwrap();
+        std::fs::create_dir_all(&tmpdir).unwrap();
+        let collector = base.join("vci_collector.rb");
+        std::fs::write(&collector, "# collector v2\n").unwrap();
+
+        let make_clone = |name: &str, mkmf_log_body: &str| -> (Utf8PathBuf, Utf8PathBuf) {
+            let repo = base.join(name);
+            let proj = repo.join("demo/rails-app");
+            let specs_dir = proj.join("vendor/bundle/ruby/3.4.0/specifications");
+            let ext_dir =
+                proj.join("vendor/bundle/ruby/3.4.0/extensions/x86_64-linux/3.4.0/json-3.0.2");
+            std::fs::create_dir_all(&specs_dir).unwrap();
+            std::fs::create_dir_all(&ext_dir).unwrap();
+            std::fs::create_dir_all(proj.join(".bundle")).unwrap();
+            std::fs::write(
+                proj.join("Gemfile"),
+                "source 'https://rubygems.org'\ngem 'rake', '13.2.1'\n",
+            )
+            .unwrap();
+            std::fs::write(
+                proj.join("Gemfile.lock"),
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    rake (13.2.1)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rake (= 13.2.1)\n\nBUNDLED WITH\n   4.0.9\n",
+            )
+            .unwrap();
+            std::fs::write(
+                specs_dir.join("rake-13.2.1.gemspec"),
+                "Gem::Specification.new { |s| s.name = 'rake' }\n",
+            )
+            .unwrap();
+            std::fs::write(ext_dir.join("gem.build_complete"), "").unwrap();
+            std::fs::write(ext_dir.join("parser.so"), b"fake-so-bytes").unwrap();
+            std::fs::write(ext_dir.join("mkmf.log"), mkmf_log_body).unwrap();
+            std::fs::write(
+                proj.join(".bundle/config"),
+                "---\nBUNDLE_PATH: \"vendor/bundle\"\nBUNDLE_DEPLOYMENT: \"true\"\n",
+            )
+            .unwrap();
+            (repo, proj)
+        };
+
+        let (repo_a, proj_a) = make_clone("clone-alpha", "build log for /tmp/clone-alpha\n");
+        let (repo_b, proj_b) = make_clone(
+            "clone-beta-longer-name",
+            "build log for /tmp/clone-beta-longer-name extra\n",
+        );
+
+        let env = Some(vec![(
+            OsString::from("XDG_CACHE_HOME"),
+            OsString::from(cache.as_str()),
+        )]);
+        let ruby_exe = std::env::current_exe().unwrap();
+
+        let fb_a = resolve_fast_bundle(&FastBundleInput {
+            ruby: ruby_exe.as_os_str(),
+            project_dir: &proj_a,
+            raw_project_dir: &proj_a,
+            repo_root: &repo_a,
+            gemfile: &proj_a.join("Gemfile"),
+            collector: &collector,
+            tmpdir: &tmpdir,
+            outdir: &outdir,
+            env: &env,
+        })
+        .expect("clone A eligible");
+        assert!(!fb_a.hit);
+
+        let body = b"relocatable-payload";
+        let sha = hex::encode(Sha256::digest(body));
+        let mut raw = format!("VCI-FAST-BUNDLE-V2\n{sha}\n").into_bytes();
+        raw.extend_from_slice(body);
+        std::fs::create_dir_all(fb_a.cache_path.parent().unwrap()).unwrap();
+        std::fs::write(&fb_a.cache_path, &raw).unwrap();
+
+        // Fresh clone B with different path, inodes, mtimes, and mkmf.log hits the exact same cache key.
+        let fb_b = resolve_fast_bundle(&FastBundleInput {
+            ruby: ruby_exe.as_os_str(),
+            project_dir: &proj_b,
+            raw_project_dir: &proj_b,
+            repo_root: &repo_b,
+            gemfile: &proj_b.join("Gemfile"),
+            collector: &collector,
+            tmpdir: &tmpdir,
+            outdir: &outdir,
+            env: &env,
+        })
+        .expect("clone B eligible");
+        assert_eq!(
+            fb_b.cache_path, fb_a.cache_path,
+            "key must be relocatable across clones"
+        );
+        assert!(
+            fb_b.hit,
+            "clone B must hit warm XDG FastBundle cache written by clone A"
+        );
+
+        // Changing a single byte of a gemspec (same length!) in clone B fails
+        // closed via FastBundleMeta SHA-256 verification and removes stale .bin.
+        std::fs::write(
+            proj_b.join("vendor/bundle/ruby/3.4.0/specifications/rake-13.2.1.gemspec"),
+            "Gem::Specification.new { |s| s.name = 'rakE' }\n",
+        )
+        .unwrap();
+        let fb_b_edited = resolve_fast_bundle(&FastBundleInput {
+            ruby: ruby_exe.as_os_str(),
+            project_dir: &proj_b,
+            raw_project_dir: &proj_b,
+            repo_root: &repo_b,
+            gemfile: &proj_b.join("Gemfile"),
+            collector: &collector,
+            tmpdir: &tmpdir,
+            outdir: &outdir,
+            env: &env,
+        })
+        .expect("clone B edited eligible");
+        assert!(
+            !fb_b_edited.hit,
+            "same-size gemspec tamper must fail closed"
+        );
+        assert!(
+            !fb_b_edited.cache_path.exists(),
+            "stale .bin must be removed when gemspec content changes"
+        );
+
+        // Restoring gemspec and removing gem.build_complete rotates the key -> miss.
+        std::fs::write(
+            proj_b.join("vendor/bundle/ruby/3.4.0/specifications/rake-13.2.1.gemspec"),
+            "Gem::Specification.new { |s| s.name = 'rake' }\n",
+        )
+        .unwrap();
+        std::fs::remove_file(proj_b.join(
+            "vendor/bundle/ruby/3.4.0/extensions/x86_64-linux/3.4.0/json-3.0.2/gem.build_complete",
+        ))
+        .unwrap();
+        let fb_b_no_ext = resolve_fast_bundle(&FastBundleInput {
+            ruby: ruby_exe.as_os_str(),
+            project_dir: &proj_b,
+            raw_project_dir: &proj_b,
+            repo_root: &repo_b,
+            gemfile: &proj_b.join("Gemfile"),
+            collector: &collector,
+            tmpdir: &tmpdir,
+            outdir: &outdir,
+            env: &env,
+        })
+        .expect("clone B no ext eligible");
+        assert_ne!(fb_b_no_ext.cache_path, fb_a.cache_path);
+        assert!(!fb_b_no_ext.hit);
     }
 }

@@ -583,6 +583,8 @@ module VciCollector
   module GemVerify
     @done = { gems: {}, files: {} }
     @archive_sha256 = {}
+    @preverified = {}
+    STUB_STAT_PACK = "q>q>Q>q>L>q>L>L>"
 
     module_function
 
@@ -596,11 +598,42 @@ module VciCollector
       @archive_sha256.merge!(shas) if shas.is_a?(Hash)
     end
 
+    def learn_preverified(pv)
+      @preverified.merge!(pv) if pv.is_a?(Hash) && !pv.empty?
+    end
+
+    def preverified_for_children
+      @preverified
+    end
+
+    def racy_clean_stat_bytes_stub(st, now_ns)
+      mt = st.mtime
+      ct = st.ctime
+      mt_sec = mt.tv_sec
+      mt_nsec = mt.tv_nsec
+      ct_sec = ct.tv_sec
+      ct_nsec = ct.tv_nsec
+      margin = (ct_nsec == 0 && mt_nsec == 0) ? 2_000_000_000 : 50_000_000
+      return nil if (now_ns - (ct_sec * 1_000_000_000 + ct_nsec)) < margin
+      return nil if (now_ns - (mt_sec * 1_000_000_000 + mt_nsec)) < margin
+      [st.dev, st.ino, st.size, mt_sec, mt_nsec, ct_sec, ct_nsec, st.mode].pack(STUB_STAT_PACK)
+    end
+
     def check(specs, files_by_gem)
       return [] if specs.empty?
       if !@done[:gems].empty?
         gems_done = @done[:gems]
         files_done = @done[:files]
+        pv = @preverified
+        pv_ok = !pv.empty?
+        if pv_ok && !VciCollector.written.empty?
+          written = VciCollector.written
+          pv_ok = !pv.each_value.any? do |entry|
+            root = entry[0]
+            written.each_key.any? { |w| VciCollector.inside?(w, root) }
+          end
+        end
+        now_ns = nil
         all_clean = specs.all? do |s|
           next true if s.respond_to?(:default_gem?) && s.default_gem?
           src = Gems.source_of(s)
@@ -610,9 +643,33 @@ module VciCollector
           next true if files.nil? || files.empty?
           gt = gems_done[s.full_name]
           next false unless gt && gt.empty?
+          pv_entry = pv_ok ? pv[s.full_name] : nil
           files.all? do |f|
             r = files_done[[s.full_name, f]]
-            r && r[0].nil?
+            next true if r && r[0].nil?
+            next false unless pv_entry
+            root = pv_entry[0]
+            cfiles = pv_entry[1]
+            next false unless VciCollector.inside?(f, root)
+            want_st = cfiles[f.delete_prefix("#{root}/")]
+            next false unless want_st
+            fst = begin
+              VciCollector.quiet { Real.lstat(f) }
+            rescue SystemCallError
+              nil
+            end
+            next false unless fst && !fst.symlink? && fst.file?
+            unless now_ns
+              t = Time.now
+              now_ns = t.tv_sec * 1_000_000_000 + t.tv_nsec
+            end
+            fst_bin = racy_clean_stat_bytes_stub(fst, now_ns)
+            if fst_bin && fst_bin == want_st
+              files_done[[s.full_name, f]] = [nil, nil]
+              true
+            else
+              false
+            end
           end
         end
         return [] if all_clean
@@ -4302,7 +4359,7 @@ module VciCollector
           end
           before = tmp_entries
           disconnect
-          pipeline = (BOOT_PROBE_FILE.nil? || VciCollector.quiet { Real.file?(BOOT_PROBE_FILE) }) &&
+          pipeline = (pending_share || BOOT_PROBE_FILE.nil? || VciCollector.quiet { Real.file?(BOOT_PROBE_FILE) }) &&
                      !Zygote.on? && idx < files.size - 1
           done_r, done_w = pipeline ? VciCollector.quiet { IO.pipe } : [nil, nil]
           pid = fork_own
@@ -4784,22 +4841,109 @@ module VciCollector
                      "#{e.message}); each file's process writes all of its output"
       end
 
-      # Overlap `GemVerify.check` and writing `shared-<pid>.jsonl` with the
-      # first file of a single-slot group: Phase 1 (boot probe + record
-      # classification + `fold_probes` before any test file touches the repo)
-      # completes synchronously and signals `"K"` (or `"F"` on boot-probe
-      # mismatch); Phase 2 (`GemVerify.check` + file writes) runs concurrently
-      # with File #1. Both parent and File #1 load the resulting compact
-      # `share-data-<pid>.bin` once `share_pid` closes its done pipes.
-      def share_async!
+      # Snapshot `lstat` and `dir_children` for directories touched by in-repo
+      # `:probe` records before any test file forks, without loading
+      # `:output_core`. Passed into Phase 2 `prepare_fold_probes` so concurrent
+      # File #1 writes cannot perturb boot-time probe folding.
+      def snapshot_probe_fs(repo)
+        return nil unless repo && !repo.empty?
+        lstats = {}
+        dir_children = {}
+        vc = VciCollector
+        repo_prefix = repo.end_with?("/") ? repo : "#{repo}/"
+        lstat_of = lambda do |p|
+          lstats.fetch(p) do
+            lstats[p] = begin
+              Real.lstat(p)
+            rescue SystemCallError
+              nil
+            end
+          end
+        end
+        snap_dir = lambda do |d|
+          return if dir_children.key?(d)
+          cur = d
+          chain = []
+          while cur == repo || cur.start_with?(repo_prefix)
+            break if dir_children.key?(cur)
+            chain << cur
+            break if cur == repo
+            slash = cur.rindex("/")
+            break unless slash
+            cur = slash.zero? ? "/" : cur[0, slash]
+          end
+          chain.reverse_each do |dir|
+            st = lstat_of.call(dir)
+            if !st&.directory?
+              dir_children[dir] = :not_dir
+              break
+            end
+            dir_children[dir] = begin
+              exact = {}
+              folded = {}
+              Real.dir_children(dir).each do |name|
+                exact[name] = true
+                folded[name.downcase] = true
+              end
+              [exact, folded]
+            rescue SystemCallError
+              :fallback
+            end
+          end
+        end
+        vc.records.each_key do |kind, abs|
+          next unless kind == :probe
+          next unless abs != repo && abs.start_with?(repo_prefix)
+          if !abs.ascii_only? || abs.end_with?("/") || abs.include?("//") ||
+             (abs.include?("/.") && (abs.include?("/./") || abs.include?("/../") || abs.end_with?("/.", "/..")))
+            lstat_of.call(abs)
+            cur = Real.dirname(abs)
+            while cur == repo || cur.start_with?(repo_prefix)
+              st = lstat_of.call(cur)
+              break if st
+              parent = Real.dirname(cur)
+              break if parent == cur
+              cur = parent
+            end
+            next
+          end
+          slash = abs.rindex("/")
+          next unless slash
+          dir = slash.zero? ? "/" : abs[0, slash]
+          snap_dir.call(dir)
+          ent = dir_children[dir]
+          if ent.is_a?(Array)
+            base = abs[(slash + 1)..]
+            lstat_of.call(abs) if !ent[0].key?(base) && ent[1].key?(base.downcase)
+          end
+        end
+        [lstats, dir_children]
+      rescue StandardError
+        nil
+      end
+
+      # Overlap boot/slot shared-output classification, `GemVerify.check`, and
+      # writing `shared-<pid>.jsonl` with File #1 (single-slot or per-slot) or
+      # slot setup (`write: false` in `run_slots`).
+      # Phase 1 only checks boot-probe parity (fast fail-fast on mismatch) and
+      # snapshots in-repo `:probe` directories (~0.3-3 ms, zero `:output_core`
+      # lazy load), then immediately signals `"K"` so File #1 / slots fork
+      # without waiting for shared-output serialization. Phase 2 runs
+      # concurrently and signals completion by closing its done pipes after
+      # atomically renaming `share-data-<pid>.bin`.
+      def share_async!(write: true, check_boot_probe: true)
         @shared = nil
         @base = nil
         @pending_share = nil
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        name = "shared-#{Process.pid}.jsonl"
+        name = write ? "shared-#{Process.pid}.jsonl" : nil
         data_path = File.join(OUT, "batch", "share-data-#{Process.pid}.bin")
-        VciCollector.start_delta!(@loader_checks)
-        dl = snapshot_dl
+        if write && OWN_OUTPUT
+          VciCollector.start_delta!(@loader_checks)
+          dl = snapshot_dl
+        else
+          dl = nil
+        end
         go_r, go_w = VciCollector.quiet { IO.pipe }
         p_done_r, p_done_w = VciCollector.quiet { IO.pipe }
         f_done_r, f_done_w = VciCollector.quiet { IO.pipe }
@@ -4813,23 +4957,24 @@ module VciCollector
             go_r.close
             p_done_r.close
             f_done_r.close
-            on_ready = lambda do
-              unless signaled
-                signaled = true
-                go_w.write("K")
-                go_w.close
-              end
-            end
-            data = VciCollector.quiet { shared_output(name, on_ready: on_ready) }
-            if data[:boot_probe_failed]
-              unless signaled
+            if check_boot_probe && Probe.boot_captured? && BOOT_PROBE_FILE && !BOOT_PROBE_FILE.empty? &&
+               !VciCollector.quiet { Real.file?(BOOT_PROBE_FILE) }
+              unless VciCollector.quiet { Probe.check_boot_probe_fast! }
                 signaled = true
                 go_w.write("F")
                 go_w.close
+                code = 0
+                Process.exit!(code)
               end
-              code = 0
+            end
+            pre_fs = VciCollector.quiet { snapshot_probe_fs(VciCollector.repo) }
+            signaled = true
+            go_w.write("K")
+            go_w.close
+            data = VciCollector.quiet { shared_output(name, pre_fs: pre_fs, write_boot_probe: check_boot_probe) }
+            if data[:boot_probe_failed]
+              code = 1
             else
-              on_ready.call
               VciCollector.quiet do
                 File.binwrite("#{data_path}.tmp", Marshal.dump(data))
                 File.rename("#{data_path}.tmp", data_path)
@@ -4865,7 +5010,7 @@ module VciCollector
         end
         FastBundle.clear_pending_write!
         { pid: pid, p_done_r: p_done_r, f_done_r: f_done_r, data_path: data_path,
-          name: name, dl: dl, started: started }
+          name: name, dl: dl, started: started, write: write }
       rescue StandardError => e
         @shared = nil
         @base = nil
@@ -4885,12 +5030,28 @@ module VciCollector
         raise "its process ended (#{st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"})" unless st.success?
         blob = VciCollector.quiet { File.binread(pending[:data_path]) }
         data = Marshal.load(blob) # rubocop:disable Security/MarshalLoad
-        apply_share_data(data, name: pending[:name], dl: pending[:dl], write: true, started: pending[:started], warm: false)
+        apply_share_data(data, name: pending[:name], dl: pending[:dl], write: pending[:write], started: pending[:started], warm: false)
       rescue StandardError => e
         @shared = nil
         @base = nil
         $stderr.puts "vci_collector: batch: the lines its files share were not written once (#{e.class}: " \
                      "#{e.message}); each file's process writes all of its output"
+      end
+
+      # Slot side of `run_slots`'s boot `share_async!(write: false)`: wait for
+      # `boot_share_pid` to finish writing its classification + GemVerify data,
+      # then learn it before the slot forks its own shared output or File #1.
+      def await_boot_share!(boot_share)
+        return unless boot_share
+        VciCollector.quiet do
+          boot_share[:f_done_r].read
+          boot_share[:f_done_r].close
+          return unless Real.file?(boot_share[:data_path])
+          data = Marshal.load(File.binread(boot_share[:data_path])) # rubocop:disable Security/MarshalLoad
+          apply_share_data(data, name: nil, dl: nil, write: false, warm: false)
+        end
+      rescue StandardError
+        nil
       end
 
       # File #1 side of `share_async!`: wait for `share_pid` to finish writing
@@ -4918,6 +5079,7 @@ module VciCollector
         DB.learn_schema_files(data[:schema_files])
         GemVerify.learn(data[:gems])
         GemVerify.learn_archives(data[:archive_shas])
+        GemVerify.learn_preverified(data[:preverified])
         VciCollector.quiet { Output.warm! } if warm
         return unless write
         if data[:base_index] && dl && data[:extra].is_a?(Hash)
@@ -4939,20 +5101,21 @@ module VciCollector
       # $VCI_OUT/batch, if given), with what the child learnt making them.
       # The runner's checks of the batch's files (loader_check) are left
       # out: each file's process keeps its own file's only.
-      def shared_output(name, on_ready: nil)
+      def shared_output(name, on_ready: nil, pre_fs: nil, write_boot_probe: true)
         vc = VciCollector
         (@loader_checks || {}).each_key { |k| vc.delete_record(k) }
         sf = DB.schema_files_if_loaded
         (sf || []).each { |f| vc.schema_input(f) }
-        if Probe.boot_captured? && !Probe.write_boot_probe!
+        if write_boot_probe && Probe.boot_captured? && !Probe.write_boot_probe!
           return { boot_probe_failed: true }
         end
-        lines = Output.lines_of(0, shared: true, on_ready: on_ready)
+        lines = Output.lines_of(0, shared: true, on_ready: on_ready, pre_fs: pre_fs)
         send_classified = name.nil? || !OWN_OUTPUT
         out = {
           classified: send_classified ? Output.classified : nil,
           gems: GemVerify.done,
           archive_shas: GemVerify.archive_sha256s,
+          preverified: GemVerify.preverified_for_children,
           ignored: Output.ignore_memo,
           schema_files: sf
         }
@@ -5339,10 +5502,16 @@ module VciCollector
           flush
           Process.exit!(0)
         end
-        # What the boot recorded, classified once for every slot (each
-        # slot's own shared output then only classifies what its setup
-        # recorded).
-        if share!(write: false) == :boot_probe_failed
+        # What the boot recorded, classified and GemVerified once for every
+        # slot in parallel with the slots' own `after_fork_hooks` setup.
+        boot_share = nil
+        if SHARED_OUTPUT && OUT
+          boot_share = share_async!(write: false, check_boot_probe: true)
+          if boot_share == :boot_probe_failed
+            flush
+            Process.exit!(1)
+          end
+        elsif share!(write: false) == :boot_probe_failed
           flush
           Process.exit!(1)
         end
@@ -5351,8 +5520,17 @@ module VciCollector
         pids = []
         w.times do |i|
           pid = fork_own
-          return run_slot(i, work, queue, shared) if pid.nil?
+          if pid.nil?
+            boot_share[:p_done_r].close if boot_share
+            return run_slot(i, work, queue, shared, w, boot_share)
+          end
           pids << pid
+        end
+        if boot_share
+          boot_share[:f_done_r].close
+          VciCollector.quiet { boot_share[:p_done_r].read }
+          boot_share[:p_done_r].close
+          Process.wait2(boot_share[:pid]) rescue nil
         end
         first = 0
         died = []
@@ -5360,6 +5538,9 @@ module VciCollector
           _, st = Process.wait2(pid)
           first = st.exitstatus || 1 if first.zero? && !st.success?
           died << "slot #{i} ended (signal #{st.termsig})" if st.signaled?
+        end
+        if boot_share
+          VciCollector.quiet { File.unlink(boot_share[:data_path]) rescue nil }
         end
         waited_at = batch_at
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -5400,7 +5581,7 @@ module VciCollector
       # A slot's process: set up as a Rails parallel worker `i` is, then one
       # process per file (returns the file in that file's process; exits in
       # the slot's).
-      def run_slot(i, files, queue, shared)
+      def run_slot(i, files, queue, shared, w = 1, boot_share = nil)
         @slot = i
         if (root = slots_root)
           @slot_tmp = File.join(root, i.to_s)
@@ -5424,6 +5605,7 @@ module VciCollector
             status(slot: i, warmup_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round)
           end
         rescue Exception => e # rubocop:disable Lint/RescueException
+          boot_share[:f_done_r].close if boot_share && !boot_share[:f_done_r].closed?
           status(slot: i, why: "slot #{i}'s setup (Rails' after-fork hooks: its database, parallelize_setup) " \
                                "failed: #{e.class}: #{e.message.to_s.lines.first.to_s.strip}")
           take(queue, files.size, back: i)
@@ -5432,8 +5614,18 @@ module VciCollector
           Process.exit!(0)
         end
         parallel_executor!
-        share!(write: true)
-        collect_garbage!(slot: i)
+        await_boot_share!(boot_share)
+        pending_share = nil
+        share_data_path = nil
+        est_per_slot = (files.size + [w, 1].max - 1) / [w, 1].max
+        if worker_files? || files.size > w
+          if !worker_files? && SHARED_OUTPUT && OWN_OUTPUT && OUT
+            pending_share = share_async!(write: true, check_boot_probe: false)
+          else
+            share!(write: true)
+            collect_garbage!(slot: i) if should_gc_for_fork?(est_per_slot)
+          end
+        end
         first = 0
         nxt = [i, 0]
         need = Zygote.on? ? Zygote.min_samples(files.size) : nil
@@ -5445,6 +5637,9 @@ module VciCollector
               # The zygote ran the slot's remaining files and its cleanup.
               if z.signaled?
                 status(slot: i, why: "slot #{i}'s zygote ended (signal #{z.termsig})")
+              end
+              if share_data_path
+                VciCollector.quiet { File.unlink(share_data_path) rescue nil }
               end
               flush
               Process.exit!(first.nonzero? || z.exitstatus || 1)
@@ -5469,11 +5664,31 @@ module VciCollector
           else
             pid = fork_own
             if pid.nil?
+              if pending_share
+                pending_share[:p_done_r].close
+                @pending_share = { done_r: pending_share[:f_done_r], data_path: pending_share[:data_path],
+                                   name: pending_share[:name], dl: pending_share[:dl] }
+              end
               if k
                 @shard = [sh, k]
                 shard_methods!
               end
               return f
+            end
+            if pending_share
+              pending_share[:f_done_r].close
+              VciCollector.quiet { Output.warm! }
+              case gc_mode_for_fork(est_per_slot)
+              when :major
+                collect_garbage!(full_mark: true, immediate_sweep: true, slot: i)
+              when :major_lazy
+                collect_garbage!(full_mark: true, immediate_sweep: false, slot: i)
+              when :minor
+                collect_garbage!(full_mark: false, immediate_sweep: true, slot: i)
+              end
+              finish_share_async(pending_share, warmed: true)
+              share_data_path = pending_share[:data_path]
+              pending_share = nil
             end
             watch = watch_file(pid, f)
             c0 = Process.times
@@ -5503,6 +5718,9 @@ module VciCollector
             break
           end
           nxt = take(queue, files.size)
+        end
+        if share_data_path
+          VciCollector.quiet { File.unlink(share_data_path) rescue nil }
         end
         cleanup_slot(i)
         flush
@@ -7506,9 +7724,15 @@ end
 # === VCI_LAZY: fast_bundle ===
 module VciCollector
   module FastBundle
-    MAGIC = "VCI-FAST-BUNDLE-V1\n"
+    MAGIC = "VCI-FAST-BUNDLE-V2\n"
     MAGIC_BIN = MAGIC.b.freeze
-    FORMAT = 1
+    FORMAT = 2
+    ROOT_TOKEN = "\x00VCI_ROOT\x00".freeze
+    REPO_TOKEN = "\x00VCI_REPO\x00".freeze
+    RAW_ROOT_TOKEN = "\x00VCI_RAW_ROOT\x00".freeze
+    RAW_REPO_TOKEN = "\x00VCI_RAW_REPO\x00".freeze
+    TOKEN_PREFIX = "\x00VCI_".freeze
+    TOKEN_RE = /\x00VCI_(?:ROOT|REPO|RAW_ROOT|RAW_REPO)\x00/
 
     ConfiguredPath = Struct.new(:use_system_gems, :base_path, :path) do
       def use_system_gems?
@@ -7682,6 +7906,148 @@ module VciCollector
       nil
     end
 
+    def encode_pairs
+      pairs = []
+      seen = {}
+      add = lambda do |pfx, tok|
+        return if pfx.nil? || pfx.empty? || seen[pfx]
+        clean = pfx.end_with?("/") && pfx.bytesize > 1 ? pfx.chomp("/") : pfx
+        return if clean.empty? || seen[clean]
+        seen[clean] = true
+        pairs << [clean, tok]
+      end
+      add.call(VciCollector.root, ROOT_TOKEN)
+      add.call(VciCollector.repo, REPO_TOKEN)
+      raw_root = ENV["VCI_ROOT"].to_s
+      raw_repo = ENV["VCI_REPO"].to_s
+      add.call(raw_root, RAW_ROOT_TOKEN) unless raw_root.empty?
+      add.call(raw_repo, RAW_REPO_TOKEN) unless raw_repo.empty?
+      pairs.sort_by { |pfx, _| -pfx.bytesize }
+    end
+
+    def decode_map
+      root = VciCollector.root.to_s
+      repo = VciCollector.repo.to_s
+      raw_root = ENV["VCI_ROOT"].to_s
+      raw_repo = ENV["VCI_REPO"].to_s
+      {
+        ROOT_TOKEN => root,
+        REPO_TOKEN => repo,
+        RAW_ROOT_TOKEN => raw_root.empty? ? root : raw_root,
+        RAW_REPO_TOKEN => raw_repo.empty? ? repo : raw_repo
+      }
+    end
+
+    def valid_boundary_before?(str, idx)
+      return true if idx == 0
+      prev = str.getbyte(idx - 1)
+      return true if prev == 58 || prev == 32 || prev == 61 || prev == 34 || prev == 39 || prev == 44 || prev == 59 # : = " ' , ; space
+      idx >= 2 && str.getbyte(idx - 2) == 45 && (prev == 114 || prev == 73) # -r or -I
+    end
+
+    def valid_boundary_after?(str, after_idx)
+      return true if after_idx >= str.bytesize
+      nxt = str.getbyte(after_idx)
+      nxt == 47 || nxt == 58 || nxt == 32 || nxt == 34 || nxt == 39 || nxt == 44 || nxt == 59 # / : space " ' , ;
+    end
+
+    def relocate_encode_str(str, pairs)
+      raise ArgumentError, "sentinel collision" if str.include?(TOKEN_PREFIX)
+      out = str
+      pairs.each do |pfx, tok|
+        next unless out.include?(pfx)
+        res = String.new(encoding: out.encoding)
+        pos = 0
+        plen = pfx.bytesize
+        while (idx = out.index(pfx, pos))
+          if valid_boundary_before?(out, idx) && valid_boundary_after?(out, idx + plen)
+            res << out.byteslice(pos, idx - pos) << tok
+            pos = idx + plen
+          else
+            res << out.byteslice(pos, idx - pos + 1)
+            pos = idx + 1
+          end
+        end
+        res << out.byteslice(pos, out.bytesize - pos)
+        out = res
+      end
+      out
+    end
+
+    def relocate_encode(obj, pairs)
+      case obj
+      when String
+        relocate_encode_str(obj, pairs)
+      when Array
+        obj.map { |e| relocate_encode(e, pairs) }
+      when Hash
+        h = {}
+        obj.each { |k, v| h[relocate_encode(k, pairs)] = relocate_encode(v, pairs) }
+        h
+      else
+        obj
+      end
+    end
+
+    def relocate_decode!(obj, map)
+      case obj
+      when String
+        return obj unless obj.include?(TOKEN_PREFIX)
+        obj.gsub!(TOKEN_RE, map)
+        obj
+      when Array
+        i = 0
+        n = obj.size
+        while i < n
+          v = obj[i]
+          if v.is_a?(String)
+            v.gsub!(TOKEN_RE, map) if v.include?(TOKEN_PREFIX)
+          elsif v.is_a?(Array) || v.is_a?(Hash)
+            relocate_decode!(v, map)
+          end
+          i += 1
+        end
+        obj
+      when Hash
+        changed_keys = nil
+        obj.each do |k, v|
+          if v.is_a?(String)
+            v.gsub!(TOKEN_RE, map) if v.include?(TOKEN_PREFIX)
+          elsif v.is_a?(Array) || v.is_a?(Hash)
+            relocate_decode!(v, map)
+          end
+          if k.is_a?(String) && k.include?(TOKEN_PREFIX)
+            (changed_keys ||= []) << [k, k.gsub(TOKEN_RE, map), v]
+          elsif k.is_a?(Array)
+            # Hash keys like [:module, path] in records_delta are mutated in place;
+            # rehash once after iteration if any element contained a token.
+            had = k.any? { |e| e.is_a?(String) && e.include?(TOKEN_PREFIX) }
+            if had
+              relocate_decode!(k, map)
+              changed_keys ||= []
+            end
+          end
+        end
+        if changed_keys
+          changed_keys.each do |old_k, new_k, v|
+            obj.delete(old_k)
+            obj[new_k] = v
+          end
+          obj.rehash
+        end
+        obj
+      else
+        obj
+      end
+    end
+
+    def env_string_delta(before_val, now_val)
+      return nil unless before_val.is_a?(String) && !before_val.empty? && now_val.is_a?(String)
+      return [:prepend, now_val[0, now_val.length - before_val.length]] if now_val.end_with?(before_val)
+      return [:append, now_val[before_val.length..]] if now_val.start_with?(before_val)
+      nil
+    end
+
     def capture_and_write!(path, pre)
       return unless pre && path && !path.empty?
       VciCollector.quiet do
@@ -7720,6 +8086,28 @@ module VciCollector
         env_now.each { |k, v| env_set[k] = v if env_before[k] != v }
         env_del = env_before.keys.reject { |k| env_now.key?(k) }
 
+        # Preserve caller-specific RUBYOPT (e.g. collector path), PATH, and
+        # BUNDLER_ORIG_* snapshots across clones by encoding deltas instead of
+        # baking Clone A's full RUBYOPT / PATH verbatim.
+        env_deltas = {}
+        %w[RUBYOPT PATH].each do |k|
+          next unless env_set.key?(k)
+          if (delta = env_string_delta(env_before[k], env_now[k]))
+            env_deltas[k] = delta
+            env_set.delete(k)
+          end
+        end
+        orig_env_copies = {}
+        env_set.keys.each do |k|
+          next unless k.start_with?("BUNDLER_ORIG_")
+          src_key = k.delete_prefix("BUNDLER_ORIG_")
+          next if src_key.empty?
+          if env_before.key?(src_key) && env_set[k] == env_before[src_key]
+            orig_env_copies[k] = src_key
+            env_set.delete(k)
+          end
+        end
+
         rec_before = pre[:records]
         records_delta = []
         VciCollector.records.each do |k, v|
@@ -7755,7 +8143,8 @@ module VciCollector
         cfg = (::Bundler.configured_bundle_path rescue nil)
         setup_feat = $LOADED_FEATURES.reverse_each.find { |f| f.end_with?("/bundler/setup.rb") }
 
-        snap = {
+        pairs = encode_pairs
+        snap = relocate_encode({
           format: FORMAT,
           collector_version: VERSION,
           ruby_version: RUBY_VERSION,
@@ -7765,6 +8154,8 @@ module VciCollector
           after_load_path: $LOAD_PATH.dup,
           env_set: env_set,
           env_del: env_del,
+          env_deltas: env_deltas,
+          orig_env_copies: orig_env_copies,
           specs: specs_out,
           deps: deps_out,
           setup_feature: setup_feat,
@@ -7783,7 +8174,7 @@ module VciCollector
           reals_delta: reals_delta,
           env_keys_delta: env_keys_delta,
           collapsed_delta: collapsed_delta
-        }
+        }, pairs)
 
         @pending_write = [path, snap]
       end
@@ -7813,6 +8204,7 @@ module VciCollector
         next nil unless s.is_a?(Hash) && s[:format] == FORMAT
         next nil unless s[:collector_version] == VERSION
         next nil unless s[:ruby_version] == RUBY_VERSION && s[:ruby_platform] == RUBY_PLATFORM
+        s = relocate_decode!(s, decode_map)
         next nil unless s[:gemfile] == ENV["BUNDLE_GEMFILE"].to_s
         next nil unless $LOAD_PATH == s[:before_load_path]
         s
@@ -7822,8 +8214,19 @@ module VciCollector
       VciCollector.quiet do
         require "pathname" unless defined?(::Pathname)
         $LOAD_PATH.replace(snap[:after_load_path])
+        pre_env = {}
+        (snap[:env_deltas] || {}).each_key { |k| pre_env[k] = ENV[k] }
+        (snap[:orig_env_copies] || {}).each_value { |src| pre_env[src] = ENV[src] unless pre_env.key?(src) }
         snap[:env_set].each { |k, v| ENV[k] = v }
         snap[:env_del].each { |k| ENV.delete(k) }
+        (snap[:orig_env_copies] || {}).each do |dst, src|
+          val = pre_env[src]
+          val.nil? ? ENV.delete(dst) : (ENV[dst] = val)
+        end
+        (snap[:env_deltas] || {}).each do |k, (mode, piece)|
+          cur = pre_env[k].to_s
+          ENV[k] = mode == :prepend ? "#{piece}#{cur}" : "#{cur}#{piece}"
+        end
         if snap[:env_set].key?("GEM_HOME") || snap[:env_set].key?("GEM_PATH")
           ::Gem.paths = { "GEM_HOME" => ENV["GEM_HOME"], "GEM_PATH" => ENV["GEM_PATH"] }
         end
@@ -8854,7 +9257,7 @@ module VciCollector
       autoload_dir: "autoload_dir"
     }.freeze
 
-    def lines_of(status, unhooked = [], shared: false, base: nil, on_ready: nil)
+    def lines_of(status, unhooked = [], shared: false, base: nil, on_ready: nil, pre_fs: nil)
       @dir_reals = {}
       vc = VciCollector
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
@@ -9030,7 +9433,7 @@ module VciCollector
       # `git check-ignore` and apply folds after `on_ready` so File #1 can
       # start concurrently.
       folded = shared ? {} : nil
-      fold_prep = prepare_fold_probes(lines, seen, written, into: base && base[:folded])
+      fold_prep = prepare_fold_probes(lines, seen, written, into: base && base[:folded], pre_fs: pre_fs)
       lap.call(:fold_ms)
       written.each_key { |p| lines << { kind: "write", path: p } if vc.inside?(p, vc.repo) && !dbx.key?(p) }
       taints.concat(DB.taints) unless shared
@@ -9346,12 +9749,12 @@ module VciCollector
       apply_fold_probes(lines, prep, seen, listed, folded)
     end
 
-    def prepare_fold_probes(lines, seen, written, into: nil)
+    def prepare_fold_probes(lines, seen, written, into: nil, pre_fs: nil)
       vc = VciCollector
       repo = vc.repo
       return nil unless repo && !repo.empty?
-      lstats = {}
-      dir_children = {}
+      lstats = pre_fs ? pre_fs[0] : {}
+      dir_children = pre_fs ? pre_fs[1] : {}
       dir_fold = {}
       groups = {}
       collapsed = vc.collapsed_probes
@@ -9839,6 +10242,30 @@ module VciCollector
     PARALLEL_ARCHIVE_BYTES_MIN = 32 * 1024 * 1024
     PARALLEL_COLD_ARCHIVES_MIN = 2
 
+    def preverified_for_children
+      @preverified
+    end
+
+    def learn_preverified(pv)
+      return unless pv.is_a?(Hash) && !pv.empty?
+      (@preverified ||= {}).merge!(pv)
+    end
+
+    def relocatable_path(abs)
+      return "A:#{abs}" unless abs.is_a?(String) && !abs.empty?
+      root = VciCollector.root
+      if root && !root.empty? && VciCollector.inside?(abs, root)
+        rel = abs == root ? "" : abs.delete_prefix("#{root}/")
+        return "P:#{rel}"
+      end
+      repo = VciCollector.repo
+      if repo && !repo.empty? && VciCollector.inside?(abs, repo)
+        rel = abs == repo ? "" : abs.delete_prefix("#{repo}/")
+        return "R:#{rel}"
+      end
+      "A:#{abs}"
+    end
+
     def check(specs, files_by_gem)
       return [] if specs.empty?
       require "digest/sha2"
@@ -9863,9 +10290,10 @@ module VciCollector
       # falls through to full SHA-256 verification.
       known = done[:files]
       use_verify_cache = !verify_cache_dirs.empty?
-      use_bundle_verify = use_verify_cache && eligible.count { |k, _| k == :gem } >= 2
+      use_bundle_verify = use_verify_cache && (eligible.count { |k, _| k == :gem } >= 2 || Batch.on?)
       verify_meta = {}
       cached_verify = {}
+      portable_candidates = []
       bundle_key = nil
       bundle_entries = nil
       bundle_dirty = false
@@ -9891,34 +10319,30 @@ module VciCollector
             end
             next unless archive_st && !archive_st.symlink? && archive_st.file?
             root = VciCollector.expand(s.full_gem_path) || Real.expand_path(s.full_gem_path)
+            rel_root = relocatable_path(root)
+            rel_archive = relocatable_path(archive)
             ast = racy_clean_stat_bytes(archive_st, now_ns)
-            verify_meta[s.full_name] = [nil, root, archive, archive_st, ast]
-            next unless ast
+            verify_meta[s.full_name] = [nil, root, archive, archive_st, ast, rel_root, rel_archive]
+            want_sha = lcks[s.full_name]
             entry = nil
             b_entry = bundle_entries && bundle_entries[s.full_name]
-            if b_entry && b_entry[:root] == root && b_entry[:archive] == archive && b_entry[:archive_stat] == ast
-              entry = b_entry
-            else
+            if b_entry && b_entry[:rel_root] == rel_root && b_entry[:rel_archive] == rel_archive &&
+               (!want_sha || b_entry[:archive_sha_hex] == want_sha)
+              if ast && b_entry[:origin_root] == root && b_entry[:archive_stat] == ast
+                entry = b_entry
+              else
+                portable_candidates << [s, files, root, archive, ast, b_entry]
+                next
+              end
+            elsif ast
               vkey = verify_key(lock_sha, s.full_name, root, archive, digest)
               verify_meta[s.full_name][0] = vkey
               per_gem = load_cached_verify(vkey, digest: digest)
-              if per_gem && per_gem[:archive_stat] == ast
+              if per_gem && per_gem[:archive_stat] == ast && (!want_sha || per_gem[:archive_sha_hex] == want_sha)
                 entry = per_gem
-                if bundle_entries
-                  bundle_entries[s.full_name] = {
-                    root: root,
-                    archive: archive,
-                    archive_sha_hex: per_gem[:archive_sha_hex],
-                    archive_stat: ast,
-                    files: per_gem[:files]
-                  }
-                  bundle_dirty = true
-                end
               end
             end
             next unless entry
-            want_sha = lcks[s.full_name]
-            next if want_sha && entry[:archive_sha_hex] != want_sha
 
             (@archive_sha256 ||= {})[archive] = entry[:archive_sha_hex]
             done[:gems][s.full_name] ||= []
@@ -9928,8 +10352,10 @@ module VciCollector
             files.each do |f|
               next if known.key?([s.full_name, f])
               next unless VciCollector.inside?(f, root)
-              want_st = cfiles[f.delete_prefix(prefix)]
-              next unless want_st
+              val = cfiles[f.delete_prefix(prefix)]
+              next unless val
+              want_st = val.is_a?(Array) ? val[0] : val
+              next unless want_st && want_st != ZERO_STAT
               fst = begin
                 Real.lstat(f)
               rescue SystemCallError
@@ -9938,6 +10364,115 @@ module VciCollector
               next unless fst && !fst.symlink? && fst.file?
               fst_bin = racy_clean_stat_bytes(fst, now_ns)
               known[[s.full_name, f]] = [nil, nil] if fst_bin && fst_bin == want_st
+            end
+          end
+
+          # Also pre-verify any additional bundle gems already recorded in
+          # `bundle_entries` (e.g. gems lazily loaded by a test file after
+          # boot) via a single archive lstat so forked children can verify
+          # their files via the eager stub without lazy-loading `:gem_verify`.
+          if bundle_entries && !bundle_entries.empty? && Batch.on?
+            Gems.bundle.each do |s|
+              next if done[:gems].key?(s.full_name)
+              b_entry = bundle_entries[s.full_name]
+              next unless b_entry
+              next if s.respond_to?(:default_gem?) && s.default_gem?
+              src = Gems.source_of(s)
+              next if src.start_with?("path ", "git ")
+              archive = Gems.cache_file_of(s)
+              next unless archive
+              archive_st = begin
+                Real.lstat(archive)
+              rescue SystemCallError
+                nil
+              end
+              next unless archive_st && !archive_st.symlink? && archive_st.file?
+              ast = racy_clean_stat_bytes(archive_st, now_ns)
+              next unless ast
+              root = VciCollector.expand(s.full_gem_path) || Real.expand_path(s.full_gem_path)
+              next unless b_entry[:origin_root] == root && b_entry[:archive_stat] == ast
+              next unless b_entry[:rel_root] == relocatable_path(root) &&
+                          b_entry[:rel_archive] == relocatable_path(archive)
+              want_sha = lcks[s.full_name]
+              next if want_sha && b_entry[:archive_sha_hex] != want_sha
+              (@archive_sha256 ||= {})[archive] = b_entry[:archive_sha_hex]
+              done[:gems][s.full_name] = []
+              smap = {}
+              b_entry[:files].each do |rel, val|
+                st_bin = val.is_a?(Array) ? val[0] : val
+                smap[rel] = st_bin if st_bin && st_bin != ZERO_STAT
+              end
+              (@preverified ||= {})[s.full_name] = [root, smap] unless smap.empty?
+            end
+          end
+        end
+
+        # Cross-clone portable `.bvfy` V2 path: when `rel_root` and `rel_archive`
+        # match an entry from another clone (different `origin_root` or stat),
+        # batch-verify archive and file SHA-256 directly without unpacking or
+        # reading `.idx` files. Any mismatch falls through to full `compare`.
+        unless portable_candidates.empty?
+          p_archives = portable_candidates.map { |c| c[3] }.uniq
+          warm_archive_sha256s(p_archives)
+          matched_candidates = []
+          p_files = []
+          seen_pf = {}
+          VciCollector.quiet do
+            portable_candidates.each do |s, files, root, archive, ast, b_entry|
+              next unless (@archive_sha256 && @archive_sha256[archive]) == b_entry[:archive_sha_hex]
+              done[:gems][s.full_name] ||= []
+              prefix = "#{root}/"
+              cfiles = b_entry[:files]
+              checked = []
+              files.each do |f|
+                next if known.key?([s.full_name, f])
+                next unless VciCollector.inside?(f, root)
+                rel = f.delete_prefix(prefix)
+                val = cfiles[rel]
+                next unless val.is_a?(Array) && val[1].is_a?(String) && val[1].bytesize == 32
+                fst = begin
+                  Real.lstat(f)
+                rescue SystemCallError
+                  nil
+                end
+                next unless fst && !fst.symlink? && fst.file?
+                checked << [f, rel, val[1], racy_clean_stat_bytes(fst, now_ns)]
+                unless seen_pf[f]
+                  seen_pf[f] = true
+                  p_files << f
+                end
+              end
+              matched_candidates << [s, root, ast, b_entry, checked]
+            end
+          end
+          p_digests = p_files.empty? ? {} : hash_installed_files(p_files)
+          matched_candidates.each do |s, root, ast, b_entry, checked|
+            migrated = b_entry[:origin_root] != root
+            new_files = migrated ? b_entry[:files].transform_values { |v| [ZERO_STAT, v[1]] } : b_entry[:files].dup
+            refreshed = false
+            checked.each do |f, rel, want_sha_bin, fst_bin|
+              got = p_digests[f]
+              next unless got && got == want_sha_bin
+              known[[s.full_name, f]] = [nil, nil]
+              if fst_bin
+                new_files[rel] = [fst_bin, want_sha_bin]
+                refreshed = true
+              end
+            end
+            if ast && (refreshed || migrated)
+              updated_entry = {
+                rel_root: b_entry[:rel_root],
+                rel_archive: b_entry[:rel_archive],
+                origin_root: root,
+                archive_sha_hex: b_entry[:archive_sha_hex],
+                archive_stat: ast,
+                files: new_files
+              }
+              bundle_entries[s.full_name] = updated_entry
+              cached_verify[s.full_name] = updated_entry
+              bundle_dirty = true
+            else
+              cached_verify[s.full_name] = b_entry
             end
           end
         end
@@ -10033,10 +10568,14 @@ module VciCollector
           end
           if use_verify_cache && (meta = verify_meta[s.full_name]) &&
              todo.all? { |f| (r = known[[s.full_name, f]]) && r[0].nil? }
-            updated = persist_verified_files(s, meta, cached_verify[s.full_name], todo, now_ns)
-            if updated && bundle_entries
-              bundle_entries[s.full_name] = updated
-              bundle_dirty = true
+            updated = persist_verified_files(s, meta, cached_verify[s.full_name], todo, now_ns,
+                                             digests: digests, write_per_gem: !use_bundle_verify)
+            if updated
+              cached_verify[s.full_name] = updated
+              if bundle_entries
+                bundle_entries[s.full_name] = updated
+                bundle_dirty = true
+              end
             end
           end
         end
@@ -10045,8 +10584,36 @@ module VciCollector
         found = files.filter_map { |f| known[[s.full_name, f]] }.select { |t, _| t }
         out.concat(found.select { |_, at| at }.sort_by { |_, at| at }.map(&:first))
         out.concat(found.reject { |_, at| at }.map(&:first))
+        if found.empty? && (meta = verify_meta[s.full_name]) && (ce = cached_verify[s.full_name])
+          root = meta[1]
+          if !ce.key?(:origin_root) || ce[:origin_root] == root
+            smap = {}
+            ce[:files].each do |rel, val|
+              st_bin = val.is_a?(Array) ? val[0] : val
+              smap[rel] = st_bin if st_bin && st_bin != ZERO_STAT
+            end
+            (@preverified ||= {})[s.full_name] = [root, smap] unless smap.empty?
+          end
+        end
       end
-      save_bundle_verify(bundle_key, bundle_entries) if use_verify_cache && bundle_dirty && bundle_key && !bundle_entries.empty?
+      if use_verify_cache && bundle_dirty && bundle_key && !bundle_entries.empty?
+        merged_bundle = load_bundle_verify(bundle_key, digest: fast_sha256) || {}
+        bundle_entries.each do |fn, ent|
+          prev = merged_bundle[fn]
+          if prev && prev[:origin_root] == ent[:origin_root] &&
+             prev[:archive_sha_hex] == ent[:archive_sha_hex] &&
+             prev[:archive_stat] == ent[:archive_stat]
+            merged_files = prev[:files].dup
+            ent[:files].each do |rel, pair|
+              merged_files[rel] = pair if !merged_files.key?(rel) || pair[0] != ZERO_STAT
+            end
+            merged_bundle[fn] = ent.merge(files: merged_files)
+          else
+            merged_bundle[fn] = ent
+          end
+        end
+        save_bundle_verify(bundle_key, merged_bundle)
+      end
       out
     rescue StandardError, LoadError => e
       ["ruby:gem-verify:#{e.class}: #{e.message}"]
@@ -10539,10 +11106,11 @@ module VciCollector
 
     VERIFY_MAGIC = "VCI-GEM-VERIFY-V1\n"
     VERIFY_MAGIC_BIN = VERIFY_MAGIC.b.freeze
-    BUNDLE_VERIFY_MAGIC = "VCI-GEM-BUNDLE-VERIFY-V1\n"
+    BUNDLE_VERIFY_MAGIC = "VCI-GEM-BUNDLE-VERIFY-V2\n"
     BUNDLE_VERIFY_MAGIC_BIN = BUNDLE_VERIFY_MAGIC.b.freeze
     STAT_PACK = "q>q>Q>q>L>q>L>L>"
     STAT_BYTES = 52
+    ZERO_STAT = ("\0" * STAT_BYTES).b.freeze
 
     def now_wall_ns
       t = Time.now
@@ -10587,8 +11155,8 @@ module VciCollector
     end
 
     def bundle_verify_key(lock_sha, digest = fast_sha256)
-      roots = Gems.roots.sort.join("\0")
-      sha256_bytes_hex("vci-gem-bundle-verify-v1\0#{lock_sha}\0#{roots}", digest)
+      roots = Gems.roots.map { |r| relocatable_path(r) }.sort.join("\0")
+      sha256_bytes_hex("vci-gem-bundle-verify-v2\0#{lock_sha}\0#{roots}", digest)
     end
 
     def verify_cache_disabled?
@@ -10731,8 +11299,9 @@ module VciCollector
       body << [sorted_gems.size].pack("N")
       sorted_gems.each do |full_name, e|
         fn_bin = full_name.b
-        root_bin = e[:root].to_s.b
-        arch_bin = e[:archive].to_s.b
+        rroot_bin = e[:rel_root].to_s.b
+        rarch_bin = e[:rel_archive].to_s.b
+        oroot_bin = e[:origin_root].to_s.b
         sha_hex = e[:archive_sha_hex]
         ast = e[:archive_stat]
         files_map = e[:files]
@@ -10743,13 +11312,17 @@ module VciCollector
         return nil unless sha_bin.bytesize == 32
         sorted_files = files_map.sort_by { |rel, _| rel }
         body << [fn_bin.bytesize].pack("N") << fn_bin
-        body << [root_bin.bytesize].pack("N") << root_bin
-        body << [arch_bin.bytesize].pack("N") << arch_bin
+        body << [rroot_bin.bytesize].pack("N") << rroot_bin
+        body << [rarch_bin.bytesize].pack("N") << rarch_bin
+        body << [oroot_bin.bytesize].pack("N") << oroot_bin
         body << sha_bin << ast.b << [sorted_files.size].pack("N")
-        sorted_files.each do |rel, st_bin|
+        sorted_files.each do |rel, pair|
           rel_bin = rel.b
+          return nil unless pair.is_a?(Array) && pair.size == 2
+          st_bin, fsha_bin = pair
           return nil unless st_bin.is_a?(String) && st_bin.bytesize == STAT_BYTES
-          body << [rel_bin.bytesize].pack("N") << rel_bin << st_bin.b
+          return nil unless fsha_bin.is_a?(String) && fsha_bin.bytesize == 32
+          body << [rel_bin.bytesize].pack("N") << rel_bin << st_bin.b << fsha_bin.b
         end
       end
       body_sha = sha256_bytes_hex(body, fast_sha256)
@@ -10782,16 +11355,21 @@ module VciCollector
         return nil if pos + fn_len + 4 > len
         fn = body.byteslice(pos, fn_len).force_encoding(Encoding::UTF_8)
         pos += fn_len
-        root_len = body.unpack1("N", offset: pos)
+        rroot_len = body.unpack1("N", offset: pos)
         pos += 4
-        return nil if pos + root_len + 4 > len
-        root = body.byteslice(pos, root_len).force_encoding(Encoding::UTF_8)
-        pos += root_len
-        arch_len = body.unpack1("N", offset: pos)
+        return nil if pos + rroot_len + 4 > len
+        rel_root = body.byteslice(pos, rroot_len).force_encoding(Encoding::UTF_8)
+        pos += rroot_len
+        rarch_len = body.unpack1("N", offset: pos)
         pos += 4
-        return nil if pos + arch_len + 32 + STAT_BYTES + 4 > len
-        arch = body.byteslice(pos, arch_len).force_encoding(Encoding::UTF_8)
-        pos += arch_len
+        return nil if pos + rarch_len + 4 > len
+        rel_archive = body.byteslice(pos, rarch_len).force_encoding(Encoding::UTF_8)
+        pos += rarch_len
+        oroot_len = body.unpack1("N", offset: pos)
+        pos += 4
+        return nil if pos + oroot_len + 32 + STAT_BYTES + 4 > len
+        origin_root = body.byteslice(pos, oroot_len).force_encoding(Encoding::UTF_8)
+        pos += oroot_len
         sha_hex = body.byteslice(pos, 32).unpack1("H*")
         pos += 32
         ast = body.byteslice(pos, STAT_BYTES)
@@ -10803,14 +11381,24 @@ module VciCollector
           return nil if pos + 4 > len
           rel_len = body.unpack1("N", offset: pos)
           pos += 4
-          return nil if pos + rel_len + STAT_BYTES > len
+          return nil if pos + rel_len + STAT_BYTES + 32 > len
           rel = body.byteslice(pos, rel_len).force_encoding(Encoding::UTF_8)
           rel.force_encoding(Encoding::BINARY) unless rel.valid_encoding?
           pos += rel_len
-          files[rel] = body.byteslice(pos, STAT_BYTES)
+          st_bin = body.byteslice(pos, STAT_BYTES)
           pos += STAT_BYTES
+          fsha_bin = body.byteslice(pos, 32)
+          pos += 32
+          files[rel] = [st_bin, fsha_bin]
         end
-        out[fn] = { root: root, archive: arch, archive_sha_hex: sha_hex, archive_stat: ast, files: files }
+        out[fn] = {
+          rel_root: rel_root,
+          rel_archive: rel_archive,
+          origin_root: origin_root,
+          archive_sha_hex: sha_hex,
+          archive_stat: ast,
+          files: files
+        }
       end
       return nil unless pos == len
       out
@@ -10845,21 +11433,22 @@ module VciCollector
       false
     end
 
-    def persist_verified_files(spec, meta, existing_entry, todo, now_ns)
-      vkey, root, archive, archive_st, ast = meta
+    def persist_verified_files(spec, meta, existing_entry, todo, now_ns, digests: {}, write_per_gem: true)
+      vkey, root, archive, archive_st, ast, rel_root, rel_archive = meta
       ast ||= racy_clean_stat_bytes(archive_st, now_ns)
       return nil unless ast
-      vkey ||= verify_key(lockfile_sha256, spec.full_name, root, archive)
       archive_sha_hex = (@archive_sha256 && @archive_sha256[archive]) || archive_sha256(archive)
       merged = if existing_entry &&
                   existing_entry[:archive_sha_hex] == archive_sha_hex &&
-                  existing_entry[:archive_stat] == ast
+                  existing_entry[:archive_stat] == ast &&
+                  (!existing_entry.key?(:origin_root) || existing_entry[:origin_root] == root)
                  existing_entry[:files].dup
                else
                  {}
                end
       prefix = "#{root}/"
       added = false
+      idx = nil
       VciCollector.quiet do
         todo.each do |f|
           next unless VciCollector.inside?(f, root)
@@ -10872,15 +11461,36 @@ module VciCollector
           bin = racy_clean_stat_bytes(fst, now_ns)
           next unless bin
           rel = f.delete_prefix(prefix)
-          if merged[rel] != bin
-            merged[rel] = bin
+          fsha_bin = digests[f]
+          unless fsha_bin.is_a?(String) && fsha_bin.bytesize == 32
+            idx ||= archive_index(archive)
+            entries = idx && idx[rel]
+            ent = entries && entries.find { |_, is_file, d| is_file && d.is_a?(String) && d.bytesize == 32 }
+            fsha_bin = ent ? ent[2] : nil
+          end
+          next unless fsha_bin.is_a?(String) && fsha_bin.bytesize == 32
+          pair = [bin, fsha_bin]
+          if merged[rel] != pair
+            merged[rel] = pair
             added = true
           end
         end
       end
-      save_verify(vkey, archive_sha_hex, ast, merged) if added
+      if write_per_gem && added
+        vkey ||= verify_key(lockfile_sha256, spec.full_name, root, archive)
+        per_gem_map = {}
+        merged.each { |rel, v| per_gem_map[rel] = v.is_a?(Array) ? v[0] : v }
+        save_verify(vkey, archive_sha_hex, ast, per_gem_map)
+      end
       return nil unless added
-      { root: root, archive: archive, archive_sha_hex: archive_sha_hex, archive_stat: ast, files: merged }
+      {
+        rel_root: rel_root || relocatable_path(root),
+        rel_archive: rel_archive || relocatable_path(archive),
+        origin_root: root,
+        archive_sha_hex: archive_sha_hex,
+        archive_stat: ast,
+        files: merged
+      }
     rescue StandardError
       nil
     end
@@ -11336,12 +11946,12 @@ module VciCollector
       !@boot_probe.nil?
     end
 
-    # Write the booted application's VCI-PROBE line to VCI_BOOT_PROBE_FILE
-    # from a side-effect-free point (Batch.shared_output child or post-write
-    # Output.write!). Returns true when the probe matches VCI_LIGHT_PROBE_FILE
-    # (or no light-probe file was given), false when it disagrees or is tainted
-    # so a batch can abort before running any test file.
-    def write_boot_probe!
+    # Fast Phase 1 boot-probe parity check for `Batch.share_async!`: compares
+    # against `VCI_LIGHT_PROBE_FILE` without computing `boot_deps` or hashing
+    # native `.so` binaries so File #1 can fork immediately when parity holds.
+    # On mismatch, writes the full `BOOT_PROBE_FILE` immediately and returns
+    # `false` so the batch fails fast before running any test file.
+    def check_boot_probe_fast!
       path = VciCollector::BOOT_PROBE_FILE
       snap = @boot_probe
       return true unless path && !path.empty? && snap
@@ -11354,7 +11964,6 @@ module VciCollector
             nil
           end
         end
-        require "digest/sha2"
         gems = Gems.bundle.map do |s|
           { name: s.name, version: Gems.version_of(s), platform: s.platform.to_s, source: Gems.source_of(s) }
         end
@@ -11364,17 +11973,63 @@ module VciCollector
         l << "tz=#{snap[:tz_loaded] ? Tz.source : ""}"
         l << "encoding=#{snap[:encoding]}"
         l << "collector=#{VERSION}"
-        natives = snap[:natives].map do |name, real|
-          v = real && Real.file?(real) ? "sha256:#{Digest::SHA256.file(real).hexdigest}" : "unresolved"
-          { name: name, version: v }
-        end
         out = {
           ruby: ruby_version, engine: engine, rails: snap[:rails], bundler: bundler_version,
           runner: runner_version, platform: RUBY_PLATFORM, libs: l.join(";"),
           db: DB.adapters(load: true),
-          gems: gems, gemfile: (::Bundler.default_gemfile.to_s rescue ""), taints: snap[:taints],
-          natives: natives
+          gems: gems, gemfile: (::Bundler.default_gemfile.to_s rescue ""), taints: snap[:taints]
         }
+        @boot_probe_base = out
+        return true if matches_light_probe?(out)
+        write_boot_probe!
+        false
+      end
+    rescue StandardError
+      true
+    end
+
+    # Write the booted application's VCI-PROBE line to VCI_BOOT_PROBE_FILE
+    # from a side-effect-free point (Batch.shared_output child or post-write
+    # Output.write!). Returns true when the probe matches VCI_LIGHT_PROBE_FILE
+    # (or no light-probe file was given), false when it disagrees or is tainted
+    # so a batch can abort before running any test file.
+    def write_boot_probe!
+      path = VciCollector::BOOT_PROBE_FILE
+      snap = @boot_probe
+      return true unless path && !path.empty? && snap
+      return true if VciCollector.quiet { Real.file?(path) }
+      VciCollector.quiet do
+        require "digest/sha2"
+        out = if @boot_probe_base
+                @boot_probe_base.dup
+              else
+                unless defined?(::Minitest::VERSION) || spec_version("minitest")
+                  begin
+                    require "minitest"
+                  rescue LoadError
+                    nil
+                  end
+                end
+                gems = Gems.bundle.map do |s|
+                  { name: s.name, version: Gems.version_of(s), platform: s.platform.to_s, source: Gems.source_of(s) }
+                end
+                l = []
+                l << "sqlite=#{snap[:sqlite]}" if snap[:sqlite]
+                l << "yaml=#{snap[:yaml]}" if snap[:yaml]
+                l << "tz=#{snap[:tz_loaded] ? Tz.source : ""}"
+                l << "encoding=#{snap[:encoding]}"
+                l << "collector=#{VERSION}"
+                {
+                  ruby: ruby_version, engine: engine, rails: snap[:rails], bundler: bundler_version,
+                  runner: runner_version, platform: RUBY_PLATFORM, libs: l.join(";"),
+                  db: DB.adapters(load: true),
+                  gems: gems, gemfile: (::Bundler.default_gemfile.to_s rescue ""), taints: snap[:taints]
+                }
+              end
+        out[:natives] = snap[:natives].map do |name, real|
+          v = real && Real.file?(real) ? "sha256:#{Digest::SHA256.file(real).hexdigest}" : "unresolved"
+          { name: name, version: v }
+        end
         tmp = "#{path}.#{Process.pid}.tmp"
         File.binwrite(tmp, "VCI-PROBE #{Json.dump(out)}\nVCI-PROBE-BOOT-DEPS #{Json.dump(boot_deps)}\n")
         File.rename(tmp, path)
