@@ -16,8 +16,9 @@
 //! the plugin is imported before entry-point plugins, conftest files and
 //! test modules (a `-p` in `addopts` comes earlier and taints).
 //! `PYTHONPYCACHEPREFIX` points at a persistent cache directory outside the
-//! repository working tree (under `<git-common-dir>/vci/pycache/<key>`, or
-//! `$XDG_CACHE_HOME/vci/pycache/<key>`, falling back to a fresh temp dir),
+//! repository working tree (under `$XDG_CACHE_HOME/vci/pycache/<key>` or
+//! `$HOME/.cache/vci/pycache/<key>`, falling back to
+//! `<git-common-dir>/vci/pycache/<key>` and then a fresh temp dir),
 //! keyed by the interpreter and environment. Before spawning pytest workers,
 //! the repository subtree inside that cache is purged (keeping stdlib and
 //! virtualenv `site-packages` bytecode warm across runs), so every repository
@@ -1638,13 +1639,18 @@ fn prepare_persistent_pycache(
 impl PytestAdapter {
     /// Prepare `PYTHONPYCACHEPREFIX` once before spawning pytest workers:
     ///
-    /// 1. Prefer `<git-common-dir>/vci/pycache/<key>` when inside a git repo
-    ///    (outside the working tree, cleaned up automatically with the clone).
-    /// 2. Fall back to `$XDG_CACHE_HOME/vci/pycache/<key>` (or `$HOME/.cache`),
-    ///    only if strictly outside the repository working tree.
-    /// 3. Purge the repository subtree inside the cache (preserving stdlib and
-    ///    the active virtualenv's `site-packages`) so repo `.py` files can
-    ///    never execute stale `.pyc` bytecode across runs.
+    /// 1. Prefer `$XDG_CACHE_HOME/vci/pycache/<key>` (or `$HOME/.cache` on
+    ///    Unix / `$LOCALAPPDATA` on Windows), only if strictly outside the
+    ///    repository working tree, so fresh clones and CI runners reuse warm
+    ///    stdlib and shared-virtualenv bytecode instead of recompiling from
+    ///    scratch.
+    /// 2. Fall back to `<git-common-dir>/vci/pycache/<key>` when inside a git
+    ///    repo and the user cache directory is unset, inside the working tree,
+    ///    or unwritable.
+    /// 3. Purge the current repository working tree's subtree inside the cache
+    ///    (preserving stdlib, the active virtualenv's `site-packages`, and
+    ///    disjoint repository subtrees from other clones) so repo `.py` files
+    ///    can never execute stale `.pyc` bytecode across runs.
     /// 4. If probing fails or no persistent directory is writable/purgeable,
     ///    fall back to a fresh ephemeral temp dir.
     fn prepare_pycache(&self, env: &ChildEnv) -> Result<PycacheDir, AdapterError> {
@@ -1692,14 +1698,14 @@ impl PytestAdapter {
         }
 
         let mut candidates = Vec::new();
-        if let Some(ref g) = git_repo {
-            candidates.push(g.common_dir.join("vci").join("pycache").join(&key));
-        }
         if let Some(xdg) = xdg_cache_root(env) {
             let dir = xdg.join("vci").join("pycache").join(&key);
             if !is_inside_any(&dir, &working_tree_roots) {
                 candidates.push(dir);
             }
+        }
+        if let Some(ref g) = git_repo {
+            candidates.push(g.common_dir.join("vci").join("pycache").join(&key));
         }
 
         for cand in candidates {
@@ -4449,7 +4455,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_pycache_rejects_in_tree_xdg_and_falls_back_when_unwritable() {
+    fn prepare_pycache_prefers_xdg_rejects_in_tree_and_falls_back() {
         let t = tempfile::tempdir().unwrap();
         let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
         let repo = base.join("repo");
@@ -4473,55 +4479,189 @@ mod tests {
         };
         let _ = adapter.probe.set(Ok(probe));
 
-        // 1. Inside a git repo: uses `<repo>/.git/vci/pycache/<key>`.
-        let p1 = adapter.prepare_pycache(&Some(vec![])).unwrap();
-        assert!(
-            matches!(&p1, PycacheDir::Persistent(p) if p.starts_with(repo.join(".git/vci/pycache"))),
-            "{p1:?}"
-        );
-
-        // 2. Block `.git/vci` with a regular file so git-dir cache is unwritable
-        // (works identically under root and non-root) and point XDG_CACHE_HOME
-        // inside the working tree: must reject in-tree XDG and fall back to Temp.
-        std::fs::remove_dir_all(repo.join(".git/vci")).unwrap();
-        std::fs::write(repo.join(".git/vci"), b"not-a-dir").unwrap();
-
-        let in_tree_env = Some(vec![(
-            "XDG_CACHE_HOME".into(),
-            repo.join(".cache").into_os_string(),
-        )]);
-        let p2 = adapter.prepare_pycache(&in_tree_env).unwrap();
-        assert!(
-            matches!(&p2, PycacheDir::Temp { .. }),
-            "must reject in-tree XDG_CACHE_HOME and fall back to temp: {p2:?}"
-        );
-        assert!(!repo.join(".cache").exists());
-
-        // 3. With an external XDG_CACHE_HOME outside the working tree: uses XDG.
+        // 1. External XDG_CACHE_HOME is preferred ahead of `<repo>/.git/vci/pycache`.
         let ext_xdg = base.join("xdg");
         let ext_env = Some(vec![(
             "XDG_CACHE_HOME".into(),
             ext_xdg.clone().into_os_string(),
         )]);
-        let p3 = adapter.prepare_pycache(&ext_env).unwrap();
+        let p1 = adapter.prepare_pycache(&ext_env).unwrap();
         assert!(
-            matches!(&p3, PycacheDir::Persistent(p) if p.starts_with(ext_xdg.join("vci/pycache"))),
-            "{p3:?}"
+            matches!(&p1, PycacheDir::Persistent(p) if p.starts_with(ext_xdg.join("vci/pycache"))),
+            "expected XDG cache ahead of .git/vci/pycache: {p1:?}"
+        );
+        assert!(
+            !repo.join(".git/vci/pycache").exists(),
+            "must not create .git/vci/pycache when XDG succeeds"
         );
 
-        // 4. With an unwritable external XDG_CACHE_HOME (blocked by regular file):
-        // falls back cleanly to Temp.
+        // 2. When XDG_CACHE_HOME is unset, default user cache (`$HOME/.cache`) is
+        // preferred ahead of `<repo>/.git/vci/pycache`.
+        let ext_home = base.join("home");
+        let home_env = Some(vec![("HOME".into(), ext_home.clone().into_os_string())]);
+        let p2 = adapter.prepare_pycache(&home_env).unwrap();
+        assert!(
+            matches!(&p2, PycacheDir::Persistent(p) if p.starts_with(ext_home.join(".cache/vci/pycache"))),
+            "expected $HOME/.cache ahead of .git/vci/pycache: {p2:?}"
+        );
+
+        // 3. When XDG_CACHE_HOME points inside the working tree, reject it and fall
+        // back to `<repo>/.git/vci/pycache/<key>` without touching the tree.
+        let in_tree_env = Some(vec![
+            (
+                "XDG_CACHE_HOME".into(),
+                repo.join(".cache").into_os_string(),
+            ),
+            ("HOME".into(), ext_home.clone().into_os_string()),
+        ]);
+        let p3 = adapter.prepare_pycache(&in_tree_env).unwrap();
+        assert!(
+            matches!(&p3, PycacheDir::Persistent(p) if p.starts_with(repo.join(".git/vci/pycache"))),
+            "expected fallback to .git/vci/pycache for in-tree XDG: {p3:?}"
+        );
+        assert!(!repo.join(".cache").exists());
+
+        // 4. When external XDG_CACHE_HOME is unwritable (blocked by regular file),
+        // fall back to `<repo>/.git/vci/pycache/<key>`.
         let blocked_xdg = base.join("blocked-xdg");
         std::fs::write(&blocked_xdg, b"not-a-dir").unwrap();
         let blocked_env = Some(vec![(
             "XDG_CACHE_HOME".into(),
-            blocked_xdg.into_os_string(),
+            blocked_xdg.clone().into_os_string(),
         )]);
         let p4 = adapter.prepare_pycache(&blocked_env).unwrap();
         assert!(
-            matches!(&p4, PycacheDir::Temp { .. }),
-            "must fall back to temp when all persistent candidates fail: {p4:?}"
+            matches!(&p4, PycacheDir::Persistent(p) if p.starts_with(repo.join(".git/vci/pycache"))),
+            "expected fallback to .git/vci/pycache for unwritable XDG: {p4:?}"
         );
+
+        // 5. When no XDG/HOME env vars are set, fall back to `<repo>/.git/vci/pycache/<key>`.
+        let p5 = adapter.prepare_pycache(&Some(vec![])).unwrap();
+        assert!(
+            matches!(&p5, PycacheDir::Persistent(p) if p.starts_with(repo.join(".git/vci/pycache"))),
+            "{p5:?}"
+        );
+
+        // 6. Block `.git/vci` with a regular file so git-dir cache is also unwritable:
+        // both in-tree XDG and unwritable XDG must fall back cleanly to Temp.
+        std::fs::remove_dir_all(repo.join(".git/vci")).unwrap();
+        std::fs::write(repo.join(".git/vci"), b"not-a-dir").unwrap();
+
+        let p6 = adapter.prepare_pycache(&in_tree_env).unwrap();
+        assert!(
+            matches!(&p6, PycacheDir::Temp { .. }),
+            "must reject in-tree XDG_CACHE_HOME and fall back to temp: {p6:?}"
+        );
+        assert!(!repo.join(".cache").exists());
+
+        let p7 = adapter.prepare_pycache(&blocked_env).unwrap();
+        assert!(
+            matches!(&p7, PycacheDir::Temp { .. }),
+            "must fall back to temp when all persistent candidates fail: {p7:?}"
+        );
+    }
+
+    #[test]
+    fn shared_xdg_pycache_purges_only_current_clone_subtree() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let xdg = base.join("xdg");
+        let shared_venv = base.join("shared-venv");
+        let clone_a = base.join("clone-a");
+        let clone_b = base.join("clone-b");
+        std::fs::create_dir_all(clone_a.join(".git")).unwrap();
+        std::fs::create_dir_all(clone_a.join("src")).unwrap();
+        std::fs::create_dir_all(clone_b.join(".git")).unwrap();
+        std::fs::create_dir_all(clone_b.join("src")).unwrap();
+        std::fs::create_dir_all(&shared_venv).unwrap();
+
+        let make_probe = || EnvProbe {
+            versions: ToolVersions {
+                runner: "9.1.1".into(),
+                python: "3.14.4".into(),
+                implementation: "cpython".into(),
+                ..Default::default()
+            },
+            dists: BTreeMap::new(),
+            base_prefix: "/uv/py".into(),
+            prefix: shared_venv.to_string(),
+            exec_prefix: shared_venv.to_string(),
+            executable: "/uv/py/bin/python3.14".into(),
+            cache_tag: "cpython-314".into(),
+        };
+
+        let adapter_a = PytestAdapter::new(&clone_a);
+        let adapter_b = PytestAdapter::new(&clone_b);
+        let _ = adapter_a.probe.set(Ok(make_probe()));
+        let _ = adapter_b.probe.set(Ok(make_probe()));
+
+        let env = Some(vec![(
+            "XDG_CACHE_HOME".into(),
+            xdg.clone().into_os_string(),
+        )]);
+        let dir_a = match adapter_a.prepare_pycache(&env).unwrap() {
+            PycacheDir::Persistent(p) => p,
+            other => panic!("expected persistent XDG pycache, got {other:?}"),
+        };
+        let dir_b = match adapter_b.prepare_pycache(&env).unwrap() {
+            PycacheDir::Persistent(p) => p,
+            other => panic!("expected persistent XDG pycache, got {other:?}"),
+        };
+        assert_eq!(
+            dir_a, dir_b,
+            "clones sharing interpreter + venv must share the same XDG pycache directory"
+        );
+
+        let write_pyc = |abs_source_dir: &Utf8Path, file: &str| {
+            let p = pycache_subpath(&dir_a, abs_source_dir).unwrap().join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"pyc").unwrap();
+            p
+        };
+
+        let stdlib_pyc = write_pyc(Utf8Path::new("/uv/py/lib/python3.14"), "os.cpython-314.pyc");
+        let venv_pyc = write_pyc(
+            &shared_venv.join("lib/python3.14/site-packages"),
+            "pytest.cpython-314.pyc",
+        );
+        let clone_a_pyc = write_pyc(&clone_a.join("src"), "a.cpython-314.pyc");
+        let clone_b_pyc = write_pyc(&clone_b.join("src"), "b.cpython-314.pyc");
+
+        // Preparing clone A purges ONLY clone A's working-tree subtree.
+        let _ = adapter_a.prepare_pycache(&env).unwrap();
+        assert!(stdlib_pyc.exists(), "stdlib bytecode must stay warm");
+        assert!(venv_pyc.exists(), "shared venv bytecode must stay warm");
+        assert!(!clone_a_pyc.exists(), "clone A bytecode must be purged");
+        assert!(
+            clone_b_pyc.exists(),
+            "disjoint clone B bytecode must not be purged by clone A"
+        );
+
+        // Symlinked clone root: purges both symlinked and canonical subtrees while
+        // leaving clone B, shared venv, and stdlib intact.
+        #[cfg(unix)]
+        {
+            let link_a = base.join("link-a");
+            std::os::unix::fs::symlink(&clone_a, &link_a).unwrap();
+            let adapter_link = PytestAdapter::new(&link_a);
+            let _ = adapter_link.probe.set(Ok(make_probe()));
+
+            let canon_a_pyc = write_pyc(&clone_a.join("src"), "a.cpython-314.pyc");
+            let link_a_pyc = write_pyc(&link_a.join("src"), "a.cpython-314.pyc");
+
+            let _ = adapter_link.prepare_pycache(&env).unwrap();
+            assert!(
+                !canon_a_pyc.exists(),
+                "canonical clone A subtree must be purged"
+            );
+            assert!(
+                !link_a_pyc.exists(),
+                "symlinked clone A subtree must be purged"
+            );
+            assert!(stdlib_pyc.exists());
+            assert!(venv_pyc.exists());
+            assert!(clone_b_pyc.exists());
+        }
     }
 
     #[test]

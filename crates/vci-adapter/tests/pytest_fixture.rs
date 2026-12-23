@@ -410,8 +410,8 @@ fn find_files_with_suffix(dir: &std::path::Path, suffix: &str) -> Vec<std::path:
 }
 
 /// Persistent `PYTHONPYCACHEPREFIX` keeps stdlib + `.venv` bytecode warm in
-/// `.git/vci/pycache/<key>` without touching the working tree, purges repo
-/// `.pyc` files before every run (so same-second `.py` edits with preserved
+/// `$XDG_CACHE_HOME/vci/pycache/<key>` without touching the working tree, purges
+/// repo `.pyc` files before every run (so same-second `.py` edits with preserved
 /// size and mtime cannot execute stale bytecode), and records `.py` source
 /// paths (never `.pyc`) in collector observations.
 #[test]
@@ -423,6 +423,13 @@ fn persistent_pycache_keeps_tree_clean_purges_repo_bytecode_and_catches_same_sec
         return;
     };
     std::fs::create_dir(dir.join(".git")).unwrap();
+    let xdg = dir.parent().unwrap().join("xdg");
+    std::fs::create_dir_all(&xdg).unwrap();
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| k != "VIRTUAL_ENV" && k != "XDG_CACHE_HOME")
+        .collect();
+    vars.push(("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()));
+    let env = Some(vars);
 
     let src_mtime = std::fs::metadata(dir.join("src"))
         .unwrap()
@@ -435,15 +442,20 @@ fn persistent_pycache_keeps_tree_clean_purges_repo_bytecode_and_catches_same_sec
 
     let a = adapter(&dir);
     let out1 = a
-        .run_collect(&["tests/test_a.py".into(), "tests/test_b.py".into()], &None)
+        .run_collect(&["tests/test_a.py".into(), "tests/test_b.py".into()], &env)
         .unwrap();
     assert_eq!(out1.exit_code, Some(0));
 
-    // Cache lives under `.git/vci/pycache/<key>`, populated with `.venv` + stdlib `.pyc`.
-    let pycache_root = dir.join(".git/vci/pycache");
+    // Cache lives under `$XDG_CACHE_HOME/vci/pycache/<key>`, ahead of `.git/vci/pycache`,
+    // populated with `.venv` + stdlib `.pyc`.
+    let pycache_root = xdg.join("vci/pycache");
     assert!(
         pycache_root.is_dir(),
         "expected persistent cache at {pycache_root}"
+    );
+    assert!(
+        !dir.join(".git/vci/pycache").exists(),
+        "expected XDG cache to be preferred over .git/vci/pycache"
     );
     let cached_pycs = find_files_with_suffix(pycache_root.as_std_path(), ".pyc");
     assert!(
@@ -477,7 +489,7 @@ fn persistent_pycache_keeps_tree_clean_purges_repo_bytecode_and_catches_same_sec
 
     // Warm second run: still records `.py` source paths (never `.pyc`), zero taints.
     let out2 = a
-        .run_collect(&["tests/test_a.py".into(), "tests/test_b.py".into()], &None)
+        .run_collect(&["tests/test_a.py".into(), "tests/test_b.py".into()], &env)
         .unwrap();
     assert_eq!(out2.exit_code, Some(0));
     for obs in &out2.files {
@@ -523,7 +535,7 @@ fn persistent_pycache_keeps_tree_clean_purges_repo_bytecode_and_catches_same_sec
         .set_modified(before_a)
         .unwrap();
 
-    let out3 = a.run_collect(&["tests/test_a.py".into()], &None).unwrap();
+    let out3 = a.run_collect(&["tests/test_a.py".into()], &env).unwrap();
     let r3 = out3.files[0].result.as_ref().unwrap();
     assert!(
         !r3.is_pass(),
@@ -560,7 +572,7 @@ fn persistent_pycache_keeps_tree_clean_purges_repo_bytecode_and_catches_same_sec
         .set_modified(before_t)
         .unwrap();
 
-    let out4 = a.run_collect(&["tests/test_a.py".into()], &None).unwrap();
+    let out4 = a.run_collect(&["tests/test_a.py".into()], &env).unwrap();
     let r4 = out4.files[0].result.as_ref().unwrap();
     assert!(
         !r4.is_pass(),
@@ -576,11 +588,9 @@ fn persistent_pycache_falls_back_cleanly_when_cache_dirs_are_unwritable() {
     let Some((_t, dir)) = copy_fixture() else {
         return;
     };
-    // Block `.git/vci` and `$XDG_CACHE_HOME/vci` with regular files so vci's
-    // persistent cache paths fail creation (while `$XDG_CACHE_HOME/uv` remains
-    // writable for `uv` itself) and verify the tempdir fallback works cleanly.
+    // 1. Block only `$XDG_CACHE_HOME/vci` with a regular file (while `$XDG_CACHE_HOME/uv`
+    // remains writable for `uv` itself): verify fallback to `.git/vci/pycache`.
     std::fs::create_dir(dir.join(".git")).unwrap();
-    std::fs::write(dir.join(".git/vci"), b"not-a-dir").unwrap();
     let xdg = dir.parent().unwrap().join("xdg");
     std::fs::create_dir_all(&xdg).unwrap();
     std::fs::write(xdg.join("vci"), b"not-a-dir").unwrap();
@@ -592,6 +602,17 @@ fn persistent_pycache_falls_back_cleanly_when_cache_dirs_are_unwritable() {
     let env = Some(vars);
 
     let a = adapter(&dir);
+    let out_git = a.run_collect(&["tests/test_a.py".into()], &env).unwrap();
+    assert_eq!(out_git.exit_code, Some(0));
+    assert!(
+        dir.join(".git/vci/pycache").is_dir(),
+        "expected fallback to .git/vci/pycache when XDG is unwritable"
+    );
+
+    // 2. Also block `.git/vci` with a regular file: verify the tempdir fallback works cleanly.
+    std::fs::remove_dir_all(dir.join(".git/vci")).unwrap();
+    std::fs::write(dir.join(".git/vci"), b"not-a-dir").unwrap();
+
     let out = a.run_collect(&["tests/test_a.py".into()], &env).unwrap();
     assert_eq!(out.exit_code, Some(0));
     assert!(out.files[0].taints.is_empty(), "{:?}", out.files[0].taints);
