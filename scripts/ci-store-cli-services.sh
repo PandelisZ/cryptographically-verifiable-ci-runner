@@ -1,40 +1,31 @@
 #!/usr/bin/env bash
-# Start the same PostgreSQL 16 and libsql-server images store-cli used as
-# GitHub service containers, on the same localhost ports. GitHub starts
-# service containers before any step, so that pull sat on the job's
-# critical path. This script is meant to run in the background beside the
-# Rust compile; it returns when both servers answer.
+# Start PostgreSQL 16 on localhost:5432 and install the native sqld 0.24.32
+# binary beside the Rust compile, so store-cli does not wait on GitHub
+# service-container pulls before checkout or pull the libsql-server Docker
+# image when sqld installs in ~1 s.
 set -euo pipefail
 
+script_dir=$(cd "$(dirname "$0")" && pwd)
 postgres_image=postgres:16
-libsql_image=ghcr.io/tursodatabase/libsql-server:v0.24.32
 postgres_name=vci-store-cli-postgres
-libsql_name=vci-store-cli-libsql
 
-docker pull "$postgres_image" &
-pg_pull=$!
-docker pull "$libsql_image" &
-ls_pull=$!
-wait "$pg_pull"
-wait "$ls_pull"
+"$script_dir/ci-install-sqld.sh" &
+sqld_pid=$!
+
+docker rm -f "$postgres_name" >/dev/null 2>&1 || true
+docker pull "$postgres_image" >/dev/null
 
 docker run -d --name "$postgres_name" \
   -e POSTGRES_PASSWORD=vci \
   -p 5432:5432 \
-  --health-cmd "pg_isready -U postgres" \
-  --health-interval 2s \
-  --health-timeout 5s \
-  --health-retries 30 \
-  "$postgres_image" >/dev/null
+  "$postgres_image" \
+  -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=300 >/dev/null
 
-docker run -d --name "$libsql_name" \
-  -p 8080:8080 \
-  "$libsql_image" >/dev/null
+wait "$sqld_pid"
 
 for _ in $(seq 60); do
-  if docker exec "$postgres_name" pg_isready -U postgres >/dev/null 2>&1 \
-    && curl -sf http://127.0.0.1:8080/health >/dev/null; then
-    echo "store-cli services ready: postgres:16 on localhost:5432, libsql-server v0.24.32 on localhost:8080"
+  if docker exec "$postgres_name" pg_isready -h 127.0.0.1 -p 5432 -U postgres >/dev/null 2>&1; then
+    echo "store-cli services ready: postgres:16 on localhost:5432, $(sqld --version)"
     exit 0
   fi
   sleep 1
@@ -42,5 +33,4 @@ done
 
 echo "store-cli services did not become ready" >&2
 docker logs "$postgres_name" >&2 || true
-docker logs "$libsql_name" >&2 || true
 exit 1
