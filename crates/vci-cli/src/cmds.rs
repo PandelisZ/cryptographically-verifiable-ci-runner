@@ -1801,15 +1801,6 @@ fn drop_superseded(store: &dyn AttestationStore, base_ref: Option<&str>) {
     let Ok((repo, root)) = open_repo() else {
         return;
     };
-    // Without the live trees nothing is removed: one of them may be the
-    // only attestation a branch's plan skips with.
-    let Ok(live) = repo.live_trees() else {
-        return;
-    };
-    let live: BTreeSet<String> = live
-        .into_iter()
-        .map(|t| t.chars().take(16).collect())
-        .collect();
     let all = match store.list_all() {
         Ok(a) => a,
         Err(e) => {
@@ -1820,31 +1811,74 @@ fn drop_superseded(store: &dyn AttestationStore, base_ref: Option<&str>) {
         }
     };
     let total = all.len();
-    let expiry = expiry_cutoff(&repo, &root, base_ref, now_unix());
+    let min_issued = all.iter().filter_map(|e| e.issued).min();
+    // Fast path: without any issued attestation, nothing can expire or be
+    // superseded, so skip both `expiry_cutoff` (reading `vci.toml` across
+    // every ref tip) and `live_trees` (walking every ref tip commit).
     let mut expired: Vec<StoredEnvelope> = Vec::new();
-    let mut groups: BTreeMap<(String, String), Vec<StoredEnvelope>> = BTreeMap::new();
-    for e in all {
-        match (e.issued, &expiry) {
-            (Some(issued), Some((cutoff, _))) if issued < *cutoff => expired.push(e),
-            (Some(_), _) => groups
-                .entry((e.test_key.clone(), e.signer.clone()))
-                .or_default()
-                .push(e),
-            (None, _) => {}
-        }
-    }
     let mut doomed: Vec<StoredEnvelope> = Vec::new();
-    for (_, mut group) in groups {
-        if group.len() <= keep {
-            continue;
+    let mut expiry: Option<(i64, String)> = None;
+    if let Some(oldest_issued) = min_issued {
+        let now = now_unix();
+        // `expiry_cutoff` takes the longest `max_ttl` across the working tree,
+        // base commit, and every ref tip, so `full_cutoff <= wt_cutoff` (or
+        // `None`). If the working-tree `vci.toml` fails to parse (`None`), or
+        // every attestation is newer than `wt_cutoff`, no attestation can
+        // expire under any ref tip's policy.
+        let wt_path = root.join(CONFIG_FILE);
+        let wt_file = if wt_path.exists() {
+            std::fs::read(&wt_path).ok().map(Some)
+        } else {
+            Some(None)
+        };
+        if let Some(wt) = wt_file
+            && let Some((wt_cutoff, _)) = expiry_cutoff_of(std::slice::from_ref(&wt), now)
+            && oldest_issued < wt_cutoff
+        {
+            expiry = expiry_cutoff_with_wt(&repo, base_ref, wt, now);
         }
-        group.sort_by(|a, b| b.issued.cmp(&a.issued).then_with(|| a.key.cmp(&b.key)));
-        doomed.extend(
-            group
-                .into_iter()
-                .skip(keep)
-                .filter(|e| !e.tree.as_deref().is_some_and(|t| live.contains(t))),
-        );
+        let mut groups: BTreeMap<(String, String), Vec<StoredEnvelope>> = BTreeMap::new();
+        for e in all {
+            match (e.issued, &expiry) {
+                (Some(issued), Some((cutoff, _))) if issued < *cutoff => expired.push(e),
+                (Some(_), _) => groups
+                    .entry((e.test_key.clone(), e.signer.clone()))
+                    .or_default()
+                    .push(e),
+                (None, _) => {}
+            }
+        }
+        // Only compute `live_trees()` if at least one `(test_key, signer)`
+        // group actually exceeds `keep`. Without live trees nothing is
+        // removed: one of them may be the only attestation a branch's plan
+        // skips with.
+        let mut live: Option<BTreeSet<String>> = None;
+        for (_, mut group) in groups {
+            if group.len() <= keep {
+                continue;
+            }
+            let live_set = match live.as_ref() {
+                Some(s) => s,
+                None => {
+                    let Ok(trees) = repo.live_trees() else {
+                        return;
+                    };
+                    live.insert(
+                        trees
+                            .into_iter()
+                            .map(|t| t.chars().take(16).collect())
+                            .collect(),
+                    )
+                }
+            };
+            group.sort_by(|a, b| b.issued.cmp(&a.issued).then_with(|| a.key.cmp(&b.key)));
+            doomed.extend(
+                group
+                    .into_iter()
+                    .skip(keep)
+                    .filter(|e| !e.tree.as_deref().is_some_and(|t| live_set.contains(t))),
+            );
+        }
     }
     let expired_keys: BTreeSet<String> = expired.iter().map(|e| e.key.clone()).collect();
     doomed.extend(expired);
@@ -1943,18 +1977,13 @@ const EXPIRY_MARGIN_SECS: i64 = 60 * 60;
 /// (nothing removed by age) when one of them cannot be read here (no base
 /// commit, a partial clone without a tip's file) or a `max_ttl` does not
 /// parse. A missing file is the defaults'.
-fn expiry_cutoff(
+fn expiry_cutoff_with_wt(
     repo: &vci_git::Repo,
-    root: &Utf8Path,
     base_ref: Option<&str>,
+    wt: Option<Vec<u8>>,
     now: i64,
 ) -> Option<(i64, String)> {
-    let path = root.join(CONFIG_FILE);
-    let mut files: Vec<Option<Vec<u8>>> = vec![if path.exists() {
-        Some(std::fs::read(&path).ok()?)
-    } else {
-        None
-    }];
+    let mut files: Vec<Option<Vec<u8>>> = vec![wt];
     let (_, base) = crate::plan::resolve_base(repo, base_ref).ok()?;
     files.push(repo.show_file(&base, CONFIG_FILE).ok()?);
     files.extend(repo.top_file_at_ref_tips(CONFIG_FILE).ok()?);
@@ -2045,23 +2074,27 @@ fn rewrite_threshold(max: u32, identity: &str) -> u32 {
 pub fn fetch(remote: Option<&str>) -> Result<i32> {
     let (repo, _) = open_repo()?;
     let store = crate::store::for_repo(&repo);
-    for l in fetch_messages(&*store, remote)? {
+    for l in fetch_messages_ahead_with_repo(Some(&repo), &*store, remote, None)? {
         eprintln!("{l}");
     }
     Ok(0)
 }
 
 /// `vci fetch`'s work (also `vci plan --fetch` and `vci ci --fetch`): fetch
-/// and materialize the remote's attestations; what `vci fetch` prints, as
-/// lines for stderr. A store without an exchange has nothing to fetch: it
-/// says so (a `--remote` is refused).
-pub fn fetch_messages(store: &dyn AttestationStore, remote: Option<&str>) -> Result<Vec<String>> {
-    fetch_messages_ahead(store, remote, None)
+/// and materialize the remote's attestations beside a plan that tells `ahead`
+/// what it reads first ([`vci_store::Exchange::fetch_ahead`]); returns what
+/// `vci fetch` prints as lines for stderr. A store without an exchange has
+/// nothing to fetch: it says so (a `--remote` is refused).
+pub fn fetch_messages_ahead(
+    store: &dyn AttestationStore,
+    remote: Option<&str>,
+    ahead: Option<&vci_store::ReadsAhead>,
+) -> Result<Vec<String>> {
+    fetch_messages_ahead_with_repo(None, store, remote, ahead)
 }
 
-/// [`fetch_messages`] beside a plan that tells `ahead` what it reads first
-/// ([`vci_store::Exchange::fetch_ahead`]).
-pub fn fetch_messages_ahead(
+fn fetch_messages_ahead_with_repo(
+    repo: Option<&vci_git::Repo>,
     store: &dyn AttestationStore,
     remote: Option<&str>,
     ahead: Option<&vci_store::ReadsAhead>,
@@ -2084,9 +2117,13 @@ pub fn fetch_messages_ahead(
             sharing(store)
         )]);
     };
-    let out = match ahead {
-        Some(a) => ex.fetch_ahead(remote, a)?,
-        None => ex.fetch(remote)?,
+    let (out, count) = match (repo, ahead) {
+        (Some(repo), None) if kind == "git-meta" => {
+            let (out, n) = vci_git::GitMetaStore::new(repo.clone()).fetch_with_count(remote)?;
+            (out, Some(n))
+        }
+        (_, Some(a)) => (ex.fetch_ahead(remote, a)?, None),
+        (_, None) => (ex.fetch(remote)?, None),
     };
     let mut lines = Vec::new();
     if remote.is_none()
@@ -2096,7 +2133,10 @@ pub fn fetch_messages_ahead(
     }
     lines.extend(out.notes.iter().map(|n| format!("vci: note: {n}")));
     lines.extend(out.warnings.iter().map(|w| format!("vci: warning: {w}")));
-    let n = store.count()?;
+    let n = match count {
+        Some(n) => n,
+        None => store.count()?,
+    };
     if out.found {
         lines.push(format!(
             "vci: fetched {kind} metadata from {} ({n} attestations stored locally)",
@@ -2901,6 +2941,85 @@ fn decode_for_prune(scratch: &mut Vec<u8>, e: &StoredEnvelope, bytes: &[u8]) -> 
     }
 }
 
+/// Cached metadata fields `(test_id, issued_at, expires_at, tree, manifest_ref, format)`.
+type PruneCacheInfo = (String, i64, i64, Option<String>, Option<String>, u8);
+
+/// Compact content-addressed cache payload stored in `vci_blob_ref` under
+/// `kind = "prune_v1"` for immutable git blobs decoded by
+/// [`prune_by_values_with_repo`].
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PruneCacheEntry {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    i: Option<PruneCacheInfo>,
+    /// `0` = FormatOne, `1` = Unknown, `2` = Named(ids)
+    r: u8,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    o: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    u: Option<String>,
+}
+
+fn encode_prune_cache(d: &PruneDecoded) -> Option<String> {
+    if d.has_error {
+        return None;
+    }
+    let (r, o) = match &d.obj_refs {
+        vci_store::key::ObjectRefs::FormatOne => (0, Vec::new()),
+        vci_store::key::ObjectRefs::Unknown => (1, Vec::new()),
+        vci_store::key::ObjectRefs::Named(ids) => (2, ids.clone()),
+    };
+    let entry = PruneCacheEntry {
+        i: d.info.as_ref().map(|(m, fmt)| {
+            (
+                m.test_id.clone(),
+                m.issued_at,
+                m.expires_at,
+                m.tree.clone(),
+                m.manifest_ref.clone(),
+                *fmt,
+            )
+        }),
+        r,
+        o,
+        u: d.unreadable_manifest_ref.clone(),
+    };
+    serde_json::to_string(&entry).ok()
+}
+
+fn decode_prune_cache(s: &str) -> Option<PruneDecoded> {
+    let entry: PruneCacheEntry = serde_json::from_str(s).ok()?;
+    let obj_refs = match entry.r {
+        0 => vci_store::key::ObjectRefs::FormatOne,
+        1 => vci_store::key::ObjectRefs::Unknown,
+        2 => vci_store::key::ObjectRefs::Named(entry.o),
+        _ => return None,
+    };
+    let info = entry.i.map(
+        |(test_id, issued_at, expires_at, tree, manifest_ref, fmt)| {
+            (
+                EnvelopeMeta {
+                    test_id,
+                    issued_at,
+                    expires_at,
+                    commit: String::new(),
+                    os: String::new(),
+                    arch: String::new(),
+                    manifest_ref,
+                    duration_ms: None,
+                    tree,
+                },
+                fmt,
+            )
+        },
+    );
+    Some(PruneDecoded {
+        has_error: false,
+        info,
+        obj_refs,
+        unreadable_manifest_ref: entry.u,
+    })
+}
+
 /// The attestations pass over every value (a store without listing
 /// columns, git-meta): every value is read once, collecting both manifest
 /// references and format-3 object references so [`prune_objects`] does not
@@ -2946,9 +3065,13 @@ fn prune_by_values_with_repo(
     let decoded: Vec<(StoredEnvelope, PruneDecoded)> = if let Some(repo) = repo
         && is_git_meta
     {
-        vci_git::GitMetaStore::new(repo.clone()).scan_all_with(Vec::new, |scratch, e, bytes| {
-            decode_for_prune(scratch, e, bytes)
-        })?
+        vci_git::GitMetaStore::new(repo.clone()).scan_all_cached(
+            "prune_v1",
+            Vec::new,
+            decode_for_prune,
+            encode_prune_cache,
+            decode_prune_cache,
+        )?
     } else {
         store
             .read_all()?
@@ -5242,5 +5365,93 @@ mod tests {
         assert!(apply_removals(&s, false, doomed).is_err());
         assert_eq!(s.batches_opened.load(Ordering::SeqCst), 1);
         assert_eq!(s.batches_finished.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn prune_cache_entry_round_trips_all_variants_and_skips_errors() {
+        let f1 = PruneDecoded {
+            has_error: false,
+            info: Some((
+                EnvelopeMeta {
+                    test_id: "src/a.test.ts".to_owned(),
+                    issued_at: 1_700_000_000,
+                    expires_at: 1_700_086_400,
+                    commit: String::new(),
+                    os: String::new(),
+                    arch: String::new(),
+                    manifest_ref: Some("abc123".to_owned()),
+                    duration_ms: None,
+                    tree: Some("deadbeef".to_owned()),
+                },
+                1,
+            )),
+            obj_refs: vci_store::key::ObjectRefs::FormatOne,
+            unreadable_manifest_ref: None,
+        };
+        let encoded_f1 = encode_prune_cache(&f1).expect("f1 encodes");
+        let decoded_f1 = decode_prune_cache(&encoded_f1).expect("f1 decodes");
+        assert!(!decoded_f1.has_error);
+        let (m1, fmt1) = decoded_f1.info.expect("f1 info");
+        assert_eq!(fmt1, 1);
+        assert_eq!(m1.test_id, "src/a.test.ts");
+        assert_eq!(m1.issued_at, 1_700_000_000);
+        assert_eq!(m1.expires_at, 1_700_086_400);
+        assert_eq!(m1.manifest_ref.as_deref(), Some("abc123"));
+        assert_eq!(m1.tree.as_deref(), Some("deadbeef"));
+        assert!(matches!(
+            decoded_f1.obj_refs,
+            vci_store::key::ObjectRefs::FormatOne
+        ));
+
+        let f3 = PruneDecoded {
+            has_error: false,
+            info: Some((
+                EnvelopeMeta {
+                    test_id: "cargo:crate::ok".to_owned(),
+                    issued_at: 1_700_000_100,
+                    expires_at: 1_700_086_500,
+                    commit: String::new(),
+                    os: String::new(),
+                    arch: String::new(),
+                    manifest_ref: None,
+                    duration_ms: None,
+                    tree: None,
+                },
+                3,
+            )),
+            obj_refs: vci_store::key::ObjectRefs::Named(vec!["id1".to_owned(), "id2".to_owned()]),
+            unreadable_manifest_ref: None,
+        };
+        let decoded_f3 = decode_prune_cache(&encode_prune_cache(&f3).unwrap()).unwrap();
+        let (m3, fmt3) = decoded_f3.info.unwrap();
+        assert_eq!(fmt3, 3);
+        assert_eq!(m3.test_id, "cargo:crate::ok");
+        assert_eq!(
+            decoded_f3.obj_refs,
+            vci_store::key::ObjectRefs::Named(vec!["id1".to_owned(), "id2".to_owned()])
+        );
+
+        let unreadable = PruneDecoded {
+            has_error: false,
+            info: None,
+            obj_refs: vci_store::key::ObjectRefs::Unknown,
+            unreadable_manifest_ref: Some("ref999".to_owned()),
+        };
+        let decoded_u = decode_prune_cache(&encode_prune_cache(&unreadable).unwrap()).unwrap();
+        assert!(decoded_u.info.is_none());
+        assert_eq!(decoded_u.unreadable_manifest_ref.as_deref(), Some("ref999"));
+        assert!(matches!(
+            decoded_u.obj_refs,
+            vci_store::key::ObjectRefs::Unknown
+        ));
+
+        // Errored rows must never be cached.
+        let errored = PruneDecoded {
+            has_error: true,
+            info: None,
+            obj_refs: vci_store::key::ObjectRefs::Unknown,
+            unreadable_manifest_ref: None,
+        };
+        assert!(encode_prune_cache(&errored).is_none());
     }
 }
