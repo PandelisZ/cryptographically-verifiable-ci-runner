@@ -14,8 +14,13 @@ use gix::objs::{Find as _, FindHeader as _, Kind};
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
-/// Environment variables scrubbed by `cmd::Git`. If any is set in this
-/// process, fall back to `git` so repository location cannot diverge.
+/// Environment variables scrubbed by `cmd::Git` that redirect repository
+/// location or object storage. If any is set in this process, fall back to
+/// `git` so repository location cannot diverge.
+///
+/// Discovery-only variables (`GIT_CEILING_DIRECTORIES`,
+/// `GIT_DISCOVERY_ACROSS_FILESYSTEM`, `GIT_PREFIX`) are intentionally excluded
+/// because `gix::open_opts` and `gix::discover::upwards` do not read them.
 const SCRUBBED_GIT_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -26,6 +31,14 @@ const SCRUBBED_GIT_ENV: &[&str] = &[
     "GIT_NAMESPACE",
     "GIT_QUARANTINE_PATH",
 ];
+
+/// Repository layout discovered in-process without spawning `git rev-parse`.
+pub(crate) struct DiscoveredRepo {
+    pub root: Utf8PathBuf,
+    pub git_dir: Utf8PathBuf,
+    pub linked_common: Option<Utf8PathBuf>,
+    pub bare: bool,
+}
 
 /// Parsed commit metadata read directly from the object database.
 #[derive(Debug, Clone)]
@@ -124,6 +137,79 @@ pub(crate) fn git_dirs(root: &Utf8Path) -> Option<(Utf8PathBuf, Utf8PathBuf)> {
 pub(crate) fn pack_dir(root: &Utf8Path) -> Option<Utf8PathBuf> {
     let repo = open_isolated(root.as_std_path())?;
     normalize_abs_utf8(&repo.objects.store_ref().path().join("pack"))
+}
+
+/// Absolute path to `objects/info` for `root` (respecting worktrees and
+/// `commondir`).
+pub(crate) fn objects_info_dir(root: &Utf8Path) -> Option<Utf8PathBuf> {
+    let repo = open_isolated(root.as_std_path())?;
+    normalize_abs_utf8(&repo.objects.store_ref().path().join("info"))
+}
+
+/// Discover the git repository containing `dir` in-process.
+///
+/// Mirrors `Repo::discover_once`: returns `None` outside a repo, inside `.git`
+/// of a non-bare repo, on SHA-256/reftable repos, or when scrubbed `GIT_*` env
+/// variables are set so the caller falls back to `git rev-parse`.
+pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
+    if has_scrubbed_git_env() {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(dir.as_std_path()).ok()?;
+    let (git_path, _trust) = gix::discover::upwards(&canon_dir).ok()?;
+    let inside_git_dir = matches!(git_path, gix::discover::repository::Path::Repository(_));
+    let repo = gix::open_opts(git_path.as_ref(), gix::open::Options::isolated()).ok()?;
+    if repo.object_hash() != gix::hash::Kind::Sha1 {
+        return None;
+    }
+    let bare = repo.is_bare();
+    let git_dir_path = std::fs::canonicalize(repo.git_dir()).ok()?;
+    if !bare && (inside_git_dir || canon_dir.starts_with(&git_dir_path)) {
+        return None;
+    }
+    let git_dir = Utf8PathBuf::from_path_buf(git_dir_path).ok()?;
+    let common_dir =
+        Utf8PathBuf::from_path_buf(std::fs::canonicalize(repo.common_dir()).ok()?).ok()?;
+    let root = if bare {
+        git_dir.clone()
+    } else {
+        let wt = repo.workdir()?;
+        Utf8PathBuf::from_path_buf(std::fs::canonicalize(wt).ok()?).ok()?
+    };
+    let linked_common = (git_dir != common_dir).then_some(common_dir);
+    Some(DiscoveredRepo {
+        root,
+        git_dir,
+        linked_common,
+        bare,
+    })
+}
+
+/// Whether `root` is a bare repository (`git rev-parse --is-bare-repository`).
+pub(crate) fn is_bare(root: &Utf8Path) -> Option<bool> {
+    let repo = open_isolated(root.as_std_path())?;
+    Some(repo.is_bare())
+}
+
+/// Whether `root` is a shallow clone (`git rev-parse --is-shallow-repository`).
+pub(crate) fn is_shallow(root: &Utf8Path) -> Option<bool> {
+    let repo = open_isolated(root.as_std_path())?;
+    Some(repo.is_shallow())
+}
+
+/// Whether the local object database contains `oid_hex` as a commit object,
+/// without ever triggering a lazy fetch (matching `git rev-list --no-walk
+/// --missing=print <oid>` checked for `<oid>`).
+pub(crate) fn has_commit_object(root: &Utf8Path, oid_hex: &str) -> Option<bool> {
+    let id = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    match odb.try_header(&id) {
+        Ok(Some(h)) => Some(h.kind == Kind::Commit),
+        Ok(None) => Some(false),
+        Err(_) => None,
+    }
 }
 
 /// `git config --get <key>` using full Git config precedence (system, XDG,
@@ -959,8 +1045,24 @@ pub(crate) fn is_ancestor(root: &Utf8Path, a: &str, b: &str) -> Option<bool> {
     let a_id = gix::ObjectId::from_hex(a.as_bytes()).ok()?;
     let b_id = gix::ObjectId::from_hex(b.as_bytes()).ok()?;
     let repo = open_isolated(root.as_std_path())?;
+    if has_shallow_or_grafts(&repo) {
+        return None;
+    }
     let mut odb = repo.objects.clone();
     odb.refresh_never();
+    is_ancestor_in_repo(&repo, &odb, a_id, b_id)
+}
+
+fn has_shallow_or_grafts(repo: &gix::Repository) -> bool {
+    repo.is_shallow() || repo.common_dir().join("info/grafts").exists()
+}
+
+fn is_ancestor_in_repo(
+    repo: &gix::Repository,
+    odb: &gix::OdbHandle,
+    a_id: gix::ObjectId,
+    b_id: gix::ObjectId,
+) -> Option<bool> {
     // Verify both commits are present locally first so `merge_base` never
     // triggers unexpected errors on missing objects.
     match (odb.try_header(&a_id), odb.try_header(&b_id)) {
@@ -995,6 +1097,9 @@ pub(crate) fn merge_base(root: &Utf8Path, a: &str, b: &str) -> Option<Option<Str
     let a_id = gix::ObjectId::from_hex(a.as_bytes()).ok()?;
     let b_id = gix::ObjectId::from_hex(b.as_bytes()).ok()?;
     let repo = open_isolated(root.as_std_path())?;
+    if has_shallow_or_grafts(&repo) {
+        return None;
+    }
     let mut odb = repo.objects.clone();
     odb.refresh_never();
     match (odb.try_header(&a_id), odb.try_header(&b_id)) {
@@ -1206,6 +1311,649 @@ fn collect_missing_diff_objects(
         }
     }
     Some(())
+}
+
+/// Resolve `HEAD` to its commit OID in `odb` (`refresh_never`).
+///
+/// Returns `Some(Ok(id))` on a valid commit, `Some(Err(()))` on an unborn
+/// branch (dangling symref -> `GitError::NoCommits`), or `None` to fall back.
+fn resolve_head_commit_in_repo(
+    repo: &gix::Repository,
+    odb: &gix::OdbHandle,
+    buf: &mut Vec<u8>,
+) -> Option<Result<gix::ObjectId, ()>> {
+    let r = match repo.try_find_reference("HEAD") {
+        Ok(Some(r)) => r,
+        _ => return None,
+    };
+    let Some(target) = resolve_ref_target(repo, r).ok()? else {
+        return Some(Err(()));
+    };
+    peel_to_commit_in_odb(odb, target, buf)?.map(Ok)
+}
+
+/// Resolve `HEAD^{commit}` in-process.
+///
+/// `Some(Ok(oid))` = commit OID, `Some(Err(()))` = unborn HEAD (`NoCommits`),
+/// `None` = fall back to `git`.
+pub(crate) fn head_commit(root: &Utf8Path) -> Option<Result<String, ()>> {
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let mut buf = Vec::new();
+    match resolve_head_commit_in_repo(&repo, &odb, &mut buf)? {
+        Ok(id) => Some(Ok(id.to_hex().to_string())),
+        Err(()) => Some(Err(())),
+    }
+}
+
+/// Read the tree OID of `commit_id` from `odb`, verifying the tree header is
+/// present locally.
+fn commit_tree_id_in_odb(
+    odb: &gix::OdbHandle,
+    commit_id: gix::ObjectId,
+    buf: &mut Vec<u8>,
+) -> Option<gix::ObjectId> {
+    buf.clear();
+    let data = match odb.try_find(&commit_id, buf) {
+        Ok(Some(d)) if d.kind == Kind::Commit => d,
+        _ => return None,
+    };
+    let commit = gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+    let tree_id = commit.tree();
+    match odb.try_header(&tree_id) {
+        Ok(Some(h)) if h.kind == Kind::Tree => Some(tree_id),
+        _ => None,
+    }
+}
+
+/// Resolve `HEAD^{tree}` in-process.
+pub(crate) fn head_tree(root: &Utf8Path) -> Option<String> {
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let mut buf = Vec::new();
+    let head_id = resolve_head_commit_in_repo(&repo, &odb, &mut buf)?.ok()?;
+    let tree_id = commit_tree_id_in_odb(&odb, head_id, &mut buf)?;
+    Some(tree_id.to_hex().to_string())
+}
+
+/// Lexicographically smallest root commit reachable from `HEAD`
+/// (`git rev-list --max-parents=0 HEAD`).
+///
+/// `Some(Ok(oid))` = root commit OID, `Some(Err(()))` = unborn HEAD
+/// (`NoCommits`), `None` = fall back to `git` (e.g. shallow/grafted repo or
+/// missing parent commit).
+pub(crate) fn repo_id(root: &Utf8Path) -> Option<Result<String, ()>> {
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let mut buf = Vec::new();
+    let head_id = match resolve_head_commit_in_repo(&repo, &odb, &mut buf)? {
+        Ok(id) => id,
+        Err(()) => return Some(Err(())),
+    };
+    if has_shallow_or_grafts(&repo) {
+        return None;
+    }
+    let graph = repo.commit_graph_if_enabled().ok().flatten();
+    let mut visited: HashSet<gix::ObjectId> = HashSet::new();
+    let mut stack = vec![head_id];
+    visited.insert(head_id);
+    let mut min_root: Option<gix::ObjectId> = None;
+    while let Some(id) = stack.pop() {
+        if let Some((g, c)) = graph
+            .as_ref()
+            .and_then(|g| g.commit_by_id(id).map(|c| (g, c)))
+        {
+            let mut has_parent = false;
+            for p_pos in c.iter_parents() {
+                has_parent = true;
+                let p_id = g.id_at(p_pos.ok()?).to_owned();
+                if visited.insert(p_id) {
+                    stack.push(p_id);
+                }
+            }
+            if !has_parent && min_root.is_none_or(|m| id < m) {
+                min_root = Some(id);
+            }
+            continue;
+        }
+        buf.clear();
+        let data = match odb.try_find(&id, &mut buf) {
+            Ok(Some(d)) if d.kind == Kind::Commit => d,
+            _ => return None,
+        };
+        let mut has_parent = false;
+        for token in gix::objs::CommitRefIter::from_bytes(data.data, gix::hash::Kind::Sha1) {
+            match token.ok()? {
+                gix::objs::commit::ref_iter::Token::Tree { .. } => {}
+                gix::objs::commit::ref_iter::Token::Parent { id: p_id } => {
+                    has_parent = true;
+                    if visited.insert(p_id) {
+                        stack.push(p_id);
+                    }
+                }
+                _ => break,
+            }
+        }
+        if !has_parent && min_root.is_none_or(|m| id < m) {
+            min_root = Some(id);
+        }
+    }
+    Some(Ok(min_root?.to_hex().to_string()))
+}
+
+/// Resolve `rev` to an `ObjectId` in `repo` without ever lazy-fetching.
+///
+/// `Some(Ok(id))` = resolved OID, `Some(Err(()))` = definitely missing locally,
+/// `None` = fall back to `git` (e.g. reflog/upstream syntax or unrecognized).
+fn resolve_rev_to_oid(
+    repo: &gix::Repository,
+    odb: &gix::OdbHandle,
+    rev: &str,
+    buf: &mut Vec<u8>,
+) -> Option<Result<gix::ObjectId, ()>> {
+    if rev == "HEAD" {
+        return resolve_head_commit_in_repo(repo, odb, buf);
+    }
+    if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let id = gix::ObjectId::from_hex(rev.as_bytes()).ok()?;
+        match odb.try_header(&id) {
+            Ok(Some(_)) => return Some(Ok(id)),
+            Ok(None) => {
+                // Only definitively missing if no reference literally has this 40-hex name.
+                if matches!(repo.try_find_reference(rev), Ok(None)) {
+                    return Some(Err(()));
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    if rev.contains("@{") {
+        return None;
+    }
+    match repo.rev_parse_single(rev) {
+        Ok(id) => Some(Ok(id.detach())),
+        Err(_) => None,
+    }
+}
+
+/// Equivalent of `git rev-parse --verify --quiet <rev>^{commit}` with
+/// `GIT_NO_LAZY_FETCH=1`.
+///
+/// `Some(Ok(oid))` = resolved commit OID, `Some(Err(()))` = definitely unknown
+/// (`GitError::UnknownRevision`), `None` = fall back to `git`.
+pub(crate) fn resolve_commit(root: &Utf8Path, rev: &str) -> Option<Result<String, ()>> {
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let mut buf = Vec::new();
+    let oid = match resolve_rev_to_oid(&repo, &odb, rev, &mut buf)? {
+        Ok(id) => id,
+        Err(()) => return Some(Err(())),
+    };
+    match peel_to_commit_in_odb(&odb, oid, &mut buf)? {
+        Some(cid) => Some(Ok(cid.to_hex().to_string())),
+        None => Some(Err(())),
+    }
+}
+
+/// Equivalent of `git rev-parse --verify --quiet <rev>^{tree}`.
+pub(crate) fn resolve_tree(root: &Utf8Path, rev: &str) -> Option<String> {
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let mut buf = Vec::new();
+    let mut id = resolve_rev_to_oid(&repo, &odb, rev, &mut buf)?.ok()?;
+    for _ in 0..16 {
+        let hdr = match odb.try_header(&id) {
+            Ok(Some(h)) => h,
+            _ => return None,
+        };
+        match hdr.kind {
+            Kind::Tree => return Some(id.to_hex().to_string()),
+            Kind::Commit => {
+                let tree_id = commit_tree_id_in_odb(&odb, id, &mut buf)?;
+                return Some(tree_id.to_hex().to_string());
+            }
+            Kind::Tag => {
+                buf.clear();
+                let data = match odb.try_find(&id, &mut buf) {
+                    Ok(Some(d)) => d,
+                    _ => return None,
+                };
+                let tag = gix::objs::TagRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+                id = tag.target();
+            }
+            Kind::Blob => return None,
+        }
+    }
+    None
+}
+
+/// Per-path outcome of [`show_files`]: `Ok(Some(bytes))` for a regular file or
+/// symlink, `Ok(None)` when absent at that revision, or `Err(kind)` (`"tree"`
+/// or `"commit"`) when the path is not a file.
+pub(crate) type ShowFileSlot = Result<Option<Vec<u8>>, &'static str>;
+
+/// In-process equivalent of `Repo::show_files(rev, paths)`.
+///
+/// Outer `None` falls back to `git` (e.g. missing tree/blob in a code partial
+/// clone that needs a promisor lazy fetch, SHA-256, or unrecognized revspec).
+/// `Some(Err(()))` means `rev` is definitely unknown (`UnknownRevision`).
+pub(crate) fn show_files(
+    root: &Utf8Path,
+    rev: &str,
+    paths: &[&str],
+) -> Option<Result<Vec<ShowFileSlot>, ()>> {
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let mut buf = Vec::new();
+    let oid = match resolve_rev_to_oid(&repo, &odb, rev, &mut buf)? {
+        Ok(id) => id,
+        Err(()) => return Some(Err(())),
+    };
+    let Some(commit_id) = peel_to_commit_in_odb(&odb, oid, &mut buf)? else {
+        return Some(Err(()));
+    };
+    let root_tree = commit_tree_id_in_odb(&odb, commit_id, &mut buf)?;
+
+    let mut tree_cache: BTreeMap<gix::ObjectId, Vec<OwnedEntry>> = BTreeMap::new();
+    let mut blob_cache: BTreeMap<gix::ObjectId, Vec<u8>> = BTreeMap::new();
+    let mut results = Vec::with_capacity(paths.len());
+
+    for &path in paths {
+        let mut cur_tree = root_tree;
+        let mut comps = path.split('/').peekable();
+        let mut slot: Option<ShowFileSlot> = None;
+        while let Some(comp) = comps.next() {
+            let entries = match tree_cache.entry(cur_tree) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(read_tree_entries(&odb, cur_tree)?)
+                }
+            };
+            let found = entries.iter().find(|e| e.filename == comp.as_bytes());
+            let Some(entry) = found else {
+                slot = Some(Ok(None));
+                break;
+            };
+            let mode = entry.mode;
+            let entry_oid = entry.oid;
+            if comps.peek().is_some() {
+                if mode.is_tree() {
+                    cur_tree = entry_oid;
+                } else {
+                    slot = Some(Ok(None));
+                    break;
+                }
+            } else {
+                use gix::objs::tree::EntryKind;
+                match mode.kind() {
+                    EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
+                        let bytes = match blob_cache.entry(entry_oid) {
+                            std::collections::btree_map::Entry::Occupied(e) => e.get().clone(),
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                buf.clear();
+                                let data = match odb.try_find(&entry_oid, &mut buf) {
+                                    Ok(Some(d)) if d.kind == Kind::Blob => d.data.to_vec(),
+                                    // Missing blob (e.g. code partial clone) or error -> fall back to git.
+                                    _ => return None,
+                                };
+                                e.insert(data).clone()
+                            }
+                        };
+                        slot = Some(Ok(Some(bytes)));
+                    }
+                    EntryKind::Tree => slot = Some(Err("tree")),
+                    EntryKind::Commit => slot = Some(Err("commit")),
+                }
+            }
+        }
+        results.push(slot.unwrap_or(Ok(None)));
+    }
+    Some(Ok(results))
+}
+
+/// `refs/remotes/<remote>/<branch>` for every configured remote when `HEAD` is
+/// on a branch (`refs/heads/<branch>`), or empty when detached.
+pub(crate) fn branch_namesakes(root: &Utf8Path) -> Option<Vec<String>> {
+    let repo = open_with_config(root.as_std_path())?;
+    let head = match repo.try_find_reference("HEAD") {
+        Ok(Some(r)) => r,
+        _ => return None,
+    };
+    let branch = match head.target() {
+        gix::refs::TargetRef::Object(_) => return Some(Vec::new()),
+        gix::refs::TargetRef::Symbolic(sym) => {
+            let full = sym.as_bstr().to_str().ok()?;
+            full.strip_prefix("refs/heads/")?.to_owned()
+        }
+    };
+    // Fall back if legacy `.git/remotes` or `.git/branches` files exist.
+    for legacy in ["remotes", "branches"] {
+        let dir = repo.common_dir().join(legacy);
+        if dir.is_dir() && std::fs::read_dir(&dir).ok()?.next().is_some() {
+            return None;
+        }
+    }
+    let names = repo.remote_names();
+    let mut out = Vec::with_capacity(names.len());
+    for r in names {
+        let name = r.to_str().ok()?.trim();
+        if !name.is_empty() {
+            out.push(format!("refs/remotes/{name}/{branch}"));
+        }
+    }
+    Some(out)
+}
+
+/// Peel `id` to its commit's tree OID (matching `git for-each-ref
+/// --format=%(tree)%09%(*tree)`): commits and annotated tags pointing to
+/// commits yield `Some(Some(tree_id))`; direct trees/blobs or tags of them
+/// yield `Some(None)`; missing objects or ODB errors yield `None` (fall back).
+fn ref_target_commit_tree(
+    odb: &gix::OdbHandle,
+    mut id: gix::ObjectId,
+    buf: &mut Vec<u8>,
+) -> Option<Option<gix::ObjectId>> {
+    for _ in 0..16 {
+        let hdr = match odb.try_header(&id) {
+            Ok(Some(h)) => h,
+            Ok(None) | Err(_) => return None,
+        };
+        match hdr.kind {
+            Kind::Commit => {
+                buf.clear();
+                let data = match odb.try_find(&id, buf) {
+                    Ok(Some(d)) if d.kind == Kind::Commit => d,
+                    _ => return None,
+                };
+                let commit =
+                    gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+                return Some(Some(commit.tree()));
+            }
+            Kind::Tag => {
+                buf.clear();
+                let data = match odb.try_find(&id, buf) {
+                    Ok(Some(d)) => d,
+                    _ => return None,
+                };
+                let tag = gix::objs::TagRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+                id = tag.target();
+            }
+            Kind::Tree | Kind::Blob => return Some(None),
+        }
+    }
+    Some(None)
+}
+
+/// In-process equivalent of `Repo::live_trees` given precomputed `namesakes`.
+pub(crate) fn live_trees(root: &Utf8Path, namesakes: &[String]) -> Option<BTreeSet<String>> {
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let platform = repo.references().ok()?;
+    let mut buf = Vec::new();
+    let mut trees = BTreeSet::new();
+    for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+        let iter = platform.prefixed(prefix).ok()?;
+        for item in iter {
+            let r = item.ok()?;
+            let name = r.name().as_bstr().to_str().ok()?;
+            if name.ends_with("/HEAD") || namesakes.iter().any(|n| n == name) {
+                continue;
+            }
+            let Some(target) = resolve_ref_target(&repo, r).ok()? else {
+                continue;
+            };
+            if let Some(tree_id) = ref_target_commit_tree(&odb, target, &mut buf)? {
+                trees.insert(tree_id.to_hex().to_string());
+            }
+        }
+    }
+    Some(trees)
+}
+
+/// In-process equivalent of `Repo::top_file_at_ref_tips(name)`.
+///
+/// Outer `None` falls back to `git`. Inner `Err(msg)` maps to `GitError::Meta(msg)`.
+pub(crate) fn top_file_at_ref_tips(
+    root: &Utf8Path,
+    name: &str,
+) -> Option<Result<Vec<Option<Vec<u8>>>, String>> {
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let platform = repo.references().ok()?;
+    let mut buf = Vec::new();
+    let mut trees: BTreeSet<gix::ObjectId> = BTreeSet::new();
+    for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+        let iter = platform.prefixed(prefix).ok()?;
+        for item in iter {
+            let r = item.ok()?;
+            let Some(target) = resolve_ref_target(&repo, r).ok()? else {
+                continue;
+            };
+            if let Some(tree_id) = ref_target_commit_tree(&odb, target, &mut buf)? {
+                trees.insert(tree_id);
+            }
+        }
+    }
+    if trees.is_empty() {
+        return Some(Ok(Vec::new()));
+    }
+    let mut blobs: BTreeSet<gix::ObjectId> = BTreeSet::new();
+    let mut without = false;
+    for tree_id in &trees {
+        buf.clear();
+        let data = match odb.try_find(tree_id, &mut buf) {
+            Ok(Some(d)) if d.kind == Kind::Tree => d,
+            Ok(Some(_)) | Ok(None) => {
+                return Some(Err(format!("tree {} is not here", tree_id.to_hex())));
+            }
+            Err(_) => return None,
+        };
+        let tree = gix::objs::TreeRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+        let found = tree
+            .entries
+            .into_iter()
+            .find(|e| e.filename.as_bytes() == name.as_bytes());
+        match found {
+            None => without = true,
+            Some(entry)
+                if matches!(
+                    entry.mode.kind(),
+                    gix::objs::tree::EntryKind::Blob | gix::objs::tree::EntryKind::BlobExecutable
+                ) =>
+            {
+                blobs.insert(entry.oid.to_owned());
+            }
+            Some(_) => {
+                return Some(Err(format!(
+                    "{name} at tree {} is not a regular file",
+                    tree_id.to_hex()
+                )));
+            }
+        }
+    }
+    let mut contents: Vec<Option<Vec<u8>>> = Vec::new();
+    if without {
+        contents.push(None);
+    }
+    for blob_id in &blobs {
+        buf.clear();
+        match odb.try_find(blob_id, &mut buf) {
+            Ok(Some(d)) if d.kind == Kind::Blob => contents.push(Some(d.data.to_vec())),
+            Ok(Some(_)) | Ok(None) => {
+                return Some(Err(format!("{name} ({}) is not here", blob_id.to_hex())));
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(Ok(contents))
+}
+
+/// Collect unique commit OIDs pointed to by non-excluded refs under
+/// `refs/heads`, `refs/remotes`, `refs/tags`.
+fn non_excluded_ref_commits(
+    repo: &gix::Repository,
+    odb: &gix::OdbHandle,
+    namesakes: &[String],
+) -> Option<Vec<gix::ObjectId>> {
+    let platform = repo.references().ok()?;
+    let mut buf = Vec::new();
+    let mut seen = HashSet::new();
+    let mut tips = Vec::new();
+    for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+        let iter = platform.prefixed(prefix).ok()?;
+        for item in iter {
+            let r = item.ok()?;
+            let name = r.name().as_bstr().to_str().ok()?;
+            if name.ends_with("/HEAD") || namesakes.iter().any(|n| n == name) {
+                continue;
+            }
+            let Some(target) = resolve_ref_target(repo, r).ok()? else {
+                continue;
+            };
+            // If target is missing from ODB, bail out to git.
+            let hdr = match odb.try_header(&target) {
+                Ok(Some(h)) => h,
+                Ok(None) | Err(_) => return None,
+            };
+            if matches!(hdr.kind, Kind::Tree | Kind::Blob) {
+                continue;
+            }
+            if let Some(cid) = peel_to_commit_in_odb(odb, target, &mut buf)?
+                && seen.insert(cid)
+            {
+                tips.push(cid);
+            }
+        }
+    }
+    Some(tips)
+}
+
+fn is_ancestor_with_graph(
+    repo: &gix::Repository,
+    odb: &gix::OdbHandle,
+    a_id: gix::ObjectId,
+    b_id: gix::ObjectId,
+    graph: &mut gix::revwalk::Graph<
+        '_,
+        '_,
+        gix::revwalk::graph::Commit<gix::revision::plumbing::merge_base::Flags>,
+    >,
+) -> Option<bool> {
+    if a_id == b_id {
+        return Some(true);
+    }
+    match (odb.try_header(&a_id), odb.try_header(&b_id)) {
+        (Ok(Some(ha)), Ok(Some(hb))) if ha.kind == Kind::Commit && hb.kind == Kind::Commit => {}
+        _ => return None,
+    }
+    match repo.merge_base_with_graph(a_id, b_id, graph) {
+        Ok(base) => Some(base.detach() == a_id),
+        Err(gix::repository::merge_base_with_graph::Error::NotFound { .. }) => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// In-process equivalent of `Repo::only_on(new)` given `namesakes`.
+pub(crate) fn only_on(
+    root: &Utf8Path,
+    new_hex: &str,
+    namesakes: &[String],
+) -> Option<BTreeSet<String>> {
+    let new_id = gix::ObjectId::from_hex(new_hex.as_bytes()).ok()?;
+    let repo = open_isolated(root.as_std_path())?;
+    if has_shallow_or_grafts(&repo) {
+        return None;
+    }
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    match odb.try_header(&new_id) {
+        Ok(Some(h)) if h.kind == Kind::Commit => {}
+        _ => return None,
+    }
+    let tips = non_excluded_ref_commits(&repo, &odb, namesakes)?;
+    let cache = repo.commit_graph_if_enabled().ok().flatten();
+    let mut graph = repo.revision_graph(cache.as_ref());
+    let mut hidden = Vec::new();
+    for tip in tips {
+        if tip != new_id && !is_ancestor_with_graph(&repo, &odb, new_id, tip, &mut graph)? {
+            hidden.push(tip);
+        }
+    }
+    let walk = if hidden.is_empty() {
+        repo.rev_walk([new_id]).all().ok()?
+    } else {
+        repo.rev_walk([new_id]).with_hidden(hidden).all().ok()?
+    };
+    let mut out = BTreeSet::new();
+    for item in walk {
+        let info = item.ok()?;
+        out.insert(info.id.to_hex().to_string());
+    }
+    Some(out)
+}
+
+/// In-process equivalent of the `for-each-ref --contains` check in
+/// `Repo::moved_on(old, new)`, given `is_anc = is_ancestor(old, new)`.
+pub(crate) fn moved_on_refs(
+    root: &Utf8Path,
+    old_hex: &str,
+    new_hex: &str,
+    is_anc: bool,
+    namesakes: &[String],
+) -> Option<bool> {
+    let old_id = gix::ObjectId::from_hex(old_hex.as_bytes()).ok()?;
+    let new_id = gix::ObjectId::from_hex(new_hex.as_bytes()).ok()?;
+    let repo = open_isolated(root.as_std_path())?;
+    if has_shallow_or_grafts(&repo) {
+        return None;
+    }
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let tips = non_excluded_ref_commits(&repo, &odb, namesakes)?;
+    let cache = repo.commit_graph_if_enabled().ok().flatten();
+    let mut graph = repo.revision_graph(cache.as_ref());
+    for tip in tips {
+        let has_old = is_ancestor_with_graph(&repo, &odb, old_id, tip, &mut graph)?;
+        if !has_old {
+            continue;
+        }
+        if !is_anc {
+            return Some(false);
+        }
+        let has_new = is_ancestor_with_graph(&repo, &odb, new_id, tip, &mut graph)?;
+        if !has_new {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Submodule (gitlink, mode `160000`) paths recorded in the index at `root`,
+/// matching `git ls-files --stage -z` filtered to `160000 `.
+pub(crate) fn index_gitlinks(root: &Utf8Path) -> Option<Vec<String>> {
+    let repo = open_isolated(root.as_std_path())?;
+    let index = repo.index_or_empty().ok()?;
+    if index.is_sparse() {
+        return None;
+    }
+    let mut paths = Vec::new();
+    for entry in index.entries() {
+        if entry.mode == gix::index::entry::Mode::COMMIT {
+            let path = entry.path(&index);
+            if let Ok(s) = std::str::from_utf8(path.as_ref()) {
+                paths.push(s.to_owned());
+            }
+        }
+    }
+    Some(paths)
 }
 
 #[cfg(test)]
@@ -1517,9 +2265,258 @@ mod tests {
             return;
         }
         let root = Utf8PathBuf::from_path_buf(dir.to_path_buf()).unwrap();
+        assert!(discover(&root).is_none());
         assert!(git_dirs(&root).is_none());
         assert!(config_get(&root, "core.bare").is_none());
         assert!(read_ref_commit(&root, "HEAD").is_none());
+        assert!(head_commit(&root).is_none());
+        assert!(head_tree(&root).is_none());
+        assert!(repo_id(&root).is_none());
+        assert!(resolve_commit(&root, "HEAD").is_none());
+        assert!(resolve_tree(&root, "HEAD").is_none());
+        assert!(show_files(&root, "HEAD", &["a.txt"]).is_none());
+        assert!(branch_namesakes(&root).is_none());
+        assert!(live_trees(&root, &[]).is_none());
+        assert!(top_file_at_ref_tips(&root, "a.txt").is_none());
+        assert!(index_gitlinks(&root).is_none());
+        assert!(is_shallow(&root).is_none());
         assert!(sha1_object_format(&root).is_none());
+    }
+
+    #[test]
+    fn reftable_repo_falls_back_to_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(["init", "-q", "--ref-format=reftable", "-b", "main"])
+            .output()
+            .expect("git spawn");
+        if !out.status.success() {
+            return;
+        }
+        let root = Utf8PathBuf::from_path_buf(dir.to_path_buf()).unwrap();
+        assert!(discover(&root).is_none());
+        assert!(head_commit(&root).is_none());
+        assert!(repo_id(&root).is_none());
+    }
+
+    #[test]
+    fn discover_bare_worktree_symlink_and_inside_git_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        let bare = tmp.path().join("bare.git");
+        std::fs::create_dir_all(&main).unwrap();
+        run_git(&main, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(main.join("sub")).unwrap();
+        std::fs::write(main.join("sub/a.txt"), "hello\n").unwrap();
+        run_git(&main, &["add", "."]);
+        run_git(&main, &["commit", "-q", "-m", "c1"]);
+        run_git(
+            &main,
+            &["worktree", "add", "-q", "-b", "wt-br", wt.to_str().unwrap()],
+        );
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                main.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+
+        let main_canon = Utf8PathBuf::from_path_buf(std::fs::canonicalize(&main).unwrap()).unwrap();
+        let wt_canon = Utf8PathBuf::from_path_buf(std::fs::canonicalize(&wt).unwrap()).unwrap();
+        let bare_canon = Utf8PathBuf::from_path_buf(std::fs::canonicalize(&bare).unwrap()).unwrap();
+
+        // Main worktree + subdir
+        let d_sub = discover(&main_canon.join("sub")).unwrap();
+        assert_eq!(d_sub.root, main_canon);
+        assert_eq!(d_sub.git_dir, main_canon.join(".git"));
+        assert!(d_sub.linked_common.is_none());
+        assert!(!d_sub.bare);
+
+        // Inside `.git` of non-bare repo -> None (falls back to git, which fails NotARepo)
+        assert!(discover(&main_canon.join(".git")).is_none());
+        assert!(discover(&main_canon.join(".git/objects")).is_none());
+
+        // Linked worktree
+        let d_wt = discover(&wt_canon).unwrap();
+        assert_eq!(d_wt.root, wt_canon);
+        assert_eq!(d_wt.linked_common, Some(main_canon.join(".git")));
+        assert_ne!(d_wt.git_dir, main_canon.join(".git"));
+        assert!(!d_wt.bare);
+
+        // Bare repo + subdir inside bare repo
+        let d_bare = discover(&bare_canon).unwrap();
+        assert_eq!(d_bare.root, bare_canon);
+        assert_eq!(d_bare.git_dir, bare_canon);
+        assert!(d_bare.linked_common.is_none());
+        assert!(d_bare.bare);
+        let d_bare_sub = discover(&bare_canon.join("objects")).unwrap();
+        assert_eq!(d_bare_sub.root, bare_canon);
+        assert!(d_bare_sub.bare);
+
+        // Symlinked directory into repo
+        #[cfg(unix)]
+        {
+            let sym = tmp.path().join("sym_main");
+            std::os::unix::fs::symlink(&main, &sym).unwrap();
+            let sym_u = Utf8PathBuf::from_path_buf(sym).unwrap();
+            let d_sym = discover(&sym_u.join("sub")).unwrap();
+            assert_eq!(d_sym.root, main_canon);
+            assert_eq!(d_sym.git_dir, main_canon.join(".git"));
+        }
+    }
+
+    #[test]
+    fn repo_queries_match_git_across_refs_tags_and_commit_graph() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(dir.join("dir")).unwrap();
+        std::fs::write(dir.join("vci.toml"), "v1\n").unwrap();
+        std::fs::write(dir.join("dir/b.txt"), "beta\n").unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "c1"]);
+        let c1 = run_git(dir, &["rev-parse", "HEAD"]);
+        let t1 = run_git(dir, &["rev-parse", "HEAD^{tree}"]);
+        let b1 = run_git(dir, &["rev-parse", "HEAD:vci.toml"]);
+
+        run_git(dir, &["tag", "-a", "tag-c1", "-m", "annotated", &c1]);
+        let tag_oid = run_git(dir, &["rev-parse", "refs/tags/tag-c1"]);
+        run_git(dir, &["tag", "-a", "tag-tree", "-m", "tree tag", &t1]);
+        run_git(dir, &["update-ref", "refs/tags/direct-tree", &t1]);
+        run_git(dir, &["update-ref", "refs/tags/direct-blob", &b1]);
+
+        std::fs::write(dir.join("vci.toml"), "v2\n").unwrap();
+        run_git(dir, &["commit", "-q", "-am", "c2"]);
+        let c2 = run_git(dir, &["rev-parse", "HEAD"]);
+        let t2 = run_git(dir, &["rev-parse", "HEAD^{tree}"]);
+
+        // Remote + namesake ref
+        run_git(
+            dir,
+            &["remote", "add", "origin", "https://example.com/r.git"],
+        );
+        run_git(dir, &["update-ref", "refs/remotes/origin/main", &c1]);
+        run_git(
+            dir,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        // Branch without vci.toml
+        run_git(dir, &["checkout", "-q", "-b", "no-cfg", &c1]);
+        run_git(dir, &["rm", "-q", "vci.toml"]);
+        run_git(dir, &["commit", "-q", "-m", "remove cfg"]);
+        let t3 = run_git(dir, &["rev-parse", "HEAD^{tree}"]);
+        run_git(dir, &["checkout", "-q", "main"]);
+
+        let root = Utf8PathBuf::from_path_buf(dir.to_path_buf()).unwrap();
+
+        // head_commit, head_tree, resolve_commit, resolve_tree
+        assert_eq!(head_commit(&root), Some(Ok(c2.clone())));
+        assert_eq!(head_tree(&root), Some(t2.clone()));
+        assert_eq!(resolve_commit(&root, "HEAD^1"), Some(Ok(c1.clone())));
+        assert_eq!(resolve_commit(&root, "tag-c1"), Some(Ok(c1.clone())));
+        assert_eq!(resolve_tree(&root, "HEAD^1"), Some(t1.clone()));
+        assert_eq!(resolve_tree(&root, &c2), Some(t2.clone()));
+        assert_eq!(resolve_tree(&root, "tag-c1"), Some(t1.clone()));
+
+        // has_commit_object: true only for commits, false for trees/blobs/tags/missing
+        assert_eq!(has_commit_object(&root, &c1), Some(true));
+        assert_eq!(has_commit_object(&root, &t1), Some(false));
+        assert_eq!(has_commit_object(&root, &b1), Some(false));
+        assert_eq!(has_commit_object(&root, &tag_oid), Some(false));
+        assert_eq!(has_commit_object(&root, &"0".repeat(40)), Some(false));
+
+        // repo_id without and with commit-graph
+        assert_eq!(repo_id(&root), Some(Ok(c1.clone())));
+        run_git(dir, &["commit-graph", "write", "--reachable"]);
+        assert_eq!(repo_id(&root), Some(Ok(c1.clone())));
+
+        // branch_namesakes
+        let namesakes = branch_namesakes(&root).unwrap();
+        assert_eq!(namesakes, vec!["refs/remotes/origin/main".to_owned()]);
+
+        // live_trees: origin/main excluded (namesake), origin/HEAD excluded, tag-c1 -> t1, main -> t2, no-cfg -> t3
+        let live = live_trees(&root, &namesakes).unwrap();
+        assert_eq!(live, BTreeSet::from([t1.clone(), t2.clone(), t3.clone()]));
+
+        // top_file_at_ref_tips: None (no-cfg) + v1 + v2
+        let mut tops = top_file_at_ref_tips(&root, "vci.toml").unwrap().unwrap();
+        tops.sort();
+        let mut expected = vec![None, Some(b"v1\n".to_vec()), Some(b"v2\n".to_vec())];
+        expected.sort();
+        assert_eq!(tops, expected);
+
+        // show_files
+        let slots = show_files(&root, "HEAD", &["vci.toml", "dir/b.txt", "missing", "dir"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(slots[0], Ok(Some(b"v2\n".to_vec())));
+        assert_eq!(slots[1], Ok(Some(b"beta\n".to_vec())));
+        assert_eq!(slots[2], Ok(None));
+        assert_eq!(slots[3], Err("tree"));
+
+        // only_on and moved_on_refs
+        let only = only_on(&root, &c2, &namesakes).unwrap();
+        assert_eq!(only, BTreeSet::from([c2.clone()]));
+        assert_eq!(
+            moved_on_refs(&root, &c1, &c2, true, &namesakes),
+            Some(false)
+        );
+        assert_eq!(is_shallow(&root), Some(false));
+    }
+
+    #[test]
+    fn index_gitlinks_reads_submodules_without_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub_src");
+        let main = tmp.path().join("main");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&main).unwrap();
+        run_git(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("f.txt"), "sub\n").unwrap();
+        run_git(&sub, &["add", "."]);
+        run_git(&sub, &["commit", "-q", "-m", "sub"]);
+
+        run_git(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("a.txt"), "main\n").unwrap();
+        run_git(&main, &["add", "."]);
+        run_git(&main, &["commit", "-q", "-m", "main"]);
+        let main_u = Utf8PathBuf::from_path_buf(main.clone()).unwrap();
+        assert_eq!(index_gitlinks(&main_u), Some(Vec::new()));
+
+        run_git(
+            &main,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.to_str().unwrap(),
+                "vendor/sub",
+            ],
+        );
+        assert_eq!(index_gitlinks(&main_u), Some(vec!["vendor/sub".to_owned()]));
+        assert_eq!(
+            show_files(&main_u, "HEAD", &["a.txt"]).unwrap().unwrap(),
+            vec![Ok(Some(b"main\n".to_vec()))]
+        );
+        run_git(&main, &["commit", "-q", "-m", "add sub"]);
+        assert_eq!(
+            show_files(&main_u, "HEAD", &["vendor/sub"])
+                .unwrap()
+                .unwrap(),
+            vec![Err("commit")]
+        );
     }
 }

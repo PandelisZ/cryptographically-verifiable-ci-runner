@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::GitError;
 use crate::cmd::{Git, command_error};
+use crate::gix_read;
 use crate::validate;
 
 /// Set on the git commands that look up commits (a base ref, an earlier
@@ -141,13 +142,25 @@ impl Repo {
         })
     }
 
-    /// Discovery in one `git rev-parse` (it used to take two, and the git
-    /// directory, the common directory and the bare flag each asked again
-    /// later): `None` sends the caller to the step-by-step discovery, which
-    /// also words the errors (not a repository, git older than
-    /// `--path-format`, a work tree that is not there).
+    /// Discovery in-process via `gix`, falling back to one `git rev-parse`
+    /// (it used to take two, and the git directory, the common directory and
+    /// the bare flag each asked again later): `None` sends the caller to the
+    /// step-by-step discovery, which also words the errors (not a repository,
+    /// git older than `--path-format`, a work tree that is not there).
     fn discover_once(dir: &Utf8Path) -> Option<Self> {
         let _s = vci_core::span!(debug, "vci.git.discover");
+        if let Some(found) = gix_read::discover(dir) {
+            let repo = Repo {
+                root: found.root,
+                git_dir: std::sync::OnceLock::new(),
+                linked_common: std::sync::OnceLock::from(found.linked_common),
+                bare: std::sync::OnceLock::from(found.bare),
+                head_tree: std::sync::OnceLock::new(),
+                commit_trees: std::sync::Mutex::new(BTreeMap::new()),
+            };
+            let _ = repo.git_dir.set(found.git_dir);
+            return Some(repo);
+        }
         let out = Git::at(dir)
             .args([
                 "rev-parse",
@@ -213,6 +226,10 @@ impl Repo {
         if let Some(d) = self.git_dir.get() {
             return Ok(d.clone());
         }
+        if let Some((gd, _)) = gix_read::git_dirs(&self.root) {
+            let gd = gd.canonicalize_utf8().unwrap_or(gd);
+            return Ok(self.git_dir.get_or_init(|| gd).clone());
+        }
         let dir = self
             .git()
             .args(["rev-parse", "--absolute-git-dir"])
@@ -243,6 +260,16 @@ impl Repo {
     /// git directory, whose `config` every worktree shares; `None` in the
     /// main worktree (or when git cannot say).
     pub fn linked_worktree_common_dir(&self) -> Option<Utf8PathBuf> {
+        let canon = |p: &str| {
+            Utf8Path::new(p)
+                .canonicalize_utf8()
+                .unwrap_or_else(|_| Utf8PathBuf::from(p))
+        };
+        if let Some((git_dir, common)) = gix_read::git_dirs(&self.root) {
+            let gd = canon(git_dir.as_str());
+            let cd = canon(common.as_str());
+            return (gd != cd).then_some(cd);
+        }
         let out = self
             .git()
             .args([
@@ -255,11 +282,6 @@ impl Repo {
             .ok()?;
         let mut lines = out.lines();
         let (git_dir, common) = (lines.next()?.trim(), lines.next()?.trim());
-        let canon = |p: &str| {
-            Utf8Path::new(p)
-                .canonicalize_utf8()
-                .unwrap_or_else(|_| Utf8PathBuf::from(p))
-        };
         (!git_dir.is_empty() && !common.is_empty() && canon(git_dir) != canon(common))
             .then(|| canon(common))
     }
@@ -267,6 +289,10 @@ impl Repo {
     /// The work tree root, or `None` for a bare repository.
     pub fn work_tree(&self) -> Option<Utf8PathBuf> {
         if let Some(bare) = self.bare.get() {
+            return (!bare).then(|| self.root.clone());
+        }
+        if let Some(bare) = gix_read::is_bare(&self.root) {
+            let _ = self.bare.set(bare);
             return (!bare).then(|| self.root.clone());
         }
         let out = self
@@ -280,6 +306,9 @@ impl Repo {
     /// Stable repository identity: the lexicographically smallest root commit
     /// reachable from HEAD.
     pub fn repo_id(&self) -> Result<String, GitError> {
+        if let Some(res) = gix_read::repo_id(&self.root) {
+            return res.map_err(|()| GitError::NoCommits);
+        }
         // Fail with NoCommits rather than a raw git error on an unborn HEAD.
         self.head_commit()?;
         let out = self
@@ -303,6 +332,10 @@ impl Repo {
         if let Some(tree) = self.head_tree.get() {
             return Ok(tree.clone());
         }
+        if let Some(tree) = gix_read::head_tree(&self.root) {
+            let _ = self.head_tree.set(tree.clone());
+            return Ok(tree);
+        }
         let out = self
             .git()
             .args(["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])
@@ -322,6 +355,15 @@ impl Repo {
             if let Some(tree) = trees.get(rev) {
                 return Ok(tree.clone());
             }
+        }
+        if let Some(tree) = gix_read::resolve_tree(&self.root, rev) {
+            if cacheable {
+                self.commit_trees
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(rev.to_owned(), tree.clone());
+            }
+            return Ok(tree);
         }
         let out = self
             .git()
@@ -345,6 +387,9 @@ impl Repo {
     /// pushed; nor does a remote's `HEAD`.
     pub fn live_trees(&self) -> Result<BTreeSet<String>, GitError> {
         let namesakes = self.branch_namesakes()?;
+        if let Some(trees) = gix_read::live_trees(&self.root, &namesakes) {
+            return Ok(trees);
+        }
         let out = self
             .git()
             .args([
@@ -377,6 +422,9 @@ impl Repo {
     /// its contents are not here (a partial clone), so that a caller that
     /// needs every tip's file can tell it does not have them all.
     pub fn top_file_at_ref_tips(&self, name: &str) -> Result<Vec<Option<Vec<u8>>>, GitError> {
+        if let Some(res) = gix_read::top_file_at_ref_tips(&self.root, name) {
+            return res.map_err(GitError::Meta);
+        }
         let out = self
             .git()
             .args([
@@ -507,6 +555,9 @@ impl Repo {
     /// `refs/remotes/<remote>/<branch>` for every remote, when HEAD is on a
     /// branch: the branch's own line on the remotes.
     fn branch_namesakes(&self) -> Result<Vec<String>, GitError> {
+        if let Some(namesakes) = gix_read::branch_namesakes(&self.root) {
+            return Ok(namesakes);
+        }
         let (_, out) = self
             .git()
             .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
@@ -528,6 +579,9 @@ impl Repo {
 
     /// The commit HEAD points at.
     pub fn head_commit(&self) -> Result<String, GitError> {
+        if let Some(res) = gix_read::head_commit(&self.root) {
+            return res.map_err(|()| GitError::NoCommits);
+        }
         let (describe, out) = self
             .git()
             .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
@@ -562,6 +616,9 @@ impl Repo {
     /// [`NO_LAZY_FETCH`]).
     pub fn resolve(&self, rev: &str) -> Result<String, GitError> {
         validate::rev(rev)?;
+        if let Some(res) = gix_read::resolve_commit(&self.root, rev) {
+            return res.map_err(|()| GitError::UnknownRevision(rev.to_owned()));
+        }
         let (describe, out) = self
             .git()
             .args(["rev-parse", "--verify", "--quiet"])
@@ -581,6 +638,9 @@ impl Repo {
     pub fn merge_base(&self, a: &str, b: &str) -> Result<String, GitError> {
         let ca = self.resolve(a)?;
         let cb = self.resolve(b)?;
+        if let Some(res) = gix_read::merge_base(&self.root, &ca, &cb) {
+            return res.ok_or_else(|| GitError::NoMergeBase(a.to_owned(), b.to_owned()));
+        }
         let (describe, out) = self
             .git()
             .args(["merge-base", &ca, &cb])
@@ -605,6 +665,9 @@ impl Repo {
         if !is_oid(oid) {
             return Ok(false);
         }
+        if let Some(present) = gix_read::has_commit_object(&self.root, oid) {
+            return Ok(present);
+        }
         let out = self
             .git()
             .args(["rev-list", "--no-walk", "--missing=print", oid])
@@ -625,19 +688,24 @@ impl Repo {
     /// (a shallow clone, an old git) only leaves the questions slower.
     /// Returns whether one was written.
     pub fn ensure_commit_graph(&self) -> bool {
-        let Ok(info) = self
-            .git()
-            .args([
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                "objects/info",
-            ])
-            .run_str()
-        else {
-            return false;
+        let info = match gix_read::objects_info_dir(&self.root) {
+            Some(d) => d,
+            None => {
+                let Ok(info) = self
+                    .git()
+                    .args([
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--git-path",
+                        "objects/info",
+                    ])
+                    .run_str()
+                else {
+                    return false;
+                };
+                Utf8PathBuf::from(info)
+            }
         };
-        let info = Utf8PathBuf::from(info);
         if info.join("commit-graph").exists()
             || info.join("commit-graphs/commit-graph-chain").exists()
         {
@@ -667,6 +735,9 @@ impl Repo {
             });
         }
         let namesakes = self.branch_namesakes()?;
+        if let Some(commits) = gix_read::only_on(&self.root, new, &namesakes) {
+            return Ok(commits);
+        }
         let refs = self
             .git()
             .args(["for-each-ref", "--format=%(refname)", "--no-contains", new])
@@ -711,6 +782,12 @@ impl Repo {
         if !self.has_object(old)? {
             return Ok(false);
         }
+        if let Some(is_anc) = gix_read::is_ancestor(&self.root, old, new) {
+            if is_anc {
+                return Ok(false);
+            }
+            return self.moved_on(old, new);
+        }
         let (_, out) = self
             .git()
             .args(["merge-base", "--is-ancestor", old, new])
@@ -748,6 +825,11 @@ impl Repo {
             return Ok(false);
         }
         let namesakes = self.branch_namesakes()?;
+        if let Some(is_anc) = gix_read::is_ancestor(&self.root, old, new)
+            && let Some(moved) = gix_read::moved_on_refs(&self.root, old, new, is_anc, &namesakes)
+        {
+            return Ok(moved);
+        }
         let counts = |r: &str| namesakes.iter().any(|n| n == r) || r.ends_with("/HEAD");
         // The ancestry test first (cheap): when `new` descends from `old`,
         // the refs holding `old` but not `new` decide alone (were none of
@@ -781,6 +863,9 @@ impl Repo {
 
     /// `git rev-parse --is-shallow-repository`.
     pub fn is_shallow(&self) -> Result<bool, GitError> {
+        if let Some(shallow) = gix_read::is_shallow(&self.root) {
+            return Ok(shallow);
+        }
         Ok(self
             .git()
             .args(["rev-parse", "--is-shallow-repository"])
@@ -807,6 +892,7 @@ impl Repo {
     /// does not exist, a symlink yields its target, a directory or submodule
     /// is an error. One resolve, one `ls-tree`, and one `cat-file --batch`
     /// for the blobs that are present.
+    #[allow(clippy::type_complexity)]
     pub fn show_files(
         &self,
         rev: &str,
@@ -817,6 +903,22 @@ impl Repo {
         }
         if paths.is_empty() {
             return Ok(Vec::new());
+        }
+        validate::rev(rev)?;
+        if let Some(res) = gix_read::show_files(&self.root, rev, paths) {
+            let slots = res.map_err(|()| GitError::UnknownRevision(rev.to_owned()))?;
+            return Ok(paths
+                .iter()
+                .zip(slots)
+                .map(|(path, slot)| match slot {
+                    Ok(v) => Ok(v),
+                    Err(kind) => Err(GitError::NotAFile {
+                        rev: rev.to_owned(),
+                        path: (*path).to_owned(),
+                        kind: kind.to_owned(),
+                    }),
+                })
+                .collect());
         }
         let commit = self.resolve(rev)?;
         let mut listing_cmd =
@@ -917,6 +1019,16 @@ impl Repo {
         let mut out = Vec::new();
         let mut todo = vec![self.root.clone()];
         while let Some(root) = todo.pop() {
+            if let Some(gitlinks) = gix_read::index_gitlinks(&root) {
+                for path in gitlinks {
+                    let dir = root.join(path);
+                    if dir.join(".git").exists() {
+                        todo.push(dir.clone());
+                        out.push(dir);
+                    }
+                }
+                continue;
+            }
             let listing = match Git::at(&root).args(["ls-files", "--stage", "-z"]).run() {
                 Ok(l) => l,
                 Err(e) if root == self.root => return Err(e),
