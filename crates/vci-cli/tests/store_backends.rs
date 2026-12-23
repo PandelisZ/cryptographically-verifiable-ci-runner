@@ -1475,66 +1475,76 @@ fn unreachable_libsql_fails_open_and_keeps_its_tokens() {
 #[test]
 fn a_libsql_server_that_never_answers_fails_open_in_time() {
     const TOKEN: &str = "s3cretSilentTok";
-    let Some(w) = World::new(Backend::git_meta()) else {
-        return;
-    };
-    let url = format!("libsql://127.0.0.1:{}?tls=0", silent_port());
-    let key = w.key.to_str().unwrap().to_owned();
-    for replica in [false, true] {
-        let mut env = vec![
-            ("VCI_STORE_URL", url.as_str()),
-            ("VCI_STORE_TOKEN", TOKEN),
-            ("VCI_STORE_NAMESPACE", "ns"),
-        ];
-        if replica {
-            env.push(("VCI_STORE_SYNC", "replica"));
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = [false, true]
+            .into_iter()
+            .map(|replica| {
+                scope.spawn(move || {
+                    let Some(w) = World::new(Backend::git_meta()) else {
+                        return;
+                    };
+                    let url = format!("libsql://127.0.0.1:{}?tls=0", silent_port());
+                    let key = w.key.to_str().unwrap().to_owned();
+                    let mut env = vec![
+                        ("VCI_STORE_URL", url.as_str()),
+                        ("VCI_STORE_TOKEN", TOKEN),
+                        ("VCI_STORE_NAMESPACE", "ns"),
+                    ];
+                    if replica {
+                        env.push(("VCI_STORE_SYNC", "replica"));
+                    }
+                    let mut outs = Vec::new();
+                    // The default connect timeout (5 s).
+                    let t = Instant::now();
+                    let (plan, out) = w.plan(&env);
+                    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+                    assert_eq!(plan.run, set(UNITS), "{plan:?}");
+                    assert!(stderr(&out).contains("libsql"), "{}", text(&out));
+                    outs.push(out);
+                    // The rest with a 1 s timeout, to keep the test short.
+                    env.push(("VCI_STORE_CONNECT_TIMEOUT_SECS", "1"));
+                    let t = Instant::now();
+                    let out = w.vci(&["run", "--key", &key], &env);
+                    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+                    for u in UNITS {
+                        assert!(
+                            stderr(&out).contains(&format!(
+                                "vci: not attesting {u}: signing or storing failed: "
+                            )),
+                            "{u}: {}",
+                            text(&out)
+                        );
+                    }
+                    assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
+                    outs.push(out);
+                    for args in [
+                        &["store", "info"][..],
+                        &["store", "info", "--format", "json"],
+                        &["fetch"],
+                        &["push"],
+                        &["prune"],
+                        &["prune", "--dry-run"],
+                    ] {
+                        let t = Instant::now();
+                        let out = w.vci(args, &env);
+                        assert!(
+                            t.elapsed() < Duration::from_secs(10),
+                            "{args:?}: {:?}",
+                            t.elapsed()
+                        );
+                        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
+                        outs.push(out);
+                    }
+                    for out in &outs {
+                        assert!(!text(out).contains(TOKEN), "{}", text(out));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        let mut outs = Vec::new();
-        // The default connect timeout (5 s).
-        let t = Instant::now();
-        let (plan, out) = w.plan(&env);
-        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
-        assert_eq!(plan.run, set(UNITS), "{plan:?}");
-        assert!(stderr(&out).contains("libsql"), "{}", text(&out));
-        outs.push(out);
-        // The rest with a 1 s timeout, to keep the test short.
-        env.push(("VCI_STORE_CONNECT_TIMEOUT_SECS", "1"));
-        let t = Instant::now();
-        let out = w.vci(&["run", "--key", &key], &env);
-        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-        for u in UNITS {
-            assert!(
-                stderr(&out).contains(&format!(
-                    "vci: not attesting {u}: signing or storing failed: "
-                )),
-                "{u}: {}",
-                text(&out)
-            );
-        }
-        assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
-        outs.push(out);
-        for args in [
-            &["store", "info"][..],
-            &["store", "info", "--format", "json"],
-            &["fetch"],
-            &["push"],
-            &["prune"],
-            &["prune", "--dry-run"],
-        ] {
-            let t = Instant::now();
-            let out = w.vci(args, &env);
-            assert!(
-                t.elapsed() < Duration::from_secs(10),
-                "{args:?}: {:?}",
-                t.elapsed()
-            );
-            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
-            outs.push(out);
-        }
-        for out in &outs {
-            assert!(!text(out).contains(TOKEN), "{}", text(out));
-        }
-    }
+    });
 }
 
 /// A port where a server answers every request with `response` (a whole

@@ -461,7 +461,7 @@ jobs:
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             -o Dpkg::Options::="--force-unsafe-io" \
-            git ca-certificates curl gcc libc6-dev zstd
+            git ca-certificates curl gcc libc6-dev python3 zstd
           git --version
           zstd --version
       - uses: actions/cache/restore@v4
@@ -497,6 +497,35 @@ jobs:
         with:
           shared-key: vci-git-v3-store-stock-git
           cache-on-failure: true
+      - name: Prepare vci-git workspace cache key
+        id: ws-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v1 --vci-git >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: ws-cache
+        with:
+          path: |
+            target/debug/build/vci-core
+            target/debug/build/vci-store
+            target/debug/build/vci-git
+            target/debug/deps/libvci_core*
+            target/debug/deps/libvci_store*
+            target/debug/deps/libvci_git*
+            target/debug/deps/vci_git-*
+            target/debug/deps/store-*
+            target/debug/deps/store_*
+            target/debug/deps/repo-*
+            target/debug/deps/measure_run_state-*
+            target/debug/.fingerprint/vci-core-*
+            target/debug/.fingerprint/vci-store-*
+            target/debug/.fingerprint/vci-git-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
       - name: Git store conformance tests
         shell: bash
         run: |
@@ -504,6 +533,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
+          scripts/ci-ws-cache.sh restore-mtimes --vci-git
           cargo test --locked -p vci-git --test conformance
 
   # The history-rewrite and ref-damage suites of vci-git on stock Ubuntu 24.04
@@ -668,7 +698,7 @@ jobs:
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             -o Dpkg::Options::="--force-unsafe-io" \
-            git ca-certificates curl gcc libc6-dev zstd
+            git ca-certificates curl gcc libc6-dev python3 zstd
           git --version
           zstd --version
       - uses: actions/cache/restore@v4
@@ -704,6 +734,35 @@ jobs:
         with:
           shared-key: vci-git-v3-store-stock-git
           cache-on-failure: true
+      - name: Prepare vci-git workspace cache key
+        id: ws-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v1 --vci-git >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: ws-cache
+        with:
+          path: |
+            target/debug/build/vci-core
+            target/debug/build/vci-store
+            target/debug/build/vci-git
+            target/debug/deps/libvci_core*
+            target/debug/deps/libvci_store*
+            target/debug/deps/libvci_git*
+            target/debug/deps/vci_git-*
+            target/debug/deps/store-*
+            target/debug/deps/store_*
+            target/debug/deps/repo-*
+            target/debug/deps/measure_run_state-*
+            target/debug/.fingerprint/vci-core-*
+            target/debug/.fingerprint/vci-store-*
+            target/debug/.fingerprint/vci-git-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
       - name: Lazy git store tests
         shell: bash
         run: |
@@ -711,6 +770,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
+          scripts/ci-ws-cache.sh restore-mtimes --vci-git
           json=$(mktemp)
           trap 'rm -f "$json"' EXIT
           cargo test --locked --no-run --message-format=json -p vci-git --test store_lazy --test store_drop_cost >"$json"
