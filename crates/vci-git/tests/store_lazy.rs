@@ -1670,3 +1670,140 @@ fn a_local_commit_missing_trees_is_completed_from_the_remote() {
         "{out:?}"
     );
 }
+
+/// The warm prefetch-completeness stamp skips re-scanning when `local_ref`,
+/// `.git/objects/pack`, and the promised-row set are unchanged, yet reliably
+/// invalidates and re-fetches if a pack holding prefetched blobs disappears or
+/// a subsequent fetch brings new promised rows; meanwhile `hydrate_units_choosing`
+/// fast-paths warm no-ops without skipping newly chosen or newly promised rows.
+#[test]
+fn prefetch_stamp_skips_warm_rescan_and_invalidates_on_pack_loss_or_new_fetch() {
+    use vci_git::KeyHint;
+    let w = lazy_world(1);
+    let a = repo(&w.clones[0]);
+    let st = AttestStore::new(&a);
+    let r1 = hex64(0xf1);
+    st.put_manifest(&r1, &manifest("stamp-one")).unwrap();
+    let hint1 = KeyHint {
+        issued: 300,
+        tree: Some("0123456789abcdef".to_owned()),
+    };
+    st.put_hinted(A, S1, &hex64(1), Some(&hint1), &env("a-v1", &r1))
+        .unwrap();
+    // Unhinted row stays `is_promised = 1` across warm plans, exercising the
+    // exact condition that used to re-scan `prefetch_ahead` + `hydrate_units`.
+    st.put(B, S1, &hex64(2), &env("b-unhinted", &r1)).unwrap();
+    assert_eq!(st.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+
+    let f = fresh_clone(&w, "stamp-clone");
+    let rf = repo(&f);
+    let sf = AttestStore::new(&rf);
+    assert!(sf.fetch(Some("origin")).unwrap().found);
+    let blob1 = value_blob_hinted(&w, A, S1, &hex64(1), &hint1);
+    let m1_blob = manifest_blob(&w, &r1);
+    assert!(!has_object(&f, &blob1));
+
+    // 1. Cold prefetch downloads both hinted envelope and manifest, and stamps.
+    let h = sf.prefetch_ahead().unwrap();
+    assert!(h.error.is_none(), "{h:?}");
+    assert!(h.fetched >= 2, "{h:?}");
+    assert!(has_object(&f, &blob1));
+    assert!(has_object(&f, &m1_blob));
+
+    // Warm prefetch hits the stamp fast path: 0 downloads, still readable.
+    let warm = sf.prefetch_ahead().unwrap();
+    assert!(warm.error.is_none(), "{warm:?}");
+    assert_eq!(warm.fetched, 0, "{warm:?}");
+
+    // Hydrate chosen unit A (resolves A + manifest, leaves B promised).
+    let hyd = sf
+        .hydrate_units_choosing([A], |c| {
+            c.iter()
+                .enumerate()
+                .filter(|(_, e)| e.issued == Some(300))
+                .map(|(i, _)| i)
+                .collect()
+        })
+        .unwrap();
+    assert_eq!((hyd.resolved, hyd.fetched), (1, 0), "{hyd:?}");
+    assert!(sf.reader().unwrap().promised().unwrap() >= 1);
+
+    // Warm hydrate no-op fast path: B is still promised, but chosen A is not.
+    let hyd_warm = sf
+        .hydrate_units_choosing([A], |c| {
+            c.iter()
+                .enumerate()
+                .filter(|(_, e)| e.issued == Some(300))
+                .map(|(i, _)| i)
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(
+        (hyd_warm.resolved, hyd_warm.fetched),
+        (0, 0),
+        "{hyd_warm:?}"
+    );
+
+    // 2. Push a new hinted attestation on another clone; fetch invalidates the
+    // stamp (new `local_ref` + SQLite `is_promised = 1` trigger), so prefetch
+    // downloads the new blob.
+    let r2 = hex64(0xf2);
+    st.put_manifest(&r2, &manifest("stamp-two")).unwrap();
+    let hint2 = KeyHint {
+        issued: 400,
+        tree: Some("fedcba9876543210".to_owned()),
+    };
+    st.put_hinted(C, S2, &hex64(3), Some(&hint2), &env("c-v2", &r2))
+        .unwrap();
+    assert_eq!(st.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+    assert!(sf.fetch(Some("origin")).unwrap().found);
+    let blob2 = value_blob_hinted(&w, C, S2, &hex64(3), &hint2);
+    assert!(!has_object(&f, &blob2));
+
+    let h2 = sf.prefetch_ahead().unwrap();
+    assert!(h2.error.is_none(), "{h2:?}");
+    assert!(h2.fetched >= 2, "{h2:?}");
+    assert!(has_object(&f, &blob2));
+
+    // 3. Remove the packfile containing `blob2` (pack dir signature changes) ->
+    // stamp must invalidate and `prefetch_ahead` must re-download `blob2`.
+    let pack_dir = f.join(".git/objects/pack");
+    let mut removed_pack = false;
+    for entry in std::fs::read_dir(&pack_dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("idx") {
+            let out = Command::new("git")
+                .args(["-C", f.as_str(), "verify-pack", "-v"])
+                .arg(&p)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.contains(&blob2) {
+                std::fs::remove_file(&p).unwrap();
+                std::fs::remove_file(p.with_extension("pack")).unwrap();
+                let _ = std::fs::remove_file(p.with_extension("promisor"));
+                removed_pack = true;
+            }
+        }
+    }
+    assert!(removed_pack, "expected packfile containing {blob2}");
+    assert!(!has_object(&f, &blob2));
+
+    let h3 = sf.prefetch_ahead().unwrap();
+    assert!(h3.error.is_none(), "{h3:?}");
+    assert!(h3.fetched >= 1, "{h3:?}");
+    assert!(has_object(&f, &blob2));
+
+    // And hydrating C now resolves it from the re-fetched blob.
+    let hyd_c = sf
+        .hydrate_units_choosing([C], |c| {
+            c.iter()
+                .enumerate()
+                .filter(|(_, e)| e.issued == Some(400))
+                .map(|(i, _)| i)
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(hyd_c.resolved, 1, "{hyd_c:?}");
+    assert!(sf.list(Some(C)).unwrap()[0].error.is_none());
+}

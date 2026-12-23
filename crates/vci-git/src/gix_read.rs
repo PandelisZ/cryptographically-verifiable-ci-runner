@@ -648,6 +648,118 @@ pub(crate) fn ls_tree_recursive(root: &Utf8Path, tree_oid: &str) -> Option<Vec<u
     Some(out)
 }
 
+/// Resolve `commit_oid`'s tree OID and list its entries recursively in a single
+/// isolated `gix` open (avoids opening the repository twice on cold fetches).
+pub(crate) fn commit_ls_tree_recursive(
+    root: &Utf8Path,
+    commit_oid: &str,
+) -> Option<(String, Vec<u8>)> {
+    let cid = gix::ObjectId::from_hex(commit_oid.as_bytes()).ok()?;
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let mut buf = Vec::new();
+    let tree_id = match odb.try_find(&cid, &mut buf) {
+        Ok(Some(d)) if d.kind == Kind::Commit => {
+            gix::objs::CommitRef::from_bytes(d.data, gix::hash::Kind::Sha1)
+                .ok()?
+                .tree()
+        }
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    let mut prefix = Vec::new();
+    ls_tree_walk(&odb, tree_id, &mut prefix, &mut out)?;
+    Some((tree_id.to_hex().to_string(), out))
+}
+
+/// Lightweight fingerprint of `<common_dir>/objects/pack/` (`pack` and `idx`
+/// file names, lengths, and nanosecond mtimes). Returns `None` if scrubbed git
+/// env vars are set, alternates exist, or the directory cannot be inspected.
+pub(crate) fn pack_dir_signature_for_common_dir(common_dir: &Path) -> Option<String> {
+    if has_scrubbed_git_env() {
+        return None;
+    }
+    let objects_dir = common_dir.join("objects");
+    if objects_dir.join("info").join("alternates").exists() {
+        return None;
+    }
+    let pack_dir = objects_dir.join("pack");
+    let mut entries: Vec<(String, u64, u128)> = Vec::new();
+    match std::fs::read_dir(&pack_dir) {
+        Ok(rd) => {
+            for ent in rd {
+                let ent = ent.ok()?;
+                let name = ent.file_name().into_string().ok()?;
+                if !name.ends_with(".idx") && !name.ends_with(".pack") {
+                    continue;
+                }
+                let meta = ent.metadata().ok()?;
+                let mtime = meta
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map_or(0, |d| d.as_nanos());
+                entries.push((name, meta.len(), mtime));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    entries.sort_unstable();
+    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    for (name, len, mtime) in &entries {
+        hasher.update(name.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(&len.to_le_bytes());
+        hasher.update(&mtime.to_le_bytes());
+    }
+    let digest = hasher.try_finalize().ok()?;
+    Some(digest.to_hex().to_string())
+}
+
+/// Lightweight fingerprint of `.git/objects/pack/` (`pack` and `idx` file names,
+/// lengths, and nanosecond mtimes). Returns `None` if the repo uses alternates
+/// or cannot be inspected safely, so callers never cache across external ODBs.
+#[cfg(test)]
+pub(crate) fn pack_dir_signature(root: &Utf8Path) -> Option<String> {
+    let repo = open_isolated(root.as_std_path())?;
+    pack_dir_signature_for_common_dir(repo.common_dir())
+}
+
+/// Verify that every object ID in `oids` is present in the local ODB AND stored
+/// inside a packfile under `.git/objects/pack/` (not only as a loose object or
+/// via alternates). When this returns `Some(true)`, the objects remain present
+/// as long as `pack_dir_signature(root)` does not change.
+pub(crate) fn all_objects_in_packs(root: &Utf8Path, oids: &BTreeSet<String>) -> Option<bool> {
+    if oids.is_empty() {
+        return Some(true);
+    }
+    let repo = open_isolated(root.as_std_path())?;
+    let objects_dir = repo.common_dir().join("objects");
+    if objects_dir.join("info").join("alternates").exists() {
+        return Some(false);
+    }
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    for hex in oids {
+        if hex.len() != 40 {
+            return Some(false);
+        }
+        let id = gix::ObjectId::from_hex(hex.as_bytes()).ok()?;
+        match odb.try_header(&id) {
+            Ok(Some(h)) if h.kind == Kind::Blob => {}
+            _ => return Some(false),
+        }
+        // If a loose file exists for this OID, it might not also be in a pack.
+        if objects_dir.join(&hex[..2]).join(&hex[2..]).exists() {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 fn ls_tree_walk(
     odb: &gix::OdbHandle,
     tree_id: gix::ObjectId,
@@ -2845,9 +2957,602 @@ pub(crate) fn missing_objects_for_push(
     }
 }
 
+/// Collect every object missing from the local ODB needed to push `pushed`
+/// on top of `tip` in a single isolated `gix` open:
+///
+/// 1. Objects reachable from `pushed` (and not `tip`), matching
+///    `missing_objects_for_push`.
+/// 2. Old + new blob OIDs of paths added or modified between `tip` and
+///    `pushed` (`changed_blobs_missing`).
+/// 3. Tombstone blobs (`*/__tombstones/*`) in `pushed`'s tree under every
+///    target directory touched between `tip` and `pushed`
+///    (`changed_targets_blobs_missing`), pruning untouched subtrees in O(1).
+///
+/// Returns `None` on merge commits, chains longer than 16 commits, or any
+/// unreadable tree so the caller falls back cleanly to the individual checks.
+pub(crate) fn push_missing_objects(
+    root: &Utf8Path,
+    pushed: &str,
+    tip: Option<&str>,
+) -> Option<BTreeSet<String>> {
+    let pushed_id = gix::ObjectId::from_hex(pushed.as_bytes()).ok()?;
+    let tip_id = match tip {
+        Some(t) => Some(gix::ObjectId::from_hex(t.as_bytes()).ok()?),
+        None => None,
+    };
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+
+    let mut buf = Vec::new();
+    let mut missing = BTreeSet::new();
+    let mut visited_trees = HashSet::new();
+
+    match tip_id {
+        None => {
+            let data = match odb.try_find(&pushed_id, &mut buf) {
+                Ok(Some(d)) if d.kind == Kind::Commit => d,
+                _ => return None,
+            };
+            let parsed = gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+            if parsed.parents().next().is_some() {
+                return None;
+            }
+            let tree = parsed.tree();
+            collect_missing_subtree_objects(&odb, tree, &mut visited_trees, &mut missing)?;
+            Some(missing)
+        }
+        Some(stop_id) => {
+            if pushed_id == stop_id {
+                return Some(missing);
+            }
+            let mut chain_trees: Vec<gix::ObjectId> = Vec::new();
+            let mut cur = pushed_id;
+            let mut reached_stop = false;
+            for _ in 0..16 {
+                buf.clear();
+                let data = match odb.try_find(&cur, &mut buf) {
+                    Ok(Some(d)) if d.kind == Kind::Commit => d,
+                    _ => return None,
+                };
+                let parsed =
+                    gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+                chain_trees.push(parsed.tree());
+                let mut parents = parsed.parents();
+                let parent = parents.next()?;
+                if parents.next().is_some() {
+                    return None;
+                }
+                if parent == stop_id {
+                    reached_stop = true;
+                    break;
+                }
+                cur = parent;
+            }
+            if !reached_stop {
+                return None;
+            }
+            let pushed_tree = chain_trees[0];
+            buf.clear();
+            let stop_tree = {
+                let data = match odb.try_find(&stop_id, &mut buf) {
+                    Ok(Some(d)) if d.kind == Kind::Commit => d,
+                    _ => return None,
+                };
+                gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1)
+                    .ok()?
+                    .tree()
+            };
+            // 1. Missing objects along the commit chain.
+            let mut prev_tree = stop_tree;
+            for tree in chain_trees.into_iter().rev() {
+                collect_missing_diff_objects(
+                    &odb,
+                    Some(prev_tree),
+                    tree,
+                    &mut visited_trees,
+                    &mut missing,
+                )?;
+                prev_tree = tree;
+            }
+            // 2 & 3. Single diff of stop_tree -> pushed_tree for changed blobs
+            // (including old base blobs of modified paths) and changed target
+            // directories' tombstone blobs.
+            let mut raw = Vec::new();
+            let mut prefix = Vec::new();
+            diff_tree_pair(&odb, stop_tree, pushed_tree, &mut prefix, &mut raw)?;
+            let mut dirs: BTreeSet<String> = BTreeSet::new();
+            let mut checked_oids: HashSet<gix::ObjectId> = HashSet::new();
+            let mut check_blob = |oid_str: &str, missing: &mut BTreeSet<String>| -> Option<()> {
+                let Ok(id) = gix::ObjectId::from_hex(oid_str.as_bytes()) else {
+                    return Some(());
+                };
+                if !checked_oids.insert(id) {
+                    return Some(());
+                }
+                match odb.try_header(&id) {
+                    Ok(Some(h)) if h.kind == Kind::Blob => Some(()),
+                    Ok(Some(_)) | Ok(None) => {
+                        missing.insert(oid_str.to_owned());
+                        Some(())
+                    }
+                    Err(_) => None,
+                }
+            };
+            let mut it = raw.split(|b| *b == 0);
+            while let Some(head) = it.next() {
+                if head.is_empty() {
+                    continue;
+                }
+                let Some(path_bytes) = it.next() else {
+                    break;
+                };
+                let p = String::from_utf8_lossy(path_bytes);
+                let dir = match p.find("/__target__/") {
+                    Some(i) => Some(p[..i + "/__target__".len()].to_owned()),
+                    None => p.rsplit_once('/').map(|(d, _)| d.to_owned()),
+                };
+                if let Some(d) = dir {
+                    dirs.insert(d);
+                }
+                let Some(head) = head
+                    .strip_prefix(b":")
+                    .and_then(|h| std::str::from_utf8(h).ok())
+                else {
+                    continue;
+                };
+                let mut f = head.split(' ');
+                let (_, _, old, new, status) = (f.next(), f.next(), f.next(), f.next(), f.next());
+                if matches!(status, Some("A" | "M")) {
+                    if let Some(n) = new.filter(|o| o.len() == 40) {
+                        check_blob(n, &mut missing)?;
+                    }
+                    if status == Some("M")
+                        && let Some(o) = old.filter(|o| o.len() == 40)
+                    {
+                        check_blob(o, &mut missing)?;
+                    }
+                }
+            }
+            if !dirs.is_empty() {
+                let dir_bytes: Vec<&[u8]> = dirs.iter().map(|d| d.as_bytes()).collect();
+                let mut cur_path = Vec::new();
+                collect_missing_target_tombstones(
+                    &odb,
+                    pushed_tree,
+                    &dir_bytes,
+                    false,
+                    false,
+                    &mut cur_path,
+                    &mut checked_oids,
+                    &mut missing,
+                )?;
+            }
+            Some(missing)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_missing_target_tombstones(
+    odb: &gix::OdbHandle,
+    tree_id: gix::ObjectId,
+    dirs: &[&[u8]],
+    in_matched_dir: bool,
+    in_tombstones: bool,
+    prefix: &mut Vec<u8>,
+    checked_oids: &mut HashSet<gix::ObjectId>,
+    missing: &mut BTreeSet<String>,
+) -> Option<()> {
+    let entries = read_tree_entries(odb, tree_id)?;
+    let base_len = prefix.len();
+    for entry in entries {
+        prefix.truncate(base_len);
+        if base_len > 0 {
+            prefix.push(b'/');
+        }
+        prefix.extend_from_slice(&entry.filename);
+        let child_matched = in_matched_dir || dirs.iter().any(|d| prefix.starts_with(d));
+        if entry.mode.is_tree() {
+            let child_tomb = in_tombstones || entry.filename == b"__tombstones";
+            let could_match = child_matched
+                || dirs.iter().any(|d| {
+                    d.starts_with(prefix.as_slice())
+                        && d.get(prefix.len()).is_none_or(|b| *b == b'/')
+                });
+            if could_match {
+                collect_missing_target_tombstones(
+                    odb,
+                    entry.oid,
+                    dirs,
+                    child_matched,
+                    child_tomb,
+                    prefix,
+                    checked_oids,
+                    missing,
+                )?;
+            }
+        } else if !entry.mode.is_commit()
+            && child_matched
+            && in_tombstones
+            && checked_oids.insert(entry.oid)
+        {
+            match odb.try_header(&entry.oid) {
+                Ok(Some(h)) if h.kind == Kind::Blob => {}
+                Ok(Some(_)) | Ok(None) => {
+                    missing.insert(entry.oid.to_hex().to_string());
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+    prefix.truncate(base_len);
+    Some(())
+}
+
+enum MemTreeNode {
+    Unloaded(gix::ObjectId),
+    Dir(BTreeMap<Vec<u8>, MemTreeChild>),
+}
+
+enum MemTreeChild {
+    Leaf(gix::objs::tree::EntryMode, gix::ObjectId),
+    Tree(MemTreeNode),
+}
+
+fn load_mem_dir<'a>(
+    odb: &gix::OdbHandle,
+    node: &'a mut MemTreeNode,
+) -> Option<&'a mut BTreeMap<Vec<u8>, MemTreeChild>> {
+    if let MemTreeNode::Unloaded(oid) = *node {
+        let mut map = BTreeMap::new();
+        if oid != gix::ObjectId::empty_tree(gix::hash::Kind::Sha1) {
+            for e in read_tree_entries(odb, oid)? {
+                let child = if e.mode.is_tree() {
+                    MemTreeChild::Tree(MemTreeNode::Unloaded(e.oid))
+                } else {
+                    MemTreeChild::Leaf(e.mode, e.oid)
+                };
+                map.insert(e.filename, child);
+            }
+        }
+        *node = MemTreeNode::Dir(map);
+    }
+    match node {
+        MemTreeNode::Dir(m) => Some(m),
+        MemTreeNode::Unloaded(_) => unreachable!(),
+    }
+}
+
+fn split_tree_path(path: &str) -> Option<Vec<&[u8]>> {
+    if path.is_empty() || path.starts_with('/') || path.ends_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in path.as_bytes().split(|b| *b == b'/') {
+        if seg.is_empty() || seg == b"." || seg == b".." || seg.contains(&0) {
+            return None;
+        }
+        parts.push(seg);
+    }
+    Some(parts)
+}
+
+fn mem_tree_upsert(
+    odb: &gix::OdbHandle,
+    node: &mut MemTreeNode,
+    parts: &[&[u8]],
+    mode: gix::objs::tree::EntryMode,
+    oid: gix::ObjectId,
+) -> Option<()> {
+    let map = load_mem_dir(odb, node)?;
+    if parts.len() == 1 {
+        map.insert(parts[0].to_vec(), MemTreeChild::Leaf(mode, oid));
+        return Some(());
+    }
+    let seg = parts[0];
+    if !matches!(map.get(seg), Some(MemTreeChild::Tree(_))) {
+        map.insert(
+            seg.to_vec(),
+            MemTreeChild::Tree(MemTreeNode::Dir(BTreeMap::new())),
+        );
+    }
+    let Some(MemTreeChild::Tree(child)) = map.get_mut(seg) else {
+        unreachable!();
+    };
+    mem_tree_upsert(odb, child, &parts[1..], mode, oid)
+}
+
+fn mem_tree_remove(odb: &gix::OdbHandle, node: &mut MemTreeNode, parts: &[&[u8]]) -> Option<bool> {
+    let map = load_mem_dir(odb, node)?;
+    if parts.len() == 1 {
+        map.remove(parts[0]);
+        return Some(map.is_empty());
+    }
+    let seg = parts[0];
+    let became_empty = match map.get_mut(seg) {
+        Some(MemTreeChild::Tree(child)) => mem_tree_remove(odb, child, &parts[1..])?,
+        _ => return Some(map.is_empty()),
+    };
+    if became_empty {
+        map.remove(seg);
+    }
+    Some(map.is_empty())
+}
+
+fn hash_git_object(kind: Kind, data: &[u8]) -> Option<gix::ObjectId> {
+    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    hasher.update(&gix::objs::encode::loose_header(kind, data.len() as u64));
+    hasher.update(data);
+    hasher.try_finalize().ok()
+}
+
+fn serialize_mem_tree(
+    odb: &gix::OdbHandle,
+    node: MemTreeNode,
+    is_root: bool,
+    seen: &mut HashSet<gix::ObjectId>,
+    new_trees: &mut Vec<(gix::ObjectId, Vec<u8>)>,
+) -> Option<gix::ObjectId> {
+    use gix::objs::WriteTo as _;
+    match node {
+        MemTreeNode::Unloaded(oid) => Some(oid),
+        MemTreeNode::Dir(map) => {
+            let empty_tree = gix::ObjectId::empty_tree(gix::hash::Kind::Sha1);
+            let mut entries: Vec<gix::objs::tree::Entry> = Vec::with_capacity(map.len());
+            for (name, child) in map {
+                match child {
+                    MemTreeChild::Leaf(mode, oid) => {
+                        entries.push(gix::objs::tree::Entry {
+                            mode,
+                            filename: name.into(),
+                            oid,
+                        });
+                    }
+                    MemTreeChild::Tree(sub) => {
+                        let sub_oid = serialize_mem_tree(odb, sub, false, seen, new_trees)?;
+                        if sub_oid != empty_tree {
+                            entries.push(gix::objs::tree::Entry {
+                                mode: gix::objs::tree::EntryKind::Tree.into(),
+                                filename: name.into(),
+                                oid: sub_oid,
+                            });
+                        }
+                    }
+                }
+            }
+            if entries.is_empty() {
+                if is_root
+                    && seen.insert(empty_tree)
+                    && !matches!(odb.try_header(&empty_tree), Ok(Some(_)))
+                {
+                    new_trees.push((empty_tree, Vec::new()));
+                }
+                return Some(empty_tree);
+            }
+            entries.sort_by(|a, b| {
+                cmp_tree_entry(
+                    a.filename.as_ref(),
+                    a.mode.is_tree(),
+                    b.filename.as_ref(),
+                    b.mode.is_tree(),
+                )
+            });
+            let tree = gix::objs::Tree { entries };
+            let mut raw = Vec::new();
+            tree.write_to(&mut raw).ok()?;
+            let oid = hash_git_object(Kind::Tree, &raw)?;
+            if seen.insert(oid) && !matches!(odb.try_header(&oid), Ok(Some(_))) {
+                new_trees.push((oid, raw));
+            }
+            Some(oid)
+        }
+    }
+}
+
+fn zlib_compress_into(
+    compressor: &mut gix::zlib::stream::deflate::Compress,
+    chunks: &[&[u8]],
+    out: &mut Vec<u8>,
+    scratch: &mut [u8],
+) -> Option<()> {
+    compressor.reset();
+    let mut chunk_idx = 0usize;
+    let mut chunk_off = 0usize;
+    loop {
+        while chunk_idx < chunks.len() && chunk_off >= chunks[chunk_idx].len() {
+            chunk_idx += 1;
+            chunk_off = 0;
+        }
+        let (input, flush) = if chunk_idx < chunks.len() {
+            let slice = &chunks[chunk_idx][chunk_off..];
+            let is_last_chunk = chunks[chunk_idx + 1..].iter().all(|c| c.is_empty());
+            let flush = if is_last_chunk {
+                gix::zlib::stream::deflate::FlushCompress::Finish
+            } else {
+                gix::zlib::stream::deflate::FlushCompress::None
+            };
+            (slice, flush)
+        } else {
+            (&[][..], gix::zlib::stream::deflate::FlushCompress::Finish)
+        };
+        let before_in = compressor.total_in() as usize;
+        let before_out = compressor.total_out() as usize;
+        let status = compressor.compress(input, scratch, flush).ok()?;
+        let consumed = (compressor.total_in() as usize).saturating_sub(before_in);
+        let produced = (compressor.total_out() as usize).saturating_sub(before_out);
+        chunk_off += consumed;
+        out.extend_from_slice(&scratch[..produced]);
+        match status {
+            gix::zlib::Status::StreamEnd => break,
+            gix::zlib::Status::Ok | gix::zlib::Status::BufError => {
+                if consumed == 0 && produced == 0 {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn write_pack_v2(objects_dir: &Path, objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option<()> {
+    use std::io::Write as _;
+    if objects.is_empty() {
+        return Some(());
+    }
+    let count = u32::try_from(objects.len()).ok()?;
+    let est_size: usize = objects.iter().map(|(_, _, d)| d.len()).sum();
+    let mut pack = Vec::with_capacity((est_size / 2).max(4096));
+    pack.extend_from_slice(b"PACK");
+    pack.extend_from_slice(&2u32.to_be_bytes());
+    pack.extend_from_slice(&count.to_be_bytes());
+
+    let mut compressor =
+        gix::zlib::stream::deflate::Compress::new(gix::zlib::Compression::BEST_SPEED);
+    let mut scratch = vec![0u8; 32 * 1024];
+    let mut entries: Vec<(gix::ObjectId, u32, u32)> = Vec::with_capacity(objects.len());
+
+    for &(kind, oid, data) in objects {
+        let offset = pack.len();
+        if offset >= (1usize << 31) {
+            return None;
+        }
+        let type_code: u8 = match kind {
+            Kind::Commit => 1,
+            Kind::Tree => 2,
+            Kind::Blob => 3,
+            Kind::Tag => 4,
+        };
+        let mut size = data.len() as u64;
+        let mut byte = (type_code << 4) | ((size & 0x0f) as u8);
+        size >>= 4;
+        while size > 0 {
+            pack.push(byte | 0x80);
+            byte = (size & 0x7f) as u8;
+            size >>= 7;
+        }
+        pack.push(byte);
+        zlib_compress_into(&mut compressor, &[data], &mut pack, &mut scratch)?;
+        let crc = gix::features::hash::crc32(&pack[offset..]);
+        entries.push((oid, crc, offset as u32));
+    }
+
+    let mut pack_hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    pack_hasher.update(&pack);
+    let pack_checksum = pack_hasher.try_finalize().ok()?;
+    pack.extend_from_slice(pack_checksum.as_bytes());
+
+    entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut idx = Vec::with_capacity(8 + 256 * 4 + entries.len() * (20 + 4 + 4) + 40);
+    idx.extend_from_slice(&[0xff, b't', b'O', b'c', 0, 0, 0, 2]);
+    let mut fanout_count = 0u32;
+    let mut pos = 0usize;
+    for first_byte in 0..=255u8 {
+        while pos < entries.len() && entries[pos].0.as_bytes()[0] == first_byte {
+            fanout_count += 1;
+            pos += 1;
+        }
+        idx.extend_from_slice(&fanout_count.to_be_bytes());
+    }
+    for (oid, _, _) in &entries {
+        idx.extend_from_slice(oid.as_bytes());
+    }
+    for (_, crc, _) in &entries {
+        idx.extend_from_slice(&crc.to_be_bytes());
+    }
+    for (_, _, off) in &entries {
+        idx.extend_from_slice(&off.to_be_bytes());
+    }
+    idx.extend_from_slice(pack_checksum.as_bytes());
+    let mut idx_hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    idx_hasher.update(&idx);
+    let idx_checksum = idx_hasher.try_finalize().ok()?;
+    idx.extend_from_slice(idx_checksum.as_bytes());
+
+    let pack_dir = objects_dir.join("pack");
+    std::fs::create_dir_all(&pack_dir).ok()?;
+    let hex = pack_checksum.to_hex().to_string();
+    let persist_file = |dest: std::path::PathBuf, bytes: &[u8]| -> Option<()> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("tmp_pack_");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o444));
+        }
+        let mut tmp = builder.tempfile_in(&pack_dir).ok()?;
+        tmp.write_all(bytes).ok()?;
+        match tmp.persist_noclobber(&dest) {
+            Ok(_) => Some(()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Some(()),
+            Err(_) => None,
+        }
+    };
+    persist_file(pack_dir.join(format!("pack-{hex}.pack")), &pack)?;
+    persist_file(pack_dir.join(format!("pack-{hex}.idx")), &idx)?;
+    Some(())
+}
+
+fn write_loose_objects_fast(
+    objects_dir: &Path,
+    objects: &[(Kind, gix::ObjectId, &[u8])],
+) -> Option<()> {
+    use std::io::Write as _;
+    if objects.is_empty() {
+        return Some(());
+    }
+    let mut compressor =
+        gix::zlib::stream::deflate::Compress::new(gix::zlib::Compression::BEST_SPEED);
+    let mut scratch = vec![0u8; 32 * 1024];
+    let mut compressed = Vec::with_capacity(8192);
+    for &(kind, oid, data) in objects {
+        let hex = oid.to_hex().to_string();
+        let fanout_dir = objects_dir.join(&hex[..2]);
+        let dest = fanout_dir.join(&hex[2..]);
+        if dest.exists() {
+            continue;
+        }
+        let header = gix::objs::encode::loose_header(kind, data.len() as u64);
+        compressed.clear();
+        zlib_compress_into(
+            &mut compressor,
+            &[&header, data],
+            &mut compressed,
+            &mut scratch,
+        )?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("tmp_obj_");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o444));
+        }
+        let mut tmp = match builder.tempfile_in(&fanout_dir) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = std::fs::create_dir(&fanout_dir);
+                builder.tempfile_in(&fanout_dir).ok()?
+            }
+            Err(_) => return None,
+        };
+        tmp.write_all(&compressed).ok()?;
+        match tmp.persist_noclobber(&dest) {
+            Ok(_) => {}
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+    }
+    Some(())
+}
+
 /// Write blobs, edit `prev`'s tree (or the empty tree when `prev` is `None`),
-/// and write a commit object directly in-process via `gix` (no `git
-/// fast-import` or `git commit-tree` subprocess).
+/// and write a commit object directly in-process (no `git fast-import` or
+/// `git commit-tree` subprocess).
+///
+/// Builds the modified subtrees in memory and writes all genuinely new objects
+/// in one packfile v2 (+ `.idx` v2) when there are more than 40 new objects
+/// and fewer than 20 packs already exist, or as fast loose objects reusing one
+/// deflate compressor otherwise.
 ///
 /// Returns `Some(Some(commit_hex))` if a new commit was written, `Some(None)`
 /// if `prev.is_some()` and the resulting tree equals `prev`'s tree, or `None`
@@ -2861,6 +3566,7 @@ pub(crate) fn write_tree_and_commit(
     message: &str,
     when_secs: i64,
 ) -> Option<Option<String>> {
+    use gix::objs::WriteTo as _;
     let repo = open_isolated(root.as_std_path())?;
     let mut odb = repo.objects.clone();
     odb.refresh_never();
@@ -2881,23 +3587,35 @@ pub(crate) fn write_tree_and_commit(
         None => (None, gix::ObjectId::empty_tree(gix::hash::Kind::Sha1)),
     };
 
-    let mut editor = repo.edit_tree(base_tree_id).ok()?;
+    let mut root_node = if prev_commit_id.is_some() {
+        MemTreeNode::Unloaded(base_tree_id)
+    } else {
+        MemTreeNode::Dir(BTreeMap::new())
+    };
+    let blob_mode: gix::objs::tree::EntryMode = gix::objs::tree::EntryKind::Blob.into();
+
     for path in removed {
-        let _ = editor.remove(path.as_str());
+        let parts = split_tree_path(path)?;
+        mem_tree_remove(&odb, &mut root_node, &parts)?;
     }
     for (path, oid) in by_oid {
+        let parts = split_tree_path(path)?;
         let id = gix::ObjectId::from_hex(oid.as_bytes()).ok()?;
-        editor
-            .upsert(path.as_str(), gix::objs::tree::EntryKind::Blob, id)
-            .ok()?;
+        mem_tree_upsert(&odb, &mut root_node, &parts, blob_mode, id)?;
     }
+    let mut seen_objects: HashSet<gix::ObjectId> = HashSet::new();
+    let mut new_blobs: Vec<(gix::ObjectId, &[u8])> = Vec::new();
     for (path, bytes) in by_bytes {
-        let id = repo.write_blob(bytes).ok()?.detach();
-        editor
-            .upsert(path.as_str(), gix::objs::tree::EntryKind::Blob, id)
-            .ok()?;
+        let parts = split_tree_path(path)?;
+        let id = hash_git_object(Kind::Blob, bytes)?;
+        if seen_objects.insert(id) && !matches!(odb.try_header(&id), Ok(Some(_))) {
+            new_blobs.push((id, bytes.as_slice()));
+        }
+        mem_tree_upsert(&odb, &mut root_node, &parts, blob_mode, id)?;
     }
-    let new_tree_id = editor.write().ok()?.detach();
+
+    let mut new_trees: Vec<(gix::ObjectId, Vec<u8>)> = Vec::new();
+    let new_tree_id = serialize_mem_tree(&odb, root_node, true, &mut seen_objects, &mut new_trees)?;
     if prev_commit_id.is_some() && new_tree_id == base_tree_id {
         return Some(None);
     }
@@ -2912,7 +3630,39 @@ pub(crate) fn write_tree_and_commit(
         message: message.into(),
         extra_headers: Vec::new(),
     };
-    let commit_id = repo.write_object(&commit).ok()?.detach();
+    let mut commit_raw = Vec::new();
+    commit.write_to(&mut commit_raw).ok()?;
+    let commit_id = hash_git_object(Kind::Commit, &commit_raw)?;
+
+    let mut objects: Vec<(Kind, gix::ObjectId, &[u8])> =
+        Vec::with_capacity(new_blobs.len() + new_trees.len() + 1);
+    for &(oid, bytes) in &new_blobs {
+        objects.push((Kind::Blob, oid, bytes));
+    }
+    for (oid, raw) in &new_trees {
+        objects.push((Kind::Tree, *oid, raw.as_slice()));
+    }
+    if seen_objects.insert(commit_id) && !matches!(odb.try_header(&commit_id), Ok(Some(_))) {
+        objects.push((Kind::Commit, commit_id, commit_raw.as_slice()));
+    }
+
+    let objects_dir = repo.common_dir().join("objects");
+    let existing_packs = std::fs::read_dir(objects_dir.join("pack"))
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".idx")))
+                .count()
+        })
+        .unwrap_or(0);
+
+    const MIN_OBJECTS_FOR_PACK: usize = 40;
+    const MAX_PACKS_BEFORE_LOOSE: usize = 20;
+    if objects.len() > MIN_OBJECTS_FOR_PACK && existing_packs < MAX_PACKS_BEFORE_LOOSE {
+        write_pack_v2(&objects_dir, &objects)?;
+    } else {
+        write_loose_objects_fast(&objects_dir, &objects)?;
+    }
     Some(Some(commit_id.to_hex().to_string()))
 }
 
@@ -3843,5 +4593,109 @@ mod tests {
         assert_eq!(read_ref_commit(&u, r), Some(Some(c2)));
         assert_eq!(delete_ref(&u, r), Some(()));
         assert_eq!(read_ref_commit(&u, r), Some(None));
+    }
+
+    #[test]
+    fn write_tree_and_commit_minipack_fsck_and_tree_sort_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        let u = Utf8PathBuf::from_path_buf(dir.to_path_buf()).unwrap();
+
+        // > 16 objects triggers the in-process pack v2 + idx v2 path; also exercises
+        // Git's tricky directory-vs-file sort order (`a-b` < `a/` < `a.c`), empty
+        // blobs, and blobs larger than the 32 KiB compression scratch buffer.
+        let mut by_bytes: Vec<(String, Vec<u8>)> = vec![
+            ("a-b".to_owned(), b"dash".to_vec()),
+            ("a/nested/leaf".to_owned(), vec![b'x'; 70_000]),
+            ("a.c".to_owned(), Vec::new()),
+        ];
+        for i in 0..30 {
+            by_bytes.push((
+                format!("path/demo/unit-{i:02}/__target__/vci/k{i}/__value"),
+                format!("{{\"unit\":{i},\"payload\":\"{}\"}}", "abc".repeat(50)).into_bytes(),
+            ));
+        }
+
+        let c1 = write_tree_and_commit(
+            &u,
+            None,
+            &[],
+            &by_bytes,
+            &[],
+            "vci: pack root",
+            1_700_000_010,
+        )
+        .unwrap()
+        .unwrap();
+        run_git(dir, &["update-ref", "refs/meta/local/main", &c1]);
+
+        // Verify packfile was created and passes git fsck + git verify-pack.
+        let pack_dir = dir.join(".git/objects/pack");
+        let idx_files: Vec<_> = std::fs::read_dir(&pack_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "idx"))
+            .collect();
+        assert_eq!(
+            idx_files.len(),
+            1,
+            "expected 1 mini-pack, got {idx_files:?}"
+        );
+        run_git(dir, &["verify-pack", "-v", idx_files[0].to_str().unwrap()]);
+        run_git(dir, &["fsck", "--full", "--strict"]);
+
+        // Verify commit_ls_tree_recursive matches git ls-tree byte-for-byte.
+        let (tree_oid, listing) = commit_ls_tree_recursive(&u, &c1).unwrap();
+        let git_tree = run_git(dir, &["rev-parse", &format!("{c1}^{{tree}}")]);
+        assert_eq!(tree_oid, git_tree);
+        let git_listing = run_git_bytes(dir, &["ls-tree", "-r", "-z", "--full-tree", &tree_oid]);
+        assert_eq!(listing, git_listing);
+
+        // Verify all blobs are in packs and pack_dir_signature changes when pack changes.
+        let blob_oid = run_git(dir, &["rev-parse", &format!("{c1}:a/nested/leaf")]);
+        let set: BTreeSet<String> = [blob_oid.clone()].into_iter().collect();
+        assert_eq!(all_objects_in_packs(&u, &set), Some(true));
+        let sig1 = pack_dir_signature(&u).unwrap();
+
+        // Remove entries and verify empty subtrees are pruned and git fsck still passes.
+        let removed: Vec<String> = (0..25)
+            .map(|i| format!("path/demo/unit-{i:02}/__target__/vci/k{i}/__value"))
+            .chain(std::iter::once("a/nested/leaf".to_owned()))
+            .collect();
+        let c2 = write_tree_and_commit(
+            &u,
+            Some(&c1),
+            &[],
+            &[],
+            &removed,
+            "vci: prune",
+            1_700_000_020,
+        )
+        .unwrap()
+        .unwrap();
+        run_git(dir, &["update-ref", "refs/meta/local/main", &c2]);
+        run_git(dir, &["fsck", "--full", "--strict"]);
+
+        let (_, listing2) = commit_ls_tree_recursive(&u, &c2).unwrap();
+        let git_listing2 = run_git_bytes(dir, &["ls-tree", "-r", "-z", "--full-tree", &c2]);
+        assert_eq!(listing2, git_listing2);
+        assert_eq!(
+            push_missing_objects(&u, &c2, Some(&c1)),
+            Some(BTreeSet::new())
+        );
+        assert_eq!(push_missing_objects(&u, &c1, None), Some(BTreeSet::new()));
+
+        // A loose-only object must return Some(false) for all_objects_in_packs.
+        std::fs::write(dir.join("loose-only.txt"), b"only loose bytes").unwrap();
+        let loose_oid = run_git(dir, &["hash-object", "-w", "loose-only.txt"]);
+        let loose_set: BTreeSet<String> = [loose_oid].into_iter().collect();
+        assert_eq!(all_objects_in_packs(&u, &loose_set), Some(false));
+
+        // Signature must change after adding a new pack (repack).
+        run_git(dir, &["repack", "-adq"]);
+        let sig2 = pack_dir_signature(&u).unwrap();
+        assert_ne!(sig1, sig2);
     }
 }
