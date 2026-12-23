@@ -52,6 +52,7 @@ import {
   sha256,
   stripQuery,
   toSlash,
+  vitestPartKey,
 } from "../util.js";
 
 const KEY = Symbol.for("vci.vitest.worker-collector");
@@ -198,7 +199,8 @@ class Collector {
   partPathOf(file) {
     let part = this.partPaths.get(file);
     if (!part) {
-      part = path.join(this.partsDir, `${sha256(file)}.${process.pid}-${workerThreads.threadId}.jsonl`);
+      const key = this.mode === "node-test" ? sha256(file) : vitestPartKey(file);
+      part = path.join(this.partsDir, `${key}.${process.pid}-${workerThreads.threadId}.jsonl`);
       this.partPaths.set(file, part);
     }
     return part;
@@ -373,7 +375,9 @@ class Collector {
       E.prepareStackTrace = returnSites;
       E.stackTraceLimit = STACK_FAST_LIMIT;
       let holder = /** @type {any} */ ({});
-      E.captureStackTrace(holder);
+      // Omit only our own capture frame. Keep the original 400-frame
+      // recapture below, including its conservative truncation guard.
+      E.captureStackTrace(holder, Collector.prototype.captureSites);
       let sites = holder.stack;
       if (Array.isArray(sites) && sites.length >= STACK_FAST_LIMIT) {
         E.stackTraceLimit = STACK_LIMIT;
@@ -577,7 +581,7 @@ class Collector {
       if (!this.userLoaded) return false;
       if (this.isSelfProduced(abs)) return false;
       if (kind !== "readdir" && this.isSelfDirAncestor(abs)) return false;
-      if (isUnder(toSlash(abs), PACKAGE_DIRS)) return false;
+      if (isUnder(abs, PACKAGE_DIRS)) return false;
       if (!this.hasUserFrame(true, true)) return false;
       return !isOwnPath(abs);
     }
@@ -1022,7 +1026,7 @@ class Collector {
     const p = idToFsPath(idOrFile);
     if (!p) return;
     const sp = toSlash(p);
-    if (isOwnPath(sp) || isInternalPath(sp)) return;
+    if (isInternalPath(sp) || isOwnPath(sp)) return;
     const wasBusy = this.busy;
     this.busy = true;
     try {
@@ -1078,7 +1082,7 @@ class Collector {
       if (base) this.recordCandidates(base);
     }
     if (this.isSelfProduced(p)) return;
-    if (isOwnPath(sp) || isInternalPath(sp)) return;
+    if (isInternalPath(sp) || isOwnPath(sp)) return;
     this.busy = true;
     try {
       const pkg = packageOf(p);
@@ -1408,6 +1412,7 @@ function patchFs(c) {
     patch(fs, name, (o) =>
       function (/** @type {any[]} */ ...args) {
         const ctx = c.pre(kind, args[0], kind === "readdir" ? args[1] : undefined);
+        if (!ctx) return Reflect.apply(o, this, args);
         let res;
         try {
           res = Reflect.apply(o, this, args);
@@ -1425,6 +1430,7 @@ function patchFs(c) {
     patch(fs.realpathSync, "native", (o) =>
       function (/** @type {any[]} */ ...args) {
         const ctx = c.pre("read", args[0]);
+        if (!ctx) return Reflect.apply(o, this, args);
         let res;
         try {
           res = Reflect.apply(o, this, args);
@@ -1441,13 +1447,14 @@ function patchFs(c) {
     function (/** @type {any[]} */ ...args) {
       const ctx = c.pre("exists", args[0]);
       const res = Reflect.apply(o, this, args);
-      c.post(ctx, true, res);
+      if (ctx) c.post(ctx, true, res);
       return res;
     },
   );
   patch(fs, "openSync", (o) =>
     function (/** @type {any[]} */ ...args) {
       const ctx = c.pre("open", args[0], args[1]);
+      if (!ctx) return Reflect.apply(o, this, args);
       let res;
       try {
         res = Reflect.apply(o, this, args);
@@ -1501,8 +1508,9 @@ function patchFs(c) {
       function (/** @type {any[]} */ ...args) {
         const second = typeof args[1] !== "function" ? args[1] : undefined;
         const ctx = c.pre(kind, args[0], kind === "open" || kind === "readdir" ? second : undefined);
+        if (!ctx) return Reflect.apply(o, this, args);
         const cbIndex = findLastFn(args);
-        if (ctx && cbIndex >= 0) {
+        if (cbIndex >= 0) {
           const cb = args[cbIndex];
           args[cbIndex] = function (/** @type {any} */ err, /** @type {any[]} */ ...rest) {
             c.post(ctx, !err, err || rest[0]);

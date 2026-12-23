@@ -1,7 +1,6 @@
 // Shared helpers used by both the main process (plugin/reporter) and the worker collectors.
 // Keep this module dependency-free: it is loaded by the worker preload before anything else.
 
-import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,7 +46,7 @@ const ownCache = new Map();
 /** @type {Map<string, string | null>} */
 const dirRealCache = new Map();
 /** The directory the test process started in (the project dir vci runs it in). */
-const PROJECT_DIR = toSlash(process.cwd());
+const PROJECT_DIRS = [toSlash(process.cwd())];
 
 /**
  * Memoized `realpathSync` for a directory path.
@@ -77,7 +76,7 @@ export function isOwnPath(p) {
   if (isUnder(s, PACKAGE_DIRS)) return true;
   // A path in the project (outside node_modules) is the project's, even when it is a symlink into
   // this package: it is recorded like any other file there.
-  if (isUnder(s, [PROJECT_DIR]) && !isInNodeModules(s)) return false;
+  if (!isInNodeModules(s) && isUnder(s, PROJECT_DIRS)) return false;
   let hit = ownCache.get(s);
   if (hit === undefined) {
     hit = false;
@@ -114,7 +113,18 @@ export const OWN_ENV_KEYS = new Set([WORKER_ENV, "VCI_OUT", "VCI_TEST_FILE", "VC
  * @returns {string} lowercase sha256 hex
  */
 export function sha256(s) {
-  return createHash("sha256").update(s).digest("hex");
+  return process.getBuiltinModule("crypto").hash("sha256", s, "hex");
+}
+
+/**
+ * Internal worker-to-reporter filenames only, not public JSONL filenames.
+ * Use a reversible, case-insensitive-filesystem-safe spelling for short paths
+ * so ordinary Vitest workers don't have to initialize node:crypto. Leave room
+ * for the process/thread suffix under NAME_MAX; retain the hash for long paths.
+ * @param {string} file
+ */
+export function vitestPartKey(file) {
+  return Buffer.byteLength(file) <= 100 ? "p" + Buffer.from(file).toString("hex") : sha256(file);
 }
 
 /**
@@ -515,7 +525,8 @@ export function resolutionCandidates(base, extraExts = []) {
  */
 export function candidateKind(p) {
   try {
-    const st = lstatSync(p);
+    const st = lstatSync(p, { throwIfNoEntry: false });
+    if (!st) return "probe";
     return st.isDirectory() ? null : "read";
   } catch (e) {
     const code = /** @type {any} */ (e).code;
