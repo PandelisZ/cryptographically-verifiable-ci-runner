@@ -95,6 +95,98 @@ fn js_write_wrapper(root: &Utf8Path, plugin_dir: &Utf8Path, out_file: &Utf8Path)
 }
 
 #[test]
+fn cold_static_discovery_matches_real_vitest_list() {
+    let (_t, dir) = copy_fixture();
+    let a = VitestAdapter::new(&dir);
+    let env = env_with_xdg(&dir.parent().unwrap().join("xdg"));
+    // Disabling the probe cache also disables its validated directory snapshot,
+    // forcing the exact subprocess used by the fallback.
+    let mut live_env = env.clone().unwrap();
+    live_env.push(("VCI_VITEST_PROBE_CACHE".into(), "0".into()));
+    let live_env = Some(live_env);
+    let cfg = dir.join("vitest.config.ts");
+    std::fs::remove_file(&cfg).unwrap();
+    for file in [
+        ".test.ts",
+        ".hidden/example.spec.mtsx",
+        ".vci/helper.test.cjs",
+        "src/.dot.test.ts",
+        "src/.git/a.test.ts",
+        "src/node_modules/b.test.ts",
+        "src/nested/café.test.ts",
+        "src/nested/a.test.ts.bak",
+        "dist/ok.spec.ctsx",
+        "src/foo.test.[jt]s",
+        "src/Foo.Test.js",
+        "src/skip/example.test.ts",
+    ] {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    }
+    for prefix in ["", "m", "c", "cm"] {
+        for ext in ["ts", "tsx", "js", "jsx", "json"] {
+            std::fs::write(dir.join(format!("ext.spec.{prefix}{ext}")), "").unwrap();
+        }
+    }
+    for source in [
+        None,
+        Some("export default { test: { globals: true, environment: 'node' } };"),
+        Some(
+            "export default { test: { include: ['src/**/*.test.ts', 'src/a.test.ts', '*.spec.ts'], exclude: ['**/node_modules/**', '**/.git/**', 'src/skip/**'] } };",
+        ),
+        Some("export default { test: { include: [] } };"),
+    ] {
+        if let Some(src) = source {
+            std::fs::write(&cfg, src).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir.join("node_modules/.vite-temp"));
+        let files = a.list_test_files(&env).unwrap();
+        assert!(!dir.join("node_modules/.vite-temp").exists(), "{source:?}");
+        let pairs = |files: Vec<vci_adapter::ListedFile>| {
+            files
+                .into_iter()
+                .map(|f| (f.abs.to_string(), f.project))
+                .collect::<Vec<_>>()
+        };
+        let mut expected = pairs(a.list_test_files(&live_env).unwrap());
+        expected.sort();
+        assert_eq!(pairs(files), expected, "{source:?}");
+    }
+    // A warm default listing must also notice new test files under .vci.
+    std::fs::remove_file(&cfg).unwrap();
+    std::fs::write(dir.join(".vci/new.test.ts"), "").unwrap();
+    assert!(
+        sorted_rel(&dir, a.list_test_files(&env).unwrap()).contains(&".vci/new.test.ts".into())
+    );
+}
+
+#[test]
+fn ambiguous_config_uses_vitest_and_preserves_project_names() {
+    let (_t, dir) = copy_fixture();
+    let a = VitestAdapter::new(&dir);
+    let env = env_with_xdg(&dir.parent().unwrap().join("xdg"));
+    for src in [
+        "export default { test: { name: 'named', include: ['src/b.test.ts'] } };",
+        "export default { test: { projects: [{ test: { name: 'named', include: ['src/b.test.ts'] } }] } };",
+        "export default () => ({ test: { name: 'named', include: ['src/b.test.ts'] } });",
+    ] {
+        std::fs::write(dir.join("vitest.config.ts"), src).unwrap();
+        let _ = std::fs::remove_dir_all(dir.join("node_modules/.vite-temp"));
+        let files = a.list_test_files(&env).unwrap();
+        assert!(dir.join("node_modules/.vite-temp").exists());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].abs, dir.join("src/b.test.ts"));
+        assert_eq!(files[0].project, "named");
+    }
+    std::fs::write(dir.join("vitest.config.ts"), "export default {};").unwrap();
+    std::fs::write(dir.join("vitest.workspace.cjs"), "module.exports = [];").unwrap();
+    std::fs::remove_dir_all(dir.join("node_modules/.vite-temp")).unwrap();
+    assert_eq!(a.list_test_files(&env).unwrap().len(), 4);
+    assert!(dir.join("node_modules/.vite-temp").exists());
+}
+
+#[test]
 fn lists_and_collects_the_abcd_fixture() {
     let (_t, dir) = copy_fixture();
     let a = VitestAdapter::new(&dir).with_js_plugin(workspace_root().join("js/vitest-plugin"));
@@ -593,8 +685,8 @@ fn cross_clone_portable_xdg_caches_hit_with_zero_spawns_and_invalidate_fail_clos
     assert_eq!(count_json_files(&xdg.join("vci/vitest-tools-v2")), 1);
     assert_eq!(count_json_files(&xdg.join("vci/vitest-list-v2")), 1);
     assert!(
-        clone_a.join("node_modules/.vite-temp").exists(),
-        "cold vitest list on clone_a should create node_modules/.vite-temp"
+        !clone_a.join("node_modules/.vite-temp").exists(),
+        "cold static discovery must not launch Vitest"
     );
     assert!(
         !clone_a.join(".git/vci").exists(),
@@ -715,8 +807,8 @@ fn cross_clone_portable_xdg_caches_hit_with_zero_spawns_and_invalidate_fail_clos
         ["src/a.test.ts", "src/b.test.ts"]
     );
     assert!(
-        clone_b.join("node_modules/.vite-temp").exists(),
-        "config edit must miss cache and spawn vitest list"
+        !clone_b.join("node_modules/.vite-temp").exists(),
+        "config edit must miss cache but still use static discovery"
     );
     std::fs::write(&cfg_b, &orig_cfg).unwrap();
 
@@ -749,7 +841,7 @@ fn cross_clone_portable_xdg_caches_hit_with_zero_spawns_and_invalidate_fail_clos
     );
     std::fs::remove_file(clone_b.join("src/z.test.ts")).unwrap();
     // Back to original state -> hits clone_a's cached entry with 0 vitest list spawns!
-    std::fs::remove_dir_all(clone_b.join("node_modules/.vite-temp")).unwrap();
+    assert!(!clone_b.join("node_modules/.vite-temp").exists());
     assert_eq!(
         sorted_rel(&clone_b, b.list_test_files(&env_b).unwrap()),
         [
