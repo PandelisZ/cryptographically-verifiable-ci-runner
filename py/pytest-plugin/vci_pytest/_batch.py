@@ -1,25 +1,44 @@
 """Fork-per-file pytest batch coordinator (Unix only).
 
-Boots the Python interpreter and pytest's built-in plugins once (before reading
-any project configuration, conftest files, entry-point plugins, or test
-modules), then forks one isolated child process per test file, up to ``jobs``
-in parallel.
+Boots the Python interpreter, pytest's built-in plugin registry, and (when
+collecting) ``vci_pytest._collector`` + ``_DistIndex`` once before reading any
+project configuration, conftest files, entry-point plugins, or test modules,
+then freezes pre-fork GC generations and forks one isolated child process per
+test file, up to ``jobs`` in parallel.
 
 Each child has its own address space, ``sys.modules``, ``sys.meta_path``, audit
-hooks, ``os.environ``, and ``VCI_OUT`` directory, so per-file dependency
-collection and test execution are strictly isolated with byte-for-byte parity
-against one fresh pytest process per file.
+hooks, ``os.environ``, and ``VCI_OUT`` directory, and activates ``vci_pytest``
+at the exact ``-p vci_pytest`` point inside pytest while propagating the
+recorded pre-fork ``sys.modules`` baseline, so per-file dependency collection
+and test execution are strictly isolated with byte-for-byte parity against one
+fresh pytest process per file.
 
-Deliberately imports no extra stdlib modules (no ``json``, ``hashlib``,
-``sysconfig``, ``sqlite3``, ``vci_pytest``) before ``os.fork()`` so children
-observe the exact same initial ``sys.modules`` as ``.venv/bin/pytest``.
+Deliberately imports no extra stdlib modules beyond what pytest and
+``vci_pytest._collector`` already load before ``os.fork()`` so children observe
+the exact same initial ``sys.modules`` as ``.venv/bin/pytest``.
 
 PYTEST_DONT_REWRITE
 """
 
+import gc
 import importlib
 import os
 import sys
+
+
+def _has_plugin_exclusion(args) -> bool:
+    if not args:
+        return False
+    it = iter(args)
+    for a in it:
+        s = str(a)
+        if s == "-p":
+            nxt = next(it, "")
+            if str(nxt).startswith("no:"):
+                return True
+        elif s.startswith("-pno:"):
+            return True
+    return False
 
 
 def _main() -> int:
@@ -51,23 +70,127 @@ def _main() -> int:
 
     pytest_exe = os.path.join(venv_bin, "pytest")
 
-    # Preload the exact modules `.venv/bin/pytest` + `get_config()` import
-    # before reading pyproject.toml, addopts, pythonpath, plugins, or tests.
-    import _pytest.config as _pytest_config
+    # On a cold `PYTHONPYCACHEPREFIX`, CPython normally ignores its own
+    # precompiled stdlib `__pycache__/*.pyc` files and recompiles ~160 stdlib
+    # modules from source (~450-500 ms). While warming the parent pre-fork, let
+    # stdlib reads hit existing shipped `.pyc` files read-only and restore the
+    # original `cache_from_source` before `os.fork()` so children see an
+    # unmodified importlib.
+    _imp_ext = None
+    _orig_cfs = None
+    _py_pfx = getattr(sys, "pycache_prefix", None)
+    if _py_pfx and sys.base_prefix and sys.prefix != sys.base_prefix:
+        _imp_ext = sys.modules.get("importlib._bootstrap_external")
+        _orig_cfs = getattr(_imp_ext, "cache_from_source", None)
+        _tag = getattr(sys.implementation, "cache_tag", None)
+        if callable(_orig_cfs) and _tag:
+            _base_roots = tuple(
+                p if p.endswith(os.sep) else p + os.sep
+                for p in {
+                    sys.base_prefix,
+                    sys.base_exec_prefix,
+                    os.path.realpath(sys.base_prefix),
+                    os.path.realpath(sys.base_exec_prefix),
+                }
+                if p
+            )
+            _venv_roots = tuple(
+                p if p.endswith(os.sep) else p + os.sep
+                for p in {
+                    sys.prefix,
+                    sys.exec_prefix,
+                    os.path.realpath(sys.prefix),
+                    os.path.realpath(sys.exec_prefix),
+                }
+                if p
+            )
 
-    console_main = getattr(_pytest_config, "_console_main", None)
-    if console_main is None:
-        from pytest import console_main  # type: ignore[assignment]
+            def _vci_stdlib_cfs(path, debug_override=None, *, optimization=None):
+                if debug_override is None and optimization is None:
+                    s = os.fspath(path)
+                    if (
+                        isinstance(s, str)
+                        and s.endswith(".py")
+                        and s.startswith(_base_roots)
+                        and not s.startswith(_venv_roots)
+                    ):
+                        head, tail = os.path.split(s)
+                        shipped = os.path.join(
+                            head, "__pycache__", f"{tail[:-3]}.{_tag}.pyc"
+                        )
+                        if os.path.isfile(shipped):
+                            return shipped
+                return _orig_cfs(
+                    path, debug_override=debug_override, optimization=optimization
+                )
 
-    for spec in getattr(_pytest_config, "default_plugins", ()):
-        if isinstance(spec, str) and not spec.startswith("no:"):
-            mod = spec if "." in spec else "_pytest." + spec
+            _imp_ext.cache_from_source = _vci_stdlib_cfs
+        else:
+            _imp_ext = None
+            _orig_cfs = None
+
+    # Preload `.venv/bin/pytest` + `get_config()` (built-in plugins only,
+    # before reading pyproject.toml, addopts, pythonpath, plugins, or tests).
+    try:
+        import _pytest.config as _pytest_config
+
+        console_main = getattr(_pytest_config, "_console_main", None)
+        if console_main is None:
+            from pytest import console_main  # type: ignore[assignment]
+
+        pre_config = None
+        pre_prog = None
+        orig_get_config = getattr(_pytest_config, "get_config", None)
+        inv_params_cls = getattr(
+            getattr(_pytest_config, "Config", None), "InvocationParams", None
+        )
+        pathlib_mod = sys.modules.get("pathlib")
+        path_cls = getattr(pathlib_mod, "Path", None) if pathlib_mod is not None else None
+        if callable(orig_get_config) and inv_params_cls is not None and path_cls is not None:
             try:
-                importlib.import_module(mod)
+                get_prog = getattr(_pytest_config, "_get_prog_name", None)
+                pre_prog = (
+                    get_prog([pytest_exe])
+                    if callable(get_prog)
+                    else os.path.basename(pytest_exe)
+                )
+                pre_config = orig_get_config(prog=pre_prog)
+            except Exception:
+                pre_config = None
+        if pre_config is None:
+            for spec in getattr(_pytest_config, "default_plugins", ()):
+                if isinstance(spec, str) and not spec.startswith("no:"):
+                    mod = spec if "." in spec else "_pytest." + spec
+                    try:
+                        importlib.import_module(mod)
+                    except Exception:
+                        pass
+
+        collect = bool(out_dir)
+        if collect:
+            # Warm `vci_pytest._collector` and `_DistIndex` once before fork while
+            # recording the exact pre-fork module delta so each child's `own_modules`
+            # matches a fresh `-p vci_pytest` process byte-for-byte.
+            os.environ.pop("VCI_OUT", None)
+            before_vci = frozenset(sys.modules)
+            try:
+                import vci_pytest._collector as _collector
+
+                _collector._set_prewarm_own(
+                    frozenset(
+                        n for n in set(sys.modules) - before_vci if isinstance(n, str)
+                    )
+                )
+                _collector._prewarm_batch(root=os.path.realpath(os.getcwd()))
             except Exception:
                 pass
+    finally:
+        if _imp_ext is not None and _orig_cfs is not None:
+            _imp_ext.cache_from_source = _orig_cfs
 
-    collect = bool(out_dir)
+    if hasattr(gc, "freeze"):
+        gc.freeze()
+
     active = {}
     results = {}
     idx = 0
@@ -89,7 +212,25 @@ def _main() -> int:
                 os.dup2(fd, 2)
                 if fd > 2:
                     os.close(fd)
+                if pre_config is not None:
+                    def _once_get_config(args=None, plugins=None, *, prog=None):
+                        _pytest_config.get_config = orig_get_config
+                        if (
+                            plugins
+                            or prog != pre_prog
+                            or _has_plugin_exclusion(args)
+                        ):
+                            return orig_get_config(args=args, plugins=plugins, prog=prog)
+                        pre_config.invocation_params = inv_params_cls(
+                            args=args or (),
+                            plugins=plugins,
+                            dir=path_cls.cwd(),
+                        )
+                        return pre_config
+
+                    _pytest_config.get_config = _once_get_config
                 if collect:
+                    sys.modules.pop("vci_pytest", None)
                     os.environ["VCI_OUT"] = child_out
                     sys.argv = [pytest_exe, "-p", "vci_pytest", tf]
                 else:

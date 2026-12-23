@@ -1129,3 +1129,163 @@ def test_dist_index_cache_hit_and_fail_closed_invalidation(tmp_path, monkeypatch
     assert not (xdg_off / "vci" / "pytest-dist-v1").exists()
     _ = importlib
 
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.fork batch coordinator is Unix-only")
+def test_batch_prewarm_parity_and_invalidation(tmp_path, monkeypatch):
+    """Pre-warmed fork-batch (`_batch.py`) must produce byte-for-byte identical
+    JSONL observations to fresh per-file `pytest -p vci_pytest` invocations,
+    leave `cache_from_source` unmodified inside children, handle `-p no:`
+    exclusions, and fail closed when `_DistIndex.clone_for_child` sees new
+    `sys.path` entries or hot-patched site-packages files."""
+    import base64
+    import hashlib
+    import importlib._bootstrap_external as imp_ext
+    import vci_pytest._batch as batch_mod
+    import vci_pytest._collector as _collector
+
+    # 1. `_has_plugin_exclusion` detects both `-p no:...` and `-pno:...`.
+    assert batch_mod._has_plugin_exclusion(["-p", "no:cacheprovider", "test_a.py"])
+    assert batch_mod._has_plugin_exclusion(["-pno:warnings", "test_a.py"])
+    assert not batch_mod._has_plugin_exclusion(["-p", "vci_pytest", "test_a.py"])
+
+    # 2. Parity test: run `_batch.py` vs two independent fresh pytest processes.
+    proj = tmp_path / "proj"
+    (proj / "src").mkdir(parents=True)
+    (proj / "tests").mkdir()
+    (proj / "pyproject.toml").write_text(
+        "[tool.pytest.ini_options]\npythonpath = ['src']\n"
+    )
+    (proj / "src" / "helper_one.py").write_text("VALUE = 42\n")
+    (proj / "src" / "helper_two.py").write_text("VALUE = 43\n")
+    (proj / "tests" / "test_one.py").write_text(
+        "import importlib._bootstrap_external as ie\n"
+        "from helper_one import VALUE\n"
+        "def test_one():\n"
+        "    assert VALUE == 42\n"
+        "    assert ie.cache_from_source.__name__ == 'cache_from_source'\n"
+    )
+    (proj / "tests" / "test_two.py").write_text(
+        "from helper_two import VALUE\n"
+        "def test_two():\n"
+        "    assert VALUE == 43\n"
+    )
+
+    pyc = tmp_path / "pyc"
+    pyc.mkdir()
+    out_batch = tmp_path / "out-batch"
+    out_batch.mkdir()
+    log_batch = tmp_path / "log-batch"
+    log_batch.mkdir()
+
+    venv_bin = str(Path(sys.executable).parent)
+    cfg = tmp_path / "batch.cfg"
+    cfg.write_text(
+        "\n".join([
+            venv_bin,
+            str(out_batch),
+            str(log_batch),
+            "2",
+            "tests/test_one.py",
+            "tests/test_two.py",
+        ]) + "\n"
+    )
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("VCI_OUT", "PYTEST_ADDOPTS", "PYTHONPATH")
+    }
+    base_env["PYTHONPATH"] = str(PLUGIN_DIR)
+    base_env["PYTHONPYCACHEPREFIX"] = str(pyc)
+
+    batch_script = PLUGIN_DIR / "vci_pytest" / "_batch.py"
+    r_batch = subprocess.run(
+        [sys.executable, str(batch_script), str(cfg)],
+        cwd=proj,
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert r_batch.returncode == 0, r_batch.stderr
+    assert (log_batch / "results.tsv").read_text().splitlines() == ["0\t0", "1\t0"]
+
+    def read_jsonl(d: Path):
+        files = sorted(d.glob("*.jsonl"))
+        assert len(files) == 1, files
+        out = []
+        for line in files[0].read_text().splitlines():
+            rec = json.loads(line)
+            if rec.get("kind") == "result":
+                rec.pop("durationMs", None)
+            out.append(rec)
+        return out
+
+    for idx, tf in enumerate(("tests/test_one.py", "tests/test_two.py")):
+        out_single = tmp_path / f"out-single-{idx}"
+        out_single.mkdir()
+        pyc_single = tmp_path / f"pyc-single-{idx}"
+        pyc_single.mkdir()
+        env_s = dict(base_env, VCI_OUT=str(out_single), PYTHONPYCACHEPREFIX=str(pyc_single))
+        r_single = subprocess.run(
+            [sys.executable, os.path.join(venv_bin, "pytest"), "-p", "vci_pytest", tf],
+            cwd=proj,
+            env=env_s,
+            capture_output=True,
+            text=True,
+        )
+        assert r_single.returncode == 0, r_single.stderr
+        assert read_jsonl(out_batch / f"u{idx}") == read_jsonl(out_single), (
+            f"batch JSONL differed from single-process JSONL for {tf}"
+        )
+
+    # 3. `_prewarm_batch` + `_DistIndex.clone_for_child` fail-closed invalidation on sys.path change & hot-patch.
+    root = tmp_path / "dist-proj"
+    site = tmp_path / "dist-site"
+    site2 = tmp_path / "dist-site2"
+    root.mkdir()
+    site.mkdir()
+    site2.mkdir()
+    (root / "uv.lock").write_text("version = 1\n")
+    mod_file = site / "pkg_a.py"
+    mod_bytes = b"X = 1\n"
+    mod_file.write_bytes(mod_bytes)
+    di = site / "pkg_a-1.0.0.dist-info"
+    di.mkdir()
+    (di / "METADATA").write_text("Name: pkg-a\nVersion: 1.0.0\n")
+    digest = base64.urlsafe_b64encode(hashlib.sha256(mod_bytes).digest()).rstrip(b"=").decode("ascii")
+    (di / "RECORD").write_text(f"pkg_a.py,sha256={digest},{len(mod_bytes)}\n")
+
+    xdg = tmp_path / "xdg-clone"
+    xdg.mkdir()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg))
+    monkeypatch.delenv("VCI_PYTEST_DIST_CACHE", raising=False)
+    monkeypatch.setattr(sys, "path", [str(site)])
+    monkeypatch.setattr(_collector, "_PREWARM_DIST", None)
+    monkeypatch.setattr(_collector, "_PREWARM_REAL_CACHE", {})
+    monkeypatch.setattr(_collector, "_PREWARM_SYS_PATH", ())
+    monkeypatch.setattr(_collector, "_PREWARM_DIST_DIRS", ())
+
+    _collector._prewarm_batch(root=str(root))
+    parent_idx = _collector._PREWARM_DIST
+    assert parent_idx is not None
+    hit, mod = parent_idx.lookup_and_modified(str(mod_file))
+    assert hit == ("pkg-a", "1.0.0") and mod is False
+    parent_idx._prewarm_verified = dict(parent_idx._verified_stats)
+    parent_idx._verified.clear()
+
+    # Unchanged sys.path -> clone succeeds and reuses prewarmed index.
+    child_ok = parent_idx.clone_for_child(str(root), {}, allow_prewarm_verified=True)
+    assert child_ok is not None
+    assert child_ok.lookup_and_modified(str(mod_file)) == (("pkg-a", "1.0.0"), False)
+
+    # Hot-patching mod_file in place -> child MUST detect modified=True fail-closed!
+    mod_file.write_bytes(b"X = 999\n")
+    child_hp = parent_idx.clone_for_child(str(root), {}, allow_prewarm_verified=True)
+    assert child_hp is not None
+    assert child_hp.lookup_and_modified(str(mod_file)) == (("pkg-a", "1.0.0"), True)
+
+    # Adding a new dist dir to sys.path -> clone_for_child MUST return None fail-closed!
+    (site2 / "pkg_b-0.1.dist-info").mkdir()
+    monkeypatch.setattr(sys, "path", [str(site), str(site2)])
+    assert parent_idx.clone_for_child(str(root), {}, allow_prewarm_verified=True) is None
+    _ = imp_ext
+
