@@ -389,4 +389,92 @@ export default defineConfig({
     assert.ok(has(recs, "read", path.join(frozenRoot, "fixtures/b.json")), dump(recs));
     assert.deepEqual(taints(recs), [], dump(recs));
   });
+
+  test("main-process config importing child_process still taints with deferred taint hooks", () => {
+    const cfgRoot = makeProject({
+      config: `import { defineConfig } from "vitest/config";
+import { execFileSync } from "node:child_process";
+execFileSync(process.execPath, ["-e", ""]);
+export default defineConfig({ test: { include: ["src/a.test.ts"] } });
+`,
+    });
+    const r = runVitest(cfgRoot);
+    assert.equal(r.status, 0, r.output);
+    const recs = recordsOf(r, "src/a.test.ts");
+    assert.ok(taints(recs).includes("child_process.execFileSync"), dump(recs));
+  });
+
+  test("extra user --require preload in execArgv still triggers eager taint patching", () => {
+    const preloadRoot = makeProject({
+      files: {
+        "user-preload.cjs": `const cp = require("node:child_process");
+globalThis.__runPreloadCp = () => cp.execFileSync(process.execPath, ["-e", ""]).toString();
+`,
+        "src/preload-cp.test.ts": `import { expect, test } from "vitest";
+test("uses child_process loaded by user --require preload", () => {
+  expect((globalThis as any).__runPreloadCp()).toBe("");
+});
+`,
+      },
+      config: `import { defineConfig } from "vitest/config";
+import path from "node:path";
+export default defineConfig({
+  test: {
+    include: ["src/preload-cp.test.ts"],
+    execArgv: ["--require", path.resolve("user-preload.cjs")],
+  },
+});
+`,
+    });
+    const r = runVitest(preloadRoot);
+    assert.equal(r.status, 0, r.output);
+    const recs = recordsOf(r, "src/preload-cp.test.ts");
+    assert.ok(taints(recs).includes("child_process.execFileSync"), dump(recs));
+  });
+
+  test("preload __vitest_worker__ hook covers multiple files in isolate:false without setup.js", () => {
+    const isoRoot = makeProject({
+      config: `import { defineConfig } from "vitest/config";
+export default defineConfig({
+  test: {
+    include: ["src/a.test.ts", "src/b.test.ts"],
+    isolate: false,
+    maxWorkers: 1,
+  },
+});
+`,
+    });
+    const r = runVitest(isoRoot);
+    assert.equal(r.status, 0, r.output);
+    for (const f of ["src/a.test.ts", "src/b.test.ts"]) {
+      const recs = recordsOf(r, f);
+      assert.ok(!taints(recs).includes("vci:worker-collector-missing"), `${f}: ${dump(recs)}`);
+      assert.ok(taints(recs).includes("isolate:false"), `${f}: ${dump(recs)}`);
+    }
+    assert.ok(has(recordsOf(r, "src/b.test.ts"), "read", path.join(isoRoot, "fixtures/b.json")));
+  });
+
+  test("reporter candidateKind short-circuit still traverses symlinked directory imports", () => {
+    const symRoot = makeProject({
+      files: {
+        "src/real-dir/index.ts": `export const v = 42;\n`,
+        "src/sym-import.test.ts": `import { expect, test } from "vitest";
+import { v } from "./link-dir";
+test("reads through symlinked directory", () => {
+  expect(v).toBe(42);
+});
+`,
+      },
+      config: `import { defineConfig } from "vitest/config";
+export default defineConfig({ test: { include: ["src/sym-import.test.ts"] } });
+`,
+    });
+    fs.symlinkSync(path.join(symRoot, "src/real-dir"), path.join(symRoot, "src/link-dir"));
+    const r = runVitest(symRoot);
+    assert.equal(r.status, 0, r.output);
+    const recs = recordsOf(r, "src/sym-import.test.ts");
+    assert.ok(has(recs, "read", path.join(symRoot, "src/link-dir")), dump(recs));
+    assert.ok(has(recs, "read", path.join(symRoot, "src/link-dir/index.ts")), dump(recs));
+    assert.deepEqual(taints(recs), [], dump(recs));
+  });
 });
