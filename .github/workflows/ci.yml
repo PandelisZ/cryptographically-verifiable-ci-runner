@@ -848,33 +848,58 @@ jobs:
   # never invoke git, so the job uses the runner image (not the stock-git
   # container of store-stock-git). Each test thread starts its own sqld
   # 0.24.32: one shared server has one write lock, and parallel writers on
-  # it time out. Most of tests/libsql.rs waits on mock-proxy timeouts/delays
-  # and runs at 6 threads beside the other binaries at 2 threads; the two
-  # tight-latency tests (<60 ms inter-transaction gap and <200 ms commit-time
-  # sizing) run alone afterward on an uncontended runner.
+  # it time out. Most of tests/libsql.rs waits on mock-proxy timeouts/delays:
+  # the four slowest / late-alphabetical timer tests start at t=0 in their
+  # own 4-thread process beside the remaining libsql tests (6 threads) and
+  # the other binaries + doctests (2 threads); the two tight-latency tests
+  # (<60 ms inter-transaction gap and <200 ms commit-time sizing) run alone
+  # afterward on an uncontended runner.
   store-stock-git-libsql:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       VCI_TEST_LIBSQL: require
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - name: Start installing sqld 0.24.32
         run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
       - uses: dtolnay/rust-toolchain@stable
-      # Omit cache-workspace-crates: actions/checkout refreshes source mtimes
-      # so Cargo always recompiles the workspace crates, while caching debug
-      # test binaries bloated the archive to ~398 MB.
+      # Keep third-party debug dependencies in Swatinem/rust-cache (immutable
+      # per Cargo.lock) and cache the 6 workspace crates + 4 test binaries in
+      # a lean single-generation overlay below with content-hashed mtime
+      # restoration so unchanged crates stay Fresh across commits.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        id: rust-cache
         with:
           key: store-libsql-v2
           cache-on-failure: true
+      - name: Prepare libsql workspace cache key
+        id: ws-key
+        run: scripts/ci-ws-cache.sh prepare-cache store-libsql-ws-v1 >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: ws-cache
+        with:
+          path: |
+            target/debug/build/vci-*
+            target/debug/deps/libvci_*
+            target/debug/deps/vci_*
+            target/debug/deps/libsql-*
+            target/debug/deps/conformance-*
+            target/debug/deps/format3-*
+            target/debug/.fingerprint/vci-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
       - name: libSQL store tests
         run: |
           set -euo pipefail
+          scripts/ci-ws-cache.sh restore-mtimes
           json=$(mktemp)
           trap 'rm -f "$json"' EXIT
           cargo test --locked --no-run --message-format=json -p vci-store-libsql >"$json"
+          scripts/ci-ws-cache.sh save-manifest
           scripts/ci-bg.sh wait libsql-sqld
           mapfile -t bins < <(
             grep '"reason":"compiler-artifact"' "$json" \
@@ -895,10 +920,18 @@ jobs:
             a_write_sends_its_transactions_without_a_pause
             a_write_sizes_its_transactions_from_their_commit_times
           )
+          slow_tests=(
+            a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds
+            a_write_out_of_time_is_sent_again_past_the_time_bound
+            writes_out_of_time_are_sent_again_within_a_bounded_time
+            removing_manifests_keeps_to_the_time_for_writes
+          )
           skip_args=()
-          for t in "${quiet_tests[@]}"; do
+          for t in "${quiet_tests[@]}" "${slow_tests[@]}"; do
             skip_args+=(--skip "$t")
           done
+          "$libsql_bin" --exact "${slow_tests[@]}" --test-threads=4 &
+          p_slow=$!
           "$libsql_bin" "${skip_args[@]}" --test-threads=6 &
           p_libsql=$!
           (
@@ -906,17 +939,35 @@ jobs:
             for b in "${other_bins[@]}"; do
               "$b" --test-threads=2 || rc=1
             done
+            cargo test --locked --doc -p vci-store-libsql || rc=1
             exit "$rc"
           ) &
           p_other=$!
           fail=0
+          wait "$p_slow" || fail=1
           wait "$p_libsql" || fail=1
           wait "$p_other" || fail=1
           for t in "${quiet_tests[@]}"; do
             "$libsql_bin" --exact "$t" --test-threads=1 || fail=1
           done
-          cargo test --locked --doc -p vci-store-libsql || fail=1
           exit "$fail"
+      # Only save the workspace overlay when rust-cache was a hit so workspace
+      # fingerprints match the cached third-party dependency mtimes rather than
+      # an ephemeral cold build.
+      - uses: actions/cache/save@v4
+        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/build/vci-*
+            target/debug/deps/libvci_*
+            target/debug/deps/vci_*
+            target/debug/deps/libsql-*
+            target/debug/deps/conformance-*
+            target/debug/deps/format3-*
+            target/debug/.fingerprint/vci-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
 
   # The store crates' rustdoc: vci-store is the contract a backend implements
   # (its rustdoc is authoritative), and every public item is documented.
@@ -1255,11 +1306,20 @@ jobs:
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
+          fail=0
+          # Run one short Go-backed test alone first so the vci-overlaid Go
+          # stdlib (internal/testlog + os/time hooks) is compiled once into
+          # GOCACHE instead of colliding with the timeout test or 6 parallel
+          # test threads; the 10-11 s timeout test then stays hidden behind
+          # the remaining 21 tests.
+          "$bin" --exact nothing_configured_is_git_meta_and_pushes || fail=1
           "$bin" --exact a_postgres_server_that_never_answers_fails_open_in_time &
           p_timeout=$!
-          "$bin" --skip libsql --skip a_postgres_server_that_never_answers_fails_open_in_time --test-threads=6 &
+          "$bin" --skip libsql \
+            --skip a_postgres_server_that_never_answers_fails_open_in_time \
+            --skip nothing_configured_is_git_meta_and_pushes \
+            --test-threads=6 &
           p_rest=$!
-          fail=0
           wait "$p_timeout" || fail=1
           wait "$p_rest" || fail=1
           exit "$fail"
@@ -1347,11 +1407,19 @@ jobs:
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
+          fail=0
+          # Run one short libSQL test alone first so the vci-overlaid Go stdlib
+          # is compiled once into GOCACHE instead of colliding with the timeout
+          # test or 5 parallel test threads; the ~13 s timeout test then stays
+          # hidden behind the remaining 17 tests.
+          "$bin" --exact libsql_has_nothing_to_fetch_or_push || fail=1
           "$bin" --exact a_libsql_server_that_never_answers_fails_open_in_time &
           p_timeout=$!
-          "$bin" libsql --skip a_libsql_server_that_never_answers_fails_open_in_time --test-threads=5 &
+          "$bin" libsql \
+            --skip a_libsql_server_that_never_answers_fails_open_in_time \
+            --skip libsql_has_nothing_to_fetch_or_push \
+            --test-threads=5 &
           p_rest=$!
-          fail=0
           wait "$p_timeout" || fail=1
           wait "$p_rest" || fail=1
           exit "$fail"
