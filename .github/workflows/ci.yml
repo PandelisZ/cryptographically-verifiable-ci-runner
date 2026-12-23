@@ -308,6 +308,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container: ubuntu:24.04
+    env:
+      # Omit DWARF debuginfo so 11 integration test binaries shrink from
+      # ~2.3 GB to ~420 MB (~95 MB zstd), making single-generation workspace
+      # caching fast while keeping panic locations and overflow checks intact.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       # HOME in this container is /github/home. Leave CARGO_HOME and
       # RUSTUP_HOME unset: rust-cache hashes those variables, and setting
@@ -324,7 +329,7 @@ jobs:
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             -o Dpkg::Options::="--force-unsafe-io" \
-            git ca-certificates curl gcc libc6-dev zstd
+            git ca-certificates curl gcc libc6-dev python3 zstd
           git --version
           zstd --version
       - uses: actions/cache/restore@v4
@@ -357,13 +362,43 @@ jobs:
             /github/home/.cargo/git
           key: store-stock-git-rustup-${{ runner.os }}-stable-v1
       - uses: actions/checkout@v4
-      # Omit cache-workspace-crates: actions/checkout refreshes source mtimes so
-      # Cargo always recompiles vci-core/vci-store/vci-git (~16 s), while caching
-      # 17 debug test binaries bloated the archive to ~976 MB (~26 s restore).
+      # Keep third-party dependencies in Swatinem/rust-cache (immutable per
+      # Cargo.lock) and cache vci-core/vci-store/vci-git + test binaries in a
+      # single-generation workspace overlay below with content-hashed mtime
+      # restoration so unchanged crates stay Fresh across commits.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
-          key: vci-git-v2
+          key: vci-git-v3
           cache-on-failure: true
+      - name: Prepare vci-git workspace cache key
+        id: ws-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v1 --vci-git >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: ws-cache
+        with:
+          path: |
+            target/debug/build/vci-core
+            target/debug/build/vci-store
+            target/debug/build/vci-git
+            target/debug/deps/libvci_core*
+            target/debug/deps/libvci_store*
+            target/debug/deps/libvci_git*
+            target/debug/deps/vci_git-*
+            target/debug/deps/store-*
+            target/debug/deps/store_*
+            target/debug/deps/repo-*
+            target/debug/deps/measure_run_state-*
+            target/debug/.fingerprint/vci-core-*
+            target/debug/.fingerprint/vci-store-*
+            target/debug/.fingerprint/vci-git-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
       - name: Git store tests
         shell: bash
         run: |
@@ -371,6 +406,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
+          scripts/ci-ws-cache.sh restore-mtimes --vci-git
           # Run every vci-git unit test, doctest, and integration test except
           # conformance (store-stock-git-conformance), the rewrite suite
           # (store-stock-git-rewrite), and store_lazy / store_drop_cost
@@ -387,6 +423,28 @@ jobs:
           done
           scripts/ci-cargo-test.sh --locked -p vci-git "${test_args[@]}"
           cargo test --locked --doc -p vci-git
+          scripts/ci-ws-cache.sh save-manifest --vci-git
+      - uses: actions/cache/save@v4
+        if: success() && steps.ws-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/build/vci-core
+            target/debug/build/vci-store
+            target/debug/build/vci-git
+            target/debug/deps/libvci_core*
+            target/debug/deps/libvci_store*
+            target/debug/deps/libvci_git*
+            target/debug/deps/vci_git-*
+            target/debug/deps/store-*
+            target/debug/deps/store_*
+            target/debug/deps/repo-*
+            target/debug/deps/measure_run_state-*
+            target/debug/.fingerprint/vci-core-*
+            target/debug/.fingerprint/vci-store-*
+            target/debug/.fingerprint/vci-git-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
 
   # The vci-git conformance suite (44 tests) on stock Ubuntu 24.04 git 2.43,
   # split out of store-stock-git so it runs uncontended across all 4 vCPUs
@@ -395,6 +453,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container: ubuntu:24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Stock git and packages
         run: |
@@ -435,7 +495,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
-          shared-key: vci-git-v2-store-stock-git
+          shared-key: vci-git-v3-store-stock-git
           cache-on-failure: true
       - name: Git store conformance tests
         shell: bash
@@ -456,13 +516,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container: ubuntu:24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Stock git and packages
         run: |
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             -o Dpkg::Options::="--force-unsafe-io" \
-            git ca-certificates curl gcc libc6-dev zstd
+            git ca-certificates curl gcc libc6-dev python3 zstd
           git --version
           zstd --version
       - uses: actions/cache/restore@v4
@@ -496,8 +558,37 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
-          key: vci-git-rewrite-v1
+          shared-key: vci-git-v3-store-stock-git
           cache-on-failure: true
+      - name: Prepare vci-git workspace cache key
+        id: ws-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v1 --vci-git >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: ws-cache
+        with:
+          path: |
+            target/debug/build/vci-core
+            target/debug/build/vci-store
+            target/debug/build/vci-git
+            target/debug/deps/libvci_core*
+            target/debug/deps/libvci_store*
+            target/debug/deps/libvci_git*
+            target/debug/deps/vci_git-*
+            target/debug/deps/store-*
+            target/debug/deps/store_*
+            target/debug/deps/repo-*
+            target/debug/deps/measure_run_state-*
+            target/debug/.fingerprint/vci-core-*
+            target/debug/.fingerprint/vci-store-*
+            target/debug/.fingerprint/vci-git-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
       - name: Rewrite git store tests
         shell: bash
         run: |
@@ -505,6 +596,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
+          scripts/ci-ws-cache.sh restore-mtimes --vci-git
           json=$(mktemp)
           trap 'rm -f "$json"' EXIT
           cargo test --locked --no-run --message-format=json -p vci-git \
@@ -568,6 +660,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container: ubuntu:24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Stock git and packages
         run: |
@@ -608,7 +702,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
-          shared-key: vci-git-v2-store-stock-git
+          shared-key: vci-git-v3-store-stock-git
           cache-on-failure: true
       - name: Lazy git store tests
         shell: bash
@@ -1026,6 +1120,7 @@ jobs:
       VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres
       VCI_TEST_POSTGRES: require
       VCI_TEST_LIBSQL: require
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - name: Start PostgreSQL and install sqld 0.24.32
@@ -1037,11 +1132,11 @@ jobs:
       # unchanged crates stay Fresh across commits and actions/checkout.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
-          key: store-cli-v2
+          key: store-cli-v3
           cache-on-failure: true
       - name: Prepare store-cli workspace cache key
         id: ws-key
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v1 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v2 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -1082,7 +1177,26 @@ jobs:
         # Run the non-libsql half of store_backends; store-cli-libsql runs
         # the complementary libsql filter and store-cli-credential runs
         # store_select in parallel so every test lands in exactly one job.
-        run: cargo test --locked -p vci-cli --test store_backends -- --skip libsql
+        # Run the 11 s TCP-timeout sleep test in its own process from t=0 so
+        # it does not hold a worker thread beside the 22 other tests.
+        run: |
+          set -euo pipefail
+          json=$(mktemp)
+          trap 'rm -f "$json"' EXIT
+          cargo test --locked --no-run --message-format=json -p vci-cli --test store_backends >"$json"
+          bin=$(grep '"reason":"compiler-artifact"' "$json" \
+            | grep '"overflow_checks":true,"test":true' \
+            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
+          test -x "$bin"
+          export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
+          "$bin" --exact a_postgres_server_that_never_answers_fails_open_in_time &
+          p_timeout=$!
+          "$bin" --skip libsql --skip a_postgres_server_that_never_answers_fails_open_in_time --test-threads=6 &
+          p_rest=$!
+          fail=0
+          wait "$p_timeout" || fail=1
+          wait "$p_rest" || fail=1
+          exit "$fail"
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -1108,21 +1222,22 @@ jobs:
     timeout-minutes: 15
     env:
       VCI_TEST_LIBSQL: require
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - name: Start installing sqld 0.24.32
         run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
       - uses: dtolnay/rust-toolchain@stable
       # Share store-cli's third-party dependency cache so its dependency
-      # fingerprints match the store-cli-ws-v1 workspace overlay saved by
+      # fingerprints match the store-cli-ws-v2 workspace overlay saved by
       # store-cli (both run the identical store_backends compile).
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
-          shared-key: store-cli-v2-store-cli
+          shared-key: store-cli-v3-store-cli
           cache-on-failure: true
       - name: Prepare store-cli workspace cache key
         id: ws-key
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v1 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v2 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -1156,7 +1271,24 @@ jobs:
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
       - name: libSQL store end to end
-        run: cargo test --locked -p vci-cli --test store_backends -- libsql
+        run: |
+          set -euo pipefail
+          json=$(mktemp)
+          trap 'rm -f "$json"' EXIT
+          cargo test --locked --no-run --message-format=json -p vci-cli --test store_backends >"$json"
+          bin=$(grep '"reason":"compiler-artifact"' "$json" \
+            | grep '"overflow_checks":true,"test":true' \
+            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
+          test -x "$bin"
+          export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
+          "$bin" --exact a_libsql_server_that_never_answers_fails_open_in_time &
+          p_timeout=$!
+          "$bin" libsql --skip a_libsql_server_that_never_answers_fails_open_in_time --test-threads=5 &
+          p_rest=$!
+          fail=0
+          wait "$p_timeout" || fail=1
+          wait "$p_rest" || fail=1
+          exit "$fail"
 
   # The credential and store-selection halves of the command-line store tests,
   # on their own job beside store-cli. These tests start a sqld that checks
@@ -1168,6 +1300,7 @@ jobs:
     timeout-minutes: 15
     env:
       VCI_TEST_LIBSQL: require
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - name: Start installing sqld 0.24.32
@@ -1178,11 +1311,11 @@ jobs:
       # crypto overlay below so unchanged crates stay Fresh across commits.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
-          shared-key: store-cli-v2-store-cli
+          shared-key: store-cli-v3-store-cli
           cache-on-failure: true
       - name: Prepare credential workspace cache key
         id: ws-key
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v1 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v2 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:

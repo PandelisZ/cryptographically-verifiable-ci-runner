@@ -55,7 +55,7 @@ pid_libsql=$!
 pid_cred=$!
 "$cred_bin" a_token_command_that_hangs_is_stopped_and_fails_open --exact &
 pid_hang=$!
-"$select_bin" --test-threads=2 &
+"$select_bin" --test-threads=4 &
 pid_select=$!
 wait "$pid_libsql" || fail=1
 wait "$pid_cred" || fail=1

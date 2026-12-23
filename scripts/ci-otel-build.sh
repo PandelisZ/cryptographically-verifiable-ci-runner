@@ -73,7 +73,7 @@ src_inputs = git_files([
 src_hash = hash_files(src_inputs)
 
 runner_os = os.environ.get("RUNNER_OS", "Linux")
-restore_key = f"otel-ws-v2-{runner_os}-{rustc_hash}-{lock_hash}-"
+restore_key = f"otel-ws-v3-{runner_os}-{rustc_hash}-{lock_hash}-"
 key = f"{restore_key}{src_hash}"
 print(f"key={key}")
 print(f"restore_key={restore_key}")
@@ -291,7 +291,15 @@ start() {
   : >"$dir/build.log"
   rm -f "$dir/build.status" "$dir/pull.status"
   # nohup: GitHub Actions ends the step's process group when the step exits.
-  nohup bash -c 'set +e; cargo build --locked --release -p vci-cli --features otel; echo $? >"$1"' \
+  # Keep third-party dependencies and core hashing/store crates at release
+  # opt-level=3 (preserving Swatinem/rust-cache reuse and near-release
+  # vci.plan OTel span timings) while lowering LLVM optimization on the three
+  # large, frequently edited workspace crates so 2-crate incremental builds
+  # finish while demo toolchains install.
+  nohup bash -c 'set +e; cargo build --locked --release -p vci-cli --features otel \
+    --config '\''profile.release.package.vci-cli.opt-level=0'\'' \
+    --config '\''profile.release.package.vci-adapter.opt-level=0'\'' \
+    --config '\''profile.release.package.vci-git.opt-level=1'\''; echo $? >"$1"' \
     _ "$dir/build.status" >"$dir/build.log" 2>&1 &
   echo $! >"$dir/build.pid"
   nohup bash -c 'set +e; docker pull otel/opentelemetry-collector-contrib:0.116.1; echo $? >"$1"' \
