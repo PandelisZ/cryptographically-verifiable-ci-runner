@@ -47,6 +47,8 @@ use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -54,7 +56,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::pytest::{
-    NativeBinaryIdentity, env_var_pub, hash_env_matching, hash_optional_file, hash_required_file,
+    NativeBinaryIdentity, env_var_pub, hash_env_matching, hash_optional_file,
     native_binary_identity_at, probe_cache_dirs, probe_cache_disabled, read_checked_cache,
     resolve_native_executable, write_checked_cache,
 };
@@ -193,6 +195,7 @@ const GO_ENV_VARS: &[&str] = &[
     "GOHOSTARCH",
     "GOROOT",
     "GOMOD",
+    "GOMODCACHE",
     "GOWORK",
     "GOFLAGS",
     "CGO_ENABLED",
@@ -249,6 +252,8 @@ pub struct GoAdapter {
     project_dir: Utf8PathBuf,
     go: OsString,
     probe: OnceLock<Result<GoEnv, String>>,
+    #[cfg(test)]
+    spawns: AtomicUsize,
 }
 
 fn utf8_tmp(t: &tempfile::TempDir) -> Result<Utf8PathBuf, AdapterError> {
@@ -326,6 +331,8 @@ impl GoAdapter {
             project_dir,
             go,
             probe: OnceLock::new(),
+            #[cfg(test)]
+            spawns: AtomicUsize::new(0),
         }
     }
 
@@ -361,6 +368,8 @@ impl GoAdapter {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
+        #[cfg(test)]
+        self.spawns.fetch_add(1, Ordering::Relaxed);
         let out = cmd.output().map_err(|e| self.not_installed(e))?;
         if !out.status.success() {
             return Err(AdapterError::Command {
@@ -383,7 +392,7 @@ impl GoAdapter {
     }
 
     fn run_probe(&self, env: &ChildEnv) -> Result<GoEnv, AdapterError> {
-        let cache_key = self.go_cache_key("vci-go-probe-v1", env);
+        let cache_key = self.go_cache_key(GO_PROBE_CACHE_TAG, env);
         if let Some(key) = &cache_key
             && let Some(cached) = self.read_probe_cache(key, env)
         {
@@ -916,12 +925,21 @@ fn parse_modules_with_local_mods(
 }
 
 const GO_PROBE_CACHE_ENV: &str = "VCI_GO_PROBE_CACHE";
-const GO_PROBE_CACHE_BUCKET: &str = "go-probe-v1";
-const GO_MODULES_CACHE_BUCKET: &str = "go-modules-v1";
-const GO_LIST_CACHE_BUCKET: &str = "go-list-v1";
+const GO_PROBE_CACHE_TAG: &str = "vci-go-probe-v2";
+const GO_MODULES_CACHE_TAG: &str = "vci-go-modules-v2";
+const GO_LIST_CACHE_TAG: &str = "vci-go-list-v2";
+const GO_PROBE_CACHE_BUCKET: &str = "go-probe-v2";
+const GO_MODULES_CACHE_BUCKET: &str = "go-modules-v2";
+const GO_LIST_CACHE_BUCKET: &str = "go-list-v2";
 const GO_LIST_MAX_DIRS: usize = 4096;
 const GO_LIST_MAX_GO_FILES: usize = 2000;
 const GO_LIST_MAX_GO_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GoCacheKey {
+    key: String,
+    portable: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GoRootCheck {
@@ -932,6 +950,7 @@ struct GoRootCheck {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct GoProbeCacheEntry {
+    fixed_root: Option<String>,
     runner: String,
     go_env: Vec<String>,
     go_arch_level: String,
@@ -940,16 +959,24 @@ struct GoProbeCacheEntry {
     goroot: GoRootCheck,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum LocalModCheck {
+    Rel { rel_path: String, sha256: String },
+    Abs { path: String, sha256: String },
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct GoModulesCacheEntry {
+    fixed_root: Option<String>,
     modules: InstalledExternals,
-    local_mods: Vec<(String, String)>,
+    local_mods: Vec<LocalModCheck>,
     goroot: GoRootCheck,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct GoListCacheEntry {
-    files: Vec<String>,
+    fixed_root: Option<String>,
+    rel_files: Vec<String>,
     tree_digest: String,
     goroot: GoRootCheck,
 }
@@ -1006,7 +1033,6 @@ fn go_probe_env_relevant(k: &str) -> bool {
             "PATH"
                 | "HOME"
                 | "XDG_CONFIG_HOME"
-                | "XDG_CACHE_HOME"
                 | "APPDATA"
                 | "USERPROFILE"
                 | "CC"
@@ -1063,15 +1089,439 @@ fn hash_str(h: &mut Sha256, tag: &str, val: &str) {
     h.update(b"\0");
 }
 
-/// Cryptographic digest of the Go module directory tree for `go-list-v1`:
+fn hash_opt_bytes(h: &mut Sha256, tag: &str, bytes: Option<&[u8]>) {
+    h.update(tag.as_bytes());
+    h.update(b"\0");
+    match bytes {
+        Some(b) => {
+            h.update(b"F");
+            h.update((b.len() as u64).to_le_bytes());
+            h.update(Sha256::digest(b));
+            h.update(b"\0");
+        }
+        None => h.update(b"A\0"),
+    }
+}
+
+/// The directory holding `.git` above (or at) `dir`; `dir` itself if none.
+fn repo_root_of(dir: &Utf8Path) -> Utf8PathBuf {
+    dir.ancestors()
+        .find(|d| d.join(".git").exists())
+        .unwrap_or(dir)
+        .to_owned()
+}
+
+fn is_inside_clone(
+    path: &Path,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+) -> bool {
+    let roots = [
+        project_dir.as_std_path(),
+        raw_project_dir.as_std_path(),
+        repo_root.as_std_path(),
+    ];
+    if roots.iter().any(|r| path.starts_with(r)) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path)
+        && roots.iter().any(|r| canon.starts_with(r))
+    {
+        return true;
+    }
+    false
+}
+
+fn contains_clone_path(
+    s: &str,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+) -> bool {
+    [
+        project_dir.as_str(),
+        raw_project_dir.as_str(),
+        repo_root.as_str(),
+    ]
+    .into_iter()
+    .filter(|r| !r.is_empty() && *r != "/")
+    .any(|r| s.contains(r))
+}
+
+fn is_clean_rel_path(rel: &Utf8Path) -> bool {
+    let mut has_component = false;
+    for c in rel.components() {
+        match c {
+            camino::Utf8Component::Normal(_) => has_component = true,
+            _ => return false,
+        }
+    }
+    has_component
+}
+
+/// XDG-first cache directories for portable Go adapter caches:
+/// 1. Explicit `$XDG_CACHE_HOME/vci/<bucket>` (when set and outside working tree),
+///    OR `$HOME/.cache/vci/<bucket>` (`$LOCALAPPDATA/vci/<bucket>` on Windows)
+///    when `XDG_CACHE_HOME` is unset or inside the working tree.
+/// 2. `<git-common-dir>/vci/<bucket>` fallback.
+fn go_xdg_cache_dirs(
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    env: &ChildEnv,
+    bucket: &str,
+) -> Vec<Utf8PathBuf> {
+    let mut dirs = probe_cache_dirs(project_dir, raw_project_dir, env, bucket);
+    let explicit_xdg_dir = env_var_pub(env, "XDG_CACHE_HOME").and_then(|v| {
+        let p = PathBuf::from(v);
+        if p.is_absolute() {
+            Utf8PathBuf::from_path_buf(p)
+                .ok()
+                .map(|u| u.join("vci").join(bucket))
+        } else {
+            None
+        }
+    });
+    let default_user_dir = {
+        #[cfg(windows)]
+        let base = env_var_pub(env, "LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(not(windows))]
+        let base = env_var_pub(env, "HOME").map(|h| PathBuf::from(h).join(".cache"));
+        base.filter(|p| p.is_absolute())
+            .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
+            .map(|u| u.join("vci").join(bucket))
+    };
+
+    if let Some(xdg) = explicit_xdg_dir
+        && dirs.first() == Some(&xdg)
+    {
+        if let Some(def) = default_user_dir
+            && def != xdg
+        {
+            dirs.retain(|d| d != &def);
+        }
+        return dirs;
+    }
+
+    if let Some(def) = default_user_dir
+        && let Some(pos) = dirs.iter().position(|d| d == &def)
+        && pos > 0
+    {
+        let user_cache = dirs.remove(pos);
+        dirs.insert(0, user_cache);
+    }
+    dirs
+}
+
+fn goflags_sets_modfile(goflags: &str) -> bool {
+    goflags.split_whitespace().any(|f| {
+        let f = f
+            .strip_prefix("--")
+            .or_else(|| f.strip_prefix('-'))
+            .unwrap_or(f);
+        f == "modfile" || f.starts_with("modfile=")
+    })
+}
+
+fn env_has_clone_path(
+    env: &ChildEnv,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+) -> bool {
+    match env {
+        Some(vars) => vars.iter().any(|(k, v)| {
+            let ks = k.to_string_lossy();
+            go_probe_env_relevant(&ks)
+                && contains_clone_path(
+                    &v.to_string_lossy(),
+                    project_dir,
+                    raw_project_dir,
+                    repo_root,
+                )
+        }),
+        None => std::env::vars_os().any(|(k, v)| {
+            let ks = k.to_string_lossy();
+            go_probe_env_relevant(&ks)
+                && contains_clone_path(
+                    &v.to_string_lossy(),
+                    project_dir,
+                    raw_project_dir,
+                    repo_root,
+                )
+        }),
+    }
+}
+
+fn read_optional_non_symlink(path: &Path, portable: &mut bool) -> Option<Option<Vec<u8>>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                *portable = false;
+            }
+            let bytes = std::fs::read(path).ok()?;
+            Some(Some(bytes))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+fn lex_gomod_line(line: &str) -> Result<Vec<String>, ()> {
+    let mut tokens = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if bytes[i] == b'(' || bytes[i] == b')' {
+            tokens.push((bytes[i] as char).to_string());
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    if i + 1 >= bytes.len() {
+                        return Err(());
+                    }
+                    match bytes[i + 1] {
+                        b'"' => s.push('"'),
+                        b'\\' => s.push('\\'),
+                        _ => return Err(()),
+                    }
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    let ch = line[i..].chars().next().ok_or(())?;
+                    s.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return Err(());
+            }
+            tokens.push(s);
+            continue;
+        }
+        if bytes[i] == b'`' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'`' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(());
+            }
+            tokens.push(line[start..i].to_owned());
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'(' | b')' | b'"' | b'`')
+            && !(bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/')
+        {
+            i += 1;
+        }
+        tokens.push(line[start..i].to_owned());
+    }
+    Ok(tokens)
+}
+
+fn parse_replace_spec(spec: &[String]) -> Result<Option<String>, ()> {
+    let mut arrow_idx = None;
+    for (i, tok) in spec.iter().enumerate() {
+        if tok == "=>" {
+            if arrow_idx.is_some() {
+                return Err(());
+            }
+            arrow_idx = Some(i);
+        } else if tok.contains("=>") {
+            return Err(());
+        }
+    }
+    let arrow = arrow_idx.ok_or(())?;
+    if arrow != 1 && arrow != 2 {
+        return Err(());
+    }
+    let rhs = &spec[arrow + 1..];
+    match rhs.len() {
+        1 => Ok(Some(rhs[0].clone())),
+        2 => {
+            if rhs[0].starts_with("./")
+                || rhs[0].starts_with("../")
+                || rhs[0].starts_with('/')
+                || rhs[0].starts_with('\\')
+            {
+                return Err(());
+            }
+            Ok(None)
+        }
+        _ => Err(()),
+    }
+}
+
+/// Extract all local directory replacement targets from a `go.mod` file.
+/// Remote module version replacements (`old [v1] => new v2`) are ignored.
+/// Returns `Err(())` on any ambiguous or malformed syntax so callers fail closed.
+fn parse_gomod_local_replaces(content: &str) -> Result<Vec<String>, ()> {
+    let mut local_targets = Vec::new();
+    let mut in_replace_block = false;
+    let mut in_other_block = false;
+
+    for line in content.lines() {
+        let tokens = lex_gomod_line(line)?;
+        if tokens.is_empty() {
+            continue;
+        }
+        if in_other_block {
+            if tokens.first().map(String::as_str) == Some(")") {
+                in_other_block = false;
+            }
+            continue;
+        }
+        if in_replace_block {
+            if tokens.first().map(String::as_str) == Some(")") {
+                in_replace_block = false;
+                continue;
+            }
+            let (spec, closes) = if tokens.last().map(String::as_str) == Some(")") {
+                (&tokens[..tokens.len() - 1], true)
+            } else {
+                (&tokens[..], false)
+            };
+            if !spec.is_empty()
+                && let Some(target) = parse_replace_spec(spec)?
+            {
+                local_targets.push(target);
+            }
+            if closes {
+                in_replace_block = false;
+            }
+            continue;
+        }
+
+        if tokens[0] == "replace" {
+            if tokens.get(1).map(String::as_str) == Some("(") {
+                if tokens.last().map(String::as_str) == Some(")") && tokens.len() >= 3 {
+                    let inner = &tokens[2..tokens.len() - 1];
+                    if !inner.is_empty()
+                        && let Some(target) = parse_replace_spec(inner)?
+                    {
+                        local_targets.push(target);
+                    }
+                } else if tokens.len() == 2 {
+                    in_replace_block = true;
+                } else {
+                    return Err(());
+                }
+            } else if let Some(target) = parse_replace_spec(&tokens[1..])? {
+                local_targets.push(target);
+            }
+        } else if tokens.last().map(String::as_str) == Some("(") {
+            in_other_block = true;
+        }
+    }
+
+    if in_replace_block || in_other_block {
+        return Err(());
+    }
+    Ok(local_targets)
+}
+
+/// Resolve a `go.mod` local replace target strictly inside `project_dir` without
+/// traversing symlinks or escaping above `project_dir`. Returns `(rel, abs)` on success.
+fn resolve_inside_project_rel(
+    project_dir: &Utf8Path,
+    target: &str,
+) -> Option<(Utf8PathBuf, Utf8PathBuf)> {
+    if target.is_empty() || target.contains('\\') {
+        return None;
+    }
+    let tp = Utf8Path::new(target);
+    if tp.is_absolute() {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for c in tp.components() {
+        match c {
+            camino::Utf8Component::CurDir => {}
+            camino::Utf8Component::Normal(s) => parts.push(s),
+            camino::Utf8Component::ParentDir => {
+                parts.pop()?;
+            }
+            _ => return None,
+        }
+    }
+    let mut rel = Utf8PathBuf::new();
+    let mut cur = project_dir.to_owned();
+    for p in parts {
+        rel.push(p);
+        cur.push(p);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    let canon = cur.canonicalize_utf8().ok()?;
+    if canon != cur || !canon.starts_with(project_dir) {
+        return None;
+    }
+    Some((rel, cur))
+}
+
+fn is_go_tree_hashed_file(name: &str) -> bool {
+    if name == "go.mod" || name == "go.sum" {
+        return true;
+    }
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "go" | "c"
+            | "cc"
+            | "cxx"
+            | "cpp"
+            | "h"
+            | "hh"
+            | "hpp"
+            | "hxx"
+            | "m"
+            | "s"
+            | "S"
+            | "f"
+            | "F"
+            | "for"
+            | "f90"
+    )
+}
+
+/// Cryptographic digest of the Go module directory tree for `go-list-v2`:
 /// hashes every directory's sorted `(name, file_type)` entries (catching any
 /// added/removed/renamed file, embed asset, subdir, or nested `go.mod`) and
-/// the full SHA-256 of every `.go` file (catching build tags, `//go:embed`
-/// directives, package names, and syntax errors). Returns `None` on symlinks
+/// the full SHA-256 of every `.go` / `go.mod` / `go.sum` / build-constrained
+/// C/asm source file (catching build tags, `//go:embed` directives, package
+/// names, nested module edits, and syntax errors). Returns `None` on symlinks
 /// or oversized trees to fall back to live `go list`.
 fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
     let mut h = Sha256::new();
-    h.update(b"vci-go-tree-v1\0");
+    h.update(b"vci-go-tree-v2\0");
     let mut stack: Vec<PathBuf> = vec![root.as_std_path().to_path_buf()];
     let mut dirs_seen = 0usize;
     let mut go_files = 0usize;
@@ -1086,7 +1536,7 @@ fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
             .strip_prefix(root.as_std_path())
             .ok()?
             .to_str()?
-            .to_owned();
+            .replace('\\', "/");
         hash_str(&mut h, "dir", &rel);
 
         let mut entries: Vec<(String, PathBuf, u8)> = Vec::new();
@@ -1118,7 +1568,7 @@ fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
             h.update([kind, 0]);
             if kind == b'd' {
                 subdirs.push(path);
-            } else if kind == b'f' && name.ends_with(".go") {
+            } else if kind == b'f' && is_go_tree_hashed_file(&name) {
                 go_files += 1;
                 if go_files > GO_LIST_MAX_GO_FILES {
                     return None;
@@ -1128,7 +1578,7 @@ fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
                 if go_bytes > GO_LIST_MAX_GO_BYTES {
                     return None;
                 }
-                h.update(b"go:");
+                h.update(b"src:");
                 h.update((bytes.len() as u64).to_le_bytes());
                 h.update(Sha256::digest(&bytes));
                 h.update(b"\0");
@@ -1143,45 +1593,139 @@ fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
 }
 
 impl GoAdapter {
-    fn go_cache_key(&self, tag: &str, env: &ChildEnv) -> Option<String> {
+    fn cache_dirs_for(&self, env: &ChildEnv, bucket: &str, portable: bool) -> Vec<Utf8PathBuf> {
+        if portable {
+            go_xdg_cache_dirs(&self.project_dir, &self.raw_project_dir, env, bucket)
+        } else {
+            probe_cache_dirs(&self.project_dir, &self.raw_project_dir, env, bucket)
+        }
+    }
+
+    fn go_cache_key(&self, tag: &str, env: &ChildEnv) -> Option<GoCacheKey> {
         if probe_cache_disabled(env, GO_PROBE_CACHE_ENV) {
             return None;
         }
+        if let Some(gf) = env_var_pub(env, "GOFLAGS") {
+            let s = gf.to_string_lossy();
+            if goflags_sets_modfile(&s) {
+                return None;
+            }
+        }
         let go_id = resolve_native_executable(&self.go, env)?;
+        let repo_root = repo_root_of(&self.project_dir);
+
+        let go_mod_path = self.project_dir.join("go.mod");
+        let go_mod_meta = std::fs::symlink_metadata(&go_mod_path).ok()?;
+        if !go_mod_meta.is_file() || go_mod_meta.file_type().is_symlink() {
+            return None;
+        }
+        let go_mod_bytes = std::fs::read(&go_mod_path).ok()?;
+
+        let mut portable = self.project_dir.is_absolute()
+            && self.project_dir.canonicalize_utf8().ok().as_deref()
+                == Some(self.project_dir.as_path())
+            && !is_inside_clone(
+                Path::new(&go_id.canonical_path),
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+            )
+            && !env_has_clone_path(env, &self.project_dir, &self.raw_project_dir, &repo_root);
+
+        if let Some(gf) = env_var_pub(env, "GOFLAGS")
+            && unsupported_goflag(&gf.to_string_lossy()).is_some()
+        {
+            portable = false;
+        }
+        if let Some(goenv) = env_var_pub(env, "GOENV") {
+            let s = goenv.to_string_lossy();
+            if !s.is_empty() && s != "off" && !Path::new(&goenv).is_absolute() {
+                portable = false;
+            }
+        }
 
         let mut h = Sha256::new();
         hash_str(&mut h, "tag", tag);
         hash_str(&mut h, "os", std::env::consts::OS);
         hash_str(&mut h, "arch", std::env::consts::ARCH);
-        hash_str(&mut h, "project", self.project_dir.as_str());
         h.update(serde_json::to_vec(&go_id).ok()?);
         h.update(b"\0");
 
-        hash_required_file(
-            &mut h,
-            "go.mod",
-            self.project_dir.join("go.mod").as_std_path(),
-        )
-        .ok()?;
-        hash_optional_file(
-            &mut h,
-            "go.sum",
+        hash_opt_bytes(&mut h, "go.mod", Some(&go_mod_bytes));
+        let go_sum_bytes = read_optional_non_symlink(
             self.project_dir.join("go.sum").as_std_path(),
-        )
-        .ok()?;
+            &mut portable,
+        )?;
+        hash_opt_bytes(&mut h, "go.sum", go_sum_bytes.as_deref());
 
-        for ancestor in self.project_dir.ancestors() {
-            hash_optional_file(&mut h, "go.work", ancestor.join("go.work").as_std_path()).ok()?;
-            hash_optional_file(
-                &mut h,
-                "go.work.sum",
-                ancestor.join("go.work.sum").as_std_path(),
-            )
-            .ok()?;
+        h.update(b"gomod-replaces:\0");
+        match std::str::from_utf8(&go_mod_bytes)
+            .ok()
+            .and_then(|s| parse_gomod_local_replaces(s).ok())
+        {
+            Some(targets) => {
+                for target in targets {
+                    if let Some((rel, abs)) = resolve_inside_project_rel(&self.project_dir, &target)
+                    {
+                        hash_str(&mut h, "replace-rel", rel.as_str());
+                        let rmod = read_optional_non_symlink(
+                            abs.join("go.mod").as_std_path(),
+                            &mut portable,
+                        )?;
+                        hash_opt_bytes(&mut h, "replace-go.mod", rmod.as_deref());
+                        let rsum = read_optional_non_symlink(
+                            abs.join("go.sum").as_std_path(),
+                            &mut portable,
+                        )?;
+                        hash_opt_bytes(&mut h, "replace-go.sum", rsum.as_deref());
+                    } else {
+                        portable = false;
+                        hash_str(&mut h, "replace-ext", &target);
+                        let abs = if Path::new(&target).is_absolute() {
+                            PathBuf::from(&target)
+                        } else {
+                            self.project_dir.as_std_path().join(&target)
+                        };
+                        hash_optional_file(&mut h, "replace-ext-go.mod", &abs.join("go.mod"))
+                            .ok()?;
+                        hash_optional_file(&mut h, "replace-ext-go.sum", &abs.join("go.sum"))
+                            .ok()?;
+                    }
+                }
+            }
+            None => {
+                portable = false;
+                h.update(b"parse-err\0");
+            }
         }
+        h.update(b"end-gomod-replaces\0");
+
+        let mut found_ancestor_work = false;
+        h.update(b"ancestor-go-work:\0");
+        for ancestor in self.project_dir.ancestors() {
+            for name in ["go.work", "go.work.sum"] {
+                let p = ancestor.join(name);
+                match std::fs::symlink_metadata(&p) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Ok(_) => {
+                        found_ancestor_work = true;
+                        portable = false;
+                        hash_str(&mut h, "work-path", p.as_str());
+                        hash_optional_file(&mut h, name, p.as_std_path()).ok()?;
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+        if !found_ancestor_work {
+            h.update(b"none\0");
+        }
+        h.update(b"end-ancestor-go-work\0");
+
         if let Some(gowork) = env_var_pub(env, "GOWORK") {
             let s = gowork.to_string_lossy();
             if !s.is_empty() && s != "off" && s != "auto" {
+                portable = false;
                 let p = PathBuf::from(&gowork);
                 let resolved = if p.is_absolute() {
                     p
@@ -1195,36 +1739,75 @@ impl GoAdapter {
             }
         }
         if let Some(goenv_path) = user_go_env_path(env) {
+            if is_inside_clone(
+                &goenv_path,
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+            ) {
+                portable = false;
+            }
             hash_optional_file(&mut h, "user-go-env", &goenv_path).ok()?;
         } else {
             h.update(b"user-go-env=off\0");
         }
 
         let vendor_dir = self.project_dir.join("vendor");
-        h.update(if vendor_dir.is_dir() {
-            b"vendor=dir\0".as_slice()
-        } else {
-            b"vendor=no\0".as_slice()
-        });
-        hash_optional_file(
-            &mut h,
-            "vendor-modules",
-            vendor_dir.join("modules.txt").as_std_path(),
-        )
-        .ok()?;
+        match std::fs::symlink_metadata(&vendor_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    portable = false;
+                }
+                h.update(if vendor_dir.is_dir() {
+                    b"vendor=dir\0".as_slice()
+                } else {
+                    b"vendor=no\0".as_slice()
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                h.update(b"vendor=no\0");
+            }
+            Err(_) => return None,
+        }
+        let vendor_modules =
+            read_optional_non_symlink(vendor_dir.join("modules.txt").as_std_path(), &mut portable)?;
+        hash_opt_bytes(&mut h, "vendor-modules", vendor_modules.as_deref());
 
         hash_env_matching(&mut h, env, go_probe_env_relevant);
-        Some(hex::encode(h.finalize()))
+
+        if portable {
+            hash_str(&mut h, "scope", "portable");
+        } else {
+            hash_str(&mut h, "scope", "project");
+            hash_str(&mut h, "project", self.project_dir.as_str());
+            hash_str(&mut h, "raw-project", self.raw_project_dir.as_str());
+            hash_str(&mut h, "repo", repo_root.as_str());
+        }
+        Some(GoCacheKey {
+            key: hex::encode(h.finalize()),
+            portable,
+        })
     }
 
-    fn read_probe_cache(&self, key: &str, env: &ChildEnv) -> Option<GoEnv> {
-        let dirs = probe_cache_dirs(
-            &self.project_dir,
-            &self.raw_project_dir,
-            env,
-            GO_PROBE_CACHE_BUCKET,
-        );
-        let entry = read_checked_cache::<GoProbeCacheEntry>(&dirs, key)?;
+    fn read_probe_cache(&self, key: &GoCacheKey, env: &ChildEnv) -> Option<GoEnv> {
+        let dirs = self.cache_dirs_for(env, GO_PROBE_CACHE_BUCKET, key.portable);
+        let mut entry = read_checked_cache::<GoProbeCacheEntry>(&dirs, &key.key)?;
+        if key.portable {
+            if entry.fixed_root.is_some() {
+                return None;
+            }
+            if !entry.go_work.is_empty() && entry.go_work != "off" {
+                return None;
+            }
+            let gomod = self.project_dir.join("go.mod");
+            let meta = std::fs::symlink_metadata(&gomod).ok()?;
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return None;
+            }
+            entry.vars.insert("GOMOD".to_owned(), gomod.to_string());
+        } else if entry.fixed_root.as_deref() != Some(self.project_dir.as_str()) {
+            return None;
+        }
         if !verify_goroot_check(&entry.goroot) {
             return None;
         }
@@ -1240,42 +1823,101 @@ impl GoAdapter {
         })
     }
 
-    fn write_probe_cache(&self, key: &str, env: &ChildEnv, go: &GoEnv) {
+    fn write_probe_cache(&self, key: &GoCacheKey, env: &ChildEnv, go: &GoEnv) {
         let goroot = go.vars.get("GOROOT").map(String::as_str).unwrap_or("");
         let Some(goroot_check) = capture_goroot_check(goroot) else {
             return;
         };
+        let mut vars = go.vars.clone();
+        let fixed_root = if key.portable {
+            let repo_root = repo_root_of(&self.project_dir);
+            if is_inside_clone(
+                Path::new(goroot),
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+            ) {
+                return;
+            }
+            if !go.versions.go_work.is_empty() && go.versions.go_work != "off" {
+                return;
+            }
+            vars.remove("GOMOD");
+            if contains_clone_path(
+                &go.versions.runner,
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+            ) || contains_clone_path(
+                &go.versions.go_arch_level,
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+            ) || contains_clone_path(
+                &go.versions.go_work,
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+            ) || go.versions.go_env.iter().any(|s| {
+                contains_clone_path(s, &self.project_dir, &self.raw_project_dir, &repo_root)
+            }) || vars.values().any(|v| {
+                contains_clone_path(v, &self.project_dir, &self.raw_project_dir, &repo_root)
+            }) {
+                return;
+            }
+            None
+        } else {
+            Some(self.project_dir.to_string())
+        };
         let entry = GoProbeCacheEntry {
+            fixed_root,
             runner: go.versions.runner.clone(),
             go_env: go.versions.go_env.clone(),
             go_arch_level: go.versions.go_arch_level.clone(),
             go_work: go.versions.go_work.clone(),
-            vars: go.vars.clone(),
+            vars,
             goroot: goroot_check,
         };
-        let dirs = probe_cache_dirs(
-            &self.project_dir,
-            &self.raw_project_dir,
-            env,
-            GO_PROBE_CACHE_BUCKET,
-        );
-        write_checked_cache(&dirs, key, &entry);
+        let dirs = self.cache_dirs_for(env, GO_PROBE_CACHE_BUCKET, key.portable);
+        write_checked_cache(&dirs, &key.key, &entry);
     }
 
-    fn read_modules_cache(&self, key: &str, env: &ChildEnv) -> Option<InstalledExternals> {
-        let dirs = probe_cache_dirs(
-            &self.project_dir,
-            &self.raw_project_dir,
-            env,
-            GO_MODULES_CACHE_BUCKET,
-        );
-        let entry = read_checked_cache::<GoModulesCacheEntry>(&dirs, key)?;
+    fn read_modules_cache(&self, key: &GoCacheKey, env: &ChildEnv) -> Option<InstalledExternals> {
+        let dirs = self.cache_dirs_for(env, GO_MODULES_CACHE_BUCKET, key.portable);
+        let entry = read_checked_cache::<GoModulesCacheEntry>(&dirs, &key.key)?;
+        if key.portable {
+            if entry.fixed_root.is_some() {
+                return None;
+            }
+        } else if entry.fixed_root.as_deref() != Some(self.project_dir.as_str()) {
+            return None;
+        }
         if !verify_goroot_check(&entry.goroot) {
             return None;
         }
-        for (path, expected_sha) in &entry.local_mods {
-            if sha256_file_hex(Path::new(path)).as_ref() != Some(expected_sha) {
-                return None;
+        for check in &entry.local_mods {
+            match check {
+                LocalModCheck::Rel { rel_path, sha256 } => {
+                    let rp = Utf8Path::new(rel_path);
+                    if !is_clean_rel_path(rp) {
+                        return None;
+                    }
+                    let full = self.project_dir.join(rp);
+                    if key.portable {
+                        let meta = std::fs::symlink_metadata(&full).ok()?;
+                        if !meta.is_file() || meta.file_type().is_symlink() {
+                            return None;
+                        }
+                    }
+                    if sha256_file_hex(full.as_std_path()).as_ref() != Some(sha256) {
+                        return None;
+                    }
+                }
+                LocalModCheck::Abs { path, sha256 } => {
+                    if sha256_file_hex(Path::new(path)).as_ref() != Some(sha256) {
+                        return None;
+                    }
+                }
             }
         }
         Some(entry.modules)
@@ -1283,81 +1925,176 @@ impl GoAdapter {
 
     fn write_modules_cache(
         &self,
-        key: &str,
+        key: &GoCacheKey,
         env: &ChildEnv,
         modules: &InstalledExternals,
         local_mod_paths: &[String],
         goroot: &str,
+        go_work: &str,
     ) {
         let Some(goroot_check) = capture_goroot_check(goroot) else {
             return;
         };
+        let repo_root = repo_root_of(&self.project_dir);
+        if key.portable {
+            if is_inside_clone(
+                Path::new(goroot),
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+            ) {
+                return;
+            }
+            if !go_work.is_empty() && go_work != "off" {
+                return;
+            }
+            if modules.iter().any(|(k, vs)| {
+                contains_clone_path(k, &self.project_dir, &self.raw_project_dir, &repo_root)
+                    || vs.iter().any(|v| {
+                        contains_clone_path(v, &self.project_dir, &self.raw_project_dir, &repo_root)
+                    })
+            }) {
+                return;
+            }
+        }
         let mut local_mods = Vec::with_capacity(local_mod_paths.len());
         for p in local_mod_paths {
             let Some(sha) = sha256_file_hex(Path::new(p)) else {
                 return;
             };
-            local_mods.push((p.clone(), sha));
+            let canon = std::fs::canonicalize(p)
+                .ok()
+                .and_then(|c| Utf8PathBuf::from_path_buf(c).ok());
+            if let Some(ref c) = canon
+                && let Ok(rel) = c.strip_prefix(&self.project_dir)
+                && is_clean_rel_path(rel)
+            {
+                local_mods.push(LocalModCheck::Rel {
+                    rel_path: rel.to_string(),
+                    sha256: sha,
+                });
+            } else {
+                if key.portable
+                    && is_inside_clone(
+                        Path::new(p),
+                        &self.project_dir,
+                        &self.raw_project_dir,
+                        &repo_root,
+                    )
+                {
+                    return;
+                }
+                local_mods.push(LocalModCheck::Abs {
+                    path: p.clone(),
+                    sha256: sha,
+                });
+            }
         }
         let entry = GoModulesCacheEntry {
+            fixed_root: if key.portable {
+                None
+            } else {
+                Some(self.project_dir.to_string())
+            },
             modules: modules.clone(),
             local_mods,
             goroot: goroot_check,
         };
-        let dirs = probe_cache_dirs(
-            &self.project_dir,
-            &self.raw_project_dir,
-            env,
-            GO_MODULES_CACHE_BUCKET,
-        );
-        write_checked_cache(&dirs, key, &entry);
+        let dirs = self.cache_dirs_for(env, GO_MODULES_CACHE_BUCKET, key.portable);
+        write_checked_cache(&dirs, &key.key, &entry);
     }
 
-    fn read_list_cache(&self, key: &str, env: &ChildEnv) -> Option<Vec<ListedFile>> {
-        let dirs = probe_cache_dirs(
-            &self.project_dir,
-            &self.raw_project_dir,
-            env,
-            GO_LIST_CACHE_BUCKET,
-        );
-        let entry = read_checked_cache::<GoListCacheEntry>(&dirs, key)?;
+    fn read_list_cache(&self, key: &GoCacheKey, env: &ChildEnv) -> Option<Vec<ListedFile>> {
+        let dirs = self.cache_dirs_for(env, GO_LIST_CACHE_BUCKET, key.portable);
+        let entry = read_checked_cache::<GoListCacheEntry>(&dirs, &key.key)?;
+        if key.portable {
+            if entry.fixed_root.is_some() {
+                return None;
+            }
+        } else if entry.fixed_root.as_deref() != Some(self.project_dir.as_str()) {
+            return None;
+        }
         if !verify_goroot_check(&entry.goroot) {
             return None;
         }
         if go_module_tree_digest(&self.project_dir)? != entry.tree_digest {
             return None;
         }
-        Some(
-            entry
-                .files
-                .into_iter()
-                .map(|abs| ListedFile {
-                    abs: Utf8PathBuf::from(abs),
-                    project: String::new(),
-                })
-                .collect(),
-        )
+        let mut out = Vec::with_capacity(entry.rel_files.len());
+        for rel in entry.rel_files {
+            let abs = if rel.is_empty() {
+                self.project_dir.clone()
+            } else {
+                let rel_path = Utf8Path::new(&rel);
+                if !is_clean_rel_path(rel_path) {
+                    return None;
+                }
+                self.project_dir.join(rel_path)
+            };
+            if !abs.is_dir() {
+                return None;
+            }
+            out.push(ListedFile {
+                abs,
+                project: String::new(),
+            });
+        }
+        out.sort_by(|a, b| a.abs.cmp(&b.abs));
+        out.dedup();
+        Some(out)
     }
 
-    fn write_list_cache(&self, key: &str, env: &ChildEnv, files: &[ListedFile], goroot: &str) {
+    fn write_list_cache(
+        &self,
+        key: &GoCacheKey,
+        env: &ChildEnv,
+        files: &[ListedFile],
+        goroot: &str,
+        go_work: &str,
+    ) {
         let Some(goroot_check) = capture_goroot_check(goroot) else {
             return;
         };
+        if key.portable {
+            let repo_root = repo_root_of(&self.project_dir);
+            if is_inside_clone(
+                Path::new(goroot),
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+            ) {
+                return;
+            }
+            if !go_work.is_empty() && go_work != "off" {
+                return;
+            }
+        }
         let Some(tree_digest) = go_module_tree_digest(&self.project_dir) else {
             return;
         };
+        let mut rel_files = Vec::with_capacity(files.len());
+        for f in files {
+            let Ok(rel) = f.abs.strip_prefix(&self.project_dir) else {
+                return;
+            };
+            let rel_str = rel.as_str();
+            if !rel_str.is_empty() && !is_clean_rel_path(rel) {
+                return;
+            }
+            rel_files.push(rel_str.to_owned());
+        }
         let entry = GoListCacheEntry {
-            files: files.iter().map(|f| f.abs.to_string()).collect(),
+            fixed_root: if key.portable {
+                None
+            } else {
+                Some(self.project_dir.to_string())
+            },
+            rel_files,
             tree_digest,
             goroot: goroot_check,
         };
-        let dirs = probe_cache_dirs(
-            &self.project_dir,
-            &self.raw_project_dir,
-            env,
-            GO_LIST_CACHE_BUCKET,
-        );
-        write_checked_cache(&dirs, key, &entry);
+        let dirs = self.cache_dirs_for(env, GO_LIST_CACHE_BUCKET, key.portable);
+        write_checked_cache(&dirs, &key.key, &entry);
     }
 }
 
@@ -1374,7 +2111,7 @@ impl Adapter for GoAdapter {
     /// only the fields listing needs: [`LIST_FIELDS`]). Any error (a broken
     /// package, no module) is an error, so `vci plan` runs everything.
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
-        let cache_key = self.go_cache_key("vci-go-list-v1", env);
+        let cache_key = self.go_cache_key(GO_LIST_CACHE_TAG, env);
         if let Some(key) = &cache_key
             && let Some(cached) = self.read_list_cache(key, env)
         {
@@ -1428,7 +2165,7 @@ impl Adapter for GoAdapter {
             && let Ok(go) = self.probe(env)
             && let Some(goroot) = go.vars.get("GOROOT")
         {
-            self.write_list_cache(key, env, &files, goroot);
+            self.write_list_cache(key, env, &files, goroot, &go.versions.go_work);
         }
         Ok(files)
     }
@@ -1459,7 +2196,7 @@ impl Adapter for GoAdapter {
         &self,
         env: &ChildEnv,
     ) -> Result<Option<InstalledExternals>, AdapterError> {
-        let cache_key = self.go_cache_key("vci-go-modules-v1", env);
+        let cache_key = self.go_cache_key(GO_MODULES_CACHE_TAG, env);
         if let Some(key) = &cache_key
             && let Some(cached) = self.read_modules_cache(key, env)
         {
@@ -1485,7 +2222,14 @@ impl Adapter for GoAdapter {
             && let Some(go) = &go_probe
             && let Some(goroot) = go.vars.get("GOROOT")
         {
-            self.write_modules_cache(key, env, &modules, &local_mods, goroot);
+            self.write_modules_cache(
+                key,
+                env,
+                &modules,
+                &local_mods,
+                goroot,
+                &go.versions.go_work,
+            );
         }
         Ok(Some(modules))
     }
@@ -1964,31 +2708,33 @@ mod tests {
 
         // Warm checks hit all 3 caches with identical results.
         let a2 = GoAdapter::new(&mod_dir);
-        let kp = a2.go_cache_key("vci-go-probe-v1", &env).unwrap();
-        let km = a2.go_cache_key("vci-go-modules-v1", &env).unwrap();
-        let kl = a2.go_cache_key("vci-go-list-v1", &env).unwrap();
+        let kp = a2.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap();
+        let km = a2.go_cache_key(GO_MODULES_CACHE_TAG, &env).unwrap();
+        let kl = a2.go_cache_key(GO_LIST_CACHE_TAG, &env).unwrap();
+        assert!(kp.portable && km.portable && kl.portable);
         assert!(a2.read_probe_cache(&kp, &env).is_some());
         assert!(a2.read_modules_cache(&km, &env).is_some());
         assert!(a2.read_list_cache(&kl, &env).is_some());
         assert_eq!(a2.tool_versions_with_env(&env).unwrap(), tv1);
         assert_eq!(a2.installed_externals(&env).unwrap(), ext1);
         assert_eq!(a2.list_test_files(&env).unwrap(), list1);
+        assert_eq!(a2.spawns.load(Ordering::Relaxed), 0);
 
         // Opt-out disables all 3 caches.
         let mut disabled_vars = base_vars.clone();
         disabled_vars.push(("VCI_GO_PROBE_CACHE".into(), "0".into()));
         let disabled_env: ChildEnv = Some(disabled_vars);
-        assert!(a2.go_cache_key("vci-go-probe-v1", &disabled_env).is_none());
+        assert!(a2.go_cache_key(GO_PROBE_CACHE_TAG, &disabled_env).is_none());
 
         // Changing GOFLAGS changes the cache key.
         let mut gf_vars = base_vars.clone();
         gf_vars.push(("GOFLAGS".into(), "-tags=extra".into()));
         assert_ne!(
             kp,
-            a2.go_cache_key("vci-go-probe-v1", &Some(gf_vars)).unwrap()
+            a2.go_cache_key(GO_PROBE_CACHE_TAG, &Some(gf_vars)).unwrap()
         );
 
-        // Adding a new test package invalidates go-list-v1 via tree digest.
+        // Adding a new test package invalidates go-list-v2 via tree digest.
         std::fs::create_dir_all(mod_dir.join("b")).unwrap();
         std::fs::write(
             mod_dir.join("b/b_test.go"),
@@ -2005,7 +2751,487 @@ mod tests {
             "module example.com/testmod\n\ngo 1.23\n",
         )
         .unwrap();
-        assert_ne!(kp, a2.go_cache_key("vci-go-probe-v1", &env).unwrap());
+        assert_ne!(kp, a2.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap());
+    }
+
+    #[test]
+    fn go_xdg_cache_dirs_prefers_xdg_and_home_over_git_common_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = utf8_tmp(&tmp).unwrap();
+        let repo = base.join("repo");
+        let home = base.join("home");
+        let xdg = base.join("custom-xdg");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+
+        let env_home: ChildEnv = Some(vec![("HOME".into(), home.as_str().into())]);
+        let dirs_home = go_xdg_cache_dirs(&repo, &repo, &env_home, GO_PROBE_CACHE_BUCKET);
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                dirs_home.first().unwrap(),
+                &home.join(".cache/vci").join(GO_PROBE_CACHE_BUCKET),
+                "unset XDG_CACHE_HOME must put $HOME/.cache before .git/vci: {dirs_home:?}"
+            );
+            assert_eq!(
+                dirs_home.get(1).unwrap(),
+                &repo.join(".git/vci").join(GO_PROBE_CACHE_BUCKET)
+            );
+        }
+
+        let env_xdg: ChildEnv = Some(vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+        ]);
+        let dirs_xdg = go_xdg_cache_dirs(&repo, &repo, &env_xdg, GO_PROBE_CACHE_BUCKET);
+        assert_eq!(
+            dirs_xdg.first().unwrap(),
+            &xdg.join("vci").join(GO_PROBE_CACHE_BUCKET)
+        );
+        assert_eq!(
+            dirs_xdg.get(1).unwrap(),
+            &repo.join(".git/vci").join(GO_PROBE_CACHE_BUCKET)
+        );
+        assert!(
+            !dirs_xdg.contains(&home.join(".cache/vci").join(GO_PROBE_CACHE_BUCKET)),
+            "explicit XDG_CACHE_HOME must supersede $HOME/.cache: {dirs_xdg:?}"
+        );
+
+        let env_inside: ChildEnv = Some(vec![
+            ("HOME".into(), home.as_str().into()),
+            (
+                "XDG_CACHE_HOME".into(),
+                repo.join("inside-xdg").as_str().into(),
+            ),
+        ]);
+        let dirs_inside = go_xdg_cache_dirs(&repo, &repo, &env_inside, GO_PROBE_CACHE_BUCKET);
+        assert!(
+            !dirs_inside
+                .iter()
+                .any(|d| d.starts_with(repo.join("inside-xdg"))),
+            "in-tree XDG_CACHE_HOME must be rejected: {dirs_inside:?}"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            dirs_inside.first().unwrap(),
+            &home.join(".cache/vci").join(GO_PROBE_CACHE_BUCKET)
+        );
+    }
+
+    #[test]
+    fn parse_gomod_local_replaces_handles_all_forms_and_fails_closed() {
+        let m = r#"
+module example.com/app
+
+go 1.25.0
+
+require (
+    example.com/a v1.0.0
+    example.com/replace v0.1.0 // module named replace inside require block
+)
+
+// replace example.com/commented => ../ignored
+replace example.com/remote v1.0.0 => example.com/fork v1.1.0
+replace example.com/local => ./local
+replace (
+    example.com/sub v0.1.0 => "./sub dir" // trailing comment
+    example.com/ext => `../ext`
+    example.com/remote2 => example.com/fork2 v2.0.0
+)
+replace ( example.com/inline => ./inline )
+"#;
+        let targets = parse_gomod_local_replaces(m).unwrap();
+        assert_eq!(targets, ["./local", "./sub dir", "../ext", "./inline"]);
+
+        // Malformed replace syntax fails closed.
+        assert!(parse_gomod_local_replaces("replace example.com/a=>./b\n").is_err());
+        assert!(parse_gomod_local_replaces("replace (\n example.com/a => ./b\n").is_err());
+        assert!(parse_gomod_local_replaces("replace example.com/a => \"unterminated\n").is_err());
+        assert!(parse_gomod_local_replaces("replace example.com/a => ./b v1.0.0\n").is_err());
+    }
+
+    #[test]
+    fn go_caches_hit_across_fresh_clones_zero_spawns() {
+        if Command::new("go").arg("version").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_tmp(&tmp).unwrap();
+        let clone_a = root.join("clone-a");
+        // Intentionally nested deeper to verify ancestor-depth invariance.
+        let clone_b = root.join("deep/nested/clone-b");
+        let xdg = root.join("xdg-cache");
+        let home = root.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let make_clone = |dir: &Utf8Path| {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::create_dir_all(dir.join("a")).unwrap();
+            std::fs::create_dir_all(dir.join("b/testdata")).unwrap();
+            std::fs::create_dir_all(dir.join("internal/text")).unwrap();
+            std::fs::write(
+                dir.join("go.mod"),
+                "module example.com/crossclone\n\ngo 1.22\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("internal/text/text.go"),
+                "package text\n\nfunc Hello() string { return \"hi\" }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("a/a_test.go"),
+                "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("b/b_test.go"),
+                "package b\n\nimport (\n\t\"example.com/crossclone/internal/text\"\n\t\"testing\"\n)\n\nfunc TestB(t *testing.T) { _ = text.Hello() }\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("b/testdata/x.txt"), "hello\n").unwrap();
+        };
+        make_clone(&clone_a);
+        make_clone(&clone_b);
+
+        let mut base_vars: Vec<(OsString, OsString)> = vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+        ];
+        for k in ["PATH", "GOPATH", "GOMODCACHE", "GOCACHE", "GOTOOLCHAIN"] {
+            if let Some(v) = std::env::var_os(k) {
+                base_vars.push((k.into(), v));
+            }
+        }
+        let env: ChildEnv = Some(base_vars.clone());
+
+        // Cold run on clone_a populates all 3 portable XDG caches.
+        let a = GoAdapter::new(&clone_a);
+        let kp_a = a.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap();
+        let km_a = a.go_cache_key(GO_MODULES_CACHE_TAG, &env).unwrap();
+        let kl_a = a.go_cache_key(GO_LIST_CACHE_TAG, &env).unwrap();
+        assert!(kp_a.portable && km_a.portable && kl_a.portable);
+
+        let tv_a = a.tool_versions_with_env(&env).unwrap();
+        let ext_a = a.installed_externals(&env).unwrap();
+        let list_a = a.list_test_files(&env).unwrap();
+        assert_eq!(a.spawns.load(Ordering::Relaxed), 3);
+        assert_eq!(list_a.len(), 2);
+
+        // Verify portable XDG cache entries exist and contain zero clone_a paths.
+        for (bucket, key) in [
+            (GO_PROBE_CACHE_BUCKET, &kp_a.key),
+            (GO_MODULES_CACHE_BUCKET, &km_a.key),
+            (GO_LIST_CACHE_BUCKET, &kl_a.key),
+        ] {
+            let file = xdg.join("vci").join(bucket).join(format!("{key}.json"));
+            let json = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("missing portable cache {file}: {e}"));
+            assert!(
+                !json.contains(clone_a.as_str()),
+                "portable cache {file} must not embed clone path: {json}"
+            );
+        }
+
+        // Fresh clone_b at a different depth hits all 3 caches with strictly 0 go spawns.
+        let b = GoAdapter::new(&clone_b);
+        let kp_b = b.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap();
+        let km_b = b.go_cache_key(GO_MODULES_CACHE_TAG, &env).unwrap();
+        let kl_b = b.go_cache_key(GO_LIST_CACHE_TAG, &env).unwrap();
+        assert_eq!(kp_a, kp_b);
+        assert_eq!(km_a, km_b);
+        assert_eq!(kl_a, kl_b);
+
+        let tv_b = b.tool_versions_with_env(&env).unwrap();
+        let ext_b = b.installed_externals(&env).unwrap();
+        let list_b = b.list_test_files(&env).unwrap();
+        assert_eq!(
+            b.spawns.load(Ordering::Relaxed),
+            0,
+            "2nd clone must hit probe, modules, and list caches with 0 go spawns"
+        );
+        assert_eq!(tv_a, tv_b);
+        assert_eq!(ext_a, ext_b);
+        assert_eq!(
+            b.probe(&env).unwrap().vars.get("GOMOD").map(String::as_str),
+            Some(clone_b.join("go.mod").as_str())
+        );
+        let rel_a: Vec<String> = list_a
+            .iter()
+            .map(|f| f.abs.strip_prefix(&clone_a).unwrap().to_string())
+            .collect();
+        let rel_b: Vec<String> = list_b
+            .iter()
+            .map(|f| f.abs.strip_prefix(&clone_b).unwrap().to_string())
+            .collect();
+        assert_eq!(rel_a, rel_b);
+        assert!(list_b.iter().all(|f| f.abs.starts_with(&clone_b)));
+
+        // Poisoned native binary (any spawn fails): proves strictly zero spawns on clone_b.
+        let poison_dir = root.join("poison-bin");
+        let poison_xdg = root.join("poison-xdg");
+        std::fs::create_dir_all(&poison_dir).unwrap();
+        std::fs::create_dir_all(&poison_xdg).unwrap();
+        let self_exe = std::env::current_exe().unwrap();
+        let poison_go = poison_dir.join(go_exe_name());
+        std::fs::copy(&self_exe, &poison_go).unwrap();
+        let poison_env: ChildEnv = Some(vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), poison_xdg.as_str().into()),
+        ]);
+        let pa = GoAdapter {
+            raw_project_dir: clone_a.clone(),
+            project_dir: clone_a.clone(),
+            go: poison_go.clone().into_os_string(),
+            probe: OnceLock::new(),
+            spawns: AtomicUsize::new(0),
+        };
+        let pb = GoAdapter {
+            raw_project_dir: clone_b.clone(),
+            project_dir: clone_b.clone(),
+            go: poison_go.into_os_string(),
+            probe: OnceLock::new(),
+            spawns: AtomicUsize::new(0),
+        };
+        let probe_a = a.probe(&env).unwrap();
+        let goroot = probe_a.vars.get("GOROOT").unwrap();
+        let ppk = pa.go_cache_key(GO_PROBE_CACHE_TAG, &poison_env).unwrap();
+        let pmk = pa.go_cache_key(GO_MODULES_CACHE_TAG, &poison_env).unwrap();
+        let plk = pa.go_cache_key(GO_LIST_CACHE_TAG, &poison_env).unwrap();
+        assert!(ppk.portable && pmk.portable && plk.portable);
+        pa.write_probe_cache(&ppk, &poison_env, &probe_a);
+        pa.write_modules_cache(
+            &pmk,
+            &poison_env,
+            ext_a.as_ref().unwrap(),
+            &[clone_a.join("go.mod").to_string()],
+            goroot,
+            &probe_a.versions.go_work,
+        );
+        pa.write_list_cache(
+            &plk,
+            &poison_env,
+            &list_a,
+            goroot,
+            &probe_a.versions.go_work,
+        );
+        assert_eq!(pb.tool_versions_with_env(&poison_env).unwrap(), tv_a);
+        assert_eq!(pb.installed_externals(&poison_env).unwrap(), ext_a);
+        let plist_b = pb.list_test_files(&poison_env).unwrap();
+        assert_eq!(plist_b.len(), list_a.len());
+        assert!(plist_b.iter().all(|f| f.abs.starts_with(&clone_b)));
+        assert_eq!(pb.spawns.load(Ordering::Relaxed), 0);
+
+        // Without XDG_CACHE_HOME, $HOME/.cache/vci/ is preferred over .git/vci/ so fresh clones hit.
+        let env_no_xdg: ChildEnv = Some(
+            base_vars
+                .into_iter()
+                .filter(|(k, _)| k != "XDG_CACHE_HOME")
+                .collect(),
+        );
+        let a_home = GoAdapter::new(&clone_a);
+        let _ = a_home.tool_versions_with_env(&env_no_xdg).unwrap();
+        let _ = a_home.installed_externals(&env_no_xdg).unwrap();
+        let _ = a_home.list_test_files(&env_no_xdg).unwrap();
+        let b_home = GoAdapter::new(&clone_b);
+        assert_eq!(b_home.tool_versions_with_env(&env_no_xdg).unwrap(), tv_a);
+        assert_eq!(b_home.installed_externals(&env_no_xdg).unwrap(), ext_a);
+        assert_eq!(
+            b_home.list_test_files(&env_no_xdg).unwrap().len(),
+            list_a.len()
+        );
+        assert_eq!(
+            b_home.spawns.load(Ordering::Relaxed),
+            0,
+            "unset XDG_CACHE_HOME must share $HOME/.cache across clones with 0 go spawns"
+        );
+    }
+
+    #[test]
+    fn go_caches_fail_closed_invalidation_and_non_portable_fallbacks() {
+        if Command::new("go").arg("version").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_tmp(&tmp).unwrap();
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let clone_a = root.join("c1/proj");
+        let clone_b = root.join("c2/proj");
+        for dir in [&clone_a, &clone_b] {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::create_dir_all(dir.join("a")).unwrap();
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(
+                dir.join("go.mod"),
+                "module example.com/inv\n\ngo 1.22\n\nrequire example.com/sub v0.0.0\n\nreplace example.com/sub => ./sub\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("sub/go.mod"),
+                "module example.com/sub\n\ngo 1.22\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("sub/sub.go"),
+                "package sub\n\nfunc V() int { return 1 }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("a/a_test.go"),
+                "package a\n\nimport (\n\t\"example.com/sub\"\n\t\"testing\"\n)\n\nfunc TestA(t *testing.T) { _ = sub.V() }\n",
+            )
+            .unwrap();
+        }
+
+        let mut base_vars: Vec<(OsString, OsString)> = vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+        ];
+        for k in ["PATH", "GOPATH", "GOMODCACHE", "GOCACHE", "GOTOOLCHAIN"] {
+            if let Some(v) = std::env::var_os(k) {
+                base_vars.push((k.into(), v));
+            }
+        }
+        let env: ChildEnv = Some(base_vars.clone());
+
+        // Inside-project relative replace (./sub) stays portable across clones!
+        let a = GoAdapter::new(&clone_a);
+        let b = GoAdapter::new(&clone_b);
+        let kp_a = a.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap();
+        let km_a = a.go_cache_key(GO_MODULES_CACHE_TAG, &env).unwrap();
+        let kl_a = a.go_cache_key(GO_LIST_CACHE_TAG, &env).unwrap();
+        assert!(kp_a.portable && km_a.portable && kl_a.portable);
+        assert_eq!(kp_a, b.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap());
+
+        let _ = a.tool_versions_with_env(&env).unwrap();
+        let ext_a = a.installed_externals(&env).unwrap();
+        let list_a = a.list_test_files(&env).unwrap();
+        assert_eq!(b.installed_externals(&env).unwrap(), ext_a);
+        assert_eq!(b.list_test_files(&env).unwrap().len(), list_a.len());
+        assert_eq!(b.spawns.load(Ordering::Relaxed), 0);
+
+        // Editing replaced ./sub/go.mod invalidates key AND modules cache fail-closed.
+        std::fs::write(
+            clone_b.join("sub/go.mod"),
+            "module example.com/sub\n\ngo 1.23\n",
+        )
+        .unwrap();
+        assert_ne!(km_a, b.go_cache_key(GO_MODULES_CACHE_TAG, &env).unwrap());
+        assert!(b.read_modules_cache(&km_a, &env).is_none());
+        // Restore sub/go.mod.
+        std::fs::write(
+            clone_b.join("sub/go.mod"),
+            "module example.com/sub\n\ngo 1.22\n",
+        )
+        .unwrap();
+
+        // Adding/editing/removing go.sum invalidates cache key.
+        std::fs::write(clone_b.join("go.sum"), "example.com/x v0.1.0 h1:abc=\n").unwrap();
+        let kp_sum1 = b.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap();
+        assert_ne!(kp_sum1, kp_a);
+        std::fs::write(clone_b.join("go.sum"), "example.com/x v0.1.0 h1:def=\n").unwrap();
+        let kp_sum2 = b.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap();
+        assert_ne!(kp_sum2, kp_sum1);
+        std::fs::remove_file(clone_b.join("go.sum")).unwrap();
+        assert_eq!(b.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap(), kp_a);
+
+        // .go file edit, add, remove invalidate go-list-v2.
+        std::fs::write(
+            clone_b.join("a/a_test.go"),
+            "//go:build ignore\n\npackage a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+        )
+        .unwrap();
+        assert!(b.read_list_cache(&kl_a, &env).is_none());
+        std::fs::write(clone_b.join("a/extra.go"), "package a\n\nfunc Extra() {}\n").unwrap();
+        assert!(b.read_list_cache(&kl_a, &env).is_none());
+        std::fs::remove_file(clone_b.join("a/extra.go")).unwrap();
+        std::fs::write(
+            clone_b.join("a/a_test.go"),
+            "package a\n\nimport (\n\t\"example.com/sub\"\n\t\"testing\"\n)\n\nfunc TestA(t *testing.T) { _ = sub.V() }\n",
+        )
+        .unwrap();
+        assert!(b.read_list_cache(&kl_a, &env).is_some());
+
+        // Env var changes (CGO_ENABLED, GOMODCACHE, GOPATH, GOFLAGS, GOWORK) invalidate key.
+        for (k, v) in [
+            ("CGO_ENABLED", "0"),
+            ("GOMODCACHE", "/tmp/other-gomodcache"),
+            ("GOPATH", "/tmp/other-gopath"),
+            ("GOFLAGS", "-tags=custom"),
+            ("GOWORK", "off"),
+        ] {
+            let mut vars: Vec<(OsString, OsString)> = base_vars
+                .iter()
+                .filter(|(ek, _)| ek != k)
+                .cloned()
+                .collect();
+            vars.push((k.into(), v.into()));
+            let k_changed = b.go_cache_key(GO_PROBE_CACHE_TAG, &Some(vars)).unwrap();
+            assert_ne!(k_changed, kp_a, "env var {k}={v} must change cache key");
+        }
+
+        // GOFLAGS=-modfile=... disables caching completely (returns None).
+        let mut mf_vars = base_vars.clone();
+        mf_vars.push(("GOFLAGS".into(), "-modfile=alt.mod".into()));
+        assert!(b.go_cache_key(GO_PROBE_CACHE_TAG, &Some(mf_vars)).is_none());
+
+        // Outside-project relative replace (../ext) falls back to clone-keyed (portable=false).
+        std::fs::create_dir_all(root.join("c1/ext")).unwrap();
+        std::fs::create_dir_all(root.join("c2/ext")).unwrap();
+        std::fs::write(
+            root.join("c1/ext/go.mod"),
+            "module example.com/ext\n\ngo 1.22\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("c2/ext/go.mod"),
+            "module example.com/ext\n\ngo 1.22\n",
+        )
+        .unwrap();
+        for dir in [&clone_a, &clone_b] {
+            std::fs::write(
+                dir.join("go.mod"),
+                "module example.com/inv\n\ngo 1.22\n\nrequire example.com/ext v0.0.0\n\nreplace example.com/ext => ../ext\n",
+            )
+            .unwrap();
+        }
+        let k_ext_a = a.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap();
+        let k_ext_b = b.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap();
+        assert!(!k_ext_a.portable);
+        assert!(!k_ext_b.portable);
+        assert_ne!(k_ext_a.key, k_ext_b.key);
+        // Editing ../ext/go.mod invalidates k_ext_a even on the same clone.
+        std::fs::write(
+            root.join("c1/ext/go.mod"),
+            "module example.com/ext\n\ngo 1.23\n",
+        )
+        .unwrap();
+        assert_ne!(k_ext_a, a.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap());
+
+        // Restore clean go.mod, then verify go.work in ancestor falls back to portable=false.
+        for dir in [&clone_a, &clone_b] {
+            std::fs::write(dir.join("go.mod"), "module example.com/inv\n\ngo 1.22\n").unwrap();
+        }
+        assert!(a.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap().portable);
+        std::fs::write(root.join("c1/go.work"), "go 1.22\n\nuse ./proj\n").unwrap();
+        let k_work_a = a.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap();
+        assert!(!k_work_a.portable);
+        assert!(b.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap().portable);
+        std::fs::write(root.join("c1/go.work"), "go 1.23\n\nuse ./proj\n").unwrap();
+        assert_ne!(k_work_a, a.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap());
+        std::fs::remove_file(root.join("c1/go.work")).unwrap();
+
+        // Explicit GOWORK=/path/to/go.work falls back to portable=false.
+        let mut gw_vars = base_vars.clone();
+        gw_vars.push(("GOWORK".into(), root.join("explicit.work").as_str().into()));
+        let k_gw = b.go_cache_key(GO_PROBE_CACHE_TAG, &Some(gw_vars)).unwrap();
+        assert!(!k_gw.portable);
     }
 
     #[test]
