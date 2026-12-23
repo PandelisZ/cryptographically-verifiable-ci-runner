@@ -3778,6 +3778,134 @@ class CollectorTest < Minitest::Test
     assert_kind_of Array, deps["zoneinfoFiles"]
   end
 
+  def test_json_dump_fast_path_matches_general_escaping_and_key_order
+    script = <<~RUBY
+      require "json"
+      cases = [
+        { kind: "read", path: "/repo/app/models/widget.rb" },
+        { kind: "probe", path: %(/repo/weird "quote" \\\\slash\\n\\t\\r\\x01end) },
+        { kind: "module", path: "/repo/bin/bad_\\xff.rb".b },
+        { kind: "env", key: "FOO", where: "test.rb:1" },
+        { kind: "shared", base: "shared-1.jsonl", sha256: "abc", drop: [0, 2, 5] },
+        { kind: "meta", v: 1, ok: true, empty: nil, nested: [{ a: "x\\"y" }] }
+      ]
+      cases.each do |c|
+        dumped = VciCollector::Json.dump(c)
+        parsed = JSON.parse(dumped)
+        c.each do |k, v|
+          want = if v.is_a?(String) && !(v.encoding == Encoding::UTF_8 && v.valid_encoding?)
+                   v.encode("UTF-8", invalid: :replace, undef: :replace)
+                 else
+                   v
+                 end
+          if want.is_a?(Array)
+            raise "array mismatch: \#{parsed[k.to_s].inspect}" unless parsed[k.to_s].size == want.size
+          else
+            raise "mismatch for \#{k}: \#{parsed[k.to_s].inspect} != \#{want.inspect}" unless parsed[k.to_s] == want
+          end
+        end
+      end
+      fast = VciCollector::Json.dump({ kind: "read", path: "/a/b" })
+      raise "bad fast path: \#{fast}" unless fast == '{"kind":"read","path":"/a/b"}'
+      puts "JSON_OK"
+    RUBY
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => @out,
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo, "VCI_TEST_ID" => "json_test.rb",
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    out, err, st = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: @repo)
+    assert st.success?, err
+    assert_includes out, "JSON_OK"
+  end
+
+  def test_lookup_indexed_load_path_dot_dirs_dotfiles_and_cache_invalidation
+    put(".hidden/lib/dot_hit.rb", "DOT_HIT = true\n")
+    put("lib/in_repo.rb", "IN_REPO = true\n")
+    put("lib/sub/.rb", "DOT_RB_FEATURE = true\n")
+    ext_dir = File.join(@tmpdir, "ext_lp")
+    FileUtils.mkdir_p(ext_dir)
+    File.write(File.join(ext_dir, "ext_first.rb"), "EXT_FIRST = true\n")
+    recs = collect(<<~RUBY)
+      $LOAD_PATH.unshift(File.expand_path("lib", #{@repo.inspect}))
+      $LOAD_PATH.unshift(File.expand_path(".hidden/lib", #{@repo.inspect}))
+      $LOAD_PATH.unshift(#{ext_dir.inspect})
+      # 1. Hit in external entry ahead of repo entries: no repo probes for ext_first.
+      require "ext_first"
+      # 2. Hit in repo dot-directory (.hidden/lib): must NOT misclassify as relative /./.
+      require "dot_hit"
+      # 3. Dotfile feature named "sub/.rb": must resolve cleanly via lookup without false probes.
+      require "sub/.rb"
+      # 4. Missing subdir collapsed probe, then create the file under repo -> must invalidate!
+      $LOAD_PATH.unshift(File.expand_path("lib", #{@repo.inspect}))
+      begin
+        require "fresh_sub/a"
+      rescue LoadError
+      end
+      Dir.mkdir(File.join(#{@repo.inspect}, "lib/fresh_sub"))
+      File.write(File.join(#{@repo.inspect}, "lib/fresh_sub/b.rb"), "FRESH_B = true\\n")
+      require "fresh_sub/b"
+    RUBY
+    assert_empty taints(recs)
+    mods = paths(recs, "module")
+    probes = paths(recs, "probe")
+    assert_includes mods, ".hidden/lib/dot_hit.rb"
+    assert_includes mods, "lib/sub/.rb"
+    assert_includes mods, "lib/fresh_sub/b.rb"
+    refute probes.any? { |p| p.end_with?("ext_first.rb") }, "external hit ahead of repo must not probe repo: #{probes}"
+    # After creating lib/fresh_sub, collapsed probe for lib/fresh_sub must have expanded to lib/fresh_sub/a.rb.
+    assert_includes probes, "lib/fresh_sub/a.rb"
+  end
+
+  def test_gems_extension_dir_and_cache_file_safe_under_minitest_mock
+    script = <<~RUBY
+      require "minitest/mock"
+      fake_stub = Struct.new(:extension_dir, :base_dir, :full_name).new("/ext/foo-1.0", "/gems", "foo-1.0")
+      # Plain Object/Gem::Specification gets Object#stub from minitest/mock (arity 2+):
+      # extension_dir_of and cache_file_of must never call Object#stub on non-Bundler::StubSpecification.
+      plain = Struct.new(:extension_dir, :cache_file).new("/plain/ext", "/plain/cache/p-1.0.gem")
+      raise "plain ext" unless VciCollector::Gems.extension_dir_of(plain) == "/plain/ext"
+      raise "plain cache" unless VciCollector::Gems.cache_file_of(plain) == "/plain/cache/p-1.0.gem"
+      # Bundler::StubSpecification uses s.stub without calling s.extension_dir / s.cache_file.
+      module ::Bundler; end unless defined?(::Bundler)
+      unless defined?(::Bundler::StubSpecification)
+        class ::Bundler::StubSpecification
+          attr_reader :stub
+          def initialize(st) = @stub = st
+          def extension_dir = raise("should not hydrate extension_dir")
+          def cache_file = raise("should not hydrate cache_file")
+        end
+      end
+      bs = ::Bundler::StubSpecification.allocate
+      bs.instance_variable_set(:@stub, fake_stub)
+      raise "stub ext" unless VciCollector::Gems.extension_dir_of(bs) == "/ext/foo-1.0"
+      raise "stub cache" unless VciCollector::Gems.cache_file_of(bs) == "/gems/cache/foo-1.0.gem"
+      puts "STUB_OK"
+    RUBY
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => @out,
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo, "VCI_TEST_ID" => "stub_test.rb",
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    out, err, st = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: @repo)
+    assert st.success?, err
+    assert_includes out, "STUB_OK"
+  end
+
+  def test_batch_pipelined_preserves_order_nonzero_exit_and_crash_handling
+    put("test/test_helper.rb", "require 'minitest'\n")
+    put("test/a_test.rb", "require 'test_helper'\nclass ATest < Minitest::Test; def test_ok; assert true; end; end\n")
+    put("test/b_test.rb", "require 'test_helper'\nclass BTest < Minitest::Test; def test_fail; assert false, 'boom'; end; end\n")
+    put("test/c_test.rb", "require 'test_helper'\nclass CTest < Minitest::Test; def test_ok; assert true; end; end\n")
+    ids = %w[test/a_test.rb test/b_test.rb test/c_test.rb]
+    out = batch(ids, env: { "VCI_RAILS_SLOTS" => "1" })
+    refute_equal 0, out[:code], "batch must propagate non-zero exit from test/b_test.rb: #{out[:said]}"
+    file_rows = out[:status].select { |l| l.key?("id") }
+    assert_equal ids, file_rows.map { |l| l["id"] }, out[:said]
+    assert_equal [0, 1, 0], file_rows.map { |l| l["exit"] }, out[:said]
+    assert_equal({ "done" => true }, out[:status].last)
+  end
+
   # A batch file's output lines as vci reads them (rails.rs, read_batch):
   # when they name the lines the files of their boot share, those lines
   # (their content as named, but those dropped), then the file's own.

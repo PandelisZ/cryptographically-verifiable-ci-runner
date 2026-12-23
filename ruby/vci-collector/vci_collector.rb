@@ -450,6 +450,7 @@ module VciCollector
   @test_id = TEST_ID
   @busy_key = :__vci_collector_busy
   @records = {}      # [kind, abs] => true, insertion ordered
+  @rec_true = {}     # kind => { abs => true } fast mirror for @records[[kind, abs]] == true
   @delta = nil       # [kind, abs] => true: keys added/changed since Batch.share! base
   @env_keys = {}     # key => {where => true}
   @taints = []
@@ -458,7 +459,7 @@ module VciCollector
   # created it, truncated it, or renamed its own file onto it). Reads and
   # checks of it from then on are not inputs; earlier ones are.
   @produced = {}
-  @inodes = {}       # [dev, ino] => abs of files opened through File
+  @inodes = {}       # dev => { ino => abs } of files opened through File
   # abs => real path, for paths outside the repository that led elsewhere
   # (through a symlink) when they were used: the link may be gone by exit.
   @reals = {}
@@ -468,12 +469,15 @@ module VciCollector
   @lp_real_dir = {}
   @lp_children = {}
   @collapsed_probes = {}
+  @collapsed_by_e = {}
   @hooks_done = {}
   @hooks_dirty = true
+  @recheck_hooks = []
   @db_client_seen = false
   @ext_gem_n = -1
-  @ext_gem_index = nil
-  @ext_gem_dir_cache = nil
+  @ext_gem_seen = {}.compare_by_identity
+  @ext_gem_index = {}
+  @ext_gem_dir_cache = {}
   @ext_gem_fast_ok = nil
   @autoload_ns = {}     # autoload directory (abs) => namespace name
   @autoload_names = {}  # constant name looked up without loading => true
@@ -493,6 +497,27 @@ module VciCollector
         @delta[key] = true
       end
       @records[key] = val
+      if val == true
+        (@rec_true[key[0]] ||= {})[key[1]] = true
+      elsif (m = @rec_true[key[0]])
+        m.delete(key[1])
+      end
+      val
+    end
+
+    def record_true!(kind, abs)
+      rt = (@rec_true[kind] ||= {})
+      return true if rt[abs]
+      rt[abs] = true
+      key = [kind, abs]
+      @delta[key] = true if @delta && @records[key] != true
+      @records[key] = true
+    end
+
+    def delete_record(key)
+      @records.delete(key)
+      m = @rec_true[key[0]]
+      m.delete(key[1]) if m
     end
 
     def collect?
@@ -595,28 +620,47 @@ module VciCollector
 
     def fast_external_gem?(abs)
       return false unless defined?(::Gem) && ::Gem.respond_to?(:loaded_specs)
-      n = ::Gem.loaded_specs.size
+      specs = ::Gem.loaded_specs
+      n = specs.size
       return false if n.zero?
       if @ext_gem_n != n
-        @ext_gem_n = n
-        @ext_gem_dir_cache = {}
-        @ext_gem_index = quiet do
-          # Bail out if TMP_ROOT/OUT overlaps the repo (rare edge case).
-          if Output.any_ignored_in_repo?
-            @ext_gem_fast_ok = false
-            nil
-          else
-            @ext_gem_fast_ok = true
-            idx = {}
-            Gems.dirs.each do |d, s|
-              next if Gems.path_spec?(s)
-              idx[d] = true
+        quiet do
+          if @ext_gem_fast_ok.nil?
+            # Bail out if TMP_ROOT/OUT overlaps the repo (rare edge case).
+            @ext_gem_fast_ok = !Output.any_ignored_in_repo?
+          end
+          if @ext_gem_fast_ok
+            if n < @ext_gem_n || @ext_gem_seen.size > n
+              @ext_gem_seen.clear
+              @ext_gem_index.clear
+              @ext_gem_dir_cache.clear
             end
-            idx
+            added = false
+            specs.each_value do |s|
+              next if @ext_gem_seen[s]
+              @ext_gem_seen[s] = true
+              next if Gems.path_spec?(s)
+              if (gp = s.full_gem_path)
+                d = expand(gp) || Real.expand_path(gp)
+                if d && !@ext_gem_index[d]
+                  @ext_gem_index[d] = true
+                  added = true
+                end
+              end
+              if (!s.respond_to?(:extensions) || !s.extensions.empty?) && (ed = Gems.extension_dir_of(s))
+                d = expand(ed) || Real.expand_path(ed)
+                if d && !@ext_gem_index[d]
+                  @ext_gem_index[d] = true
+                  added = true
+                end
+              end
+            end
+            @ext_gem_dir_cache.delete_if { |_, v| !v } if added && !@ext_gem_dir_cache.empty?
           end
         end
+        @ext_gem_n = n
       end
-      return false unless @ext_gem_fast_ok && @ext_gem_index && !@ext_gem_index.empty?
+      return false unless @ext_gem_fast_ok && !@ext_gem_index.empty?
       return true if @ext_gem_index[abs]
       i = abs.rindex("/")
       return false if i.nil?
@@ -666,11 +710,11 @@ module VciCollector
     def add(kind, abs, walk: nil, where: nil, resolved: false)
       return unless abs
       abs = resolve(abs) unless resolved
-      return if (kind == :read || kind == :stat || kind == :readdir) && @produced[abs]
+      return if !@produced.empty? && (kind == :read || kind == :stat || kind == :readdir) && @produced[abs]
       # Already recorded as an unconditional input: skip caller_locations +
       # tooling? unless batch loader tracking or Zeitwerk autoload listing needs
       # to inspect this observation.
-      if walk.nil? && @records[[kind, abs]] == true &&
+      if walk.nil? && (rt = @rec_true[kind]) && rt[abs] &&
          !(Batch.on? && Batch.loader_candidate?(abs)) &&
          !(kind == :readdir && AUTOLOAD_LOOKUPS && Thread.current[:vci_autoload_ns])
         return
@@ -685,7 +729,7 @@ module VciCollector
          !(Batch.on? && Batch.loader_candidate?(abs)) &&
          !(kind == :readdir && AUTOLOAD_LOOKUPS && Thread.current[:vci_autoload_ns]) &&
          fast_external_gem?(abs)
-        record!([kind, abs], true) if kind == :read || kind == :readdir
+        record_true!(kind, abs) if kind == :read || kind == :readdir
         return
       end
       return if !inside?(abs, repo) && RESOLV_CONF.include?(abs) && resolv_loading?
@@ -710,10 +754,10 @@ module VciCollector
       if kind == :readdir && AUTOLOAD_LOOKUPS && (ns = Thread.current[:vci_autoload_ns])
         # Zeitwerk listing a directory to define its autoloads.
         @autoload_ns[abs] ||= ns
-        record!([:autoload_dir, abs], true)
+        record_true!(:autoload_dir, abs)
         return
       end
-      record!([kind, abs], true)
+      record_true!(kind, abs)
     end
 
     # A check realpath made of a component of `walk`, for code at `where`:
@@ -778,8 +822,9 @@ module VciCollector
     def resolve(abs)
       return abs if inside?(abs, repo)
       real = quiet do
-        dir = Real.dirname(abs)
-        if dir != abs
+        slash = abs.rindex("/")
+        if slash && slash < abs.bytesize - 1
+          dir = slash.zero? ? "/" : abs[0, slash]
           rdir = @parent_reals[dir]
           if rdir.nil? && Real.directory?(dir)
             rdir = @parent_reals[dir] = real_of(dir)
@@ -791,7 +836,7 @@ module VciCollector
               nil
             end
             if st && !st.symlink?
-              rdir == dir ? abs : File.join(rdir, Real.basename(abs))
+              rdir == dir ? abs : (rdir == "/" ? "/#{abs[(slash + 1)..]}" : "#{rdir}/#{abs[(slash + 1)..]}")
             end
           end
         end
@@ -980,7 +1025,7 @@ module VciCollector
 
     def remember_inode(abs, io = nil)
       st = quiet { io ? io.stat : Real.stat(abs) }
-      @inodes[[st.dev, st.ino]] = abs
+      (@inodes[st.dev] ||= {})[st.ino] = abs
     rescue StandardError
       nil
     end
@@ -992,7 +1037,8 @@ module VciCollector
       return unless collect? && !busy?
       st = quiet { io.stat }
       return if st.nil? || !st.file?
-      return if @inodes.key?([st.dev, st.ino])
+      dev_map = @inodes[st.dev]
+      return if dev_map && dev_map.key?(st.ino)
       taint("ruby:fd-open:#{io.fileno} at #{quiet { frame }} (a file opened where vci cannot see it)")
     rescue StandardError => e
       taint("ruby:fd-open:#{e.class}")
@@ -1037,9 +1083,14 @@ module VciCollector
       []
     end
 
-    # Compiled prefix of `lp_raw` up to and including the last repository load
-    # path entry: [[expanded, slash_prefix, mine], ...]. Cached while `lp_raw`,
-    # `Gem.path`, and (when any entry is non-absolute) `Dir.pwd` are unchanged.
+    # Compiled view of `lp_raw` up to and including the last repository load
+    # path entry: `[mine_entries, eslash_to_idx]`, where `mine_entries` holds
+    # `[idx, expanded, slash_prefix]` for repository entries only and
+    # `eslash_to_idx` maps `slash_prefix => first_idx` for entries `0..last_mine`.
+    # Cached while `lp_raw`, `Gem.path`, and (when any entry is non-absolute)
+    # `Dir.pwd` are unchanged.
+    EMPTY_LP_COMPILED = [[].freeze, {}.freeze].freeze
+
     def compiled_load_path(lp_raw)
       gp = defined?(::Gem) && ::Gem.respond_to?(:path) ? ::Gem.path : nil
       gp_same = @lp_gem_path.equal?(gp) && @lp_gem_path_n == gp&.size
@@ -1050,7 +1101,7 @@ module VciCollector
       pwd = nil
       expanded = lp_raw.map do |e|
         s = e.respond_to?(:to_path) ? e.to_path : e.to_s
-        if s.start_with?("/") && !s.include?("/.") && !s.end_with?("/.") && !s.end_with?("/..")
+        if s.start_with?("/") && !s.include?("/./") && !s.include?("/../") && !s.end_with?("/.", "/..")
           @lp_memo[s] ||= Real.expand_path(s)
         else
           all_abs = false
@@ -1058,13 +1109,23 @@ module VciCollector
         end
       end
       pwd = Real.dir_pwd unless all_abs
+      mine_entries = []
+      eslash_to_idx = {}
       last_mine = -1
-      items = expanded.each_with_index.map do |e, i|
-        mine = repo_entry?(e)
-        last_mine = i if mine
-        [e, e.end_with?("/") ? e : "#{e}/", mine]
+      expanded.each_with_index do |e, i|
+        e_slash = e.end_with?("/") ? e : "#{e}/"
+        eslash_to_idx[e_slash] ||= i
+        if repo_entry?(e)
+          mine_entries << [i, e, e_slash]
+          last_mine = i
+        end
       end
-      compiled = last_mine >= 0 ? items[0..last_mine] : []
+      compiled = if last_mine >= 0
+                   eslash_to_idx.delete_if { |_, idx| idx > last_mine }
+                   [mine_entries, eslash_to_idx]
+                 else
+                   EMPTY_LP_COMPILED
+                 end
       @lp_prev_raw = lp_raw
       @lp_all_abs = all_abs
       @lp_prev_pwd = pwd
@@ -1072,7 +1133,7 @@ module VciCollector
       @lp_gem_path_n = gp&.size
       @lp_compiled = compiled
     rescue StandardError
-      []
+      EMPTY_LP_COMPILED
     end
 
     # A load path entry of the repository's own code: inside the
@@ -1146,6 +1207,7 @@ module VciCollector
       unless @lp_real_dir.empty?
         @lp_real_dir.delete_if { |e, _| inside?(e, abs) || inside?(abs, e) }
       end
+      @collapsed_by_e.clear unless @collapsed_by_e.empty?
       return if @collapsed_probes.empty?
       expand = nil
       @collapsed_probes.each_key do |child|
@@ -1161,7 +1223,7 @@ module VciCollector
             candidate_suffixes(feat).each do |s|
               c = "#{e_slash}#{s}"
               next if @produced[c]
-              record!([Real.exist?(c) ? :read : :probe, c], true)
+              record_true!(Real.exist?(c) ? :read : :probe, c)
             end
           end
         end
@@ -1175,44 +1237,64 @@ module VciCollector
     def lookup(feature, hit, lp_raw)
       return unless collect?
       quiet do
-        entries = compiled_load_path(lp_raw)
-        return if entries.empty?
+        mine_entries, eslash_to_idx = compiled_load_path(lp_raw)
+        return if mine_entries.empty?
         suffixes = nil
-        slash_idx = feature.rindex("/")
-        parent_rel = slash_idx ? feature[0, slash_idx] : nil
+        hit_idx = nil
+        if hit
+          hlen = hit.bytesize
+          flen = feature.bytesize
+          if hit.end_with?(".rb") && !feature.end_with?(".rb", ".so", ".bundle", ".o", ".dll")
+            if hlen > flen + 3 && hit.byteslice(hlen - flen - 3, flen) == feature
+              hit_idx = eslash_to_idx[hit.byteslice(0, hlen - flen - 3)]
+            end
+          elsif feature.end_with?(".rb") && flen > 3 && !feature.end_with?("/.rb")
+            if hlen > flen && hit.end_with?(feature)
+              hit_idx = eslash_to_idx[hit.byteslice(0, hlen - flen)]
+            end
+          else
+            suffixes = candidate_suffixes(feature)
+            suffixes.each do |s|
+              slen = s.bytesize
+              next unless hlen > slen && hit.end_with?(s)
+              idx = eslash_to_idx[hit.byteslice(0, hlen - slen)]
+              hit_idx = idx if idx && (hit_idx.nil? || idx < hit_idx)
+            end
+          end
+        end
+        return if hit_idx && mine_entries[0][0] > hit_idx
+
+        parent_rel = nil
+        parent_rel_computed = false
         first_slash = feature.index("/")
         safe_ascii = feature.ascii_only? && !feature.include?("\\") && !feature.include?("//") && !feature.include?("/.")
         first_seg = first_slash && first_slash.positive? && safe_ascii ? feature[0, first_slash] : nil
         first_seg = nil if first_seg == "." || first_seg == ".."
-        first_seg_down = first_seg ? first_seg.downcase : nil
-        entries.each do |e, e_slash, mine|
-          hit_here = hit && hit.start_with?(e_slash)
-          next unless mine || hit_here
-          if hit_here
-            suffixes ||= candidate_suffixes(feature)
-            matched = false
-            suffixes.each do |s|
-              if "#{e_slash}#{s}" == hit
-                matched = true
-                break
-              end
-            end
-            if matched
-              if mine
-                suffixes.each do |s|
-                  c = "#{e_slash}#{s}"
-                  break if c == hit
-                  record!([:probe, c], true)
-                end
+        first_seg_down = nil
+        mine_entries.each do |idx, e, e_slash|
+          if hit_idx
+            return if idx > hit_idx
+            if idx == hit_idx
+              suffixes ||= candidate_suffixes(feature)
+              suffixes.each do |s|
+                c = "#{e_slash}#{s}"
+                break if c == hit
+                record_true!(:probe, c)
               end
               return
             end
           end
-          next unless mine
+          if first_seg
+            by_e = (@collapsed_by_e[e] ||= {})
+            if (feats = by_e[first_seg])
+              feats[feature] = true
+              next
+            end
+          end
           children = lp_children(e)
           if children
             exact, down = children
-            if first_seg && !exact.key?(first_seg) && !down.key?(first_seg_down)
+            if first_seg && !exact.key?(first_seg) && !down.key?(first_seg_down ||= first_seg.downcase)
               # `e` and all ancestors up to `repo` are real non-symlink
               # directories and `e/first_seg` is absent: no nested path
               # `e/first_seg/...` can exist without creating `e/first_seg`
@@ -1221,28 +1303,36 @@ module VciCollector
               child = "#{e_slash}#{first_seg}"
               entry = @collapsed_probes[child]
               if entry
-                entry[1][feature] = true
+                feats = entry[1]
+                feats[feature] = true
               else
-                @collapsed_probes[child] = [e_slash, { feature => true }]
-                record!([:probe, child], true)
+                feats = { feature => true }
+                @collapsed_probes[child] = [e_slash, feats]
+                record_true!(:probe, child)
               end
+              (@collapsed_by_e[e] ||= {})[first_seg] = feats
               next
             end
             suffixes ||= candidate_suffixes(feature)
             if !first_slash && safe_ascii && feature != "." && feature != ".." &&
                suffixes.none? { |s| exact.key?(s) || down.key?(s.downcase) }
-              suffixes.each { |s| record!([:probe, "#{e_slash}#{s}"], true) }
+              suffixes.each { |s| record_true!(:probe, "#{e_slash}#{s}") }
               next
             end
           else
             suffixes ||= candidate_suffixes(feature)
           end
+          unless parent_rel_computed
+            parent_rel_computed = true
+            slash_idx = feature.rindex("/")
+            parent_rel = slash_idx ? feature[0, slash_idx] : nil
+          end
           if parent_rel && suffixes.size > 1 && !Real.directory?("#{e_slash}#{parent_rel}")
-            suffixes.each { |s| record!([:probe, "#{e_slash}#{s}"], true) }
+            suffixes.each { |s| record_true!(:probe, "#{e_slash}#{s}") }
           else
             suffixes.each do |s|
               c = "#{e_slash}#{s}"
-              record!([Real.exist?(c) ? :read : :probe, c], true)
+              record_true!(Real.exist?(c) ? :read : :probe, c)
             end
           end
         end
@@ -1928,19 +2018,30 @@ module VciCollector
               flush
               Process.exit!(1)
             end
-            collect_garbage! if files.size >= 8
+            collect_garbage! if should_gc_for_fork?(files.size)
           end
         end
-        first = 0
-        files.each do |f|
+        results = Array.new(files.size)
+        inflight = []
+        reap_child = lambda do |cidx, cpid, cf|
+          _, st = Process.wait2(cpid)
+          results[cidx] = { id: cf, exit: st.exitstatus, ok: st.success? }
+        end
+        files.each_with_index do |f, idx|
           if why
-            status(id: f, why: why)
+            results[idx] = { id: f, why: why }
             next
           end
           before = tmp_entries
           disconnect
+          pipeline = BOOT_PROBE_FILE.nil? && !Zygote.on? && idx < files.size - 1
+          done_r, done_w = pipeline ? VciCollector.quiet { IO.pipe } : [nil, nil]
           pid = fork_own
           if pid.nil?
+            if done_r
+              done_r.close
+              @tests_done_w = done_w
+            end
             if pending_share
               pending_share[:p_done_r].close
               @pending_share = { done_r: pending_share[:f_done_r], data_path: pending_share[:data_path],
@@ -1948,22 +2049,48 @@ module VciCollector
             end
             return f
           end
+          done_w.close if done_w
           if pending_share
             pending_share[:f_done_r].close
+            # Overlap parent full GC with share_pid and File #1 when the
+            # post-boot heap is low on free slots or close to a major GC
+            # threshold (old_objects / oldmalloc_increase_bytes), so Files #2..N
+            # inherit a clean swept heap without repeating major GCs after fork.
+            if should_gc_for_fork?(files.size)
+              collect_garbage!(full_mark: true)
+            end
             finish_share_async(pending_share)
           end
-          _, st = Process.wait2(pid)
+          if done_r
+            sig = VciCollector.quiet { done_r.read(1) }
+            done_r.close
+            if sig == "D"
+              inflight << [idx, pid, f]
+            else
+              reap_child.call(idx, pid, f)
+            end
+          else
+            reap_child.call(idx, pid, f)
+          end
           if pending_share
             VciCollector.quiet { File.unlink(pending_share[:data_path]) rescue nil }
             pending_share = nil
-            collect_garbage! if files.size >= 8
           end
-          status(id: f, exit: st.exitstatus)
-          first = st.exitstatus || 1 if first.zero? && !st.success?
           changed = tmp_cleanup(before)
           unless changed.empty?
             why = "the process of #{f} changed #{changed.first(3).join(", ")} in vci's temp directory, which the " \
                   "files after it in the batch would see: they run on their own"
+          end
+        end
+        inflight.each { |cidx, cpid, cf| reap_child.call(cidx, cpid, cf) }
+        first = 0
+        results.each do |r|
+          next unless r
+          if r.key?(:why)
+            status(id: r[:id], why: r[:why])
+          else
+            status(id: r[:id], exit: r[:exit])
+            first = r[:exit] || 1 if first.zero? && !r[:ok]
           end
         end
         flush
@@ -2838,7 +2965,7 @@ module VciCollector
       # A file's process: from now on a one-file run of `id`.
       def become(id)
         @target = id
-        (@loader_checks || {}).each_key { |k| VciCollector.records.delete(k) unless ids[k[1]] == id }
+        (@loader_checks || {}).each_key { |k| VciCollector.delete_record(k) unless ids[k[1]] == id }
         @forked_at = VciCollector.records.size
         VciCollector.instance_variable_set(:@pid, Process.pid)
         VciCollector.instance_variable_set(:@test_id, id)
@@ -2878,9 +3005,46 @@ module VciCollector
       # (each one copied): on vex-api the files' processes spent 40% less
       # time in the garbage collector, 0.04 s each. Nothing a test sees
       # changes but when garbage is collected.
-      def collect_garbage!(**line)
+      def should_gc_for_fork?(n_files)
+        return true if n_files >= 8
+        return false if n_files < 2
+        st = ::GC.stat
+        st[:heap_free_slots].to_i < 12_000 ||
+          (st[:old_objects_limit].to_i > 0 && st[:old_objects].to_i * 5 >= st[:old_objects_limit].to_i * 4) ||
+          (st[:oldmalloc_increase_bytes_limit].to_i > 0 &&
+           st[:oldmalloc_increase_bytes].to_i * 5 >= st[:oldmalloc_increase_bytes_limit].to_i * 4)
+      rescue StandardError
+        n_files >= 8
+      end
+
+      def tests_done_pending?
+        !@tests_done_w.nil?
+      end
+
+      def signal_tests_done!
+        w = @tests_done_w
+        return unless w
+        @tests_done_w = nil
+        VciCollector.quiet do
+          w.write("D")
+          w.close
+        end
+      rescue StandardError
+        nil
+      end
+
+      def close_tests_done!
+        w = @tests_done_w
+        return unless w
+        @tests_done_w = nil
+        VciCollector.quiet { w.close }
+      rescue StandardError
+        nil
+      end
+
+      def collect_garbage!(full_mark: true, **line)
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        ::GC.start(full_mark: true, immediate_sweep: true)
+        ::GC.start(full_mark: full_mark, immediate_sweep: true)
         status(**line, gc_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round)
       rescue StandardError
         nil
@@ -3360,7 +3524,7 @@ module VciCollector
       # out: each file's process keeps its own file's only.
       def shared_output(name, on_ready: nil)
         vc = VciCollector
-        (@loader_checks || {}).each_key { |k| vc.records.delete(k) }
+        (@loader_checks || {}).each_key { |k| vc.delete_record(k) }
         sf = DB.schema_files_if_loaded
         (sf || []).each { |f| vc.schema_input(f) }
         if Probe.boot_captured? && !Probe.write_boot_probe!
@@ -4400,7 +4564,9 @@ if VciCollector.collect?
       # Process._fork (Ruby 3.1+), including Rails' parallel test workers.
       def _fork
         VciCollector.taint("process:fork") unless VciCollector::Batch.own_fork?
-        super
+        pid = super
+        VciCollector::Batch.close_tests_done! if pid.nil? && !VciCollector::Batch.own_fork?
+        pid
       end
 
       def daemon(*args)
@@ -4590,7 +4756,7 @@ if VciCollector.collect?
     iseq = tp.instruction_sequence
     path = iseq.absolute_path || iseq.path
     next if !VciCollector::SCRIPT.empty? && path == VciCollector::SCRIPT
-    VciCollector.record!([:module, path], true) if path.is_a?(String) && path.start_with?("/")
+    VciCollector.record_true!(:module, path) if path.is_a?(String) && path.start_with?("/")
     VciCollector.after_require
   end
   VciCollector::TP_COMPILED.enable
@@ -4802,7 +4968,7 @@ module VciCollector
   # (and `sub_const` when given) in C before entering `quiet` or invoking the proc.
   HOOK_SPECS = [
     [:minitest, :Minitest, nil, HOOKS[:minitest]],
-    [:rspec, :RSpec, nil, HOOKS[:rspec]],
+    [:rspec, :RSpec, :Core, HOOKS[:rspec]],
     [:simplecov, :SimpleCov, nil, HOOKS[:simplecov]],
     [:simplecov_history, :SimpleCov, :History, HOOKS[:simplecov_history]],
     [:simplecov_json_commit, :SimpleCov, :Formatter, HOOKS[:simplecov_json_commit]],
@@ -4819,12 +4985,12 @@ module VciCollector
     [:vips, :Vips, nil, HOOKS[:vips]],
     [:zlib, :Zlib, nil, HOOKS[:zlib]],
     [:etc, :Etc, nil, HOOKS[:etc]],
-    [:openssl, :OpenSSL, nil, HOOKS[:openssl]],
+    [:openssl, :OpenSSL, :SSL, HOOKS[:openssl]],
     [:openssl_provider, :OpenSSL, :Provider, HOOKS[:openssl_provider]],
     [:openssl_engine, :OpenSSL, :Engine, HOOKS[:openssl_engine]],
     [:prism, :Prism, nil, HOOKS[:prism]],
     [:sqlite3, :SQLite3, nil, HOOKS[:sqlite3]],
-    [:nokogiri, :Nokogiri, nil, HOOKS[:nokogiri]]
+    [:nokogiri, :Nokogiri, :XSLT, HOOKS[:nokogiri]]
   ].freeze
 
   # Constant names whose definition triggers after_require.
@@ -4832,7 +4998,7 @@ module VciCollector
     Minitest Rails Application Configuration ActiveSupport TestCase BasicSocket Socket PTY Fiddle Function Handle
     Zeitwerk Loader FFI Library DynamicLibrary Zlib GzipReader SQLite3 Database PG Connection Mysql2 Client Trilogy
     Nokogiri XML Document Node Reader Schema RelaxNG SAX ParserContext XSLT Stylesheet ParseOptions
-    RSpec Runner Reporter ConfigurationOptions ConfigurationManager World SimpleCov History Formatter JSONFormatter
+    RSpec Core Runner Reporter ConfigurationOptions ConfigurationManager World SimpleCov History Formatter JSONFormatter
     ResultHashFormatter CodeStatistics Prism Example VariadicInvoker Vips Operation Image Etc OpenSSL X509 Store
     StoreContext SSL SSLContext SSLSocket Config Provider Engine
   ].each_with_object({}) { |n, h| h[n] = true }.freeze
@@ -4846,12 +5012,13 @@ module VciCollector
 
     # Called after every require/load: hook libraries as they appear.
     def after_require
-      return if @in_after_require || (!@hooks_dirty && !@db_client_seen)
+      return if @in_after_require || (!@hooks_dirty && @recheck_hooks.empty? && !@db_client_seen)
       @in_after_require = true
       begin
         if @hooks_dirty
           @hooks_dirty = false
           pending = (@pending_hooks ||= HOOK_SPECS.dup)
+          @recheck_hooks.clear
           i = 0
           removed = false
           while i < pending.size
@@ -4918,9 +5085,9 @@ module VciCollector
               removed = true
             else
               # Top/sub constant is present and not an autoload, so its file
-              # may still be defining methods/inner constants: recheck on the
-              # next require/const_added boundary.
-              @hooks_dirty = true
+              # may still be defining methods/inner constants: recheck only
+              # this hook on the next require/compile boundary.
+              @recheck_hooks << entry
             end
             i += 1
           end
@@ -4937,6 +5104,34 @@ module VciCollector
                      end
             @db_client_seen = true if has_db
           end
+        elsif !@recheck_hooks.empty?
+          recheck = @recheck_hooks
+          j = 0
+          removed = false
+          while j < recheck.size
+            entry = recheck[j]
+            name = entry[0]
+            if @hooks_done[name]
+              recheck[j] = nil
+              removed = true
+              j += 1
+              next
+            end
+            done = false
+            quiet do
+              done = entry[3].call(self)
+            rescue StandardError => e
+              taint("vci:hook-failed:#{name}:#{e.class}: #{e.message}")
+              done = true
+            end
+            if done
+              @hooks_done[name] = true
+              recheck[j] = nil
+              removed = true
+            end
+            j += 1
+          end
+          recheck.compact! if removed
         end
         if @db_client_seen && collect?
           quiet { install_db_clients }
@@ -6890,16 +7085,73 @@ module VciCollector
       out << "\""
     end
 
-    def dump(v)
-      case v
-      when Hash then "{" + v.map { |k, x| "#{str(k)}:#{dump(x)}" }.join(",") + "}"
-      when Array then "[" + v.map { |x| dump(x) }.join(",") + "]"
-      when Integer then v.to_s
-      when true then "true"
-      when false then "false"
-      when nil then "null"
-      else str(v)
+    def append_str(out, s)
+      s = s.to_s
+      unless (s.encoding == Encoding::UTF_8 && s.valid_encoding?) || (s.encoding.ascii_compatible? && s.ascii_only?)
+        s = s.encode("UTF-8", invalid: :replace, undef: :replace)
       end
+      out << "\""
+      if ESCAPED.match?(s)
+        s.each_char do |c|
+          out << case c
+                 when "\"" then "\\\""
+                 when "\\" then "\\\\"
+                 when "\n" then "\\n"
+                 when "\r" then "\\r"
+                 when "\t" then "\\t"
+                 else c.ord < 0x20 ? format("\\u%04x", c.ord) : c
+                 end
+        end
+      else
+        out << s
+      end
+      out << "\""
+    end
+
+    def append(out, v)
+      case v
+      when Hash
+        out << "{"
+        first = true
+        v.each do |k, x|
+          if first
+            first = false
+          else
+            out << ","
+          end
+          append_str(out, k)
+          out << ":"
+          append(out, x)
+        end
+        out << "}"
+      when Array
+        out << "["
+        first = true
+        v.each do |x|
+          if first
+            first = false
+          else
+            out << ","
+          end
+          append(out, x)
+        end
+        out << "]"
+      when Integer then out << v.to_s
+      when true then out << "true"
+      when false then out << "false"
+      when nil then out << "null"
+      else append_str(out, v)
+      end
+    end
+
+    def dump(v)
+      if v.is_a?(Hash) && v.size == 2 && (k = v[:kind]).is_a?(String) && (p = v[:path]).is_a?(String) &&
+         v.each_key { |key| break key == :kind } &&
+         !ESCAPED.match?(k) && !ESCAPED.match?(p) &&
+         ((p.encoding == Encoding::UTF_8 && p.valid_encoding?) || (p.encoding.ascii_compatible? && p.ascii_only?))
+        return "{\"kind\":\"#{k}\",\"path\":\"#{p}\"}"
+      end
+      append(+"", v)
     end
   end
 
@@ -6937,12 +7189,42 @@ module VciCollector
     end
 
     # [[dir, spec]], longest first.
+    # `Bundler::StubSpecification#extension_dir` delegates through `method_missing`
+    # to `to_spec` (reading and evaluating every .gemspec from disk, ~10 ms).
+    # Its underlying `Gem::StubSpecification` (`s.stub`) already implements
+    # `extension_dir` in memory with zero disk I/O. Guard with `is_a?` rather
+    # than `respond_to?(:stub)` because `minitest/mock` defines `Object#stub`.
+    def extension_dir_of(s)
+      if defined?(::Bundler::StubSpecification) && s.is_a?(::Bundler::StubSpecification) &&
+         (st = s.stub) && st.respond_to?(:extension_dir)
+        return st.extension_dir
+      end
+      s.respond_to?(:extension_dir) ? s.extension_dir : nil
+    end
+
+    # `Bundler::StubSpecification#cache_file` delegates through `method_missing`
+    # to `to_spec` (reading and evaluating every .gemspec from disk, ~10+ ms).
+    # RubyGems defines `Gem::Specification#cache_file` as
+    # `File.join(base_dir, "cache", "#{full_name}.gem")`; `s.stub` already holds
+    # `base_dir` and `full_name` in memory with zero disk I/O.
+    def cache_file_of(s)
+      if defined?(::Bundler::StubSpecification) && s.is_a?(::Bundler::StubSpecification) &&
+         (st = s.stub) &&
+         st.respond_to?(:base_dir) && (bd = st.base_dir) &&
+         st.respond_to?(:full_name) && (fn = st.full_name)
+        return "#{bd}/cache/#{fn}.gem"
+      end
+      s.respond_to?(:cache_file) ? s.cache_file : nil
+    end
+
     def dirs
       specs
       @dirs ||= specs.flat_map do |s|
         d = []
         d << [File.expand_path(s.full_gem_path), s] if s.full_gem_path
-        d << [File.expand_path(s.extension_dir), s] if s.respond_to?(:extension_dir) && s.extension_dir
+        if (ed = extension_dir_of(s))
+          d << [File.expand_path(ed), s]
+        end
         d
       end.sort_by { |p, _| -p.length }
     end
@@ -7530,6 +7812,15 @@ module VciCollector
         return
       end
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      if Batch.tests_done_pending?
+        Batch.disconnect
+        begin
+          $stdout.flush
+          $stderr.flush
+        rescue StandardError
+          nil
+        end
+      end
       Batch.await_share!
       # The schema files of the test databases (DB.schema_files).
       VciCollector.quiet { DB.schema_files }.each { |f| VciCollector.schema_input(f) }
@@ -7747,7 +8038,7 @@ module VciCollector
           in_repo = vc.inside?(abs, repo)
           in_repo_gem_root = in_repo && gems_in_repo &&
                              (single_gem_root ? vc.inside?(abs, single_gem_root) : repo_gem_roots.any? { |r| vc.inside?(abs, r) })
-          if allow_defer && (kind == :module || kind == :read || kind == :stat) &&
+          if allow_defer && (kind == :module || kind == :read || kind == :stat || kind == :probe || kind == :readdir) &&
              (!in_repo || in_repo_gem_root)
             deferred << [[kind, abs], by]
             next
@@ -7846,6 +8137,7 @@ module VciCollector
       taints.concat(DB.taints) unless shared
       lap.call(:db_ms)
       on_ready.call if on_ready
+      Batch.signal_tests_done! if !shared && Batch.tests_done_pending?
       if fold_prep
         lines = apply_fold_probes(lines, fold_prep, seen, listed, folded)
         lap.call(:fold_ms)
@@ -8554,7 +8846,7 @@ module VciCollector
           eligible.each do |kind, s, files|
             next unless kind == :gem
             next if done[:gems].key?(s.full_name) && files.all? { |f| known.key?([s.full_name, f]) }
-            archive = s.respond_to?(:cache_file) ? s.cache_file : nil
+            archive = Gems.cache_file_of(s)
             next unless archive
             archive_st = begin
               Real.lstat(archive)
@@ -8601,7 +8893,7 @@ module VciCollector
       eligible.each do |kind, s, _|
         next unless kind == :gem
         next if done[:gems].key?(s.full_name)
-        archive = s.respond_to?(:cache_file) ? s.cache_file : nil
+        archive = Gems.cache_file_of(s)
         next unless archive && !seen_archives[archive] && !(@archive_sha256 && @archive_sha256.key?(archive))
         next unless VciCollector.quiet { Real.file?(archive) }
         seen_archives[archive] = true
@@ -8632,7 +8924,7 @@ module VciCollector
       seen_idx = {}
       pending.each do |kind, s, _, todo|
         next unless kind == :cmp && !todo.empty?
-        archive = s.cache_file
+        archive = Gems.cache_file_of(s)
         next if seen_idx[archive] || (@indexes && @indexes.key?(archive))
         seen_idx[archive] = true
         needed_archives << archive
@@ -8649,7 +8941,7 @@ module VciCollector
           next unless kind == :cmp && !todo.empty?
           root = (meta = verify_meta[s.full_name]) ? meta[1] : Real.expand_path(s.full_gem_path)
           prefix = "#{root}/"
-          index = archive_index(s.cache_file)
+          index = archive_index(Gems.cache_file_of(s))
           want = {}
           todo.each do |f|
             next unless VciCollector.inside?(f, root) && Real.file?(f)
@@ -8679,7 +8971,7 @@ module VciCollector
         end
         todo = payload
         unless todo.empty?
-          compare(s, s.cache_file, todo, digests: digests, want: wants_by_spec[s.full_name]).each do |f, r|
+          compare(s, Gems.cache_file_of(s), todo, digests: digests, want: wants_by_spec[s.full_name]).each do |f, r|
             known[[s.full_name, f]] = r
           end
           if use_verify_cache && (meta = verify_meta[s.full_name]) &&
@@ -8899,7 +9191,7 @@ module VciCollector
     # What is wrong with a gem's archive itself, before any of its files is
     # compared with it: [] or [taint].
     def gem_problems(s)
-      archive = s.respond_to?(:cache_file) ? s.cache_file : nil
+      archive = Gems.cache_file_of(s)
       unless archive && VciCollector.quiet { Real.file?(archive) }
         return ["ruby:gem-unverifiable:#{s.full_name} (no #{s.full_name}.gem in the RubyGems cache to check its installed files against; reinstall it with `gem install --local` or `bundle install --redownload`)"]
       end
@@ -9184,6 +9476,7 @@ module VciCollector
     end
 
     VERIFY_MAGIC = "VCI-GEM-VERIFY-V1\n"
+    VERIFY_MAGIC_BIN = VERIFY_MAGIC.b.freeze
     STAT_PACK = "q>q>Q>q>L>q>L>L>"
     STAT_BYTES = 52
 
@@ -9286,15 +9579,16 @@ module VciCollector
 
     def decode_verify(raw, expected_key, digest: fast_sha256)
       return nil unless raw.is_a?(String)
-      bin = raw.b
-      header_len = VERIFY_MAGIC.bytesize + 65 + 65
+      bin = raw.encoding == Encoding::BINARY ? raw : raw.b
+      magic_len = VERIFY_MAGIC.bytesize
+      header_len = magic_len + 65 + 65
       return nil if bin.bytesize < header_len + 32 + STAT_BYTES + 4
-      return nil unless bin.start_with?(VERIFY_MAGIC.b)
-      return nil unless bin.byteslice(VERIFY_MAGIC.bytesize, 65) == "#{expected_key}\n".b
-      body_sha_line = bin.byteslice(VERIFY_MAGIC.bytesize + 65, 65)
-      return nil unless body_sha_line.end_with?("\n".b)
+      return nil unless bin.start_with?(VERIFY_MAGIC_BIN)
+      return nil unless bin.byteslice(magic_len, 64) == expected_key && bin.getbyte(magic_len + 64) == 10
+      body_sha_off = magic_len + 65
+      return nil unless bin.getbyte(body_sha_off + 64) == 10
       body = bin.byteslice(header_len, bin.bytesize - header_len)
-      return nil unless sha256_bytes_hex(body, digest).b == body_sha_line.byteslice(0, 64)
+      return nil unless sha256_bytes_hex(body, digest) == bin.byteslice(body_sha_off, 64)
 
       archive_sha_hex = body.byteslice(0, 32).unpack1("H*")
       archive_stat = body.byteslice(32, STAT_BYTES)
@@ -9321,9 +9615,12 @@ module VciCollector
 
     def load_cached_verify(key_hex, digest: fast_sha256)
       verify_cache_dirs.each do |dir|
-        path = Real.join(dir, "#{key_hex}.vfy")
-        next unless VciCollector.quiet { Real.exist?(path) }
-        raw = VciCollector.quiet { Real.binread(path) }
+        path = "#{dir}/#{key_hex}.vfy"
+        raw = begin
+          VciCollector.quiet { Real.binread(path) }
+        rescue SystemCallError
+          next
+        end
         entry = decode_verify(raw, key_hex, digest: digest)
         return entry unless entry.nil?
       end
@@ -9866,8 +10163,8 @@ module VciCollector
           p = VciCollector.expand(s.full_gem_path) || Real.expand_path(s.full_gem_path)
           gem_paths << p if Real.directory?(p)
         end
-        if s.respond_to?(:extensions) && !s.extensions.empty? && s.respond_to?(:extension_dir) && s.extension_dir
-          p = VciCollector.expand(s.extension_dir) || Real.expand_path(s.extension_dir)
+        if s.respond_to?(:extensions) && !s.extensions.empty? && (ed = Gems.extension_dir_of(s))
+          p = VciCollector.expand(ed) || Real.expand_path(ed)
           gem_paths << p if Real.directory?(p)
         end
         if s.respond_to?(:loaded_from) && s.loaded_from && Real.file?(s.loaded_from.to_s)
