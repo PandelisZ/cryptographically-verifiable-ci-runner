@@ -38,6 +38,7 @@ use std::io::Write as _;
 use std::sync::{Mutex, mpsc};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
 
 use super::{
     Artifact, BuildRun, CargoAdapter, Dependency, LIB_KINDS, Locked, Package, PkgId, RunCtx,
@@ -109,8 +110,8 @@ impl BuildConfigKey {
 }
 
 /// Feature request placed on a dependency package.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct FeatureReq {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct FeatureReq {
     default_features: bool,
     features: BTreeSet<String>,
 }
@@ -134,29 +135,29 @@ impl FeatureReq {
 
 /// Exact feature-unification and lockfile reachability summary for one
 /// workspace member built alone (`cargo test --manifest-path <pkg>/Cargo.toml`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct PkgFeatureGraph {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PkgFeatureGraph {
     /// Workspace member lockfile index -> enabled features (target: normal + dev).
-    target_member_feats: BTreeMap<usize, BTreeSet<String>>,
+    pub(super) target_member_feats: BTreeMap<usize, BTreeSet<String>>,
     /// Workspace member lockfile index -> enabled features (host: build + proc-macro).
-    host_member_feats: BTreeMap<usize, BTreeSet<String>>,
+    pub(super) host_member_feats: BTreeMap<usize, BTreeSet<String>>,
     /// Direct non-workspace dependency lockfile index -> feature request (target).
-    target_ext_reqs: BTreeMap<usize, FeatureReq>,
+    pub(super) target_ext_reqs: BTreeMap<usize, FeatureReq>,
     /// Direct non-workspace dependency lockfile index -> feature request (host).
-    host_ext_reqs: BTreeMap<usize, FeatureReq>,
+    pub(super) host_ext_reqs: BTreeMap<usize, FeatureReq>,
     /// For each direct non-workspace dependency, every lockfile index reachable
     /// from it through `Cargo.lock` (including itself).
-    ext_reach: BTreeMap<usize, BTreeSet<usize>>,
+    pub(super) ext_reach: BTreeMap<usize, BTreeSet<usize>>,
     /// Weak feature requests (`dep?/feat`) on inactive optional dependencies:
     /// target lockfile index -> requested feature names.
-    weak_reqs: BTreeMap<usize, BTreeSet<String>>,
+    pub(super) weak_reqs: BTreeMap<usize, BTreeSet<String>>,
     /// Every lockfile index reachable when testing this member alone.
-    reach: BTreeSet<usize>,
+    pub(super) reach: BTreeSet<usize>,
 }
 
 /// Result of statically analysing a workspace member's feature graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum MemberGraph {
+pub(super) enum MemberGraph {
     /// Feature unification could not be proven statically (e.g. unparseable
     /// target cfg or ambiguous lockfile edge): warm up alone.
     Opaque,
@@ -190,14 +191,56 @@ struct WarmedBatch {
 struct WarmedPkg {
     batch_idx: usize,
     is_solo: bool,
+    from_receipt: bool,
     graph: Option<PkgFeatureGraph>,
 }
 
 /// All warm-up build outputs available for `prepare()` to reuse.
 #[derive(Default)]
-struct Warmed {
+pub(super) struct Warmed {
     batches: Vec<WarmedBatch>,
     by_dir: BTreeMap<Utf8PathBuf, WarmedPkg>,
+}
+
+impl Warmed {
+    /// Register one package whose build artifacts and metadata were verified
+    /// against an on-disk [`super::receipt::BuildReceipt`].
+    pub(super) fn insert_verified_pkg(
+        &mut self,
+        canon_dir: Utf8PathBuf,
+        graph: PkgFeatureGraph,
+        arts: Vec<Artifact>,
+        runs: Vec<BuildRun>,
+        rustc_used: Option<String>,
+    ) {
+        let batch_idx = self.batches.len();
+        self.batches.push(WarmedBatch {
+            arts,
+            runs,
+            rustc_used,
+        });
+        self.by_dir.insert(
+            canon_dir,
+            WarmedPkg {
+                batch_idx,
+                is_solo: true,
+                from_receipt: true,
+                graph: Some(graph),
+            },
+        );
+    }
+}
+
+/// Fresh build outputs captured during `run_units` that can be persisted as
+/// [`super::receipt::BuildReceipt`] entries once every unit of the package
+/// passes without taints.
+pub(super) struct FreshBuildRecord {
+    pub(super) canon_dir: Utf8PathBuf,
+    pub(super) graph: PkgFeatureGraph,
+    pub(super) arts: Vec<Artifact>,
+    pub(super) runs: Vec<BuildRun>,
+    pub(super) rustc_used: Option<String>,
+    pub(super) is_root_test: bool,
 }
 
 /// Whether artifact `a` is the test harness of `kind`.
@@ -216,11 +259,11 @@ fn is_unit_target(a: &Artifact, kind: &UnitKind) -> bool {
         }
 }
 
-fn is_lib_like(a: &Artifact) -> bool {
+pub(super) fn is_lib_like(a: &Artifact) -> bool {
     LIB_KINDS.iter().any(|k| a.kind.iter().any(|x| x == k))
 }
 
-fn is_custom_build(a: &Artifact) -> bool {
+pub(super) fn is_custom_build(a: &Artifact) -> bool {
     a.kind.iter().any(|x| x == "custom-build")
 }
 
@@ -293,7 +336,7 @@ fn resolve_lock_dep(lock: &[Locked], spec: &str) -> Option<usize> {
 }
 
 /// Unique index in `lock` matching a parsed Cargo `package_id`.
-fn resolve_pkgid_in_lock(lock: &[Locked], pid: &PkgId) -> Option<usize> {
+pub(super) fn resolve_pkgid_in_lock(lock: &[Locked], pid: &PkgId) -> Option<usize> {
     let mut found = None;
     for (i, l) in lock.iter().enumerate() {
         if l.name != pid.name || l.version != pid.version {
@@ -318,7 +361,7 @@ fn resolve_pkgid_in_lock(lock: &[Locked], pid: &PkgId) -> Option<usize> {
 }
 
 /// Unique index in `lock` for a workspace member package.
-fn member_lock_index(pkg: &Package, lock: &[Locked]) -> Option<usize> {
+pub(super) fn member_lock_index(pkg: &Package, lock: &[Locked]) -> Option<usize> {
     let mut found = None;
     for (i, l) in lock.iter().enumerate() {
         if l.name == pkg.name && l.version == pkg.version && l.source.is_empty() {
@@ -646,20 +689,56 @@ fn lock_transitive_closure(lock: &[Locked], start: usize) -> Option<BTreeSet<usi
 }
 
 /// Shared workspace graph inputs for [`analyze_member_graph`].
-struct GraphCtx<'a, F> {
-    packages: &'a [Package],
-    member_pkg_by_lock: &'a BTreeMap<usize, usize>,
-    member_lock_by_dir: &'a BTreeMap<Utf8PathBuf, usize>,
-    lock: &'a [Locked],
-    host: &'a str,
-    rust_cfg: &'a [String],
-    canon: &'a F,
+pub(super) struct GraphCtx<'a, F> {
+    pub(super) packages: &'a [Package],
+    pub(super) member_pkg_by_lock: &'a BTreeMap<usize, usize>,
+    pub(super) member_lock_by_dir: &'a BTreeMap<Utf8PathBuf, usize>,
+    pub(super) lock: &'a [Locked],
+    pub(super) host: &'a str,
+    pub(super) rust_cfg: &'a [String],
+    pub(super) canon: &'a F,
 }
 
 /// Statically compute a workspace member's solo feature-unification graph and
 /// transitive lockfile reachability.
-fn analyze_member_graph<F: Fn(&Utf8Path) -> Utf8PathBuf>(
+pub(super) fn analyze_member_graph<F: Fn(&Utf8Path) -> Utf8PathBuf>(
     root_pkg_idx: usize,
+    g: &GraphCtx<'_, F>,
+) -> MemberGraph {
+    analyze_member_graph_impl(
+        root_pkg_idx,
+        FeatureReq {
+            default_features: true,
+            features: BTreeSet::new(),
+        },
+        true,
+        g,
+    )
+}
+
+/// Statically compute a workspace member's non-root library dependency
+/// feature-unification graph for a specific enabled feature set (no dev
+/// dependencies; proc-macro crates build their normal dependencies on host).
+pub(super) fn analyze_member_dep_graph<F: Fn(&Utf8Path) -> Utf8PathBuf>(
+    root_pkg_idx: usize,
+    enabled_feats: &BTreeSet<String>,
+    g: &GraphCtx<'_, F>,
+) -> MemberGraph {
+    analyze_member_graph_impl(
+        root_pkg_idx,
+        FeatureReq {
+            default_features: false,
+            features: enabled_feats.clone(),
+        },
+        false,
+        g,
+    )
+}
+
+fn analyze_member_graph_impl<F: Fn(&Utf8Path) -> Utf8PathBuf>(
+    root_pkg_idx: usize,
+    root_req: FeatureReq,
+    include_root_dev: bool,
     g: &GraphCtx<'_, F>,
 ) -> MemberGraph {
     let Some(root_lock_idx) = member_lock_index(&g.packages[root_pkg_idx], g.lock) else {
@@ -670,13 +749,7 @@ fn analyze_member_graph<F: Fn(&Utf8Path) -> Utf8PathBuf>(
 
     let mut target_member_reqs: BTreeMap<usize, FeatureReq> = BTreeMap::new();
     let mut host_member_reqs: BTreeMap<usize, FeatureReq> = BTreeMap::new();
-    target_member_reqs.insert(
-        root_lock_idx,
-        FeatureReq {
-            default_features: true,
-            features: BTreeSet::new(),
-        },
-    );
+    target_member_reqs.insert(root_lock_idx, root_req);
 
     let mut worklist: Vec<(usize, bool)> = vec![(root_lock_idx, false)];
     let mut expanded_cache: BTreeMap<(usize, bool), ExpandedMemberFeatures> = BTreeMap::new();
@@ -707,7 +780,7 @@ fn analyze_member_graph<F: Fn(&Utf8Path) -> Utf8PathBuf>(
                 .target_member_feats
                 .insert(m_lock_idx, exp.enabled_feats.clone());
         }
-        let is_root = m_lock_idx == root_lock_idx && !is_host;
+        let is_root = include_root_dev && m_lock_idx == root_lock_idx && !is_host;
         let is_proc_macro = pkg
             .targets
             .iter()
@@ -797,7 +870,7 @@ fn analyze_member_graph<F: Fn(&Utf8Path) -> Utf8PathBuf>(
             continue;
         }
         let pkg = &g.packages[g.member_pkg_by_lock[m_lock_idx]];
-        let is_root = *m_lock_idx == root_lock_idx && !*is_host;
+        let is_root = include_root_dev && *m_lock_idx == root_lock_idx && !*is_host;
         for dep in &pkg.dependencies {
             if !dep.optional {
                 continue;
@@ -1037,17 +1110,28 @@ impl CargoAdapter {
     /// cargo lane on this thread, the execution pool on others. Per unit, in
     /// order: the exit code `cargo test` would have had, and the
     /// observations (analysed when `collect`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_units(
         &self,
         files: &[String],
         env: &ChildEnv,
         ctx: &RunCtx,
         collect: bool,
+        pre_warmed: Option<Warmed>,
+        already_verified: &BTreeSet<(String, String)>,
+        fresh_out: Option<&mut Vec<FreshBuildRecord>>,
     ) -> Result<Vec<(Option<i32>, Observed)>, AdapterError> {
+        let _span = vci_core::span!(
+            info,
+            "vci.cargo.run_units",
+            units = files.len(),
+            collect = collect
+        );
         let results: Mutex<Vec<Option<Ran>>> = Mutex::new(files.iter().map(|_| None).collect());
         let workers = exec::pool_size().min(files.len()).max(1);
         let (tx, rx) = mpsc::channel::<Prepared>();
         let rx = Mutex::new(rx);
+        let mut fresh_records: Vec<FreshBuildRecord> = Vec::new();
         let lane = std::thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| {
@@ -1062,11 +1146,23 @@ impl CargoAdapter {
                     }
                 });
             }
-            let r = self.lane(files, env, ctx, collect, &tx);
+            let r = self.lane(
+                files,
+                env,
+                ctx,
+                collect,
+                pre_warmed,
+                already_verified,
+                &mut fresh_records,
+                &tx,
+            );
             drop(tx);
             r
         });
         lane?;
+        if let Some(out) = fresh_out {
+            out.extend(fresh_records);
+        }
         let mut results: Vec<Ran> = results
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1094,6 +1190,7 @@ impl CargoAdapter {
             })
             .collect();
         if collect {
+            let _span = vci_core::span!(info, "vci.cargo.analyse_all", units = results.len());
             // Every test of the run has run: analyse the units, in parallel.
             let queue = Mutex::new(results.iter_mut());
             std::thread::scope(|s| {
@@ -1116,15 +1213,38 @@ impl CargoAdapter {
     /// compatible feature unification, then each unit prepared (reusing
     /// warm-up artifacts when available, else running its own `cargo test`)
     /// and handed to the execution pool.
+    #[allow(clippy::too_many_arguments)]
     fn lane(
         &self,
         files: &[String],
         env: &ChildEnv,
         ctx: &RunCtx,
         collect: bool,
+        pre_warmed: Option<Warmed>,
+        already_verified: &BTreeSet<(String, String)>,
+        fresh_records: &mut Vec<FreshBuildRecord>,
         tx: &mpsc::Sender<Prepared>,
     ) -> Result<(), AdapterError> {
-        let warmed = self.warm_up(files, env, ctx, collect)?;
+        let mut member_pkg_by_lock: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut member_lock_by_dir: BTreeMap<Utf8PathBuf, usize> = BTreeMap::new();
+        for (dir, &pkg_idx) in &ctx.members {
+            if let Some(lock_idx) = member_lock_index(&ctx.ws.meta.packages[pkg_idx], &ctx.lock) {
+                member_pkg_by_lock.insert(lock_idx, pkg_idx);
+                member_lock_by_dir.insert(dir.clone(), lock_idx);
+            }
+        }
+        let canon = |p: &Utf8Path| ctx.canon(p);
+        let gctx = GraphCtx {
+            packages: &ctx.ws.meta.packages,
+            member_pkg_by_lock: &member_pkg_by_lock,
+            member_lock_by_dir: &member_lock_by_dir,
+            lock: &ctx.lock,
+            host: &ctx.probe.versions.rust_host,
+            rust_cfg: &ctx.probe.versions.rust_cfg,
+            canon: &canon,
+        };
+
+        let warmed = self.warm_up(files, env, ctx, collect, pre_warmed, &gctx, fresh_records)?;
         // Dispatch warmed units first so test executables run concurrently in
         // the execution pool while the lane runs `#doc` or fallback builds.
         let mut deferred: Vec<(usize, &str)> = Vec::new();
@@ -1138,7 +1258,16 @@ impl CargoAdapter {
             }
         }
         for (idx, unit) in deferred {
-            let p = self.prepare(idx, unit, env, ctx, collect)?;
+            let p = self.prepare(
+                idx,
+                unit,
+                env,
+                ctx,
+                collect,
+                &gctx,
+                already_verified,
+                fresh_records,
+            )?;
             if tx.send(p).is_err() {
                 // Every worker is gone (they panicked); the scope reports it.
                 break;
@@ -1152,33 +1281,19 @@ impl CargoAdapter {
     /// workspace members compile in one parallel `cargo test --no-run -p ...`
     /// invocation. Captures each successful batch's JSON messages for
     /// [`Self::try_prepare_warmed`].
-    fn warm_up(
+    #[allow(clippy::too_many_arguments)]
+    fn warm_up<F: Fn(&Utf8Path) -> Utf8PathBuf>(
         &self,
         files: &[String],
         env: &ChildEnv,
         ctx: &RunCtx,
         collect: bool,
+        pre_warmed: Option<Warmed>,
+        gctx: &GraphCtx<'_, F>,
+        fresh_records: &mut Vec<FreshBuildRecord>,
     ) -> Result<Warmed, AdapterError> {
-        let mut member_pkg_by_lock: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut member_lock_by_dir: BTreeMap<Utf8PathBuf, usize> = BTreeMap::new();
-        for (dir, &pkg_idx) in &ctx.members {
-            if let Some(lock_idx) = member_lock_index(&ctx.ws.meta.packages[pkg_idx], &ctx.lock) {
-                member_pkg_by_lock.insert(lock_idx, pkg_idx);
-                member_lock_by_dir.insert(dir.clone(), lock_idx);
-            }
-        }
-
+        let mut warmed = pre_warmed.unwrap_or_default();
         let config = BuildConfigKey::for_run(ctx, env);
-        let canon = |p: &Utf8Path| ctx.canon(p);
-        let gctx = GraphCtx {
-            packages: &ctx.ws.meta.packages,
-            member_pkg_by_lock: &member_pkg_by_lock,
-            member_lock_by_dir: &member_lock_by_dir,
-            lock: &ctx.lock,
-            host: &ctx.probe.versions.rust_host,
-            rust_cfg: &ctx.probe.versions.rust_cfg,
-            canon: &canon,
-        };
         let mut seen = BTreeSet::new();
         let mut items = Vec::new();
         for f in files {
@@ -1189,6 +1304,9 @@ impl CargoAdapter {
                 continue;
             }
             let canon_dir = ctx.canon(&self.project_dir.join(&pkg_rel));
+            if warmed.by_dir.contains_key(&canon_dir) {
+                continue;
+            }
             let Some(&pkg_idx) = ctx.members.get(&canon_dir) else {
                 continue;
             };
@@ -1196,7 +1314,7 @@ impl CargoAdapter {
                 continue;
             }
             let pkg = &ctx.ws.meta.packages[pkg_idx];
-            let graph = analyze_member_graph(pkg_idx, &gctx);
+            let graph = analyze_member_graph(pkg_idx, gctx);
             items.push(WarmUpItem {
                 pkg_rel,
                 canon_dir,
@@ -1207,9 +1325,12 @@ impl CargoAdapter {
         }
 
         let groups = partition_warm_up_groups(items);
-        let mut warmed = Warmed::default();
+        if groups.is_empty() {
+            return Ok(warmed);
+        }
+        let _span = vci_core::span!(info, "vci.cargo.warm_up", groups = groups.len());
         for group in groups {
-            if !self.warm_up_group(&group, env, ctx, collect, &mut warmed)? {
+            if !self.warm_up_group(&group, env, ctx, collect, &mut warmed, fresh_records)? {
                 break;
             }
         }
@@ -1226,8 +1347,15 @@ impl CargoAdapter {
         ctx: &RunCtx,
         collect: bool,
         warmed: &mut Warmed,
+        fresh_records: &mut Vec<FreshBuildRecord>,
     ) -> Result<bool, AdapterError> {
         let is_solo = group.items.len() == 1;
+        let _span = vci_core::span!(
+            info,
+            "vci.cargo.warm_up_group",
+            packages = group.items.len(),
+            solo = is_solo
+        );
         let mut retried = false;
         loop {
             let tmp = match tempfile::Builder::new().prefix("vci-cargotmp-").tempdir() {
@@ -1290,11 +1418,26 @@ impl CargoAdapter {
                     b"vci: the warm-up build failed; each unit's own build compiles what it needs\n",
                 );
             } else {
+                let rustc_used_val = collect.then(|| rustc_used(&ctx.target_dir)).flatten();
+                if collect {
+                    for item in &group.items {
+                        if let MemberGraph::Resolved(g) = &item.graph {
+                            fresh_records.push(FreshBuildRecord {
+                                canon_dir: item.canon_dir.clone(),
+                                graph: g.clone(),
+                                arts: arts.clone(),
+                                runs: runs.clone(),
+                                rustc_used: rustc_used_val.clone(),
+                                is_root_test: true,
+                            });
+                        }
+                    }
+                }
                 let batch_idx = warmed.batches.len();
                 warmed.batches.push(WarmedBatch {
                     arts,
                     runs,
-                    rustc_used: collect.then(|| rustc_used(&ctx.target_dir)).flatten(),
+                    rustc_used: rustc_used_val,
                 });
                 for item in &group.items {
                     let graph = match &item.graph {
@@ -1306,6 +1449,7 @@ impl CargoAdapter {
                         WarmedPkg {
                             batch_idx,
                             is_solo,
+                            from_receipt: false,
                             graph,
                         },
                     );
@@ -1364,8 +1508,13 @@ impl CargoAdapter {
             o.runner_version = used.clone();
         }
         let sel = kind.selector().join(" ");
+        let tag = if entry.from_receipt {
+            "reused verified build"
+        } else {
+            "reused warm-up build"
+        };
         let block = format!(
-            "vci: reused warm-up build: cargo test --locked --manifest-path {} {} --no-run\n",
+            "vci: {tag}: cargo test --locked --manifest-path {} {} --no-run\n",
             manifest_arg(&pkg_rel),
             sel,
         )
@@ -1381,14 +1530,19 @@ impl CargoAdapter {
     }
 
     /// The cargo lane's per-unit fallback build (`--no-run`), or its doctests.
-    fn prepare(
+    #[allow(clippy::too_many_arguments)]
+    fn prepare<F: Fn(&Utf8Path) -> Utf8PathBuf>(
         &self,
         idx: usize,
         unit: &str,
         env: &ChildEnv,
         ctx: &RunCtx,
         collect: bool,
+        gctx: &GraphCtx<'_, F>,
+        already_verified: &BTreeSet<(String, String)>,
+        fresh_records: &mut Vec<FreshBuildRecord>,
     ) -> Result<Prepared, AdapterError> {
+        let _span = vci_core::span!(info, "vci.cargo.prepare", unit = unit.to_owned());
         let mut p = Prepared {
             idx,
             o: Observed {
@@ -1479,8 +1633,28 @@ impl CargoAdapter {
                 // The rustc cargo actually built with; `vci run` refuses the
                 // unit if it is not the one probed (and recorded in the
                 // toolchain).
-                if let Some(used) = rustc_used(&ctx.target_dir) {
-                    p.o.runner_version = used;
+                let used = rustc_used(&ctx.target_dir);
+                if let Some(used_ver) = &used {
+                    p.o.runner_version = used_ver.clone();
+                }
+                if doc
+                    && out.status.success()
+                    && let Some(canon_dir) = Some(ctx.canon(&self.project_dir.join(&pkg_rel)))
+                    && let Some(&pkg_idx) = ctx.members.get(&canon_dir)
+                {
+                    let pkg = &ctx.ws.meta.packages[pkg_idx];
+                    if !already_verified.contains(&(pkg.name.clone(), pkg.version.clone()))
+                        && let MemberGraph::Resolved(g) = analyze_member_graph(pkg_idx, gctx)
+                    {
+                        fresh_records.push(FreshBuildRecord {
+                            canon_dir,
+                            graph: g,
+                            arts: arts.clone(),
+                            runs: runs.clone(),
+                            rustc_used: used,
+                            is_root_test: false,
+                        });
+                    }
                 }
             }
             p.step = if doc || !out.status.success() {
@@ -1595,6 +1769,7 @@ impl CargoAdapter {
     /// failed test executable, whatever its own status), and the unit's
     /// output.
     fn execute(p: Prepared, env: &ChildEnv) -> (Ran, Vec<u8>) {
+        let _span = vci_core::span!(info, "vci.cargo.execute", unit = p.o.test_id.clone());
         let Prepared {
             mut o,
             arts,

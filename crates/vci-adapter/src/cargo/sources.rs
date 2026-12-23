@@ -16,21 +16,165 @@
 //!
 //! Crates vendored inside the repository are hashed file by file instead.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::pytest::{read_checked_cache, write_checked_cache};
 
 /// Files cargo itself writes into an extracted crate or a checkout.
 const CARGO_MARKERS: &[&str] = &[".cargo-ok"];
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum ArchiveEntry {
+    Dir,
+    File { size: u64, sha256: String },
+    Symlink { target: String },
+}
+
+/// Content-addressed tree manifest of an extracted `.crate` archive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ArchiveTree {
+    /// Relative paths (sorted) inside `<name>-<version>/` -> entry descriptor.
+    entries: BTreeMap<String, ArchiveEntry>,
+    /// Directory relative path ("" for root) -> sorted direct child names.
+    dirs: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn build_archive_tree(root: &Utf8Path) -> Option<ArchiveTree> {
+    let mut entries: BTreeMap<String, ArchiveEntry> = BTreeMap::new();
+    let mut dirs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut stack: Vec<Utf8PathBuf> = vec![Utf8PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let cur = root.join(&rel);
+        let mut children = BTreeSet::new();
+        for ent in cur.read_dir_utf8().ok()? {
+            let ent = ent.ok()?;
+            children.insert(ent.file_name().to_owned());
+        }
+        for name in &children {
+            let child_rel = if rel.as_str().is_empty() {
+                Utf8PathBuf::from(name)
+            } else {
+                rel.join(name)
+            };
+            let abs = root.join(&child_rel);
+            let meta = std::fs::symlink_metadata(&abs).ok()?;
+            let ft = meta.file_type();
+            let entry = if ft.is_dir() {
+                stack.push(child_rel.clone());
+                ArchiveEntry::Dir
+            } else if ft.is_symlink() {
+                let target = std::fs::read_link(&abs).ok()?.to_str()?.to_owned();
+                ArchiveEntry::Symlink { target }
+            } else if ft.is_file() {
+                let bytes = std::fs::read(&abs).ok()?;
+                ArchiveEntry::File {
+                    size: meta.len(),
+                    sha256: hex::encode(Sha256::digest(&bytes)),
+                }
+            } else {
+                return None;
+            };
+            entries.insert(child_rel.into_string(), entry);
+        }
+        dirs.insert(rel.into_string(), children);
+    }
+    Some(ArchiveTree { entries, dirs })
+}
+
+fn verify_dir_against_tree(tree: &ArchiveTree, actual: &Utf8Path) -> Result<(), String> {
+    let mut stack: Vec<Utf8PathBuf> = vec![Utf8PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let a_dir = actual.join(&rel);
+        let want = tree
+            .dirs
+            .get(rel.as_str())
+            .ok_or_else(|| format!("missing archive directory listing for {rel}"))?;
+        let mut have: BTreeSet<String> = a_dir
+            .read_dir_utf8()
+            .map_err(|e| format!("listing {a_dir}: {e}"))?
+            .map(|x| x.map(|x| x.file_name().to_owned()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("listing {a_dir}: {e}"))?;
+        if rel.as_str().is_empty() {
+            have.retain(|n| !CARGO_MARKERS.contains(&n.as_str()) || want.contains(n));
+        }
+        if let Some(extra) = have.difference(want).next() {
+            return Err(format!("{} is not in the archive", rel.join(extra)));
+        }
+        if let Some(missing) = want.difference(&have).next() {
+            return Err(format!("{} is missing", rel.join(missing)));
+        }
+        for n in want {
+            let r = if rel.as_str().is_empty() {
+                Utf8PathBuf::from(n)
+            } else {
+                rel.join(n)
+            };
+            let a = actual.join(&r);
+            let am = std::fs::symlink_metadata(&a).map_err(|x| format!("{a}: {x}"))?;
+            let at = am.file_type();
+            let expected = tree
+                .entries
+                .get(r.as_str())
+                .ok_or_else(|| format!("missing archive entry for {r}"))?;
+            match expected {
+                ArchiveEntry::Dir if at.is_dir() => stack.push(r),
+                ArchiveEntry::Symlink { target } if at.is_symlink() => {
+                    let got = std::fs::read_link(&a)
+                        .ok()
+                        .and_then(|p| p.to_str().map(str::to_owned));
+                    if got.as_deref() != Some(target.as_str()) {
+                        return Err(format!("{r}: another symlink target"));
+                    }
+                }
+                ArchiveEntry::File { size, sha256 } if at.is_file() => {
+                    let same = am.len() == *size
+                        && hex::encode(Sha256::digest(
+                            std::fs::read(&a).map_err(|x| format!("{a}: {x}"))?,
+                        )) == *sha256;
+                    if !same {
+                        return Err(format!("{r} was modified"));
+                    }
+                }
+                _ => return Err(format!("{r} has another file type")),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verify an extracted registry crate at `src_dir` against its archive.
+#[cfg(test)]
 pub(crate) fn verify_registry(
     src_dir: &Utf8Path,
     name: &str,
     version: &str,
     checksum: &str,
 ) -> Result<(), String> {
+    verify_registry_cached(src_dir, name, version, checksum, &[])
+}
+
+/// Verify an extracted registry crate at `src_dir` against its archive,
+/// caching the immutable archive tree manifest by `.crate` SHA-256 checksum
+/// in `cache_dirs` so repeated runs do not re-spawn `tar -xzf` while still
+/// verifying both the archive checksum and every file in `src_dir` live.
+pub(crate) fn verify_registry_cached(
+    src_dir: &Utf8Path,
+    name: &str,
+    version: &str,
+    checksum: &str,
+    cache_dirs: &[Utf8PathBuf],
+) -> Result<(), String> {
+    let _s = vci_core::span!(
+        info,
+        "vci.cargo.verify_registry",
+        crate_name = name.to_owned()
+    );
     let dir_name = format!("{name}-{version}");
     let not_extracted = || {
         format!(
@@ -64,6 +208,12 @@ pub(crate) fn verify_registry(
             "{name} {version}: {crate_file} has SHA-256 {got}, Cargo.lock pins {checksum}"
         ));
     }
+    if !cache_dirs.is_empty()
+        && let Some(tree) = read_checked_cache::<ArchiveTree>(cache_dirs, checksum)
+    {
+        return verify_dir_against_tree(&tree, src_dir)
+            .map_err(|e| format!("{name} {version}: {src_dir} differs from {crate_file}: {e}"));
+    }
     let tmp = tempfile::Builder::new()
         .prefix("vci-crate-")
         .tempdir()
@@ -82,7 +232,15 @@ pub(crate) fn verify_registry(
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    compare_trees(&tmp_p.join(&dir_name), src_dir)
+    let extracted = tmp_p.join(&dir_name);
+    if !cache_dirs.is_empty()
+        && let Some(tree) = build_archive_tree(&extracted)
+    {
+        write_checked_cache(cache_dirs, checksum, &tree);
+        return verify_dir_against_tree(&tree, src_dir)
+            .map_err(|e| format!("{name} {version}: {src_dir} differs from {crate_file}: {e}"));
+    }
+    compare_trees(&extracted, src_dir)
         .map_err(|e| format!("{name} {version}: {src_dir} differs from {crate_file}: {e}"))
 }
 
@@ -270,6 +428,32 @@ mod tests {
         // replacement) cannot be verified.
         let e = verify_registry(&pkg, "foo", "1.0.0", &sum).unwrap_err();
         assert!(e.contains("source replacement"), "{e}");
+
+        // Cached archive tree: populates cache on first call and catches
+        // every modification on cached calls.
+        let cache_dir = home.join("tree-cache");
+        let cache_slice = std::slice::from_ref(&cache_dir);
+        assert_eq!(
+            verify_registry_cached(&src, "foo", "1.0.0", &sum, cache_slice),
+            Ok(())
+        );
+        assert!(cache_dir.join(format!("{sum}.json")).is_file());
+        assert_eq!(
+            verify_registry_cached(&src, "foo", "1.0.0", &sum, cache_slice),
+            Ok(())
+        );
+        std::fs::write(src.join("src/lib.rs"), "pub fn f() -> u8 { 9 }\n").unwrap();
+        let e = verify_registry_cached(&src, "foo", "1.0.0", &sum, cache_slice).unwrap_err();
+        assert!(e.contains("src/lib.rs was modified"), "{e}");
+        std::fs::write(src.join("src/lib.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
+        std::fs::write(src.join("src/extra.rs"), "").unwrap();
+        let e = verify_registry_cached(&src, "foo", "1.0.0", &sum, cache_slice).unwrap_err();
+        assert!(e.contains("src/extra.rs is not in the archive"), "{e}");
+        std::fs::remove_file(src.join("src/extra.rs")).unwrap();
+        assert_eq!(
+            verify_registry_cached(&src, "foo", "1.0.0", &sum, cache_slice),
+            Ok(())
+        );
     }
 
     #[test]
