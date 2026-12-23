@@ -34,7 +34,9 @@ use crate::rails::{RailsLightDeps, gemfile_is_dynamic};
 use crate::vitest::apply_env;
 
 const DIRECT_PROBE_ENV: &str = "VCI_RAILS_DIRECT_PROBE";
+const FAST_BUNDLE_ENV: &str = "VCI_RAILS_FAST_BUNDLE";
 const RAILS_DIRECT_PROBE_CACHE_BUCKET: &str = "rails-direct-probe-v2";
+const RAILS_FAST_BUNDLE_CACHE_BUCKET: &str = "rails-fast-bundle-v1";
 const RUBY_PROBE_FILE: &str = "vci_probe.rb";
 const RSPEC_GEMS: &[&str] = &[
     "rspec-core",
@@ -2551,6 +2553,339 @@ fn run_direct_ruby_cached(
     Some(out)
 }
 
+pub(crate) struct FastBundleInput<'a> {
+    pub ruby: &'a OsStr,
+    pub project_dir: &'a Utf8Path,
+    pub raw_project_dir: &'a Utf8Path,
+    pub repo_root: &'a Utf8Path,
+    pub gemfile: &'a Utf8Path,
+    pub collector: &'a Utf8Path,
+    pub tmpdir: &'a Utf8Path,
+    pub outdir: &'a Utf8Path,
+    pub env: &'a ChildEnv,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FastBundleConfig {
+    pub cache_path: Utf8PathBuf,
+    pub hit: bool,
+}
+
+fn fast_bundle_disabled(env: &ChildEnv) -> bool {
+    env_var_pub(env, FAST_BUNDLE_ENV).is_some_and(|v| {
+        let s = v.to_string_lossy();
+        let t = s.trim();
+        t == "0"
+            || t.eq_ignore_ascii_case("false")
+            || t.eq_ignore_ascii_case("no")
+            || t.eq_ignore_ascii_case("off")
+    })
+}
+
+fn hash_optional_bytes(h: &mut Sha256, label: &str, path: &Path) -> Option<()> {
+    h.update(label.as_bytes());
+    h.update(b"\0");
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            h.update(b"F");
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+            h.update(b"\0");
+            Some(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            h.update(b"A\0");
+            Some(())
+        }
+        Err(_) => None,
+    }
+}
+
+fn hash_stat_fp(h: &mut Sha256, st: &StatFingerprint) {
+    h.update(st.size.to_le_bytes());
+    h.update(st.mtime_sec.to_le_bytes());
+    h.update(st.mtime_nsec.to_le_bytes());
+    h.update(st.ctime_sec.to_le_bytes());
+    h.update(st.ctime_nsec.to_le_bytes());
+    h.update(st.ino.to_le_bytes());
+    h.update(st.dev.to_le_bytes());
+}
+
+fn hash_spec_dir(h: &mut Sha256, dir: &Path) -> Option<()> {
+    let dir_st = stat_fingerprint(dir)?;
+    h.update(b"specdir\0");
+    h.update(dir.to_string_lossy().as_bytes());
+    h.update(b"\0");
+    hash_stat_fp(h, &dir_st);
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        entries.push((name, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    h.update((entries.len() as u64).to_le_bytes());
+    for (name, path) in entries {
+        let st = stat_fingerprint(&path)?;
+        h.update(name.as_bytes());
+        h.update(b"\0");
+        hash_stat_fp(h, &st);
+    }
+    Some(())
+}
+
+fn collect_bundle_spec_and_ext_dirs(
+    bundle_cfg: &BundleConfig,
+    env: &ChildEnv,
+) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut spec_dirs = Vec::new();
+    let mut ext_dirs = Vec::new();
+
+    if let Some(bp) = bundle_cfg.path.as_deref() {
+        let ruby_dir = bp.join("ruby");
+        let rd = std::fs::read_dir(&ruby_dir).ok()?;
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for entry in rd {
+            let entry = entry.ok()?;
+            let p = entry.path();
+            if p.is_dir() {
+                subdirs.push(p);
+            }
+        }
+        subdirs.sort();
+        for sub in subdirs {
+            let sd = sub.join("specifications");
+            if sd.is_dir() {
+                spec_dirs.push(sd);
+            }
+            let ed = sub.join("extensions");
+            if ed.is_dir() {
+                ext_dirs.push(ed);
+            }
+        }
+        if spec_dirs.is_empty() {
+            return None;
+        }
+        if !bundle_cfg.isolated {
+            return None;
+        }
+    } else {
+        let gem_home = env_var_pub(env, "GEM_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)?;
+        let sd = gem_home.join("specifications");
+        if !sd.is_dir() {
+            return None;
+        }
+        spec_dirs.push(sd);
+        let ed = gem_home.join("extensions");
+        if ed.is_dir() {
+            ext_dirs.push(ed);
+        }
+        if let Some(gp) = env_var_pub(env, "GEM_PATH").filter(|v| !v.is_empty()) {
+            for part in std::env::split_paths(&gp) {
+                let sd = part.join("specifications");
+                if sd.is_dir() && !spec_dirs.contains(&sd) {
+                    spec_dirs.push(sd);
+                }
+                let ed = part.join("extensions");
+                if ed.is_dir() && !ext_dirs.contains(&ed) {
+                    ext_dirs.push(ed);
+                }
+            }
+        }
+    }
+
+    Some((spec_dirs, ext_dirs))
+}
+
+/// Fail-closed Bundler setup fast-path resolver for collect-mode test runs.
+///
+/// When the project has a static `Gemfile` matching a registry-only
+/// `Gemfile.lock` (no `GIT`/`PATH`/`PLUGIN` sources), benign Bundler env and
+/// `.bundle/config`, no `.bundle/plugin` directory, and verified installed
+/// `specifications` directories on disk, returns a content-addressed cache path
+/// for the collector's `FastBundle` snapshot (`hit == true` when ready to
+/// replay, `hit == false` when the run should run real `bundler/setup` and
+/// write the snapshot). Returning `None` falls back transparently to normal
+/// `require "bundler/setup"`.
+pub(crate) fn resolve_fast_bundle(input: &FastBundleInput<'_>) -> Option<FastBundleConfig> {
+    if fast_bundle_disabled(input.env) || probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE") {
+        return None;
+    }
+    if input.gemfile.file_name() != Some("Gemfile") {
+        return None;
+    }
+    if input.project_dir.join(".bundle/plugin").exists()
+        || input.repo_root.join(".bundle/plugin").exists()
+    {
+        return None;
+    }
+
+    let ruby_bin = resolve_native_executable(input.ruby, input.env)?;
+    let bundle_cfg = parse_bundle_env_and_configs(input.project_dir, input.repo_root, input.env)?;
+    let (spec_dirs, ext_dirs) = collect_bundle_spec_and_ext_dirs(&bundle_cfg, input.env)?;
+
+    let lockfile = input.project_dir.join("Gemfile.lock");
+    if !input.gemfile.is_file() || !lockfile.is_file() {
+        return None;
+    }
+    let gemfile_bytes = std::fs::read(input.gemfile).ok()?;
+    let gemfile_text = std::str::from_utf8(&gemfile_bytes).ok()?;
+    if gemfile_is_dynamic(gemfile_text) {
+        return None;
+    }
+    let static_gemfile = parse_static_gemfile(gemfile_text, input.project_dir)?;
+
+    let lock_bytes = std::fs::read(&lockfile).ok()?;
+    let lock_text = std::str::from_utf8(&lock_bytes).ok()?;
+    let lock = parse_gemfile_lock(lock_text)?;
+    if !gemfile_matches_lockfile(&static_gemfile, &lock) {
+        return None;
+    }
+
+    let collector_bytes = std::fs::read(input.collector).ok()?;
+
+    let mut h = Sha256::new();
+    h.update(b"vci-rails-fast-bundle-v1\0");
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(b"\0");
+    h.update(std::env::consts::ARCH.as_bytes());
+    h.update(b"\0");
+    h.update(input.project_dir.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(input.repo_root.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(input.gemfile.as_str().as_bytes());
+    h.update(b"\0");
+    ruby_bin.hash_into(&mut h);
+
+    h.update(b"collector\0");
+    h.update((collector_bytes.len() as u64).to_le_bytes());
+    h.update(&collector_bytes);
+    h.update(b"\0");
+
+    h.update(b"gemfile\0");
+    h.update((gemfile_bytes.len() as u64).to_le_bytes());
+    h.update(&gemfile_bytes);
+    h.update(b"\0");
+
+    h.update(b"lockfile\0");
+    h.update((lock_bytes.len() as u64).to_le_bytes());
+    h.update(&lock_bytes);
+    h.update(b"\0");
+
+    for rel in [
+        "gems.rb",
+        "gems.locked",
+        ".ruby-version",
+        ".tool-versions",
+        "mise.toml",
+        ".mise.toml",
+        ".bundle/config",
+    ] {
+        hash_optional_bytes(&mut h, rel, input.project_dir.join(rel).as_std_path())?;
+    }
+    if input.repo_root != input.project_dir {
+        hash_optional_bytes(
+            &mut h,
+            "repo/.bundle/config",
+            input.repo_root.join(".bundle/config").as_std_path(),
+        )?;
+    }
+    if let Some(home) = env_var_pub(input.env, "HOME")
+        && !home.is_empty()
+    {
+        let home_p = PathBuf::from(&home);
+        hash_optional_bytes(
+            &mut h,
+            "HOME/.bundle/config",
+            &home_p.join(".bundle").join("config"),
+        )?;
+        hash_optional_bytes(&mut h, "HOME/.gemrc", &home_p.join(".gemrc"))?;
+    }
+
+    for sd in &spec_dirs {
+        hash_spec_dir(&mut h, sd)?;
+    }
+    for ed in &ext_dirs {
+        let st = stat_fingerprint(ed)?;
+        h.update(b"extdir\0");
+        h.update(ed.to_string_lossy().as_bytes());
+        h.update(b"\0");
+        hash_stat_fp(&mut h, &st);
+    }
+
+    hash_env_matching(&mut h, input.env, |k| {
+        matches!(
+            k,
+            "PATH"
+                | "HOME"
+                | "LANG"
+                | "LC_ALL"
+                | "LC_CTYPE"
+                | "TZ"
+                | "TZDIR"
+                | "XDG_CONFIG_HOME"
+                | "XDG_DATA_HOME"
+                | "XDG_CACHE_HOME"
+                | "LD_LIBRARY_PATH"
+                | "LD_PRELOAD"
+                | "DYLD_LIBRARY_PATH"
+                | "DYLD_FALLBACK_LIBRARY_PATH"
+                | "DYLD_INSERT_LIBRARIES"
+        ) || (k.starts_with("BUNDLE_") && k != "BUNDLE_GEMFILE")
+            || k.starts_with("BUNDLER_")
+            || k.starts_with("GEM_")
+            || k.starts_with("RUBYGEMS_")
+            || (k.starts_with("RUBY") && !matches!(k, "RUBYOPT" | "RUBYLIB"))
+            || k.starts_with("MISE_")
+            || k.starts_with("RBENV_")
+            || k.starts_with("ASDF_")
+            || k.starts_with("CHRUBY_")
+    });
+
+    let key = hex::encode(h.finalize());
+    let forbidden = [
+        input.repo_root.as_std_path(),
+        input.project_dir.as_std_path(),
+        input.raw_project_dir.as_std_path(),
+        input.tmpdir.as_std_path(),
+        input.outdir.as_std_path(),
+    ];
+    let dir = rails_xdg_cache_dirs(
+        input.project_dir,
+        input.raw_project_dir,
+        input.env,
+        RAILS_FAST_BUNDLE_CACHE_BUCKET,
+    )
+    .into_iter()
+    .find(|d| {
+        let p = d.as_std_path();
+        p.is_absolute() && !forbidden.iter().any(|root| p.starts_with(root))
+    })?;
+
+    let cache_path = dir.join(format!("{key}.bin"));
+    let hit = cache_path.is_file() && verify_fast_bundle_envelope(cache_path.as_std_path());
+    Some(FastBundleConfig { cache_path, hit })
+}
+
+fn verify_fast_bundle_envelope(path: &Path) -> bool {
+    const MAGIC: &[u8] = b"VCI-FAST-BUNDLE-V1\n";
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let header_len = MAGIC.len() + 65;
+    if bytes.len() <= header_len || !bytes.starts_with(MAGIC) || bytes[MAGIC.len() + 64] != b'\n' {
+        return false;
+    }
+    let Ok(want_hex) = std::str::from_utf8(&bytes[MAGIC.len()..MAGIC.len() + 64]) else {
+        return false;
+    };
+    let actual_hex = hex::encode(Sha256::digest(&bytes[header_len..]));
+    actual_hex == want_hex
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3215,5 +3550,225 @@ BUNDLED WITH
             read_direct_ruby_cache(&dirs, "dp-racy-proof", &cfg_a, true, cands, &env).is_none(),
             "same-clone racy entry must fall back to SHA-256 verification"
         );
+    }
+
+    #[test]
+    fn fast_bundle_fails_closed_on_disable_dynamic_git_path_plugin_and_bad_config() {
+        use std::ffi::OsString;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let repo = base.join("repo");
+        let cache = base.join("xdg-cache");
+        let outdir = base.join("out");
+        let tmpdir = base.join("tmp");
+        std::fs::create_dir_all(repo.join("vendor/bundle/ruby/3.4.0/specifications")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&outdir).unwrap();
+        std::fs::create_dir_all(&tmpdir).unwrap();
+
+        let collector = base.join("vci_collector.rb");
+        std::fs::write(&collector, "# collector\n").unwrap();
+        let gemfile = repo.join("Gemfile");
+        let lockfile = repo.join("Gemfile.lock");
+        std::fs::write(
+            &gemfile,
+            "source 'https://rubygems.org'\ngem 'rake', '13.2.1'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &lockfile,
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rake (13.2.1)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rake (= 13.2.1)\n\nBUNDLED WITH\n   4.0.9\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("vendor/bundle/ruby/3.4.0/specifications/rake-13.2.1.gemspec"),
+            "Gem::Specification.new { |s| s.name = 'rake' }\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join(".bundle")).unwrap();
+        std::fs::write(
+            repo.join(".bundle/config"),
+            "---\nBUNDLE_PATH: \"vendor/bundle\"\nBUNDLE_DEPLOYMENT: \"true\"\n",
+        )
+        .unwrap();
+
+        let env = Some(vec![
+            (
+                OsString::from("XDG_CACHE_HOME"),
+                OsString::from(cache.as_str()),
+            ),
+            (
+                OsString::from("PATH"),
+                OsString::from(std::env::var("PATH").unwrap_or_default()),
+            ),
+        ]);
+
+        let ruby_exe = std::env::current_exe().unwrap();
+        let resolve_with = |e: &Option<Vec<(OsString, OsString)>>| {
+            resolve_fast_bundle(&FastBundleInput {
+                ruby: ruby_exe.as_os_str(),
+                project_dir: &repo,
+                raw_project_dir: &repo,
+                repo_root: &repo,
+                gemfile: &gemfile,
+                collector: &collector,
+                tmpdir: &tmpdir,
+                outdir: &outdir,
+                env: e,
+            })
+        };
+
+        let ok = resolve_with(&env).expect("static bundle eligible");
+        assert!(!ok.hit);
+
+        let mut env_off = env.clone();
+        env_off
+            .as_mut()
+            .unwrap()
+            .push((OsString::from("VCI_RAILS_FAST_BUNDLE"), OsString::from("0")));
+        assert!(resolve_with(&env_off).is_none());
+
+        let mut env_no_cache = env.clone();
+        env_no_cache
+            .as_mut()
+            .unwrap()
+            .push((OsString::from("VCI_RAILS_PROBE_CACHE"), OsString::from("0")));
+        assert!(resolve_with(&env_no_cache).is_none());
+
+        // Dynamic Gemfile must fail closed.
+        std::fs::write(
+            &gemfile,
+            "source 'https://rubygems.org'\neval('gem :rake')\n",
+        )
+        .unwrap();
+        assert!(resolve_with(&env).is_none());
+        std::fs::write(
+            &gemfile,
+            "source 'https://rubygems.org'\ngem 'rake', '13.2.1'\n",
+        )
+        .unwrap();
+
+        // PATH/GIT lockfile must fail closed.
+        std::fs::write(
+            &lockfile,
+            "PATH\n  remote: ../local\n  specs:\n    foo (1.0)\n\nGEM\n  specs:\n    rake (13.2.1)\n",
+        )
+        .unwrap();
+        assert!(resolve_with(&env).is_none());
+        std::fs::write(
+            &lockfile,
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rake (13.2.1)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rake (= 13.2.1)\n\nBUNDLED WITH\n   4.0.9\n",
+        )
+        .unwrap();
+
+        // Non-benign .bundle/config must fail closed.
+        std::fs::write(
+            repo.join(".bundle/config"),
+            "---\nBUNDLE_PATH: \"vendor/bundle\"\nBUNDLE_WITHOUT: \"production\"\n",
+        )
+        .unwrap();
+        assert!(resolve_with(&env).is_none());
+        std::fs::write(
+            repo.join(".bundle/config"),
+            "---\nBUNDLE_PATH: \"vendor/bundle\"\nBUNDLE_DEPLOYMENT: \"true\"\n",
+        )
+        .unwrap();
+
+        // .bundle/plugin must fail closed.
+        std::fs::create_dir_all(repo.join(".bundle/plugin")).unwrap();
+        assert!(resolve_with(&env).is_none());
+    }
+
+    #[test]
+    fn fast_bundle_verifies_sha256_envelope_and_invalidates_on_tamper_and_gemspec_change() {
+        use std::ffi::OsString;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let repo = base.join("repo");
+        let cache = base.join("xdg-cache");
+        let outdir = base.join("out");
+        let tmpdir = base.join("tmp");
+        let specs_dir = repo.join("vendor/bundle/ruby/3.4.0/specifications");
+        std::fs::create_dir_all(&specs_dir).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&outdir).unwrap();
+        std::fs::create_dir_all(&tmpdir).unwrap();
+
+        let collector = base.join("vci_collector.rb");
+        std::fs::write(&collector, "# collector\n").unwrap();
+        let gemfile = repo.join("Gemfile");
+        let lockfile = repo.join("Gemfile.lock");
+        std::fs::write(
+            &gemfile,
+            "source 'https://rubygems.org'\ngem 'rake', '13.2.1'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &lockfile,
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rake (13.2.1)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rake (= 13.2.1)\n\nBUNDLED WITH\n   4.0.9\n",
+        )
+        .unwrap();
+        std::fs::write(
+            specs_dir.join("rake-13.2.1.gemspec"),
+            "Gem::Specification.new { |s| s.name = 'rake' }\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join(".bundle")).unwrap();
+        std::fs::write(
+            repo.join(".bundle/config"),
+            "---\nBUNDLE_PATH: \"vendor/bundle\"\nBUNDLE_DEPLOYMENT: \"true\"\n",
+        )
+        .unwrap();
+
+        let env = Some(vec![(
+            OsString::from("XDG_CACHE_HOME"),
+            OsString::from(cache.as_str()),
+        )]);
+        let ruby_exe = std::env::current_exe().unwrap();
+        let input = FastBundleInput {
+            ruby: ruby_exe.as_os_str(),
+            project_dir: &repo,
+            raw_project_dir: &repo,
+            repo_root: &repo,
+            gemfile: &gemfile,
+            collector: &collector,
+            tmpdir: &tmpdir,
+            outdir: &outdir,
+            env: &env,
+        };
+
+        let first = resolve_fast_bundle(&input).expect("eligible");
+        assert!(!first.hit);
+
+        // Write valid SHA-256 enveloped snapshot -> hit == true.
+        let body = b"fake-marshal-payload";
+        let sha = hex::encode(Sha256::digest(body));
+        let mut raw = format!("VCI-FAST-BUNDLE-V1\n{sha}\n").into_bytes();
+        raw.extend_from_slice(body);
+        std::fs::create_dir_all(first.cache_path.parent().unwrap()).unwrap();
+        std::fs::write(&first.cache_path, &raw).unwrap();
+        assert!(resolve_fast_bundle(&input).expect("eligible").hit);
+
+        // Flip 1 byte in body -> SHA-256 verification fails closed (hit == false).
+        let mut tampered = raw.clone();
+        *tampered.last_mut().unwrap() ^= 0x01;
+        std::fs::write(&first.cache_path, &tampered).unwrap();
+        assert!(!resolve_fast_bundle(&input).expect("eligible").hit);
+
+        // Bad magic header -> fails closed (hit == false).
+        std::fs::write(&first.cache_path, b"BAD-MAGIC\n0000\nbody").unwrap();
+        assert!(!resolve_fast_bundle(&input).expect("eligible").hit);
+
+        // Restore valid file -> hit == true; adding a new gemspec rotates the cache key -> miss.
+        std::fs::write(&first.cache_path, &raw).unwrap();
+        assert!(resolve_fast_bundle(&input).expect("eligible").hit);
+        std::fs::write(
+            specs_dir.join("extra-0.1.0.gemspec"),
+            "Gem::Specification.new { |s| s.name = 'extra' }\n",
+        )
+        .unwrap();
+        let after_spec = resolve_fast_bundle(&input).expect("eligible");
+        assert_ne!(after_spec.cache_path, first.cache_path);
+        assert!(!after_spec.hit);
     }
 }
