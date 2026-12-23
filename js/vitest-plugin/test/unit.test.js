@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import { scanSource, staticDirOf } from "../src/scan.js";
 import { VciReporter } from "../src/reporter.js";
-import { PACKAGE_DIR, idToFsPath, installsCode, isOwnPath, packageOf, vitestPartKey } from "../src/util.js";
+import { PACKAGE_DIR, idToFsPath, installsCode, isOwnPath, packageOf, resolutionCandidates, vitestPartKey } from "../src/util.js";
 import { FIXTURE, tmpDir } from "./helpers.js";
 
 test("worker parts: short keys are distinct and long Unicode paths retain SHA-256", () => {
@@ -15,6 +15,15 @@ test("worker parts: short keys are distinct and long Unicode paths retain SHA-25
   assert.notEqual(vitestPartKey(short), vitestPartKey(short.toUpperCase()));
   const long = "/tmp/" + "é".repeat(50) + ".test.ts";
   assert.equal(vitestPartKey(long), createHash("sha256").update(long).digest("hex"));
+});
+
+test("resolution candidates preserve path.join normalization and custom extensions", () => {
+  for (const base of ["/", "/tmp/foo/../.hidden", "/tmp/foo//", "/tmp/foo/.."]) {
+    const paths = resolutionCandidates(base, [".custom"]);
+    for (const child of ["index.ts", "index.js", "index.custom", "package.json"]) {
+      assert.ok(paths.includes(path.join(base, child)));
+    }
+  }
 });
 
 test("graph and global setup visits deduplicate per file, retaining query siblings, cycles and new edges", () => {

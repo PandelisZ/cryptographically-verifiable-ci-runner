@@ -82,7 +82,7 @@ export function isOwnPath(p) {
     hit = false;
     let isSymlink = false;
     try {
-      isSymlink = lstatSync(s).isSymbolicLink();
+      isSymlink = lstatSync(s, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
     } catch {
       isSymlink = false;
     }
@@ -504,14 +504,17 @@ export function resolutionCandidates(base, extraExts = []) {
       if (typeof e === "string" && e.startsWith(".") && !DEFAULT_CANDIDATE_EXTS.includes(e)) out.push(base + e);
     }
   }
-  for (let i = 0; i < DEFAULT_INDEX_FILES.length; i++) out.push(path.join(base, DEFAULT_INDEX_FILES[i]));
+  // Normalize the parent only once for the fixed, single-component names.
+  // User-provided extensions below still need full path normalization.
+  const dir = path.join(base, "./");
+  for (let i = 0; i < DEFAULT_INDEX_FILES.length; i++) out.push(dir + DEFAULT_INDEX_FILES[i]);
   if (extraExts.length) {
     for (let i = 0; i < extraExts.length; i++) {
       const e = extraExts[i];
       if (typeof e === "string" && e.startsWith(".")) out.push(path.join(base, "index" + e));
     }
   }
-  out.push(path.join(base, "package.json"));
+  out.push(dir + "package.json");
   return out;
 }
 

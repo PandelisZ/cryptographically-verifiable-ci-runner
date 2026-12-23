@@ -385,7 +385,8 @@ class Collector {
         E.captureStackTrace(holder);
         sites = holder.stack;
       }
-      return Array.isArray(sites) ? sites : null;
+      // An unavailable capture boundary can also produce an empty stack.
+      return Array.isArray(sites) && sites.length ? sites : null;
     } catch {
       return null;
     } finally {
@@ -1333,7 +1334,8 @@ function argPath(p) {
         p.charCodeAt(0) === 47 /* '/' */ &&
         p.length > 1 &&
         p.charCodeAt(p.length - 1) !== 47 &&
-        p.indexOf("/.") < 0 &&
+        // Hidden entries (e.g. .vite-temp) are not dot segments.
+        (p.indexOf("/.") < 0 || !/\/\.\.?(?:\/|$)/.test(p)) &&
         p.indexOf("//") < 0
       ) {
         return p;
