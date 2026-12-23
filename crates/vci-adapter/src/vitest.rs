@@ -61,11 +61,9 @@ const MAX_CONFIG_IMPORT_DEPTH: usize = 8;
 const EPHEMERAL_NODE_MODULES_ENTRIES: &[&str] =
     &[".vite", ".vite-temp", ".vitest", ".cache", ".vci"];
 
-/// Top-level / tree directory entries excluded from `dir_entries_digest`
-/// because Vitest never discovers tests inside them and their presence or
-/// file-vs-dir type (e.g. git worktree `.git` file vs clone `.git` dir, or
-/// `.vci/` state) varies across clones without affecting test discovery.
-const IGNORED_PROJECT_DIR_ENTRIES: &[&str] = &[".git", ".vci"];
+/// Vitest globs with dot:true. Even `.vci/` can contain tests. Only `.git`
+/// (a file in a worktree, a directory in a clone) is discovery-independent.
+const IGNORED_PROJECT_DIR_ENTRIES: &[&str] = &[".git"];
 
 /// Config file names Vitest considers when loading a single project config
 /// (matching `findUserConfig` in `js/vitest-plugin/src/wrapper.js`).
@@ -133,7 +131,7 @@ const NODE_MODULES_SENTINELS: &[&str] = &[
 
 const DOTENV_NAMES: &[&str] = &[".env", ".env.local", ".env.test", ".env.test.local"];
 
-const SKIP_WALK_DIRS: &[&str] = &[".git", "node_modules", ".vci"];
+const SKIP_WALK_DIRS: &[&str] = &[".git", "node_modules"];
 
 const CONFIG_RESOLVE_EXTS: &[&str] = &[".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json"];
 
@@ -2462,6 +2460,348 @@ impl VitestAdapter {
     }
 }
 
+// Only for the unfiltered `list --filesOnly` command below. This is an
+// allowlist of complete configurations, NOT a search for interesting keys:
+// a plugin, helper import, spread or even a trailing statement could change
+// discovery. Leave all other JS and glob syntax to the installed runner.
+mod static_list {
+    use super::*;
+
+    const DEFAULT_INCLUDE: &str = "**/*.{test,spec}.?(c|m)[jt]s?(x)";
+    const DEFAULT_EXCLUDE: [&str; 2] = ["**/node_modules/**", "**/.git/**"];
+
+    struct Discovery<'a> {
+        include: Vec<&'a str>,
+        extra_excludes: Vec<&'a str>,
+    }
+
+    impl Default for Discovery<'_> {
+        fn default() -> Self {
+            Self {
+                include: vec![DEFAULT_INCLUDE],
+                extra_excludes: vec![],
+            }
+        }
+    }
+
+    // Tokenize only the small grammar below. In particular, don't use the
+    // permissive cache scanner's handling of escapes or unterminated comments.
+    fn tokens(mut src: &str) -> Option<Vec<&str>> {
+        if src.len() > 65536 || src.contains(['\\', '\u{2028}', '\u{2029}']) {
+            return None;
+        }
+        let mut out = Vec::new();
+        while !src.is_empty() {
+            let b = src.as_bytes()[0];
+            if b.is_ascii_whitespace() {
+                src = &src[1..];
+            } else if let Some(rest) = src.strip_prefix("//") {
+                src = rest.split_once(['\r', '\n']).map_or("", |(_, tail)| tail);
+            } else if let Some(rest) = src.strip_prefix("/*") {
+                src = rest.split_once("*/")?.1;
+            } else {
+                let end = match b {
+                    b'"' | b'\'' => src[1..].find(b as char)? + 2,
+                    b'{' | b'}' | b'(' | b')' | b'[' | b']' | b',' | b':' | b';' => 1,
+                    _ => read_ident(src, 0)?.1,
+                };
+                out.push(&src[..end]);
+                src = &src[end..];
+            }
+        }
+        Some(out)
+    }
+
+    fn literal(token: &str) -> Option<&str> {
+        token
+            .starts_with(['\'', '"'])
+            .then(|| &token[1..token.len() - 1])
+    }
+
+    fn array<'a>(ts: &mut &[&'a str]) -> Option<Vec<&'a str>> {
+        *ts = ts.strip_prefix(&["["])?;
+        let mut values = Vec::new();
+        while let [value, rest @ ..] = *ts {
+            if *value == "]" {
+                *ts = rest;
+                return Some(values);
+            }
+            values.push(literal(value)?);
+            *ts = match rest {
+                [",", more @ ..] => more,
+                ["]", ..] => rest,
+                _ => return None,
+            };
+        }
+        None
+    }
+
+    fn plain(s: &str) -> bool {
+        !s.is_empty()
+            && !matches!(s, "." | ".." | ".git" | "node_modules")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }
+
+    // A literal file, or a suffix glob such as `src/**/*.test.ts`. No general picomatch
+    // emulation: e.g. negations, ranges, brace expansion and extglobs differ
+    // between glob engines.
+    fn supported(pattern: &str) -> bool {
+        if pattern == DEFAULT_INCLUDE {
+            return true;
+        }
+        let mut parts = pattern.rsplit('/');
+        let name = parts.next().unwrap();
+        if let Some(suffix) = name.strip_prefix('*') {
+            if !suffix.starts_with('.') || !plain(suffix) {
+                return false;
+            }
+            if parts.clone().next() == Some("**") {
+                parts.next();
+            }
+        } else if !plain(name) {
+            return false;
+        }
+        parts.all(plain)
+    }
+
+    fn parse(src: &str) -> Option<Discovery<'_>> {
+        let toks = tokens(src)?;
+        let ts = toks.strip_suffix(&[";"]).unwrap_or(&toks);
+        let ts = match ts {
+            [
+                "import",
+                "{",
+                "defineConfig",
+                "}",
+                "from",
+                module,
+                ";",
+                rest @ ..,
+            ] if literal(module) == Some("vitest/config") => {
+                // Require an explicit statement boundary rather than trying
+                // to implement JS automatic semicolon insertion.
+                rest.strip_prefix(&["export", "default", "defineConfig", "("])?
+                    .strip_suffix(&[")"])?
+            }
+            _ => ts.strip_prefix(&["export", "default"])?,
+        };
+        let mut cfg = Discovery::default();
+        if ts == ["{", "}"] {
+            return Some(cfg);
+        }
+        let mut ts = ts.strip_prefix(&["{", "test", ":", "{"])?;
+        let mut seen = BTreeSet::new();
+        while let [key, ":", rest @ ..] = ts {
+            let key = literal(key).unwrap_or(key);
+            if !seen.insert(key) {
+                return None;
+            }
+            ts = rest;
+            match key {
+                "include" => {
+                    cfg.include = array(&mut ts)?;
+                    if !cfg.include.iter().all(|p| supported(p)) {
+                        return None;
+                    }
+                }
+                "exclude" => {
+                    let excludes = array(&mut ts)?;
+                    // Custom excludes replace the defaults. Never assume
+                    // the two skipped subtrees are still safe to omit.
+                    if !DEFAULT_EXCLUDE.iter().all(|p| excludes.contains(p)) {
+                        return None;
+                    }
+                    for pattern in excludes {
+                        if !DEFAULT_EXCLUDE.contains(&pattern) {
+                            let dir = pattern.strip_suffix("/**")?;
+                            if !dir.split('/').all(plain) {
+                                return None;
+                            }
+                            cfg.extra_excludes.push(dir);
+                        }
+                    }
+                }
+                "globals" | "isolate" | "passWithNoTests" => match ts {
+                    ["true" | "false", rest @ ..] => ts = rest,
+                    _ => return None,
+                },
+                "environment" if literal(ts.first()?) == Some("node") => ts = &ts[1..],
+                _ => return None,
+            }
+            if let Some(rest) = ts.strip_prefix(&[","]) {
+                ts = rest;
+            } else {
+                break;
+            }
+        }
+        matches!(ts, ["}", "}"] | ["}", ",", "}"]).then_some(cfg)
+    }
+
+    fn matches_file(pattern: &str, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap();
+        if pattern == DEFAULT_INCLUDE {
+            let Some((stem, ext)) = name.rsplit_once('.') else {
+                return false;
+            };
+            let ext = ext.strip_prefix(['c', 'm']).unwrap_or(ext);
+            // picomatch also accepts the literal bracket spelling of [jt].
+            return (stem.ends_with(".test") || stem.ends_with(".spec"))
+                && matches!(ext.strip_suffix('x').unwrap_or(ext), "js" | "ts" | "[jt]s");
+        }
+        let Some((prefix, suffix)) = pattern.rsplit_once('*') else {
+            return path == pattern;
+        };
+        let Some(rest) = path.strip_prefix(prefix.strip_suffix("**/").unwrap_or(prefix)) else {
+            return false;
+        };
+        (prefix.ends_with("**/") || !rest.contains('/')) && name.ends_with(suffix)
+    }
+
+    pub(super) fn discover(
+        root: &Utf8Path,
+        bin: &Utf8Path,
+        snap: &VitestListSnapshot,
+    ) -> Option<Vec<ListedFile>> {
+        // Pin the behavior checked by the fixture differential tests. Older
+        // versions have different excludes. Don't guess for a modified CLI.
+        let package = bin.parent()?.join("package.json");
+        let pj = read_json(&package).ok()?;
+        if pj["name"] != "vitest"
+            || pj["version"] != "5.0.2"
+            || walk_up_find(root, "node_modules/vitest/package.json")? != package
+            || std::fs::read_to_string(bin).ok()?.trim()
+                != "#!/usr/bin/env node\nimport './dist/cli.js'"
+            || root.as_str().contains('\\')
+        {
+            return None;
+        }
+        let mut config = None;
+        for (path, check) in &snap.file_checks {
+            let PortablePath::ProjectRel(name) = path else {
+                continue;
+            };
+            if matches!(check, PortableFileCheck::Absent)
+                || !USER_CONFIG_NAMES.contains(&name.as_str())
+            {
+                continue;
+            }
+            let PortableFileCheck::File {
+                symlink_target: None,
+                sha256,
+            } = check
+            else {
+                return None;
+            };
+            if config.is_some() {
+                return None;
+            }
+            let src = std::fs::read_to_string(root.join(name)).ok()?;
+            if hex::encode(Sha256::digest(src.as_bytes())) != *sha256 {
+                return None;
+            }
+            config = Some(src);
+        }
+        let cfg = match config.as_deref() {
+            Some(src) => parse(src)?,
+            None => Discovery::default(),
+        };
+        let mut files = Vec::new();
+        // Reuse the cache's validated directory set. A second pass only on a
+        // miss avoids storing every filename in memory on every warm probe.
+        for check in &snap.dir_checks {
+            let dir = root.join(&check.rel_path);
+            let mut rows = Vec::new();
+            for entry in std::fs::read_dir(&dir).ok()? {
+                let entry = entry.ok()?;
+                let name = entry.file_name();
+                let n = name.to_str()?;
+                if n == ".git" {
+                    continue;
+                }
+                let ft = entry.file_type().ok()?;
+                rows.push((os_name_bytes(&name), file_type_tag(ft)));
+                if n == "node_modules" {
+                    continue;
+                }
+                if n.contains(['\\', '\r', '\n', '\u{2028}', '\u{2029}'])
+                    || !(ft.is_file() || ft.is_dir())
+                {
+                    return None;
+                }
+                if check.rel_path.is_empty() {
+                    let lower = n.to_ascii_lowercase();
+                    if lower.starts_with("vitest.workspace.")
+                        || ((lower.starts_with("vitest.config.")
+                            || lower.starts_with("vite.config."))
+                            && !USER_CONFIG_NAMES.contains(&n))
+                    {
+                        return None;
+                    }
+                }
+                if ft.is_file() {
+                    let rel = Utf8Path::new(&check.rel_path).join(n);
+                    if !cfg.extra_excludes.iter().any(|dir| rel.starts_with(dir))
+                        && cfg
+                            .include
+                            .iter()
+                            .any(|pattern| matches_file(pattern, rel.as_str()))
+                    {
+                        files.push(ListedFile {
+                            abs: root.join(rel),
+                            project: String::new(),
+                        });
+                    }
+                }
+            }
+            if dir_rows_digest(b"vitest-dir-v2\0", &mut rows) != check.entries_sha256 {
+                return None;
+            }
+        }
+        files.sort_by(|a, b| a.abs.as_str().cmp(b.abs.as_str()));
+        Some(files)
+    }
+
+    #[test]
+    fn only_complete_static_configs_are_accepted() {
+        let cfg = parse(
+            r#"
+            import { defineConfig } from "vitest/config";
+            // projects: ignored in comments
+            export default defineConfig({test: {include: ['src/**/*.test.ts',],},});
+        "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.include, ["src/**/*.test.ts"]);
+        for src in [
+            "export default { test: { includeSource: ['src/**/*.ts'] } }",
+            "export default { test: { include: [process.env.SUITE] } }",
+            "export default { test: { include: [`${suite}/**/*.ts`] } }",
+            "export default { test: { include: ['../other/a.ts'] } }",
+            "export default { test: { include: ['node_modules/a.ts'] } }",
+            "export default { test: { include: ['!src/**/*.ts'] } }",
+            "export default { test: { include: ['**/*.{tsx,ts}'] } }",
+            "export default { test: { exclude: ['dist/**'] } }",
+            "export default { test: { dir: 'src' } }",
+            "export default { test: { projects: [] } }",
+            "export default { test: { workspace: 'vitest.workspace.ts' } }",
+            "export default { test: { typecheck: {enabled: true} } }",
+            "export default { test: { ...opts } }",
+            "export default { root: './app' }",
+            "export default { plugins: [custom()] }",
+            "export default { test: {}, test: {} }",
+            "import {} from './side-effect'; export default {}",
+            "import {defineConfig} from 'vitest/config' export default defineConfig({})",
+            "export default defineConfig({})",
+            "export default {}; /*",
+            "export default {}; // comment\rdoSomething()",
+            "export default {}; // comment\u{2028}doSomething()",
+        ] {
+            assert!(parse(src).is_none(), "{src}");
+        }
+    }
+}
+
 impl Adapter for VitestAdapter {
     fn name(&self) -> &'static str {
         "vitest"
@@ -2480,6 +2820,13 @@ impl Adapter for VitestAdapter {
             return Ok(cached);
         }
         let bin = self.vitest_bin()?;
+        if let Some(ref snap) = snapshot
+            && !node_options_non_empty(env)
+            && let Some(files) = static_list::discover(&self.project_dir, &bin, snap)
+        {
+            self.write_list_cache(env, snap, &files);
+            return Ok(files);
+        }
         let tmp = tempfile::tempdir()?;
         let json_path = tmp.path().join("list.json");
         let mut cmd = self.node_cmd();
@@ -2923,7 +3270,7 @@ mod tests {
     }
 
     #[test]
-    fn digests_ignore_ephemeral_vite_git_and_vci_entries() {
+    fn digests_ignore_ephemeral_vite_and_git_but_track_vci_entries() {
         let t = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
         let nm = root.join("node_modules");
@@ -2948,12 +3295,17 @@ mod tests {
 
         let proj_before = project_dir_entries_digest(root.as_std_path()).unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::create_dir_all(root.join(".vci")).unwrap();
         assert_eq!(
             project_dir_entries_digest(root.as_std_path()).unwrap(),
             proj_before,
-            ".git and .vci must not bust project dir digest"
+            ".git must not bust project dir digest"
         );
+        std::fs::create_dir_all(root.join(".vci")).unwrap();
+        assert_ne!(
+            project_dir_entries_digest(root.as_std_path()).unwrap(),
+            proj_before
+        );
+        let proj_before = project_dir_entries_digest(root.as_std_path()).unwrap();
         std::fs::write(root.join("extra.test.ts"), "").unwrap();
         assert_ne!(
             project_dir_entries_digest(root.as_std_path()).unwrap(),

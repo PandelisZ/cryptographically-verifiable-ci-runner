@@ -15,6 +15,7 @@ import {
   packageOf,
   sha256,
   toSlash,
+  vitestPartKey,
 } from "./util.js";
 import { currentMain } from "./worker/collector.js";
 
@@ -367,31 +368,34 @@ export class VciReporter {
   collectGraph(entry, testModule) {
     const project = testModule.project;
     const envs = (project && project.vite && project.vite.environments) || {};
-    const roots = [testModule.moduleId];
+    const roots = new Set([testModule.moduleId]);
     for (const f of (project && project.config && project.config.setupFiles) || []) {
-      if (f !== SETUP_FILE) roots.push(f);
+      if (f !== SETUP_FILE) roots.add(f);
     }
-    let found = false;
+    // Dedupe by node identity, not file: query variants can import different
+    // children. Never reuse a traversal between test files (graphs grow).
     const seen = new Set();
+    /** @type {any[]} */
+    const queue = [];
+    const enqueue = (/** @type {any} */ node) => {
+      if (!node || seen.has(node)) return;
+      seen.add(node);
+      queue.push(node);
+    };
     for (const name of Object.keys(envs)) {
       const graph = envs[name] && envs[name].moduleGraph;
       if (!graph) continue;
-      /** @type {any[]} */
-      const queue = [];
       for (const r of roots) {
-        const byId = graph.getModuleById && graph.getModuleById(r);
-        if (byId) queue.push(byId);
+        if (graph.getModuleById) enqueue(graph.getModuleById(r));
         const byFile = graph.getModulesByFile && graph.getModulesByFile(r);
-        if (byFile) queue.push(...byFile);
+        if (byFile) for (const node of byFile) enqueue(node);
       }
-      if (queue.some((n) => n && (n.id === testModule.moduleId || n.file === testModule.moduleId))) found = true;
-      while (queue.length) {
-        const node = queue.pop();
-        if (!node || seen.has(node)) continue;
-        seen.add(node);
-        this.addModule(entry, node.file || node.id, "vite-graph");
-        if (node.importedModules) for (const child of node.importedModules) queue.push(child);
-      }
+    }
+    const found = queue.some((n) => n.id === testModule.moduleId || n.file === testModule.moduleId);
+    while (queue.length) {
+      const node = queue.pop();
+      this.addModule(entry, node.file || node.id, "vite-graph");
+      if (node.importedModules) for (const child of node.importedModules) enqueue(child);
     }
     if (!found) addRecord(entry, { kind: "taint", reason: "vci:test-module-not-in-graph" });
     this.collectMainRunner(entry, project);
@@ -407,6 +411,12 @@ export class VciReporter {
    */
   collectMainRunner(entry, project) {
     const projects = [project];
+    const seen = new Set();
+    const visit = (/** @type {string} */ id) => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      this.addModule(entry, id, "runner");
+    };
     try {
       const rootProject = this.vitest && typeof this.vitest.getRootProject === "function" ? this.vitest.getRootProject() : null;
       if (rootProject && rootProject !== project) projects.push(rootProject);
@@ -415,10 +425,10 @@ export class VciReporter {
     }
     for (const p of projects) {
       const files = toArray(p && p.config && p.config.globalSetup);
-      for (const f of files) if (typeof f === "string") this.addModule(entry, f, "runner");
+      for (const f of files) if (typeof f === "string") visit(f);
       let map = null;
       try {
-        const em = p && p.runner && p.runner.evaluatedModules;
+        const em = p?.runner?.evaluatedModules;
         map = em && em.idToModuleMap;
       } catch {
         map = null;
@@ -427,7 +437,7 @@ export class VciReporter {
         if (files.length) addRecord(entry, { kind: "taint", reason: "vci:global-setup-modules-unavailable" });
         continue;
       }
-      for (const [id, node] of map) this.addModule(entry, (node && node.file) || id, "runner");
+      for (const [id, node] of map) visit((node && node.file) || id);
     }
   }
 
@@ -474,7 +484,7 @@ export class VciReporter {
     /** @type {Map<string, {kind: string, path: string}>} */
     const endDirCache = new Map();
     for (const entry of this.files.values()) {
-      const fileParts = parts.get(sha256(entry.moduleId)) || [];
+      const fileParts = parts.get(vitestPartKey(entry.moduleId)) || [];
       let sawWorker = false;
       for (const rec of fileParts) {
         if (rec.kind === "vci-worker") {
@@ -534,8 +544,11 @@ export class VciReporter {
                 kind = "probe";
               } else {
                 try {
-                  const s = origFs.lstatSync(c);
-                  if (s.isDirectory()) {
+                  const s = origFs.lstatSync(c, { throwIfNoEntry: false });
+                  if (!s) {
+                    kind = "probe";
+                    nonDirBases.add(c);
+                  } else if (s.isDirectory()) {
                     kind = null;
                   } else {
                     kind = "read";
@@ -585,7 +598,8 @@ function toArray(v) {
  */
 function dirRecord(dir) {
   try {
-    const s = origFs.statSync(dir);
+    const s = origFs.statSync(dir, { throwIfNoEntry: false });
+    if (!s) return { kind: "probe", path: dir };
     return s.isDirectory() ? { kind: "readdir", path: dir } : { kind: "read", path: dir };
   } catch {
     return { kind: "probe", path: dir };
@@ -629,7 +643,7 @@ function resultOf(testModule) {
 
 /**
  * @param {string} partsDir
- * @returns {Map<string, any[]>} sha256(abs test path) -> records
+ * @returns {Map<string, any[]>} vitestPartKey(abs test path) -> records
  */
 function readParts(partsDir) {
   /** @type {Map<string, any[]>} */
@@ -641,7 +655,7 @@ function readParts(partsDir) {
     return out;
   }
   for (const name of names) {
-    const m = /^([0-9a-f]{64})\..*\.jsonl$/.exec(name);
+    const m = /^(p[0-9a-f]+|[0-9a-f]{64})\..*\.jsonl$/.exec(name);
     if (!m) continue;
     let text = "";
     try {

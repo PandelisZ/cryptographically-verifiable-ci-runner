@@ -1,11 +1,60 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 
 import { scanSource, staticDirOf } from "../src/scan.js";
-import { PACKAGE_DIR, idToFsPath, installsCode, isOwnPath, packageOf } from "../src/util.js";
+import { VciReporter } from "../src/reporter.js";
+import { PACKAGE_DIR, idToFsPath, installsCode, isOwnPath, packageOf, resolutionCandidates, vitestPartKey } from "../src/util.js";
 import { FIXTURE, tmpDir } from "./helpers.js";
+
+test("worker parts: short keys are distinct and long Unicode paths retain SHA-256", () => {
+  const short = "/tmp/café.test.ts";
+  assert.equal(Buffer.from(vitestPartKey(short).slice(1), "hex").toString(), short);
+  assert.notEqual(vitestPartKey(short), vitestPartKey(short.toUpperCase()));
+  const long = "/tmp/" + "é".repeat(50) + ".test.ts";
+  assert.equal(vitestPartKey(long), createHash("sha256").update(long).digest("hex"));
+});
+
+test("resolution candidates preserve path.join normalization and custom extensions", () => {
+  for (const base of ["/", "/tmp/foo/../.hidden", "/tmp/foo//", "/tmp/foo/.."]) {
+    const paths = resolutionCandidates(base, [".custom"]);
+    for (const child of ["index.ts", "index.js", "index.custom", "package.json"]) {
+      assert.ok(paths.includes(path.join(base, child)));
+    }
+  }
+});
+
+test("graph and global setup visits deduplicate per file, retaining query siblings, cycles and new edges", () => {
+  const reporter = new VciReporter();
+  const moduleId = "/src/a.test.ts";
+  const first = { file: "/src/mod.ts", importedModules: new Set() };
+  const second = { file: first.file, importedModules: new Set([{ file: "/src/child.ts" }]) };
+  const root = { id: moduleId, importedModules: new Set([first, second]) };
+  first.importedModules.add(root);
+  const graph = { getModuleById: () => root, getModulesByFile: () => new Set([root]) };
+  const map = new Map([["/setup.ts", {}]]);
+  const project = {
+    config: { globalSetup: ["/setup.ts"] },
+    vite: { environments: { ssr: { moduleGraph: graph } } },
+    runner: { evaluatedModules: { idToModuleMap: map } },
+  };
+  const collect = () => {
+    const entry = { project, moduleId, projectName: "", modulePaths: new Set(), records: new Map(), result: null };
+    reporter.collectGraph(entry, { project, moduleId });
+    return entry;
+  };
+  const before = collect();
+  assert.deepEqual([...before.modulePaths].sort(), ["/setup.ts", moduleId, "/src/child.ts", first.file]);
+  map.set("/later.ts", {});
+  second.importedModules.add({ file: "/src/later.ts" });
+  const after = collect();
+  assert.ok(after.modulePaths.has("/later.ts") && after.modulePaths.has("/src/later.ts"));
+  assert.ok(!before.modulePaths.has("/later.ts"));
+  project.runner.evaluatedModules.idToModuleMap = null;
+  assert.ok([...collect().records.values()].some((r) => r.reason === "vci:global-setup-modules-unavailable"));
+});
 
 test("staticDirOf", () => {
   assert.deepEqual(staticDirOf("./impl-*.ts", "/r/src", "/r"), { dir: "/r/src", recursive: false });
