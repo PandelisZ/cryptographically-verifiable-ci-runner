@@ -788,24 +788,24 @@ jobs:
           test -x "$robust_bin"
           (
             rc=0
-            "$killed_bin" killed_after || rc=1
-            "$stale_bin" restore || rc=1
+            "$killed_bin" killed_after --test-threads=2 || rc=1
+            "$stale_bin" restore --test-threads=2 || rc=1
             exit "$rc"
           ) &
           p1=$!
           (
             rc=0
-            "$killed_bin" --skip killed_after || rc=1
-            "$stale_bin" --skip restore || rc=1
+            "$killed_bin" --skip killed_after --test-threads=2 || rc=1
+            "$stale_bin" --skip restore --test-threads=2 || rc=1
             exit "$rc"
           ) &
           p2=$!
-          "$robust_bin" &
+          "$robust_bin" --test-threads=2 &
           p3=$!
           (
             rc=0
-            "$ref_bin" || rc=1
-            "$hist_bin" || rc=1
+            "$ref_bin" --test-threads=2 || rc=1
+            "$hist_bin" --test-threads=2 || rc=1
             exit "$rc"
           ) &
           p4=$!
