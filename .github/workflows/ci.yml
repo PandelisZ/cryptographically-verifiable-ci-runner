@@ -314,26 +314,26 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
-      # Build once per runner OS image and cache a standalone stock git 2.43.0
+      # Build once per runner OS image and cache a standalone stock git 2.43.7
       # prefix (~7 MB zstd) on the native ubuntu-latest host, avoiding Docker
       # container startup/teardown (~11-16 s), dpkg installs (~7 s), and the
-      # 282 MB container rustup cache while running the exact stock git 2.43.0
+      # 282 MB container rustup cache while running the exact stock git 2.43.7
       # that Ubuntu 24.04 ships.
       - name: Compute stock git 2.43 cache key
         id: stock-git-key
         run: |
           set -euo pipefail
           os_hash=$(sha256sum /etc/os-release | cut -c1-12)
-          echo "key=stock-git-2.43.0-${RUNNER_OS}-${RUNNER_ARCH}-${os_hash}-v1" >> "$GITHUB_OUTPUT"
+          echo "key=stock-git-2.43.7-${RUNNER_OS}-${RUNNER_ARCH}-${os_hash}-v1" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: stock-git-cache
         with:
-          path: ~/.local/vci-git-2.43.0
+          path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
-      - name: Install stock git 2.43.0
+      - name: Install stock git 2.43.7
         run: |
           set -euo pipefail
-          prefix="$HOME/.local/vci-git-2.43.0"
+          prefix="$HOME/.local/vci-git-2.43.7"
           if [ ! -x "$prefix/bin/git" ]; then
             need=()
             for pkg in zlib1g-dev libssl-dev libcurl4-openssl-dev libexpat1-dev; do
@@ -345,11 +345,11 @@ jobs:
             fi
             work=$(mktemp -d)
             trap 'rm -rf "$work"' EXIT
-            curl -fsSL --retry 3 -o "$work/git-2.43.0.tar.xz" \
-              https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.0.tar.xz
-            echo "5446603e73d911781d259e565750dcd277a42836c8e392cac91cf137aa9b76ec  $work/git-2.43.0.tar.xz" | sha256sum -c -
-            tar -xJf "$work/git-2.43.0.tar.xz" -C "$work"
-            make -C "$work/git-2.43.0" -j"$(nproc)" \
+            curl -fsSL --retry 3 -o "$work/git-2.43.7.tar.xz" \
+              https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.7.tar.xz
+            echo "657e2374455d9e62f6cdb3e7c55d867b6db5404d744e97e112cc5b0db687a19f  $work/git-2.43.7.tar.xz" | sha256sum -c -
+            tar -xJf "$work/git-2.43.7.tar.xz" -C "$work"
+            make -C "$work/git-2.43.7" -j"$(nproc)" \
               prefix="$prefix" \
               NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_SVN_TESTS=1 \
               CFLAGS="-O2 -std=gnu17" \
@@ -375,7 +375,7 @@ jobs:
         if: steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         with:
-          path: ~/.local/vci-git-2.43.0
+          path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
       - uses: dtolnay/rust-toolchain@stable
       # Keep third-party dependencies in Swatinem/rust-cache (immutable per
@@ -503,16 +503,16 @@ jobs:
         run: |
           set -euo pipefail
           os_hash=$(sha256sum /etc/os-release | cut -c1-12)
-          echo "key=stock-git-2.43.0-${RUNNER_OS}-${RUNNER_ARCH}-${os_hash}-v1" >> "$GITHUB_OUTPUT"
+          echo "key=stock-git-2.43.7-${RUNNER_OS}-${RUNNER_ARCH}-${os_hash}-v1" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: stock-git-cache
         with:
-          path: ~/.local/vci-git-2.43.0
+          path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
-      - name: Install stock git 2.43.0
+      - name: Install stock git 2.43.7
         run: |
           set -euo pipefail
-          prefix="$HOME/.local/vci-git-2.43.0"
+          prefix="$HOME/.local/vci-git-2.43.7"
           if [ ! -x "$prefix/bin/git" ]; then
             need=()
             for pkg in zlib1g-dev libssl-dev libcurl4-openssl-dev libexpat1-dev; do
@@ -524,11 +524,11 @@ jobs:
             fi
             work=$(mktemp -d)
             trap 'rm -rf "$work"' EXIT
-            curl -fsSL --retry 3 -o "$work/git-2.43.0.tar.xz" \
-              https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.0.tar.xz
-            echo "5446603e73d911781d259e565750dcd277a42836c8e392cac91cf137aa9b76ec  $work/git-2.43.0.tar.xz" | sha256sum -c -
-            tar -xJf "$work/git-2.43.0.tar.xz" -C "$work"
-            make -C "$work/git-2.43.0" -j"$(nproc)" \
+            curl -fsSL --retry 3 -o "$work/git-2.43.7.tar.xz" \
+              https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.7.tar.xz
+            echo "657e2374455d9e62f6cdb3e7c55d867b6db5404d744e97e112cc5b0db687a19f  $work/git-2.43.7.tar.xz" | sha256sum -c -
+            tar -xJf "$work/git-2.43.7.tar.xz" -C "$work"
+            make -C "$work/git-2.43.7" -j"$(nproc)" \
               prefix="$prefix" \
               NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_SVN_TESTS=1 \
               CFLAGS="-O2 -std=gnu17" \
@@ -554,7 +554,7 @@ jobs:
         if: steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         with:
-          path: ~/.local/vci-git-2.43.0
+          path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
@@ -655,16 +655,16 @@ jobs:
         run: |
           set -euo pipefail
           os_hash=$(sha256sum /etc/os-release | cut -c1-12)
-          echo "key=stock-git-2.43.0-${RUNNER_OS}-${RUNNER_ARCH}-${os_hash}-v1" >> "$GITHUB_OUTPUT"
+          echo "key=stock-git-2.43.7-${RUNNER_OS}-${RUNNER_ARCH}-${os_hash}-v1" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: stock-git-cache
         with:
-          path: ~/.local/vci-git-2.43.0
+          path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
-      - name: Install stock git 2.43.0
+      - name: Install stock git 2.43.7
         run: |
           set -euo pipefail
-          prefix="$HOME/.local/vci-git-2.43.0"
+          prefix="$HOME/.local/vci-git-2.43.7"
           if [ ! -x "$prefix/bin/git" ]; then
             need=()
             for pkg in zlib1g-dev libssl-dev libcurl4-openssl-dev libexpat1-dev; do
@@ -676,11 +676,11 @@ jobs:
             fi
             work=$(mktemp -d)
             trap 'rm -rf "$work"' EXIT
-            curl -fsSL --retry 3 -o "$work/git-2.43.0.tar.xz" \
-              https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.0.tar.xz
-            echo "5446603e73d911781d259e565750dcd277a42836c8e392cac91cf137aa9b76ec  $work/git-2.43.0.tar.xz" | sha256sum -c -
-            tar -xJf "$work/git-2.43.0.tar.xz" -C "$work"
-            make -C "$work/git-2.43.0" -j"$(nproc)" \
+            curl -fsSL --retry 3 -o "$work/git-2.43.7.tar.xz" \
+              https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.7.tar.xz
+            echo "657e2374455d9e62f6cdb3e7c55d867b6db5404d744e97e112cc5b0db687a19f  $work/git-2.43.7.tar.xz" | sha256sum -c -
+            tar -xJf "$work/git-2.43.7.tar.xz" -C "$work"
+            make -C "$work/git-2.43.7" -j"$(nproc)" \
               prefix="$prefix" \
               NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_SVN_TESTS=1 \
               CFLAGS="-O2 -std=gnu17" \
@@ -706,7 +706,7 @@ jobs:
         if: steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         with:
-          path: ~/.local/vci-git-2.43.0
+          path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
@@ -863,16 +863,16 @@ jobs:
         run: |
           set -euo pipefail
           os_hash=$(sha256sum /etc/os-release | cut -c1-12)
-          echo "key=stock-git-2.43.0-${RUNNER_OS}-${RUNNER_ARCH}-${os_hash}-v1" >> "$GITHUB_OUTPUT"
+          echo "key=stock-git-2.43.7-${RUNNER_OS}-${RUNNER_ARCH}-${os_hash}-v1" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: stock-git-cache
         with:
-          path: ~/.local/vci-git-2.43.0
+          path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
-      - name: Install stock git 2.43.0
+      - name: Install stock git 2.43.7
         run: |
           set -euo pipefail
-          prefix="$HOME/.local/vci-git-2.43.0"
+          prefix="$HOME/.local/vci-git-2.43.7"
           if [ ! -x "$prefix/bin/git" ]; then
             need=()
             for pkg in zlib1g-dev libssl-dev libcurl4-openssl-dev libexpat1-dev; do
@@ -884,11 +884,11 @@ jobs:
             fi
             work=$(mktemp -d)
             trap 'rm -rf "$work"' EXIT
-            curl -fsSL --retry 3 -o "$work/git-2.43.0.tar.xz" \
-              https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.0.tar.xz
-            echo "5446603e73d911781d259e565750dcd277a42836c8e392cac91cf137aa9b76ec  $work/git-2.43.0.tar.xz" | sha256sum -c -
-            tar -xJf "$work/git-2.43.0.tar.xz" -C "$work"
-            make -C "$work/git-2.43.0" -j"$(nproc)" \
+            curl -fsSL --retry 3 -o "$work/git-2.43.7.tar.xz" \
+              https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.43.7.tar.xz
+            echo "657e2374455d9e62f6cdb3e7c55d867b6db5404d744e97e112cc5b0db687a19f  $work/git-2.43.7.tar.xz" | sha256sum -c -
+            tar -xJf "$work/git-2.43.7.tar.xz" -C "$work"
+            make -C "$work/git-2.43.7" -j"$(nproc)" \
               prefix="$prefix" \
               NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_SVN_TESTS=1 \
               CFLAGS="-O2 -std=gnu17" \
@@ -914,7 +914,7 @@ jobs:
         if: steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         with:
-          path: ~/.local/vci-git-2.43.0
+          path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
