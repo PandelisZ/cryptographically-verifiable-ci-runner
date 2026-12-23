@@ -62,6 +62,22 @@ if [ -x "$target_dir/debug/vci" ]; then
   export CARGO_BIN_EXE_vci
 fi
 
+# cargo test runs through rustup's toolchain proxy, which exports
+# RUSTUP_TOOLCHAIN so unit tests that override HOME to a TempDir can still
+# invoke `cargo`/`rustc`. Mirror that when invoking test binaries directly.
+if [ -z "${RUSTUP_HOME:-}" ] && [ -d "${HOME:-}/.rustup" ]; then
+  export RUSTUP_HOME="$HOME/.rustup"
+fi
+if [ -z "${CARGO_HOME:-}" ] && [ -d "${HOME:-}/.cargo" ]; then
+  export CARGO_HOME="$HOME/.cargo"
+fi
+if [ -z "${RUSTUP_TOOLCHAIN:-}" ] && command -v rustup >/dev/null 2>&1; then
+  active_tc=$(rustup show active-toolchain 2>/dev/null | awk '{print $1}' || true)
+  if [ -n "$active_tc" ]; then
+    export RUSTUP_TOOLCHAIN="$active_tc"
+  fi
+fi
+
 if [ "${#bins[@]}" -eq 0 ]; then
   echo "ci-cargo-test: cargo test --no-run produced no test binaries" >&2
   exit 1

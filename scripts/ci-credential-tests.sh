@@ -49,29 +49,25 @@ if [ -z "$select_bin" ]; then
 fi
 
 fail=0
-gocache=$(go env GOCACHE 2>/dev/null || true)
-gocache_entries=0
-if [ -n "$gocache" ] && [ -d "$gocache" ]; then
-  gocache_entries=$(find "$gocache" -mindepth 2 -maxdepth 2 -type f 2>/dev/null | wc -l)
-fi
 
 "$libsql_bin" tokens_are_sent_and_never_shown a_token_command_supplies_the_token --nocapture &
 pid_libsql=$!
 "$cred_bin" a_token_command_that_hangs_is_stopped_and_fails_open --exact &
 pid_hang=$!
 
-# When GOCACHE already holds the vci-overlaid Go stdlib (>= 1500 entries,
-# restored by setup-go on warm runs), skip the phase-1 serial gate and launch
-# all remaining store_credential and store_select tests from t=0. On a cold
-# GOCACHE (< 1500 entries), run one short Go-backed test alone first so the
-# overlaid stdlib is compiled once instead of 8+x concurrently.
+# When CI restored a GOCACHE that already holds the vci-overlaid Go stdlib for
+# this checkout (VCI_GO_OVERLAY_WARM=1), skip the phase-1 serial gate and
+# launch all remaining store_credential and store_select tests from t=0. On a
+# cold or unverified GOCACHE, run one short Go-backed test alone first so the
+# overlaid stdlib (internal/testlog + os/time hooks) is compiled once instead
+# of 8+x concurrently.
 select_args=(--test-threads=2)
-if [ "$gocache_entries" -lt 1500 ]; then
-  echo "ci-credential-tests: GOCACHE has $gocache_entries entries (< 1500); running phase-1 overlay warmup"
+if [ "${VCI_GO_OVERLAY_WARM:-0}" != "1" ]; then
+  echo "ci-credential-tests: Go overlay cache cold; running phase-1 overlay warmup"
   "$select_bin" nothing_configured_is_git_meta --exact || fail=1
   select_args=(--skip nothing_configured_is_git_meta --test-threads=2)
 else
-  echo "ci-credential-tests: GOCACHE warm ($gocache_entries entries); launching full parallel pool at t=0"
+  echo "ci-credential-tests: Go overlay cache hit; launching full parallel pool at t=0"
 fi
 
 # Launch the 2 s sleep-containing token_command test in its own process and

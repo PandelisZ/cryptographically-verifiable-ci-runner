@@ -1493,10 +1493,28 @@ jobs:
           scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_backends
       # Use the runner's preinstalled Go (>=1.25.0) instead of downloading
       # exact 1.25.0 from fixtures/go-abcd/go.mod (~18-24 s toolcache copy).
+      # Manage GOCACHE + GOMODCACHE explicitly below keyed on the Go overlay
+      # sources so warm runs skip the phase-1 serial overlay warmup without
+      # triggering a concurrent stdlib rebuild stampede.
       - uses: actions/setup-go@v5
         with:
           go-version: "^1.25.0"
-          cache-dependency-path: fixtures/go-abcd/go.sum
+          cache: false
+      - name: Prepare Go overlay cache key
+        id: go-overlay-key
+        run: |
+          set -euo pipefail
+          go_ver=$(go env GOVERSION)
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "key=store-cli-go-overlay-v1-${RUNNER_OS}-${go_ver}-${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: go-overlay-cache
+        with:
+          path: |
+            ${{ steps.go-overlay-key.outputs.gocache }}
+            ${{ steps.go-overlay-key.outputs.gomodcache }}
+          key: ${{ steps.go-overlay-key.outputs.key }}
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the store CLI test compile
@@ -1513,6 +1531,8 @@ jobs:
         # store_select in parallel so every test lands in exactly one job.
         # Run the 11 s TCP-timeout sleep test in its own process from t=0 so
         # it does not hold a worker thread beside the 22 other tests.
+        env:
+          VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           json=$(mktemp)
@@ -1524,13 +1544,8 @@ jobs:
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
           fail=0
-          gocache=$(go env GOCACHE 2>/dev/null || true)
-          gocache_entries=0
-          if [ -n "$gocache" ] && [ -d "$gocache" ]; then
-            gocache_entries=$(find "$gocache" -mindepth 2 -maxdepth 2 -type f 2>/dev/null | wc -l)
-          fi
           rest_skip=(--skip libsql --skip a_postgres_server_that_never_answers_fails_open_in_time)
-          if [ "$gocache_entries" -lt 1500 ]; then
+          if [ "${VCI_GO_OVERLAY_WARM:-0}" != "1" ]; then
             # Run one short Go-backed test alone first so the vci-overlaid Go
             # stdlib (internal/testlog + os/time hooks) is compiled once into
             # GOCACHE instead of colliding with the timeout test or 6 parallel
@@ -1545,6 +1560,14 @@ jobs:
           wait "$p_timeout" || fail=1
           wait "$p_rest" || fail=1
           exit "$fail"
+      - uses: actions/cache/save@v4
+        if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            ${{ steps.go-overlay-key.outputs.gocache }}
+            ${{ steps.go-overlay-key.outputs.gomodcache }}
+          key: ${{ steps.go-overlay-key.outputs.key }}
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
@@ -1609,7 +1632,22 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "^1.25.0"
-          cache-dependency-path: fixtures/go-abcd/go.sum
+          cache: false
+      - name: Prepare Go overlay cache key
+        id: go-overlay-key
+        run: |
+          set -euo pipefail
+          go_ver=$(go env GOVERSION)
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "key=store-cli-go-overlay-v1-${RUNNER_OS}-${go_ver}-${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: go-overlay-cache
+        with:
+          path: |
+            ${{ steps.go-overlay-key.outputs.gocache }}
+            ${{ steps.go-overlay-key.outputs.gomodcache }}
+          key: ${{ steps.go-overlay-key.outputs.key }}
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the libSQL store CLI test compile
@@ -1619,6 +1657,8 @@ jobs:
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
       - name: libSQL store end to end
+        env:
+          VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           json=$(mktemp)
@@ -1630,13 +1670,8 @@ jobs:
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
           fail=0
-          gocache=$(go env GOCACHE 2>/dev/null || true)
-          gocache_entries=0
-          if [ -n "$gocache" ] && [ -d "$gocache" ]; then
-            gocache_entries=$(find "$gocache" -mindepth 2 -maxdepth 2 -type f 2>/dev/null | wc -l)
-          fi
           rest_args=(libsql --skip a_libsql_server_that_never_answers_fails_open_in_time)
-          if [ "$gocache_entries" -lt 1500 ]; then
+          if [ "${VCI_GO_OVERLAY_WARM:-0}" != "1" ]; then
             # Run one short libSQL test alone first so the vci-overlaid Go stdlib
             # is compiled once into GOCACHE instead of colliding with the timeout
             # test or 5 parallel test threads.
@@ -1650,6 +1685,14 @@ jobs:
           wait "$p_timeout" || fail=1
           wait "$p_rest" || fail=1
           exit "$fail"
+      - uses: actions/cache/save@v4
+        if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            ${{ steps.go-overlay-key.outputs.gocache }}
+            ${{ steps.go-overlay-key.outputs.gomodcache }}
+          key: ${{ steps.go-overlay-key.outputs.key }}
 
   # The credential and store-selection halves of the command-line store tests,
   # on their own job beside store-cli. These tests start a sqld that checks
@@ -1713,7 +1756,22 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "^1.25.0"
-          cache-dependency-path: fixtures/go-abcd/go.sum
+          cache: false
+      - name: Prepare Go overlay cache key
+        id: go-overlay-key
+        run: |
+          set -euo pipefail
+          go_ver=$(go env GOVERSION)
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "key=store-cli-go-overlay-v1-${RUNNER_OS}-${go_ver}-${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: go-overlay-cache
+        with:
+          path: |
+            ${{ steps.go-overlay-key.outputs.gocache }}
+            ${{ steps.go-overlay-key.outputs.gomodcache }}
+          key: ${{ steps.go-overlay-key.outputs.key }}
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the credential test compile
@@ -1725,7 +1783,17 @@ jobs:
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
       - name: Store selection and libSQL tokens against a server that checks them
+        env:
+          VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: scripts/ci-credential-tests.sh
+      - uses: actions/cache/save@v4
+        if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            ${{ steps.go-overlay-key.outputs.gocache }}
+            ${{ steps.go-overlay-key.outputs.gomodcache }}
+          key: ${{ steps.go-overlay-key.outputs.key }}
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
