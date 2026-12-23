@@ -1289,3 +1289,254 @@ def test_batch_prewarm_parity_and_invalidation(tmp_path, monkeypatch):
     assert parent_idx.clone_for_child(str(root), {}, allow_prewarm_verified=True) is None
     _ = imp_ext
 
+
+def test_single_mode_readonly_shipped_pyc_and_stale_fallback(tmp_path):
+    """Single-unit `_batch.py --single` after empty-XDG fork-batch must reuse
+    read-only shipped `.pyc` files for both stdlib and unmodified
+    `.venv/site-packages`, NEVER mutate `.venv`/repo, fall back to
+    `$PYTHONPYCACHEPREFIX` on stale/symlinked `.pyc`, and produce 100%
+    identical JSONL observations to plain `pytest -p vci_pytest`."""
+    import importlib.util
+    import py_compile
+
+    proj = tmp_path / "proj"
+    (proj / "src").mkdir(parents=True)
+    (proj / "tests").mkdir()
+    (proj / "pyproject.toml").write_text(
+        "[tool.pytest.ini_options]\npythonpath = ['src']\n"
+    )
+    (proj / "src" / "helper.py").write_text("VAL = 7\n")
+    # Place a deliberately stale/poisoned .pyc inside repo __pycache__:
+    # read-only shipped-pyc MUST NEVER trust repo __pycache__!
+    repo_pyc_dir = proj / "src" / "__pycache__"
+    repo_pyc_dir.mkdir()
+    repo_pyc = Path(
+        importlib.util.cache_from_source(str(proj / "src" / "helper.py"))
+    )
+    (proj / "src" / "helper.py").write_text("VAL = 999\n")
+    py_compile.compile(str(proj / "src" / "helper.py"), cfile=str(repo_pyc), doraise=True)
+    (proj / "src" / "helper.py").write_text("VAL = 7\n")
+    repo_pyc_bytes = repo_pyc.read_bytes()
+
+    (proj / "tests" / "test_a.py").write_text(
+        "import importlib._bootstrap_external as ie\n"
+        "from helper import VAL\n"
+        "def test_a():\n"
+        "    assert VAL == 7\n"
+        "    assert ie.cache_from_source.__name__ == 'cache_from_source'\n"
+    )
+    (proj / "tests" / "test_b.py").write_text(
+        "from helper import VAL\n"
+        "def test_b():\n"
+        "    assert VAL == 7\n"
+    )
+
+    # 1. Empty-XDG fork-batch (py_4u-like) followed by single-unit --single (py_1u)
+    #    sharing the same PYTHONPYCACHEPREFIX.
+    shared_pyc = tmp_path / "shared-pyc"
+    shared_pyc.mkdir()
+    venv_bin = str(Path(sys.executable).parent)
+    batch_script = PLUGIN_DIR / "vci_pytest" / "_batch.py"
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("VCI_OUT", "PYTEST_ADDOPTS", "PYTHONPATH")
+    }
+    base_env["PYTHONPATH"] = str(PLUGIN_DIR)
+    base_env["PYTHONPYCACHEPREFIX"] = str(shared_pyc)
+
+    if sys.platform != "win32":
+        out_batch = tmp_path / "out-batch"
+        log_batch = tmp_path / "log-batch"
+        out_batch.mkdir()
+        log_batch.mkdir()
+        cfg = tmp_path / "batch.cfg"
+        cfg.write_text(
+            "\n".join([
+                venv_bin,
+                str(out_batch),
+                str(log_batch),
+                "2",
+                "tests/test_a.py",
+                "tests/test_b.py",
+            ]) + "\n"
+        )
+        rb = subprocess.run(
+            [sys.executable, str(batch_script), str(cfg)],
+            cwd=proj,
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert rb.returncode == 0, rb.stderr
+
+    pyc_after_batch = set(shared_pyc.rglob("*.pyc"))
+
+    # Mirror Rust's `prepare_pycache`: purge the project working tree's subtree
+    # from `shared_pyc` before the next run (leaving stdlib and `.venv` intact).
+    import shutil
+    proj_sub = shared_pyc / str(proj.resolve()).lstrip("/")
+    if proj_sub.exists():
+        shutil.rmtree(proj_sub)
+
+    out_single = tmp_path / "out-single"
+    out_single.mkdir()
+    rs = subprocess.run(
+        [
+            sys.executable,
+            str(batch_script),
+            "--single",
+            venv_bin,
+            "-p",
+            "vci_pytest",
+            "tests/test_a.py",
+        ],
+        cwd=proj,
+        env=dict(base_env, VCI_OUT=str(out_single)),
+        capture_output=True,
+        text=True,
+    )
+    assert rs.returncode == 0, rs.stderr
+    assert repo_pyc.read_bytes() == repo_pyc_bytes, "repo __pycache__ must never be mutated"
+
+    # Compare against plain pytest -p vci_pytest for bit-identical JSONL parity.
+    out_plain = tmp_path / "out-plain"
+    out_plain.mkdir()
+    pyc_plain = tmp_path / "pyc-plain"
+    pyc_plain.mkdir()
+    rp = subprocess.run(
+        [sys.executable, os.path.join(venv_bin, "pytest"), "-p", "vci_pytest", "tests/test_a.py"],
+        cwd=proj,
+        env=dict(base_env, VCI_OUT=str(out_plain), PYTHONPYCACHEPREFIX=str(pyc_plain)),
+        capture_output=True,
+        text=True,
+    )
+    assert rp.returncode == 0, rp.stderr
+
+    def read_jsonl(d: Path):
+        files = sorted(d.glob("*.jsonl"))
+        assert len(files) == 1, files
+        out = []
+        for line in files[0].read_text().splitlines():
+            rec = json.loads(line)
+            if rec.get("kind") == "result":
+                rec.pop("durationMs", None)
+            out.append(rec)
+        return out
+
+    assert read_jsonl(out_single) == read_jsonl(out_plain)
+
+    # Single-unit after empty-XDG fork-batch must NOT compile dozens of stdlib modules into shared_pyc.
+    new_pycs_in_single = set(shared_pyc.rglob("*.pyc")) - pyc_after_batch
+    assert len(new_pycs_in_single) < 20, (
+        f"single-unit after empty-XDG batch compiled too many pycs: {len(new_pycs_in_single)}"
+    )
+
+    # 2. Direct unit verification of read-only `.venv/site-packages` `.pyc` reuse,
+    #    stale-`.pyc` fallback into PYTHONPYCACHEPREFIX without mutating `.venv`,
+    #    and symlink refusal — run inside an isolated subprocess with fake sys.prefix.
+    fake_venv = tmp_path / "fake-venv"
+    fake_site = fake_venv / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    fake_site.mkdir(parents=True)
+    fresh_mod = fake_site / "vci_fresh_pkg.py"
+    fresh_mod.write_text("ANSWER = 'fresh-v1'\n")
+    fresh_shipped_pyc = Path(importlib.util.cache_from_source(str(fresh_mod)))
+    py_compile.compile(str(fresh_mod), cfile=str(fresh_shipped_pyc), doraise=True)
+    fresh_pyc_stat = fresh_shipped_pyc.stat()
+
+    stale_mod = fake_site / "vci_stale_pkg.py"
+    stale_mod.write_text("ANSWER = 'old-v1'\n")
+    stale_shipped_pyc = Path(importlib.util.cache_from_source(str(stale_mod)))
+    py_compile.compile(str(stale_mod), cfile=str(stale_shipped_pyc), doraise=True)
+    # Overwrite .py with different length so shipped .pyc is provably stale.
+    stale_mod.write_text("ANSWER = 'updated-hotpatch-v2'\n")
+    stale_pyc_bytes = stale_shipped_pyc.read_bytes()
+    stale_pyc_stat = stale_shipped_pyc.stat()
+
+    ext_pyc = tmp_path / "ext-pyc"
+    ext_pyc.mkdir()
+    probe_code = f"""
+import importlib, sys
+sys.prefix = {str(fake_venv)!r}
+sys.exec_prefix = {str(fake_venv)!r}
+sys.path.insert(0, {str(fake_site)!r})
+sys.path.insert(0, {str(PLUGIN_DIR)!r})
+import vci_pytest._batch as b
+restore = b._install_readonly_shipped_pyc()
+try:
+    import vci_fresh_pkg
+    import vci_stale_pkg
+    assert vci_fresh_pkg.ANSWER == 'fresh-v1', vci_fresh_pkg.ANSWER
+    assert vci_stale_pkg.ANSWER == 'updated-hotpatch-v2', vci_stale_pkg.ANSWER
+finally:
+    restore()
+"""
+    env_sub = {
+        k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONPYCACHEPREFIX")
+    }
+    env_sub["PYTHONPYCACHEPREFIX"] = str(ext_pyc)
+    r_sub = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        env=env_sub,
+        capture_output=True,
+        text=True,
+    )
+    assert r_sub.returncode == 0, r_sub.stderr
+
+    # Fresh shipped .pyc was reused read-only: NOT copied into ext_pyc and NOT mutated in fake_venv!
+    ext_pycs = [p.name for p in ext_pyc.rglob("*.pyc")]
+    assert not any(n.startswith("vci_fresh_pkg.") for n in ext_pycs), (
+        f"unmodified venv module should reuse shipped .pyc without writing to ext_pyc: {ext_pycs}"
+    )
+    assert fresh_shipped_pyc.stat().st_mtime_ns == fresh_pyc_stat.st_mtime_ns
+
+    # Stale shipped .pyc fell back to ext_pyc AND left fake_venv's shipped .pyc 100% untouched!
+    assert any(n.startswith("vci_stale_pkg.") for n in ext_pycs), (
+        f"stale venv module should compile into ext_pyc: {ext_pycs}"
+    )
+    assert stale_shipped_pyc.read_bytes() == stale_pyc_bytes
+    assert stale_shipped_pyc.stat().st_mtime_ns == stale_pyc_stat.st_mtime_ns
+
+    # 3. Symlinked __pycache__ inside site-packages must be refused fail-closed!
+    if sys.platform != "win32":
+        sym_venv = tmp_path / "sym-venv"
+        sym_site = sym_venv / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+        sym_site.mkdir(parents=True)
+        sym_mod = sym_site / "vci_sym_pkg.py"
+        sym_mod.write_text("VALUE = 123\n")
+        target_cache = tmp_path / "escaped-pycache"
+        target_cache.mkdir()
+        escaped_pyc = target_cache / f"vci_sym_pkg.{sys.implementation.cache_tag}.pyc"
+        py_compile.compile(str(sym_mod), cfile=str(escaped_pyc), doraise=True)
+        os.symlink(target_cache, sym_site / "__pycache__")
+
+        ext_pyc_sym = tmp_path / "ext-pyc-sym"
+        ext_pyc_sym.mkdir()
+        sym_code = f"""
+import sys
+sys.prefix = {str(sym_venv)!r}
+sys.exec_prefix = {str(sym_venv)!r}
+sys.path.insert(0, {str(sym_site)!r})
+sys.path.insert(0, {str(PLUGIN_DIR)!r})
+import vci_pytest._batch as b
+restore = b._install_readonly_shipped_pyc()
+try:
+    import vci_sym_pkg
+    assert vci_sym_pkg.VALUE == 123
+finally:
+    restore()
+"""
+        env_sym = dict(env_sub, PYTHONPYCACHEPREFIX=str(ext_pyc_sym))
+        r_sym = subprocess.run(
+            [sys.executable, "-c", sym_code],
+            env=env_sym,
+            capture_output=True,
+            text=True,
+        )
+        assert r_sym.returncode == 0, r_sym.stderr
+        sym_pycs = [p.name for p in ext_pyc_sym.rglob("*.pyc")]
+        assert any(n.startswith("vci_sym_pkg.") for n in sym_pycs), (
+            f"symlinked __pycache__ must be refused fail-closed and fall back to ext_pyc: {sym_pycs}"
+        )
+
+
