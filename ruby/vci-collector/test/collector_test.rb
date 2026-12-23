@@ -12,6 +12,7 @@ require "json"
 require "tmpdir"
 require "fileutils"
 require "digest"
+require "open3"
 require "rbconfig"
 
 # VCI_COLLECTOR: run these tests against another copy (e.g. an older one,
@@ -3234,6 +3235,176 @@ class CollectorTest < Minitest::Test
     assert_nil out["test/d_test.rb"]
     assert_equal ["test/e_test.rb", 4], lines.find { |l| l["id"] == "test/e_test.rb" }["worker"], out[:said]
     assert_equal 0, lines.find { |l| l["id"] == "test/e_test.rb" }["exit"], out[:said]
+  end
+
+  # `fold_target_fast` must agree with `fold_target` across existing files,
+  # missing deep paths, symlinked parent directories, broken symlinks,
+  # file-as-ancestor, case-variant probes, non-ASCII paths, and non-canonical
+  # paths.
+  def test_fold_target_fast_matches_fold_target_on_edge_cases
+    put("lib/real_dir/present.rb", "# ok\n")
+    put("lib/a_file", "not a dir\n")
+    put("lib/CaseDir/Item.rb", "# case\n")
+    File.symlink(File.join(@repo, "lib/real_dir"), File.join(@repo, "lib/sym_dir"))
+    File.symlink(File.join(@repo, "lib/does_not_exist"), File.join(@repo, "lib/broken_link"))
+
+    script = <<~RUBY
+      require #{COLLECTOR.inspect}
+      repo = VciCollector.repo
+      out = VciCollector::Output
+      cases = [
+        File.join(repo, "lib/real_dir/present.rb"),
+        File.join(repo, "lib/real_dir/missing.rb"),
+        File.join(repo, "lib/real_dir/deep/nested/missing.rb"),
+        File.join(repo, "lib/missing_top/a/b.rb"),
+        File.join(repo, "lib/a_file/child.rb"),
+        File.join(repo, "lib/sym_dir/missing.rb"),
+        File.join(repo, "lib/sym_dir/deep/missing.rb"),
+        File.join(repo, "lib/broken_link"),
+        File.join(repo, "lib/broken_link/child.rb"),
+        File.join(repo, "lib/casedir/item.rb"),
+        File.join(repo, "lib/CaseDir/other.rb"),
+        File.join(repo, "lib/café/missing.rb"),
+        File.join(repo, "lib/real_dir/../real_dir/missing.rb"),
+        File.join(repo, "lib//real_dir/missing.rb"),
+        repo,
+        "/outside/repo/missing.rb"
+      ]
+      lstats_slow = {}
+      lstats_fast = {}
+      dir_children = {}
+      dir_fold = {}
+      mismatches = []
+      cases.each do |p|
+        slow = out.fold_target(p, repo, lstats_slow)
+        fast = out.fold_target_fast(p, repo, lstats_fast, dir_children, dir_fold)
+        # fold_target_fast may reject symlinked ancestors earlier (which
+        # foldable_dir? also rejects), so compare exact equality on all cases
+        # without a symlinked ancestor and verify symlinked cases are non-foldable.
+        if slow != fast
+          if slow && !out.foldable_dir?(slow[0], repo, {}, lstats_slow, {})
+            next if fast.nil?
+          end
+          mismatches << [p, slow, fast]
+        end
+      end
+      abort("mismatches: \#{mismatches.inspect}") unless mismatches.empty?
+    RUBY
+    out, err, st = Open3.capture3(
+      { "VCI_RAILS_MODE" => "off", "VCI_ROOT" => @repo, "VCI_REPO" => @repo },
+      RbConfig.ruby, "-e", script
+    )
+    assert st.success?, "stdout=#{out} stderr=#{err}"
+  end
+
+  # `share_async!` must still fail fast before running any test file when the
+  # booted application's probe disagrees with VCI_LIGHT_PROBE_FILE.
+  def test_batch_async_share_boot_probe_fail_fast
+    marker = File.join(@repo, "ran_test_marker")
+    put("test/test_helper.rb", <<~RUBY)
+      require "minitest"
+      module Rails
+        class Application
+          def initialize!
+            true
+          end
+        end
+        def self.application = (@application ||= Application.new)
+      end
+      VciCollector.after_require
+      Rails.application.initialize!
+    RUBY
+    put("test/a_test.rb", <<~RUBY)
+      require "test_helper"
+      class ATest < Minitest::Test
+        def test_a
+          File.write(#{marker.inspect}, "ran")
+          assert true
+        end
+      end
+    RUBY
+    put("test/b_test.rb", "require \"test_helper\"\nclass BTest < Minitest::Test\n  def test_b = assert(true)\nend\n")
+    put("loader/rails/test_unit/runner.rb",
+        "module FakeRunner\n  def self.load_tests(files) = files.each { |f| require File.expand_path(f) }\nend\n")
+    put("script.rb", <<~RUBY)
+      require "minitest/autorun"
+      $LOAD_PATH << "test"
+      require_relative "loader/rails/test_unit/runner"
+      FakeRunner.load_tests(ARGV.grep(/_test\\.rb\\z/))
+    RUBY
+    bp = File.join(@tmp, "boot-probe.txt")
+    lp = File.join(@tmp, "light-probe.txt")
+    File.write(lp, "ruby\t0.0.0-mismatch\n")
+    ids = %w[test/a_test.rb test/b_test.rb]
+    list = File.join(@tmp, "batch-files.txt")
+    File.write(list, ids.join("\n"))
+    FileUtils.rm_rf(Dir[File.join(@out, "*")])
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}",
+      "VCI_RAILS_MODE" => "collect",
+      "VCI_OUT" => @out,
+      "VCI_ROOT" => @repo,
+      "VCI_REPO" => @repo,
+      "VCI_RAILS_BATCH" => list,
+      "VCI_BOOT_PROBE_FILE" => bp,
+      "VCI_LIGHT_PROBE_FILE" => lp,
+      "TMPDIR" => @tmpdir,
+      "RUBYLIB" => nil,
+      "BUNDLE_GEMFILE" => nil
+    }
+    _, err, st = Open3.capture3(env, RbConfig.ruby, "script.rb", *ids, "--seed", "0", chdir: @repo)
+    refute st.success?, "expected non-zero exit on boot probe mismatch; stderr=#{err}"
+    assert File.file?(bp), "boot probe file should have been written before aborting"
+    refute File.exist?(marker), "test file A must not have executed when boot probe failed"
+  end
+
+  # In a single-slot `share_async!` group, File #1 creating a boot-probed path
+  # and writing into a folded directory must produce the exact same merged
+  # lines as `VCI_RAILS_OWN_OUTPUT=0` and `VCI_RAILS_SHARED_OUTPUT=0`.
+  def test_batch_async_share_file1_writes_and_probes_parity
+    put("vendor/.keep")
+    put("lib/boot_dep.rb", "BOOT_DEP = 7\n")
+    put("test/test_helper.rb", <<~RUBY)
+      require "minitest"
+      $LOAD_PATH.unshift(File.expand_path("../vendor", __dir__))
+      60.times do |i|
+        begin
+          require "missing_\#{i}"
+        rescue LoadError
+        end
+      end
+      File.exist?(File.expand_path("../tmp_probed_file.txt", __dir__))
+      require_relative "../lib/boot_dep"
+    RUBY
+    put("test/a_test.rb", <<~RUBY)
+      require "test_helper"
+      class ATest < Minitest::Test
+        def test_a
+          p1 = File.expand_path("../tmp_probed_file.txt", __dir__)
+          File.write(p1, "created by file 1")
+          File.delete(p1)
+          p2 = File.expand_path("../vendor/touch_by_file1.txt", __dir__)
+          File.write(p2, "v")
+          File.delete(p2)
+          assert_equal 7, BOOT_DEP
+        end
+      end
+    RUBY
+    put("test/b_test.rb", "require \"test_helper\"\nclass BTest < Minitest::Test\n  def test_b = assert_equal(7, BOOT_DEP)\nend\n")
+    assert system("git", "init", "-q", @repo)
+    ids = %w[test/a_test.rb test/b_test.rb]
+    norm = ->(lines) { lines.map { |l| l.sub(/"durationMs":\d+/, "\"durationMs\":0") }.sort }
+    full = batch(ids, env: { "VCI_RAILS_SHARED_OUTPUT" => "0" })
+    split = batch(ids, env: { "VCI_RAILS_OWN_OUTPUT" => "0" })
+    async_own = batch(ids)
+    ids.each do |id|
+      assert_equal norm.call(full[:lines][id]), norm.call(async_own[:lines][id]), "full vs async #{id}"
+      assert_equal norm.call(split[:lines][id]), norm.call(async_own[:lines][id]), "split vs async #{id}"
+    end
+    refute_includes paths(async_own["test/a_test.rb"], "probe"), "tmp_probed_file.txt"
+    assert_includes paths(async_own["test/b_test.rb"], "probe"), "tmp_probed_file.txt"
+    # Verify temporary share-data-*.bin file was cleaned up by parent.
+    assert_empty Dir.glob(File.join(@out, "batch", "share-data-*.bin"))
   end
 
   # A batch file's output lines as vci reads them (rails.rs, read_batch):
