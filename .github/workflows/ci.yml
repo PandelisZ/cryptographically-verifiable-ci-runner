@@ -623,9 +623,10 @@ jobs:
   # never invoke git, so the job uses the runner image (not the stock-git
   # container of store-stock-git). Each test thread starts its own sqld
   # 0.24.32: one shared server has one write lock, and parallel writers on
-  # it time out. Running tests/libsql.rs (mostly mock-proxy timeout/delay
-  # tests) with 8 threads alongside the other binaries keeps all 4 vCPUs
-  # busy without starving timing assertions.
+  # it time out. Most of tests/libsql.rs waits on mock-proxy timeouts/delays
+  # and runs at 6 threads beside the other binaries at 2 threads; the two
+  # tight-latency tests (<60 ms inter-transaction gap and <200 ms commit-time
+  # sizing) run alone afterward on an uncontended runner.
   store-stock-git-libsql:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -665,7 +666,15 @@ jobs:
             fi
           done
           test -x "$libsql_bin"
-          "$libsql_bin" --test-threads=8 &
+          quiet_tests=(
+            a_write_sends_its_transactions_without_a_pause
+            a_write_sizes_its_transactions_from_their_commit_times
+          )
+          skip_args=()
+          for t in "${quiet_tests[@]}"; do
+            skip_args+=(--skip "$t")
+          done
+          "$libsql_bin" "${skip_args[@]}" --test-threads=6 &
           p_libsql=$!
           (
             rc=0
@@ -678,6 +687,9 @@ jobs:
           fail=0
           wait "$p_libsql" || fail=1
           wait "$p_other" || fail=1
+          for t in "${quiet_tests[@]}"; do
+            "$libsql_bin" --exact "$t" --test-threads=1 || fail=1
+          done
           cargo test --locked --doc -p vci-store-libsql || fail=1
           exit "$fail"
 
