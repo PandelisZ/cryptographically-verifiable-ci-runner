@@ -1937,7 +1937,7 @@ jobs:
             echo 0 >"$pg_rc_file"
             {
               emit_tests non_pg
-              if scripts/ci-bg.sh wait store-cli-services; then
+              if scripts/ci-bg.sh wait store-cli-services >&2; then
                 emit_tests pg
               else
                 echo 1 >"$pg_rc_file"
