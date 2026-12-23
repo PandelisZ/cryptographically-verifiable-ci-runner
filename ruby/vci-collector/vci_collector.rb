@@ -595,8 +595,7 @@ module VciCollector
 
     def fast_external_gem?(abs)
       return false unless defined?(::Gem) && ::Gem.respond_to?(:loaded_specs)
-      specs = ::Gem.loaded_specs
-      n = specs.size
+      n = ::Gem.loaded_specs.size
       return false if n.zero?
       if @ext_gem_n != n
         @ext_gem_n = n
@@ -3335,6 +3334,7 @@ module VciCollector
       def apply_share_data(data, name:, dl:, write:, started: nil, warm: true)
         Output.learn(data[:classified])
         Output.learn_ignored(data[:ignored])
+        DB.learn_schema_files(data[:schema_files])
         GemVerify.learn(data[:gems])
         GemVerify.learn_archives(data[:archive_shas])
         VciCollector.quiet { Output.warm! } if warm
@@ -3361,7 +3361,8 @@ module VciCollector
       def shared_output(name, on_ready: nil)
         vc = VciCollector
         (@loader_checks || {}).each_key { |k| vc.records.delete(k) }
-        DB.schema_files.each { |f| vc.schema_input(f) }
+        sf = DB.schema_files_if_loaded
+        (sf || []).each { |f| vc.schema_input(f) }
         if Probe.boot_captured? && !Probe.write_boot_probe!
           return { boot_probe_failed: true }
         end
@@ -3371,7 +3372,8 @@ module VciCollector
           classified: send_classified ? Output.classified : nil,
           gems: GemVerify.done,
           archive_shas: GemVerify.archive_sha256s,
-          ignored: Output.ignore_memo
+          ignored: Output.ignore_memo,
+          schema_files: sf
         }
         return out unless name
         require "digest/sha2"
@@ -6312,13 +6314,28 @@ module VciCollector
       # in the process (`bin/rails db:test:prepare`, the engine's child,
       # loads them, and maintain_test_schema! only checks the first
       # database's file exists), yet a test sees the tables they define.
+      def schema_files_cached?
+        defined?(@cached_schema_files) && !@cached_schema_files.nil?
+      end
+
+      def learn_schema_files(files)
+        @cached_schema_files = files if files.is_a?(Array)
+      end
+
+      def schema_files_if_loaded
+        return @cached_schema_files if schema_files_cached?
+        return nil unless defined?(::ActiveRecord::Base) && ::ActiveRecord.autoload?(:Base).nil? && @yaml
+        @cached_schema_files = schema_files
+      end
+
       def schema_files
+        return @cached_schema_files if schema_files_cached?
         return [] unless defined?(::ActiveRecord::Base) && ::ActiveRecord.autoload?(:Base).nil? && @yaml
         require "active_record/tasks/database_tasks"
         tasks = ::ActiveRecord::Tasks::DatabaseTasks
         all = ::ActiveRecord::DatabaseConfigurations.new(@yaml)
         root = VciCollector.root
-        all.configs_for(env_name: env_name).filter_map do |c|
+        @cached_schema_files = all.configs_for(env_name: env_name).filter_map do |c|
           f = tasks.schema_dump_path(c)
           f && Real.expand_path(f.to_s, root)
         end.uniq
@@ -7292,7 +7309,7 @@ module VciCollector
       ruby_load_dirs
       tz_dirs
       GemVerify.lock_checksums
-      if defined?(::ActiveRecord::Base) && ::ActiveRecord.autoload?(:Base).nil?
+      if !DB.schema_files_cached? && defined?(::ActiveRecord::Base) && ::ActiveRecord.autoload?(:Base).nil?
         begin
           require "active_record/tasks/database_tasks"
         rescue LoadError
@@ -7513,6 +7530,7 @@ module VciCollector
         return
       end
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      Batch.await_share!
       # The schema files of the test databases (DB.schema_files).
       VciCollector.quiet { DB.schema_files }.each { |f| VciCollector.schema_input(f) }
       # First: what is written below requires libraries (and would hook them).
@@ -7817,10 +7835,21 @@ module VciCollector
       vc.autoload_names.each_key { |n| lines << { kind: "autoload_miss", name: n } }
       vc.autoload_listed.each_key { |n| lines << { kind: "autoload_listed", ns: n } }
       # Many absent paths under one directory (load path probes): its
-      # listing instead (fold_probes).
+      # listing instead (fold_probes). Prepare the repo-fs grouping before
+      # `on_ready` (while the working tree is untouched by tests), then run
+      # `git check-ignore` and apply folds after `on_ready` so File #1 can
+      # start concurrently.
       folded = shared ? {} : nil
-      lines = fold_probes(lines, seen, listed, written, folded, into: base && base[:folded])
+      fold_prep = prepare_fold_probes(lines, seen, written, into: base && base[:folded])
       lap.call(:fold_ms)
+      written.each_key { |p| lines << { kind: "write", path: p } if vc.inside?(p, vc.repo) && !dbx.key?(p) }
+      taints.concat(DB.taints) unless shared
+      lap.call(:db_ms)
+      on_ready.call if on_ready
+      if fold_prep
+        lines = apply_fold_probes(lines, fold_prep, seen, listed, folded)
+        lap.call(:fold_ms)
+      end
       # A listing of the directory holding one leaves it out (it is not in
       # a fresh checkout, and comes and goes with the database's journal).
       se = seen[:exclude]
@@ -7829,10 +7858,6 @@ module VciCollector
         se[x] = true
         lines << { kind: "exclude", path: x }
       end
-      written.each_key { |p| lines << { kind: "write", path: p } if vc.inside?(p, vc.repo) && !dbx.key?(p) }
-      taints.concat(DB.taints) unless shared
-      lap.call(:db_ms)
-      on_ready.call if on_ready
       if deferred && !deferred.empty?
         classify_batch.call(deferred, false)
         lap.call(:records_ms)
@@ -8125,9 +8150,15 @@ module VciCollector
     # process's own probes, as folding the boot's and its own together does
     # (a batch's file process folds its own probes only).
     def fold_probes(lines, seen, listed, written, folded = nil, into: nil)
+      prep = prepare_fold_probes(lines, seen, written, into: into)
+      return lines unless prep
+      apply_fold_probes(lines, prep, seen, listed, folded)
+    end
+
+    def prepare_fold_probes(lines, seen, written, into: nil)
       vc = VciCollector
       repo = vc.repo
-      return lines unless repo && !repo.empty?
+      return nil unless repo && !repo.empty?
       lstats = {}
       dir_children = {}
       dir_fold = {}
@@ -8144,7 +8175,12 @@ module VciCollector
       end
       min = ->(d) { into&.key?(d) ? 1 : FOLD_MIN }
       groups.select! { |d, ps| ps.sum { |_, _, w| w } >= min.call(d) && foldable_dir?(d, repo, written, lstats, seen) }
-      return lines if groups.empty?
+      return nil if groups.empty?
+      [groups, min, repo]
+    end
+
+    def apply_fold_probes(lines, prep, seen, listed, folded = nil)
+      groups, min, repo = prep
       ignored = ignored_children(groups.values.flat_map { |ps| ps.map { |_, c, _| c } }.uniq, repo)
       return lines unless ignored
       drop = {}
@@ -8339,15 +8375,22 @@ module VciCollector
     # path => true; nil unless git answered (exit 0: some, 1: none).
     def git_check_ignore(repo, paths)
       out = nil
+      payload = paths.map { |p| "#{p}\0" }.join
       Real.popen(["git", "-C", repo, "check-ignore", "--stdin", "-z"], "r+", err: File::NULL) do |io|
-        writer = Thread.new do
-          VciCollector.quiet do
-            io.write(paths.map { |p| "#{p}\0" }.join)
-            io.close_write
+        if payload.bytesize < 32_768
+          io.write(payload)
+          io.close_write
+          out = io.read
+        else
+          writer = Thread.new do
+            VciCollector.quiet do
+              io.write(payload)
+              io.close_write
+            end
           end
+          out = io.read
+          writer.join
         end
-        out = io.read
-        writer.join
       end
       return nil unless [0, 1].include?($?&.exitstatus)
       out.to_s.split("\0").to_h { |p| [p, true] }
@@ -9812,12 +9855,63 @@ module VciCollector
       list.map { |c| c[:adapter] }.reject(&:empty?).uniq.sort.join(";")
     end
 
+    def boot_deps
+      bundle = Gems.bundle
+      has_path_gem = bundle.any? { |s| Gems.path_spec?(s) }
+      gem_paths = []
+      spec_files = []
+      bundle.each do |s|
+        next if Gems.path_spec?(s)
+        if s.full_gem_path
+          p = VciCollector.expand(s.full_gem_path) || Real.expand_path(s.full_gem_path)
+          gem_paths << p if Real.directory?(p)
+        end
+        if s.respond_to?(:extensions) && !s.extensions.empty? && s.respond_to?(:extension_dir) && s.extension_dir
+          p = VciCollector.expand(s.extension_dir) || Real.expand_path(s.extension_dir)
+          gem_paths << p if Real.directory?(p)
+        end
+        if s.respond_to?(:loaded_from) && s.loaded_from && Real.file?(s.loaded_from.to_s)
+          spec_files << (VciCollector.expand(s.loaded_from.to_s) || Real.expand_path(s.loaded_from.to_s))
+        end
+      end
+      ruby_prefixes = Output.ruby_dirs.map { |d| d.end_with?("/") ? d : "#{d}/" }
+      loaded_files = []
+      ext_files = []
+      $LOADED_FEATURES.each do |f|
+        next unless f.is_a?(String) && f.start_with?("/")
+        ext_files << f if f.end_with?(".so", ".bundle", ".dll")
+        next if ruby_prefixes.any? { |pre| f.start_with?(pre) }
+        s = Gems.spec_for(f)
+        next if s && !Gems.path_spec?(s)
+        loaded_files << f
+      end
+      zoneinfo_files = []
+      if defined?(::TZInfo::DataSource)
+        ds = (::TZInfo::DataSource.get rescue nil)
+        if ds && ds.respond_to?(:zoneinfo_dir) && ds.zoneinfo_dir
+          dir = ds.zoneinfo_dir.to_s
+          zoneinfo_files << File.join(dir, "+VERSION")
+          zoneinfo_files << File.join(dir, "tzdata.zi")
+        end
+      end
+      {
+        hasPathGem: has_path_gem,
+        loadedFiles: loaded_files.uniq.sort,
+        gemPaths: gem_paths.uniq.sort,
+        specFiles: spec_files.uniq.sort,
+        extFiles: ext_files.uniq.sort,
+        zoneinfoFiles: zoneinfo_files.uniq.sort
+      }
+    end
+
     def print!
       VciCollector.quiet do
-        begin
-          require "minitest"
-        rescue LoadError
-          nil
+        unless defined?(::Minitest::VERSION) || spec_version("minitest")
+          begin
+            require "minitest"
+          rescue LoadError
+            nil
+          end
         end
         gems = Gems.bundle.map do |s|
           { name: s.name, version: Gems.version_of(s), platform: s.platform.to_s, source: Gems.source_of(s) }
@@ -9831,6 +9925,7 @@ module VciCollector
         }
         out[:dbError] = @light_db_error if @light && @light_db.nil?
         $stdout.puts "VCI-PROBE #{Json.dump(out)}"
+        $stdout.puts "VCI-PROBE-BOOT-DEPS #{Json.dump(boot_deps)}" unless @light
       end
     end
 
@@ -9866,10 +9961,12 @@ module VciCollector
       return true unless path && !path.empty? && snap
       return true if VciCollector.quiet { Real.file?(path) }
       VciCollector.quiet do
-        begin
-          require "minitest"
-        rescue LoadError
-          nil
+        unless defined?(::Minitest::VERSION) || spec_version("minitest")
+          begin
+            require "minitest"
+          rescue LoadError
+            nil
+          end
         end
         require "digest/sha2"
         gems = Gems.bundle.map do |s|
@@ -9893,7 +9990,7 @@ module VciCollector
           natives: natives
         }
         tmp = "#{path}.#{Process.pid}.tmp"
-        File.binwrite(tmp, "VCI-PROBE #{Json.dump(out)}\n")
+        File.binwrite(tmp, "VCI-PROBE #{Json.dump(out)}\nVCI-PROBE-BOOT-DEPS #{Json.dump(boot_deps)}\n")
         File.rename(tmp, path)
         matches_light_probe?(out)
       end
