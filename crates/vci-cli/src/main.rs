@@ -295,17 +295,15 @@ impl Cmd {
     }
 }
 
-fn explain_id(arg: &str) -> Result<String> {
+fn explain_id_in(root: &camino::Utf8Path, cwd: &camino::Utf8Path, arg: &str) -> Result<String> {
     // Accept a path relative to cwd (if it exists) or a repo-relative test id.
-    let (_, root) = ctx::open_repo()?;
-    let cwd = ctx::cwd()?;
     // A Cargo unit: `<package dir>#<target>`, the dir relative to cwd.
     if cwd.join(arg).canonicalize_utf8().is_err()
         && let Some((dir, target)) = arg.rsplit_once('#')
         && let Ok(abs) = cwd
             .join(if dir.is_empty() { "." } else { dir })
             .canonicalize_utf8()
-        && let Ok(rel) = abs.strip_prefix(&root)
+        && let Ok(rel) = abs.strip_prefix(root)
     {
         let dir = if rel.as_str().is_empty() {
             "."
@@ -317,7 +315,7 @@ fn explain_id(arg: &str) -> Result<String> {
             .to_owned());
     }
     if let Ok(abs) = cwd.join(arg).canonicalize_utf8()
-        && let Ok(rel) = abs.strip_prefix(&root)
+        && let Ok(rel) = abs.strip_prefix(root)
     {
         // The repository root (a Go module's root package) is spelled `.`.
         return Ok(vci_core::RepoPath::new(if rel.as_str().is_empty() {
@@ -329,6 +327,66 @@ fn explain_id(arg: &str) -> Result<String> {
         .to_owned());
     }
     Ok(vci_core::RepoPath::new(arg)?.as_str().to_owned())
+}
+
+/// True when repo-relative `path` is `project_rel` itself or inside it
+/// (`"."` contains every repo-relative path).
+fn path_within_project(path: &str, project_rel: &str) -> bool {
+    project_rel == "."
+        || path == project_rel
+        || path
+            .strip_prefix(project_rel)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The `[[projects]]` names in `config` whose directory could list `test_id`
+/// (empty for the single-project form or when no project matches, so
+/// `plan::plan` falls back to every project and preserves exact diagnostics
+/// and run-all errors).
+fn explain_projects_for_config(config: &config::Config, test_id: &str) -> Vec<String> {
+    if !config.is_multi() {
+        return Vec::new();
+    }
+    config
+        .project_specs()
+        .into_iter()
+        .filter(|spec| {
+            if spec.adapter == "cargo" {
+                test_id
+                    .rsplit_once('#')
+                    .is_some_and(|(dir, _)| path_within_project(dir, &spec.rel))
+            } else {
+                path_within_project(test_id, &spec.rel)
+            }
+        })
+        .map(|spec| spec.name)
+        .collect()
+}
+
+/// Resolve the base commit's `vci.toml` to scope `vci explain` to the
+/// project(s) that could own `test_id`; falls back to all projects on any
+/// resolution or parse error so `plan::plan` produces its exact error/run-all.
+fn explain_projects(repo: &vci_git::Repo, base_ref: Option<&str>, test_id: &str) -> Vec<String> {
+    let Ok((_, base)) = plan::resolve_base(repo, base_ref) else {
+        return Vec::new();
+    };
+    let Ok(Some(bytes)) = repo.show_file(&base, config::CONFIG_FILE) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Vec::new();
+    };
+    let Ok(config) = config::Config::parse(text) else {
+        return Vec::new();
+    };
+    explain_projects_for_config(&config, test_id)
+}
+
+fn explain_target(arg: &str, base_ref: Option<&str>) -> Result<(String, Vec<String>)> {
+    let (repo, root) = ctx::open_repo()?;
+    let id = explain_id_in(&root, &ctx::cwd()?, arg)?;
+    let projects = explain_projects(&repo, base_ref, &id);
+    Ok((id, projects))
 }
 
 /// `--fetch [REMOTE]`: `Some(None)` (bare `--fetch`) fetches from the
@@ -491,12 +549,12 @@ fn main() {
         Cmd::Explain {
             test_file,
             base_ref,
-        } => explain_id(&test_file).and_then(|id| {
+        } => explain_target(&test_file, base_ref.as_deref()).and_then(|(id, projects)| {
             let res = plan::plan(&plan::PlanOptions {
                 base_ref,
                 only: Some(id.clone()),
                 fetch: None,
-                projects: vec![],
+                projects,
                 early: false,
             })?;
             plan::explain(&res, &id)
@@ -798,6 +856,163 @@ mod tests {
         assert!(
             ci.contains("On a shared store (PostgreSQL, or a libSQL server or its replica)"),
             "{ci}"
+        );
+    }
+
+    #[test]
+    fn explain_projects_scopes_to_owning_project_in_multi_project_config() {
+        let demo = config::Config::parse(
+            r#"
+[[projects]]
+name = "py"
+path = "demo/pytest-app"
+adapter = "pytest"
+
+[[projects]]
+name = "go"
+path = "./demo/go-app/"
+adapter = "go"
+
+[[projects]]
+name = "rust"
+path = "demo/cargo-app"
+adapter = "cargo"
+
+[[projects]]
+name = "rails"
+path = "demo/rails-app"
+adapter = "rails"
+
+[[projects]]
+name = "rspec"
+path = "demo/rspec-app"
+adapter = "rails"
+runner = "rspec"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            explain_projects_for_config(&demo, "demo/pytest-app/tests/test_a.py"),
+            vec!["py"]
+        );
+        assert_eq!(
+            explain_projects_for_config(&demo, "demo/go-app"),
+            vec!["go"]
+        );
+        assert_eq!(
+            explain_projects_for_config(&demo, "demo/go-app/a"),
+            vec!["go"]
+        );
+        assert_eq!(
+            explain_projects_for_config(&demo, "demo/cargo-app/a#lib"),
+            vec!["rust"]
+        );
+        assert_eq!(
+            explain_projects_for_config(&demo, "demo/cargo-app#lib"),
+            vec!["rust"]
+        );
+        assert_eq!(
+            explain_projects_for_config(&demo, "demo/rails-app/test/a_test.rb"),
+            vec!["rails"]
+        );
+        assert_eq!(
+            explain_projects_for_config(&demo, "demo/rspec-app/spec/b_spec.rb"),
+            vec!["rspec"]
+        );
+        // Prefix boundary: `demo/go-app-extra` must not match `demo/go-app`.
+        assert!(explain_projects_for_config(&demo, "demo/go-app-extra/a").is_empty());
+        // Unknown unit or Cargo package without `#target`: fall back to all projects.
+        assert!(explain_projects_for_config(&demo, "other/test.py").is_empty());
+        assert!(explain_projects_for_config(&demo, "demo/cargo-app/a").is_empty());
+    }
+
+    #[test]
+    fn explain_projects_handles_single_project_nested_and_shared_dirs() {
+        // Single-project form must return empty so `select_projects` is never called.
+        let single = config::Config::parse(
+            r#"
+project = "demo/cargo-app"
+adapter = "cargo"
+"#,
+        )
+        .unwrap();
+        assert!(explain_projects_for_config(&single, "demo/cargo-app/a#lib").is_empty());
+
+        // Overlapping / nested directories keep every candidate so cross-project
+        // ambiguity detection stays exact.
+        let nested = config::Config::parse(
+            r#"
+[[projects]]
+name = "root"
+path = "."
+adapter = "vitest"
+
+[[projects]]
+name = "sub"
+path = "packages/sub"
+adapter = "pytest"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            explain_projects_for_config(&nested, "packages/sub/test_a.py"),
+            vec!["root", "sub"]
+        );
+        assert_eq!(
+            explain_projects_for_config(&nested, "src/app.test.ts"),
+            vec!["root"]
+        );
+
+        // A root Cargo project only owns `<dir>#<target>` units, so explaining a
+        // nested pytest file skips probing Cargo.
+        let root_cargo = config::Config::parse(
+            r#"
+[[projects]]
+name = "ws"
+path = "."
+adapter = "cargo"
+
+[[projects]]
+name = "py"
+path = "packages/py"
+adapter = "pytest"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            explain_projects_for_config(&root_cargo, "packages/py/test_a.py"),
+            vec!["py"]
+        );
+        assert_eq!(
+            explain_projects_for_config(&root_cargo, ".#lib"),
+            vec!["ws"]
+        );
+
+        // Two projects sharing the same directory (different adapters) are both
+        // included while an unrelated project is excluded.
+        let shared = config::Config::parse(
+            r#"
+[[projects]]
+name = "web"
+path = "app"
+adapter = "vitest"
+
+[[projects]]
+name = "api"
+path = "app"
+adapter = "rails"
+
+[[projects]]
+name = "svc"
+path = "svc"
+adapter = "go"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            explain_projects_for_config(&shared, "app/spec/a_spec.rb"),
+            vec!["web", "api"]
         );
     }
 }
