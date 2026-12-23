@@ -287,11 +287,12 @@ jobs:
   # workflow critical path:
   # - store-stock-git: vci-git unit tests, doctests, and every integration
   #   test except the rewrite and lazy suites (stock Ubuntu 24.04 git 2.43).
-  # - store-stock-git-rewrite: vci-git's history-rewrite and ref-damage
-  #   suites (store_rewrite_killed, store_rewrite_stale_cache,
-  #   store_ref_damage, store_history_rewrite) on stock Ubuntu 24.04 git 2.43,
-  #   with store_rewrite_killed and store_rewrite_stale_cache split across
-  #   separate processes so their process-wide WINDOW mutexes run side by side.
+  # - store-stock-git-rewrite: vci-git's history-rewrite, ref-damage, and
+  #   robustness suites (store_rewrite_killed, store_rewrite_stale_cache,
+  #   store_ref_damage, store_history_rewrite, store_robustness) on stock
+  #   Ubuntu 24.04 git 2.43, with store_rewrite_killed and
+  #   store_rewrite_stale_cache split across separate processes so their
+  #   process-wide WINDOW mutexes run side by side.
   # - store-stock-git-lazy: vci-git's store_lazy (28 tests) and
   #   store_drop_cost (1 test) on stock Ubuntu 24.04 git 2.43, running
   #   many_values_are_fetched_in_parallel, store_drop_cost, and the remaining
@@ -374,7 +375,7 @@ jobs:
           for f in crates/vci-git/tests/*.rs; do
             name=$(basename "$f" .rs)
             case "$name" in
-              store_lazy|store_drop_cost|store_rewrite_killed|store_rewrite_stale_cache|store_ref_damage|store_history_rewrite) continue ;;
+              store_lazy|store_drop_cost|store_rewrite_killed|store_rewrite_stale_cache|store_ref_damage|store_history_rewrite|store_robustness) continue ;;
             esac
             test_args+=(--test "$name")
           done
@@ -444,7 +445,8 @@ jobs:
             --test store_rewrite_killed \
             --test store_rewrite_stale_cache \
             --test store_ref_damage \
-            --test store_history_rewrite >"$json"
+            --test store_history_rewrite \
+            --test store_robustness >"$json"
           bins=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++')
@@ -452,25 +454,32 @@ jobs:
           stale_bin=$(printf '%s\n' "$bins" | grep '/store_rewrite_stale_cache-')
           ref_bin=$(printf '%s\n' "$bins" | grep '/store_ref_damage-')
           hist_bin=$(printf '%s\n' "$bins" | grep '/store_history_rewrite-')
+          robust_bin=$(printf '%s\n' "$bins" | grep '/store_robustness-')
           test -x "$killed_bin"
           test -x "$stale_bin"
           test -x "$ref_bin"
           test -x "$hist_bin"
-          "$killed_bin" killed_after &
-          p1=$!
-          "$killed_bin" --skip killed_after &
-          p2=$!
+          test -x "$robust_bin"
           (
             rc=0
-            "$hist_bin" || rc=1
+            "$killed_bin" killed_after || rc=1
             "$stale_bin" restore || rc=1
             exit "$rc"
           ) &
+          p1=$!
+          (
+            rc=0
+            "$killed_bin" --skip killed_after || rc=1
+            "$stale_bin" --skip restore || rc=1
+            exit "$rc"
+          ) &
+          p2=$!
+          "$robust_bin" &
           p3=$!
           (
             rc=0
             "$ref_bin" || rc=1
-            "$stale_bin" --skip restore || rc=1
+            "$hist_bin" || rc=1
             exit "$rc"
           ) &
           p4=$!
