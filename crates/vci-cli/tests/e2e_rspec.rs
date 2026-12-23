@@ -2222,3 +2222,105 @@ fn rspec_batch_mode_gives_what_one_process_per_file_gives() {
     assert_eq!(p.skip, skip, "{p:?}");
     assert_eq!(p.run, set(&[F, G, CONSUMER]), "{p:?}");
 }
+
+/// RSpec `vci run` fuses the boot check into the test runner's own Rails
+/// boot (0 standalone `config/environment` probes for both a `rails_helper`
+/// single-file run and a mixed batch), and falls back to a standalone boot
+/// probe when only a `spec_helper`-only spec runs so toolchain mismatches
+/// are still caught.
+#[test]
+fn rspec_run_boots_once_and_falls_back_when_no_spec_boots_rails() {
+    let Some(w) = World::new() else { return };
+    let work = w.work.clone();
+    let ruby = w.base.join("ruby-wrapper");
+    let log_path = w.base.join("ruby.log");
+    let script = format!(
+        r#"#!/bin/sh
+echo "$*" >> '{log}'
+for a in "$@"; do
+  case "$a" in */vci-*.rb) a=$(cat "$a"); echo "$a" >> '{log}';; esac
+done
+exec '{ruby}' "$@"
+"#,
+        log = log_path.display(),
+        ruby = w.ruby_bin.join("ruby").display(),
+    );
+    std::fs::write(&ruby, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&ruby, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ruby = ruby.to_str().unwrap();
+    let env = [("VCI_RUBY", ruby)];
+
+    // 1. Single `rails_helper` spec: 0 standalone boot probes.
+    let out = w.vci_env(
+        &work,
+        &["run", B, "--key", w.trusted.to_str().unwrap()],
+        &env,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("vci: 1 attested, 0 not attested"),
+        "{stderr}"
+    );
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(log.matches("config/environment").count(), 0, "{log}");
+
+    // 2. Mixed 4-file batch (1 spec_helper + 3 rails_helper): 0 standalone probes.
+    std::fs::remove_file(&log_path).unwrap();
+    let mut args = vec!["run"];
+    args.extend(ALL);
+    args.extend(["--key", w.trusted.to_str().unwrap()]);
+    let out = w.vci_env(&work, &args, &env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("vci: 4 attested, 0 not attested"),
+        "{stderr}"
+    );
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(log.matches("config/environment").count(), 0, "{log}");
+
+    // 3. Single `spec_helper`-only spec (never boots Rails): falls back to 1 boot probe.
+    std::fs::remove_file(&log_path).unwrap();
+    let out = w.vci_env(
+        &work,
+        &["run", A, "--key", w.trusted.to_str().unwrap()],
+        &env,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("vci: 1 attested, 0 not attested"),
+        "{stderr}"
+    );
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(
+        log.matches("config/environment").count(),
+        1,
+        "spec_helper-only spec must fall back to standalone boot probe: {log}"
+    );
+
+    // 4. With a toolchain mismatch, even the `spec_helper`-only spec is refused.
+    let app_rb = work.join("config/application.rb");
+    let orig = std::fs::read_to_string(&app_rb).unwrap();
+    let mutated = orig.replacen(
+        "class Application < Rails::Application",
+        "class Application < Rails::Application\n    config.encoding = \"iso-8859-1\"",
+        1,
+    );
+    assert_ne!(mutated, orig);
+    std::fs::write(&app_rb, &mutated).unwrap();
+    let out = w.vci_env(
+        &work,
+        &["run", A, "--key", w.trusted.to_str().unwrap()],
+        &env,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("the booted application reports another toolchain"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("vci: 0 attested"), "{stderr}");
+}

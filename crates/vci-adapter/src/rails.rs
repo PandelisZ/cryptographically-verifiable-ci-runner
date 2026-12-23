@@ -593,6 +593,18 @@ const BOOT_SCRIPT: &str = "require File.expand_path(\"config/environment\")";
 /// ends the process.
 const RAILS_PROBE_PIPE_ENV: &str = "VCI_RAILS_PROBE_PIPE";
 
+/// Env var (of a collect-mode Ruby process): path where the collector writes
+/// the booted application's `VCI-PROBE` line once Rails initializes, so
+/// `vci run` checks the booted application against the light probe without
+/// booting Rails a second time. Never inherited.
+const RAILS_BOOT_PROBE_FILE_ENV: &str = "VCI_BOOT_PROBE_FILE";
+
+/// Env var (of a batch collect-mode Ruby process): path holding the light
+/// probe's expected fields so the batch aborts right after boot when the
+/// booted application disagrees or is tainted, before running any test file.
+/// Never inherited.
+const RAILS_LIGHT_PROBE_FILE_ENV: &str = "VCI_LIGHT_PROBE_FILE";
+
 /// The `-e` script of the probe that does not boot the application.
 fn light_script(rails_app: bool) -> String {
     format!("VciCollector::Probe.cached_light!({rails_app})")
@@ -611,6 +623,10 @@ pub struct RailsAdapter {
     light: OnceLock<Result<Probe, String>>,
     /// The probe of the booted application.
     probe: OnceLock<Result<Probe, String>>,
+    /// Result of verifying the booted application against `light` during
+    /// `vci run` (populated from the test runner's own boot or, when no test
+    /// booted Rails, from a standalone boot probe).
+    boot_checked: OnceLock<Result<(), String>>,
     /// A boot started ahead of time ([`Adapter::start_native_externals`]),
     /// taken by the first probe of the booted application.
     started: std::sync::Mutex<Option<StartedProbe>>,
@@ -773,6 +789,7 @@ impl RailsAdapter {
             mode: OnceLock::new(),
             light: OnceLock::new(),
             probe: OnceLock::new(),
+            boot_checked: OnceLock::new(),
             started: std::sync::Mutex::new(None),
         }
     }
@@ -910,6 +927,8 @@ impl RailsAdapter {
             RAILS_ZYGOTE_SAMPLES_ENV,
             "SPRING_SERVER_COMMAND",
             RAILS_PROBE_PIPE_ENV,
+            RAILS_BOOT_PROBE_FILE_ENV,
+            RAILS_LIGHT_PROBE_FILE_ENV,
         ] {
             c.env_remove(k);
         }
@@ -1181,6 +1200,104 @@ impl RailsAdapter {
         })
     }
 
+    /// Whether this Rails project still needs its booted application verified
+    /// against the light probe during `vci run`.
+    fn needs_boot_check(&self) -> bool {
+        !self.plain_ruby() && self.boot_checked.get().is_none()
+    }
+
+    /// Compare a booted application probe against [`RailsAdapter::light_probe`]
+    /// and cache the outcome in `self.boot_checked` (and `self.probe` on
+    /// parse success).
+    fn verify_booted_probe(
+        &self,
+        env: &ChildEnv,
+        booted: Result<Probe, AdapterError>,
+    ) -> Result<(), AdapterError> {
+        if let Some(res) = self.boot_checked.get() {
+            return res.clone().map_err(AdapterError::NotFound);
+        }
+        let light = self.light_probe(env)?;
+        match booted {
+            Err(e) => {
+                let _ = self.boot_checked.set(Err(e.to_string()));
+                Err(e)
+            }
+            Ok(booted) => {
+                let _ = self.probe.set(Ok(booted.clone()));
+                let diffs = probe_differences(&light, &booted);
+                if diffs.is_empty() {
+                    let _ = self.boot_checked.set(Ok(()));
+                    Ok(())
+                } else {
+                    let msg = format!(
+                        "the booted application reports another toolchain than vci reads without booting it (what attestations record and `vci plan` compares): {}",
+                        diffs.join("; ")
+                    );
+                    let _ = self.boot_checked.set(Err(msg.clone()));
+                    Err(AdapterError::NotFound(msg))
+                }
+            }
+        }
+    }
+
+    /// Read and verify the `VCI-PROBE` line written by a collect-mode Ruby
+    /// process when it booted Rails. Returns `Ok(false)` when no boot probe
+    /// file was written (e.g., the process ran a plain Ruby test that never
+    /// loaded Rails).
+    fn read_boot_probe_file(&self, path: &Utf8Path, env: &ChildEnv) -> Result<bool, AdapterError> {
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let text = std::fs::read_to_string(path)?;
+        let line = text
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("VCI-PROBE "))
+            .ok_or_else(|| AdapterError::Parse {
+                what: "Rails application probe".into(),
+                detail: format!("no VCI-PROBE line in boot probe {path}"),
+            })?;
+        let parsed = parse_probe(line, &self.gemfile(), true);
+        self.verify_booted_probe(env, parsed)?;
+        Ok(true)
+    }
+
+    /// Write the light probe's expected fields to `path` for batch fail-fast.
+    fn write_light_probe_file(&self, env: &ChildEnv, path: &Utf8Path) -> Option<()> {
+        let light = self.light_probe(env).ok()?;
+        std::fs::write(path, format_light_probe(&light, &self.gemfile())).ok()
+    }
+
+    /// Ensure the booted application has been verified before `run_collect_timed`
+    /// returns. When no test process booted Rails (e.g., only a plain
+    /// `spec_helper` spec ran in a Rails project) and the run could otherwise
+    /// attest or exit cleanly, fall back to booting the application once via
+    /// [`RailsAdapter::probe`].
+    fn finish_boot_check(
+        &self,
+        env: &ChildEnv,
+        exit: Option<i32>,
+        observed: &[Observed],
+    ) -> Result<(), AdapterError> {
+        if self.plain_ruby() {
+            return Ok(());
+        }
+        if let Some(res) = self.boot_checked.get() {
+            return res.clone().map_err(AdapterError::NotFound);
+        }
+        let has_passing = observed.iter().any(|o| {
+            o.result
+                .as_ref()
+                .is_some_and(|r| r.state == "passed" && r.failed == 0)
+        });
+        if has_passing || exit == Some(0) {
+            let booted = self.probe(env);
+            self.verify_booted_probe(env, booted)?;
+        }
+        Ok(())
+    }
+
     /// One test file with the collector on: `bin/rails test <file> --seed
     /// 0`, or `rspec --options .rspec <file>`.
     fn run_one(
@@ -1189,11 +1306,21 @@ impl RailsAdapter {
         file: &str,
         env: &ChildEnv,
     ) -> Result<OneRun, AdapterError> {
+        if let Some(Err(msg)) = self.boot_checked.get() {
+            return Err(AdapterError::NotFound(msg.clone()));
+        }
         let runner = self.runner_for_run(file)?;
         let dirs = RunDirs::new()?;
         let mut cmd = self.test_cmd(env, "collect", &dirs, collector, runner, &[file]);
         cmd.env("VCI_OUT", dirs.out.as_str())
             .env("VCI_TEST_ID", file);
+        let boot_probe = if self.needs_boot_check() {
+            let p = dirs.base.join("boot-probe.txt");
+            cmd.env(RAILS_BOOT_PROBE_FILE_ENV, p.as_str());
+            Some(p)
+        } else {
+            None
+        };
         let limit = file_timeout_secs();
         let (out, stopped) = output_within(&mut cmd, limit).map_err(|e| self.not_installed(e))?;
         let mut log = format!(
@@ -1212,6 +1339,9 @@ impl RailsAdapter {
                     .as_bytes(),
             );
             return Ok((None, Vec::new(), log));
+        }
+        if let Some(p) = &boot_probe {
+            self.read_boot_probe_file(p, env)?;
         }
         let mut files = parse_jsonl_dir(&dirs.out)?;
         exit_code_must_agree(&mut files, out.status.code());
@@ -1260,6 +1390,9 @@ impl RailsAdapter {
         env: &ChildEnv,
         shards: &BTreeMap<String, u32>,
     ) -> Result<BatchRun, AdapterError> {
+        if let Some(Err(msg)) = self.boot_checked.get() {
+            return Err(AdapterError::NotFound(msg.clone()));
+        }
         let dirs = RunDirs::new()?;
         let list = dirs.base.join("batch-files.txt");
         let mut text = files.join("\n");
@@ -1271,6 +1404,17 @@ impl RailsAdapter {
             .env(RAILS_BATCH_ENV, list.as_str())
             .env(RAILS_SLOTS_ENV, slots.to_string())
             .env(RAILS_FILE_TIMEOUT_ENV, file_timeout_secs().to_string());
+        let boot_probe = if self.needs_boot_check() {
+            let bp = dirs.base.join("boot-probe.txt");
+            cmd.env(RAILS_BOOT_PROBE_FILE_ENV, bp.as_str());
+            let lp = dirs.base.join("light-probe.txt");
+            if self.write_light_probe_file(env, &lp).is_some() {
+                cmd.env(RAILS_LIGHT_PROBE_FILE_ENV, lp.as_str());
+            }
+            Some(bp)
+        } else {
+            None
+        };
         if let Some(asked) = asked {
             cmd.env(RAILS_SLOTS_ASKED_ENV, asked);
         }
@@ -1376,6 +1520,9 @@ impl RailsAdapter {
                 "rails batch: the Ruby process (boot, slots, files): {:.2}s",
                 t.elapsed().as_secs_f64()
             );
+        }
+        if let Some(p) = &boot_probe {
+            self.read_boot_probe_file(p, env)?;
         }
         let shown = match runner {
             RailsRunner::Minitest => format!(
@@ -2493,6 +2640,34 @@ fn probe_differences(light: &Probe, booted: &Probe) -> Vec<String> {
     out
 }
 
+/// Tab-separated expected light-probe fields for batch fail-fast in Ruby
+/// (`VCI_LIGHT_PROBE_FILE`).
+fn format_light_probe(light: &Probe, gemfile: &Utf8Path) -> String {
+    let v = &light.versions;
+    let mut out = String::new();
+    for (k, val) in [
+        ("ruby", v.ruby.as_str()),
+        ("engine", v.ruby_engine.as_str()),
+        ("rails", v.rails.as_str()),
+        ("bundler", v.ruby_bundler.as_str()),
+        ("runner", v.runner.as_str()),
+        ("libs", v.ruby_libs.as_str()),
+        ("db", v.ruby_db.as_str()),
+        ("gemfile", gemfile.as_str()),
+    ] {
+        out.push_str(k);
+        out.push('\t');
+        out.push_str(val);
+        out.push('\n');
+    }
+    for g in &v.ruby_gems {
+        out.push_str("gem\t");
+        out.push_str(g);
+        out.push('\n');
+    }
+    out
+}
+
 /// Test files `bin/rails test` runs by default: `test/**/*_test.rb` without
 /// `test/{system,dummy,fixtures}/**` (Rails' `DEFAULT_TEST` /
 /// `DEFAULT_TEST_EXCLUDE`; system tests drive a browser and are run by
@@ -2905,27 +3080,23 @@ impl Adapter for RailsAdapter {
         Ok(Some(p.natives))
     }
 
-    /// Boot the application once: it must boot under vci's run conditions
-    /// with nothing that makes it unattestable (the probe's checks), and
-    /// report exactly the toolchain read without booting it, which is what
-    /// attestations record and `vci plan` compares. `vci run` attests
-    /// nothing otherwise. (`vci plan` does not boot the application for
-    /// this.)
+    /// Non-boot preflight for `vci run`: verify the light probe succeeds
+    /// (already cached by `tool_versions_with_env`). If reading
+    /// `config/database.yml` already forced a full boot inside `light_probe`,
+    /// check that boot now; otherwise the booted-application check is fused
+    /// into [`RailsAdapter::run_collect_timed`] so `vci run` boots Rails only
+    /// once per project.
     fn check_run_environment(&self, env: &ChildEnv) -> Result<(), AdapterError> {
         if self.plain_ruby() {
             // Probed the same way either way.
             return Ok(());
         }
-        let light = self.light_probe(env)?;
-        let booted = self.probe(env)?;
-        let diffs = probe_differences(&light, &booted);
-        if diffs.is_empty() {
-            return Ok(());
+        let _light = self.light_probe(env)?;
+        if self.probe.get().is_some() {
+            let booted = self.probe(env);
+            self.verify_booted_probe(env, booted)?;
         }
-        Err(AdapterError::NotFound(format!(
-            "the booted application reports another toolchain than vci reads without booting it (what attestations record and `vci plan` compares): {}",
-            diffs.join("; ")
-        )))
+        Ok(())
     }
 
     /// Minitest: `rails test --root <dir> --seed 0 <file>`; RSpec: `rails
@@ -3040,7 +3211,9 @@ impl Adapter for RailsAdapter {
         let last_ms = &hints.last_ms;
         let collector = self.collector_file()?;
         if files.len() < 2 || per_file_forced() {
-            return per_file_jobs(files, self.jobs(), |f| self.run_one(&collector, f, env));
+            let out = per_file_jobs(files, self.jobs(), |f| self.run_one(&collector, f, env))?;
+            self.finish_boot_check(env, out.exit_code, &out.files)?;
+            return Ok(out);
         }
         let mut groups: Vec<(RailsRunner, Vec<&str>)> = Vec::new();
         for f in files {
@@ -3095,6 +3268,7 @@ impl Adapter for RailsAdapter {
             join(&mut exit, out.exit_code);
             observed.extend(out.files);
         }
+        self.finish_boot_check(env, exit, &observed)?;
         Ok(RunOutput {
             exit_code: exit,
             files: observed,
@@ -3903,5 +4077,23 @@ mod tests {
             }),
             "activating Ruby's default json before Bundler refuses a Gemfile that pins another json"
         );
+    }
+
+    #[test]
+    fn format_light_probe_encodes_fields_and_gems() {
+        let gf = Utf8Path::new("/repo/Gemfile");
+        let line = r#"{"ruby":"3.4.9p82","engine":"ruby 3.4.9","rails":"8.1.3","bundler":"4.0.9","runner":"minitest 6.0.6","libs":"yaml=0.2.5;tz=tzinfo-data;encoding=UTF-8/UTF-8;collector=0.5.0","db":"sqlite3","gems":[{"name":"rack","version":"3.2.7"},{"name":"rails","version":"8.1.3"}],"gemfile":"/repo/Gemfile","taints":[]}"#;
+        let light = parse_probe(line, gf, true).unwrap();
+        let text = format_light_probe(&light, gf);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.contains(&"ruby\t3.4.9p82"), "{text}");
+        assert!(lines.contains(&"engine\truby 3.4.9"), "{text}");
+        assert!(lines.contains(&"rails\t8.1.3"), "{text}");
+        assert!(lines.contains(&"bundler\t4.0.9"), "{text}");
+        assert!(lines.contains(&"runner\tminitest 6.0.6"), "{text}");
+        assert!(lines.contains(&"db\tsqlite3"), "{text}");
+        assert!(lines.contains(&"gemfile\t/repo/Gemfile"), "{text}");
+        assert!(lines.contains(&"gem\track==3.2.7"), "{text}");
+        assert!(lines.contains(&"gem\trails==8.1.3"), "{text}");
     }
 }
