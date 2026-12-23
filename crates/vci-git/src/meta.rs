@@ -167,8 +167,10 @@ fn meta_cache() -> &'static MetaCache {
 /// `None` when a file exists and cannot be read, or the git directory is
 /// unknown: the caller then asks git instead of trusting a cache.
 fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
-    let git_dir = repo.git_dir().ok()?;
-    let common = repo.common_git_dir().ok()?;
+    let (git_dir, common) = match crate::gix_read::git_dirs(repo.root()) {
+        Some(dirs) => dirs,
+        None => (repo.git_dir().ok()?, repo.common_git_dir().ok()?),
+    };
     let mut paths = vec![common.join("config")];
     if git_dir != common {
         paths.push(git_dir.join("config"));
@@ -1079,6 +1081,7 @@ fn guarded<T>(what: &str, f: impl FnOnce() -> git_meta_lib::Result<T>) -> Result
 pub struct Reader {
     db: Option<(Utf8PathBuf, rusqlite::Connection)>,
     root: Utf8PathBuf,
+    gix_blobs: RefCell<Option<Option<crate::gix_read::BlobReader>>>,
     blobs: RefCell<Option<CatFile>>,
     /// After `git cat-file` first died on a value: which of the store's
     /// fetched values the object database holds (2.6.2). A value it lacks
@@ -1174,6 +1177,12 @@ impl CatFile {
 /// fetching any (`git rev-list --missing=allow-any`, as
 /// `AttestStore::present_sizes` asks; any git version).
 fn present_objects(root: &Utf8Path, oids: &[String]) -> Result<BTreeSet<String>, GitError> {
+    if let Some(present) = crate::gix_read::present_objects(
+        root,
+        oids.iter().filter(|o| is_oid(o)).map(String::as_str),
+    ) {
+        return Ok(present);
+    }
     let mut input = Vec::new();
     for o in oids.iter().filter(|o| is_oid(o)) {
         input.extend_from_slice(o.as_bytes());
@@ -1222,6 +1231,7 @@ impl Reader {
         let empty = |root: &Utf8Path| Reader {
             db: None,
             root: root.to_owned(),
+            gix_blobs: RefCell::new(None),
             blobs: RefCell::new(None),
             present: RefCell::new(None),
             promised_present: RefCell::new(None),
@@ -1282,6 +1292,7 @@ impl Reader {
             (c, true) => Ok(Reader {
                 db: Some((db_path, c)),
                 root: root.to_owned(),
+                gix_blobs: RefCell::new(None),
                 blobs: RefCell::new(None),
                 present: RefCell::new(None),
                 promised_present: RefCell::new(None),
@@ -1391,23 +1402,33 @@ impl Reader {
             {
                 return Err(format!("blob {oid} is missing from the object database"));
             }
-            let mut blobs = self.blobs.borrow_mut();
-            if blobs.is_none() {
-                match CatFile::start(&self.root) {
-                    Ok(c) => *blobs = Some(c),
-                    Err(e) => return Err(format!("reading blob {}: {e}", row.value)),
-                }
-            }
-            let r = blobs.as_mut().expect("started").blob(oid);
-            match r {
-                Ok(b) => Ok(stored_blob_text(&b)),
-                Err((usable, e)) => {
-                    if !usable {
-                        *blobs = None;
-                        drop(blobs);
+            if let Some(res) = self.read_blob_gix(oid) {
+                match res {
+                    Ok(b) => Ok(stored_blob_text(&b)),
+                    Err(e) => {
                         self.learn_present();
+                        Err(e)
                     }
-                    Err(e)
+                }
+            } else {
+                let mut blobs = self.blobs.borrow_mut();
+                if blobs.is_none() {
+                    match CatFile::start(&self.root) {
+                        Ok(c) => *blobs = Some(c),
+                        Err(e) => return Err(format!("reading blob {}: {e}", row.value)),
+                    }
+                }
+                let r = blobs.as_mut().expect("started").blob(oid);
+                match r {
+                    Ok(b) => Ok(stored_blob_text(&b)),
+                    Err((usable, e)) => {
+                        if !usable {
+                            *blobs = None;
+                            drop(blobs);
+                            self.learn_present();
+                        }
+                        Err(e)
+                    }
                 }
             }
         } else {
@@ -1442,8 +1463,26 @@ impl Reader {
             .is_some_and(|p| p.contains(oid))
     }
 
-    /// One blob's stored text, through this reader's `git cat-file`.
+    fn read_blob_gix(&self, oid: &str) -> Option<Result<Vec<u8>, String>> {
+        let mut slot = self.gix_blobs.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(crate::gix_read::BlobReader::open(&self.root));
+        }
+        let reader = slot.as_mut().and_then(Option::as_mut)?;
+        match reader.blob(oid) {
+            Some(res) => Some(res),
+            None => {
+                *slot = Some(None);
+                None
+            }
+        }
+    }
+
+    /// One blob's stored text, in-process via `gix` with `git cat-file` fallback.
     fn read_blob_text(&self, oid: &str) -> Result<String, String> {
+        if let Some(res) = self.read_blob_gix(oid) {
+            return res.map(|b| stored_blob_text(&b));
+        }
         let mut blobs = self.blobs.borrow_mut();
         if blobs.is_none() {
             match CatFile::start(&self.root) {
@@ -2664,6 +2703,12 @@ impl<'a> AttestStore<'a> {
     /// The directory of the store and of vci's files beside it (its lock
     /// files and materialization markers): the common git directory.
     fn store_dir(&self) -> Result<Utf8PathBuf, GitError> {
+        if let Some((own, common)) = crate::gix_read::git_dirs(self.repo.root()) {
+            if own != common {
+                self.leave_worktree_store_with(&own, &common);
+            }
+            return Ok(common);
+        }
         let Some(common) = self.repo.linked_common() else {
             return self.repo.git_dir();
         };
@@ -2678,6 +2723,11 @@ impl<'a> AttestStore<'a> {
         let Ok(own) = self.repo.git_dir() else {
             return;
         };
+        self.leave_worktree_store_with(&own, common);
+    }
+
+    fn leave_worktree_store_with(&self, own: &Utf8Path, common: &Utf8Path) {
+        let own = own.to_owned();
         let old = own.join(STORE_FILE);
         // The usual case: no store of its own (any more).
         if !std::fs::metadata(&old).is_ok_and(|m| m.len() > 0) {
@@ -3859,11 +3909,9 @@ impl<'a> AttestStore<'a> {
             None
         } else {
             VALUE_ROUND_TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let fetched_err = self
-                .fetch_prefetched_blobs(&remote, &list)
+            self.fetch_prefetched_blobs(&remote, &list)
                 .err()
-                .map(|e| e.to_string());
-            fetched_err
+                .map(|e| e.to_string())
         };
         let fetched = self.oids_in_new_packs(&all, &packs_before).unwrap_or(0);
         if !list.is_empty() {
@@ -5775,7 +5823,10 @@ impl<'a> AttestStore<'a> {
     /// them was. A pack with a `.keep` file is left alone, and nothing is
     /// done while a multi-pack index exists (deleting a pack it names is
     /// `git repack`'s job). Returns how many packs were merged.
-    fn merge_small_packs(&self) -> Result<usize, GitError> {
+    fn pack_dir(&self) -> Result<Utf8PathBuf, GitError> {
+        if let Some(dir) = crate::gix_read::pack_dir(self.repo.root()) {
+            return Ok(dir);
+        }
         let dir = self
             .repo
             .git()
@@ -5786,7 +5837,11 @@ impl<'a> AttestStore<'a> {
                 "objects/pack",
             ])
             .run_str()?;
-        let dir = Utf8PathBuf::from(dir.trim());
+        Ok(Utf8PathBuf::from(dir.trim()))
+    }
+
+    fn merge_small_packs(&self) -> Result<usize, GitError> {
+        let dir = self.pack_dir()?;
         if dir.join("multi-pack-index").exists() {
             return Err(GitError::Meta(
                 "a multi-pack index exists; leaving the packs to `git repack`".to_owned(),
@@ -5866,18 +5921,9 @@ impl<'a> AttestStore<'a> {
 
     /// Pack index files in this repository's object database.
     fn pack_idx_paths(&self) -> Result<BTreeSet<Utf8PathBuf>, GitError> {
-        let dir = self
-            .repo
-            .git()
-            .args([
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                "objects/pack",
-            ])
-            .run_str()?;
+        let dir = self.pack_dir()?;
         let mut out = BTreeSet::new();
-        let Ok(entries) = std::fs::read_dir(dir.trim()) else {
+        let Ok(entries) = std::fs::read_dir(dir.as_std_path()) else {
             return Ok(out);
         };
         for e in entries.flatten() {
@@ -5934,18 +5980,8 @@ impl<'a> AttestStore<'a> {
 
     /// How many packs the object database has, when that can be read.
     fn pack_count(&self) -> Option<usize> {
-        let dir = self
-            .repo
-            .git()
-            .args([
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                "objects/pack",
-            ])
-            .run_str()
-            .ok()?;
-        let n = std::fs::read_dir(dir)
+        let dir = self.pack_dir().ok()?;
+        let n = std::fs::read_dir(dir.as_std_path())
             .ok()?
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().ends_with(".pack"))
@@ -6087,15 +6123,20 @@ impl<'a> AttestStore<'a> {
         if complete.is_empty() {
             return false;
         }
-        let Ok(refs) = self
-            .repo
-            .git()
-            .args(["for-each-ref", "--format=%(objectname)", "refs/meta/"])
-            .run_str()
-        else {
-            return false;
-        };
-        let named: BTreeSet<&str> = refs.lines().map(str::trim).collect();
+        let named: BTreeSet<String> =
+            if let Some(refs) = crate::gix_read::refs_under(self.repo.root(), "refs/meta/") {
+                refs.into_values().collect()
+            } else {
+                let Ok(refs) = self
+                    .repo
+                    .git()
+                    .args(["for-each-ref", "--format=%(objectname)", "refs/meta/"])
+                    .run_str()
+                else {
+                    return false;
+                };
+                refs.lines().map(|l| l.trim().to_owned()).collect()
+            };
         // Ancestors only: a descendant's trees being complete says nothing
         // about this commit's (a first fetch takes the older commits without
         // their trees).
@@ -6106,6 +6147,15 @@ impl<'a> AttestStore<'a> {
             .collect();
         if known.is_empty() {
             return false;
+        }
+        // Fast path: if diffing from any known-complete ancestor visits only
+        // locally present subtrees (skipping equal subtrees in O(1)), then
+        // `commit`'s tree is complete without spawning `git rev-list`.
+        if known
+            .iter()
+            .any(|k| crate::gix_read::diff_commits_raw(self.repo.root(), Some(k), commit).is_some())
+        {
+            return true;
         }
         // The objects `commit` reaches that the complete commits do not:
         // its new trees, however many; a `diff-tree` against one of them
@@ -6171,19 +6221,23 @@ impl<'a> AttestStore<'a> {
 
     fn complete_tree_walk(&self, remote: &str, commit: &str) -> Result<(), GitError> {
         // The commit's own record (`<commit>^{tree}` wants the tree there).
-        let raw = self
-            .repo
-            .git()
-            .args(["cat-file", "commit", commit])
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .run_str()?;
-        let tree = raw
-            .lines()
-            .next()
-            .and_then(|l| l.strip_prefix("tree "))
-            .filter(|t| is_oid(t))
-            .ok_or_else(|| GitError::Parse(format!("no tree in commit {commit}")))?
-            .to_owned();
+        let tree = match crate::gix_read::commit_tree(self.repo.root(), commit) {
+            Some(Some(t)) => t,
+            _ => {
+                let raw = self
+                    .repo
+                    .git()
+                    .args(["cat-file", "commit", commit])
+                    .env("GIT_NO_LAZY_FETCH", "1")
+                    .run_str()?;
+                raw.lines()
+                    .next()
+                    .and_then(|l| l.strip_prefix("tree "))
+                    .filter(|t| is_oid(t))
+                    .ok_or_else(|| GitError::Parse(format!("no tree in commit {commit}")))?
+                    .to_owned()
+            }
+        };
         // Which trees are missing, by `rev-list --missing=print`, which never
         // asks the promisor (2.7.6: `ls-tree -r -d` did on git before 2.44,
         // about 11 s each time it met a missing subtree on vex's runners,
@@ -6216,6 +6270,9 @@ impl<'a> AttestStore<'a> {
 
     /// The subtrees of `tree` this clone does not have (values left out).
     fn missing_trees(&self, tree: &str) -> Result<BTreeSet<String>, GitError> {
+        if let Some(missing) = crate::gix_read::missing_trees(self.repo.root(), tree) {
+            return Ok(missing);
+        }
         let out = self
             .repo
             .git()
@@ -6325,10 +6382,13 @@ impl<'a> AttestStore<'a> {
 
     /// The contents of the blobs `oids` that can be read.
     fn read_blobs(&self, oids: &BTreeSet<String>) -> Result<BTreeMap<String, Vec<u8>>, GitError> {
-        let mut out = BTreeMap::new();
         if oids.is_empty() {
-            return Ok(out);
+            return Ok(BTreeMap::new());
         }
+        if let Some(blobs) = crate::gix_read::read_blobs(self.repo.root(), oids) {
+            return Ok(blobs);
+        }
+        let mut out = BTreeMap::new();
         // Only what the object database holds is asked for (2.6.2): `git
         // cat-file` before 2.44 dies on an object the clone lacks, and each
         // start costs seconds in a large repository.
@@ -6349,12 +6409,18 @@ impl<'a> AttestStore<'a> {
 
     /// Every blob of `commit`'s tree.
     fn tree_blobs(&self, commit: &str) -> Result<BTreeSet<String>, GitError> {
-        let listing = self
-            .repo
-            .git()
-            .args(["ls-tree", "-r", "-z", "--full-tree"])
-            .arg(format!("{commit}^{{tree}}"))
-            .run()?;
+        let listing = if let Some(Some(tree)) =
+            crate::gix_read::commit_tree(self.repo.root(), commit)
+            && let Some(l) = crate::gix_read::ls_tree_recursive(self.repo.root(), &tree)
+        {
+            l
+        } else {
+            self.repo
+                .git()
+                .args(["ls-tree", "-r", "-z", "--full-tree"])
+                .arg(format!("{commit}^{{tree}}"))
+                .run()?
+        };
         Ok(split_ls_tree(&listing)
             .into_iter()
             .filter(|(_, kind, _, _)| *kind == b"blob")
@@ -6393,7 +6459,7 @@ impl<'a> AttestStore<'a> {
     /// The metadata namespace (`meta.namespace`, default `meta`).
     fn namespace(&self) -> Result<String, GitError> {
         let root = self.repo.root().to_owned();
-        let stamp = config_stamp(&self.repo);
+        let stamp = config_stamp(self.repo);
         if let Some(stamp) = stamp.as_ref()
             && let Some(cached) = meta_cache()
                 .namespaces
@@ -6410,7 +6476,7 @@ impl<'a> AttestStore<'a> {
             .unwrap_or_else(|| "meta".to_owned());
         // Cache only when config stayed the same across the git read.
         if let Some(before) = stamp
-            && config_stamp(&self.repo).as_ref() == Some(&before)
+            && config_stamp(self.repo).as_ref() == Some(&before)
         {
             meta_cache()
                 .namespaces
@@ -6428,6 +6494,9 @@ impl<'a> AttestStore<'a> {
     }
 
     fn config_get(&self, key: &str) -> Result<Option<String>, GitError> {
+        if let Some(val) = crate::gix_read::config_get(self.repo.root(), key) {
+            return Ok(val);
+        }
         let (describe, out) = self
             .repo
             .git()
@@ -6462,7 +6531,7 @@ impl<'a> AttestStore<'a> {
     /// `(name, url, meta, side)` for every configured remote.
     fn remotes(&self) -> Result<Vec<(String, String, bool, bool)>, GitError> {
         let root = self.repo.root().to_owned();
-        let stamp = config_stamp(&self.repo);
+        let stamp = config_stamp(self.repo);
         if let Some(stamp) = stamp.as_ref()
             && let Some(cached) = meta_cache()
                 .remotes
@@ -6476,7 +6545,7 @@ impl<'a> AttestStore<'a> {
         let remotes = self.remotes_uncached()?;
         // Cache only when config stayed the same across the git read.
         if let Some(before) = stamp
-            && config_stamp(&self.repo).as_ref() == Some(&before)
+            && config_stamp(self.repo).as_ref() == Some(&before)
         {
             meta_cache()
                 .remotes
@@ -6494,6 +6563,9 @@ impl<'a> AttestStore<'a> {
     }
 
     fn remotes_uncached(&self) -> Result<Vec<(String, String, bool, bool)>, GitError> {
+        if let Some(remotes) = crate::gix_read::remotes_config(self.repo.root()) {
+            return Ok(remotes);
+        }
         let (describe, out) = self
             .repo
             .git()
@@ -6670,6 +6742,9 @@ impl<'a> AttestStore<'a> {
     }
 
     fn read_ref(&self, refname: &str) -> Result<Option<String>, GitError> {
+        if let Some(oid) = crate::gix_read::read_ref_commit(self.repo.root(), refname) {
+            return Ok(oid);
+        }
         let (describe, out) = self
             .repo
             .git()
@@ -6685,6 +6760,13 @@ impl<'a> AttestStore<'a> {
         Err(command_error(&describe, &out))
     }
 
+    fn commit_tree_oid(&self, commit: &str) -> Result<String, GitError> {
+        if let Some(Some(tree)) = crate::gix_read::commit_tree(self.repo.root(), commit) {
+            return Ok(tree);
+        }
+        self.repo.tree_of(commit)
+    }
+
     /// Delete each of `refnames` that names an object this clone lacks (or
     /// one that is not a commit), with a warning (2.10).
     ///
@@ -6698,6 +6780,20 @@ impl<'a> AttestStore<'a> {
     /// history is; without the tracking ref, the fetch takes the remote's
     /// tip again. One `git cat-file` for all of them when they are fine.
     fn drop_unreadable_refs(&self, refnames: &[&str], report: &mut Report) -> Result<(), GitError> {
+        if let Some(bad) = crate::gix_read::unreadable_refs(self.repo.root(), refnames) {
+            for (refname, named) in bad {
+                self.cas_ref(
+                    &refname,
+                    None,
+                    &named,
+                    "vci: drop a ref naming an object this clone lacks",
+                )?;
+                report.warn(format!(
+                    "{refname} named {named}, which this clone does not have (a cache restored without it?): deleted it, as every fetch and push failed on it"
+                ));
+            }
+            return Ok(());
+        }
         let input: String = refnames.iter().map(|r| format!("{r}\n")).collect();
         let out = self
             .repo
@@ -6762,6 +6858,9 @@ impl<'a> AttestStore<'a> {
     }
 
     fn is_ancestor(&self, a: &str, b: &str) -> Result<bool, GitError> {
+        if let Some(ans) = crate::gix_read::is_ancestor(self.repo.root(), a, b) {
+            return Ok(ans);
+        }
         let (describe, out) = self
             .repo
             .git()
@@ -6779,7 +6878,7 @@ impl<'a> AttestStore<'a> {
     /// target it cannot serialize fails every later serialization).
     /// The keys `commit`'s tree holds, from its paths (see [`KeySnapshot`]).
     fn snapshot_keys(&self, commit: &str) -> Result<KeySnapshot, GitError> {
-        let tree = self.repo.tree_of(commit)?;
+        let tree = self.commit_tree_oid(commit)?;
         // The listing of the tree listed last time, brought up to date by
         // the difference between the two (2.7.31: `ls-tree -r` of vex's
         // 50,000 entries took about a second on every fetch; the entries
@@ -6787,11 +6886,14 @@ impl<'a> AttestStore<'a> {
         let listing = match self.cached_tree_listing(commit, &tree) {
             Some(l) => l,
             None => {
-                let l = self
-                    .repo
-                    .git()
-                    .args(["ls-tree", "-r", "-z", "--full-tree", &tree])
-                    .run()?;
+                let l = match crate::gix_read::ls_tree_recursive(self.repo.root(), &tree) {
+                    Some(l) => l,
+                    None => self
+                        .repo
+                        .git()
+                        .args(["ls-tree", "-r", "-z", "--full-tree", &tree])
+                        .run()?,
+                };
                 self.store_tree_listing(commit, &tree, &l);
                 l
             }
@@ -6931,35 +7033,46 @@ impl<'a> AttestStore<'a> {
             return Some(listing);
         }
         // Close enough to diff?
-        let behind = self
-            .repo
-            .git()
-            .args(["rev-list", "--count"])
-            .arg(format!("{at_commit}..{commit}"))
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .run_str()
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()?;
+        let behind = match crate::gix_read::rev_list_count_range(
+            self.repo.root(),
+            &at_commit,
+            commit,
+            TREE_CACHE_MAX_BEHIND,
+        ) {
+            Some(n) => n,
+            None => self
+                .repo
+                .git()
+                .args(["rev-list", "--count"])
+                .arg(format!("{at_commit}..{commit}"))
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .run_str()
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()?,
+        };
         if behind > TREE_CACHE_MAX_BEHIND {
             return None;
         }
-        let raw = self
-            .repo
-            .git()
-            .args([
-                "diff-tree",
-                "-r",
-                "-z",
-                "--raw",
-                "--no-renames",
-                &at_tree,
-                tree,
-            ])
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .run()
-            .ok()?;
+        let raw = match crate::gix_read::diff_trees_raw(self.repo.root(), Some(&at_tree), tree) {
+            Some(r) => r,
+            None => self
+                .repo
+                .git()
+                .args([
+                    "diff-tree",
+                    "-r",
+                    "-z",
+                    "--raw",
+                    "--no-renames",
+                    &at_tree,
+                    tree,
+                ])
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .run()
+                .ok()?,
+        };
         let changes = Self::tree_changes(&raw)?;
         // path -> (mode, kind, oid)
         let mut rows: BTreeMap<Vec<u8>, OwnedTreeEntry> = split_ls_tree(&listing)
@@ -7638,6 +7751,12 @@ impl<'a> AttestStore<'a> {
     /// This repository's refs under `prefix` (`refs/<ns>/local/`): name ->
     /// commit.
     fn refs_under(&self, prefix: &str) -> Result<BTreeMap<String, String>, GitError> {
+        if let Some(refs) = crate::gix_read::refs_under(self.repo.root(), prefix) {
+            return Ok(refs
+                .into_iter()
+                .filter(|(name, oid)| is_oid(oid) && name.starts_with(prefix))
+                .collect());
+        }
         let out = self
             .repo
             .git()
@@ -7661,12 +7780,9 @@ impl<'a> AttestStore<'a> {
     ) -> Result<ScratchGitDir, GitError> {
         let store_dir = self.store_dir()?;
         let object_format = self
-            .repo
-            .git()
-            .args(["config", "--get", "extensions.objectformat"])
-            .run_str()
+            .config_get("extensions.objectformat")
             .ok()
-            .map(|s| s.trim().to_owned())
+            .flatten()
             .filter(|s| !s.is_empty());
         ScratchGitDir::create(
             &store_dir,
@@ -8265,12 +8381,7 @@ impl<'a> AttestStore<'a> {
                         writeln!(w, "M 100644 {oid} {}", quote(path))?;
                     }
                     for (path, bytes) in by_bytes {
-                        write!(
-                            w,
-                            "M 100644 inline {}\ndata {}\n",
-                            quote(path),
-                            bytes.len()
-                        )?;
+                        write!(w, "M 100644 inline {}\ndata {}\n", quote(path), bytes.len())?;
                         w.write_all(bytes)?;
                         w.write_all(b"\n")?;
                     }
@@ -8303,16 +8414,8 @@ impl<'a> AttestStore<'a> {
         let Some(commit) = commit else {
             return Err(GitError::Meta("git fast-import wrote no commit".to_owned()));
         };
-        let tree = |c: &str| {
-            self.repo
-                .git()
-                .args(["rev-parse", "--verify"])
-                .arg(format!("{c}^{{tree}}"))
-                .run()
-                .and_then(|o| parse_oid(&o))
-        };
         if let Some(prev) = prev
-            && tree(&commit)? == tree(prev)?
+            && self.commit_tree_oid(&commit)? == self.commit_tree_oid(prev)?
         {
             return Ok(None);
         }
@@ -8401,19 +8504,22 @@ impl<'a> AttestStore<'a> {
     /// whose cost is what differs, not the size of the trees), so a fetch
     /// pays nothing when nothing was lost.
     fn lost_values(&self, tip: &str, local: &str) -> Result<BTreeMap<Key, String>, GitError> {
-        let raw = self
-            .repo
-            .git()
-            .args([
-                "diff-tree",
-                "-r",
-                "-z",
-                "--no-renames",
-                "--diff-filter=D",
-                tip,
-                local,
-            ])
-            .run()?;
+        let raw = match crate::gix_read::diff_commits_raw(self.repo.root(), Some(tip), local) {
+            Some(r) => r,
+            None => self
+                .repo
+                .git()
+                .args([
+                    "diff-tree",
+                    "-r",
+                    "-z",
+                    "--no-renames",
+                    "--diff-filter=D",
+                    tip,
+                    local,
+                ])
+                .run()?,
+        };
         let mut lost = BTreeMap::new();
         let mut fields = raw.split(|b| *b == 0);
         while let Some(head) = fields.next() {
@@ -8820,16 +8926,59 @@ impl<'a> AttestStore<'a> {
             step("complete the local commit's tree", t);
         }
         let t = std::time::Instant::now();
-        let mut fetched = fetch(if first { "tree:0" } else { "blob:none" });
-        if first && matches!(&fetched, Err(e) if e.to_string().contains("filter")) {
-            // A server that refuses tree filters (`uploadpackfilter.tree.allow
-            // = false`) still serves blobless fetches.
-            fetched = fetch("blob:none");
-        }
-        let found = match fetched {
-            Ok(_) => true,
-            Err(e) if is_missing_remote_ref(&e) => false,
-            Err(e) => return Err(e),
+        let coalesced = if first && let Ok(Some(remote_url)) = self.remote_url(name) {
+            let mut ensure_promisor = || self.ensure_no_lazy_fetch_remote();
+            let mut index_pack = |pack: &[u8], promisor: bool| -> Result<(), GitError> {
+                let mut cmd = self
+                    .repo
+                    .git()
+                    .args(["index-pack", "--stdin", "--fix-thin"]);
+                if promisor {
+                    cmd = cmd.arg("--promisor");
+                }
+                cmd.run_with_stdin(pack)?;
+                Ok(())
+            };
+            crate::fetch_v2::try_cold_fetch(
+                self.repo.root(),
+                name,
+                &remote_url,
+                &remote_ref,
+                ahead.is_none(),
+                &mut ensure_promisor,
+                &mut index_pack,
+            )
+        } else {
+            None
+        };
+        let found = match coalesced {
+            Some(crate::fetch_v2::ColdFetchOutcome::MissingRef) => false,
+            Some(crate::fetch_v2::ColdFetchOutcome::Fetched { tip }) => {
+                self.repo
+                    .git()
+                    .args([
+                        "update-ref",
+                        "-m",
+                        "vci: coalesced metadata fetch",
+                        &tracking,
+                        &tip,
+                    ])
+                    .run()?;
+                true
+            }
+            None => {
+                let mut fetched = fetch(if first { "tree:0" } else { "blob:none" });
+                if first && matches!(&fetched, Err(e) if e.to_string().contains("filter")) {
+                    // A server that refuses tree filters (`uploadpackfilter.tree.allow
+                    // = false`) still serves blobless fetches.
+                    fetched = fetch("blob:none");
+                }
+                match fetched {
+                    Ok(_) => true,
+                    Err(e) if is_missing_remote_ref(&e) => false,
+                    Err(e) => return Err(e),
+                }
+            }
         };
         let fetched_at = std::time::Instant::now();
         step("git fetch (commits and trees)", t);
@@ -8880,11 +9029,14 @@ impl<'a> AttestStore<'a> {
                 // a commit on top of it, so a push stays a fast-forward. It is
                 // made the same way every time (same tree, parent, identity
                 // and date), so later fetches merge the same commit.
-                let date = self
-                    .repo
-                    .git()
-                    .args(["log", "-1", "--format=@%ct +0000", &tip])
-                    .run_str()?;
+                let date = match crate::gix_read::commit_info(self.repo.root(), &tip) {
+                    Some(Some(info)) => format!("@{} +0000", info.committer_time),
+                    _ => self
+                        .repo
+                        .git()
+                        .args(["log", "-1", "--format=@%ct +0000", &tip])
+                        .run_str()?,
+                };
                 let mut git = self.repo.git().args([
                     "commit-tree",
                     "--no-gpg-sign",
@@ -9811,6 +9963,9 @@ impl<'a> AttestStore<'a> {
 
     /// The merge base of two commits, `None` when they share no history.
     fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>, GitError> {
+        if let Some(base) = crate::gix_read::merge_base(self.repo.root(), a, b) {
+            return Ok(base);
+        }
         let (describe, out) = self
             .repo
             .git()
@@ -9877,15 +10032,19 @@ impl<'a> AttestStore<'a> {
         // git-meta materializes every ref whose name starts with the
         // tracking ref's; any other such ref takes the full path.
         let dir = tracking.rsplit_once('/').map_or(tracking, |(d, _)| d);
-        let refs = self
-            .repo
-            .git()
-            .args(["for-each-ref", "--format=%(refname)", dir])
-            .run_str()?;
-        if refs
-            .lines()
-            .any(|r| r != tracking && r.starts_with(tracking))
-        {
+        let has_sibling = if let Some(refs) = crate::gix_read::refs_under(self.repo.root(), dir) {
+            refs.keys()
+                .any(|r| r != tracking && r.starts_with(tracking))
+        } else {
+            let refs = self
+                .repo
+                .git()
+                .args(["for-each-ref", "--format=%(refname)", dir])
+                .run_str()?;
+            refs.lines()
+                .any(|r| r != tracking && r.starts_with(tracking))
+        };
+        if has_sibling {
             return Ok(None);
         }
         let mut fallback = |why: String| -> Result<Option<Materialized>, GitError> {
@@ -9924,14 +10083,12 @@ impl<'a> AttestStore<'a> {
         // The tip this clone last fetched, when the merge took it as the
         // base of a rewritten history.
         let mut rebased: Option<String> = None;
-        let (from_tree, mut to_commit, merged) = match &local {
+        let (from_commit, mut to_commit, merged) = match &local {
             None if !tip_snap.others.is_empty() => {
                 return fallback(set_or_list(&tip_snap.others[0]));
             }
-            None => (self.empty_tree()?, tip.to_owned(), false),
-            Some(l) if self.is_ancestor(l, tip)? => {
-                (format!("{l}^{{tree}}"), tip.to_owned(), false)
-            }
+            None => (None, tip.to_owned(), false),
+            Some(l) if self.is_ancestor(l, tip)? => (Some(l.clone()), tip.to_owned(), false),
             Some(l) => match self.merge_from_paths(remote, l, tip, tip_snap, last_fetched) {
                 Err(e) => {
                     if timed {
@@ -9942,7 +10099,7 @@ impl<'a> AttestStore<'a> {
                 Ok(Err(why)) => return fallback(why),
                 Ok(Ok((m, base))) => {
                     rebased = base;
-                    (format!("{l}^{{tree}}"), m, true)
+                    (Some(l.clone()), m, true)
                 }
             },
         };
@@ -9965,13 +10122,25 @@ impl<'a> AttestStore<'a> {
             tip_snap
         };
         part("list the merged tree's keys");
-        let raw = self
-            .repo
-            .git()
-            .args(["diff-tree", "-r", "-z", "--no-renames", "--no-commit-id"])
-            .arg(&from_tree)
-            .arg(format!("{to_commit}^{{tree}}"))
-            .run()?;
+        let raw = match crate::gix_read::diff_commits_raw(
+            self.repo.root(),
+            from_commit.as_deref(),
+            &to_commit,
+        ) {
+            Some(r) => r,
+            None => {
+                let from_tree = match &from_commit {
+                    None => self.empty_tree()?,
+                    Some(l) => format!("{l}^{{tree}}"),
+                };
+                self.repo
+                    .git()
+                    .args(["diff-tree", "-r", "-z", "--no-renames", "--no-commit-id"])
+                    .arg(&from_tree)
+                    .arg(format!("{to_commit}^{{tree}}"))
+                    .run()?
+            }
+        };
         let Some(changes) = Self::tree_changes(&raw) else {
             return fallback("git diff-tree output".to_owned());
         };
@@ -10685,6 +10854,35 @@ impl<'a> AttestStore<'a> {
     /// names it (2.10) and when it has the same tree; `None` for any other
     /// commit, or one an earlier vci made.
     fn rewrite_source(&self, commit: &str) -> Option<String> {
+        if let Some(Some(info)) = crate::gix_read::commit_info(self.repo.root(), commit) {
+            let mut lines = info.message.lines();
+            let subject = lines.next().unwrap_or("");
+            if subject.trim() != REWRITE_MESSAGE {
+                return None;
+            }
+            let source = lines.find_map(|l| {
+                l.trim()
+                    .strip_prefix(REWRITE_SOURCE)
+                    .and_then(|r| r.strip_prefix(':'))
+                    .map(|o| o.trim().to_owned())
+                    .filter(|o| is_oid(o))
+            })?;
+            let source_tree = match crate::gix_read::commit_tree(self.repo.root(), &source) {
+                Some(Some(t)) => t,
+                Some(None) => return None,
+                None => self
+                    .repo
+                    .git()
+                    .args(["rev-parse", "--verify", "--quiet"])
+                    .arg(format!("{source}^{{tree}}"))
+                    .env("GIT_NO_LAZY_FETCH", "1")
+                    .run_str()
+                    .ok()?
+                    .trim()
+                    .to_owned(),
+            };
+            return (source_tree == info.tree).then_some(source);
+        }
         let out = self
             .repo
             .git()
@@ -10729,26 +10927,32 @@ impl<'a> AttestStore<'a> {
         // path -> the blob id it had before the change and has after it
         // (all zeros: absent).
         let changed = |to: &str| -> Result<Option<BTreeMap<Vec<u8>, PathChange>>, GitError> {
-            let (_, out) = self
-                .repo
-                .git()
-                .args([
-                    "diff-tree",
-                    "-r",
-                    "-z",
-                    "--no-renames",
-                    "--no-commit-id",
-                    base,
-                    to,
-                ])
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .output_described()?;
-            if !out.status.success() {
-                return Ok(None);
-            }
+            let stdout = match crate::gix_read::diff_commits_raw(self.repo.root(), Some(base), to) {
+                Some(raw) => raw,
+                None => {
+                    let (_, out) = self
+                        .repo
+                        .git()
+                        .args([
+                            "diff-tree",
+                            "-r",
+                            "-z",
+                            "--no-renames",
+                            "--no-commit-id",
+                            base,
+                            to,
+                        ])
+                        .env("GIT_NO_LAZY_FETCH", "1")
+                        .output_described()?;
+                    if !out.status.success() {
+                        return Ok(None);
+                    }
+                    out.stdout
+                }
+            };
             // `:<mode> <mode> <old> <new> <status>\0<path>\0` per entry.
             let mut m = BTreeMap::new();
-            let mut it = out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
+            let mut it = stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
             while let Some(meta) = it.next() {
                 let Some(path) = it.next() else {
                     return Ok(None);
@@ -11393,15 +11597,7 @@ impl<'a> AttestStore<'a> {
         if local == tip {
             return Ok(());
         }
-        let tree = |c: &str| {
-            self.repo
-                .git()
-                .args(["rev-parse", "--verify"])
-                .arg(format!("{c}^{{tree}}"))
-                .run()
-                .and_then(|o| parse_oid(&o))
-        };
-        if tree(&local)? != tree(tip)? {
+        if self.commit_tree_oid(&local)? != self.commit_tree_oid(tip)? {
             return Ok(());
         }
         self.cas_ref(
@@ -12147,33 +12343,66 @@ impl<'a> AttestStore<'a> {
         pushed: &str,
         tip: Option<&str>,
     ) -> Result<BTreeSet<String>, GitError> {
-        let mut git =
-            self.repo
-                .git()
-                .args(["diff-tree", "-r", "--no-commit-id", "--diff-filter=AM"]);
-        git = match tip {
-            Some(t) => git.arg(t).arg(pushed),
-            None => git.arg("--root").arg(pushed),
+        let blobs: BTreeSet<String> = if let Some(raw) =
+            crate::gix_read::diff_commits_raw(self.repo.root(), tip, pushed)
+        {
+            let mut set = BTreeSet::new();
+            let mut it = raw.split(|b| *b == 0);
+            while let Some(head) = it.next() {
+                if head.is_empty() {
+                    continue;
+                }
+                let Some(_path) = it.next() else {
+                    break;
+                };
+                let Some(head) = head
+                    .strip_prefix(b":")
+                    .and_then(|h| std::str::from_utf8(h).ok())
+                else {
+                    continue;
+                };
+                let mut f = head.split(' ');
+                let (_, _, old, new, status) = (f.next(), f.next(), f.next(), f.next(), f.next());
+                if matches!(status, Some("A" | "M")) {
+                    if let Some(n) = new.filter(|o| is_oid(o)) {
+                        set.insert(n.to_owned());
+                    }
+                    if status == Some("M")
+                        && let Some(o) = old.filter(|o| is_oid(o))
+                    {
+                        set.insert(o.to_owned());
+                    }
+                }
+            }
+            set
+        } else {
+            let mut git =
+                self.repo
+                    .git()
+                    .args(["diff-tree", "-r", "--no-commit-id", "--diff-filter=AM"]);
+            git = match tip {
+                Some(t) => git.arg(t).arg(pushed),
+                None => git.arg("--root").arg(pushed),
+            };
+            let out = git.env("GIT_NO_LAZY_FETCH", "1").run_str()?;
+            out.lines()
+                .filter_map(|l| {
+                    // :<mode> <mode> <old> <new> <status>\t<path>
+                    let mut f = l.strip_prefix(':')?.split_whitespace();
+                    let (_, _, old, new) = (f.next()?, f.next()?, f.next()?, f.next()?);
+                    let based = f.next() == Some("M") && is_oid(old);
+                    Some(
+                        [
+                            is_oid(new).then(|| new.to_owned()),
+                            based.then(|| old.to_owned()),
+                        ]
+                        .into_iter()
+                        .flatten(),
+                    )
+                })
+                .flatten()
+                .collect()
         };
-        let out = git.env("GIT_NO_LAZY_FETCH", "1").run_str()?;
-        let blobs: BTreeSet<String> = out
-            .lines()
-            .filter_map(|l| {
-                // :<mode> <mode> <old> <new> <status>\t<path>
-                let mut f = l.strip_prefix(':')?.split_whitespace();
-                let (_, _, old, new) = (f.next()?, f.next()?, f.next()?, f.next()?);
-                let based = f.next() == Some("M") && is_oid(old);
-                Some(
-                    [
-                        is_oid(new).then(|| new.to_owned()),
-                        based.then(|| old.to_owned()),
-                    ]
-                    .into_iter()
-                    .flatten(),
-                )
-            })
-            .flatten()
-            .collect();
         if blobs.is_empty() {
             return Ok(blobs);
         }
@@ -12196,23 +12425,29 @@ impl<'a> AttestStore<'a> {
     ) -> Result<usize, GitError> {
         let mut total = 0;
         for _ in 0..4 {
-            let mut git = self.repo.git().args([
-                "rev-list",
-                "--objects",
-                "--missing=print",
-                "--no-object-names",
-                pushed,
-            ]);
-            if let Some(t) = tip {
-                git = git.args(["--not", t]);
-            }
-            let out = git.env("GIT_NO_LAZY_FETCH", "1").run_str()?;
-            let missing: Vec<String> = out
-                .lines()
-                .filter_map(|l| l.strip_prefix('?'))
-                .filter(|o| is_oid(o))
-                .map(str::to_owned)
-                .collect();
+            let missing: Vec<String> = if let Some(t) = tip
+                && let Some(m) =
+                    crate::gix_read::missing_objects_direct_child(self.repo.root(), t, pushed)
+            {
+                m
+            } else {
+                let mut git = self.repo.git().args([
+                    "rev-list",
+                    "--objects",
+                    "--missing=print",
+                    "--no-object-names",
+                    pushed,
+                ]);
+                if let Some(t) = tip {
+                    git = git.args(["--not", t]);
+                }
+                let out = git.env("GIT_NO_LAZY_FETCH", "1").run_str()?;
+                out.lines()
+                    .filter_map(|l| l.strip_prefix('?'))
+                    .filter(|o| is_oid(o))
+                    .map(str::to_owned)
+                    .collect()
+            };
             if missing.is_empty() {
                 break;
             }
@@ -12222,8 +12457,15 @@ impl<'a> AttestStore<'a> {
             }
             let wanted: BTreeSet<String> = missing.iter().cloned().collect();
             let now: Vec<String> = wanted.iter().cloned().collect();
-            let still = now.len() - crate::repo::present_count(self.repo.root(), &now);
-            let got = missing.len() - still;
+            let have = match crate::gix_read::present_objects(
+                self.repo.root(),
+                now.iter().map(String::as_str),
+            ) {
+                Some(p) => p.len(),
+                None => crate::repo::present_count(self.repo.root(), &now),
+            };
+            let still = now.len().saturating_sub(have);
+            let got = missing.len().saturating_sub(still);
             total += got;
             if got == 0 {
                 break;
@@ -12233,20 +12475,30 @@ impl<'a> AttestStore<'a> {
     }
 
     fn missing_tombstone_blobs(&self, pushed: &str) -> Result<BTreeSet<String>, GitError> {
-        let listing = self
-            .repo
-            .git()
-            .args(["ls-tree", "-r", "-z", "--full-tree", pushed])
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .run()?;
-        let blobs: BTreeSet<String> = split_ls_tree(&listing)
-            .into_iter()
-            .filter(|(_, kind, _, p)| {
-                *kind == b"blob" && p.windows(14).any(|w| w == b"/__tombstones/")
-            })
-            .map(|(_, _, o, _)| String::from_utf8_lossy(o).into_owned())
-            .filter(|o| is_oid(o))
-            .collect();
+        let blobs: BTreeSet<String> = if let Some(Some(tree)) =
+            crate::gix_read::commit_tree(self.repo.root(), pushed)
+            && let Some(t) = crate::gix_read::tombstone_blobs_in_tree(self.repo.root(), &tree)
+        {
+            t
+        } else {
+            let listing = self
+                .repo
+                .git()
+                .args(["ls-tree", "-r", "-z", "--full-tree", pushed])
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .run()?;
+            split_ls_tree(&listing)
+                .into_iter()
+                .filter(|(_, kind, _, p)| {
+                    *kind == b"blob" && p.windows(14).any(|w| w == b"/__tombstones/")
+                })
+                .map(|(_, _, o, _)| String::from_utf8_lossy(o).into_owned())
+                .filter(|o| is_oid(o))
+                .collect()
+        };
+        if blobs.is_empty() {
+            return Ok(blobs);
+        }
         let have = self.present(&blobs)?;
         Ok(blobs.difference(&have).cloned().collect())
     }
@@ -12416,57 +12668,91 @@ impl<'a> AttestStore<'a> {
         let Some(tip) = tip else {
             return Ok(BTreeSet::new());
         };
-        let out = self
-            .repo
-            .git()
-            .args([
-                "diff-tree",
-                "-r",
-                "--no-commit-id",
-                "--name-only",
-                "-z",
-                tip,
-                pushed,
-            ])
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .run()?;
         let mut dirs: BTreeSet<String> = BTreeSet::new();
-        for p in out.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            let p = String::from_utf8_lossy(p);
+        let mut record_path = |p: &str| {
             let dir = match p.find("/__target__/") {
                 Some(i) => p[..i + "/__target__".len()].to_owned(),
                 None => match p.rsplit_once('/') {
                     Some((d, _)) => d.to_owned(),
-                    None => continue,
+                    None => return,
                 },
             };
             dirs.insert(dir);
+        };
+        if let Some(raw) = crate::gix_read::diff_commits_raw(self.repo.root(), Some(tip), pushed) {
+            let mut it = raw.split(|b| *b == 0);
+            while let Some(head) = it.next() {
+                if head.is_empty() {
+                    continue;
+                }
+                if let Some(p) = it.next() {
+                    record_path(&String::from_utf8_lossy(p));
+                }
+            }
+        } else {
+            let out = self
+                .repo
+                .git()
+                .args([
+                    "diff-tree",
+                    "-r",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-z",
+                    tip,
+                    pushed,
+                ])
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .run()?;
+            for p in out.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+                record_path(&String::from_utf8_lossy(p));
+            }
         }
         if dirs.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let dirs: Vec<String> = dirs.into_iter().collect();
         let mut blobs: BTreeSet<String> = BTreeSet::new();
-        for chunk in dirs.chunks(500) {
-            let listing = self
-                .repo
-                .git()
-                .args(["ls-tree", "-r", "-z", "--full-tree", pushed, "--"])
-                .args(chunk)
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .run()?;
+        if let Some(Some(tree)) = crate::gix_read::commit_tree(self.repo.root(), pushed)
+            && let Some(listing) = crate::gix_read::ls_tree_recursive(self.repo.root(), &tree)
+        {
             for (_, kind, oid, path) in split_ls_tree(&listing) {
-                // Deletion records only (every object such a push failed
-                // on was one): other attestations' envelopes in the target
-                // stay unread.
                 let tombstone = path.windows(14).any(|w| w == b"/__tombstones/");
                 if kind == b"blob" && tombstone {
-                    let o = String::from_utf8_lossy(oid).into_owned();
-                    if is_oid(&o) {
-                        blobs.insert(o);
+                    let p = String::from_utf8_lossy(path);
+                    if dirs.iter().any(|d| p.starts_with(d.as_str())) {
+                        let o = String::from_utf8_lossy(oid).into_owned();
+                        if is_oid(&o) {
+                            blobs.insert(o);
+                        }
                     }
                 }
             }
+        } else {
+            let dirs: Vec<String> = dirs.into_iter().collect();
+            for chunk in dirs.chunks(500) {
+                let listing = self
+                    .repo
+                    .git()
+                    .args(["ls-tree", "-r", "-z", "--full-tree", pushed, "--"])
+                    .args(chunk)
+                    .env("GIT_NO_LAZY_FETCH", "1")
+                    .run()?;
+                for (_, kind, oid, path) in split_ls_tree(&listing) {
+                    // Deletion records only (every object such a push failed
+                    // on was one): other attestations' envelopes in the target
+                    // stay unread.
+                    let tombstone = path.windows(14).any(|w| w == b"/__tombstones/");
+                    if kind == b"blob" && tombstone {
+                        let o = String::from_utf8_lossy(oid).into_owned();
+                        if is_oid(&o) {
+                            blobs.insert(o);
+                        }
+                    }
+                }
+            }
+        }
+        if blobs.is_empty() {
+            return Ok(blobs);
         }
         let have = self.present(&blobs)?;
         Ok(blobs.difference(&have).cloned().collect())
@@ -13208,7 +13494,28 @@ mod tests {
                 .collect()
         };
         assert_eq!(missing.len(), 3, "{missing:?}");
+        // In-process `gix` reads present and missing values without starting `git cat-file`.
+        {
+            let r = st.reader().unwrap();
+            for id in &ids {
+                let c = r.candidates(id).unwrap();
+                assert_eq!(
+                    c[0].error.is_some(),
+                    missing.contains(id),
+                    "{id}: {:?}",
+                    c[0].error
+                );
+            }
+            assert!(
+                r.blobs.borrow().is_none(),
+                "gix served every read without starting git cat-file"
+            );
+        }
+        // Fallback `git cat-file` path: one process serves every read, and if
+        // it dies the present values are learnt once without restarting it for
+        // missing values.
         let r = st.reader().unwrap();
+        *r.gix_blobs.borrow_mut() = Some(None);
         for id in &ids {
             let c = r.candidates(id).unwrap();
             assert_eq!(

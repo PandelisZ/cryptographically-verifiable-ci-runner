@@ -18,7 +18,9 @@
 
 mod cmd;
 mod fetch_blob;
+mod fetch_v2;
 pub mod gc;
+mod gix_read;
 pub mod meta;
 mod pack_idx;
 mod repo;
