@@ -2725,6 +2725,11 @@ pub(crate) fn index_gitlinks(root: &Utf8Path) -> Option<Vec<String>> {
     index_gitlinks_in_repo(&repo)
 }
 
+const EMPTY_BLOB_ID: gix::ObjectId = gix::ObjectId::Sha1([
+    0xe6, 0x9d, 0xe2, 0x9b, 0xb2, 0xd1, 0xd6, 0x43, 0x4b, 0x8b, 0x29, 0xae, 0x77, 0x5a, 0xd8, 0xc2,
+    0xe4, 0x8c, 0x53, 0x91,
+]);
+
 /// Fast in-process equivalent of
 /// `git status --porcelain=v1 -z --untracked-files=normal --ignore-submodules=none`
 /// returning whether the worktree or index is dirty.
@@ -2744,12 +2749,9 @@ fn has_non_comment_lines(path: &Path) -> Option<bool> {
     match std::fs::read(path) {
         Ok(bytes) => {
             for line in bytes.split(|&b| b == b'\n') {
-                let trimmed = line
-                    .iter()
-                    .copied()
-                    .skip_while(|b| b.is_ascii_whitespace())
-                    .collect::<Vec<u8>>();
-                if !trimmed.is_empty() && trimmed[0] != b'#' {
+                if let Some(&first) = line.iter().find(|b| !b.is_ascii_whitespace())
+                    && first != b'#'
+                {
                     return Some(true);
                 }
             }
@@ -2788,92 +2790,455 @@ fn tree_mode_matches_index(
     }
 }
 
+/// Compare `bytes` against `concat(prefix, [suffix])` lexicographically without
+/// allocating.
+#[inline]
+fn cmp_bytes_with_suffix(bytes: &[u8], prefix: &[u8], suffix: u8) -> Ordering {
+    let common = bytes.len().min(prefix.len());
+    match bytes[..common].cmp(&prefix[..common]) {
+        Ordering::Equal => {
+            if bytes.len() <= prefix.len() {
+                Ordering::Less
+            } else {
+                bytes[prefix.len()].cmp(&suffix)
+            }
+        }
+        ord => ord,
+    }
+}
+
+#[inline]
+fn path_starts_with_dir(path: &[u8], dir: &[u8]) -> bool {
+    path.len() > dir.len() && &path[..dir.len()] == dir && path[dir.len()] == b'/'
+}
+
 /// Compare `tree_id` against `index.entries()` in depth-first git tree order
 /// (which equals index path byte-lexicographical order).
+///
+/// Uses zero-clone `TreeRefIter` over a depth-reused buffer pool and skips
+/// valid `TREE` cache-tree subtrees in O(1).
+///
 /// Returns `Some(true)` if any entry differs (dirty), `Some(false)` if all
 /// entries in this subtree match, or `None` on missing tree / ODB error.
 fn compare_tree_to_index(
     odb: &gix::OdbHandle,
     tree_id: gix::ObjectId,
     index: &gix::index::State,
+    cache_node: Option<&gix::index::extension::Tree>,
     cursor: &mut usize,
     prefix: &mut Vec<u8>,
+    bufs: &mut Vec<Vec<u8>>,
 ) -> Option<bool> {
-    let mut buf = Vec::new();
+    let mut buf = bufs.pop().unwrap_or_default();
+    buf.clear();
     let data = match odb.try_find(&tree_id, &mut buf) {
         Ok(Some(d)) if d.kind == Kind::Tree => d,
-        _ => return None,
+        _ => {
+            bufs.push(buf);
+            return None;
+        }
     };
-    let tree = gix::objs::TreeRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
-    let entries: Vec<(gix::objs::tree::EntryMode, Vec<u8>, gix::ObjectId)> = tree
-        .entries
-        .into_iter()
-        .map(|e| (e.mode, e.filename.as_bytes().to_vec(), e.oid.to_owned()))
-        .collect();
-    drop(buf);
 
+    let entries = index.entries();
     let base_len = prefix.len();
-    for (mode, filename, oid) in entries {
+    let mut result = Some(false);
+    for entry_res in gix::objs::TreeRefIter::from_bytes(data.data, gix::hash::Kind::Sha1) {
+        let Ok(te) = entry_res else {
+            result = None;
+            break;
+        };
         prefix.truncate(base_len);
         if base_len > 0 {
             prefix.push(b'/');
         }
-        prefix.extend_from_slice(&filename);
-        if mode.is_tree() {
-            if compare_tree_to_index(odb, oid, index, cursor, prefix)? {
-                return Some(true);
+        prefix.extend_from_slice(te.filename.as_bytes());
+        if te.mode.is_tree() {
+            let child_cache = cache_node.and_then(|node| {
+                node.children
+                    .binary_search_by(|c| c.name.as_slice().cmp(te.filename.as_bytes()))
+                    .ok()
+                    .map(|idx| &node.children[idx])
+            });
+            let oid = te.oid.to_owned();
+            if let Some(child) = child_cache
+                && let Some(n) = child.num_entries
+                && child.id == oid
+            {
+                let n = n as usize;
+                if let Some(end) = cursor.checked_add(n)
+                    && end <= entries.len()
+                {
+                    let range_ok = if n == 0 {
+                        end == entries.len()
+                            || !path_starts_with_dir(entries[end].path(index).as_bytes(), prefix)
+                    } else {
+                        path_starts_with_dir(entries[*cursor].path(index).as_bytes(), prefix)
+                            && path_starts_with_dir(entries[end - 1].path(index).as_bytes(), prefix)
+                            && (end == entries.len()
+                                || !path_starts_with_dir(
+                                    entries[end].path(index).as_bytes(),
+                                    prefix,
+                                ))
+                    };
+                    if range_ok {
+                        *cursor = end;
+                        continue;
+                    }
+                }
+            }
+            match compare_tree_to_index(odb, oid, index, child_cache, cursor, prefix, bufs) {
+                Some(false) => {}
+                other => {
+                    result = other;
+                    break;
+                }
             }
         } else {
-            let Some(entry) = index.entries().get(*cursor) else {
-                return Some(true);
+            let Some(entry) = entries.get(*cursor) else {
+                result = Some(true);
+                break;
             };
             if entry.path(index).as_bytes() != prefix.as_slice() {
-                return Some(true);
+                result = Some(true);
+                break;
             }
-            if entry.id != oid {
-                return Some(true);
+            if entry.id.as_slice() != te.oid.as_bytes() {
+                result = Some(true);
+                break;
             }
-            if !tree_mode_matches_index(mode, entry.mode)? {
-                return Some(true);
+            match tree_mode_matches_index(te.mode, entry.mode) {
+                Some(true) => {}
+                Some(false) => {
+                    result = Some(true);
+                    break;
+                }
+                None => {
+                    result = None;
+                    break;
+                }
             }
             *cursor += 1;
         }
     }
     prefix.truncate(base_len);
-    Some(false)
+    bufs.push(buf);
+    result
 }
 
-fn sha1_blob_bytes(bytes: &[u8]) -> gix::ObjectId {
-    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
-    let header = format!("blob {}\0", bytes.len());
-    hasher.update(header.as_bytes());
+/// Hardware-accelerated SHA-1 (x86_64 SHA-NI when available, falling back to
+/// `gix::hash::hasher(Sha1)` on other CPUs).
+///
+/// Produces bit-for-bit identical RFC 3174 SHA-1 digests for all standard inputs
+/// (~6x faster per core than software collision-detecting SHA-1DC when SHA-NI
+/// is present).
+enum FastSha1 {
+    #[cfg(target_arch = "x86_64")]
+    ShaNi(ShaNiHasher),
+    Gix(Box<gix::hash::Hasher>),
+}
+
+#[cfg(target_arch = "x86_64")]
+struct ShaNiHasher {
+    state: [u32; 5],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_x86_sha_ni() -> bool {
+    std::is_x86_feature_detected!("sha")
+        && std::is_x86_feature_detected!("ssse3")
+        && std::is_x86_feature_detected!("sse4.1")
+}
+
+#[cfg(target_arch = "x86_64")]
+impl ShaNiHasher {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            state: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                // SAFETY: caller only constructs `ShaNiHasher` when `has_x86_sha_ni()` is true.
+                unsafe { sha1_compress_x86_shani(&mut self.state, &self.buf) };
+                self.buf_len = 0;
+            }
+        }
+        let full_len = data.len() & !63;
+        if full_len > 0 {
+            // SAFETY: caller only constructs `ShaNiHasher` when `has_x86_sha_ni()` is true.
+            unsafe { sha1_compress_x86_shani(&mut self.state, &data[..full_len]) };
+            data = &data[full_len..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    #[inline]
+    fn finalize(mut self) -> gix::ObjectId {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            // SAFETY: caller only constructs `ShaNiHasher` when `has_x86_sha_ni()` is true.
+            unsafe { sha1_compress_x86_shani(&mut self.state, &self.buf) };
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        // SAFETY: caller only constructs `ShaNiHasher` when `has_x86_sha_ni()` is true.
+        unsafe { sha1_compress_x86_shani(&mut self.state, &self.buf) };
+
+        let mut out = [0u8; 20];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        gix::ObjectId::Sha1(out)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+unsafe fn sha1_compress_x86_shani(state: &mut [u32; 5], blocks: &[u8]) {
+    use std::arch::x86_64::*;
+
+    debug_assert_eq!(blocks.len() % 64, 0);
+    let shuf_mask = _mm_set_epi64x(0x0001_0203_0405_0607, 0x0809_0a0b_0c0d_0e0f);
+    let mut abcd = _mm_set_epi32(
+        state[0] as i32,
+        state[1] as i32,
+        state[2] as i32,
+        state[3] as i32,
+    );
+    let mut e0 = _mm_set_epi32(state[4] as i32, 0, 0, 0);
+
+    macro_rules! sha1_schedule_and_rounds {
+        ($func:literal, $abcd:ident, $e0:ident, $e1:ident, $m0:ident, $m1:ident, $m2:ident, $m3:ident) => {
+            $e0 = _mm_sha1nexte_epu32($e0, $m0);
+            $e1 = $abcd;
+            $abcd = _mm_sha1rnds4_epu32::<$func>($abcd, $e0);
+            $m1 = _mm_sha1msg2_epu32($m1, $m0);
+            $m3 = _mm_sha1msg1_epu32($m3, $m0);
+            $m2 = _mm_xor_si128($m2, $m0);
+        };
+    }
+
+    let mut offset = 0usize;
+    while offset < blocks.len() {
+        // SAFETY: `offset + 64 <= blocks.len()` because `blocks.len()` is a multiple of 64.
+        let ptr = unsafe { blocks.as_ptr().add(offset) };
+        let abcd_save = abcd;
+        let e0_save = e0;
+
+        let mut msg0 =
+            _mm_shuffle_epi8(unsafe { _mm_loadu_si128(ptr.cast::<__m128i>()) }, shuf_mask);
+        e0 = _mm_add_epi32(e0, msg0);
+        let mut e1 = abcd;
+        abcd = _mm_sha1rnds4_epu32::<0>(abcd, e0);
+
+        let mut msg1 = _mm_shuffle_epi8(
+            unsafe { _mm_loadu_si128(ptr.add(16).cast::<__m128i>()) },
+            shuf_mask,
+        );
+        e1 = _mm_sha1nexte_epu32(e1, msg1);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32::<0>(abcd, e1);
+        msg0 = _mm_sha1msg1_epu32(msg0, msg1);
+
+        let mut msg2 = _mm_shuffle_epi8(
+            unsafe { _mm_loadu_si128(ptr.add(32).cast::<__m128i>()) },
+            shuf_mask,
+        );
+        e0 = _mm_sha1nexte_epu32(e0, msg2);
+        e1 = abcd;
+        abcd = _mm_sha1rnds4_epu32::<0>(abcd, e0);
+        msg1 = _mm_sha1msg1_epu32(msg1, msg2);
+        msg0 = _mm_xor_si128(msg0, msg2);
+
+        let mut msg3 = _mm_shuffle_epi8(
+            unsafe { _mm_loadu_si128(ptr.add(48).cast::<__m128i>()) },
+            shuf_mask,
+        );
+        e1 = _mm_sha1nexte_epu32(e1, msg3);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32::<0>(abcd, e1);
+        msg0 = _mm_sha1msg2_epu32(msg0, msg3);
+        msg2 = _mm_sha1msg1_epu32(msg2, msg3);
+        msg1 = _mm_xor_si128(msg1, msg3);
+
+        // Rounds 16..31
+        sha1_schedule_and_rounds!(0, abcd, e0, e1, msg0, msg1, msg2, msg3);
+        sha1_schedule_and_rounds!(1, abcd, e1, e0, msg1, msg2, msg3, msg0);
+        sha1_schedule_and_rounds!(1, abcd, e0, e1, msg2, msg3, msg0, msg1);
+        sha1_schedule_and_rounds!(1, abcd, e1, e0, msg3, msg0, msg1, msg2);
+
+        // Rounds 32..47
+        sha1_schedule_and_rounds!(1, abcd, e0, e1, msg0, msg1, msg2, msg3);
+        sha1_schedule_and_rounds!(1, abcd, e1, e0, msg1, msg2, msg3, msg0);
+        sha1_schedule_and_rounds!(2, abcd, e0, e1, msg2, msg3, msg0, msg1);
+        sha1_schedule_and_rounds!(2, abcd, e1, e0, msg3, msg0, msg1, msg2);
+
+        // Rounds 48..63
+        sha1_schedule_and_rounds!(2, abcd, e0, e1, msg0, msg1, msg2, msg3);
+        sha1_schedule_and_rounds!(2, abcd, e1, e0, msg1, msg2, msg3, msg0);
+        sha1_schedule_and_rounds!(2, abcd, e0, e1, msg2, msg3, msg0, msg1);
+        sha1_schedule_and_rounds!(3, abcd, e1, e0, msg3, msg0, msg1, msg2);
+
+        // Rounds 64..79
+        sha1_schedule_and_rounds!(3, abcd, e0, e1, msg0, msg1, msg2, msg3);
+
+        e1 = _mm_sha1nexte_epu32(e1, msg1);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32::<3>(abcd, e1);
+        msg2 = _mm_sha1msg2_epu32(msg2, msg1);
+        msg3 = _mm_xor_si128(msg3, msg1);
+
+        e0 = _mm_sha1nexte_epu32(e0, msg2);
+        e1 = abcd;
+        abcd = _mm_sha1rnds4_epu32::<3>(abcd, e0);
+        msg3 = _mm_sha1msg2_epu32(msg3, msg2);
+
+        e1 = _mm_sha1nexte_epu32(e1, msg3);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32::<3>(abcd, e1);
+
+        e0 = _mm_sha1nexte_epu32(e0, e0_save);
+        abcd = _mm_add_epi32(abcd, abcd_save);
+        offset += 64;
+    }
+
+    state[0] = _mm_extract_epi32::<3>(abcd) as u32;
+    state[1] = _mm_extract_epi32::<2>(abcd) as u32;
+    state[2] = _mm_extract_epi32::<1>(abcd) as u32;
+    state[3] = _mm_extract_epi32::<0>(abcd) as u32;
+    state[4] = _mm_extract_epi32::<3>(e0) as u32;
+}
+
+impl FastSha1 {
+    #[inline]
+    fn new() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if has_x86_sha_ni() {
+            return Self::ShaNi(ShaNiHasher::new());
+        }
+        Self::Gix(Box::new(gix::hash::hasher(gix::hash::Kind::Sha1)))
+    }
+
+    #[inline]
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::ShaNi(h) => h.update(data),
+            Self::Gix(h) => h.update(data),
+        }
+    }
+
+    #[inline]
+    fn finalize(self) -> Option<gix::ObjectId> {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::ShaNi(h) => Some(h.finalize()),
+            Self::Gix(h) => h.try_finalize().ok(),
+        }
+    }
+}
+
+#[inline]
+fn format_blob_header(len: u64, buf: &mut [u8; 32]) -> &[u8] {
+    buf[..5].copy_from_slice(b"blob ");
+    let mut digits = [0u8; 20];
+    let mut n = len;
+    let mut d = 0usize;
+    if n == 0 {
+        digits[0] = b'0';
+        d = 1;
+    } else {
+        while n > 0 {
+            digits[d] = b'0' + (n % 10) as u8;
+            n /= 10;
+            d += 1;
+        }
+    }
+    for i in 0..d {
+        buf[5 + i] = digits[d - 1 - i];
+    }
+    buf[5 + d] = 0;
+    &buf[..6 + d]
+}
+
+fn sha1_bytes(bytes: &[u8]) -> Option<gix::ObjectId> {
+    let mut hasher = FastSha1::new();
     hasher.update(bytes);
-    hasher.try_finalize().expect("sha1 digest")
+    hasher.finalize()
 }
 
-fn sha1_blob_file(path: &Path) -> std::io::Result<gix::ObjectId> {
+fn sha1_blob_bytes(bytes: &[u8]) -> Option<gix::ObjectId> {
+    let mut hdr_buf = [0u8; 32];
+    let header = format_blob_header(bytes.len() as u64, &mut hdr_buf);
+    let mut hasher = FastSha1::new();
+    hasher.update(header);
+    hasher.update(bytes);
+    hasher.finalize()
+}
+
+fn sha1_blob_file_with_buf(
+    path: &Path,
+    expected_len: u64,
+    buf: &mut [u8],
+) -> std::io::Result<gix::ObjectId> {
     use std::io::Read as _;
     let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
-    let header = format!("blob {len}\0");
-    hasher.update(header.as_bytes());
-    let mut buf = [0u8; 64 * 1024];
+    let mut hdr_buf = [0u8; 32];
+    let header = format_blob_header(expected_len, &mut hdr_buf);
+    let mut hasher = FastSha1::new();
+    hasher.update(header);
+    if expected_len == 0 {
+        let mut probe = [0u8; 1];
+        if file.read(&mut probe)? != 0 {
+            return Err(std::io::Error::other("file size changed during read"));
+        }
+        return hasher
+            .finalize()
+            .ok_or_else(|| std::io::Error::other("sha1 finalize failed"));
+    }
     let mut total = 0u64;
     loop {
-        let n = file.read(&mut buf)?;
+        let n = file.read(buf)?;
         if n == 0 {
             break;
         }
         total += n as u64;
+        if total > expected_len {
+            return Err(std::io::Error::other("file size changed during read"));
+        }
         hasher.update(&buf[..n]);
     }
-    if total != len {
+    if total != expected_len {
         // File changed size while reading; signal caller via unexpected error
         // so it falls back to git status.
         return Err(std::io::Error::other("file size changed during read"));
     }
-    Ok(hasher.try_finalize().expect("sha1 digest"))
+    hasher
+        .finalize()
+        .ok_or_else(|| std::io::Error::other("sha1 finalize failed"))
 }
 
 #[cfg(unix)]
@@ -2927,9 +3292,538 @@ fn stat_matches_non_racy(
     false
 }
 
+/// Load `.git/index` in one `open` + `fstat` + `read` + hardware-SHA-1 verify,
+/// avoiding `mmap`/`munmap` and redundant `stat` syscalls for typical index
+/// sizes (<= 16 MiB). Returns `(index_state, idx_mtime_sec, idx_mtime_nsec)`.
+fn load_index_fast(
+    repo: &gix::Repository,
+    skip_hash: bool,
+) -> Option<(gix::index::State, i64, i64)> {
+    use std::io::Read as _;
+    const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
+    let index_path = repo.git_dir().join("index");
+    let mut file = match std::fs::File::open(&index_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            let ts = (i64::MAX, 0);
+            #[cfg(not(unix))]
+            let ts = (0, 0);
+            return Some((gix::index::State::new(gix::hash::Kind::Sha1), ts.0, ts.1));
+        }
+        Err(_) => return None,
+    };
+    let meta = file.metadata().ok()?;
+    #[cfg(unix)]
+    let (idx_mtime_sec, idx_mtime_nsec) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.mtime(), meta.mtime_nsec())
+    };
+    #[cfg(not(unix))]
+    let (idx_mtime_sec, idx_mtime_nsec) = (0i64, 0i64);
+
+    let len = meta.len();
+    if len > MAX_READ_BYTES {
+        let index = repo.index_or_empty().ok()?;
+        let state = gix::index::State::clone(&index);
+        return Some((state, idx_mtime_sec, idx_mtime_nsec));
+    }
+    if len < 32 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    if bytes.len() < 32 {
+        return None;
+    }
+    if !skip_hash {
+        let payload_len = bytes.len() - 20;
+        let expected = &bytes[payload_len..];
+        if expected.iter().any(|&b| b != 0) {
+            let actual = sha1_bytes(&bytes[..payload_len])?;
+            if actual.as_slice() != expected {
+                return None;
+            }
+        }
+    }
+    let mtime = gix::index::State::new(gix::hash::Kind::Sha1).timestamp();
+    let (state, _checksum) = gix::index::State::from_bytes(
+        &bytes,
+        mtime,
+        gix::hash::Kind::Sha1,
+        gix::index::decode::Options::default(),
+    )
+    .ok()?;
+    if state.link().is_some() || state.is_sparse() {
+        return None;
+    }
+    Some((state, idx_mtime_sec, idx_mtime_nsec))
+}
+
+#[cfg(unix)]
+struct WorkdirPathBuf {
+    buf: Vec<u8>,
+    base_len: usize,
+}
+
+#[cfg(unix)]
+impl WorkdirPathBuf {
+    fn new(workdir: &Path) -> Self {
+        use std::os::unix::ffi::OsStrExt as _;
+        let base = workdir.as_os_str().as_bytes();
+        let mut buf = Vec::with_capacity(base.len() + 128);
+        buf.extend_from_slice(base);
+        let base_len = buf.len();
+        Self { buf, base_len }
+    }
+
+    #[inline]
+    fn set_rel(&mut self, rel: &[u8]) -> &Path {
+        use std::os::unix::ffi::OsStrExt as _;
+        self.buf.truncate(self.base_len);
+        if !rel.is_empty() {
+            self.buf.push(b'/');
+            self.buf.extend_from_slice(rel);
+        }
+        Path::new(std::ffi::OsStr::from_bytes(&self.buf))
+    }
+
+    #[inline]
+    fn set_rel_two(&mut self, dir: &[u8], name: &[u8]) -> &Path {
+        use std::os::unix::ffi::OsStrExt as _;
+        self.buf.truncate(self.base_len);
+        if !dir.is_empty() {
+            self.buf.push(b'/');
+            self.buf.extend_from_slice(dir);
+        }
+        self.buf.push(b'/');
+        self.buf.extend_from_slice(name);
+        Path::new(std::ffi::OsStr::from_bytes(&self.buf))
+    }
+}
+
+#[cfg(not(unix))]
+struct WorkdirPathBuf {
+    workdir: std::path::PathBuf,
+    cur: std::path::PathBuf,
+}
+
+#[cfg(not(unix))]
+impl WorkdirPathBuf {
+    fn new(workdir: &Path) -> Self {
+        Self {
+            workdir: workdir.to_path_buf(),
+            cur: workdir.to_path_buf(),
+        }
+    }
+
+    #[inline]
+    fn set_rel(&mut self, rel: &[u8]) -> &Path {
+        self.cur.clear();
+        self.cur.push(&self.workdir);
+        if !rel.is_empty() {
+            self.cur.push(gix::path::from_bstr(rel.as_bstr()));
+        }
+        &self.cur
+    }
+
+    #[inline]
+    fn set_rel_two(&mut self, dir: &[u8], name: &[u8]) -> &Path {
+        self.cur.clear();
+        self.cur.push(&self.workdir);
+        if !dir.is_empty() {
+            self.cur.push(gix::path::from_bstr(dir.as_bstr()));
+        }
+        self.cur.push(gix::path::from_bstr(name.as_bstr()));
+        &self.cur
+    }
+}
+
+/// Outcome of scanning one tracked directory subtree or one chunk of tracked
+/// index entries.
+enum CheckOutcome {
+    Clean,
+    Dirty,
+    Fallback,
+}
+
+struct WorkerAccum {
+    need_hash: Vec<(usize, u64)>,
+    submodules: Vec<usize>,
+    untracked: Vec<(Vec<u8>, bool)>,
+}
+
+fn check_tracked_entry_range(
+    workdir: &Path,
+    index: &gix::index::State,
+    range: std::ops::Range<usize>,
+    idx_mtime: (i64, i64),
+    accum: &mut WorkerAccum,
+    early_stop: Option<&std::sync::atomic::AtomicBool>,
+) -> CheckOutcome {
+    use gix::index::entry::{Flags, Mode};
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
+    let (idx_mtime_sec, idx_mtime_nsec) = idx_mtime;
+    let entries = index.entries();
+    let mut path_buf = WorkdirPathBuf::new(workdir);
+
+    for i in range {
+        if let Some(stop) = early_stop
+            && (i & 15) == 0
+            && stop.load(AtomicOrdering::Relaxed)
+        {
+            return CheckOutcome::Clean;
+        }
+        let entry = &entries[i];
+        if entry.mode == Mode::COMMIT {
+            if !entry.flags.contains(Flags::ASSUME_VALID) {
+                accum.submodules.push(i);
+            }
+            continue;
+        }
+        if entry.flags.contains(Flags::ASSUME_VALID) {
+            continue;
+        }
+        let rel_bytes: &[u8] = entry.path(index).as_ref();
+        let full = path_buf.set_rel(rel_bytes);
+        let meta = match std::fs::symlink_metadata(full) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CheckOutcome::Dirty,
+            Err(_) => return CheckOutcome::Fallback,
+        };
+        let ft = meta.file_type();
+        match entry.mode {
+            Mode::SYMLINK => {
+                if !ft.is_symlink() {
+                    return CheckOutcome::Dirty;
+                }
+                let Ok(target) = std::fs::read_link(full) else {
+                    return CheckOutcome::Fallback;
+                };
+                #[cfg(unix)]
+                let target_bytes = {
+                    use std::os::unix::ffi::OsStrExt as _;
+                    target.as_os_str().as_bytes()
+                };
+                #[cfg(not(unix))]
+                let Some(target_bytes) = target.to_str().map(str::as_bytes) else {
+                    return CheckOutcome::Fallback;
+                };
+                let Some(oid) = sha1_blob_bytes(target_bytes) else {
+                    return CheckOutcome::Fallback;
+                };
+                if oid != entry.id {
+                    return CheckOutcome::Dirty;
+                }
+            }
+            Mode::FILE | Mode::FILE_EXECUTABLE => {
+                if !ft.is_file() {
+                    return CheckOutcome::Dirty;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let is_exec = (meta.mode() & 0o100) != 0;
+                    if is_exec != (entry.mode == Mode::FILE_EXECUTABLE) {
+                        return CheckOutcome::Dirty;
+                    }
+                }
+                let len = meta.len();
+                if len == 0 {
+                    if entry.id == EMPTY_BLOB_ID {
+                        continue;
+                    }
+                    // Defer dirty verdict until after Phase 3 finishes scanning
+                    // for untracked `.gitattributes` filters.
+                    accum.need_hash.push((i, 0));
+                    continue;
+                }
+                if !stat_matches_non_racy(entry, &meta, idx_mtime_sec, idx_mtime_nsec) {
+                    accum.need_hash.push((i, len));
+                }
+            }
+            _ => return CheckOutcome::Fallback,
+        }
+    }
+    CheckOutcome::Clean
+}
+
+/// Collect every unique tracked directory `(dir_rel, lo..hi)` (always including
+/// root `b""` covering `0..entries.len()`) in a single O(N) pass over sorted
+/// `index.entries()`, borrowing every `dir_rel` slice directly from `index`'s
+/// path backing with zero per-directory heap allocations.
+fn collect_tracked_dirs<'a>(
+    index: &'a gix::index::State,
+) -> Vec<(&'a [u8], std::ops::Range<usize>)> {
+    let entries = index.entries();
+    let mut dirs: Vec<(&'a [u8], std::ops::Range<usize>)> =
+        Vec::with_capacity(entries.len() / 4 + 1);
+    dirs.push((b"", 0..entries.len()));
+
+    let mut open: Vec<(&'a [u8], usize)> = Vec::with_capacity(16);
+    for (i, entry) in entries.iter().enumerate() {
+        let p: &'a [u8] = entry.path(index).as_bytes();
+        while let Some(&(dir, lo)) = open.last() {
+            if path_starts_with_dir(p, dir) {
+                break;
+            }
+            open.pop();
+            dirs.push((dir, lo..i));
+        }
+        let mut scan_from = match open.last() {
+            Some(&(dir, _)) => dir.len() + 1,
+            None => 0,
+        };
+        while let Some(rel_slash) = p[scan_from..].find_byte(b'/') {
+            let slash_pos = scan_from + rel_slash;
+            open.push((&p[..slash_pos], i));
+            scan_from = slash_pos + 1;
+        }
+    }
+    while let Some((dir, lo)) = open.pop() {
+        dirs.push((dir, lo..entries.len()));
+    }
+    dirs
+}
+
+/// Scan a slice of tracked directories `(dir_rel, lo..hi)` for untracked
+/// files/subdirectories and untracked `.gitattributes`, without recursing into
+/// tracked subdirectories (every tracked subdirectory is already listed in
+/// `tracked_dirs`) and without allocating for any tracked file or directory.
+fn scan_tracked_dir_slice(
+    workdir: &Path,
+    index: &gix::index::State,
+    dirs: &[(&[u8], std::ops::Range<usize>)],
+    untracked: &mut Vec<(Vec<u8>, bool)>,
+    early_stop: Option<&std::sync::atomic::AtomicBool>,
+) -> CheckOutcome {
+    use gix::index::entry::{Flags, Mode};
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
+    let entries = index.entries();
+    let mut path_buf = WorkdirPathBuf::new(workdir);
+
+    for (dir_rel, range) in dirs {
+        if let Some(stop) = early_stop
+            && stop.load(AtomicOrdering::Relaxed)
+        {
+            return CheckOutcome::Clean;
+        }
+        let rd = match std::fs::read_dir(path_buf.set_rel(dir_rel)) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A tracked directory disappeared on disk: dirty unless every
+                // entry underneath it is marked ASSUME_VALID.
+                if entries[range.clone()]
+                    .iter()
+                    .all(|e| e.flags.contains(Flags::ASSUME_VALID))
+                {
+                    continue;
+                }
+                return CheckOutcome::Dirty;
+            }
+            Err(_) => return CheckOutcome::Fallback,
+        };
+        let sub = &entries[range.clone()];
+        let prefix_len = if dir_rel.is_empty() {
+            0
+        } else {
+            dir_rel.len() + 1
+        };
+
+        for item in rd {
+            let Ok(item) = item else {
+                return CheckOutcome::Fallback;
+            };
+            let name_os = item.file_name();
+            #[cfg(unix)]
+            let name_bytes = {
+                use std::os::unix::ffi::OsStrExt as _;
+                name_os.as_bytes()
+            };
+            #[cfg(not(unix))]
+            let Some(name_bytes) = name_os.to_str().map(str::as_bytes) else {
+                return CheckOutcome::Fallback;
+            };
+
+            if name_bytes == b".git" {
+                continue;
+            }
+            let Ok(ft) = item.file_type() else {
+                return CheckOutcome::Fallback;
+            };
+
+            if ft.is_dir() {
+                let exact_pos =
+                    sub.partition_point(|e| e.path(index).as_bytes()[prefix_len..] < *name_bytes);
+                if exact_pos < sub.len()
+                    && &sub[exact_pos].path(index).as_bytes()[prefix_len..] == name_bytes
+                {
+                    if sub[exact_pos].mode == Mode::COMMIT {
+                        continue;
+                    }
+                    return CheckOutcome::Dirty;
+                }
+                let child_rel_lo = exact_pos
+                    + sub[exact_pos..].partition_point(|e| {
+                        cmp_bytes_with_suffix(&e.path(index)[prefix_len..], name_bytes, b'/')
+                            == Ordering::Less
+                    });
+                let is_tracked_dir = child_rel_lo < sub.len()
+                    && cmp_bytes_with_suffix(
+                        &sub[child_rel_lo].path(index)[prefix_len..],
+                        name_bytes,
+                        b'/',
+                    ) == Ordering::Equal;
+                if is_tracked_dir {
+                    continue;
+                }
+                let mut child_rel = Vec::with_capacity(
+                    dir_rel.len() + usize::from(!dir_rel.is_empty()) + name_bytes.len(),
+                );
+                if !dir_rel.is_empty() {
+                    child_rel.extend_from_slice(dir_rel);
+                    child_rel.push(b'/');
+                }
+                child_rel.extend_from_slice(name_bytes);
+                untracked.push((child_rel, true));
+            } else {
+                if name_bytes == b".gitattributes" {
+                    let attr_path = path_buf.set_rel_two(dir_rel, name_bytes);
+                    match has_non_comment_lines(attr_path) {
+                        Some(true) => return CheckOutcome::Fallback,
+                        Some(false) => {}
+                        None => return CheckOutcome::Fallback,
+                    }
+                }
+                match sub
+                    .binary_search_by(|e| e.path(index).as_bytes()[prefix_len..].cmp(name_bytes))
+                {
+                    Ok(idx) => {
+                        if sub[idx].mode == Mode::COMMIT {
+                            return CheckOutcome::Dirty;
+                        }
+                    }
+                    Err(_) => {
+                        let mut rel = Vec::with_capacity(
+                            dir_rel.len() + usize::from(!dir_rel.is_empty()) + name_bytes.len(),
+                        );
+                        if !dir_rel.is_empty() {
+                            rel.extend_from_slice(dir_rel);
+                            rel.push(b'/');
+                        }
+                        rel.extend_from_slice(name_bytes);
+                        untracked.push((rel, false));
+                    }
+                }
+            }
+        }
+    }
+    CheckOutcome::Clean
+}
+
+fn check_untracked_candidates(
+    repo: &gix::Repository,
+    workdir: &Path,
+    index: &gix::index::State,
+    candidates: Vec<(Vec<u8>, bool)>,
+) -> Option<bool> {
+    use gix::index::entry::Mode;
+
+    if candidates.is_empty() {
+        return Some(false);
+    }
+    let mut excludes = repo
+        .excludes(
+            index,
+            None,
+            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        )
+        .ok()?;
+    let mut untracked_dirs: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
+    for (rel, is_dir) in candidates {
+        if is_dir {
+            let excluded = excludes
+                .at_path(gix::path::from_bstr(rel.as_bstr()), Some(Mode::DIR))
+                .ok()?
+                .is_excluded();
+            if excluded {
+                continue;
+            }
+            let dir_path = workdir.join(gix::path::from_bstr(rel.as_bstr()));
+            if std::fs::symlink_metadata(dir_path.join(".git")).is_ok() {
+                return Some(true);
+            }
+            untracked_dirs.push((dir_path, rel));
+        } else {
+            let excluded = excludes
+                .at_path(gix::path::from_bstr(rel.as_bstr()), Some(Mode::FILE))
+                .ok()?
+                .is_excluded();
+            if !excluded {
+                return Some(true);
+            }
+        }
+    }
+
+    while let Some((dir_path, rel_prefix)) = untracked_dirs.pop() {
+        let rd = std::fs::read_dir(&dir_path).ok()?;
+        for item in rd {
+            let item = item.ok()?;
+            let name_os = item.file_name();
+            #[cfg(unix)]
+            let name_bytes = {
+                use std::os::unix::ffi::OsStrExt as _;
+                name_os.as_bytes()
+            };
+            #[cfg(not(unix))]
+            let name_bytes = name_os.to_str()?.as_bytes();
+            if name_bytes == b".git" {
+                continue;
+            }
+            let mut rel = Vec::with_capacity(
+                rel_prefix.len() + usize::from(!rel_prefix.is_empty()) + name_bytes.len(),
+            );
+            if !rel_prefix.is_empty() {
+                rel.extend_from_slice(&rel_prefix);
+                rel.push(b'/');
+            }
+            rel.extend_from_slice(name_bytes);
+            let ft = item.file_type().ok()?;
+            if ft.is_dir() {
+                let excluded = excludes
+                    .at_path(gix::path::from_bstr(rel.as_bstr()), Some(Mode::DIR))
+                    .ok()?
+                    .is_excluded();
+                if excluded {
+                    continue;
+                }
+                let child_path = item.path();
+                if std::fs::symlink_metadata(child_path.join(".git")).is_ok() {
+                    return Some(true);
+                }
+                untracked_dirs.push((child_path, rel));
+            } else {
+                if name_bytes == b".gitattributes" && has_non_comment_lines(&item.path())? {
+                    return None;
+                }
+                let excluded = excludes
+                    .at_path(gix::path::from_bstr(rel.as_bstr()), Some(Mode::FILE))
+                    .ok()?
+                    .is_excluded();
+                if !excluded {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    Some(false)
+}
+
 fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
-    use gix::index::entry::{Flags, Mode, Stage};
-    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use gix::index::entry::{Flags, Stage};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
     if depth > 4 {
         return None;
@@ -2941,7 +3835,7 @@ fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
     let workdir = repo.workdir()?.to_path_buf();
 
     // Guard against config knobs that alter clean/smudge, mode, or case semantics.
-    {
+    let index_skip_hash = {
         let cfg = repo.config_snapshot();
         if let Some(autocrlf) = cfg.string("core.autocrlf")
             && !autocrlf.eq_ignore_ascii_case(b"false")
@@ -2975,17 +3869,15 @@ fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
         {
             return None;
         }
-    }
+        config_bool_or(&cfg, "index.skipHash", false).unwrap_or(false)
+    };
     if has_non_comment_lines(&repo.common_dir().join("info/attributes"))?
         || has_non_comment_lines(&repo.git_dir().join("info/attributes"))?
     {
         return None;
     }
 
-    let index = repo.index_or_empty().ok()?;
-    if index.is_sparse() {
-        return None;
-    }
+    let (index, idx_mtime_sec, idx_mtime_nsec) = load_index_fast(&repo, index_skip_hash)?;
 
     // Pre-scan index flags & tracked `.gitattributes`.
     let entries = index.entries();
@@ -3028,171 +3920,256 @@ fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
                     }
                     _ => return None,
                 };
-                let mut cursor = 0usize;
-                let mut prefix = Vec::new();
-                if compare_tree_to_index(&odb, head_tree, &index, &mut cursor, &mut prefix)? {
-                    return Some(true);
-                }
-                if cursor != entries.len() {
-                    return Some(true);
-                }
-            }
-        }
-    }
-
-    // Phase 2: Index vs Worktree.
-    #[cfg(unix)]
-    let (idx_mtime_sec, idx_mtime_nsec): (i64, i64) = {
-        use std::os::unix::fs::MetadataExt as _;
-        match std::fs::metadata(repo.git_dir().join("index")) {
-            Ok(m) => (m.mtime(), m.mtime_nsec()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (i64::MAX, 0),
-            Err(_) => return None,
-        }
-    };
-    #[cfg(not(unix))]
-    let (idx_mtime_sec, idx_mtime_nsec): (i64, i64) = (0, 0);
-
-    let mut tracked_files: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
-    let mut tracked_dirs: HashSet<&[u8]> = HashSet::new();
-    let mut submodule_paths: HashSet<&[u8]> = HashSet::new();
-    let mut submodules: Vec<usize> = Vec::new();
-    let mut need_hash: Vec<usize> = Vec::new();
-
-    for (i, entry) in entries.iter().enumerate() {
-        let rel_bytes: &[u8] = entry.path(&index).as_ref();
-        // Record ancestor directories using zero-copy slices into index backing.
-        let mut search = rel_bytes;
-        while let Some(pos) = search.rfind_byte(b'/') {
-            let parent = &rel_bytes[..pos];
-            if !tracked_dirs.insert(parent) {
-                break;
-            }
-            search = parent;
-        }
-        if entry.mode == Mode::COMMIT {
-            submodule_paths.insert(rel_bytes);
-            if !entry.flags.contains(Flags::ASSUME_VALID) {
-                submodules.push(i);
-            }
-            continue;
-        }
-        tracked_files.insert(rel_bytes);
-        if entry.flags.contains(Flags::ASSUME_VALID) {
-            continue;
-        }
-
-        let full = workdir.join(gix::path::from_bstr(entry.path(&index)));
-        let meta = match std::fs::symlink_metadata(&full) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(true),
-            Err(_) => return None,
-        };
-        let ft = meta.file_type();
-        match entry.mode {
-            Mode::SYMLINK => {
-                if !ft.is_symlink() {
-                    return Some(true);
-                }
-                let target = std::fs::read_link(&full).ok()?;
-                #[cfg(unix)]
-                let target_bytes = {
-                    use std::os::unix::ffi::OsStrExt as _;
-                    target.as_os_str().as_bytes()
-                };
-                #[cfg(not(unix))]
-                let target_bytes = target.to_str()?.as_bytes();
-                if sha1_blob_bytes(target_bytes) != entry.id {
-                    return Some(true);
-                }
-            }
-            Mode::FILE | Mode::FILE_EXECUTABLE => {
-                if !ft.is_file() {
-                    return Some(true);
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt as _;
-                    let is_exec = (meta.mode() & 0o100) != 0;
-                    if is_exec != (entry.mode == Mode::FILE_EXECUTABLE) {
+                // O(1) fast-path: valid root `TREE` cache-tree matching HEAD.
+                let cache_tree_clean = index.tree().is_some_and(|root| {
+                    root.name.is_empty()
+                        && root
+                            .num_entries
+                            .is_some_and(|n| n as usize == entries.len())
+                        && root.id == head_tree
+                });
+                if !cache_tree_clean {
+                    let mut cursor = 0usize;
+                    let mut prefix = Vec::with_capacity(128);
+                    let mut bufs: Vec<Vec<u8>> = Vec::new();
+                    if compare_tree_to_index(
+                        &odb,
+                        head_tree,
+                        &index,
+                        index.tree(),
+                        &mut cursor,
+                        &mut prefix,
+                        &mut bufs,
+                    )? {
+                        return Some(true);
+                    }
+                    if cursor != entries.len() {
                         return Some(true);
                     }
                 }
-                if !stat_matches_non_racy(entry, &meta, idx_mtime_sec, idx_mtime_nsec) {
-                    need_hash.push(i);
-                }
             }
-            _ => return None,
         }
     }
 
+    // Phases 2 + 3: Index vs Worktree stat check AND flat tracked-directory
+    // scan (parallelized in balanced chunks across up to 4 threads).
+    let workdir_ref: &Path = &workdir;
+    let tracked_dirs = collect_tracked_dirs(&index);
+    let mut accum = WorkerAccum {
+        need_hash: Vec::new(),
+        submodules: Vec::new(),
+        untracked: Vec::new(),
+    };
+
+    let threads = if entries.len() >= 64 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(4))
+            .unwrap_or(1)
+    } else {
+        1
+    };
+
+    if threads <= 1 {
+        match check_tracked_entry_range(
+            workdir_ref,
+            &index,
+            0..entries.len(),
+            (idx_mtime_sec, idx_mtime_nsec),
+            &mut accum,
+            None,
+        ) {
+            CheckOutcome::Clean => {}
+            CheckOutcome::Dirty => return Some(true),
+            CheckOutcome::Fallback => return None,
+        }
+        match scan_tracked_dir_slice(
+            workdir_ref,
+            &index,
+            &tracked_dirs,
+            &mut accum.untracked,
+            None,
+        ) {
+            CheckOutcome::Clean => {}
+            CheckOutcome::Dirty => return Some(true),
+            CheckOutcome::Fallback => return None,
+        }
+    } else {
+        const STAT_CHUNK: usize = 32;
+        const DIR_CHUNK: usize = 16;
+        let num_stat_chunks = entries.len().div_ceil(STAT_CHUNK);
+        let num_dir_chunks = tracked_dirs.len().div_ceil(DIR_CHUNK);
+        let total_tasks = num_dir_chunks + num_stat_chunks;
+
+        let stop = AtomicBool::new(false);
+        let dirty = AtomicBool::new(false);
+        let fallback = AtomicBool::new(false);
+        let next_task = AtomicUsize::new(0);
+        let index_ref: &gix::index::State = &index;
+        let dirs_ref: &[(&[u8], std::ops::Range<usize>)] = &tracked_dirs;
+
+        let worker_results: Vec<WorkerAccum> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads - 1);
+            let run_worker = || {
+                let mut local = WorkerAccum {
+                    need_hash: Vec::new(),
+                    submodules: Vec::new(),
+                    untracked: Vec::new(),
+                };
+                loop {
+                    if stop.load(AtomicOrdering::Relaxed) {
+                        break;
+                    }
+                    let task = next_task.fetch_add(1, AtomicOrdering::Relaxed);
+                    if task >= total_tasks {
+                        break;
+                    }
+                    let outcome = if task < num_dir_chunks {
+                        let start = task * DIR_CHUNK;
+                        let end = (start + DIR_CHUNK).min(dirs_ref.len());
+                        scan_tracked_dir_slice(
+                            workdir_ref,
+                            index_ref,
+                            &dirs_ref[start..end],
+                            &mut local.untracked,
+                            Some(&stop),
+                        )
+                    } else {
+                        let stat_idx = task - num_dir_chunks;
+                        let start = stat_idx * STAT_CHUNK;
+                        let end = (start + STAT_CHUNK).min(entries.len());
+                        check_tracked_entry_range(
+                            workdir_ref,
+                            index_ref,
+                            start..end,
+                            (idx_mtime_sec, idx_mtime_nsec),
+                            &mut local,
+                            Some(&stop),
+                        )
+                    };
+                    match outcome {
+                        CheckOutcome::Clean => {}
+                        CheckOutcome::Dirty => {
+                            dirty.store(true, AtomicOrdering::Relaxed);
+                            stop.store(true, AtomicOrdering::Relaxed);
+                            break;
+                        }
+                        CheckOutcome::Fallback => {
+                            fallback.store(true, AtomicOrdering::Relaxed);
+                            stop.store(true, AtomicOrdering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                local
+            };
+
+            for _ in 1..threads {
+                handles.push(s.spawn(run_worker));
+            }
+            let main_res = run_worker();
+            let mut all = Vec::with_capacity(threads);
+            all.push(main_res);
+            for h in handles {
+                all.push(h.join().expect("is_dirty worker"));
+            }
+            all
+        });
+
+        if fallback.load(AtomicOrdering::Relaxed) {
+            return None;
+        }
+        if dirty.load(AtomicOrdering::Relaxed) {
+            return Some(true);
+        }
+        for local in worker_results {
+            accum.need_hash.extend(local.need_hash);
+            accum.submodules.extend(local.submodules);
+            accum.untracked.extend(local.untracked);
+        }
+    }
+
+    let mut need_hash = accum.need_hash;
+    let submodules = accum.submodules;
+    let untracked = accum.untracked;
+
+    // Check untracked candidates BEFORE expensive file hashing so an obvious
+    // untracked file exits immediately without hashing racy/copied files!
+    if check_untracked_candidates(&repo, &workdir, &index, untracked)? {
+        return Some(true);
+    }
+
     // Hash racy or stat-mismatched regular files against their index OIDs
-    // (parallelized across up to 4 threads when there are many racy entries,
-    // such as on a fresh/partial clone). Never touches ODB or promisor.
+    // (LPT largest-first scheduling across up to 4 threads with hardware SHA-1).
+    // Never touches ODB or promisor.
     if !need_hash.is_empty() {
-        let threads = if need_hash.len() >= 16 {
-            std::thread::available_parallelism()
-                .map(|n| n.get().min(4))
-                .unwrap_or(1)
-        } else {
-            1
-        };
-        if threads <= 1 {
-            for &i in &need_hash {
+        let total_bytes: u64 = need_hash.iter().map(|&(_, sz)| sz).sum();
+        let hash_threads =
+            if need_hash.len() > 1 && (need_hash.len() >= 8 || total_bytes >= 128 * 1024) {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().min(4).min(need_hash.len()))
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+        if hash_threads <= 1 {
+            let mut read_buf = vec![0u8; 64 * 1024];
+            let mut path_buf = WorkdirPathBuf::new(workdir_ref);
+            for &(i, expected_len) in &need_hash {
                 let entry = &entries[i];
-                let full = workdir.join(gix::path::from_bstr(entry.path(&index)));
-                let oid = sha1_blob_file(&full).ok()?;
+                let full = path_buf.set_rel(entry.path(&index).as_ref());
+                let oid = sha1_blob_file_with_buf(full, expected_len, &mut read_buf).ok()?;
                 if oid != entry.id {
                     return Some(true);
                 }
             }
         } else {
-            use std::sync::atomic::AtomicUsize;
+            if need_hash.len() >= 4 {
+                need_hash.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+            }
             let dirty = AtomicBool::new(false);
             let io_err = AtomicBool::new(false);
             let next = AtomicUsize::new(0);
             let index_state: &gix::index::State = &index;
-            let need_ref: &[usize] = &need_hash;
+            let need_ref: &[(usize, u64)] = &need_hash;
             std::thread::scope(|s| {
-                for _ in 0..threads {
-                    let dirty_ref = &dirty;
-                    let io_err_ref = &io_err;
-                    let next_ref = &next;
-                    let workdir_ref = &workdir;
-                    s.spawn(move || {
-                        loop {
-                            if dirty_ref.load(AtomicOrdering::Relaxed)
-                                || io_err_ref.load(AtomicOrdering::Relaxed)
-                            {
+                let run_hasher = || {
+                    let mut read_buf = vec![0u8; 64 * 1024];
+                    let mut path_buf = WorkdirPathBuf::new(workdir_ref);
+                    loop {
+                        if dirty.load(AtomicOrdering::Relaxed)
+                            || io_err.load(AtomicOrdering::Relaxed)
+                        {
+                            return;
+                        }
+                        let pos = next.fetch_add(1, AtomicOrdering::Relaxed);
+                        let Some(&(i, expected_len)) = need_ref.get(pos) else {
+                            return;
+                        };
+                        let entry = &index_state.entries()[i];
+                        let full = path_buf.set_rel(entry.path(index_state).as_ref());
+                        match sha1_blob_file_with_buf(full, expected_len, &mut read_buf) {
+                            Ok(oid) if oid != entry.id => {
+                                dirty.store(true, AtomicOrdering::Relaxed);
                                 return;
                             }
-                            let pos = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
-                            let Some(&i) = need_ref.get(pos) else {
+                            Ok(_) => {}
+                            Err(_) => {
+                                io_err.store(true, AtomicOrdering::Relaxed);
                                 return;
-                            };
-                            let entry = &index_state.entries()[i];
-                            let full =
-                                workdir_ref.join(gix::path::from_bstr(entry.path(index_state)));
-                            match sha1_blob_file(&full) {
-                                Ok(oid) if oid != entry.id => {
-                                    dirty_ref.store(true, AtomicOrdering::Relaxed);
-                                    return;
-                                }
-                                Ok(_) => {}
-                                Err(_) => {
-                                    io_err_ref.store(true, AtomicOrdering::Relaxed);
-                                    return;
-                                }
                             }
                         }
-                    });
+                    }
+                };
+                for _ in 1..hash_threads {
+                    s.spawn(run_hasher);
                 }
+                run_hasher();
             });
-            if dirty.load(AtomicOrdering::Relaxed) {
-                return Some(true);
-            }
             if io_err.load(AtomicOrdering::Relaxed) {
                 return None;
+            }
+            if dirty.load(AtomicOrdering::Relaxed) {
+                return Some(true);
             }
         }
     }
@@ -3233,79 +4210,6 @@ fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
                 }
             }
             Err(_) => return None,
-        }
-    }
-
-    // Phase 3: Untracked non-ignored files (`--untracked-files=normal`).
-    let mut excludes = repo
-        .excludes(
-            &index,
-            None,
-            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
-        )
-        .ok()?;
-    let mut stack: Vec<(std::path::PathBuf, Vec<u8>)> = vec![(workdir, Vec::new())];
-    while let Some((dir_path, rel_prefix)) = stack.pop() {
-        let rd = std::fs::read_dir(&dir_path).ok()?;
-        for item in rd {
-            let item = item.ok()?;
-            let name_os = item.file_name();
-            #[cfg(unix)]
-            let name_bytes = {
-                use std::os::unix::ffi::OsStrExt as _;
-                name_os.as_bytes()
-            };
-            #[cfg(not(unix))]
-            let name_bytes = name_os.to_str()?.as_bytes();
-
-            if name_bytes == b".git" {
-                continue;
-            }
-            let mut rel = Vec::with_capacity(
-                rel_prefix.len() + usize::from(!rel_prefix.is_empty()) + name_bytes.len(),
-            );
-            if !rel_prefix.is_empty() {
-                rel.extend_from_slice(&rel_prefix);
-                rel.push(b'/');
-            }
-            rel.extend_from_slice(name_bytes);
-
-            let ft = item.file_type().ok()?;
-            if ft.is_dir() {
-                if submodule_paths.contains(rel.as_slice()) {
-                    continue;
-                }
-                if tracked_dirs.contains(rel.as_slice()) {
-                    stack.push((item.path(), rel));
-                    continue;
-                }
-                let excluded = excludes
-                    .at_path(gix::path::from_bstr(rel.as_bstr()), Some(Mode::DIR))
-                    .ok()?
-                    .is_excluded();
-                if excluded {
-                    continue;
-                }
-                // Untracked nested git repository is reported as dirty (`?? dir/`).
-                if std::fs::symlink_metadata(item.path().join(".git")).is_ok() {
-                    return Some(true);
-                }
-                stack.push((item.path(), rel));
-            } else {
-                if name_bytes == b".gitattributes" && has_non_comment_lines(&item.path())? {
-                    return None;
-                }
-                if tracked_files.contains(rel.as_slice()) {
-                    continue;
-                }
-                let excluded = excludes
-                    .at_path(gix::path::from_bstr(rel.as_bstr()), Some(Mode::FILE))
-                    .ok()?
-                    .is_excluded();
-                if !excluded {
-                    return Some(true);
-                }
-            }
         }
     }
 
@@ -5700,5 +6604,247 @@ mod tests {
             repo_id_fast_cache_hit(&git_dir, &git_dir, &mem),
             Some(root_oid)
         );
+    }
+
+    #[test]
+    fn fast_sha1_matches_gix_across_vectors_lengths_and_chunks() {
+        let gix_sha1 = |data: &[u8]| {
+            let mut h = gix::hash::hasher(gix::hash::Kind::Sha1);
+            h.update(data);
+            h.try_finalize().unwrap()
+        };
+
+        // NIST FIPS 180-4 test vectors + empty git blob.
+        let vectors: &[(&[u8], &str)] = &[
+            (b"", "da39a3ee5e6b4b0d3255bfef95601890afd80709"),
+            (b"abc", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+            ),
+            (b"blob 0\0", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
+        ];
+        assert_eq!(
+            sha1_blob_bytes(b"").unwrap(),
+            EMPTY_BLOB_ID,
+            "EMPTY_BLOB_ID constant must match git empty blob"
+        );
+        for &(input, expected_hex) in vectors {
+            let got = sha1_bytes(input).unwrap();
+            assert_eq!(got.to_hex().to_string(), expected_hex);
+            assert_eq!(got, gix_sha1(input));
+        }
+
+        // Every length 0..=260 covers all padding boundaries (55, 56, 63, 64, 65, 119, 120, 128).
+        let mut pattern = vec![0u8; 260];
+        for (i, b) in pattern.iter_mut().enumerate() {
+            *b = ((i * 131 + 17) & 0xff) as u8;
+        }
+        for len in 0..=260 {
+            let slice = &pattern[..len];
+            assert_eq!(sha1_bytes(slice).unwrap(), gix_sha1(slice), "len={len}");
+            assert_eq!(
+                sha1_blob_bytes(slice).unwrap(),
+                {
+                    let mut h = gix::hash::hasher(gix::hash::Kind::Sha1);
+                    h.update(format!("blob {len}\0").as_bytes());
+                    h.update(slice);
+                    h.try_finalize().unwrap()
+                },
+                "blob len={len}"
+            );
+        }
+
+        // Chunked streaming across odd chunk sizes on a 200 KiB payload.
+        let mut big = vec![0u8; 200 * 1024 + 13];
+        for (i, b) in big.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) ^ (i >> 8)) & 0xff) as u8;
+        }
+        let want_big = gix_sha1(&big);
+        assert_eq!(sha1_bytes(&big).unwrap(), want_big);
+        for chunk_size in [1usize, 7, 63, 64, 65, 4093, 65536] {
+            let mut h = FastSha1::new();
+            for chunk in big.chunks(chunk_size) {
+                h.update(chunk);
+            }
+            assert_eq!(h.finalize().unwrap(), want_big, "chunk_size={chunk_size}");
+        }
+    }
+
+    #[test]
+    fn is_dirty_edge_cases_staged_touch_empty_racy_and_parallel_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("large");
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        let u = Utf8PathBuf::from_path_buf(dir.clone()).unwrap();
+
+        // Build > 80 tracked files across nested dirs (including hyphen/underscore
+        // sibling names around directory prefixes, empty files, and executables)
+        // so parallel Phase 2 + Phase 3 + parallel SHA-1 paths are all exercised.
+        std::fs::write(dir.join(".gitignore"), "*.tmp\nignored_sub/\n").unwrap();
+        std::fs::write(dir.join("pkg-extra.txt"), "hyphen before slash\n").unwrap();
+        std::fs::write(dir.join("pkg_after.txt"), "underscore after slash\n").unwrap();
+        std::fs::write(dir.join("empty.txt"), "").unwrap();
+        for g in 0..8 {
+            let sub = dir.join(format!("pkg/g{g}/nested"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..10 {
+                let name = format!("file_{f:02}.txt");
+                let body = if f == 0 {
+                    String::new() // 0-byte tracked file in each dir
+                } else {
+                    format!("group={g} file={f} {}\n", "x".repeat(f * 500))
+                };
+                std::fs::write(sub.join(name), body).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script = dir.join("pkg/run.sh");
+            std::fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("pkg-extra.txt", dir.join("pkg/link.txt")).unwrap();
+        }
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "seed large tree"]);
+
+        // Wait >15ms and refresh index so entries become non-racy.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        run_git(&dir, &["status", "--porcelain"]);
+        assert_is_dirty_parity(&dir, "large tree clean");
+
+        // 1. Touching tracked files (changing mtime/ctime without changing content)
+        // must NOT false-positive as dirty!
+        #[cfg(unix)]
+        {
+            for path in [
+                dir.join("pkg-extra.txt"),
+                dir.join("empty.txt"),
+                dir.join("pkg/g3/nested/file_05.txt"),
+            ] {
+                let st = Command::new("touch").arg(&path).status().unwrap();
+                assert!(st.success());
+            }
+            assert_is_dirty_parity(&dir, "touched clean files");
+        }
+
+        // 2. Empty file edited to non-empty -> dirty; restored to empty -> clean.
+        std::fs::write(dir.join("empty.txt"), "now-non-empty").unwrap();
+        assert_is_dirty_parity(&dir, "empty file made non-empty");
+        std::fs::write(dir.join("empty.txt"), "").unwrap();
+        assert_is_dirty_parity(&dir, "empty file restored");
+
+        // 3. Non-empty file truncated to 0 bytes -> dirty; restored -> clean.
+        std::fs::write(dir.join("pkg-extra.txt"), "").unwrap();
+        assert_is_dirty_parity(&dir, "non-empty file truncated to 0");
+        std::fs::write(dir.join("pkg-extra.txt"), "hyphen before slash\n").unwrap();
+        assert_is_dirty_parity(&dir, "truncated file restored");
+
+        // 4. Staged modification, staged deletion, staged rename (`git mv`),
+        // and invalidated root cache-tree with clean index (`git reset HEAD`).
+        std::fs::write(dir.join("pkg/g1/nested/file_02.txt"), "staged-mod\n").unwrap();
+        run_git(&dir, &["add", "pkg/g1/nested/file_02.txt"]);
+        assert_is_dirty_parity(&dir, "staged modification");
+        run_git(
+            &dir,
+            &["checkout", "-q", "HEAD", "--", "pkg/g1/nested/file_02.txt"],
+        );
+        // Root cache-tree is now invalidated while sibling subtrees remain cached.
+        assert_is_dirty_parity(&dir, "clean with invalidated root cache-tree");
+
+        run_git(&dir, &["mv", "pkg-extra.txt", "pkg-renamed.txt"]);
+        assert_is_dirty_parity(&dir, "staged rename");
+        run_git(&dir, &["mv", "pkg-renamed.txt", "pkg-extra.txt"]);
+        assert_is_dirty_parity(&dir, "after reverting rename");
+
+        run_git(&dir, &["rm", "-q", "pkg_after.txt"]);
+        assert_is_dirty_parity(&dir, "staged deletion");
+        run_git(&dir, &["checkout", "-q", "HEAD", "--", "pkg_after.txt"]);
+        assert_is_dirty_parity(&dir, "after restoring staged deletion");
+
+        // 5. Staged executable-bit change (`git update-index --chmod=+x`).
+        run_git(&dir, &["update-index", "--chmod=+x", "pkg-extra.txt"]);
+        assert_is_dirty_parity(&dir, "staged chmod +x");
+        run_git(&dir, &["update-index", "--chmod=-x", "pkg-extra.txt"]);
+        assert_is_dirty_parity(&dir, "after reverting staged chmod");
+
+        // 6. Ignored dir + untracked file inside nested tracked dir.
+        std::fs::create_dir_all(dir.join("ignored_sub/deep")).unwrap();
+        std::fs::write(dir.join("ignored_sub/deep/a.txt"), "ignored\n").unwrap();
+        std::fs::write(dir.join("pkg/g4/nested/scratch.tmp"), "ignored\n").unwrap();
+        assert_is_dirty_parity(&dir, "ignored files in large tree");
+        std::fs::write(dir.join("pkg/g4/nested/untracked.txt"), "u\n").unwrap();
+        assert_is_dirty_parity(&dir, "untracked file deep in large tree");
+        std::fs::remove_file(dir.join("pkg/g4/nested/untracked.txt")).unwrap();
+        assert_is_dirty_parity(&dir, "removed deep untracked file");
+
+        // 7. Tracked directory replaced with deleted subdir -> dirty.
+        std::fs::remove_dir_all(dir.join("pkg/g7")).unwrap();
+        assert_is_dirty_parity(&dir, "deleted tracked directory");
+        run_git(&dir, &["checkout", "-q", "HEAD", "--", "pkg/g7"]);
+        assert_is_dirty_parity(&dir, "restored tracked directory");
+
+        // 8. `core.filemode = false` falls back to `None`.
+        run_git(&dir, &["config", "core.filemode", "false"]);
+        assert_eq!(is_dirty(&u), None, "core.filemode=false must fall back");
+        run_git(&dir, &["config", "--unset", "core.filemode"]);
+        assert_is_dirty_parity(&dir, "after unsetting core.filemode");
+
+        // 9. Fresh clone (racy-git entries) clean & dirty.
+        let clone_dir = tmp.path().join("fresh_clone");
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                dir.to_str().unwrap(),
+                clone_dir.to_str().unwrap(),
+            ],
+        );
+        assert_is_dirty_parity(&clone_dir, "fresh clone clean");
+        // Same-second, same-size racy edit on fresh clone must be detected!
+        std::fs::write(clone_dir.join("pkg-extra.txt"), "HYPHEN before slash\n").unwrap();
+        assert_is_dirty_parity(&clone_dir, "fresh clone racy same-size edit");
+        std::fs::write(clone_dir.join("pkg-extra.txt"), "hyphen before slash\n").unwrap();
+        assert_is_dirty_parity(&clone_dir, "fresh clone reverted edit");
+
+        // 10. `cp -a` copy (every inode & ctime differs from `.git/index`,
+        // forcing parallel SHA-1 hash of every tracked regular file).
+        #[cfg(unix)]
+        {
+            let copy_dir = tmp.path().join("cp_a_copy");
+            let st = Command::new("cp")
+                .args([
+                    "-a",
+                    clone_dir.to_str().unwrap(),
+                    copy_dir.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(st.success());
+            assert_is_dirty_parity(&copy_dir, "cp -a copy clean");
+            std::fs::write(copy_dir.join("pkg/g5/nested/file_09.txt"), "dirty\n").unwrap();
+            assert_is_dirty_parity(&copy_dir, "cp -a copy dirty");
+            run_git(
+                &copy_dir,
+                &["checkout", "-q", "--", "pkg/g5/nested/file_09.txt"],
+            );
+            assert_is_dirty_parity(&copy_dir, "cp -a copy restored");
+
+            // 11. Corrupted `.git/index` trailing SHA-1 checksum falls back to `None`.
+            let idx_path = copy_dir.join(".git/index");
+            let mut idx_bytes = std::fs::read(&idx_path).unwrap();
+            let last = idx_bytes.len() - 1;
+            idx_bytes[last] ^= 0xff;
+            std::fs::write(&idx_path, &idx_bytes).unwrap();
+            let copy_u = Utf8PathBuf::from_path_buf(copy_dir).unwrap();
+            assert_eq!(
+                is_dirty(&copy_u),
+                None,
+                "corrupted index checksum must fall back to git"
+            );
+        }
     }
 }
