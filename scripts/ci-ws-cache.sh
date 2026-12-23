@@ -37,6 +37,7 @@ prepare_cache() {
       target/debug/deps/libvci_store* \
       target/debug/deps/libvci_git* \
       target/debug/deps/vci_git-* \
+      target/debug/deps/conformance-* \
       target/debug/deps/store-* \
       target/debug/deps/store_* \
       target/debug/deps/repo-* \
@@ -53,6 +54,8 @@ prepare_cache() {
       target/debug/deps/vci-* \
       target/debug/deps/vci_* \
       target/debug/deps/libvci_* \
+      target/debug/deps/conformance-* \
+      target/debug/deps/format3-* \
       target/debug/deps/store_backends-* \
       target/debug/deps/store_credential-* \
       target/debug/deps/store_select-* \
@@ -303,6 +306,7 @@ if vci_git:
         + glob.glob("target/debug/deps/libvci_store*.d")
         + glob.glob("target/debug/deps/libvci_git*.d")
         + glob.glob("target/debug/deps/vci_git-*.d")
+        + glob.glob("target/debug/deps/conformance-*.d")
         + glob.glob("target/debug/deps/store-*.d")
         + glob.glob("target/debug/deps/store_*.d")
         + glob.glob("target/debug/deps/repo-*.d")
@@ -318,6 +322,8 @@ else:
         glob.glob("target/debug/vci.d")
         + glob.glob("target/debug/deps/vci-*.d")
         + glob.glob("target/debug/deps/vci_*.d")
+        + glob.glob("target/debug/deps/conformance-*.d")
+        + glob.glob("target/debug/deps/format3-*.d")
         + glob.glob("target/debug/deps/store_*.d")
         + glob.glob("target/debug/deps/libsql-*.d")
     )
@@ -357,6 +363,7 @@ if vci_git:
         "target/debug/deps/libvci_store*",
         "target/debug/deps/libvci_git*",
         "target/debug/deps/vci_git-*",
+        "target/debug/deps/conformance-*",
         "target/debug/deps/store-*",
         "target/debug/deps/store_*",
         "target/debug/deps/repo-*",
@@ -377,6 +384,8 @@ else:
         "target/debug/deps/vci-*",
         "target/debug/deps/vci_*",
         "target/debug/deps/libvci_*",
+        "target/debug/deps/conformance-*",
+        "target/debug/deps/format3-*",
         "target/debug/deps/store_backends-*",
         "target/debug/deps/store_credential-*",
         "target/debug/deps/store_select-*",
