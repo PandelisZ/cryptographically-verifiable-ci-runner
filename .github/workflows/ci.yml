@@ -1307,13 +1307,14 @@ jobs:
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
           fail=0
-          # The timeout test sleeps 5 s on a silent port before invoking
-          # `vci run`; run one short Go-backed test beside that sleep so the
-          # vci-overlaid Go stdlib (internal/testlog + os/time hooks) is
-          # compiled once into GOCACHE instead of 7x concurrently.
+          # Run one short Go-backed test alone first so the vci-overlaid Go
+          # stdlib (internal/testlog + os/time hooks) is compiled once into
+          # GOCACHE instead of colliding with the timeout test or 6 parallel
+          # test threads; the 10-11 s timeout test then stays hidden behind
+          # the remaining 21 tests.
+          "$bin" --exact nothing_configured_is_git_meta_and_pushes || fail=1
           "$bin" --exact a_postgres_server_that_never_answers_fails_open_in_time &
           p_timeout=$!
-          "$bin" --exact nothing_configured_is_git_meta_and_pushes || fail=1
           "$bin" --skip libsql \
             --skip a_postgres_server_that_never_answers_fails_open_in_time \
             --skip nothing_configured_is_git_meta_and_pushes \
