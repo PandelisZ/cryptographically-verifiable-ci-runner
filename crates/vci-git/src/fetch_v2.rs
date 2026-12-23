@@ -18,22 +18,26 @@
 //! SHA-256 repository, or protocol error returns `None` so `meta.rs` falls
 //! back cleanly to `git fetch`.
 
-use std::collections::BTreeSet;
-use std::io::{BufReader, Read, Write};
+use std::collections::{BTreeSet, HashMap};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use base64::Engine as _;
 use bytes::Bytes;
 use camino::Utf8Path;
+use gix::bstr::ByteSlice as _;
 
 use crate::GitError;
 use crate::gix_read;
 
 const AGENT: &str = "git/2.43.0";
 const TOMBSTONE_CHUNK: usize = 4096;
+const BLOB_FETCH_CHUNK: usize = 4000;
+const LOCAL_PIPELINE_REQ_MAX: usize = 32 * 1024;
+const MAX_IN_MEMORY_PACK_OBJ_BYTES: u64 = 64 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
 const SCRUBBED_GIT_ENV: &[&str] = &[
@@ -59,7 +63,7 @@ pub(crate) enum ColdFetchOutcome {
     Fetched { tip: String },
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Capabilities {
     version_2: bool,
     ls_refs: bool,
@@ -168,6 +172,66 @@ pub(crate) fn try_cold_fetch(
     None
 }
 
+/// Try to download a batch of blob OIDs in a single protocol v2 session
+/// (one `git upload-pack` for local / `file://` remotes, or one persistent
+/// HTTP/2 connection for `https://`), bypassing `git fetch` wrapper overhead
+/// and overlapping `GET info/refs` with the blob `POST` on HTTPS.
+///
+/// Returns `None` when the transport, configuration, or remote server is not
+/// eligible (or fails), signalling the caller to fall back cleanly to `git fetch`.
+pub(crate) fn try_fetch_blobs(
+    root: &Utf8Path,
+    remote_name: &str,
+    remote_url: &str,
+    oids: &[&str],
+    ensure_promisor: &mut dyn FnMut() -> Result<(), GitError>,
+    index_pack: PackIndexer<'_>,
+) -> Option<()> {
+    if oids.is_empty() {
+        return Some(());
+    }
+    if std::env::var("VCI_COALESCE_FETCH").ok().as_deref() == Some("0") {
+        return None;
+    }
+    if gix_read::has_scrubbed_git_env() {
+        return None;
+    }
+    gix_read::sha1_object_format(root)?;
+
+    let up_key = format!("remote.{remote_name}.uploadpack");
+    if gix_read::config_get(root, &up_key)?.is_some() {
+        return None;
+    }
+
+    // Filter out blobs already present in the local ODB (without lazy fetching)
+    // and deduplicate so callers never re-download blobs or emit duplicate wants.
+    let present = gix_read::present_objects(root, oids.iter().copied())?;
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let missing: Vec<&str> = oids
+        .iter()
+        .copied()
+        .filter(|o| !present.contains(*o) && seen.insert(*o))
+        .collect();
+    if missing.is_empty() {
+        return Some(());
+    }
+
+    if let Some(local_path) = resolve_local_remote(root, remote_url) {
+        return local_fetch_blobs(&local_path, &missing, ensure_promisor, index_pack);
+    }
+
+    if remote_url.starts_with("https://") {
+        if has_proxy_env() || gix_read::has_custom_http_config(root)? {
+            return None;
+        }
+        let effective_url = gix_read::rewrite_url_instead_of(root, remote_url)?;
+        let target = HttpsTarget::parse(&effective_url)?;
+        return https_fetch_blobs(&target, &missing, ensure_promisor, index_pack);
+    }
+
+    None
+}
+
 fn has_proxy_env() -> bool {
     [
         "HTTPS_PROXY",
@@ -251,10 +315,21 @@ fn pkt(payload: &[u8]) -> Vec<u8> {
 }
 
 fn ls_refs_request(caps: &Capabilities, remote_ref: &str) -> Vec<u8> {
+    ls_refs_request_raw(caps.object_format_sha1, remote_ref)
+}
+
+fn ls_refs_request_speculative(remote_ref: &str) -> Vec<u8> {
+    // SHA-1 is the protocol v2 default when `object-format` is omitted; omitting
+    // it avoids `ERR unknown capability` on servers that do not advertise
+    // `object-format=sha1`, while still matching SHA-1 repositories.
+    ls_refs_request_raw(false, remote_ref)
+}
+
+fn ls_refs_request_raw(send_object_format_sha1: bool, remote_ref: &str) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend(pkt(b"command=ls-refs\n"));
     out.extend(pkt(format!("agent={AGENT}\n").as_bytes()));
-    if caps.object_format_sha1 {
+    if send_object_format_sha1 {
         out.extend(pkt(b"object-format=sha1\n"));
     }
     out.extend_from_slice(b"0001");
@@ -269,10 +344,23 @@ fn fetch_request(
     deepen: Option<u32>,
     filter: Option<&str>,
 ) -> Vec<u8> {
+    fetch_request_raw(caps.object_format_sha1, wants, deepen, filter)
+}
+
+fn fetch_request_speculative(wants: &[&str], deepen: Option<u32>, filter: Option<&str>) -> Vec<u8> {
+    fetch_request_raw(false, wants, deepen, filter)
+}
+
+fn fetch_request_raw(
+    send_object_format_sha1: bool,
+    wants: &[&str],
+    deepen: Option<u32>,
+    filter: Option<&str>,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend(pkt(b"command=fetch\n"));
     out.extend(pkt(format!("agent={AGENT}\n").as_bytes()));
-    if caps.object_format_sha1 {
+    if send_object_format_sha1 {
         out.extend(pkt(b"object-format=sha1\n"));
     }
     out.extend_from_slice(b"0001");
@@ -335,6 +423,240 @@ fn missing_tombstone_oids(root: &Utf8Path, tip: &str) -> Option<Vec<String>> {
     let present = gix_read::present_objects(root, tombstones.iter().map(String::as_str))?;
     let missing: Vec<String> = tombstones.difference(&present).cloned().collect();
     Some(missing)
+}
+
+fn missing_tombstone_oids_from_pack(
+    root: &Utf8Path,
+    tip_pack: &[u8],
+    tip: &str,
+) -> Option<Vec<String>> {
+    let tombstones = extract_tombstones_from_pack(tip_pack, tip)?;
+    if tombstones.is_empty() {
+        return Some(Vec::new());
+    }
+    let present = gix_read::present_objects(root, tombstones.iter().map(String::as_str))?;
+    let missing: Vec<String> = tombstones.difference(&present).cloned().collect();
+    Some(missing)
+}
+
+/// Decode a self-contained packfile (such as the `deepen 1 + blob:none` tip
+/// pack) in memory and return every blob OID under any `__tombstones` subtree
+/// of `tip`'s root tree, without touching `.git/objects/pack` or repo config.
+///
+/// Returns `None` on any unexpected pack format or external delta base so the
+/// caller falls back cleanly to inspecting the indexed ODB.
+fn extract_tombstones_from_pack(pack: &[u8], tip: &str) -> Option<BTreeSet<String>> {
+    if pack.len() < 32 || &pack[..4] != b"PACK" {
+        return None;
+    }
+    let version = u32::from_be_bytes([pack[4], pack[5], pack[6], pack[7]]);
+    if version != 2 {
+        return None;
+    }
+    let count = u32::from_be_bytes([pack[8], pack[9], pack[10], pack[11]]) as usize;
+    let body_end = pack.len().checked_sub(20)?;
+
+    let tip_id = gix::ObjectId::from_hex(tip.as_bytes()).ok()?;
+    let mut by_offset: HashMap<u64, (gix::objs::Kind, Vec<u8>)> = HashMap::with_capacity(count);
+    let mut by_oid: HashMap<gix::ObjectId, (gix::objs::Kind, Vec<u8>)> =
+        HashMap::with_capacity(count);
+    let mut decompressor = gix::zlib::Decompress::new();
+    let mut offset: usize = 12;
+
+    for _ in 0..count {
+        if offset >= body_end {
+            return None;
+        }
+        let pack_offset = offset as u64;
+        let mut cursor = Cursor::new(&pack[offset..body_end]);
+        let entry = gix::odb::pack::data::Entry::from_read(&mut cursor, pack_offset, 20).ok()?;
+        let data_start = offset.checked_add(entry.header_size())?;
+        if data_start > body_end {
+            return None;
+        }
+        let expected = usize::try_from(entry.decompressed_size).ok()?;
+        if entry.decompressed_size > MAX_IN_MEMORY_PACK_OBJ_BYTES {
+            return None;
+        }
+        let (raw, consumed) =
+            decompress_pack_entry(&mut decompressor, &pack[data_start..body_end], expected)?;
+        offset = data_start.checked_add(consumed)?;
+
+        use gix::odb::pack::data::entry::Header;
+        let (kind, data) = match entry.header {
+            Header::Commit => (gix::objs::Kind::Commit, raw),
+            Header::Tree => (gix::objs::Kind::Tree, raw),
+            Header::Blob => (gix::objs::Kind::Blob, raw),
+            Header::Tag => (gix::objs::Kind::Tag, raw),
+            Header::OfsDelta { base_distance } => {
+                let base_offset = pack_offset.checked_sub(base_distance)?;
+                let (base_kind, base_data) = by_offset.get(&base_offset)?;
+                let applied = apply_pack_delta(base_data, &raw)?;
+                (*base_kind, applied)
+            }
+            Header::RefDelta { base_id } => {
+                let (base_kind, base_data) = by_oid.get(&base_id)?;
+                let applied = apply_pack_delta(base_data, &raw)?;
+                (*base_kind, applied)
+            }
+        };
+
+        let oid = gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, &data).ok()?;
+        by_offset.insert(pack_offset, (kind, data.clone()));
+        by_oid.insert(oid, (kind, data));
+    }
+
+    let (commit_kind, commit_data) = by_oid.get(&tip_id)?;
+    if *commit_kind != gix::objs::Kind::Commit {
+        return None;
+    }
+    let commit = gix::objs::CommitRef::from_bytes(commit_data, gix::hash::Kind::Sha1).ok()?;
+    let root_tree = commit.tree();
+
+    let mut out = BTreeSet::new();
+    walk_in_memory_tombstones(&by_oid, root_tree, false, &mut out)?;
+    Some(out)
+}
+
+fn decompress_pack_entry(
+    decompressor: &mut gix::zlib::Decompress,
+    input: &[u8],
+    expected: usize,
+) -> Option<(Vec<u8>, usize)> {
+    let mut out = vec![0u8; expected];
+    let mut scratch = [0u8; 1];
+    decompressor.reset();
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    loop {
+        let before_in = decompressor.total_in();
+        let before_out = decompressor.total_out();
+        let dst: &mut [u8] = if out_pos < expected {
+            &mut out[out_pos..]
+        } else {
+            &mut scratch
+        };
+        let status = decompressor
+            .decompress(input.get(in_pos..)?, dst, gix::zlib::FlushDecompress::None)
+            .ok()?;
+        let din = usize::try_from(decompressor.total_in() - before_in).ok()?;
+        let dout = usize::try_from(decompressor.total_out() - before_out).ok()?;
+        if out_pos == expected && dout > 0 {
+            return None;
+        }
+        in_pos = in_pos.checked_add(din)?;
+        out_pos = out_pos.checked_add(dout)?;
+        match status {
+            gix::zlib::Status::StreamEnd => break,
+            gix::zlib::Status::Ok if (din > 0 || dout > 0) && in_pos <= input.len() => continue,
+            _ => return None,
+        }
+    }
+    if out_pos != expected {
+        return None;
+    }
+    Some((out, in_pos))
+}
+
+fn decode_delta_varint(data: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut size: u64 = 0;
+    let mut shift: u32 = 0;
+    loop {
+        let b = *data.get(*pos)?;
+        *pos += 1;
+        if shift >= 63 {
+            return None;
+        }
+        size |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return usize::try_from(size).ok();
+        }
+        shift += 7;
+    }
+}
+
+fn apply_pack_delta(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0;
+    let base_len = decode_delta_varint(delta, &mut pos)?;
+    if base_len != base.len() {
+        return None;
+    }
+    let target_len = decode_delta_varint(delta, &mut pos)?;
+    if (target_len as u64) > MAX_IN_MEMORY_PACK_OBJ_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(target_len);
+    while pos < delta.len() {
+        let cmd = delta[pos];
+        pos += 1;
+        if cmd & 0x80 != 0 {
+            let mut ofs: usize = 0;
+            let mut size: usize = 0;
+            if cmd & 0x01 != 0 {
+                ofs |= usize::from(*delta.get(pos)?);
+                pos += 1;
+            }
+            if cmd & 0x02 != 0 {
+                ofs |= usize::from(*delta.get(pos)?) << 8;
+                pos += 1;
+            }
+            if cmd & 0x04 != 0 {
+                ofs |= usize::from(*delta.get(pos)?) << 16;
+                pos += 1;
+            }
+            if cmd & 0x08 != 0 {
+                ofs |= usize::from(*delta.get(pos)?) << 24;
+                pos += 1;
+            }
+            if cmd & 0x10 != 0 {
+                size |= usize::from(*delta.get(pos)?);
+                pos += 1;
+            }
+            if cmd & 0x20 != 0 {
+                size |= usize::from(*delta.get(pos)?) << 8;
+                pos += 1;
+            }
+            if cmd & 0x40 != 0 {
+                size |= usize::from(*delta.get(pos)?) << 16;
+                pos += 1;
+            }
+            if size == 0 {
+                size = 0x10000;
+            }
+            let end = ofs.checked_add(size)?;
+            out.extend_from_slice(base.get(ofs..end)?);
+        } else if cmd != 0 {
+            let n = usize::from(cmd);
+            let end = pos.checked_add(n)?;
+            out.extend_from_slice(delta.get(pos..end)?);
+            pos = end;
+        } else {
+            return None;
+        }
+    }
+    (out.len() == target_len).then_some(out)
+}
+
+fn walk_in_memory_tombstones(
+    objects: &HashMap<gix::ObjectId, (gix::objs::Kind, Vec<u8>)>,
+    tree_id: gix::ObjectId,
+    under_tombstones: bool,
+    out: &mut BTreeSet<String>,
+) -> Option<()> {
+    let (kind, data) = objects.get(&tree_id)?;
+    if *kind != gix::objs::Kind::Tree {
+        return None;
+    }
+    let tree = gix::objs::TreeRef::from_bytes(data, gix::hash::Kind::Sha1).ok()?;
+    for entry in tree.entries {
+        if entry.mode.is_tree() {
+            let next_tomb = under_tombstones || entry.filename.as_bytes() == b"__tombstones";
+            walk_in_memory_tombstones(objects, entry.oid.to_owned(), next_tomb, out)?;
+        } else if under_tombstones && !entry.mode.is_commit() {
+            out.insert(entry.oid.to_hex().to_string());
+        }
+    }
+    Some(())
 }
 
 // ---- Local / file:// transport (single `git upload-pack` session) --------
@@ -455,28 +777,45 @@ fn local_cold_fetch(
         };
 
         if caps.filter && caps.shallow {
-            // 2. Fetch tip commit + tip^{tree} + subtrees (no old trees, no blobs, no .git/shallow).
-            stdin
-                .write_all(&fetch_request(
-                    &caps,
-                    &[tip.as_str()],
-                    Some(1),
-                    Some("blob:none"),
-                ))
-                .ok()?;
+            // 2 & 3. Pipeline tip+tree (`deepen 1, blob:none`) and ancestor
+            // commits (`tree:0`) onto `upload-pack`'s stdin together (~300 B,
+            // well under the OS pipe buffer) so `upload-pack` starts the
+            // second pack immediately after the first. Both responses are read
+            // BEFORE touching config or indexing `tip_pack`: if the server
+            // refuses tree filters (`uploadpackfilter.tree.allow = false`),
+            // returning `None` leaves the repo untouched for the fallback
+            // `git fetch`.
+            let tip_req = fetch_request(&caps, &[tip.as_str()], Some(1), Some("blob:none"));
+            let commits_req = fetch_request(&caps, &[tip.as_str()], None, Some("tree:0"));
+            stdin.write_all(&tip_req).ok()?;
+            stdin.write_all(&commits_req).ok()?;
             stdin.flush().ok()?;
             let tip_pack = read_fetch_pack_stream(&mut reader)?;
-
-            // 3. Receive the ancestor commit chain (tree:0) BEFORE touching
-            // config or indexing `tip_pack`: if the server refuses tree filters
-            // (e.g. `uploadpackfilter.tree.allow = false`), returning `None`
-            // leaves the repo untouched so the fallback `git fetch` fetches the
-            // full commit chain cleanly.
-            stdin
-                .write_all(&fetch_request(&caps, &[tip.as_str()], None, Some("tree:0")))
-                .ok()?;
-            stdin.flush().ok()?;
             let commits_pack = read_fetch_pack_stream(&mut reader)?;
+
+            // When standalone `vci fetch` needs tombstones and the single
+            // request fits safely inside the pipe buffer, send it before
+            // indexing `tip_pack` and `commits_pack` so `git upload-pack`
+            // builds the tombstone pack concurrently with local `index-pack`.
+            let mut pipelined_tombstones = false;
+            let mut tombstones_already_known = false;
+            if fetch_tombstones
+                && let Some(missing) = missing_tombstone_oids_from_pack(root, &tip_pack, &tip)
+            {
+                if missing.is_empty() {
+                    tombstones_already_known = true;
+                } else if missing.len() <= TOMBSTONE_CHUNK {
+                    let wants: Vec<&str> = missing.iter().map(String::as_str).collect();
+                    let tomb_req = fetch_request(&caps, &wants, None, Some("blob:none"));
+                    if tomb_req.len() <= LOCAL_PIPELINE_REQ_MAX
+                        && stdin.write_all(&tomb_req).is_ok()
+                        && stdin.flush().is_ok()
+                    {
+                        pipelined_tombstones = true;
+                        tombstones_already_known = true;
+                    }
+                }
+            }
 
             ensure_promisor().ok()?;
             index_non_empty_pack(&tip_pack, true, index_pack)?;
@@ -485,13 +824,15 @@ fn local_cold_fetch(
                 index_non_empty_pack(&commits_pack, true, index_pack)?;
             }
 
-            // 4. For standalone `vci fetch`, also download missing tombstone blobs on
-            // the same upload-pack session so `materialize_lazy` needs zero fetches.
-            if fetch_tombstones
+            if pipelined_tombstones {
+                if let Some(tomb_pack) = read_fetch_pack_stream(&mut reader) {
+                    let _ = index_non_empty_pack(&tomb_pack, true, index_pack);
+                }
+            } else if fetch_tombstones
+                && !tombstones_already_known
                 && let Some(missing) = missing_tombstone_oids(root, &tip)
                 && !missing.is_empty()
             {
-                let mut ok = true;
                 for chunk in missing.chunks(TOMBSTONE_CHUNK) {
                     let wants: Vec<&str> = chunk.iter().map(String::as_str).collect();
                     if stdin
@@ -499,19 +840,15 @@ fn local_cold_fetch(
                         .is_err()
                         || stdin.flush().is_err()
                     {
-                        ok = false;
                         break;
                     }
                     let Some(tomb_pack) = read_fetch_pack_stream(&mut reader) else {
-                        ok = false;
                         break;
                     };
                     if index_non_empty_pack(&tomb_pack, true, index_pack).is_none() {
-                        ok = false;
                         break;
                     }
                 }
-                let _ = ok;
             }
         } else {
             // Non-partial server (e.g. `uploadpack.allowFilter = false`): fetch the
@@ -540,8 +877,71 @@ fn local_cold_fetch(
     result
 }
 
+fn local_fetch_blobs(
+    remote_path: &Path,
+    oids: &[&str],
+    ensure_promisor: &mut dyn FnMut() -> Result<(), GitError>,
+    index_pack: PackIndexer<'_>,
+) -> Option<()> {
+    let _span = vci_core::span!(info, "vci.git.spawn", subcommand = "upload-pack");
+    let mut cmd = Command::new("git");
+    for k in SCRUBBED_GIT_ENV {
+        cmd.env_remove(k);
+    }
+    cmd.env("GIT_PROTOCOL", "version=2")
+        .arg("upload-pack")
+        .arg("--strict")
+        .arg(remote_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let mut reader = BufReader::new(stdout);
+
+    let result = (|| -> Option<()> {
+        let adv_raw = read_until_flush(&mut reader)?;
+        let adv_lines: Vec<String> = adv_raw
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        let caps = Capabilities::parse_lines(adv_lines.iter().map(String::as_str));
+        if !caps.usable() || !caps.filter {
+            return None;
+        }
+
+        let mut promisor_ready = false;
+        for chunk in oids.chunks(BLOB_FETCH_CHUNK) {
+            stdin
+                .write_all(&fetch_request(&caps, chunk, None, Some("blob:none")))
+                .ok()?;
+            stdin.flush().ok()?;
+            let pack = read_fetch_pack_stream(&mut reader)?;
+            if !promisor_ready {
+                ensure_promisor().ok()?;
+                promisor_ready = true;
+            }
+            index_non_empty_pack(&pack, true, index_pack)?;
+        }
+        Some(())
+    })();
+
+    let _ = stdin.write_all(b"0000");
+    let _ = stdin.flush();
+    drop(stdin);
+    drop(reader);
+    if result.is_none() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    result
+}
+
 // ---- HTTPS transport (single persistent HTTP/2 `h2` connection) ----------
 
+#[derive(Clone)]
 struct HttpsTarget {
     host: String,
     port: u16,
@@ -628,56 +1028,82 @@ impl H2Session {
         content_type: Option<&str>,
         body: Bytes,
     ) -> Result<Vec<u8>, String> {
-        let uri = if target.port == 443 {
-            format!("https://{}{}", target.host, path)
-        } else {
-            format!("https://{}:{}{}", target.host, target.port, path)
-        };
-        let mut builder = http::Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("user-agent", AGENT)
-            .header("git-protocol", "version=2")
-            .header("accept", "application/x-git-upload-pack-result");
-        if let Some(auth) = &target.authorization {
-            builder = builder.header("authorization", auth);
-        }
-        if let Some(kind) = content_type {
-            builder = builder.header("content-type", kind);
-        }
-        let request = builder.body(()).map_err(|e| e.to_string())?;
-        let end = body.is_empty();
-        let mut client = self
-            .client
-            .clone()
-            .ready()
-            .await
-            .map_err(|e| e.to_string())?;
-        let (response, mut send) = client
-            .send_request(request, end)
-            .map_err(|e| e.to_string())?;
-        if !body.is_empty() {
-            send.send_data(body, true).map_err(|e| e.to_string())?;
-        }
-        let response = tokio::time::timeout(HTTP_TIMEOUT, response)
-            .await
-            .map_err(|_| "http response timed out".to_owned())?
-            .map_err(|e| e.to_string())?;
-        if response.status() != http::StatusCode::OK {
-            return Err(format!("git HTTP {}", response.status()));
-        }
-        let mut stream = response.into_body();
-        let mut out = Vec::new();
-        while let Some(chunk) = tokio::time::timeout(HTTP_TIMEOUT, stream.data())
-            .await
-            .map_err(|_| "http body timed out".to_owned())?
-        {
-            let chunk = chunk.map_err(|e| e.to_string())?;
-            let _ = stream.flow_control().release_capacity(chunk.len());
-            out.extend_from_slice(&chunk);
-        }
-        Ok(out)
+        h2_exchange(&self.client, target, method, path, content_type, body).await
     }
+}
+
+async fn h2_exchange(
+    base_client: &h2::client::SendRequest<Bytes>,
+    target: &HttpsTarget,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    mut body: Bytes,
+) -> Result<Vec<u8>, String> {
+    let uri = if target.port == 443 {
+        format!("https://{}{}", target.host, path)
+    } else {
+        format!("https://{}:{}{}", target.host, target.port, path)
+    };
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("user-agent", AGENT)
+        .header("git-protocol", "version=2")
+        .header("accept", "application/x-git-upload-pack-result");
+    if let Some(auth) = &target.authorization {
+        builder = builder.header("authorization", auth);
+    }
+    if let Some(kind) = content_type {
+        builder = builder.header("content-type", kind);
+    }
+    let request = builder.body(()).map_err(|e| e.to_string())?;
+    let end = body.is_empty();
+    let mut client = base_client
+        .clone()
+        .ready()
+        .await
+        .map_err(|e| e.to_string())?;
+    let (response, mut send) = client
+        .send_request(request, end)
+        .map_err(|e| e.to_string())?;
+    if !body.is_empty() {
+        while !body.is_empty() {
+            send.reserve_capacity(body.len());
+            let cap = tokio::time::timeout(
+                HTTP_TIMEOUT,
+                std::future::poll_fn(|cx| send.poll_capacity(cx)),
+            )
+            .await
+            .map_err(|_| "http send timed out".to_owned())?;
+            let Some(cap) = cap else {
+                return Err("http send stream closed".to_owned());
+            };
+            let cap = cap.map_err(|e| e.to_string())?;
+            let chunk_len = cap.min(body.len());
+            let chunk = body.split_to(chunk_len);
+            let is_last = body.is_empty();
+            send.send_data(chunk, is_last).map_err(|e| e.to_string())?;
+        }
+    }
+    let response = tokio::time::timeout(HTTP_TIMEOUT, response)
+        .await
+        .map_err(|_| "http response timed out".to_owned())?
+        .map_err(|e| e.to_string())?;
+    if response.status() != http::StatusCode::OK {
+        return Err(format!("git HTTP {}", response.status()));
+    }
+    let mut stream = response.into_body();
+    let mut out = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(HTTP_TIMEOUT, stream.data())
+        .await
+        .map_err(|_| "http body timed out".to_owned())?
+    {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        let _ = stream.flow_control().release_capacity(chunk.len());
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 fn parse_pkt_lines_buf(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
@@ -699,6 +1125,38 @@ fn parse_pkt_lines_buf(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(out)
 }
 
+fn spawn_chunked_blob_fetches(
+    client: &h2::client::SendRequest<Bytes>,
+    target: &HttpsTarget,
+    upload_path: &str,
+    caps: &Capabilities,
+    oids: &[String],
+    chunk_size: usize,
+) -> tokio::task::JoinSet<Option<Vec<u8>>> {
+    let mut set = tokio::task::JoinSet::new();
+    for chunk in oids.chunks(chunk_size) {
+        let wants: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        let req = Bytes::from(fetch_request(caps, &wants, None, Some("blob:none")));
+        let client = client.clone();
+        let target = target.clone();
+        let upload_path = upload_path.to_owned();
+        set.spawn(async move {
+            let body = h2_exchange(
+                &client,
+                &target,
+                "POST",
+                &upload_path,
+                Some("application/x-git-upload-pack-request"),
+                req,
+            )
+            .await
+            .ok()?;
+            crate::fetch_blob::pack_from_fetch_response(&body).ok()
+        });
+    }
+    set
+}
+
 fn https_cold_fetch(
     root: &Utf8Path,
     target: &HttpsTarget,
@@ -707,183 +1165,473 @@ fn https_cold_fetch(
     ensure_promisor: &mut dyn FnMut() -> Result<(), GitError>,
     index_pack: PackIndexer<'_>,
 ) -> Option<ColdFetchOutcome> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-
-    let info_path = format!("{}/info/refs?service=git-upload-pack", target.path);
-    let upload_path = format!("{}/git-upload-pack", target.path);
-
-    // Phase 1: connect, advertise capabilities, ls-refs, and fetch tip+commits concurrently.
-    enum Phase1 {
+    enum NetPhase {
         MissingRef,
-        Partial {
-            session: H2Session,
-            caps: Capabilities,
-            tip: String,
-            tip_pack: Vec<u8>,
-            commits_pack: Option<Vec<u8>>,
-        },
         Full {
             tip: String,
             full_pack: Vec<u8>,
         },
+        Partial {
+            tip: String,
+            tip_pack: Vec<u8>,
+            commits_pack: Vec<u8>,
+            /// `true` when the network thread already determined tombstone
+            /// OIDs from `tip_pack` and started any tombstone HTTP/2 streams
+            /// (overlapping with `commits_pack` and local `index-pack`).
+            tombstones_started: bool,
+        },
     }
 
-    let phase1 = rt.block_on(async {
-        let session = H2Session::connect(target).await.ok()?;
-        let adv_body = session
-            .exchange(target, "GET", &info_path, None, Bytes::new())
-            .await
-            .ok()?;
-        let adv_pkts = parse_pkt_lines_buf(&adv_body)?;
-        let adv_lines: Vec<String> = adv_pkts
-            .iter()
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .collect();
-        let caps = Capabilities::parse_lines(adv_lines.iter().map(String::as_str));
-        if !caps.usable() {
-            return None;
-        }
+    let (phase_tx, phase_rx) = mpsc::channel::<Option<NetPhase>>();
+    let (fallback_tx, fallback_rx) = mpsc::channel::<Vec<String>>();
+    let (tomb_tx, tomb_rx) = mpsc::channel::<Vec<u8>>();
 
-        let ls_body = session
-            .exchange(
-                target,
-                "POST",
-                &upload_path,
-                Some("application/x-git-upload-pack-request"),
-                Bytes::from(ls_refs_request(&caps, remote_ref)),
-            )
-            .await
-            .ok()?;
-        let ls_pkts = parse_pkt_lines_buf(&ls_body)?;
-        if ls_pkts.iter().any(|l| l.starts_with(b"ERR ")) {
-            return None;
-        }
-        let Some(tip) = parse_ls_refs_tip(&ls_pkts, remote_ref) else {
-            return Some(Phase1::MissingRef);
+    let root_owned = root.to_owned();
+    let target_owned = target.clone();
+    let remote_ref_owned = remote_ref.to_owned();
+
+    std::thread::scope(|scope| {
+        // Drive the HTTP/2 connection on a scoped worker thread so in-flight
+        // tombstone streams continue making network progress while the main
+        // thread runs `ensure_promisor` and `index-pack` on `tip_pack` and
+        // `commits_pack`.
+        let net = scope.spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                let _ = phase_tx.send(None);
+                return;
+            };
+            rt.block_on(async move {
+                let info_path = format!("{}/info/refs?service=git-upload-pack", target_owned.path);
+                let upload_path = format!("{}/git-upload-pack", target_owned.path);
+
+                let session = {
+                    let _s = vci_core::span!(debug, "vci.fetch_v2", phase = "connect");
+                    match H2Session::connect(&target_owned).await {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let _ = phase_tx.send(None);
+                            return;
+                        }
+                    }
+                };
+
+                // RTT 1: multiplex `GET info/refs` and speculative `POST ls-refs`
+                // on the same HTTP/2 connection (1 RTT instead of 2). Always
+                // validate `info/refs` capabilities before trusting `ls-refs`,
+                // and fall back to a sequential `ls-refs` if the speculative
+                // stream fails.
+                let spec_ls = Bytes::from(ls_refs_request_speculative(&remote_ref_owned));
+                let (res_adv, res_ls_spec) = {
+                    let _s = vci_core::span!(debug, "vci.fetch_v2", phase = "adv_and_ls_refs");
+                    tokio::join!(
+                        session.exchange(&target_owned, "GET", &info_path, None, Bytes::new()),
+                        session.exchange(
+                            &target_owned,
+                            "POST",
+                            &upload_path,
+                            Some("application/x-git-upload-pack-request"),
+                            spec_ls,
+                        ),
+                    )
+                };
+                let Ok(adv_body) = res_adv else {
+                    let _ = phase_tx.send(None);
+                    return;
+                };
+                let Some(adv_pkts) = parse_pkt_lines_buf(&adv_body) else {
+                    let _ = phase_tx.send(None);
+                    return;
+                };
+                let adv_lines: Vec<String> = adv_pkts
+                    .iter()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .collect();
+                let caps = Capabilities::parse_lines(adv_lines.iter().map(String::as_str));
+                if !caps.usable() {
+                    let _ = phase_tx.send(None);
+                    return;
+                }
+
+                let ls_pkts = match res_ls_spec
+                    .ok()
+                    .and_then(|body| parse_pkt_lines_buf(&body))
+                    .filter(|pkts| !pkts.iter().any(|l| l.starts_with(b"ERR ")))
+                {
+                    Some(pkts) => pkts,
+                    None => {
+                        let Ok(ls_body) = session
+                            .exchange(
+                                &target_owned,
+                                "POST",
+                                &upload_path,
+                                Some("application/x-git-upload-pack-request"),
+                                Bytes::from(ls_refs_request(&caps, &remote_ref_owned)),
+                            )
+                            .await
+                        else {
+                            let _ = phase_tx.send(None);
+                            return;
+                        };
+                        let Some(pkts) = parse_pkt_lines_buf(&ls_body) else {
+                            let _ = phase_tx.send(None);
+                            return;
+                        };
+                        if pkts.iter().any(|l| l.starts_with(b"ERR ")) {
+                            let _ = phase_tx.send(None);
+                            return;
+                        }
+                        pkts
+                    }
+                };
+
+                let Some(tip) = parse_ls_refs_tip(&ls_pkts, &remote_ref_owned) else {
+                    let _ = phase_tx.send(Some(NetPhase::MissingRef));
+                    return;
+                };
+
+                if !(caps.filter && caps.shallow) {
+                    let Ok(body) = session
+                        .exchange(
+                            &target_owned,
+                            "POST",
+                            &upload_path,
+                            Some("application/x-git-upload-pack-request"),
+                            Bytes::from(fetch_request(&caps, &[tip.as_str()], None, None)),
+                        )
+                        .await
+                    else {
+                        let _ = phase_tx.send(None);
+                        return;
+                    };
+                    let Ok(full_pack) = crate::fetch_blob::pack_from_fetch_response(&body) else {
+                        let _ = phase_tx.send(None);
+                        return;
+                    };
+                    let _ = phase_tx.send(Some(NetPhase::Full { tip, full_pack }));
+                    return;
+                }
+
+                // RTT 2: spawn tip+tree (`deepen 1, blob:none`) and ancestor
+                // commits (`tree:0`) concurrently on the same HTTP/2 session.
+                let req_tip = Bytes::from(fetch_request(
+                    &caps,
+                    &[tip.as_str()],
+                    Some(1),
+                    Some("blob:none"),
+                ));
+                let req_commits =
+                    Bytes::from(fetch_request(&caps, &[tip.as_str()], None, Some("tree:0")));
+
+                let tip_task = {
+                    let client = session.client.clone();
+                    let target = target_owned.clone();
+                    let upload_path = upload_path.clone();
+                    tokio::spawn(async move {
+                        h2_exchange(
+                            &client,
+                            &target,
+                            "POST",
+                            &upload_path,
+                            Some("application/x-git-upload-pack-request"),
+                            req_tip,
+                        )
+                        .await
+                    })
+                };
+                let commits_task = {
+                    let client = session.client.clone();
+                    let target = target_owned.clone();
+                    let upload_path = upload_path.clone();
+                    tokio::spawn(async move {
+                        h2_exchange(
+                            &client,
+                            &target,
+                            "POST",
+                            &upload_path,
+                            Some("application/x-git-upload-pack-request"),
+                            req_commits,
+                        )
+                        .await
+                    })
+                };
+
+                // Await `tip_task` first so tombstone blob streams can launch
+                // immediately while `commits_task` is still in flight, without
+                // writing anything to `.git` before `commits_task` succeeds.
+                let tip_pack = {
+                    let _s = vci_core::span!(debug, "vci.fetch_v2", phase = "await_tip");
+                    let Ok(Ok(tip_body)) = tip_task.await else {
+                        commits_task.abort();
+                        let _ = phase_tx.send(None);
+                        return;
+                    };
+                    match crate::fetch_blob::pack_from_fetch_response(&tip_body) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            commits_task.abort();
+                            let _ = phase_tx.send(None);
+                            return;
+                        }
+                    }
+                };
+
+                let mut tomb_set: Option<tokio::task::JoinSet<Option<Vec<u8>>>> = None;
+                let mut tombstones_started = false;
+                if fetch_tombstones {
+                    let _s = vci_core::span!(debug, "vci.fetch_v2", phase = "extract_tombstones");
+                    if let Some(missing) =
+                        missing_tombstone_oids_from_pack(&root_owned, &tip_pack, &tip)
+                    {
+                        tombstones_started = true;
+                        if !missing.is_empty() {
+                            tomb_set = Some(spawn_chunked_blob_fetches(
+                                &session.client,
+                                &target_owned,
+                                &upload_path,
+                                &caps,
+                                &missing,
+                                TOMBSTONE_CHUNK,
+                            ));
+                        }
+                    }
+                }
+
+                // Require the `tree:0` pack before letting the main thread
+                // touch repo config or ODB: if the server refused tree filters,
+                // abort any speculative tombstone requests and return `None`.
+                let commits_pack = {
+                    let _s = vci_core::span!(debug, "vci.fetch_v2", phase = "await_commits");
+                    match commits_task.await {
+                        Ok(Ok(b)) => crate::fetch_blob::pack_from_fetch_response(&b).ok(),
+                        _ => None,
+                    }
+                };
+                let Some(commits_pack) = commits_pack else {
+                    if let Some(mut set) = tomb_set {
+                        set.abort_all();
+                    }
+                    let _ = phase_tx.send(None);
+                    return;
+                };
+
+                // Release `tip_pack` and `commits_pack` to the main thread now
+                // so `ensure_promisor` + `index-pack` overlap with in-flight
+                // tombstone HTTP/2 streams.
+                if phase_tx
+                    .send(Some(NetPhase::Partial {
+                        tip,
+                        tip_pack,
+                        commits_pack,
+                        tombstones_started,
+                    }))
+                    .is_err()
+                {
+                    if let Some(mut set) = tomb_set {
+                        set.abort_all();
+                    }
+                    return;
+                }
+
+                if let Some(mut set) = tomb_set {
+                    let _s = vci_core::span!(debug, "vci.fetch_v2", phase = "await_tombstones");
+                    while let Some(res) = set.join_next().await {
+                        let Ok(Some(pack)) = res else {
+                            set.abort_all();
+                            break;
+                        };
+                        if tomb_tx.send(pack).is_err() {
+                            set.abort_all();
+                            break;
+                        }
+                    }
+                } else if fetch_tombstones && !tombstones_started {
+                    // Fallback when in-memory pack decoding could not resolve
+                    // tombstones: wait for main thread to index `tip_pack` and
+                    // report missing tombstone OIDs, then fetch all chunks
+                    // concurrently on this already-open HTTP/2 session.
+                    if let Ok(missing) = fallback_rx.recv()
+                        && !missing.is_empty()
+                    {
+                        let _s = vci_core::span!(
+                            debug,
+                            "vci.fetch_v2",
+                            phase = "await_tombstones_fallback"
+                        );
+                        let mut set = spawn_chunked_blob_fetches(
+                            &session.client,
+                            &target_owned,
+                            &upload_path,
+                            &caps,
+                            &missing,
+                            TOMBSTONE_CHUNK,
+                        );
+                        while let Some(res) = set.join_next().await {
+                            let Ok(Some(pack)) = res else {
+                                set.abort_all();
+                                break;
+                            };
+                            if tomb_tx.send(pack).is_err() {
+                                set.abort_all();
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop(tomb_tx);
+            });
+        });
+
+        let outcome = (|| -> Option<ColdFetchOutcome> {
+            let phase = phase_rx.recv().ok()??;
+            match phase {
+                NetPhase::MissingRef => Some(ColdFetchOutcome::MissingRef),
+                NetPhase::Full { tip, full_pack } => {
+                    ensure_promisor().ok()?;
+                    index_non_empty_pack(&full_pack, false, index_pack)?;
+                    Some(ColdFetchOutcome::Fetched { tip })
+                }
+                NetPhase::Partial {
+                    tip,
+                    tip_pack,
+                    commits_pack,
+                    tombstones_started,
+                } => {
+                    ensure_promisor().ok()?;
+                    index_non_empty_pack(&tip_pack, true, index_pack)?;
+                    let info = gix_read::commit_info(root, &tip)??;
+                    if !info.parents.is_empty() {
+                        index_non_empty_pack(&commits_pack, true, index_pack)?;
+                    }
+
+                    if fetch_tombstones {
+                        if !tombstones_started {
+                            let missing = missing_tombstone_oids(root, &tip).unwrap_or_default();
+                            let _ = fallback_tx.send(missing);
+                        }
+                        for pack in tomb_rx {
+                            if index_non_empty_pack(&pack, true, index_pack).is_none() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(ColdFetchOutcome::Fetched { tip })
+                }
+            }
+        })();
+
+        drop(fallback_tx);
+        let _ = net.join();
+        outcome
+    })
+}
+
+fn https_fetch_blobs(
+    target: &HttpsTarget,
+    oids: &[&str],
+    ensure_promisor: &mut dyn FnMut() -> Result<(), GitError>,
+    index_pack: PackIndexer<'_>,
+) -> Option<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let info_path = format!("{}/info/refs?service=git-upload-pack", target.path);
+    let upload_path = format!("{}/git-upload-pack", target.path);
+
+    let packs: Vec<Vec<u8>> = rt.block_on(async {
+        let session = {
+            let _s = vci_core::span!(debug, "vci.fetch_v2", phase = "blob_connect");
+            H2Session::connect(target).await.ok()?
         };
-
-        if caps.filter && caps.shallow {
-            // Multiplex tip+tree (deepen 1, blob:none) and commit chain (tree:0)
-            // concurrently on the same HTTP/2 connection (1 RTT for both).
-            let req_tip = Bytes::from(fetch_request(
-                &caps,
-                &[tip.as_str()],
-                Some(1),
-                Some("blob:none"),
-            ));
-            let req_commits =
-                Bytes::from(fetch_request(&caps, &[tip.as_str()], None, Some("tree:0")));
-            let (res_tip, res_commits) = tokio::join!(
+        if oids.len() <= BLOB_FETCH_CHUNK {
+            // Single-chunk fast path: multiplex `GET info/refs` and speculative
+            // `POST fetch` concurrently on the same HTTP/2 session (1 RTT).
+            let _s = vci_core::span!(debug, "vci.fetch_v2", phase = "blob_adv_and_fetch");
+            let spec_req = Bytes::from(fetch_request_speculative(oids, None, Some("blob:none")));
+            let (res_adv, res_fetch_spec) = tokio::join!(
+                session.exchange(target, "GET", &info_path, None, Bytes::new()),
                 session.exchange(
                     target,
                     "POST",
                     &upload_path,
                     Some("application/x-git-upload-pack-request"),
-                    req_tip,
-                ),
-                session.exchange(
-                    target,
-                    "POST",
-                    &upload_path,
-                    Some("application/x-git-upload-pack-request"),
-                    req_commits,
+                    spec_req,
                 ),
             );
-            let tip_body = res_tip.ok()?;
-            let tip_pack = crate::fetch_blob::pack_from_fetch_response(&tip_body).ok()?;
-            let commits_pack = res_commits
+            let adv_body = res_adv.ok()?;
+            let adv_pkts = parse_pkt_lines_buf(&adv_body)?;
+            let adv_lines: Vec<String> = adv_pkts
+                .iter()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .collect();
+            let caps = Capabilities::parse_lines(adv_lines.iter().map(String::as_str));
+            if !caps.usable() || !caps.filter {
+                return None;
+            }
+            if let Some(pack) = res_fetch_spec
                 .ok()
-                .and_then(|b| crate::fetch_blob::pack_from_fetch_response(&b).ok());
-            Some(Phase1::Partial {
-                session,
-                caps,
-                tip,
-                tip_pack,
-                commits_pack,
-            })
-        } else {
+                .and_then(|b| crate::fetch_blob::pack_from_fetch_response(&b).ok())
+            {
+                return Some(vec![pack]);
+            }
             let body = session
                 .exchange(
                     target,
                     "POST",
                     &upload_path,
                     Some("application/x-git-upload-pack-request"),
-                    Bytes::from(fetch_request(&caps, &[tip.as_str()], None, None)),
+                    Bytes::from(fetch_request(&caps, oids, None, Some("blob:none"))),
                 )
                 .await
                 .ok()?;
-            let full_pack = crate::fetch_blob::pack_from_fetch_response(&body).ok()?;
-            Some(Phase1::Full { tip, full_pack })
+            let pack = crate::fetch_blob::pack_from_fetch_response(&body).ok()?;
+            return Some(vec![pack]);
         }
+
+        // Multi-chunk path: advertise capabilities, then multiplex all chunks
+        // concurrently on the same HTTP/2 session.
+        let adv_body = {
+            let _s = vci_core::span!(debug, "vci.fetch_v2", phase = "blob_adv");
+            session
+                .exchange(target, "GET", &info_path, None, Bytes::new())
+                .await
+                .ok()?
+        };
+        let adv_pkts = parse_pkt_lines_buf(&adv_body)?;
+        let adv_lines: Vec<String> = adv_pkts
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        let caps = Capabilities::parse_lines(adv_lines.iter().map(String::as_str));
+        if !caps.usable() || !caps.filter {
+            return None;
+        }
+        let owned: Vec<String> = oids.iter().map(|s| (*s).to_owned()).collect();
+        let _s = vci_core::span!(debug, "vci.fetch_v2", phase = "blob_chunks");
+        let mut set = spawn_chunked_blob_fetches(
+            &session.client,
+            target,
+            &upload_path,
+            &caps,
+            &owned,
+            BLOB_FETCH_CHUNK,
+        );
+        let mut packs = Vec::with_capacity(oids.len().div_ceil(BLOB_FETCH_CHUNK));
+        while let Some(res) = set.join_next().await {
+            let pack = res.ok()??;
+            packs.push(pack);
+        }
+        Some(packs)
     })?;
 
-    match phase1 {
-        Phase1::MissingRef => Some(ColdFetchOutcome::MissingRef),
-        Phase1::Full { tip, full_pack } => {
-            ensure_promisor().ok()?;
-            index_non_empty_pack(&full_pack, false, index_pack)?;
-            Some(ColdFetchOutcome::Fetched { tip })
-        }
-        Phase1::Partial {
-            session,
-            caps,
-            tip,
-            tip_pack,
-            commits_pack,
-        } => {
-            // Require the tree:0 pack before touching the ODB: if the server
-            // refused tree filters, returning `None` leaves the ODB untouched
-            // so the fallback `git fetch` fetches the full commit chain.
-            let cpack = commits_pack?;
-            ensure_promisor().ok()?;
-            index_non_empty_pack(&tip_pack, true, index_pack)?;
-            let info = gix_read::commit_info(root, &tip)??;
-            if !info.parents.is_empty() {
-                index_non_empty_pack(&cpack, true, index_pack)?;
-            }
-
-            if fetch_tombstones
-                && let Some(missing) = missing_tombstone_oids(root, &tip)
-                && !missing.is_empty()
-            {
-                let mut fetched_packs: Vec<Vec<u8>> = Vec::new();
-                rt.block_on(async {
-                    for chunk in missing.chunks(TOMBSTONE_CHUNK) {
-                        let wants: Vec<&str> = chunk.iter().map(String::as_str).collect();
-                        let req =
-                            Bytes::from(fetch_request(&caps, &wants, None, Some("blob:none")));
-                        let Ok(body) = session
-                            .exchange(
-                                target,
-                                "POST",
-                                &upload_path,
-                                Some("application/x-git-upload-pack-request"),
-                                req,
-                            )
-                            .await
-                        else {
-                            break;
-                        };
-                        let Ok(pack) = crate::fetch_blob::pack_from_fetch_response(&body) else {
-                            break;
-                        };
-                        fetched_packs.push(pack);
-                    }
-                });
-                for pack in &fetched_packs {
-                    if index_non_empty_pack(pack, true, index_pack).is_none() {
-                        break;
-                    }
-                }
-            }
-
-            let _ = BTreeSet::<String>::new();
-            Some(ColdFetchOutcome::Fetched { tip })
-        }
+    ensure_promisor().ok()?;
+    for pack in &packs {
+        index_non_empty_pack(pack, true, index_pack)?;
     }
+    Some(())
 }
 
 #[cfg(test)]
@@ -928,5 +1676,120 @@ mod tests {
             Some(oid)
         );
         assert_eq!(parse_ls_refs_tip(&lines, "refs/meta/other"), None);
+    }
+
+    #[test]
+    fn speculative_requests_omit_object_format_and_frame_cleanly() {
+        let ls = ls_refs_request_speculative("refs/meta/main");
+        let ls_str = String::from_utf8_lossy(&ls);
+        assert!(ls_str.contains("command=ls-refs\n"));
+        assert!(ls_str.contains("ref-prefix refs/meta/main\n"));
+        assert!(!ls_str.contains("object-format="));
+        assert!(ls_str.ends_with("0000"));
+
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let req = fetch_request_speculative(&[oid], None, Some("blob:none"));
+        let req_str = String::from_utf8_lossy(&req);
+        assert!(req_str.contains("command=fetch\n"));
+        assert!(req_str.contains(&format!("want {oid}\n")));
+        assert!(req_str.contains("filter blob:none\n"));
+        assert!(req_str.contains("done\n"));
+        assert!(!req_str.contains("object-format="));
+        assert!(req_str.ends_with("0000"));
+    }
+
+    #[test]
+    fn apply_pack_delta_handles_copy_insert_and_rejects_truncation() {
+        let base = b"hello world from git delta";
+        // Source len = 26 (0x1a), target len = 18 (0x12):
+        // copy 6 bytes from offset 0 ("hello "), insert 5 bytes ("pack "),
+        // copy 7 bytes from offset 19 ("t delta")
+        let mut delta = vec![26u8, 18u8];
+        // Copy: 0x80 | 0x10 (size byte 0), size=6, offset=0 -> "hello "
+        delta.extend_from_slice(&[0x90, 6]);
+        // Insert 5 bytes: "pack "
+        delta.push(5);
+        delta.extend_from_slice(b"pack ");
+        // Copy: 0x80 | 0x01 (offset byte 0) | 0x10 (size byte 0), offset=19, size=7 -> "t delta"
+        delta.extend_from_slice(&[0x91, 19, 7]);
+        let out = apply_pack_delta(base, &delta).expect("valid delta");
+        assert_eq!(out, b"hello pack t delta");
+
+        // Truncated delta must return None instead of panicking.
+        assert!(apply_pack_delta(base, &delta[..delta.len() - 1]).is_none());
+        // Mismatched base size must return None.
+        assert!(apply_pack_delta(b"short", &delta).is_none());
+    }
+
+    #[test]
+    fn extract_tombstones_from_pack_matches_ls_tree_and_handles_invalid_pack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(tmp.path())
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .expect("git spawn");
+            assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(tmp.path().join("project/a/__tombstones/k1")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("project/b/__tombstones/k2")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("project/a/normal")).unwrap();
+        std::fs::write(
+            tmp.path().join("project/a/__tombstones/k1/__deleted"),
+            b"tomb1",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("project/b/__tombstones/k2/__deleted"),
+            b"tomb2",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("project/a/normal/__value"), b"val1").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "c1"]);
+        let tip = run(&["rev-parse", "HEAD"]);
+
+        // Pack ONLY commit + trees (exact shape of a `blob:none, deepen 1` pack).
+        let revs = run(&["rev-list", "--objects", "--filter=blob:none", &tip]);
+        let mut pack_child = Command::new("git")
+            .current_dir(tmp.path())
+            .args(["pack-objects", "--stdout", "-q"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        pack_child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(revs.as_bytes())
+            .unwrap();
+        let pack = pack_child.wait_with_output().unwrap().stdout;
+
+        let extracted: BTreeSet<String> = extract_tombstones_from_pack(&pack, &tip)
+            .expect("pack decode")
+            .into_iter()
+            .collect();
+
+        let ls = run(&["ls-tree", "-r", &tip]);
+        let expected: BTreeSet<String> = ls
+            .lines()
+            .filter(|l| l.contains("/__tombstones/"))
+            .map(|l| l.split_whitespace().nth(2).unwrap().to_owned())
+            .collect();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(extracted, expected);
+
+        // Invalid or truncated packs return None cleanly for fallback.
+        assert!(extract_tombstones_from_pack(b"not a pack", &tip).is_none());
+        assert!(extract_tombstones_from_pack(&pack[..pack.len() / 2], &tip).is_none());
     }
 }
