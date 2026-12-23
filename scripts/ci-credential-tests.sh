@@ -49,19 +49,34 @@ if [ -z "$select_bin" ]; then
 fi
 
 fail=0
-# Run the non-Go libSQL token tests and the 2 s hang-timeout test beside one
-# short Go-backed test first so the vci-overlaid Go stdlib (internal/testlog +
-# os/time hooks) is compiled once into GOCACHE instead of 8+x concurrently.
+gocache=$(go env GOCACHE 2>/dev/null || true)
+gocache_entries=0
+if [ -n "$gocache" ] && [ -d "$gocache" ]; then
+  gocache_entries=$(find "$gocache" -mindepth 2 -maxdepth 2 -type f 2>/dev/null | wc -l)
+fi
+
 "$libsql_bin" tokens_are_sent_and_never_shown a_token_command_supplies_the_token --nocapture &
 pid_libsql=$!
 "$cred_bin" a_token_command_that_hangs_is_stopped_and_fails_open --exact &
 pid_hang=$!
-"$select_bin" nothing_configured_is_git_meta --exact || fail=1
 
-# Launch the 2 s sleep-containing token_command test in its own process from
-# phase-2 t=0 and weight concurrency toward store_credential (4) over
-# store_select (2) so both binaries finish together without oversubscribing
-# 4-vCPU runners.
+# When GOCACHE already holds the vci-overlaid Go stdlib (>= 1500 entries,
+# restored by setup-go on warm runs), skip the phase-1 serial gate and launch
+# all remaining store_credential and store_select tests from t=0. On a cold
+# GOCACHE (< 1500 entries), run one short Go-backed test alone first so the
+# overlaid stdlib is compiled once instead of 8+x concurrently.
+select_args=(--test-threads=2)
+if [ "$gocache_entries" -lt 1500 ]; then
+  echo "ci-credential-tests: GOCACHE has $gocache_entries entries (< 1500); running phase-1 overlay warmup"
+  "$select_bin" nothing_configured_is_git_meta --exact || fail=1
+  select_args=(--skip nothing_configured_is_git_meta --test-threads=2)
+else
+  echo "ci-credential-tests: GOCACHE warm ($gocache_entries entries); launching full parallel pool at t=0"
+fi
+
+# Launch the 2 s sleep-containing token_command test in its own process and
+# weight concurrency toward store_credential (4) over store_select (2) so
+# both binaries finish together without oversubscribing 4-vCPU runners.
 "$cred_bin" the_token_command_supplies_the_token_and_nothing_else_sees_it --exact &
 pid_supplies=$!
 "$cred_bin" \
@@ -69,7 +84,7 @@ pid_supplies=$!
   --skip the_token_command_supplies_the_token_and_nothing_else_sees_it \
   --test-threads=4 &
 pid_cred=$!
-"$select_bin" --skip nothing_configured_is_git_meta --test-threads=2 &
+"$select_bin" "${select_args[@]}" &
 pid_select=$!
 wait "$pid_libsql" || fail=1
 wait "$pid_hang" || fail=1
