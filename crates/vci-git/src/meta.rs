@@ -2107,6 +2107,10 @@ struct KeySnapshot {
     /// nor a whole-key deletion record (a set or list value, or a member
     /// deletion record), by path: only git-meta's own merge reads those.
     others: Vec<String>,
+    /// First entry whose mode is not `100644`, whose key is invalid, or whose
+    /// path is not git-meta's canonical path for its key (triggers fallback
+    /// in `materialize_lazy`).
+    non_canonical: Option<String>,
     bad: Vec<String>,
     clean_tree: Option<String>,
 }
@@ -4731,6 +4735,11 @@ impl<'a> AttestStore<'a> {
         commit: &str,
         tip: Option<&str>,
     ) -> Result<BTreeSet<String>, GitError> {
+        if let Some(missing) =
+            crate::gix_read::missing_objects_for_push(self.repo.root(), commit, tip)
+        {
+            return Ok(missing);
+        }
         let mut git = self.repo.git().args([
             "rev-list",
             "--objects",
@@ -4950,18 +4959,47 @@ impl<'a> AttestStore<'a> {
         db.execute_batch("CREATE TABLE IF NOT EXISTS vci_flags (name TEXT PRIMARY KEY);")
     }
 
+    /// Record `vci_complete` and/or `vci_cover` in a single SQLite connection
+    /// and transaction (avoids multiple opens/commits at the end of a fetch).
+    fn record_post_materialize_meta(&self, complete: Option<&str>, covered: Option<&str>) {
+        if complete.is_none() && covered.is_none() {
+            return;
+        }
+        let Ok(Some((_, mut db))) = self.db_rw() else {
+            return;
+        };
+        if complete.is_some() && Self::complete_schema(&db).is_err() {
+            return;
+        }
+        if covered.is_some() && Self::cover_schema(&db).is_err() {
+            return;
+        }
+        let Ok(tx) = db.transaction() else {
+            return;
+        };
+        if let Some(c) = complete {
+            let _ = tx.execute(
+                "INSERT OR REPLACE INTO vci_complete (commit_id, at) VALUES (?1, ?2)",
+                rusqlite::params![c, now_ms()],
+            );
+            let _ = tx.execute(
+                "DELETE FROM vci_complete WHERE commit_id NOT IN \
+                 (SELECT commit_id FROM vci_complete ORDER BY at DESC LIMIT 64)",
+                [],
+            );
+        }
+        if let Some(c) = covered {
+            let _ = tx.execute("DELETE FROM vci_cover", []);
+            let _ = tx.execute("DELETE FROM vci_cover_gone", []);
+            let _ = tx.execute("INSERT INTO vci_cover (local) VALUES (?1)", [c]);
+        }
+        let _ = tx.commit();
+    }
+
     /// Record that the store covers `commit` (see
     /// [`AttestStore::covered_commit`]).
     fn set_covered_commit(&self, commit: &str) {
-        let Ok(Some((_, db))) = self.db_rw() else {
-            return;
-        };
-        if Self::cover_schema(&db).is_err() {
-            return;
-        }
-        let _ = db.execute_batch("BEGIN; DELETE FROM vci_cover; DELETE FROM vci_cover_gone;");
-        let _ = db.execute("INSERT INTO vci_cover (local) VALUES (?1)", [commit]);
-        let _ = db.execute_batch("COMMIT;");
+        self.record_post_materialize_meta(None, Some(commit));
     }
 
     /// The blob id each of `keys` (target type, target value, key) is
@@ -5117,58 +5155,99 @@ impl<'a> AttestStore<'a> {
     /// plan's merge applied 8,500 in 8.4 s). The same statements as
     /// git-meta's. `false` when the store could not be opened directly (the
     /// caller then applies them through git-meta).
-    fn apply_tombstones_batch(&self, items: &[(&Key, &str, i64)]) -> Result<bool, GitError> {
-        let Some((path, mut db)) = self.db_rw()? else {
-            return Ok(false);
+    fn apply_tombstones_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        path: &Utf8Path,
+        items: &[(&Key, &str, i64)],
+        metadata_disjoint: bool,
+    ) -> Result<(), GitError> {
+        let e = |err| sql_err(path, err);
+        let has_metadata = if metadata_disjoint {
+            false
+        } else {
+            tx.query_row("SELECT EXISTS (SELECT 1 FROM metadata)", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .map_err(e)?
         };
-        let e = |err| sql_err(&path, err);
-        let tx = db.transaction().map_err(e)?;
-        {
-            let mut find = tx
-                .prepare_cached(
+        let has_set_members: bool = tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM tombstones WHERE tombstone_type = 'set_member')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(e)?;
+        let mut find = if has_metadata {
+            Some(
+                tx.prepare_cached(
                     "SELECT rowid FROM metadata WHERE target_type = ?1 AND target_value = ?2 AND key = ?3",
                 )
-                .map_err(e)?;
-            let mut del_list = tx
-                .prepare_cached("DELETE FROM list_values WHERE metadata_id = ?1")
-                .map_err(e)?;
-            let mut del_set = tx
-                .prepare_cached("DELETE FROM set_values WHERE metadata_id = ?1")
-                .map_err(e)?;
-            let mut del_row = tx
-                .prepare_cached("DELETE FROM metadata WHERE rowid = ?1")
-                .map_err(e)?;
-            let mut del_members = tx
-                .prepare_cached(
+                .map_err(e)?,
+            )
+        } else {
+            None
+        };
+        let mut del_list = if has_metadata {
+            Some(
+                tx.prepare_cached("DELETE FROM list_values WHERE metadata_id = ?1")
+                    .map_err(e)?,
+            )
+        } else {
+            None
+        };
+        let mut del_set = if has_metadata {
+            Some(
+                tx.prepare_cached("DELETE FROM set_values WHERE metadata_id = ?1")
+                    .map_err(e)?,
+            )
+        } else {
+            None
+        };
+        let mut del_row = if has_metadata {
+            Some(
+                tx.prepare_cached("DELETE FROM metadata WHERE rowid = ?1")
+                    .map_err(e)?,
+            )
+        } else {
+            None
+        };
+        let mut del_members = if has_set_members {
+            Some(
+                tx.prepare_cached(
                     "DELETE FROM tombstones WHERE tombstone_type = 'set_member' AND target_type = ?1 AND target_value = ?2 AND key = ?3",
                 )
-                .map_err(e)?;
-            let mut put = tx
-                .prepare_cached(
-                    "INSERT INTO tombstones (tombstone_type, target_type, target_value, key, entry_id, value, timestamp, email)
-                     VALUES ('metadata', ?1, ?2, ?3, '', '', ?4, ?5)
-                     ON CONFLICT(tombstone_type, target_type, target_value, key, entry_id) DO UPDATE
-                     SET timestamp = excluded.timestamp, email = excluded.email",
-                )
-                .map_err(e)?;
-            let mut log = tx
-                .prepare_cached(
-                    "INSERT INTO metadata_log (target_type, target_value, key, value, value_type, operation, email, timestamp)
-                     VALUES (?1, ?2, ?3, '', '', 'rm', ?4, ?5)",
-                )
-                .map_err(e)?;
-            let timed = vci_core::metrics::on();
-            let mut spent = [0f64; 5];
-            let mut clock = |i: usize, since: std::time::Instant| {
-                if timed {
-                    spent[i] += since.elapsed().as_secs_f64();
-                }
-            };
-            for (k, email, ts) in items {
-                let ty = k.target_type.as_str();
-                let value = k.target_value.as_str();
+                .map_err(e)?,
+            )
+        } else {
+            None
+        };
+        let mut put = tx
+            .prepare_cached(
+                "INSERT INTO tombstones (tombstone_type, target_type, target_value, key, entry_id, value, timestamp, email)
+                 VALUES ('metadata', ?1, ?2, ?3, '', '', ?4, ?5)
+                 ON CONFLICT(tombstone_type, target_type, target_value, key, entry_id) DO UPDATE
+                 SET timestamp = excluded.timestamp, email = excluded.email",
+            )
+            .map_err(e)?;
+        let mut log = tx
+            .prepare_cached(
+                "INSERT INTO metadata_log (target_type, target_value, key, value, value_type, operation, email, timestamp)
+                 VALUES (?1, ?2, ?3, '', '', 'rm', ?4, ?5)",
+            )
+            .map_err(e)?;
+        let timed = vci_core::metrics::on();
+        let mut spent = [0f64; 5];
+        let mut clock = |i: usize, since: std::time::Instant| {
+            if timed {
+                spent[i] += since.elapsed().as_secs_f64();
+            }
+        };
+        for (k, email, ts) in items {
+            let ty = k.target_type.as_str();
+            let value = k.target_value.as_str();
+            if let Some(find_stmt) = find.as_mut() {
                 let t = std::time::Instant::now();
-                let id: Option<i64> = find
+                let id: Option<i64> = find_stmt
                     .query_row(rusqlite::params![ty, value, k.key], |r| r.get(0))
                     .map(Some)
                     .or_else(|err| match err {
@@ -5179,36 +5258,54 @@ impl<'a> AttestStore<'a> {
                 clock(0, t);
                 let t = std::time::Instant::now();
                 if let Some(id) = id {
-                    del_list.execute([id]).map_err(e)?;
-                    del_set.execute([id]).map_err(e)?;
-                    del_row.execute([id]).map_err(e)?;
+                    if let Some(s) = del_list.as_mut() {
+                        s.execute([id]).map_err(e)?;
+                    }
+                    if let Some(s) = del_set.as_mut() {
+                        s.execute([id]).map_err(e)?;
+                    }
+                    if let Some(s) = del_row.as_mut() {
+                        s.execute([id]).map_err(e)?;
+                    }
                 }
                 clock(1, t);
+            }
+            if let Some(del_m) = del_members.as_mut() {
                 let t = std::time::Instant::now();
-                del_members
+                del_m
                     .execute(rusqlite::params![ty, value, k.key])
                     .map_err(e)?;
                 clock(2, t);
-                let t = std::time::Instant::now();
-                put.execute(rusqlite::params![ty, value, k.key, ts, email])
-                    .map_err(e)?;
-                clock(3, t);
-                let t = std::time::Instant::now();
-                log.execute(rusqlite::params![ty, value, k.key, email, ts])
-                    .map_err(e)?;
-                clock(4, t);
             }
-            if timed {
-                vci_core::timing_line!(
-                    "apply records: find {:.2}s, delete rows {:.2}s, delete members {:.2}s, put {:.2}s, log {:.2}s",
-                    spent[0],
-                    spent[1],
-                    spent[2],
-                    spent[3],
-                    spent[4]
-                );
-            }
+            let t = std::time::Instant::now();
+            put.execute(rusqlite::params![ty, value, k.key, ts, email])
+                .map_err(e)?;
+            clock(3, t);
+            let t = std::time::Instant::now();
+            log.execute(rusqlite::params![ty, value, k.key, email, ts])
+                .map_err(e)?;
+            clock(4, t);
         }
+        if timed {
+            vci_core::timing_line!(
+                "apply records: find {:.2}s, delete rows {:.2}s, delete members {:.2}s, put {:.2}s, log {:.2}s",
+                spent[0],
+                spent[1],
+                spent[2],
+                spent[3],
+                spent[4]
+            );
+        }
+        Ok(())
+    }
+
+    fn apply_tombstones_batch(&self, items: &[(&Key, &str, i64)]) -> Result<bool, GitError> {
+        let Some((path, mut db)) = self.db_rw()? else {
+            return Ok(false);
+        };
+        let e = |err| sql_err(&path, err);
+        let tx = db.transaction().map_err(e)?;
+        Self::apply_tombstones_in_tx(&tx, &path, items, false)?;
         let t = std::time::Instant::now();
         tx.commit().map_err(e)?;
         if vci_core::metrics::on() {
@@ -5379,7 +5476,7 @@ impl<'a> AttestStore<'a> {
         inline_max: usize,
     ) -> Result<usize, GitError> {
         Ok(self
-            .mark_values_gated(entries, commit, now, inline_max, || Ok(true))?
+            .mark_values_gated(entries, commit, now, inline_max, |_| Ok(true))?
             .unwrap_or(0))
     }
 
@@ -5395,10 +5492,12 @@ impl<'a> AttestStore<'a> {
         commit: &str,
         now: i64,
         inline_max: usize,
-        gate: impl FnOnce() -> Result<bool, GitError>,
+        gate: impl FnOnce(
+            Option<(&rusqlite::Transaction<'_>, &Utf8Path, bool)>,
+        ) -> Result<bool, GitError>,
     ) -> Result<Option<usize>, GitError> {
         if entries.is_empty() {
-            return Ok(gate()?.then_some(0));
+            return Ok(gate(None)?.then_some(0));
         }
         let oids: BTreeSet<String> = entries.values().cloned().collect();
         let sizes = self.present_sizes(&oids)?;
@@ -5426,6 +5525,7 @@ impl<'a> AttestStore<'a> {
             })
             .map_err(|e| sql_err(&path, e))
         };
+        let store_was_empty = matches!(holds("metadata"), Ok(false));
         let deletes: Vec<&str> = [
             (
                 "list_values",
@@ -5450,54 +5550,60 @@ impl<'a> AttestStore<'a> {
         })
         .collect();
         let mut promised = 0;
-        for (k, oid) in entries {
-            let here = sizes.contains_key(oid);
-            promised += usize::from(!here);
-            // git-meta's parse reads a value blob as (lossy) UTF-8, and its
-            // merge keeps a value of up to its size limit in the row, as JSON.
-            let inline = read
-                .get(oid)
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .filter(|s| s.len() <= inline_max)
-                .map(|s| serde_json::to_string(&s))
-                .transpose()
-                .map_err(|e| GitError::Store(format!("encoding a value: {e}")))?;
-            let (value, git_ref) = match (&inline, here) {
-                (Some(json), _) => (json.as_str(), false),
-                (None, true) => (oid.as_str(), true),
-                (None, false) => ("", false),
-            };
-            let (ty, tv, key) = (k.target_type.as_str(), &k.target_value, &k.key);
-            // Prepared once for every row (2.11: a fresh clone's first fetch
-            // writes ~105,000 rows of a store shaped like vex's).
-            tx.prepare_cached(
-                "INSERT INTO metadata (target_type, target_value, key, value, value_type, last_timestamp, is_git_ref, is_promised, promised_commit, source_ref)
-                 VALUES (?1, ?2, ?3, ?4, 'string', ?5, ?6, ?7, ?8, NULL)
-                 ON CONFLICT(target_type, target_value, key) DO UPDATE
-                 SET value = excluded.value, value_type = 'string', last_timestamp = excluded.last_timestamp,
-                     is_git_ref = excluded.is_git_ref, is_promised = excluded.is_promised,
-                     promised_commit = excluded.promised_commit, source_ref = NULL",
-            )
-            .and_then(|mut stmt| stmt.execute(rusqlite::params![
-                    ty,
-                    tv,
-                    key,
-                    value,
-                    now,
-                    git_ref,
-                    !here,
-                    if here { None } else { Some(commit) },
-                ]))
-            .map_err(|e| sql_err(&path, e))?;
-            for sql in &deletes {
-                tx.prepare_cached(sql)
-                    .and_then(|mut stmt| stmt.execute(rusqlite::params![ty, tv, key]))
+        {
+            let mut upsert = tx
+                .prepare_cached(
+                    "INSERT INTO metadata (target_type, target_value, key, value, value_type, last_timestamp, is_git_ref, is_promised, promised_commit, source_ref)
+                     VALUES (?1, ?2, ?3, ?4, 'string', ?5, ?6, ?7, ?8, NULL)
+                     ON CONFLICT(target_type, target_value, key) DO UPDATE
+                     SET value = excluded.value, value_type = 'string', last_timestamp = excluded.last_timestamp,
+                         is_git_ref = excluded.is_git_ref, is_promised = excluded.is_promised,
+                         promised_commit = excluded.promised_commit, source_ref = NULL",
+                )
+                .map_err(|e| sql_err(&path, e))?;
+            let mut del_stmts: Vec<rusqlite::CachedStatement<'_>> = deletes
+                .iter()
+                .map(|sql| tx.prepare_cached(sql).map_err(|e| sql_err(&path, e)))
+                .collect::<Result<_, _>>()?;
+            for (k, oid) in entries {
+                let here = sizes.contains_key(oid);
+                promised += usize::from(!here);
+                // git-meta's parse reads a value blob as (lossy) UTF-8, and its
+                // merge keeps a value of up to its size limit in the row, as JSON.
+                let inline = read
+                    .get(oid)
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .filter(|s| s.len() <= inline_max)
+                    .map(|s| serde_json::to_string(&s))
+                    .transpose()
+                    .map_err(|e| GitError::Store(format!("encoding a value: {e}")))?;
+                let (value, git_ref) = match (&inline, here) {
+                    (Some(json), _) => (json.as_str(), false),
+                    (None, true) => (oid.as_str(), true),
+                    (None, false) => ("", false),
+                };
+                let (ty, tv, key) = (k.target_type.as_str(), &k.target_value, &k.key);
+                upsert
+                    .execute(rusqlite::params![
+                        ty,
+                        tv,
+                        key,
+                        value,
+                        now,
+                        git_ref,
+                        !here,
+                        if here { None } else { Some(commit) },
+                    ])
                     .map_err(|e| sql_err(&path, e))?;
+                for stmt in &mut del_stmts {
+                    stmt.execute(rusqlite::params![ty, tv, key])
+                        .map_err(|e| sql_err(&path, e))?;
+                }
             }
         }
         // Dropped without a commit (a gate that fails or says no): rolled
         // back.
-        if !gate()? {
+        if !gate(Some((&tx, &path, store_was_empty)))? {
             return Ok(None);
         }
         tx.commit().map_err(|e| sql_err(&path, e))?;
@@ -6143,9 +6249,16 @@ impl<'a> AttestStore<'a> {
         if self.config_get(&format!("{section}.promisor"))?.as_deref() == Some("true") {
             return Ok(());
         }
-        self.config_set(&format!("{section}.skipFetchAll"), "true")?;
-        self.config_set(&format!("{section}.skipDefaultUpdate"), "true")?;
-        self.config_set(&format!("{section}.promisor"), "true")
+        self.config_set_entries(&[
+            ("remote", Some(NO_LAZY_FETCH_REMOTE), "skipFetchAll", "true"),
+            (
+                "remote",
+                Some(NO_LAZY_FETCH_REMOTE),
+                "skipDefaultUpdate",
+                "true",
+            ),
+            ("remote", Some(NO_LAZY_FETCH_REMOTE), "promisor", "true"),
+        ])
     }
 
     /// Make `commit`'s whole tree present (not its values): a commit fetched
@@ -6578,8 +6691,7 @@ impl<'a> AttestStore<'a> {
         }
     }
 
-    fn config_set(&self, key: &str, value: &str) -> Result<(), GitError> {
-        self.repo.git().args(["config", key, value]).run()?;
+    fn invalidate_config_cache(&self) {
         // The stamp check also drops a stale entry. Clearing here covers a
         // write whose config files this process cannot fingerprint.
         let root = self.repo.root();
@@ -6594,6 +6706,22 @@ impl<'a> AttestStore<'a> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(root);
+    }
+
+    fn config_set_entries(
+        &self,
+        entries: &[(&str, Option<&str>, &str, &str)],
+    ) -> Result<(), GitError> {
+        if crate::gix_read::config_set_entries(self.repo.root(), entries).is_none() {
+            for (section, sub, key, value) in entries {
+                let full_key = match sub {
+                    Some(s) => format!("{section}.{s}.{key}"),
+                    None => format!("{section}.{key}"),
+                };
+                self.repo.git().args(["config", &full_key, value]).run()?;
+            }
+        }
+        self.invalidate_config_cache();
         Ok(())
     }
 
@@ -6770,15 +6898,16 @@ impl<'a> AttestStore<'a> {
         } else {
             format!("refs/{ns}/remotes/main")
         };
-        self.config_set(&format!("remote.{name}.url"), url)?;
-        self.config_set(
-            &format!("remote.{name}.fetch"),
-            &format!("+refs/{ns}/main:{tracking}"),
-        )?;
-        self.config_set(&format!("remote.{name}.meta"), "true")?;
+        let fetch_spec = format!("+refs/{ns}/main:{tracking}");
+        let mut entries = vec![
+            ("remote", Some(name.as_str()), "url", url),
+            ("remote", Some(name.as_str()), "fetch", fetch_spec.as_str()),
+            ("remote", Some(name.as_str()), "meta", "true"),
+        ];
         if side {
-            self.config_set(&format!("remote.{name}.metaside"), "true")?;
+            entries.push(("remote", Some(name.as_str()), "metaside", "true"));
         }
+        self.config_set_entries(&entries)?;
         Ok(name)
     }
 
@@ -6908,6 +7037,17 @@ impl<'a> AttestStore<'a> {
         Ok(())
     }
 
+    fn update_ref(&self, refname: &str, new: &str, why: &str) -> Result<(), GitError> {
+        if crate::gix_read::update_ref(self.repo.root(), refname, new, why).is_some() {
+            return Ok(());
+        }
+        self.repo
+            .git()
+            .args(["update-ref", "-m", why, refname, new])
+            .run()?;
+        Ok(())
+    }
+
     /// Point `refname` at `new` if it still points at `old` (`None`: delete).
     fn cas_ref(
         &self,
@@ -6916,6 +7056,9 @@ impl<'a> AttestStore<'a> {
         old: &str,
         why: &str,
     ) -> Result<(), GitError> {
+        if let Some(res) = crate::gix_read::cas_ref(self.repo.root(), refname, new, old, why) {
+            return res.map_err(GitError::Meta);
+        }
         let git = self.repo.git();
         match new {
             Some(n) => git.args(["update-ref", "-m", why, refname, n, old]).run()?,
@@ -6947,24 +7090,41 @@ impl<'a> AttestStore<'a> {
     /// target it cannot serialize fails every later serialization).
     /// The keys `commit`'s tree holds, from its paths (see [`KeySnapshot`]).
     fn snapshot_keys(&self, commit: &str) -> Result<KeySnapshot, GitError> {
-        let tree = self.commit_tree_oid(commit)?;
-        // The listing of the tree listed last time, brought up to date by
-        // the difference between the two (2.7.31: `ls-tree -r` of vex's
-        // 50,000 entries took about a second on every fetch; the entries
-        // that change between two fetches are a few hundred).
-        let listing = match self.cached_tree_listing(commit, &tree) {
-            Some(l) => l,
+        self.snapshot_keys_with_preloaded(commit, None)
+    }
+
+    fn snapshot_keys_with_preloaded(
+        &self,
+        commit: &str,
+        preloaded: Option<(String, Vec<u8>)>,
+    ) -> Result<KeySnapshot, GitError> {
+        let (tree, listing) = match preloaded {
+            Some((tree, listing)) => {
+                self.store_tree_listing(commit, &tree, &listing);
+                (tree, listing)
+            }
             None => {
-                let l = match crate::gix_read::ls_tree_recursive(self.repo.root(), &tree) {
+                let tree = self.commit_tree_oid(commit)?;
+                // The listing of the tree listed last time, brought up to date by
+                // the difference between the two (2.7.31: `ls-tree -r` of vex's
+                // 50,000 entries took about a second on every fetch; the entries
+                // that change between two fetches are a few hundred).
+                let listing = match self.cached_tree_listing(commit, &tree) {
                     Some(l) => l,
-                    None => self
-                        .repo
-                        .git()
-                        .args(["ls-tree", "-r", "-z", "--full-tree", &tree])
-                        .run()?,
+                    None => {
+                        let l = match crate::gix_read::ls_tree_recursive(self.repo.root(), &tree) {
+                            Some(l) => l,
+                            None => self
+                                .repo
+                                .git()
+                                .args(["ls-tree", "-r", "-z", "--full-tree", &tree])
+                                .run()?,
+                        };
+                        self.store_tree_listing(commit, &tree, &l);
+                        l
+                    }
                 };
-                self.store_tree_listing(commit, &tree, &l);
-                l
+                (tree, listing)
             }
         };
         let records = split_ls_tree(&listing);
@@ -6977,12 +7137,15 @@ impl<'a> AttestStore<'a> {
         let mut manifest_blobs = BTreeMap::new();
         let mut object_blobs = BTreeMap::new();
         let mut others = Vec::new();
-        for (_, _, oid, path) in &records {
+        let mut non_canonical: Option<String> = None;
+        let mut parts: Vec<&str> = Vec::with_capacity(8);
+        for (mode, _, oid, path) in &records {
             let oid_str = || String::from_utf8_lossy(oid).into_owned();
             let reason = match std::str::from_utf8(path) {
                 Err(_) => Some("name is not UTF-8"),
                 Ok(p) => {
-                    let parts: Vec<&str> = p.split('/').collect();
+                    parts.clear();
+                    parts.extend(p.split('/'));
                     match parse_path_parts(&parts) {
                         Ok((ty, value, _)) if !valid_target(&ty, &value) => {
                             Some("target git-meta cannot serialize")
@@ -6997,6 +7160,29 @@ impl<'a> AttestStore<'a> {
                                 PathKey::Value(k) => {
                                     let k = key(k);
                                     if valid_key(&k) {
+                                        if non_canonical.is_none() {
+                                            if *mode != b"100644" {
+                                                non_canonical = Some(format!(
+                                                    "{p} (A 000000 -> {})",
+                                                    String::from_utf8_lossy(mode)
+                                                ));
+                                            } else {
+                                                let target = k.to_target();
+                                                let canonical = guarded(
+                                                    "building a git-meta tree path",
+                                                    || {
+                                                        git_meta_lib::tree_paths::tree_path(
+                                                            &target, &k.key,
+                                                        )
+                                                    },
+                                                );
+                                                if canonical.ok().as_deref() != Some(p) {
+                                                    non_canonical = Some(format!(
+                                                        "{p} (not the path git-meta writes for its key)"
+                                                    ));
+                                                }
+                                            }
+                                        }
                                         if k.target_type == TargetType::Project
                                             && let Some(root) = parse_manifest_key(&k.key)
                                         {
@@ -7009,13 +7195,40 @@ impl<'a> AttestStore<'a> {
                                         }
                                         value_blobs.insert(k.clone(), oid_str());
                                         values.insert(k);
+                                    } else if non_canonical.is_none() {
+                                        non_canonical = Some(p.to_owned());
                                     }
                                 }
                                 PathKey::Tombstone(k) => {
                                     let k = key(k);
                                     if valid_key(&k) {
+                                        if non_canonical.is_none() {
+                                            if *mode != b"100644" {
+                                                non_canonical = Some(format!(
+                                                    "{p} (A 000000 -> {})",
+                                                    String::from_utf8_lossy(mode)
+                                                ));
+                                            } else {
+                                                let target = k.to_target();
+                                                let canonical = guarded(
+                                                    "building a git-meta tree path",
+                                                    || {
+                                                        git_meta_lib::tree_paths::tombstone_path(
+                                                            &target, &k.key,
+                                                        )
+                                                    },
+                                                );
+                                                if canonical.ok().as_deref() != Some(p) {
+                                                    non_canonical = Some(format!(
+                                                        "{p} (not the path git-meta writes for its key)"
+                                                    ));
+                                                }
+                                            }
+                                        }
                                         tombstone_blobs.insert(k.clone(), oid_str());
                                         tombstones.insert(k);
+                                    } else if non_canonical.is_none() {
+                                        non_canonical = Some(p.to_owned());
                                     }
                                 }
                                 PathKey::Other => others.push(p.to_owned()),
@@ -7072,6 +7285,7 @@ impl<'a> AttestStore<'a> {
             manifest_blobs,
             object_blobs,
             others,
+            non_canonical,
             bad,
             clean_tree,
         })
@@ -7188,25 +7402,33 @@ impl<'a> AttestStore<'a> {
     /// Keep `tree`'s (`commit`'s) `ls-tree -r -z` listing in the store (see
     /// [`AttestStore::cached_tree_listing`]), replacing the one kept.
     fn store_tree_listing(&self, commit: &str, tree: &str, listing: &[u8]) {
-        let Ok(Some((_, db))) = self.db_rw() else {
+        let Ok(Some((_, mut db))) = self.db_rw() else {
             return;
         };
-        if Self::tree_cache_schema(&db).is_err() {
+        let has_table: bool = db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vci_tree_listing')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has_table && Self::tree_cache_schema(&db).is_err() {
             return;
         }
-        let _ = db.execute_batch("DELETE FROM vci_tree_listing;");
-        let _ = db.execute(
-            "INSERT INTO vci_tree_listing (commit_id, tree, listing) VALUES (?1, ?2, ?3)",
-            rusqlite::params![commit, tree, listing],
-        );
+        if let Ok(tx) = db.transaction() {
+            let _ = tx.execute("DELETE FROM vci_tree_listing", []);
+            let _ = tx.execute(
+                "INSERT INTO vci_tree_listing (commit_id, tree, listing) VALUES (?1, ?2, ?3)",
+                rusqlite::params![commit, tree, listing],
+            );
+            let _ = tx.commit();
+        }
     }
 
     fn tree_cache_schema(db: &rusqlite::Connection) -> rusqlite::Result<()> {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS vci_tree_listing (
-               commit_id TEXT NOT NULL, tree TEXT NOT NULL, listing BLOB NOT NULL);
-             DROP TABLE IF EXISTS vci_tree;
-             DROP TABLE IF EXISTS vci_tree_at;",
+               commit_id TEXT NOT NULL, tree TEXT NOT NULL, listing BLOB NOT NULL);",
         )
     }
 
@@ -7523,14 +7745,16 @@ impl<'a> AttestStore<'a> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "serialize_checked");
         self.recover_serialize_journal()?;
         let prev = self.read_ref(local_ref)?;
+        let r = self.serialize_checked_inner(session, local_ref, prev.clone());
         // A commit built from a store that covered the previous one (its
         // values from the store's rows, the subtrees it reuses from that
-        // commit) is covered too (2.7.5).
-        let covered = prev.is_some() && self.covered_commit() == prev;
-        let r = self.serialize_checked_inner(session, local_ref, prev);
+        // commit) is covered too (2.7.5). Only query/update `vci_covered` when
+        // serialization actually moved `local_ref` to a new commit.
         if r.is_ok()
-            && covered
+            && let Some(prev_oid) = prev.as_deref()
             && let Ok(Some(now)) = self.read_ref(local_ref)
+            && now != prev_oid
+            && self.covered_commit().as_deref() == Some(prev_oid)
         {
             self.set_covered_commit(&now);
         }
@@ -8228,6 +8452,37 @@ impl<'a> AttestStore<'a> {
             }
         }
         let n = by_oid.len() + by_bytes.len() + removed.len();
+        // For small batches (typical incremental `vci run` + `vci push`), write
+        // blobs, changed subtrees, and the commit directly in-process via `gix`
+        // to avoid spawning `git fast-import` + `git update-ref -d`. Larger
+        // batches keep `git fast-import` so they land in one packfile (2.7.28).
+        const GIX_SERIALIZE_MAX_ENTRIES: usize = 128;
+        if n <= GIX_SERIALIZE_MAX_ENTRIES {
+            let msg = format!("vci: serialize {n} change(s)");
+            if let Some(res) = crate::gix_read::write_tree_and_commit(
+                self.repo.root(),
+                prev.as_deref(),
+                &by_oid,
+                &by_bytes,
+                &removed,
+                &msg,
+                now_ms() / 1000,
+            ) {
+                if let Some(commit) = res {
+                    self.cas_ref(
+                        local_ref,
+                        Some(&commit),
+                        prev.as_deref().unwrap_or(ABSENT_REF),
+                        "vci: serialize",
+                    )?;
+                    if prev.as_deref().is_some_and(|p| self.known_complete(p)) {
+                        self.mark_complete(&commit);
+                    }
+                }
+                Self::mark_serialized(store, now);
+                return Ok(Some(n));
+            }
+        }
         // One `git fast-import` writes the blobs, the trees on their paths
         // and the commit as a single pack (2.7.28: through gix each was a
         // loose object, tens of thousands for a run's 8,000 entries on
@@ -8479,7 +8734,9 @@ impl<'a> AttestStore<'a> {
             )));
         }
         let commit = self.read_ref(&tmp_ref)?;
-        let _ = self.repo.git().args(["update-ref", "-d", &tmp_ref]).run();
+        if crate::gix_read::delete_ref(self.repo.root(), &tmp_ref).is_none() {
+            let _ = self.repo.git().args(["update-ref", "-d", &tmp_ref]).run();
+        }
         let Some(commit) = commit else {
             return Err(GitError::Meta("git fast-import wrote no commit".to_owned()));
         };
@@ -9023,16 +9280,7 @@ impl<'a> AttestStore<'a> {
         let found = match coalesced {
             Some(crate::fetch_v2::ColdFetchOutcome::MissingRef) => false,
             Some(crate::fetch_v2::ColdFetchOutcome::Fetched { tip }) => {
-                self.repo
-                    .git()
-                    .args([
-                        "update-ref",
-                        "-m",
-                        "vci: coalesced metadata fetch",
-                        &tracking,
-                        &tip,
-                    ])
-                    .run()?;
+                self.update_ref(&tracking, &tip, "vci: coalesced metadata fetch")?;
                 true
             }
             None => {
@@ -9059,12 +9307,32 @@ impl<'a> AttestStore<'a> {
             self.cas_ref(&tracking, None, stale, "vci: remote metadata ref absent")?;
         }
         failpoint("fetch-after-git-fetch");
+        // Verify tip tree completeness; if `gix_read::ls_tree_recursive`
+        // succeeds in one pass, the tree is already locally complete and we
+        // reuse its listing directly in `snapshot_keys` (avoiding a duplicate
+        // recursive tree walk).
+        let mut preloaded_listing: Option<(String, String, Vec<u8>)> = None;
+        let mut tip_complete = false;
         if found && let Some(tip) = self.read_ref(&tracking)? {
+            let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.complete_tip_tree");
             let t = std::time::Instant::now();
-            self.complete_tree(name, &tip)?;
+            if self.known_complete(&tip) {
+                tip_complete = true;
+            } else if let Some(Some(tree)) = crate::gix_read::commit_tree(self.repo.root(), &tip)
+                && let Some(listing) = crate::gix_read::ls_tree_recursive(self.repo.root(), &tree)
+            {
+                preloaded_listing = Some((tip, tree, listing));
+                tip_complete = true;
+            } else {
+                self.complete_tree(name, &tip)?;
+                tip_complete = true;
+            }
             step("complete the tip's tree", t);
         }
-        let purged = self.purge_unserializable_rows()?;
+        let purged = {
+            let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.purge_pre");
+            self.purge_unserializable_rows()?
+        };
         if purged > 0 {
             report.warn(format!(
                 "removed {purged} entr{} from the local git-meta store whose target git-meta cannot serialize (left by an earlier fetch of a malformed tree)",
@@ -9072,7 +9340,10 @@ impl<'a> AttestStore<'a> {
             ));
         }
         // A fresh session sees the objects the fetch just wrote.
-        let mut session = self.session()?;
+        let mut session = {
+            let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.session_open");
+            self.session()?
+        };
         let mut remote_deleted = BTreeSet::new();
         let mut tip_snap: Option<KeySnapshot> = None;
         let raw_tip = if found {
@@ -9086,12 +9357,21 @@ impl<'a> AttestStore<'a> {
         // push, and every CI plan listed the tip, 0.85 s).
         let unchanged =
             raw_tip.is_some() && (raw_tip == previous || raw_tip == self.read_ref(&local_ref)?);
+        if unchanged && let Some((c, _, _)) = preloaded_listing.take() {
+            self.mark_complete(&c);
+        }
         if found
             && !unchanged
             && let Some(tip) = raw_tip.clone()
         {
             let t = std::time::Instant::now();
-            let snap = self.snapshot_keys(&tip)?;
+            let snap = {
+                let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.snapshot_keys");
+                let pre = preloaded_listing
+                    .take()
+                    .and_then(|(c, tree, listing)| (c == tip).then_some((tree, listing)));
+                self.snapshot_keys_with_preloaded(&tip, pre)?
+            };
             step("list the tip's keys", t);
             if let Some(clean) = &snap.clean_tree {
                 // Merge a copy of the tip without what git-meta cannot read:
@@ -9269,6 +9549,7 @@ impl<'a> AttestStore<'a> {
                     &tracking,
                     tip,
                     snap,
+                    tip_complete,
                     &last_fetched,
                     report,
                 ) {
@@ -9336,14 +9617,26 @@ impl<'a> AttestStore<'a> {
                 );
             }
             let t = std::time::Instant::now();
-            if self.purge_unserializable_rows()? > 0 {
+            if lazy.is_none() && {
+                let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.purge_post");
+                self.purge_unserializable_rows()?
+            } > 0
+            {
                 report.warn(
                     "removed entries the merge wrote that git-meta cannot serialize".to_owned(),
                 );
             }
             step("purge what git-meta cannot serialize", t);
             let t = std::time::Instant::now();
-            if !side {
+            // On a cold non-merged lazy fetch into an initially empty store,
+            // every live manifest/object blob in `tip` was just written as a
+            // value (never tombstoned) and nothing existed beforehand to drop.
+            let skip_restore = lazy.as_ref().is_some_and(|m| !m.merged)
+                && local_before.is_none()
+                && manifests_before.is_empty()
+                && objects_before.is_empty();
+            if !side && !skip_restore {
+                let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.restore_referenced");
                 let back = self.restore_referenced_manifests(
                     &session,
                     name,
@@ -9438,7 +9731,10 @@ impl<'a> AttestStore<'a> {
             step("restore values lost without a deletion record", t);
         }
         let t = std::time::Instant::now();
-        self.settings_warnings(&session, report);
+        {
+            let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.settings_warnings");
+            self.settings_warnings(&session, report);
+        }
         step("settings warnings", t);
         Ok(Round {
             found,
@@ -10090,6 +10386,7 @@ impl<'a> AttestStore<'a> {
         tracking: &str,
         tip: &str,
         tip_snap: &KeySnapshot,
+        tip_complete: bool,
         last_fetched: &[String],
         report: &mut Report,
     ) -> Result<Option<Materialized>, GitError> {
@@ -10191,60 +10488,79 @@ impl<'a> AttestStore<'a> {
             tip_snap
         };
         part("list the merged tree's keys");
-        let raw = match crate::gix_read::diff_commits_raw(
-            self.repo.root(),
-            from_commit.as_deref(),
-            &to_commit,
-        ) {
-            Some(r) => r,
-            None => {
-                let from_tree = match &from_commit {
-                    None => self.empty_tree()?,
-                    Some(l) => format!("{l}^{{tree}}"),
-                };
-                self.repo
-                    .git()
-                    .args(["diff-tree", "-r", "-z", "--no-renames", "--no-commit-id"])
-                    .arg(&from_tree)
-                    .arg(format!("{to_commit}^{{tree}}"))
-                    .run()?
-            }
-        };
-        let Some(changes) = Self::tree_changes(&raw) else {
-            return fallback("git diff-tree output".to_owned());
-        };
         let mut values: BTreeMap<Key, String> = BTreeMap::new();
         let mut changed_tombstones: BTreeMap<Key, String> = BTreeMap::new();
         let mut removed: Vec<Key> = Vec::new();
         let mut dropped_records: Vec<Key> = Vec::new();
-        for ([status, old_mode, new_mode, oid], path) in changes {
-            let (key, tombstone) = match Self::classify_change(status, old_mode, new_mode, path) {
-                Err(why) => return fallback(why),
-                Ok(None) => continue,
-                Ok(Some(c)) => c,
+        // On a cold fetch from nothing whose snapshot already validated every
+        // entry's mode, key, and canonical git-meta path, reuse `to_snap`'s
+        // parsed maps directly instead of walking the tree and re-parsing all
+        // paths a second time.
+        if from_commit.is_none()
+            && !merged
+            && to_snap.bad.is_empty()
+            && to_snap.others.is_empty()
+            && to_snap.non_canonical.is_none()
+        {
+            values = to_snap.value_blobs.clone();
+            changed_tombstones = to_snap.tombstone_blobs.clone();
+        } else {
+            let raw = {
+                let _s =
+                    vci_core::span!(debug, "vci.git_meta", op = "materialize.diff_commits_raw");
+                match crate::gix_read::diff_commits_raw(
+                    self.repo.root(),
+                    from_commit.as_deref(),
+                    &to_commit,
+                ) {
+                    Some(r) => r,
+                    None => {
+                        let from_tree = match &from_commit {
+                            None => self.empty_tree()?,
+                            Some(l) => format!("{l}^{{tree}}"),
+                        };
+                        self.repo
+                            .git()
+                            .args(["diff-tree", "-r", "-z", "--no-renames", "--no-commit-id"])
+                            .arg(&from_tree)
+                            .arg(format!("{to_commit}^{{tree}}"))
+                            .run()?
+                    }
+                }
             };
-            if status == "D" && tombstone {
-                // A deletion record the tree no longer has: the value is set
-                // again (the value's own change sets it), or the record was
-                // dropped (2.7.20: a push drops the old ones), and is dropped
-                // here too rather than stamped as a new deletion.
-                if !to_snap.values.contains(&key) {
-                    dropped_records.push(key);
+            let Some(changes) = Self::tree_changes(&raw) else {
+                return fallback("git diff-tree output".to_owned());
+            };
+            for ([status, old_mode, new_mode, oid], path) in changes {
+                let (key, tombstone) = match Self::classify_change(status, old_mode, new_mode, path)
+                {
+                    Err(why) => return fallback(why),
+                    Ok(None) => continue,
+                    Ok(Some(c)) => c,
+                };
+                if status == "D" && tombstone {
+                    // A deletion record the tree no longer has: the value is set
+                    // again (the value's own change sets it), or the record was
+                    // dropped (2.7.20: a push drops the old ones), and is dropped
+                    // here too rather than stamped as a new deletion.
+                    if !to_snap.values.contains(&key) {
+                        dropped_records.push(key);
+                    }
+                } else if status == "D" {
+                    // The tree no longer has the value. Still holding it (under
+                    // another spelling of its path) is not something to guess.
+                    if to_snap.values.contains(&key) {
+                        return fallback(String::from_utf8_lossy(path).into_owned());
+                    }
+                    removed.push(key);
+                } else if tombstone {
+                    changed_tombstones.insert(key, oid.to_owned());
+                } else {
+                    if !to_snap.values.contains(&key) {
+                        return fallback(String::from_utf8_lossy(path).into_owned());
+                    }
+                    values.insert(key, oid.to_owned());
                 }
-            } else if status == "D" {
-                // The tree no longer has the value. Still holding it (under
-                // another spelling of its path) is not something to guess.
-                if to_snap.values.contains(&key) {
-                    return fallback(String::from_utf8_lossy(path).into_owned());
-                }
-                removed.push(key);
-            } else if tombstone {
-                changed_tombstones.insert(key, oid.to_owned());
-            } else {
-                if !to_snap.values.contains(&key) {
-                    return fallback(String::from_utf8_lossy(path).into_owned());
-                }
-                values.insert(key, oid.to_owned());
             }
         }
         // In one tree a value wins over a deletion record of its key.
@@ -10311,59 +10627,106 @@ impl<'a> AttestStore<'a> {
             Unreadable(String),
             NotFetched(String),
         }
+        let email = session.email().to_owned();
+        // The values deleted now are stamped after the tree's records, as
+        // git-meta does; a merge keeps the deletion record its tree holds.
+        // (A fast-forward stamps them with this merge's time and email even
+        // when the tree holds a record, as git-meta's does, and the next
+        // merge sets them back to the tree's: 3,099 records on every vex
+        // plan, which 2.7.22 makes a cheap update.)
+        let legacy: Vec<&Key> = removed
+            .iter()
+            .filter(|k| !(merged && to_snap.tombstones.contains(*k)))
+            .collect();
+        let mut tombstones_applied_in_tx = false;
         let mut records: Option<Records> = None;
         let mut fetch_secs = 0.0;
-        let promised = std::thread::scope(|s| {
-            let fetching = s.spawn(|| {
-                let t = std::time::Instant::now();
-                (self.ensure_blobs_with(remote, &oids, false), t.elapsed())
-            });
-            let mut fetching = Some(fetching);
-            let mut fetched = None;
-            if !overlap && let Some(h) = fetching.take() {
-                fetched = Some(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
-            }
-            self.mark_values_gated(&values, &to_commit, now, inline_max, || {
-                let (got, took) = match (fetched, fetching) {
-                    (Some(f), _) => f,
-                    (None, Some(h)) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
-                    (None, None) => unreachable!("the deletion records' fetch is joined once"),
-                };
-                fetch_secs = took.as_secs_f64();
-                let (have, _, error) = got?;
-                if let Some(e) = error
-                    && changed_tombstones.values().any(|o| !have.contains(o))
-                {
-                    records = Some(Records::NotFetched(e));
-                    return Ok(false);
+        let promised = {
+            let _s = vci_core::span!(
+                debug,
+                "vci.git_meta",
+                op = "materialize.mark_and_read_tombstones"
+            );
+            std::thread::scope(|s| {
+                let fetching = s.spawn(|| {
+                    let t = std::time::Instant::now();
+                    (self.ensure_blobs_with(remote, &oids, false), t.elapsed())
+                });
+                let mut fetching = Some(fetching);
+                let mut fetched = None;
+                if !overlap && let Some(h) = fetching.take() {
+                    fetched = Some(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
                 }
-                let read = self.read_blobs(&oids)?;
-                let tombstone = |oid: &String| {
-                    read.get(oid)
-                        .and_then(|b| serde_json::from_slice::<Tombstone>(b).ok())
-                };
-                let mut tombstones: BTreeMap<Key, Tombstone> = BTreeMap::new();
-                for (k, oid) in &changed_tombstones {
-                    let Some(t) = tombstone(oid) else {
-                        records = Some(Records::Unreadable(format!(
-                            "the deletion record of {} {} (unreadable)",
-                            target_label(&k.to_target()),
-                            k.key
-                        )));
-                        return Ok(false);
+                self.mark_values_gated(&values, &to_commit, now, inline_max, |tx_ctx| {
+                    let (got, took) = match (fetched, fetching) {
+                        (Some(f), _) => f,
+                        (None, Some(h)) => {
+                            h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+                        }
+                        (None, None) => unreachable!("the deletion records' fetch is joined once"),
                     };
-                    tombstones.insert(k.clone(), t);
-                }
-                // git-meta's parse skips a record it cannot read.
-                let restamped: Vec<(Key, Tombstone)> = restamp
-                    .iter()
-                    .filter_map(|(k, oid)| tombstone(oid).map(|t| (k.clone(), t)))
-                    .filter(|(k, t)| held.get(k) != Some(t))
-                    .collect();
-                records = Some(Records::Read(tombstones, restamped));
-                Ok(true)
+                    fetch_secs = took.as_secs_f64();
+                    let (have, _, error) = got?;
+                    if let Some(e) = error
+                        && changed_tombstones.values().any(|o| !have.contains(o))
+                    {
+                        records = Some(Records::NotFetched(e));
+                        return Ok(false);
+                    }
+                    let read = self.read_blobs(&oids)?;
+                    let tombstone = |oid: &String| {
+                        read.get(oid)
+                            .and_then(|b| serde_json::from_slice::<Tombstone>(b).ok())
+                    };
+                    let mut tombstones: BTreeMap<Key, Tombstone> = BTreeMap::new();
+                    for (k, oid) in &changed_tombstones {
+                        let Some(t) = tombstone(oid) else {
+                            records = Some(Records::Unreadable(format!(
+                                "the deletion record of {} {} (unreadable)",
+                                target_label(&k.to_target()),
+                                k.key
+                            )));
+                            return Ok(false);
+                        };
+                        tombstones.insert(k.clone(), t);
+                    }
+                    // git-meta's parse skips a record it cannot read.
+                    let restamped: Vec<(Key, Tombstone)> = restamp
+                        .iter()
+                        .filter_map(|(k, oid)| tombstone(oid).map(|t| (k.clone(), t)))
+                        .filter(|(k, t)| held.get(k) != Some(t))
+                        .collect();
+                    // Apply deletion records inside the same SQLite transaction as
+                    // `metadata` inserts (avoids a second DB open + WAL commit, and
+                    // skips redundant metadata lookups when the store was empty and
+                    // `legacy` is empty).
+                    if let Some((tx, db_path, store_was_empty)) = tx_ctx {
+                        let batch: Vec<(&Key, &str, i64)> = tombstones
+                            .iter()
+                            .map(|(k, t)| (k, t.email.as_str(), t.timestamp))
+                            .chain(
+                                restamped
+                                    .iter()
+                                    .map(|(k, t)| (k, t.email.as_str(), t.timestamp)),
+                            )
+                            .chain(legacy.iter().map(|k| (*k, email.as_str(), now)))
+                            .collect();
+                        if !batch.is_empty() {
+                            let _s = vci_core::span!(
+                                debug,
+                                "vci.git_meta",
+                                op = "materialize.apply_tombstones"
+                            );
+                            let metadata_disjoint = store_was_empty && legacy.is_empty();
+                            Self::apply_tombstones_in_tx(tx, db_path, &batch, metadata_disjoint)?;
+                        }
+                        tombstones_applied_in_tx = true;
+                    }
+                    records = Some(Records::Read(tombstones, restamped));
+                    Ok(true)
+                })
             })
-        })?;
+        }?;
         let (tombstones, restamped, promised) = match (records, promised) {
             (Some(Records::Read(t, r)), Some(p)) => (t, r, p),
             (Some(Records::Unreadable(why)), _) => return fallback(why),
@@ -10382,17 +10745,6 @@ impl<'a> AttestStore<'a> {
         part(&format!(
             "mark the changed values and fetch and read changed deletion records (the fetch {fetch_secs:.2}s)"
         ));
-        let email = session.email().to_owned();
-        // The values deleted now are stamped after the tree's records, as
-        // git-meta does; a merge keeps the deletion record its tree holds.
-        // (A fast-forward stamps them with this merge's time and email even
-        // when the tree holds a record, as git-meta's does, and the next
-        // merge sets them back to the tree's: 3,099 records on every vex
-        // plan, which 2.7.22 makes a cheap update.)
-        let legacy: Vec<&Key> = removed
-            .iter()
-            .filter(|k| !(merged && to_snap.tombstones.contains(*k)))
-            .collect();
         // (A fast-forward stamps a value whose record the tree holds too,
         // as git-meta's does; that one was not dropped without a record.)
         // A merge on the tip this clone last fetched before a rewrite
@@ -10419,22 +10771,32 @@ impl<'a> AttestStore<'a> {
             ));
         }
         // In git-meta's order: the tree's records, the restamped ones, then
-        // the values deleted now; in one transaction (2.7.9).
-        let batch: Vec<(&Key, &str, i64)> = tombstones
-            .iter()
-            .map(|(k, t)| (k, t.email.as_str(), t.timestamp))
-            .chain(
-                restamped
-                    .iter()
-                    .map(|(k, t)| (k, t.email.as_str(), t.timestamp)),
-            )
-            .chain(legacy.iter().map(|k| (*k, email.as_str(), now)))
-            .collect();
-        if !batch.is_empty() && !self.apply_tombstones_batch(&batch)? {
-            for (k, mail, ts) in &batch {
-                guarded("applying a deletion record", || {
-                    store.apply_tombstone(&k.to_target(), &k.key, mail, *ts)
-                })?;
+        // the values deleted now; in one transaction (2.7.9). When `values`
+        // was empty, `mark_values_gated` did not open a transaction so we apply
+        // them here.
+        if !tombstones_applied_in_tx {
+            let batch: Vec<(&Key, &str, i64)> = tombstones
+                .iter()
+                .map(|(k, t)| (k, t.email.as_str(), t.timestamp))
+                .chain(
+                    restamped
+                        .iter()
+                        .map(|(k, t)| (k, t.email.as_str(), t.timestamp)),
+                )
+                .chain(legacy.iter().map(|k| (*k, email.as_str(), now)))
+                .collect();
+            if !batch.is_empty()
+                && !{
+                    let _s =
+                        vci_core::span!(debug, "vci.git_meta", op = "materialize.apply_tombstones");
+                    self.apply_tombstones_batch(&batch)?
+                }
+            {
+                for (k, mail, ts) in &batch {
+                    guarded("applying a deletion record", || {
+                        store.apply_tombstone(&k.to_target(), &k.key, mail, *ts)
+                    })?;
+                }
             }
         }
         if !dropped_records.is_empty() {
@@ -10454,40 +10816,38 @@ impl<'a> AttestStore<'a> {
         }
         // The tip itself, or a commit git built from the tip's and the
         // local commit's trees: complete when they are (2.7.23).
-        if self.known_complete(tip) && local.as_deref().is_none_or(|l| self.known_complete(l)) {
-            self.mark_complete(&to_commit);
-        }
-        if was_covered {
-            self.set_covered_commit(&to_commit);
-        }
-        // Marked materialized (git-meta's next serialization then skips
-        // what this merge wrote, which the tree already holds) only when every
-        // row modified since the last serialization is one this merge wrote:
-        // a row another writer (a `vci run` beside this fetch, a git-meta
-        // client) stored meanwhile must stay modified, or it would never be
-        // published. Otherwise the serialization that follows rewrites what
-        // this merge wrote, unchanged, with it. (The values taken are not
-        // logged as changes at all.)
-        let ours: BTreeSet<&Key> = tombstones
-            .keys()
-            .chain(removed.iter())
-            .chain(restamped.iter().map(|(k, _)| k))
-            .collect();
-        let others = guarded("reading the store", || {
-            store.get_modified_since(since.unwrap_or(0))
-        })?
-        .into_iter()
-        .any(|m| {
-            !ours.contains(&Key {
-                target_type: m.target_type,
-                target_value: m.target_value,
-                key: m.key,
-            })
-        });
-        if !others {
-            guarded("recording the materialization", || {
-                store.set_last_materialized(now)
-            })?;
+        {
+            let _s = vci_core::span!(debug, "vci.git_meta", op = "materialize.post_ref_meta");
+            let mark_complete_oid = if (tip_complete || self.known_complete(tip))
+                && local.as_deref().is_none_or(|l| self.known_complete(l))
+            {
+                Some(to_commit.as_str())
+            } else {
+                None
+            };
+            let covered_oid = was_covered.then_some(to_commit.as_str());
+            self.record_post_materialize_meta(mark_complete_oid, covered_oid);
+            let ours: BTreeSet<&Key> = tombstones
+                .keys()
+                .chain(removed.iter())
+                .chain(restamped.iter().map(|(k, _)| k))
+                .collect();
+            let others = guarded("reading the store", || {
+                store.get_modified_since(since.unwrap_or(0))
+            })?
+            .into_iter()
+            .any(|m| {
+                !ours.contains(&Key {
+                    target_type: m.target_type,
+                    target_value: m.target_value,
+                    key: m.key,
+                })
+            });
+            if !others {
+                guarded("recording the materialization", || {
+                    store.set_last_materialized(now)
+                })?;
+            }
         }
         part("move the ref and record the materialization");
         Ok(Some(Materialized {
@@ -10775,22 +11135,34 @@ impl<'a> AttestStore<'a> {
             removed.push(p);
         }
         let tree = self.tree_with(Some(&format!("{merged}^{{tree}}")), &[], &removed)?;
-        let parents = self
-            .repo
-            .git()
-            .args(["rev-list", "--parents", "-n", "1", merged])
-            .run_str()?;
-        let mut git = self
-            .repo
-            .git()
-            .args(["commit-tree", "--no-gpg-sign", &tree]);
-        for p in parents.split_whitespace().skip(1) {
-            git = git.args(["-p", p]);
-        }
-        for (k, v) in IDENTITY {
-            git = git.env(k, v);
-        }
-        let commit = parse_oid(&git.args(["-m", "materialize"]).run()?)?;
+        let commit = if let Some(Some(info)) =
+            crate::gix_read::commit_info(self.repo.root(), merged)
+            && let Some(c) = crate::gix_read::write_commit(
+                self.repo.root(),
+                &tree,
+                &info.parents.iter().map(String::as_str).collect::<Vec<_>>(),
+                "materialize\n",
+                now_ms() / 1000,
+            ) {
+            c
+        } else {
+            let parents = self
+                .repo
+                .git()
+                .args(["rev-list", "--parents", "-n", "1", merged])
+                .run_str()?;
+            let mut git = self
+                .repo
+                .git()
+                .args(["commit-tree", "--no-gpg-sign", &tree]);
+            for p in parents.split_whitespace().skip(1) {
+                git = git.args(["-p", p]);
+            }
+            for (k, v) in IDENTITY {
+                git = git.env(k, v);
+            }
+            parse_oid(&git.args(["-m", "materialize"]).run()?)?
+        };
         Ok(Some((commit, drop.len())))
     }
 
@@ -11237,6 +11609,9 @@ impl<'a> AttestStore<'a> {
             t = std::time::Instant::now();
         };
         let store = session.store();
+        if before.is_empty() && tip_blobs.is_empty() {
+            return Ok(0);
+        }
         let deleted: BTreeSet<String> =
             guarded("reading the store", || store.get_all_tombstones())?
                 .into_iter()
@@ -11371,6 +11746,9 @@ impl<'a> AttestStore<'a> {
         tip_blobs: &BTreeMap<String, String>,
     ) -> Result<usize, GitError> {
         let store = session.store();
+        if before.is_empty() && tip_blobs.is_empty() {
+            return Ok(0);
+        }
         let deleted: BTreeSet<String> =
             guarded("reading the store", || store.get_all_tombstones())?
                 .into_iter()
@@ -12255,10 +12633,7 @@ impl<'a> AttestStore<'a> {
                         )),
                     }
                 }
-                self.repo
-                    .git()
-                    .args(["update-ref", "-m", "vci push", &tracking, &pushed])
-                    .run()?;
+                self.update_ref(&tracking, &pushed, "vci push")?;
                 // 2.10: the commit published is the newest tip this store
                 // has: the marker names it (2.7.24 left it on the tip
                 // before the push, which a later fetch's merge with a
@@ -12644,23 +13019,35 @@ impl<'a> AttestStore<'a> {
                 .env("GIT_NO_LAZY_FETCH", "1")
                 .run()?,
         )?;
-        let parents = self
-            .repo
-            .git()
-            .args(["rev-list", "--parents", "-n", "1", pushed])
-            .run_str()?;
-        let mut git = self
-            .repo
-            .git()
-            .args(["commit-tree", "--no-gpg-sign", &tree]);
-        for p in parents.split_whitespace().skip(1) {
-            git = git.arg("-p").arg(p);
-        }
-        git = git.args(["-m", "vci: replace a deletion record this clone lost"]);
-        for (k, v) in IDENTITY {
-            git = git.env(k, v);
-        }
-        let commit = parse_oid(&git.run()?)?;
+        let commit = if let Some(Some(info)) =
+            crate::gix_read::commit_info(self.repo.root(), pushed)
+            && let Some(c) = crate::gix_read::write_commit(
+                self.repo.root(),
+                &tree,
+                &info.parents.iter().map(String::as_str).collect::<Vec<_>>(),
+                "vci: replace a deletion record this clone lost\n",
+                now_ms() / 1000,
+            ) {
+            c
+        } else {
+            let parents = self
+                .repo
+                .git()
+                .args(["rev-list", "--parents", "-n", "1", pushed])
+                .run_str()?;
+            let mut git = self
+                .repo
+                .git()
+                .args(["commit-tree", "--no-gpg-sign", &tree]);
+            for p in parents.split_whitespace().skip(1) {
+                git = git.arg("-p").arg(p);
+            }
+            git = git.args(["-m", "vci: replace a deletion record this clone lost"]);
+            for (k, v) in IDENTITY {
+                git = git.env(k, v);
+            }
+            parse_oid(&git.run()?)?
+        };
         self.cas_ref(
             local_ref,
             Some(&commit),
@@ -13066,31 +13453,50 @@ impl<'a> AttestStore<'a> {
     /// to it, merges what follows on it (see
     /// [`AttestStore::rewritten_base`]).
     fn orphan_commit(&self, local: &str) -> Result<String, GitError> {
-        let parents = self
-            .repo
-            .git()
-            .args(["rev-list", "--parents", "-n", "1", local])
-            .run_str()?;
-        if parents.split_whitespace().count() == 1 {
-            return Ok(local.to_owned());
-        }
-        let tree = self
-            .repo
-            .git()
-            .args(["rev-parse", "--verify"])
-            .arg(format!("{local}^{{tree}}"))
-            .run()?;
-        let tree = parse_oid(&tree)?;
-        let mut git = self
-            .repo
-            .git()
-            .args(["commit-tree", "--no-gpg-sign", &tree, "-m", REWRITE_MESSAGE])
-            .arg("-m")
-            .arg(format!("{REWRITE_SOURCE}: {local}"));
-        for (k, v) in IDENTITY {
-            git = git.env(k, v);
-        }
-        let commit = parse_oid(&git.run()?)?;
+        let info = crate::gix_read::commit_info(self.repo.root(), local).flatten();
+        let tree = match info {
+            Some(ref i) if i.parents.is_empty() => return Ok(local.to_owned()),
+            Some(i) => i.tree,
+            None => {
+                let parents = self
+                    .repo
+                    .git()
+                    .args(["rev-list", "--parents", "-n", "1", local])
+                    .run_str()?;
+                if parents.split_whitespace().count() == 1 {
+                    return Ok(local.to_owned());
+                }
+                let tree = self
+                    .repo
+                    .git()
+                    .args(["rev-parse", "--verify"])
+                    .arg(format!("{local}^{{tree}}"))
+                    .run()?;
+                parse_oid(&tree)?
+            }
+        };
+        let msg = format!("{REWRITE_MESSAGE}\n\n{REWRITE_SOURCE}: {local}\n");
+        let commit = match crate::gix_read::write_commit(
+            self.repo.root(),
+            &tree,
+            &[],
+            &msg,
+            now_ms() / 1000,
+        ) {
+            Some(c) => c,
+            None => {
+                let mut git = self
+                    .repo
+                    .git()
+                    .args(["commit-tree", "--no-gpg-sign", &tree, "-m", REWRITE_MESSAGE])
+                    .arg("-m")
+                    .arg(format!("{REWRITE_SOURCE}: {local}"));
+                for (k, v) in IDENTITY {
+                    git = git.env(k, v);
+                }
+                parse_oid(&git.run()?)?
+            }
+        };
         if self.known_complete(local) {
             self.mark_complete(&commit);
         }
@@ -13101,44 +13507,64 @@ impl<'a> AttestStore<'a> {
     /// `tip` (git-meta keeps metadata history linear). A no-op when `local`
     /// already is such a commit.
     fn rebase_onto(&self, local_ref: &str, local: &str, tip: &str) -> Result<(), GitError> {
-        let parents = self
-            .repo
-            .git()
-            .args(["rev-list", "--parents", "-n", "1", local])
-            .run_str()?;
-        let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
-        if parents == [tip] {
-            return Ok(());
-        }
-        let tree = self
-            .repo
-            .git()
-            .args(["rev-parse", "--verify"])
-            .arg(format!("{local}^{{tree}}"))
-            .run()?;
-        let tree = parse_oid(&tree)?;
-        let message = self
-            .repo
-            .git()
-            .args(["log", "-1", "--format=%B", local])
-            .run_str()?;
-        let mut git = self.repo.git().args([
-            "commit-tree",
-            "--no-gpg-sign",
+        let info = crate::gix_read::commit_info(self.repo.root(), local).flatten();
+        let (tree, message) = match info {
+            Some(ref i) if i.parents.len() == 1 && i.parents[0] == tip => return Ok(()),
+            Some(i) => (i.tree, i.message),
+            None => {
+                let parents = self
+                    .repo
+                    .git()
+                    .args(["rev-list", "--parents", "-n", "1", local])
+                    .run_str()?;
+                let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
+                if parents == [tip] {
+                    return Ok(());
+                }
+                let tree = self
+                    .repo
+                    .git()
+                    .args(["rev-parse", "--verify"])
+                    .arg(format!("{local}^{{tree}}"))
+                    .run()?;
+                let tree = parse_oid(&tree)?;
+                let message = self
+                    .repo
+                    .git()
+                    .args(["log", "-1", "--format=%B", local])
+                    .run_str()?;
+                (tree, message)
+            }
+        };
+        let msg = if message.trim().is_empty() {
+            "git-meta: serialize"
+        } else {
+            message.as_str()
+        };
+        let commit = match crate::gix_read::write_commit(
+            self.repo.root(),
             &tree,
-            "-p",
-            tip,
-            "-m",
-            if message.trim().is_empty() {
-                "git-meta: serialize"
-            } else {
-                message.as_str()
-            },
-        ]);
-        for (k, v) in IDENTITY {
-            git = git.env(k, v);
-        }
-        let commit = parse_oid(&git.run()?)?;
+            &[tip],
+            msg,
+            now_ms() / 1000,
+        ) {
+            Some(c) => c,
+            None => {
+                let mut git = self.repo.git().args([
+                    "commit-tree",
+                    "--no-gpg-sign",
+                    &tree,
+                    "-p",
+                    tip,
+                    "-m",
+                    msg,
+                ]);
+                for (k, v) in IDENTITY {
+                    git = git.env(k, v);
+                }
+                parse_oid(&git.run()?)?
+            }
+        };
         self.cas_ref(
             local_ref,
             Some(&commit),
