@@ -42,13 +42,20 @@ pub(crate) mod testlog;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{BufRead as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
-use crate::pytest::{OneRun, per_file};
+use crate::pytest::{
+    NativeBinaryIdentity, OneRun, env_var_pub, hash_env_matching, hash_optional_file,
+    hash_required_file, native_binary_identity_at, per_file, probe_cache_dirs,
+    probe_cache_disabled, read_checked_cache, resolve_native_executable, write_checked_cache,
+};
 use crate::vitest::{apply_env, describe};
 use crate::{
     Adapter, AdapterError, ChildEnv, InstalledExternals, ListedFile, Observed, RunOutput,
@@ -236,6 +243,7 @@ struct GoEnv {
 /// The Go adapter.
 #[derive(Debug)]
 pub struct GoAdapter {
+    raw_project_dir: Utf8PathBuf,
     project_dir: Utf8PathBuf,
     go: OsString,
     probe: OnceLock<Result<GoEnv, String>>,
@@ -304,6 +312,7 @@ pub(crate) fn normalise(p: &Utf8Path) -> Utf8PathBuf {
 impl GoAdapter {
     /// `project_dir` must be absolute (it is canonicalised if possible).
     pub fn new(project_dir: &Utf8Path) -> Self {
+        let raw_project_dir = project_dir.to_owned();
         let project_dir = project_dir
             .canonicalize_utf8()
             .unwrap_or_else(|_| project_dir.to_owned());
@@ -311,6 +320,7 @@ impl GoAdapter {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "go".into());
         Self {
+            raw_project_dir,
             project_dir,
             go,
             probe: OnceLock::new(),
@@ -371,6 +381,13 @@ impl GoAdapter {
     }
 
     fn run_probe(&self, env: &ChildEnv) -> Result<GoEnv, AdapterError> {
+        let cache_key = self.go_cache_key("vci-go-probe-v1", env);
+        if let Some(key) = &cache_key
+            && let Some(cached) = self.read_probe_cache(key, env)
+        {
+            return Ok(cached);
+        }
+
         let mut cmd = self.go_cmd(env);
         cmd.args(["env", "-json"]).args(GO_ENV_VARS);
         let out = self.output(&mut cmd)?;
@@ -421,7 +438,7 @@ impl GoAdapter {
         let go_arch_level = arch_level_var(&get("GOARCH"))
             .map(|k| format!("{k}={}", get(k)))
             .unwrap_or_default();
-        Ok(GoEnv {
+        let go_env_val = GoEnv {
             versions: ToolVersions {
                 runner: get("GOVERSION"),
                 go_env,
@@ -430,31 +447,46 @@ impl GoAdapter {
                 ..Default::default()
             },
             vars: v,
-        })
+        };
+        if let Some(key) = &cache_key {
+            self.write_probe_cache(key, env, &go_env_val);
+        }
+        Ok(go_env_val)
     }
 
-    /// `go list -e -deps -test -json <patterns>`.
+    /// `go list -e -deps -test -json=<DEPS_FIELDS> <patterns>`.
+    /// Naming the exact fields of [`golist::GoPackage`] avoids computing
+    /// staleness (`Stale`/`StaleReason`), `Target`/`Export`/`BuildID`, and
+    /// VCS stamping that vci does not read.
     fn list_deps(
         &self,
         patterns: &[String],
         env: &ChildEnv,
     ) -> Result<Vec<golist::GoPackage>, String> {
         let mut cmd = self.go_cmd(env);
-        cmd.args(["list", "-e", "-deps", "-test", "-json"])
-            .args(patterns);
+        cmd.args([
+            "list",
+            "-e",
+            "-deps",
+            "-test",
+            &format!("-json={}", DEPS_FIELDS.join(",")),
+        ])
+        .args(patterns);
         let out = self.output(&mut cmd).map_err(|e| e.to_string())?;
         golist::parse_packages(&String::from_utf8_lossy(&out.stdout))
     }
 
     /// Run one package's test with the logger; build its [`Observed`].
+    /// `make_analysis` is invoked only after `go test` finishes so `list_deps`
+    /// can overlap concurrently with test execution.
     fn run_one(
         &self,
         rel: &str,
         env: &ChildEnv,
         overlay: &Utf8Path,
-        analysis: Result<(String, golist::Analysis), String>,
         go: &GoEnv,
         hooks: &Result<(), String>,
+        make_analysis: impl FnOnce() -> Result<(String, golist::Analysis), String>,
     ) -> Result<OneRun, AdapterError> {
         let tmp = tempfile::Builder::new().prefix("vci-gotmp-").tempdir()?;
         let tmp_p = utf8_tmp(&tmp)?;
@@ -467,7 +499,7 @@ impl GoAdapter {
             .env("TMPDIR", tmp_p.as_str())
             .env(TESTLOG_ENV, log_p.as_str());
         let out = cmd.output().map_err(|e| self.not_installed(e))?;
-        let (import_path, analysis) = match analysis {
+        let (import_path, analysis) = match make_analysis() {
             Ok(x) => (x.0, Ok(x.1)),
             Err(e) => (String::new(), Err(e)),
         };
@@ -717,13 +749,82 @@ const LIST_FIELDS: &[&str] = &[
     "XTestEmbedFiles",
 ];
 
+/// Every field deserialised into [`golist::GoPackage`]. Passing this exact set
+/// to `go list -e -deps -test -json=...` skips computing `Stale`, `StaleReason`,
+/// `Target`, `Export`, `BuildID`, and VCS stamping while producing an identical
+/// [`golist::GoPackage`] graph.
+const DEPS_FIELDS: &[&str] = &[
+    "Dir",
+    "ImportPath",
+    "Name",
+    "ForTest",
+    "Standard",
+    "Module",
+    "Match",
+    "GoFiles",
+    "CgoFiles",
+    "CFiles",
+    "CXXFiles",
+    "MFiles",
+    "HFiles",
+    "FFiles",
+    "SFiles",
+    "SwigFiles",
+    "SwigCXXFiles",
+    "SysoFiles",
+    "TestGoFiles",
+    "XTestGoFiles",
+    "IgnoredGoFiles",
+    "IgnoredOtherFiles",
+    "EmbedPatterns",
+    "EmbedFiles",
+    "TestEmbedPatterns",
+    "TestEmbedFiles",
+    "XTestEmbedPatterns",
+    "XTestEmbedFiles",
+    "Imports",
+    "Error",
+    "DepsErrors",
+];
+
 /// Parse `go list -m -json all` into module path -> versions, in the form
 /// [`golist::module_id`] records them. A module replaced by a directory maps
 /// to `local:<dir>`, which never equals an attested version.
+#[cfg(test)]
 fn parse_modules(text: &str) -> Result<InstalledExternals, String> {
+    parse_modules_with_local_mods(text, "").map(|(mods, _)| mods)
+}
+
+fn parse_modules_with_local_mods(
+    text: &str,
+    gomodcache: &str,
+) -> Result<(InstalledExternals, Vec<String>), String> {
     let mut out: InstalledExternals = BTreeMap::new();
+    let mut local_mods: Vec<String> = Vec::new();
+    let cache_canon = if gomodcache.is_empty() {
+        None
+    } else {
+        std::fs::canonicalize(gomodcache).ok()
+    };
+    let mut record_local = |m: &golist::GoModule| {
+        if m.go_mod.is_empty() {
+            return;
+        }
+        let in_cache = cache_canon.as_ref().is_some_and(|c| {
+            std::fs::canonicalize(&m.go_mod)
+                .ok()
+                .is_some_and(|p| p.starts_with(c))
+        });
+        if !in_cache && !local_mods.contains(&m.go_mod) {
+            local_mods.push(m.go_mod.clone());
+        }
+    };
     for m in serde_json::Deserializer::from_str(text).into_iter::<golist::GoModule>() {
         let m = m.map_err(|e| e.to_string())?;
+        record_local(&m);
+        if let Some(r) = &m.replace {
+            record_local(r);
+        }
         if m.main {
             continue;
         }
@@ -741,7 +842,454 @@ fn parse_modules(text: &str) -> Result<InstalledExternals, String> {
             vs.push(v);
         }
     }
-    Ok(out)
+    local_mods.sort();
+    Ok((out, local_mods))
+}
+
+const GO_PROBE_CACHE_ENV: &str = "VCI_GO_PROBE_CACHE";
+const GO_PROBE_CACHE_BUCKET: &str = "go-probe-v1";
+const GO_MODULES_CACHE_BUCKET: &str = "go-modules-v1";
+const GO_LIST_CACHE_BUCKET: &str = "go-list-v1";
+const GO_LIST_MAX_DIRS: usize = 4096;
+const GO_LIST_MAX_GO_FILES: usize = 2000;
+const GO_LIST_MAX_GO_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GoRootCheck {
+    goroot: String,
+    go_bin: NativeBinaryIdentity,
+    go_env_sha256: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct GoProbeCacheEntry {
+    runner: String,
+    go_env: Vec<String>,
+    go_arch_level: String,
+    go_work: String,
+    vars: BTreeMap<String, String>,
+    goroot: GoRootCheck,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct GoModulesCacheEntry {
+    modules: InstalledExternals,
+    local_mods: Vec<(String, String)>,
+    goroot: GoRootCheck,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct GoListCacheEntry {
+    files: Vec<String>,
+    tree_digest: String,
+    goroot: GoRootCheck,
+}
+
+fn go_exe_name() -> &'static str {
+    if cfg!(windows) { "go.exe" } else { "go" }
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(hex::encode(Sha256::digest(&bytes)))
+}
+
+fn capture_goroot_check(goroot: &str) -> Option<GoRootCheck> {
+    if goroot.is_empty() {
+        return None;
+    }
+    let root = Path::new(goroot);
+    let go_bin = native_binary_identity_at(&root.join("bin").join(go_exe_name()))?;
+    let go_env_path = root.join("go.env");
+    let go_env_sha256 = if go_env_path.exists() {
+        Some(sha256_file_hex(&go_env_path)?)
+    } else {
+        None
+    };
+    Some(GoRootCheck {
+        goroot: goroot.to_owned(),
+        go_bin,
+        go_env_sha256,
+    })
+}
+
+fn verify_goroot_check(check: &GoRootCheck) -> bool {
+    let root = Path::new(&check.goroot);
+    let Some(actual_bin) = native_binary_identity_at(&root.join("bin").join(go_exe_name())) else {
+        return false;
+    };
+    if actual_bin != check.go_bin {
+        return false;
+    }
+    let go_env_path = root.join("go.env");
+    match &check.go_env_sha256 {
+        Some(expected) => sha256_file_hex(&go_env_path).as_ref() == Some(expected),
+        None => !go_env_path.exists(),
+    }
+}
+
+fn go_probe_env_relevant(k: &str) -> bool {
+    k.starts_with("GO")
+        || k.starts_with("CGO_")
+        || k.starts_with("PKG_CONFIG")
+        || matches!(
+            k,
+            "PATH"
+                | "HOME"
+                | "XDG_CONFIG_HOME"
+                | "XDG_CACHE_HOME"
+                | "APPDATA"
+                | "USERPROFILE"
+                | "CC"
+                | "CXX"
+                | "AR"
+                | "CFLAGS"
+                | "CXXFLAGS"
+                | "CPPFLAGS"
+                | "LDFLAGS"
+                | "LD_LIBRARY_PATH"
+                | "LD_PRELOAD"
+                | "DYLD_LIBRARY_PATH"
+                | "DYLD_FALLBACK_LIBRARY_PATH"
+                | "DYLD_INSERT_LIBRARIES"
+        )
+}
+
+fn user_go_env_path(env: &ChildEnv) -> Option<PathBuf> {
+    if let Some(v) = env_var_pub(env, "GOENV") {
+        let s = v.to_string_lossy();
+        if s == "off" {
+            return None;
+        }
+        if !s.is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    if cfg!(target_os = "macos") {
+        let home = env_var_pub(env, "HOME")?;
+        return Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("go")
+                .join("env"),
+        );
+    }
+    if cfg!(windows) {
+        let appdata = env_var_pub(env, "APPDATA")?;
+        return Some(PathBuf::from(appdata).join("go").join("env"));
+    }
+    if let Some(xdg) = env_var_pub(env, "XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("go").join("env"));
+    }
+    let home = env_var_pub(env, "HOME")?;
+    Some(PathBuf::from(home).join(".config").join("go").join("env"))
+}
+
+fn hash_str(h: &mut Sha256, tag: &str, val: &str) {
+    h.update(tag.as_bytes());
+    h.update(b"=");
+    h.update((val.len() as u64).to_le_bytes());
+    h.update(val.as_bytes());
+    h.update(b"\0");
+}
+
+/// Cryptographic digest of the Go module directory tree for `go-list-v1`:
+/// hashes every directory's sorted `(name, file_type)` entries (catching any
+/// added/removed/renamed file, embed asset, subdir, or nested `go.mod`) and
+/// the full SHA-256 of every `.go` file (catching build tags, `//go:embed`
+/// directives, package names, and syntax errors). Returns `None` on symlinks
+/// or oversized trees to fall back to live `go list`.
+fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
+    let mut h = Sha256::new();
+    h.update(b"vci-go-tree-v1\0");
+    let mut stack: Vec<PathBuf> = vec![root.as_std_path().to_path_buf()];
+    let mut dirs_seen = 0usize;
+    let mut go_files = 0usize;
+    let mut go_bytes = 0u64;
+
+    while let Some(dir) = stack.pop() {
+        dirs_seen += 1;
+        if dirs_seen > GO_LIST_MAX_DIRS {
+            return None;
+        }
+        let rel = dir
+            .strip_prefix(root.as_std_path())
+            .ok()?
+            .to_str()?
+            .to_owned();
+        hash_str(&mut h, "dir", &rel);
+
+        let mut entries: Vec<(String, PathBuf, u8)> = Vec::new();
+        for ent in std::fs::read_dir(&dir).ok()? {
+            let ent = ent.ok()?;
+            let name = ent.file_name().to_str()?.to_owned();
+            if name == ".git" {
+                continue;
+            }
+            let ft = ent.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            let kind = if ft.is_dir() {
+                b'd'
+            } else if ft.is_file() {
+                b'f'
+            } else {
+                b'o'
+            };
+            entries.push((name, ent.path(), kind));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for (name, path, kind) in entries {
+            h.update((name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+            h.update([kind, 0]);
+            if kind == b'd' {
+                subdirs.push(path);
+            } else if kind == b'f' && name.ends_with(".go") {
+                go_files += 1;
+                if go_files > GO_LIST_MAX_GO_FILES {
+                    return None;
+                }
+                let bytes = std::fs::read(&path).ok()?;
+                go_bytes = go_bytes.saturating_add(bytes.len() as u64);
+                if go_bytes > GO_LIST_MAX_GO_BYTES {
+                    return None;
+                }
+                h.update(b"go:");
+                h.update((bytes.len() as u64).to_le_bytes());
+                h.update(Sha256::digest(&bytes));
+                h.update(b"\0");
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+
+    Some(hex::encode(h.finalize()))
+}
+
+impl GoAdapter {
+    fn go_cache_key(&self, tag: &str, env: &ChildEnv) -> Option<String> {
+        if probe_cache_disabled(env, GO_PROBE_CACHE_ENV) {
+            return None;
+        }
+        let go_id = resolve_native_executable(&self.go, env)?;
+
+        let mut h = Sha256::new();
+        hash_str(&mut h, "tag", tag);
+        hash_str(&mut h, "os", std::env::consts::OS);
+        hash_str(&mut h, "arch", std::env::consts::ARCH);
+        hash_str(&mut h, "project", self.project_dir.as_str());
+        h.update(serde_json::to_vec(&go_id).ok()?);
+        h.update(b"\0");
+
+        hash_required_file(
+            &mut h,
+            "go.mod",
+            self.project_dir.join("go.mod").as_std_path(),
+        )
+        .ok()?;
+        hash_optional_file(
+            &mut h,
+            "go.sum",
+            self.project_dir.join("go.sum").as_std_path(),
+        )
+        .ok()?;
+
+        for ancestor in self.project_dir.ancestors() {
+            hash_optional_file(&mut h, "go.work", ancestor.join("go.work").as_std_path()).ok()?;
+            hash_optional_file(
+                &mut h,
+                "go.work.sum",
+                ancestor.join("go.work.sum").as_std_path(),
+            )
+            .ok()?;
+        }
+        if let Some(gowork) = env_var_pub(env, "GOWORK") {
+            let s = gowork.to_string_lossy();
+            if !s.is_empty() && s != "off" && s != "auto" {
+                let p = PathBuf::from(&gowork);
+                let resolved = if p.is_absolute() {
+                    p
+                } else {
+                    self.project_dir.as_std_path().join(p)
+                };
+                hash_optional_file(&mut h, "explicit-go.work", &resolved).ok()?;
+                let mut sum = resolved.into_os_string();
+                sum.push(".sum");
+                hash_optional_file(&mut h, "explicit-go.work.sum", Path::new(&sum)).ok()?;
+            }
+        }
+        if let Some(goenv_path) = user_go_env_path(env) {
+            hash_optional_file(&mut h, "user-go-env", &goenv_path).ok()?;
+        } else {
+            h.update(b"user-go-env=off\0");
+        }
+
+        let vendor_dir = self.project_dir.join("vendor");
+        h.update(if vendor_dir.is_dir() {
+            b"vendor=dir\0".as_slice()
+        } else {
+            b"vendor=no\0".as_slice()
+        });
+        hash_optional_file(
+            &mut h,
+            "vendor-modules",
+            vendor_dir.join("modules.txt").as_std_path(),
+        )
+        .ok()?;
+
+        hash_env_matching(&mut h, env, go_probe_env_relevant);
+        Some(hex::encode(h.finalize()))
+    }
+
+    fn read_probe_cache(&self, key: &str, env: &ChildEnv) -> Option<GoEnv> {
+        let dirs = probe_cache_dirs(
+            &self.project_dir,
+            &self.raw_project_dir,
+            env,
+            GO_PROBE_CACHE_BUCKET,
+        );
+        let entry = read_checked_cache::<GoProbeCacheEntry>(&dirs, key)?;
+        if !verify_goroot_check(&entry.goroot) {
+            return None;
+        }
+        Some(GoEnv {
+            versions: ToolVersions {
+                runner: entry.runner,
+                go_env: entry.go_env,
+                go_arch_level: entry.go_arch_level,
+                go_work: entry.go_work,
+                ..Default::default()
+            },
+            vars: entry.vars,
+        })
+    }
+
+    fn write_probe_cache(&self, key: &str, env: &ChildEnv, go: &GoEnv) {
+        let goroot = go.vars.get("GOROOT").map(String::as_str).unwrap_or("");
+        let Some(goroot_check) = capture_goroot_check(goroot) else {
+            return;
+        };
+        let entry = GoProbeCacheEntry {
+            runner: go.versions.runner.clone(),
+            go_env: go.versions.go_env.clone(),
+            go_arch_level: go.versions.go_arch_level.clone(),
+            go_work: go.versions.go_work.clone(),
+            vars: go.vars.clone(),
+            goroot: goroot_check,
+        };
+        let dirs = probe_cache_dirs(
+            &self.project_dir,
+            &self.raw_project_dir,
+            env,
+            GO_PROBE_CACHE_BUCKET,
+        );
+        write_checked_cache(&dirs, key, &entry);
+    }
+
+    fn read_modules_cache(&self, key: &str, env: &ChildEnv) -> Option<InstalledExternals> {
+        let dirs = probe_cache_dirs(
+            &self.project_dir,
+            &self.raw_project_dir,
+            env,
+            GO_MODULES_CACHE_BUCKET,
+        );
+        let entry = read_checked_cache::<GoModulesCacheEntry>(&dirs, key)?;
+        if !verify_goroot_check(&entry.goroot) {
+            return None;
+        }
+        for (path, expected_sha) in &entry.local_mods {
+            if sha256_file_hex(Path::new(path)).as_ref() != Some(expected_sha) {
+                return None;
+            }
+        }
+        Some(entry.modules)
+    }
+
+    fn write_modules_cache(
+        &self,
+        key: &str,
+        env: &ChildEnv,
+        modules: &InstalledExternals,
+        local_mod_paths: &[String],
+        goroot: &str,
+    ) {
+        let Some(goroot_check) = capture_goroot_check(goroot) else {
+            return;
+        };
+        let mut local_mods = Vec::with_capacity(local_mod_paths.len());
+        for p in local_mod_paths {
+            let Some(sha) = sha256_file_hex(Path::new(p)) else {
+                return;
+            };
+            local_mods.push((p.clone(), sha));
+        }
+        let entry = GoModulesCacheEntry {
+            modules: modules.clone(),
+            local_mods,
+            goroot: goroot_check,
+        };
+        let dirs = probe_cache_dirs(
+            &self.project_dir,
+            &self.raw_project_dir,
+            env,
+            GO_MODULES_CACHE_BUCKET,
+        );
+        write_checked_cache(&dirs, key, &entry);
+    }
+
+    fn read_list_cache(&self, key: &str, env: &ChildEnv) -> Option<Vec<ListedFile>> {
+        let dirs = probe_cache_dirs(
+            &self.project_dir,
+            &self.raw_project_dir,
+            env,
+            GO_LIST_CACHE_BUCKET,
+        );
+        let entry = read_checked_cache::<GoListCacheEntry>(&dirs, key)?;
+        if !verify_goroot_check(&entry.goroot) {
+            return None;
+        }
+        if go_module_tree_digest(&self.project_dir)? != entry.tree_digest {
+            return None;
+        }
+        Some(
+            entry
+                .files
+                .into_iter()
+                .map(|abs| ListedFile {
+                    abs: Utf8PathBuf::from(abs),
+                    project: String::new(),
+                })
+                .collect(),
+        )
+    }
+
+    fn write_list_cache(&self, key: &str, env: &ChildEnv, files: &[ListedFile], goroot: &str) {
+        let Some(goroot_check) = capture_goroot_check(goroot) else {
+            return;
+        };
+        let Some(tree_digest) = go_module_tree_digest(&self.project_dir) else {
+            return;
+        };
+        let entry = GoListCacheEntry {
+            files: files.iter().map(|f| f.abs.to_string()).collect(),
+            tree_digest,
+            goroot: goroot_check,
+        };
+        let dirs = probe_cache_dirs(
+            &self.project_dir,
+            &self.raw_project_dir,
+            env,
+            GO_LIST_CACHE_BUCKET,
+        );
+        write_checked_cache(&dirs, key, &entry);
+    }
 }
 
 impl Adapter for GoAdapter {
@@ -757,6 +1305,13 @@ impl Adapter for GoAdapter {
     /// only the fields listing needs: [`LIST_FIELDS`]). Any error (a broken
     /// package, no module) is an error, so `vci plan` runs everything.
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
+        let cache_key = self.go_cache_key("vci-go-list-v1", env);
+        if let Some(key) = &cache_key
+            && let Some(cached) = self.read_list_cache(key, env)
+        {
+            return Ok(cached);
+        }
+
         let mut cmd = self.go_cmd(env);
         cmd.args(["list", &format!("-json={}", LIST_FIELDS.join(",")), "./..."]);
         let out = self.output(&mut cmd)?;
@@ -800,6 +1355,12 @@ impl Adapter for GoAdapter {
         }
         files.sort_by(|a, b| a.abs.cmp(&b.abs));
         files.dedup();
+        if let Some(key) = &cache_key
+            && let Ok(go) = self.probe(env)
+            && let Some(goroot) = go.vars.get("GOROOT")
+        {
+            self.write_list_cache(key, env, &files, goroot);
+        }
         Ok(files)
     }
 
@@ -829,15 +1390,35 @@ impl Adapter for GoAdapter {
         &self,
         env: &ChildEnv,
     ) -> Result<Option<InstalledExternals>, AdapterError> {
+        let cache_key = self.go_cache_key("vci-go-modules-v1", env);
+        if let Some(key) = &cache_key
+            && let Some(cached) = self.read_modules_cache(key, env)
+        {
+            return Ok(Some(cached));
+        }
+
         let mut cmd = self.go_cmd(env);
         cmd.args(["list", "-m", "-json", "all"]);
         let out = self.output(&mut cmd)?;
-        parse_modules(&String::from_utf8_lossy(&out.stdout))
-            .map(Some)
-            .map_err(|e| AdapterError::Parse {
-                what: "go list -m -json all".into(),
-                detail: e,
-            })
+        let go_probe = cache_key.as_ref().and_then(|_| self.probe(env).ok());
+        let gomodcache = go_probe
+            .as_ref()
+            .and_then(|g| g.vars.get("GOMODCACHE"))
+            .map(String::as_str)
+            .unwrap_or("");
+        let (modules, local_mods) =
+            parse_modules_with_local_mods(&String::from_utf8_lossy(&out.stdout), gomodcache)
+                .map_err(|e| AdapterError::Parse {
+                    what: "go list -m -json all".into(),
+                    detail: e,
+                })?;
+        if let Some(key) = &cache_key
+            && let Some(go) = &go_probe
+            && let Some(goroot) = go.vars.get("GOROOT")
+        {
+            self.write_modules_cache(key, env, &modules, &local_mods, goroot);
+        }
+        Ok(Some(modules))
     }
 
     fn canonical_argv(&self, project_dir_rel_to_repo: &str, project_rel: &str) -> Vec<String> {
@@ -900,31 +1481,43 @@ impl Adapter for GoAdapter {
             })?,
         )?;
         let patterns: Vec<String> = files.iter().map(|f| pkg_arg(f)).collect();
-        let pkgs = self.list_deps(&patterns, env);
         let modcheck = golist::ModuleCheck::default();
-        per_file(files, |f| {
-            let analysis = match &pkgs {
-                Ok(pkgs) => {
-                    let pat = pkg_arg(f);
-                    let ip = pkgs
-                        .iter()
-                        .find(|p| p.for_test.is_empty() && p.match_.contains(&pat))
-                        .map(|p| p.import_path.clone())
-                        .unwrap_or_default();
-                    Ok((
-                        ip,
-                        golist::analyse(
-                            pkgs,
-                            &pat,
-                            &self.project_dir,
-                            Utf8Path::new(&goroot),
-                            &modcheck,
-                        ),
-                    ))
-                }
-                Err(e) => Err(e.clone()),
+        std::thread::scope(|sc| {
+            let list_handle = Mutex::new(Some(sc.spawn(|| self.list_deps(&patterns, env))));
+            let pkgs_cell: OnceLock<Result<Vec<golist::GoPackage>, String>> = OnceLock::new();
+            let wait_pkgs = || -> &Result<Vec<golist::GoPackage>, String> {
+                pkgs_cell.get_or_init(|| {
+                    let h = list_handle
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .expect("list_deps handle taken once");
+                    h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+                })
             };
-            self.run_one(f, env, &overlay, analysis, &go, &hooks)
+            per_file(files, |f| {
+                self.run_one(f, env, &overlay, &go, &hooks, || match wait_pkgs() {
+                    Ok(pkgs) => {
+                        let pat = pkg_arg(f);
+                        let ip = pkgs
+                            .iter()
+                            .find(|p| p.for_test.is_empty() && p.match_.contains(&pat))
+                            .map(|p| p.import_path.clone())
+                            .unwrap_or_default();
+                        Ok((
+                            ip,
+                            golist::analyse(
+                                pkgs,
+                                &pat,
+                                &self.project_dir,
+                                Utf8Path::new(&goroot),
+                                &modcheck,
+                            ),
+                        ))
+                    }
+                    Err(e) => Err(e.clone()),
+                })
+            })
         })
     }
 
@@ -1079,5 +1672,161 @@ mod tests {
         assert!(TESTLOG_SRC.contains(&format!("\"{TESTLOG_ENV}\"")));
         assert!(TESTLOG_SRC.contains("logger.CompareAndSwap(nil, &impl)"));
         assert!(TESTLOG_SRC.contains("\"os.StartProcess\""));
+    }
+
+    #[test]
+    fn go_probe_modules_and_list_caches_hit_and_invalidate_soundly() {
+        if Command::new("go").arg("version").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_owned()).unwrap();
+        let mod_dir = root.join("mod");
+        let cache = root.join("xdg-cache");
+        std::fs::create_dir_all(mod_dir.join("a")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            mod_dir.join("go.mod"),
+            "module example.com/testmod\n\ngo 1.22\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mod_dir.join("a/a_test.go"),
+            "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+        )
+        .unwrap();
+
+        let mut base_vars: Vec<(OsString, OsString)> =
+            vec![("XDG_CACHE_HOME".into(), cache.as_str().into())];
+        for k in [
+            "PATH",
+            "HOME",
+            "GOPATH",
+            "GOMODCACHE",
+            "GOCACHE",
+            "GOTOOLCHAIN",
+        ] {
+            if let Some(v) = std::env::var_os(k) {
+                base_vars.push((k.into(), v));
+            }
+        }
+        let env: ChildEnv = Some(base_vars.clone());
+
+        // Cold run populates all 3 Go caches.
+        let a1 = GoAdapter::new(&mod_dir);
+        let tv1 = a1.tool_versions_with_env(&env).unwrap();
+        let ext1 = a1.installed_externals(&env).unwrap();
+        let list1 = a1.list_test_files(&env).unwrap();
+        assert_eq!(list1.len(), 1);
+
+        // Warm checks hit all 3 caches with identical results.
+        let a2 = GoAdapter::new(&mod_dir);
+        let kp = a2.go_cache_key("vci-go-probe-v1", &env).unwrap();
+        let km = a2.go_cache_key("vci-go-modules-v1", &env).unwrap();
+        let kl = a2.go_cache_key("vci-go-list-v1", &env).unwrap();
+        assert!(a2.read_probe_cache(&kp, &env).is_some());
+        assert!(a2.read_modules_cache(&km, &env).is_some());
+        assert!(a2.read_list_cache(&kl, &env).is_some());
+        assert_eq!(a2.tool_versions_with_env(&env).unwrap(), tv1);
+        assert_eq!(a2.installed_externals(&env).unwrap(), ext1);
+        assert_eq!(a2.list_test_files(&env).unwrap(), list1);
+
+        // Opt-out disables all 3 caches.
+        let mut disabled_vars = base_vars.clone();
+        disabled_vars.push(("VCI_GO_PROBE_CACHE".into(), "0".into()));
+        let disabled_env: ChildEnv = Some(disabled_vars);
+        assert!(a2.go_cache_key("vci-go-probe-v1", &disabled_env).is_none());
+
+        // Changing GOFLAGS changes the cache key.
+        let mut gf_vars = base_vars.clone();
+        gf_vars.push(("GOFLAGS".into(), "-tags=extra".into()));
+        assert_ne!(
+            kp,
+            a2.go_cache_key("vci-go-probe-v1", &Some(gf_vars)).unwrap()
+        );
+
+        // Adding a new test package invalidates go-list-v1 via tree digest.
+        std::fs::create_dir_all(mod_dir.join("b")).unwrap();
+        std::fs::write(
+            mod_dir.join("b/b_test.go"),
+            "package b\n\nimport \"testing\"\n\nfunc TestB(t *testing.T) {}\n",
+        )
+        .unwrap();
+        assert!(a2.read_list_cache(&kl, &env).is_none());
+        let list2 = a2.list_test_files(&env).unwrap();
+        assert_eq!(list2.len(), 2, "{list2:?}");
+
+        // Editing go.mod invalidates the base key.
+        std::fs::write(
+            mod_dir.join("go.mod"),
+            "module example.com/testmod\n\ngo 1.23\n",
+        )
+        .unwrap();
+        assert_ne!(kp, a2.go_cache_key("vci-go-probe-v1", &env).unwrap());
+    }
+
+    #[test]
+    fn go_deps_fields_matches_bare_json_analysis() {
+        if Command::new("go").arg("version").output().is_err() {
+            return;
+        }
+        let demo = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("demo/go-app");
+        if !demo.join("go.mod").is_file() {
+            return;
+        }
+        let adapter = GoAdapter::new(&demo);
+        let go = adapter.probe(&None).unwrap();
+        let goroot = go.vars.get("GOROOT").unwrap();
+        let patterns = vec!["./b".to_owned(), "./c".to_owned(), "./d".to_owned()];
+
+        let bare_out = Command::new("go")
+            .current_dir(&demo)
+            .args(["list", "-e", "-deps", "-test", "-json"])
+            .args(&patterns)
+            .output()
+            .unwrap();
+        assert!(bare_out.status.success());
+        let bare_pkgs = golist::parse_packages(&String::from_utf8_lossy(&bare_out.stdout)).unwrap();
+        let narrow_pkgs = adapter.list_deps(&patterns, &None).unwrap();
+
+        let mc = golist::ModuleCheck::default();
+        for pat in &patterns {
+            let a_bare = golist::analyse(
+                &bare_pkgs,
+                pat,
+                &adapter.project_dir,
+                Utf8Path::new(goroot),
+                &mc,
+            );
+            let a_narrow = golist::analyse(
+                &narrow_pkgs,
+                pat,
+                &adapter.project_dir,
+                Utf8Path::new(goroot),
+                &mc,
+            );
+            assert_eq!(a_bare.files, a_narrow.files, "{pat} files");
+            assert_eq!(a_bare.probes, a_narrow.probes, "{pat} probes");
+            assert_eq!(a_bare.dirs, a_narrow.dirs, "{pat} dirs");
+            assert_eq!(a_bare.externals, a_narrow.externals, "{pat} externals");
+            assert_eq!(a_bare.taints, a_narrow.taints, "{pat} taints");
+            assert_eq!(
+                a_bare.platform_files, a_narrow.platform_files,
+                "{pat} platform_files"
+            );
+            assert_eq!(
+                a_bare.arch_specific, a_narrow.arch_specific,
+                "{pat} arch_specific"
+            );
+            assert_eq!(
+                a_bare.declared_tests, a_narrow.declared_tests,
+                "{pat} declared_tests"
+            );
+        }
     }
 }

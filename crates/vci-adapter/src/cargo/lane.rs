@@ -345,6 +345,186 @@ fn eval_dep_target(target: Option<&str>, host: &str, rust_cfg: &[String]) -> Res
     Ok(false)
 }
 
+/// Every workspace member's `(name, version)` pair.
+fn all_workspace_member_pkgs(ctx: &RunCtx) -> BTreeSet<(String, String)> {
+    let members: BTreeSet<&str> = ctx
+        .ws
+        .meta
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+    ctx.ws
+        .meta
+        .packages
+        .iter()
+        .filter(|p| members.contains(p.id.as_str()) && !p.name.is_empty())
+        .map(|p| (p.name.clone(), p.version.clone()))
+        .collect()
+}
+
+/// Compute the scoped set of in-repository `(name, version)` packages that
+/// must be cleaned in `target/vci` before building `files`: every workspace
+/// member named by `files` plus every workspace member and in-repo path
+/// package reachable via normal, build, and (for the requested root members
+/// only) dev dependencies, including paths routed through external crates via
+/// `[patch]`.
+///
+/// Falls back conservatively to all workspace members if a requested member
+/// cannot be located unambiguously in `Cargo.lock`.
+pub(super) fn clean_packages_for_units(
+    files: &[String],
+    project_dir: &Utf8Path,
+    ctx: &RunCtx,
+) -> BTreeSet<(String, String)> {
+    if files.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let mut root_pkg_idxs: Vec<usize> = Vec::new();
+    for f in files {
+        let Some((pkg_rel, _)) = parse_unit(f) else {
+            continue;
+        };
+        let canon_dir = ctx.canon(&project_dir.join(&pkg_rel));
+        if let Some(&pkg_idx) = ctx.members.get(&canon_dir) {
+            root_pkg_idxs.push(pkg_idx);
+        }
+    }
+    if root_pkg_idxs.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let mut member_pkg_by_lock: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut member_by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for &pkg_idx in ctx.members.values() {
+        let pkg = &ctx.ws.meta.packages[pkg_idx];
+        member_by_name
+            .entry(pkg.name.as_str())
+            .or_default()
+            .push(pkg_idx);
+        if let Some(li) = member_lock_index(pkg, &ctx.lock) {
+            member_pkg_by_lock.insert(li, pkg_idx);
+        }
+    }
+
+    let mut out: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut visited_members: BTreeSet<(usize, bool)> = BTreeSet::new();
+    let mut visited_lock: BTreeSet<usize> = BTreeSet::new();
+    let mut member_queue: Vec<(usize, bool)> =
+        root_pkg_idxs.into_iter().map(|i| (i, true)).collect();
+    let mut lock_queue: Vec<usize> = Vec::new();
+
+    while !member_queue.is_empty() || !lock_queue.is_empty() {
+        while let Some((pkg_idx, is_root)) = member_queue.pop() {
+            if !visited_members.insert((pkg_idx, is_root)) {
+                continue;
+            }
+            let pkg = &ctx.ws.meta.packages[pkg_idx];
+            if !pkg.name.is_empty() {
+                out.insert((pkg.name.clone(), pkg.version.clone()));
+            }
+            let owner_lock_idx = member_lock_index(pkg, &ctx.lock);
+            for dep in &pkg.dependencies {
+                if dep.kind.as_deref() == Some("dev") && !is_root {
+                    continue;
+                }
+                if eval_dep_target(
+                    dep.target.as_deref(),
+                    &ctx.probe.versions.rust_host,
+                    &ctx.probe.versions.rust_cfg,
+                ) == Ok(false)
+                {
+                    continue;
+                }
+                if let Some(path) = &dep.path {
+                    let dir = ctx.canon(Utf8Path::new(path));
+                    if let Some(&child_pkg_idx) = ctx.members.get(&dir) {
+                        member_queue.push((child_pkg_idx, false));
+                        continue;
+                    }
+                }
+                let Some(owner_li) = owner_lock_idx else {
+                    return all_workspace_member_pkgs(ctx);
+                };
+                let mut matched_lock = false;
+                for spec in &ctx.lock[owner_li].dependencies {
+                    let (spec_name, _, _) = parse_lock_dep(spec);
+                    if spec_name != dep.name {
+                        continue;
+                    }
+                    matched_lock = true;
+                    match resolve_lock_dep(&ctx.lock, spec) {
+                        Some(dep_li) => {
+                            if let Some(&child_pkg_idx) = member_pkg_by_lock.get(&dep_li) {
+                                member_queue.push((child_pkg_idx, false));
+                            } else {
+                                lock_queue.push(dep_li);
+                            }
+                        }
+                        None => {
+                            if let Some(ms) = member_by_name.get(dep.name.as_str()) {
+                                for &m in ms {
+                                    member_queue.push((m, false));
+                                }
+                            }
+                            for (i, l) in ctx.lock.iter().enumerate() {
+                                if l.name == dep.name {
+                                    lock_queue.push(i);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Optional or inactive deps may not appear in the owner's
+                // lockfile entry; if a workspace member matches by name and
+                // path wasn't resolved above, leave it out unless it's a path
+                // dep (which could still be enabled by features).
+                if !matched_lock && dep.path.is_some() {
+                    if let Some(ms) = member_by_name.get(dep.name.as_str()) {
+                        for &m in ms {
+                            member_queue.push((m, false));
+                        }
+                    }
+                    for (i, l) in ctx.lock.iter().enumerate() {
+                        if l.name == dep.name && l.source.is_empty() {
+                            lock_queue.push(i);
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(lock_idx) = lock_queue.pop() {
+            if !visited_lock.insert(lock_idx) {
+                continue;
+            }
+            if let Some(&child_pkg_idx) = member_pkg_by_lock.get(&lock_idx) {
+                member_queue.push((child_pkg_idx, false));
+                continue;
+            }
+            let l = &ctx.lock[lock_idx];
+            if l.source.is_empty() && !l.name.is_empty() {
+                out.insert((l.name.clone(), l.version.clone()));
+            }
+            for spec in &l.dependencies {
+                match resolve_lock_dep(&ctx.lock, spec) {
+                    Some(next_idx) => lock_queue.push(next_idx),
+                    None => {
+                        let (name, _, _) = parse_lock_dep(spec);
+                        for (i, cand) in ctx.lock.iter().enumerate() {
+                            if cand.name == name {
+                                lock_queue.push(i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
 /// Resolve a workspace member's declared dependency edge to its unique
 /// `Cargo.lock` index.
 fn resolve_member_dep(
@@ -2020,6 +2200,7 @@ mod tests {
         );
 
         let adapter = CargoAdapter {
+            raw_project_dir: ws.clone(),
             project_dir: ws.clone(),
             cargo: wrapper.into_string().into(),
             probe: std::sync::OnceLock::new(),
@@ -2175,6 +2356,7 @@ mod tests {
         );
 
         let adapter = CargoAdapter {
+            raw_project_dir: ws.clone(),
             project_dir: ws.clone(),
             cargo: wrapper.into_string().into(),
             probe: std::sync::OnceLock::new(),
@@ -2229,6 +2411,172 @@ mod tests {
             invocations[1].contains("--manifest-path fb/Cargo.toml"),
             "second group should warm conflicting fb alone: {}",
             invocations[1]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_clean_cleans_only_transitive_deps_and_rebuilds_stale_mtime_dep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_owned()).unwrap();
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"core_dep\", \"mid\", \"mid_dev\", \"app_dev\", \"app\", \"unrelated\"]\n",
+        )
+        .unwrap();
+
+        let mk = |name: &str, deps: &str, src: &str| {
+            std::fs::create_dir_all(ws.join(name).join("src")).unwrap();
+            std::fs::write(
+                ws.join(name).join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{deps}"
+                ),
+            )
+            .unwrap();
+            std::fs::write(ws.join(name).join("src/lib.rs"), src).unwrap();
+        };
+
+        mk("core_dep", "", "pub fn answer() -> u32 { 42 }\n");
+        mk("mid_dev", "", "pub fn helper() -> u32 { 1 }\n");
+        mk(
+            "mid",
+            "[dependencies]\ncore_dep = { path = \"../core_dep\" }\n[dev-dependencies]\nmid_dev = { path = \"../mid_dev\" }\n",
+            "pub fn value() -> u32 { core_dep::answer() }\n#[cfg(test)] mod t { #[test] fn m() { assert_eq!(mid_dev::helper(), 1); } }\n",
+        );
+        mk("app_dev", "", "pub fn expected() -> u32 { 42 }\n");
+        mk(
+            "app",
+            "[dependencies]\nmid = { path = \"../mid\" }\n[dev-dependencies]\napp_dev = { path = \"../app_dev\" }\n",
+            "#[test] fn check() { assert_eq!(mid::value(), app_dev::expected()); }\n",
+        );
+        mk(
+            "unrelated",
+            "",
+            "pub fn other() -> u32 { 7 }\n#[test] fn u() { assert_eq!(other(), 7); }\n",
+        );
+
+        assert!(
+            std::process::Command::new("cargo")
+                .args(["generate-lockfile", "--offline"])
+                .current_dir(&ws)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let log = root.join("clean.log");
+        let wrapper = root.join("cargo-wrap");
+        let real_cargo = Command::new("which").arg("cargo").output().unwrap().stdout;
+        let real_cargo = String::from_utf8_lossy(&real_cargo).trim().to_owned();
+        write_executable_script(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"clean\" ]; then echo \"$*\" >> {log}; fi\nexec {real_cargo} \"$@\"\n"
+            ),
+        );
+
+        let adapter = CargoAdapter {
+            raw_project_dir: ws.clone(),
+            project_dir: ws.clone(),
+            cargo: wrapper.into_string().into(),
+            probe: std::sync::OnceLock::new(),
+            workspace: std::sync::OnceLock::new(),
+            warmed: std::sync::OnceLock::new(),
+        };
+        let mut env_vars: Vec<(OsString, OsString)> =
+            vec![("CARGO_NET_OFFLINE".into(), "true".into())];
+        for k in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+        ] {
+            if let Some(v) = std::env::var_os(k) {
+                env_vars.push((k.into(), v));
+            }
+        }
+        let env: ChildEnv = Some(env_vars);
+
+        // 1) First run: target/vci does not exist yet -> `cargo clean` is skipped!
+        let out1 = adapter
+            .run_collect(&["app#lib".into(), "unrelated#lib".into()], &env)
+            .unwrap();
+        assert_eq!(out1.exit_code, Some(0));
+        assert!(
+            !log.exists(),
+            "cargo clean should be skipped when target/vci does not exist yet"
+        );
+        // Verify unrelated built at least one compiled artifact under target/vci
+        // (supports both classic `debug/deps/` and newer `debug/build/<pkg>/` layouts).
+        fn find_unrelated_artifacts(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+                let path = entry.path();
+                if path.is_dir() {
+                    find_unrelated_artifacts(&path, out);
+                } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && ((name.starts_with("libunrelated-") && name.ends_with(".rlib"))
+                        || (name.starts_with("unrelated-") && !name.ends_with(".d")))
+                {
+                    out.push(path);
+                }
+            }
+        }
+        let mut unrelated_artifacts = Vec::new();
+        find_unrelated_artifacts(
+            ws.join("target/vci").as_std_path(),
+            &mut unrelated_artifacts,
+        );
+        assert!(
+            !unrelated_artifacts.is_empty(),
+            "expected compiled artifacts for unrelated under target/vci"
+        );
+
+        // 2) Second run (target/vci exists) on `app#lib` only:
+        //    cleans ONLY app, app_dev, core_dep, mid — NOT unrelated or mid_dev!
+        let out2 = adapter.run_collect(&["app#lib".into()], &env).unwrap();
+        assert_eq!(out2.exit_code, Some(0));
+        let clean_lines: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(clean_lines.len(), 1, "{clean_lines:?}");
+        let line = &clean_lines[0];
+        for must in ["-p app", "-p app_dev", "-p core_dep", "-p mid"] {
+            assert!(line.contains(must), "missing {must} in `{line}`");
+        }
+        for must_not in ["-p unrelated", "-p mid_dev"] {
+            assert!(
+                !line.contains(must_not),
+                "unexpected {must_not} in `{line}`"
+            );
+        }
+        assert!(
+            unrelated_artifacts.iter().all(|p| p.exists()),
+            "unrelated crate's compiled artifacts must survive scoped clean: {unrelated_artifacts:?}"
+        );
+
+        // 3) Soundness: mutate transitive dep `core_dep/src/lib.rs` with an OLDER
+        //    mtime so mtime-only Cargo incremental builds would miss it; scoped
+        //    `cargo clean -p` MUST rebuild `core_dep` and fail `app#lib`.
+        let core_lib = ws.join("core_dep/src/lib.rs");
+        std::fs::write(&core_lib, "pub fn answer() -> u32 { 99 }\n").unwrap();
+        assert!(
+            std::process::Command::new("touch")
+                .args(["-t", "202001010000", core_lib.as_str()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let out3 = adapter.run_collect(&["app#lib".into()], &env).unwrap();
+        assert_ne!(
+            out3.exit_code,
+            Some(0),
+            "app#lib must fail after older-mtime edit to transitive workspace dep core_dep"
         );
     }
 }
