@@ -101,6 +101,10 @@ module VciCollector
   # any ENV hook is installed.
   BOOT_PROBE_FILE = ENV["VCI_BOOT_PROBE_FILE"]
   LIGHT_PROBE_FILE = ENV["VCI_LIGHT_PROBE_FILE"]
+  # Fail-closed cached Bundler setup fast-path (rails_probe::resolve_fast_bundle).
+  # Read here before any ENV hook is installed.
+  FAST_BUNDLE_PATH = ENV["VCI_FAST_BUNDLE"]
+  FAST_BUNDLE_WRITE = ENV["VCI_FAST_BUNDLE_WRITE"]
   # Batch mode (collect mode with VCI_RAILS_BATCH): one process for several
   # test files (`bin/rails test <files>`, `rspec <files>`); the variable names
   # a file listing their test ids, one per line. Read here, before any hook
@@ -186,169 +190,6 @@ module VciCollector
   # top-level requires took (autoloads included), the routes' first draw,
   # the garbage collector, and the process from the fork to its exit, one
   # `vci-profile` line on stdout per process.
-  module Profile
-    ON = ENV["VCI_RAILS_PROFILE"] == "1"
-    @req_ns = 0
-    @nreq = 0
-    @depth = 0
-    @routes_ns = 0
-    class << self
-      attr_accessor :req_ns, :nreq, :depth, :routes_ns, :started, :gc_ms0, :gc_n0
-
-      # Time `yield` as a require (nested requires count in the outermost).
-      def require
-        return yield unless ON
-        self.depth += 1
-        t = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
-        yield
-      ensure
-        if ON
-          self.depth -= 1
-          if depth.zero?
-            self.req_ns += Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t
-            self.nreq += 1
-          end
-        end
-      end
-
-      # In a file's process: start counting from here, print at exit.
-      def start!(id)
-        return unless ON
-        self.req_ns = 0
-        self.nreq = 0
-        self.routes_ns = 0
-        self.started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
-        self.gc_ms0 = (::GC.stat(:time) rescue 0)
-        self.gc_n0 = ::GC.stat(:count)
-        major0 = ::GC.stat(:major_gc_count)
-        minor0 = ::GC.stat(:minor_gc_count)
-        if defined?(::Rails::Application::RoutesReloader) && !::Rails::Application::RoutesReloader.ancestors.include?(Routes)
-          ::Rails::Application::RoutesReloader.prepend(Routes)
-        end
-        n0 = VciCollector.records.size
-        ::Kernel.at_exit do
-          # A worker's process (Batch.run_worker) started a profile per
-          # file: each file's own process prints its own.
-          next unless VciCollector.test_id == id
-          if (dir = ENV["VCI_RAILS_PROFILE_LOADS"]) && !dir.empty?
-            VciCollector.quiet do
-              mods = VciCollector.records.keys.drop(n0).filter_map { |(k, p)| p if k == :module && p.is_a?(String) }
-              File.write(File.join(dir, "#{id.tr("/", "_")}.txt"), mods.join("\n"))
-            end
-          end
-          ms = ->(ns) { (ns / 1_000_000.0).round(1) }
-          now = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
-          $stdout.puts "vci-profile id=#{id} proc_ms=#{ms.call(now - started)} req_ms=#{ms.call(req_ns)} nreq=#{nreq} " \
-                       "routes_ms=#{ms.call(routes_ns)} gc_ms=#{((::GC.stat(:time) rescue 0) - gc_ms0)} " \
-                       "gc_n=#{::GC.stat(:count) - gc_n0} major=#{::GC.stat(:major_gc_count) - major0} " \
-                       "minor=#{::GC.stat(:minor_gc_count) - minor0} utime=#{(Process.times.utime * 1000).round} " \
-                       "stime=#{(Process.times.stime * 1000).round} iseq_hit=#{IseqCache.hits.to_i} " \
-                       "iseq_miss=#{IseqCache.misses.to_i}"
-          $stdout.flush
-        end
-      end
-    end
-
-    # Times the routes' draw (Rails loads them lazily, on first use, when
-    # it does not eager-load).
-    module Routes
-      def execute(*args, **kw, &blk)
-        t = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
-        super
-      ensure
-        Profile.routes_ns += Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t
-      end
-    end
-  end
-
-  # A compile cache for the processes of a batch (VCI_RAILS_EXPERIMENT
-  # "iseq"): the instruction sequence Ruby compiles a source file to is kept
-  # under vci's output directory of this run, keyed by the file's path, size
-  # and modification time, so that a file every process requires (an app
-  # file Zeitwerk autoloads, a gem file required lazily) is parsed and
-  # compiled once per batch instead of once per process. Only this run's
-  # processes see the directory, which is made empty for each run, and the
-  # checkout must not change during a run (vci refuses a unit whose input
-  # changed), so an entry can only be the compilation of the very bytes vci
-  # hashed. What is recorded is unchanged: a require is recorded by the
-  # require hook, not by how its bytes were read. Bootsnap's compile cache
-  # stays refused (Checks): it lives across runs, and its YAML and JSON
-  # caches read files in C.
-  module IseqCache
-    DIR = OUT && !OUT.empty? ? File.join(OUT, "iseq") : nil
-
-    module Hook
-      def load_iseq(path)
-        IseqCache.load(path) { |p| compile_file(p) }
-      end
-    end
-
-    class << self
-      attr_accessor :hits, :misses
-
-      def install!
-        return false if DIR.nil?
-        return false unless defined?(::RubyVM::InstructionSequence) &&
-                            ::RubyVM::InstructionSequence.respond_to?(:load_from_binary)
-        VciCollector.quiet { Dir.mkdir(DIR) unless Real.directory?(DIR) }
-        self.hits = 0
-        self.misses = 0
-        ::RubyVM::InstructionSequence.singleton_class.prepend(Hook)
-        true
-      rescue StandardError
-        false
-      end
-
-      # Whether the load_iseq Ruby sees is this cache's.
-      def own?
-        ::RubyVM::InstructionSequence.respond_to?(:load_iseq) &&
-          ::RubyVM::InstructionSequence.method(:load_iseq).owner == Hook
-      rescue StandardError
-        false
-      end
-
-      # FNV-1a (64 bits) of `s`: a stable name for a path (String#hash is
-      # seeded per process).
-      def fnv(s)
-        h = 0xcbf29ce484222325
-        s.each_byte { |b| h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff }
-        h.to_s(16)
-      end
-
-      def load(path)
-        st = VciCollector.quiet { Real.stat(path) }
-        file = File.join(DIR, "#{fnv(path)}-#{st.size}-#{st.mtime.to_i}#{st.mtime.nsec}.bin")
-        bin = VciCollector.quiet { Real.exist?(file) ? Real.binread(file) : nil }
-        if bin
-          iseq = begin
-            ::RubyVM::InstructionSequence.load_from_binary(bin)
-          rescue StandardError
-            nil
-          end
-          if iseq
-            self.hits += 1
-            return iseq
-          end
-        end
-        self.misses += 1
-        iseq = yield(path)
-        begin
-          bin = iseq.to_binary
-          VciCollector.quiet do
-            tmp = "#{file}.#{Process.pid}"
-            File.binwrite(tmp, bin)
-            File.rename(tmp, file)
-          end
-        rescue StandardError
-          nil
-        end
-        iseq
-      rescue StandardError
-        nil
-      end
-    end
-  end
-
   # Batch mode (2.7.2): seconds a file's process may run in a slot before
   # it is stopped (VCI_RAILS_FILE_TIMEOUT, default 600; 0: no limit). A file
   # past it is reported as timed out (not attested, not run again); a file
@@ -443,6 +284,361 @@ module VciCollector
     end
   end
 
+  # Single-file lazy section loader: cold collector subsystems live after
+  # `__END__` so Ruby does not lex, parse, or compile them on startup unless
+  # the active mode/runner/feature actually invokes them.
+  module Lazy
+    @loaded = {}
+    @sections = nil
+
+    class << self
+      def loaded?(name)
+        @loaded[name] == true
+      end
+
+      def load!(name)
+        return false if @loaded[name]
+        VciCollector.quiet do
+          parse_sections! unless @sections
+          entry = @sections[name]
+          raise "vci_collector: missing lazy section #{name.inspect}" unless entry
+          @loaded[name] = true
+          code, line = entry
+          TOPLEVEL_BINDING.eval(code, __FILE__, line)
+        end
+        true
+      end
+
+      def parse_sections!
+        src = Real.binread(__FILE__)
+        marker = "\n__END__\n"
+        idx = src.index(marker)
+        raise "vci_collector: missing __END__ marker" unless idx
+        base_line = src.byteslice(0, idx + marker.bytesize).count("\n") + 1
+        tail = src.byteslice(idx + marker.bytesize, src.bytesize - idx - marker.bytesize)
+        sections = {}
+        cur_name = nil
+        cur_lines = []
+        cur_start = base_line
+        line_no = base_line
+        tail.each_line do |l|
+          if l.start_with?("# === VCI_LAZY: ") && l.end_with?(" ===\n")
+            sections[cur_name] = [cur_lines.join, cur_start] if cur_name
+            cur_name = l.byteslice(16, l.bytesize - 21).to_sym
+            cur_lines = []
+            cur_start = line_no + 1
+          elsif cur_name
+            cur_lines << l
+          end
+          line_no += 1
+        end
+        sections[cur_name] = [cur_lines.join, cur_start] if cur_name
+        @sections = sections
+      end
+
+      def stub(mod, *sections)
+        mod.singleton_class.class_eval do
+          define_method(:method_missing) do |mid, *a, **kw, &b|
+            loaded_any = false
+            sections.each do |sec|
+              next if Lazy.loaded?(sec)
+              Lazy.load!(sec)
+              loaded_any = true
+              break if respond_to?(mid, true)
+            end
+            if loaded_any && respond_to?(mid, true)
+              send(mid, *a, **kw, &b)
+            else
+              super(mid, *a, **kw, &b)
+            end
+          end
+
+          define_method(:respond_to_missing?) do |mid, include_private = false|
+            sections.each do |sec|
+              next if Lazy.loaded?(sec)
+              Lazy.load!(sec)
+              return true if respond_to?(mid, include_private)
+            end
+            super(mid, include_private)
+          end
+
+          define_method(:const_missing) do |cname|
+            loaded_any = false
+            sections.each do |sec|
+              next if Lazy.loaded?(sec)
+              Lazy.load!(sec)
+              loaded_any = true
+              break if const_defined?(cname, false)
+            end
+            if loaded_any && const_defined?(cname, false)
+              const_get(cname)
+            else
+              super(cname)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  module Profile
+    ON = ENV["VCI_RAILS_PROFILE"] == "1"
+    Lazy.stub(self, :profile)
+  end
+
+  module IseqCache
+    Lazy.stub(self, :iseq_cache)
+  end
+
+  module Batch
+    def self.on?
+      !VciCollector::BATCH_IDS.nil?
+    end
+
+    def self.slot
+      @slot
+    end
+
+    def self.own_fork?
+      @own_fork == true
+    end
+
+    def self.close_tests_done!
+      nil
+    end
+
+    def self.tests_done_pending?
+      !@tests_done_w.nil?
+    end
+
+    def self.target
+      @target
+    end
+
+    def self.forked_at
+      @forked_at
+    end
+
+    Lazy.stub(self, :batch_core, :batch_slots)
+  end
+
+  module FastBundle
+    def self.active?
+      @active == true
+    end
+
+    def self.pending_write?
+      !@pending_write.nil?
+    end
+
+    def self.clear_pending_write!
+      @pending_write = nil
+    end
+
+    Lazy.stub(self, :fast_bundle)
+  end
+
+  module Native
+    def self.libs
+      @libs ||= {}
+    end
+
+    def self.versions
+      return {} if @libs.nil? || @libs.empty?
+      Lazy.load!(:native)
+      versions
+    end
+
+    Lazy.stub(self, :native)
+  end
+
+  module OpenSSLHooks
+    Lazy.stub(self, :openssl_hooks)
+  end
+
+  module DB
+    Lazy.stub(self, :db)
+  end
+
+  module MinitestPlugin
+    Lazy.stub(self, :minitest)
+  end
+
+  module RSpecSupport
+    STARTED = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    SIMPLECOV_CONFIG_FRAME = %r{/simplecov-[^/]+/lib/simplecov/(defaults|load_global_config)\.rb\z}
+
+    module SimpleCovConfigGuard
+      def exist?(path, *rest)
+        return false if VciCollector::RSpecSupport.outside_simplecov_config?(path)
+        super
+      end
+    end
+
+    class << self
+      def outside_simplecov_config?(path)
+        return false if VciCollector.busy?
+        p = VciCollector.pathify(path)
+        return false unless p && Real.basename(p) == ".simplecov"
+        abs = VciCollector.expand(p)
+        return false if abs.nil? || VciCollector.inside?(VciCollector.resolve(abs), VciCollector.repo)
+        SIMPLECOV_CONFIG_FRAME.match?(VciCollector.quiet { VciCollector.frame })
+      rescue StandardError
+        false
+      end
+    end
+
+
+    Lazy.stub(self, :rspec)
+  end
+
+  module Json
+    Lazy.stub(self, :output_core)
+  end
+
+  module Gems
+    module_function
+
+    def extension_dir_of(s)
+      if defined?(::Bundler::StubSpecification) && s.is_a?(::Bundler::StubSpecification) &&
+         (st = s.stub) && st.respond_to?(:extension_dir)
+        return st.extension_dir
+      end
+      s.respond_to?(:extension_dir) ? s.extension_dir : nil
+    end
+
+    def source_of(s)
+      cache = (@sources ||= {}.compare_by_identity)
+      hit = cache[s]
+      return hit unless hit.nil?
+      src = s.respond_to?(:source) ? s.source : nil
+      n = src.class.name.to_s
+      res = if n.end_with?("::Git")
+              "git #{src.revision}"
+            elsif n.end_with?("::Path") || n.end_with?("::Gemspec")
+              "path #{src.respond_to?(:expanded_original_path) ? src.expanded_original_path : src.path}"
+            else
+              ""
+            end
+      cache[s] = res
+    rescue StandardError => e
+      "unknown #{e.class}"
+    end
+
+    def path_spec?(s)
+      cache = (@path_specs ||= {}.compare_by_identity)
+      hit = cache[s]
+      return hit unless hit.nil?
+      cache[s] = source_of(s).start_with?("path ")
+    end
+
+    Lazy.stub(self, :output_core)
+  end
+
+  module Tz
+    Lazy.stub(self, :output_core)
+  end
+
+  module Env
+    Lazy.stub(self, :output_core)
+  end
+
+  module Output
+    module_function
+
+    def both(dir)
+      d = Real.expand_path(dir)
+      [d, (Real.realpath(d) rescue d)].uniq
+    end
+
+    def ignored_prefixes
+      @ignored_prefixes ||= [TMP_ROOT, OUT].compact.reject(&:empty?).flat_map { |p| both(p) }.uniq
+    end
+
+    def any_ignored_in_repo?
+      repo = VciCollector.repo
+      return @any_ignored_in_repo if @any_ignored_in_repo_for == repo
+      @any_ignored_in_repo_for = repo
+      @any_ignored_in_repo = ignored_prefixes.any? { |p| VciCollector.inside?(p, repo) || VciCollector.inside?(repo, p) }
+    end
+
+    def write!(status)
+      if Batch.on? && Batch.tests_done_pending?
+        Batch.disconnect
+        VciCollector.quiet do
+          $stdout.flush
+          $stderr.flush
+        rescue StandardError
+          nil
+        end
+        Batch.signal_tests_done!
+      end
+      Lazy.load!(:output_core)
+      write_impl!(status)
+    end
+
+    Lazy.stub(self, :output_core)
+  end
+
+  module GemVerify
+    @done = { gems: {}, files: {} }
+    @archive_sha256 = {}
+
+    module_function
+
+    def learn(found)
+      return unless found.is_a?(Hash)
+      @done[:gems].merge!(found[:gems] || {})
+      @done[:files].merge!(found[:files] || {})
+    end
+
+    def learn_archives(shas)
+      @archive_sha256.merge!(shas) if shas.is_a?(Hash)
+    end
+
+    def check(specs, files_by_gem)
+      return [] if specs.empty?
+      if !@done[:gems].empty?
+        gems_done = @done[:gems]
+        files_done = @done[:files]
+        all_clean = specs.all? do |s|
+          next true if s.respond_to?(:default_gem?) && s.default_gem?
+          src = Gems.source_of(s)
+          next true if src.start_with?("path ")
+          next false if src.start_with?("git ")
+          files = files_by_gem[s.full_name]
+          next true if files.nil? || files.empty?
+          gt = gems_done[s.full_name]
+          next false unless gt && gt.empty?
+          files.all? do |f|
+            r = files_done[[s.full_name, f]]
+            r && r[0].nil?
+          end
+        end
+        return [] if all_clean
+      end
+      Lazy.load!(:gem_verify)
+      check(specs, files_by_gem)
+    end
+
+    Lazy.stub(self, :gem_verify)
+  end
+
+  module Checks
+    Lazy.stub(self, :output_core)
+  end
+
+  module Probe
+    module_function
+
+    def boot_captured?
+      !@boot_probe.nil?
+    end
+
+    Lazy.stub(self, :output_core, :probe)
+  end
+
+
   # Only the process vci started writes output (a forked child inherits the
   # collector, and its "process:fork" taint), or in batch mode the process
   # Batch forked for a file (it sets @pid and @test_id).
@@ -518,6 +714,31 @@ module VciCollector
       @records.delete(key)
       m = @rec_true[key[0]]
       m.delete(key[1]) if m
+    end
+
+    # Replay records, resolved realpaths, env keys, and collapsed probes
+    # captured during a real `require "bundler/setup"` into this process.
+    def merge_fast_bundle_state!(recs, reals_delta, env_delta, collapsed_delta)
+      recs.each do |key, val|
+        cur = @records[key]
+        if cur.nil? || val == true
+          record!(key, val)
+        elsif cur != true && cur != val
+          record!(key, val)
+        end
+      end
+      reals_delta.each { |k, v| @reals[k] ||= v } if reals_delta
+      if env_delta
+        env_delta.each do |k, wheres|
+          h = (@env_keys[k] ||= {})
+          wheres.each { |w| h[w] = true }
+        end
+      end
+      if collapsed_delta
+        collapsed_delta.each do |k, pair|
+          @collapsed_probes[k] ||= [pair[0], pair[1].each_with_object({}) { |x, m| m[x] = true }]
+        end
+      end
     end
 
     def collect?
@@ -1501,2190 +1722,6 @@ module VciCollector
   end
 end
 
-# ---------------------------------------------------------------------------
-# Batch mode: several test files, one boot (BATCH_IDS).
-# ---------------------------------------------------------------------------
-module VciCollector
-  # `vci run` of several files of one runner starts one process
-  # (`bin/rails test <files>`, `rspec <files>`) with VCI_RAILS_BATCH naming
-  # their test ids. When the runner's loader asks for the first of them
-  # (Rails' Runner.load_tests requires each file, RSpec's load_spec_files
-  # loads each), that process (the driver) loads none of them: for each
-  # group of files whose first statement requires the same helper
-  # (test_helper, rails_helper: the boot), it forks a process that requires
-  # that helper, which then forks one process per file of the group, one at
-  # a time (they share the test database, as one-file runs do). From the
-  # fork on, a file's process is a one-file run of that file: the loader's
-  # requests for the other files of the batch are skipped, its own file
-  # loads (and whatever it requires, other test files included), its tests
-  # run, and at exit it writes its output as a one-file run does
-  # (VciCollector.test_id: its file), holding what the boot observed before
-  # the fork, which a one-file run observes too. Nothing one file's process
-  # does reaches another's: classes, monkey patches, constants, shared
-  # examples, memoized data, loaded code, threads, native libraries,
-  # results. What they share is what one process per file shares: the file
-  # system and the database, plus vci's temp dir, from which what a file's
-  # process left is removed before the next one starts (see tmp_cleanup).
-  #
-  # The boot is the file's own first statement, so a file's process has
-  # run exactly what its one-file run runs, in the same order. A file whose
-  # first statement is not a plain require of a helper (`require "x"`,
-  # `require_relative "x"`, `require File.expand_path("x", __dir__)`) has
-  # no boot in common with others: its process requires everything itself.
-  #
-  # Slots: when the project runs its tests in Rails' parallel worker
-  # processes (`parallelize`, with: :processes), or VCI_RAILS_JOBS asks for
-  # it, a group of several files runs in W slots at once (SLOTS, at most one
-  # per file). After the boot, the group's process runs Rails' before-fork
-  # hooks and forks one long-lived process per slot, which does what a Rails
-  # parallel worker does after its fork: `parallel_worker_id = i` and every
-  # after-fork hook with its index (Rails' own creates and loads the
-  # database `<db>_<i>` and reconnects to it; `parallelize_setup` blocks,
-  # Oaken's `load_seed`). Then the slot forks one process per file, one at a
-  # time: slot i's first file is the group's i-th, the rest come from a
-  # queue the slots share, in the group's order. A file's process is the
-  # same one-file run as above, against its slot's database, which it does
-  # not seed again: Minitest's executor says the run is parallel
-  # (`should_parallelize?`, which Oaken's first `before_setup` asks), as in
-  # a Rails worker. Each slot has a temp dir of its own (TMPDIR), cleaned
-  # after each file's process as above; at its end the slot runs the
-  # cleanup hooks (`parallelize_teardown`). What the files of different
-  # slots share is what Rails' workers share: the file system, the database
-  # server, and vci's temp dir outside the slots' own (any change there
-  # sends every file of the group back to run on its own).
-  #
-  # $VCI_OUT/batch/files.jsonl gets a line per file: {id, exit} (its
-  # process's exit status; null: a signal killed it; with `slot`: the slot
-  # that ran it), or {id, why}: vci must run it again on its own (a later
-  # {id, why} overrides an earlier {id, exit}). A slot that could not set up
-  # or stopped says so in a line {slot, why} with no id. The driver ends
-  # with {done: true}.
-  module Batch
-    # The loaders of the test runners (the frame that asks for a test file).
-    LOADERS = %r{/(rails/test_unit/runner|rspec/core/configuration)\.rb\z}
-    # Frames between a loader and the collector's hook: require wrappers
-    # (Zeitwerk's Kernel#require, Ruby's bundled_gems replace_require,
-    # RSpec's __send__).
-    WRAPPERS = /require|load|\A(__send__|send|public_send)\z/
-    LEADING = [
-      [/\Arequire\s*\(?\s*(["'])([^"'\\#]+)\1\s*\)?\s*(?:#.*)?\z/, :require],
-      [/\Arequire_relative\s*\(?\s*(["'])([^"'\\#]+)\1\s*\)?\s*(?:#.*)?\z/, :relative],
-      [/\Arequire\s*\(?\s*File\.expand_path\(\s*(["'])([^"'\\#]+)\1\s*,\s*(__dir__|__FILE__|File\.dirname\(__FILE__\))\s*\)\s*\)?\s*(?:#.*)?\z/,
-       :expand]
-    ].freeze
-
-    # Extends Minitest's executor in a slot (Batch.parallel_executor!):
-    # `should_parallelize?` is true, except to the executor's own `start`
-    # (Rails' ParallelizeExecutor forks its workers when it says so).
-    module SlotExecutor
-      def start(*args, **kw, &blk)
-        @vci_own_start = true
-        super if defined?(super)
-      ensure
-        @vci_own_start = false
-      end
-
-      def should_parallelize?
-        return super if @vci_own_start && defined?(super)
-        true
-      end
-    end
-
-    # Records what ActiveSupport::TestCase.parallelize was asked for
-    # (Batch.install_parallelize).
-    module ParallelizeCall
-      def parallelize(*args, **kw, &blk)
-        VciCollector::Batch.parallelize_called(kw.fetch(:workers, :number_of_processors))
-        super
-      end
-    end
-
-    # A slot's zygote (2.12.0, ZYGOTE): a process the slot forks once its
-    # files have shown what they load, which loads first what many of them
-    # loaded on their own and then runs the slot's remaining files, each
-    # forked from it instead of from the slot. Everything it loads is
-    # recorded in it before any file's process forks from it, as the boot's
-    # own loads are, so it is an input of each of those files: a superset of
-    # what each file would have recorded (the files learnt from are hints;
-    # whatever is preloaded is recorded, whoever suggested it). What it
-    # preloads:
-    # - gem files (of the bundle, under a gem root) and Ruby's own library
-    #   files that at least GEM_SHARE of the files sampled loaded. They cost
-    #   no precision: a gem is recorded by name and version, and the
-    #   toolchain already records the whole bundle and Ruby's version, so a
-    #   change to any of them already runs every file again;
-    # - with "common", also the application's files (autoloaded by Rails'
-    #   Zeitwerk loaders, outside the test directory) that at least
-    #   APP_SHARE of the files sampled loaded: each becomes an input of every
-    #   later file of the slot, a file that did not load it runs again when
-    #   it changes.
-    # The samples are the module loads of the batch's first files, each run
-    # from its bare slot (loads-<group>-<slot>.txt in $VCI_OUT/batch, by
-    # the pid of the group's process: groups running at once boot
-    # differently and learn apart): a zygote
-    # forms once there are at least min_samples of them, or at once from
-    # VCI_RAILS_ZYGOTE_HINTS (a file of paths, one a line: a diagnostic
-    # switch). A preload that raises, or takes longer than a minute, ends
-    # the zygote before it takes any file, and the slot runs its files as
-    # before.
-    module Zygote
-      GEM_SHARE = 0.1
-      APP_SHARE = 0.9
-      # Seconds a zygote's preload may take.
-      WAIT = 60
-      HINTS = ENV["VCI_RAILS_ZYGOTE_HINTS"].to_s.dup.freeze
-      SAMPLES = ENV["VCI_RAILS_ZYGOTE_SAMPLES"].to_s.dup.freeze
-
-      module_function
-
-      def on?
-        !ZYGOTE.nil? && !OUT.nil? && Batch.on?
-      end
-
-      # Files each slot must still have to run after the samples for a
-      # zygote to form: its preload and its own garbage collection cost 0.7
-      # to 1.7 s a slot on vex-api, which about 6 files a slot did not repay
-      # (100 files over 12 slots used 4% more CPU than no zygote) and 13 to
-      # 16 repaid with nothing to spare (200 files: the same CPU).
-      FILES_PER_SLOT = 20
-
-      # How many files' loads a zygote is planned from: twice the slots, at
-      # least 16 (VCI_RAILS_ZYGOTE_SAMPLES: that many, a diagnostic switch),
-      # in a batch that leaves each slot FILES_PER_SLOT files after them (a
-      # smaller batch gets no zygote; with the switch, fewer than the work).
-      def min_samples(work)
-        asked = SAMPLES.to_i
-        return (asked < work ? asked : nil) if asked.positive?
-        n = [2 * SLOTS, 16].max
-        work - n >= FILES_PER_SLOT * SLOTS ? n : nil
-      end
-
-      # The first `need` pieces of `work` spread over it (each the next of
-      # `need` equal stretches), then the rest in order: the files sampled
-      # are not all of one directory.
-      def spread(work, need)
-        return work if need.nil? || need >= work.size
-        picks = (0...need).map { |j| (j * work.size) / need }.uniq
-        taken = picks.to_h { |j| [j, true] }
-        picks.map { |j| work[j] } + work.each_index.reject { |j| taken[j] }.map { |j| work[j] }
-      end
-
-      def dir
-        File.join(OUT.to_s, "batch")
-      end
-
-      # In a file's process run from its bare slot, at exit: the Ruby files
-      # it loaded itself (after the fork), in the order it loaded them.
-      #
-      # In a worker (rails_worker_files), only its first file notes: a later
-      # file of the worker does not load again what an earlier one loaded,
-      # so its loads would understate what a file loads on its own (and
-      # with it the share of files that load an application file).
-      def note!(from)
-        return unless on? && Batch.target && !Batch.zygote? && !Batch.slot.nil? && from
-        return if Batch.worker_later_file?
-        VciCollector.quiet do
-          mods = []
-          VciCollector.records.each_key.with_index do |(k, p), j|
-            next unless j >= from && k == :module && p.is_a?(String) && p.end_with?(".rb")
-            mods << p unless p.include?("\t") || p.include?("\n")
-          end
-          File.open(File.join(dir, "loads-#{Batch.group_pid}-#{Batch.slot}.txt"), "a") do |f|
-            f.write("#{mods.join("\t")}\n")
-          end
-        end
-      rescue StandardError
-        nil
-      end
-
-      # The samples so far ([[path, ...], ...]), or nil when there are not
-      # enough yet.
-      def samples(need)
-        VciCollector.quiet do
-          mine = "loads-#{Batch.group_pid}-"
-          files = Dir.children(dir).select { |n| n.start_with?(mine) && n.end_with?(".txt") }
-          texts = files.sort.map { |n| File.read(File.join(dir, n)) }
-          return nil if texts.sum { |t| t.count("\n") } < need
-          texts.flat_map { |t| t.split("\n").map { |l| l.split("\t") } }
-        end
-      rescue StandardError
-        nil
-      end
-
-      # The hints of VCI_RAILS_ZYGOTE_HINTS as one sample, or nil.
-      def hinted
-        return nil if HINTS.empty?
-        [VciCollector.quiet { File.read(HINTS).split("\n").map(&:strip).reject(&:empty?) }]
-      rescue StandardError
-        nil
-      end
-
-      # What to preload from `samples`: [[path, cpath or nil, :gem | :app]],
-      # in the order the files first loaded them (a file loaded by a file
-      # loaded before it comes after it).
-      def plan(samples)
-        n = samples.size
-        count = Hash.new(0)
-        samples.each { |s| s.uniq.each { |p| count[p] += 1 } }
-        loaders = autoloaders
-        test_dirs = %w[test spec].map { |d| File.join(VciCollector.root.to_s, d) }
-        out = []
-        count.each do |p, c|
-          next unless p.is_a?(String) && p.end_with?(".rb") && p.start_with?("/")
-          next if test_dirs.any? { |d| VciCollector.inside?(p, d) } || Batch.id_of(p)
-          kind = VciCollector.quiet { free?(p) } ? :gem : :app
-          share = kind == :gem ? GEM_SHARE : APP_SHARE
-          next if kind == :app && ZYGOTE != "common"
-          next unless c >= 2 || n == 1
-          next unless c >= share * n
-          cpath = VciCollector.quiet { cpath_of(p, loaders) }
-          next if kind == :app && (cpath.nil? || !VciCollector.inside?(p, VciCollector.repo))
-          out << [p, cpath, kind]
-        end
-        out
-      end
-
-      # A gem's file (of the bundle, under a gem root) or Ruby's own.
-      def free?(p)
-        return true if Gems.under_root?(p) && Gems.spec_for(p)
-        lib = RbConfig::CONFIG["rubylibdir"].to_s
-        !lib.empty? && VciCollector.inside?(p, lib)
-      rescue StandardError
-        false
-      end
-
-      def autoloaders
-        return [] unless defined?(::Rails) && ::Rails.respond_to?(:autoloaders)
-        ::Rails.autoloaders.to_a.select { |l| l.respond_to?(:cpath_expected_at) }
-      rescue StandardError
-        []
-      end
-
-      # The constant path Rails' loaders expect `p` to define, or nil (not
-      # theirs).
-      def cpath_of(p, loaders)
-        loaders.each do |l|
-          c = begin
-            l.cpath_expected_at(p)
-          rescue StandardError
-            nil
-          end
-          return c if c.is_a?(String) && !c.empty?
-        end
-        nil
-      end
-
-      # Load each planned file as the files loaded it: a constant Rails'
-      # loaders define by autoloading it, any other file by requiring it.
-      # Raises what a load raises.
-      def preload!(plan)
-        plan.each do |p, cpath, _|
-          if cpath
-            Object.const_get(cpath)
-          else
-            require p
-          end
-        end
-      end
-    end
-
-    @target = nil
-    @own_fork = false
-    @slot = nil
-    @slot_tmp = nil
-    @shard = nil
-    @zygote = false
-
-    class << self
-      # The test id this process runs (a file's process), or nil.
-      attr_reader :target
-      # The index of the slot this process belongs to (a slot's process or
-      # a file's process forked from it), or nil; its temp dir, or nil.
-      attr_reader :slot, :slot_tmp
-      # In a shard's process: [s, k] (shard s of k of its file), else nil.
-      attr_reader :shard
-
-      # Whether this process is a slot running Rails' after-fork hooks
-      # (creating and loading its database).
-      def slot_setup?
-        @slot_setup == true
-      end
-
-      # Whether this process is a slot's zygote, or a file's process forked
-      # from one.
-      def zygote?
-        @zygote == true
-      end
-
-      # How many records this file's process had when it forked; the pid of
-      # the group's process its slots forked from (run_slots).
-      attr_reader :forked_at, :group_pid
-
-      def on?
-        !BATCH_IDS.nil?
-      end
-
-      # Whether the running fork is the batch's own (not a test's).
-      def own_fork?
-        @own_fork
-      end
-
-      # Absolute path (as given and real) => test id.
-      def ids
-        @ids ||= VciCollector.quiet do
-          h = {}
-          BATCH_IDS.each do |id|
-            abs = Real.expand_path(id, VciCollector.root)
-            h[abs] ||= id
-            h[VciCollector.real_of(abs)] ||= id
-          end
-          h
-        end
-      end
-
-      # The base names (without .rb) of the batch's files: most requires are
-      # none of them.
-      def names
-        @names ||= VciCollector.quiet { BATCH_IDS.to_h { |id| [Real.basename(id, ".rb"), true] } }
-      end
-
-      # The test id of a file (absolute, or relative to the project), or nil.
-      def id_of(path)
-        p = VciCollector.pathify(path)
-        return nil unless p.is_a?(String) && !p.empty?
-        VciCollector.quiet do
-          abs = Real.expand_path(p, VciCollector.root)
-          ids[abs] || ids[abs.end_with?(".rb") ? abs : "#{abs}.rb"] || ids[VciCollector.real_of(abs)]
-        end
-      rescue StandardError
-        nil
-      end
-
-      # Whether the runner's loader makes the require or load being hooked.
-      def loader_call?
-        me = __FILE__
-        (caller_locations(2, 40) || []).each do |l|
-          p = (l.absolute_path || l.path).to_s
-          return true if LOADERS.match?(p)
-          next if p == me || WRAPPERS.match?(l.base_label.to_s)
-          return false
-        end
-        false
-      end
-
-      # A require or load of `path`: :skip when, in a file's process, the
-      # loader asks for another file of the batch; else :load. The first
-      # request of the loader for a file of the batch forks the run (drive!,
-      # which returns only in a file's process).
-      def gate(path)
-        p = VciCollector.pathify(path)
-        return :load unless p.is_a?(String) && names.key?(VciCollector.quiet { Real.basename(p, ".rb") })
-        id = id_of(p)
-        return :load if @preloading
-        unless id && loader_call?
-          worker_required(id) if id && @worker
-          return :load
-        end
-        drive! if @target.nil?
-        id == @target ? :load : :skip
-      end
-
-      # --- the driver ---------------------------------------------------------
-
-      def drive!
-        status_dir = File.join(OUT.to_s, "batch")
-        VciCollector.quiet { Dir.mkdir(status_dir) unless Real.directory?(status_dir) }
-        groups = BATCH_IDS.uniq.group_by { |f| boot_of(f) }
-        code = 0
-        why = nil
-        # Several groups run at once (2.2.12), each with a temp directory of
-        # its own (so no group sees another's files): on
-        # vex one file with a boot of its own ran 94 s after the main
-        # group's 255 s. VCI_RAILS_GROUPS_IN_TURN=1 runs them one after the
-        # other, as before.
-        if groups.size > 1 && VciCollector.quiet { ENV["VCI_RAILS_GROUPS_IN_TURN"] }.to_s != "1"
-          return drive_together!(groups)
-        end
-        groups.each_with_index do |(boot, files), gi|
-          last = gi == groups.size - 1
-          if why
-            files.each { |f| status(id: f, why: why) }
-            next
-          end
-          # What a group's processes leave in vci's temp dir (its boot's
-          # files, its slots' dirs and what their hooks wrote there) is
-          # removed before the next group boots, as each one-file run gets
-          # a fresh temp dir; a change to what was there before it (the
-          # runner's own files) would be seen by the next groups: they run
-          # on their own.
-          before = tmp_entries
-          group_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          pid = fork_own
-          return become(run_group(boot, files)) if pid.nil?
-          _, st = Process.wait2(pid)
-          status(group: { boot: boot.nil? ? "" : Array(boot).last.to_s, files: files.size,
-                          ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - group_started) * 1000).round })
-          c = st.exitstatus || 1
-          code = c if code.zero?
-          unsaid(files, st)
-          # The last group's leftovers need no removal here: no group runs
-          # after it, and vci removes the whole temp directory when the batch
-          # ends (2.2.10: walking and unlinking a full vex job's leftovers
-          # one entry at a time took about 80 s).
-          next if last
-          t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          changed = tmp_cleanup(before)
-          status(group_cleanup_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round)
-          unless changed.empty?
-            why = "the group of #{files.first} changed #{changed.first(3).join(", ")} in vci's temp directory, " \
-                  "which the files of the groups after it would see: they run on their own"
-          end
-        end
-        status(done: true)
-        flush
-        Process.exit!(code)
-      rescue Exception => e # rubocop:disable Lint/RescueException
-        raise if @target
-        $stderr.puts "vci_collector: batch driver: #{e.class}: #{e.message}"
-        Process.exit!(1)
-      end
-
-      # drive! with every group running at once, each in a temp directory of
-      # its own under vci's (TMPDIR and the collector's own view of it, in
-      # that group's processes only): groups share only an empty parent.
-      def drive_together!(groups)
-        running = []
-        groups.each_with_index do |(boot, files), gi|
-          own = File.join(TMP, "vci-group-#{gi}")
-          VciCollector.quiet { Dir.mkdir(own) unless Real.directory?(own) }
-          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          pid = fork_own
-          if pid.nil?
-            VciCollector.quiet { ENV["TMPDIR"] = own }
-            VciCollector.send(:remove_const, :TMP)
-            VciCollector.const_set(:TMP, own)
-            # RSpec's example status file, configured before the fork in
-            # vci's temp dir, moves to the group's: the groups' processes
-            # would otherwise read what the others wrote there.
-            RSpecSupport.slot_moved!
-            return become(run_group(boot, files))
-          end
-          running << [pid, boot, files, started]
-        end
-        code = 0
-        # Each group as it ends (its own time, not the slowest's).
-        until running.empty?
-          pid, st = Process.wait2(-1)
-          i = running.index { |r| r[0] == pid }
-          next if i.nil?
-          _, boot, files, started = running.delete_at(i)
-          status(group: { boot: boot.nil? ? "" : Array(boot).last.to_s, files: files.size, at_once: true,
-                          ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round })
-          c = st.exitstatus || 1
-          code = c if code.zero?
-          unsaid(files, st)
-        end
-        status(done: true)
-        flush
-        Process.exit!(code)
-      end
-
-      # In a group's process: the boot, then one process per file (returns
-      # the file in that file's process; exits in the group's).
-      def run_group(boot, files)
-        why = nil
-        if boot
-          begin
-            preload(boot)
-          rescue ScriptError, StandardError, SystemExit => e
-            why = "its first statement failed in the batch's boot (#{e.class}: #{e.message.to_s.lines.first.to_s.strip}): " \
-                  "it runs on its own"
-          end
-        end
-        why = preload_routes! if why.nil? && boot && files.size > 1
-        if why.nil? && (w = slots_for(files, boot)) > 1
-          return run_slots(files, w)
-        end
-        pending_share = nil
-        if why.nil? && files.size > 1
-          if SHARED_OUTPUT && OWN_OUTPUT && OUT
-            pending_share = share_async!
-            if pending_share == :boot_probe_failed
-              flush
-              Process.exit!(1)
-            end
-          else
-            if share!(write: true) == :boot_probe_failed
-              flush
-              Process.exit!(1)
-            end
-            collect_garbage! if should_gc_for_fork?(files.size)
-          end
-        end
-        results = Array.new(files.size)
-        inflight = []
-        reap_child = lambda do |cidx, cpid, cf|
-          _, st = Process.wait2(cpid)
-          results[cidx] = { id: cf, exit: st.exitstatus, ok: st.success? }
-        end
-        files.each_with_index do |f, idx|
-          if why
-            results[idx] = { id: f, why: why }
-            next
-          end
-          before = tmp_entries
-          disconnect
-          pipeline = BOOT_PROBE_FILE.nil? && !Zygote.on? && idx < files.size - 1
-          done_r, done_w = pipeline ? VciCollector.quiet { IO.pipe } : [nil, nil]
-          pid = fork_own
-          if pid.nil?
-            if done_r
-              done_r.close
-              @tests_done_w = done_w
-            end
-            if pending_share
-              pending_share[:p_done_r].close
-              @pending_share = { done_r: pending_share[:f_done_r], data_path: pending_share[:data_path],
-                                 name: pending_share[:name], dl: pending_share[:dl] }
-            end
-            return f
-          end
-          done_w.close if done_w
-          if pending_share
-            pending_share[:f_done_r].close
-            # Overlap parent full GC with share_pid and File #1 when the
-            # post-boot heap is low on free slots or close to a major GC
-            # threshold (old_objects / oldmalloc_increase_bytes), so Files #2..N
-            # inherit a clean swept heap without repeating major GCs after fork.
-            if should_gc_for_fork?(files.size)
-              collect_garbage!(full_mark: true)
-            end
-            finish_share_async(pending_share)
-          end
-          if done_r
-            sig = VciCollector.quiet { done_r.read(1) }
-            done_r.close
-            if sig == "D"
-              inflight << [idx, pid, f]
-            else
-              reap_child.call(idx, pid, f)
-            end
-          else
-            reap_child.call(idx, pid, f)
-          end
-          if pending_share
-            VciCollector.quiet { File.unlink(pending_share[:data_path]) rescue nil }
-            pending_share = nil
-          end
-          changed = tmp_cleanup(before)
-          unless changed.empty?
-            why = "the process of #{f} changed #{changed.first(3).join(", ")} in vci's temp directory, which the " \
-                  "files after it in the batch would see: they run on their own"
-          end
-        end
-        inflight.each { |cidx, cpid, cf| reap_child.call(cidx, cpid, cf) }
-        first = 0
-        results.each do |r|
-          next unless r
-          if r.key?(:why)
-            status(id: r[:id], why: r[:why])
-          else
-            status(id: r[:id], exit: r[:exit])
-            first = r[:exit] || 1 if first.zero? && !r[:ok]
-          end
-        end
-        flush
-        Process.exit!(first)
-      rescue Exception => e # rubocop:disable Lint/RescueException
-        raise if @target
-        $stderr.puts "vci_collector: batch boot: #{e.class}: #{e.message}"
-        Process.exit!(1)
-      end
-
-      # --- slots --------------------------------------------------------------
-
-      # How many slots run the group's `files` (1: one file at a time, as
-      # above): SLOTS, at most one per piece of work (a file, or a shard of
-      # one; slots_for), when the project runs its tests
-      # in Rails' parallel worker processes (at most as many as its
-      # `parallelize(workers:)` asks for, unless vci's PARALLEL_WORKERS says
-      # how many: `workers: 1` is a project whose tests must not run at
-      # once) or VCI_RAILS_JOBS asked for it. Never for a group without a
-      # boot (`boot` nil): nothing is loaded when the slots fork, so no
-      # after-fork hook gives a slot its database (the files' own
-      # `require "test_helper"` registers Rails' only after the fork), and
-      # its files would run at once on one database.
-      # At most one slot per piece of work: a file, or each shard of a file
-      # vci asked to shard (2.7.34: a job that ran 8 files, four of them as
-      # 3 to 5 shards each, ran its 20 pieces on 8 slots).
-      def slots_for(files, boot)
-        work = files.sum { |f| RUNNER == "rspec" ? 1 : [SHARDS[f].to_i, 1].max }
-        if worker_files?
-          singles = files.count { |f| SHARDS[f].to_i < 2 }
-          work = work - singles + singles.fdiv(WORKER_FILES).ceil
-        end
-        w = [SLOTS, work].min
-        return 1 if w < 2 || boot.nil?
-        return w if SLOTS_ASKED
-        return 1 unless rails_parallel?
-        return w if SLOTS_WORKERS
-        n = workers_asked
-        n.nil? ? w : [w, n].min.clamp(1, w)
-      end
-
-      # The number of workers the boot's `parallelize(workers:)` asked for
-      # (an Integer), or nil (`:number_of_processors`, the default, or not
-      # seen). Recorded by ParallelizeCall: under vci's PARALLEL_WORKERS=1,
-      # Rails' executor always has size 1.
-      def workers_asked
-        v = @workers
-        return nil if v.nil? || v == :number_of_processors
-        Integer(v.is_a?(String) ? v.strip : v)
-      rescue ArgumentError, TypeError
-        nil
-      end
-
-      # ActiveSupport::TestCase.parallelize was called with `workers`.
-      def parallelize_called(workers)
-        @workers = workers
-      end
-
-      # Hook ActiveSupport::TestCase.parallelize (VciCollector::HOOKS), in
-      # batch mode only: what it was asked for decides the slots
-      # (workers_asked).
-      def install_parallelize
-        return true unless on?
-        return false unless defined?(::ActiveSupport::TestCase)
-        return false if ::ActiveSupport.respond_to?(:autoload?) && !::ActiveSupport.autoload?(:TestCase).nil?
-        return false unless ::ActiveSupport::TestCase.respond_to?(:parallelize)
-        ::ActiveSupport::TestCase.singleton_class.prepend(ParallelizeCall)
-        true
-      end
-
-      # Whether the boot called Rails' `parallelize` with processes (its
-      # executor is Rails' and forks workers): the project's test setup is
-      # made for processes with a database each.
-      def rails_parallel?
-        return false unless defined?(::Minitest) && ::Minitest.respond_to?(:parallel_executor)
-        return false unless defined?(::ActiveSupport::Testing::ParallelizeExecutor)
-        ex = ::Minitest.parallel_executor
-        ex.is_a?(::ActiveSupport::Testing::ParallelizeExecutor) && ex.parallelize_with == :processes
-      rescue StandardError
-        false
-      end
-
-      # Rails' parallelization hooks of `kind` (:before_fork_hooks,
-      # :after_fork_hooks, :run_cleanup_hooks), or none.
-      def rails_hooks(kind)
-        return [] unless defined?(::ActiveSupport::Testing::Parallelization)
-        p = ::ActiveSupport::Testing::Parallelization
-        p.respond_to?(kind) ? Array(p.public_send(kind)) : []
-      rescue StandardError
-        []
-      end
-
-      # The directory holding the slots' temp dirs, in vci's temp dir.
-      def slots_root
-        TMP.nil? || TMP.empty? ? nil : File.join(TMP, "vci-slots")
-      end
-
-      # In a group's process after the boot: `w` slots run the files (returns
-      # the file in that file's process; exits in the group's). The group's
-      # process waits for every slot, then says why of each file no slot ran,
-      # and sends every file back when something changed in vci's temp dir
-      # outside the slots' own (a file the boot opened there, a cache another
-      # file's process could have read: who changed it, and who saw it, is
-      # unknown).
-      def run_slots(files, w)
-        root = slots_root
-        VciCollector.quiet do
-          Dir.mkdir(root) unless Real.directory?(root)
-          w.times { |i| Dir.mkdir(File.join(root, i.to_s)) unless Real.directory?(File.join(root, i.to_s)) }
-        end if root
-        queue = File.join(OUT.to_s, "batch", "queue-#{Process.pid}")
-        VciCollector.quiet { File.write(queue, w.to_s) }
-        # What the slots take, in order: a file, or each shard of a file
-        # vci asked to shard ([file, s, k]).
-        work = files.flat_map do |f|
-          k = RUNNER == "rspec" ? 0 : SHARDS[f].to_i
-          k > 1 ? (0...k).map { |sh| [f, sh, k] } : [[f, nil, nil]]
-        end
-        work = worker_work(work)
-        work = Zygote.spread(work, Zygote.min_samples(work.size)) if Zygote.on?
-        # Every slot's lines say when they were written, from here (ms).
-        @batch_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        @group_pid = Process.pid
-        status(boot_ms: ((@batch_started - VciCollector::LOADED_AT) * 1000).round)
-        spawned = VciCollector.quiet { ENV["VCI_BATCH_SPAWNED_MS"] }.to_s
-        if spawned.match?(/\A\d+\z/)
-          status(spawn_to_slots_ms: [(Time.now.to_f * 1000).round - spawned.to_i, 0].max)
-        end
-        if root
-          @tmp_mark = File.join(OUT.to_s, "batch", "tmp-shared-#{Process.pid}")
-          @shared_dirs = VciCollector.quiet { Output.both(TMP) }
-        end
-        experiment_preload!
-        begin
-          rails_hooks(:before_fork_hooks).each(&:call)
-        rescue Exception => e # rubocop:disable Lint/RescueException
-          why = "Rails' before-fork hooks failed in the batch's boot (#{e.class}: " \
-                "#{e.message.to_s.lines.first.to_s.strip}): it runs on its own"
-          files.each { |f| status(id: f, why: why) }
-          flush
-          Process.exit!(0)
-        end
-        # What the boot recorded, classified once for every slot (each
-        # slot's own shared output then only classifies what its setup
-        # recorded).
-        if share!(write: false) == :boot_probe_failed
-          flush
-          Process.exit!(1)
-        end
-        disconnect
-        shared = shared_tmp_entries
-        pids = []
-        w.times do |i|
-          pid = fork_own
-          return run_slot(i, work, queue, shared) if pid.nil?
-          pids << pid
-        end
-        first = 0
-        died = []
-        pids.each_with_index do |pid, i|
-          _, st = Process.wait2(pid)
-          first = st.exitstatus || 1 if first.zero? && !st.success?
-          died << "slot #{i} ended (signal #{st.termsig})" if st.signaled?
-        end
-        waited_at = batch_at
-        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        said, stopped = said_lines
-        said_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round
-        stopped += died
-        # A change there that is gone by now (written and removed while
-        # other slots ran) was seen by a slot after a file, or noted when a
-        # process of a slot wrote there (slot_wrote).
-        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        changed = (shared_tmp_changes(shared) | tmp_marked).sort
-        status(after_slots: { waited_at: waited_at, said_ms: said_ms,
-                              tmp_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round })
-        shards_said = shard_lines
-        files.each do |f|
-          k = work.count { |w| w[0] == f && w[2] }
-          if !changed.empty?
-            status(id: f, why: "a process of the batch changed #{changed.first(3).join(", ")} in vci's temp " \
-                               "directory, outside its slot's, which any file of its group could have read: " \
-                               "it runs on its own")
-          elsif !said.include?(Json.str(f)[1..-2])
-            how = stopped.empty? ? "every slot stopped" : stopped.uniq.first(2).join("; ")
-            status(id: f, why: "no slot of the batch ran it (#{how}): it runs on its own")
-          elsif k > 1 && (shards_said[Json.str(f)[1..-2]] || []).uniq.size != k
-            how = stopped.empty? ? "" : " (#{stopped.uniq.first(2).join("; ")})"
-            status(id: f, why: "#{k - (shards_said[Json.str(f)[1..-2]] || []).uniq.size} of its #{k} shards " \
-                               "did not run#{how}: it runs on its own")
-          end
-        end
-        flush
-        Process.exit!(first)
-      rescue Exception => e # rubocop:disable Lint/RescueException
-        raise if @target
-        $stderr.puts "vci_collector: batch slots: #{e.class}: #{e.message}"
-        Process.exit!(1)
-      end
-
-      # A slot's process: set up as a Rails parallel worker `i` is, then one
-      # process per file (returns the file in that file's process; exits in
-      # the slot's).
-      def run_slot(i, files, queue, shared)
-        @slot = i
-        if (root = slots_root)
-          @slot_tmp = File.join(root, i.to_s)
-          VciCollector.quiet { ENV["TMPDIR"] = @slot_tmp }
-          @own_dirs = VciCollector.quiet { Output.both(@slot_tmp) }
-          RSpecSupport.slot_moved!
-        end
-        begin
-          if defined?(::ActiveSupport::TestCase) && ::ActiveSupport::TestCase.respond_to?(:parallel_worker_id=)
-            ::ActiveSupport::TestCase.parallel_worker_id = i
-          end
-          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          @slot_setup = true
-          rails_hooks(:after_fork_hooks).each { |cb| cb.call(i) }
-          @slot_setup = false
-          status(slot: i, setup_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round,
-                 at: batch_at)
-          if EXPERIMENT.include?("warmup") && Process.respond_to?(:warmup)
-            t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-            Process.warmup
-            status(slot: i, warmup_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round)
-          end
-        rescue Exception => e # rubocop:disable Lint/RescueException
-          status(slot: i, why: "slot #{i}'s setup (Rails' after-fork hooks: its database, parallelize_setup) " \
-                               "failed: #{e.class}: #{e.message.to_s.lines.first.to_s.strip}")
-          take(queue, files.size, back: i)
-          cleanup_slot(i)
-          flush
-          Process.exit!(0)
-        end
-        parallel_executor!
-        share!(write: true)
-        collect_garbage!(slot: i)
-        first = 0
-        nxt = [i, 0]
-        need = Zygote.on? ? Zygote.min_samples(files.size) : nil
-        while nxt && nxt[0] < files.size
-          if Zygote.on? && !@zygote && !@zygote_tried && (plan = zygote_plan(need))
-            @zygote_tried = true
-            z = zygote!(i, plan)
-            if z.is_a?(Process::Status)
-              # The zygote ran the slot's remaining files and its cleanup.
-              if z.signaled?
-                status(slot: i, why: "slot #{i}'s zygote ended (signal #{z.termsig})")
-              end
-              flush
-              Process.exit!(first.nonzero? || z.exitstatus || 1)
-            end
-          end
-          idx, off = nxt
-          f, sh, k = files[idx]
-          before = tmp_entries(@slot_tmp)
-          disconnect
-          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          if f.is_a?(Array)
-            # A worker: several files in one process (run_worker).
-            chunk = f[off..] || []
-            progress = File.join(OUT.to_s, "batch", "worker-#{i}-#{idx}-#{off}")
-            pid = fork_own
-            run_worker(chunk, progress, idx, off) if pid.nil?
-            watch = watch_worker(pid, chunk, progress, off)
-            _, st = Process.wait2(pid)
-            watch&.dig(:thread)&.kill
-            first = 1 if first.zero? && !st.success?
-            worker_ended(st, chunk, progress, idx, off, queue, files.size, watch&.dig(:fired))
-          else
-            pid = fork_own
-            if pid.nil?
-              if k
-                @shard = [sh, k]
-                shard_methods!
-              end
-              return f
-            end
-            watch = watch_file(pid, f)
-            c0 = Process.times
-            _, st = Process.wait2(pid)
-            c1 = Process.times
-            watch&.dig(:thread)&.kill
-            line = { id: f, exit: st.exitstatus, slot: i,
-                     ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round, at: batch_at,
-                     cpu: [((c1.cutime - c0.cutime) * 1000).round, ((c1.cstime - c0.cstime) * 1000).round] }
-            line[:timed_out] = FILE_TIMEOUT if watch&.dig(:fired)
-            line[:shard] = [sh, k] if k
-            status(line)
-            first = st.exitstatus || 1 if first.zero? && !st.success?
-          end
-          changed = @slot_tmp ? tmp_cleanup(before, @slot_tmp) : []
-          unless changed.empty?
-            status(slot: i, why: "the process of #{f} changed #{changed.first(3).join(", ")} in slot #{i}'s temp " \
-                                 "directory: the slot takes no more files")
-            break
-          end
-          seen = shared_tmp_changes(shared)
-          unless seen.empty? && tmp_marked.empty?
-            # The group's process sends every file back for this, even when
-            # the change is gone by the time the slots end.
-            seen.each { |p| mark_tmp(p) }
-            status(slot: i, why: "vci's temp directory changed outside the slots' own: slot #{i} takes no more files")
-            break
-          end
-          nxt = take(queue, files.size)
-        end
-        cleanup_slot(i)
-        flush
-        Process.exit!(first)
-      rescue Exception => e # rubocop:disable Lint/RescueException
-        raise if @target
-        $stderr.puts "vci_collector: batch slot #{i}: #{e.class}: #{e.message}"
-        Process.exit!(1)
-      end
-
-      # A thread that names the file `pid` runs after two minutes and stops
-      # it after FILE_TIMEOUT seconds (TERM, then KILL ten seconds later);
-      # `fired` says it did. Nil without a limit.
-      def watch_file(pid, f)
-        return nil unless FILE_TIMEOUT.positive?
-
-        state = { fired: false }
-        slot = @slot
-        state[:thread] = Thread.new do
-          warn_at = [120, FILE_TIMEOUT].min
-          sleep warn_at
-          if warn_at < FILE_TIMEOUT
-            $stderr.puts "vci_collector: #{f} still running after #{warn_at}s (slot #{slot})"
-            sleep FILE_TIMEOUT - warn_at
-          end
-          state[:fired] = true
-          $stderr.puts "vci_collector: #{f} ran past #{FILE_TIMEOUT}s (VCI_RAILS_FILE_TIMEOUT) in slot #{slot}; stopping it"
-          begin
-            Process.kill("TERM", pid)
-            sleep 10
-            Process.kill("KILL", pid)
-          rescue Errno::ESRCH
-            nil
-          end
-        end
-        state
-      end
-
-      # watch_file for a worker running `chunk` (from place `off`): the limit
-      # is each file's, from when the file before it said its result in the
-      # worker's progress file (worker_progress), so that a worker of K files
-      # is stopped as soon as one of them runs past FILE_TIMEOUT, as that
-      # file's own process would be. Nil without a limit.
-      def watch_worker(pid, chunk, progress, off)
-        return nil unless FILE_TIMEOUT.positive?
-
-        state = { fired: false }
-        slot = @slot
-        state[:thread] = Thread.new do
-          seen = -1
-          since = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          warned = false
-          loop do
-            sleep 1
-            size = VciCollector.quiet { Real.exist?(progress) ? Real.stat(progress).size : 0 }
-            now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-            if size != seen
-              seen = size
-              since = now
-              warned = false
-              next
-            end
-            done = VciCollector.quiet do
-              Real.exist?(progress) ? File.read(progress).scan(/^done (\d+)$/).map { |(d)| d.to_i }.max : nil
-            end
-            f = chunk[(done.nil? ? off : done + 1) - off] || chunk.last
-            if !warned && now - since >= [120, FILE_TIMEOUT].min && FILE_TIMEOUT > 120
-              warned = true
-              $stderr.puts "vci_collector: #{f} still running after 120s (slot #{slot}, in a worker)"
-            end
-            next if now - since < FILE_TIMEOUT
-
-            state[:fired] = true
-            $stderr.puts "vci_collector: #{f} ran past #{FILE_TIMEOUT}s (VCI_RAILS_FILE_TIMEOUT) in slot #{slot}; " \
-                         "stopping its worker"
-            begin
-              Process.kill("TERM", pid)
-              sleep 10
-              Process.kill("KILL", pid)
-            rescue Errno::ESRCH
-              nil
-            end
-            break
-          end
-        end
-        state
-      end
-
-      # --- workers (2.12.0) ---------------------------------------------------
-      #
-      # With WORKER_FILES = K > 1 (`rails_worker_files`, Minitest, slots), a
-      # slot runs up to K files in one process, a worker, one after the
-      # other, as a Rails parallel worker runs many: what one file loaded
-      # (the application's classes Zeitwerk autoloads, gems required lazily)
-      # is loaded once for the worker, not once per file.
-      #
-      # What makes it sound: a file's output is written by a process forked
-      # from the worker at the end of that file's tests (finish_worker_file!),
-      # so it holds everything the worker recorded from its fork to that
-      # point: the boot's and slot's records, each earlier file of the worker
-      # (its source: it was required) and everything those files loaded,
-      # read, listed, looked up or were tainted by, then the file's own. A
-      # later file's result can depend on what an earlier one left behind
-      # (loaded constants, patches, memoized reads, global state); all of
-      # that came from what the earlier files observed, which are the later
-      # file's inputs too. The price is precision: a file runs again when
-      # anything an earlier file of its worker read changes.
-      #
-      # Each file runs as a one-file run's Minitest.run does: Minitest.run
-      # with the batch's seed and that file alone (srand again, fresh
-      # reporters, Rails' plugin loads the file through its loader), its
-      # tests being the boot's test classes and the classes its own load
-      # defined (WorkerSuites), in Minitest's order for that list. The
-      # worker stops, and gives the rest of its files back to the slots'
-      # queue for a fresh worker, when that would not hold: a file whose
-      # source an earlier file of the worker already loaded (its classes
-      # ran with that file), a file that requires a file of the batch an
-      # earlier file loaded, or that adds test methods to a test class an
-      # earlier file defined. It also stops after a file that failed (whose
-      # process exited non-zero): the files after it run in a fresh worker,
-      # never in a process a failure went through, and vci runs the failed
-      # file again on its own. A worker that ends any other way (a crash, a
-      # signal) gives no result for the file it was running (it runs on its
-      # own) and gives the rest back.
-      #
-      # Which files share a worker: the group's unsharded files, sorted by
-      # test id, cut into runs of K (sharded files run as before). The files
-      # before a file in its worker, in order, are in its line of
-      # files.jsonl (`worker`: [its worker's first file, its place]); what
-      # the plan compares is their content and everything they observed, as
-      # inputs of the file.
-
-      # Whether this process runs, or ends, a file of a worker that is not
-      # the worker's first (Zygote.note!).
-      def worker_later_file?
-        !@worker.nil? && @worker[:place].to_i.positive?
-      end
-
-      # Whether this batch runs workers.
-      def worker_files?
-        WORKER_FILES > 1 && RUNNER == "minitest"
-      end
-
-      # The slots' work with workers: sharded files' shards as before, then
-      # the other files, sorted, cut into runs of WORKER_FILES ([files, nil,
-      # nil]; a run of one file is that file).
-      def worker_work(work)
-        return work unless worker_files?
-        singles = work.select { |w| w[1].nil? }.map(&:first)
-        return work if singles.size < 2
-        work.reject { |w| w[1].nil? } +
-          singles.sort.each_slice(WORKER_FILES).map { |c| c.size == 1 ? [c[0], nil, nil] : [c, nil, nil] }
-      end
-
-      # Extends Minitest's singleton in a worker: run_all_suites runs the
-      # suites a one-file run of the current file runs (worker_suites).
-      module WorkerSuites
-        def run_all_suites(reporter, options)
-          keep = VciCollector::Batch.worker_suites
-          return super if keep.nil?
-          all = ::Minitest::Runnable.runnables
-          saved = all.dup
-          all.replace(keep)
-          begin
-            super
-          ensure
-            added = all - keep
-            all.replace(saved + added)
-          end
-        end
-      end
-
-      # In a worker, from a slot: runs `chunk` (files from place `off` of the
-      # slots' work item `idx`), writes each file's line, notes progress in
-      # the file `progress` for the slot (worker_ended), and exits. Never
-      # returns: each file's output is written by a process forked at its
-      # end (finish_worker_file!), which leaves through the at_exit handlers.
-      def run_worker(chunk, progress, idx, off)
-        @worker = { boot: {}, own: {}, mismatch: nil, args: worker_args,
-                    boot_features: $LOADED_FEATURES.size, file_features: $LOADED_FEATURES.size }
-        ::Minitest::Runnable.runnables.each { |r| @worker[:boot][r] = true }
-        ::Minitest.singleton_class.prepend(WorkerSuites) unless ::Minitest.singleton_class.include?(WorkerSuites)
-        failed = false
-        chunk.each_with_index do |f, j|
-          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          c0 = Process.times
-          @worker[:file_features] = $LOADED_FEATURES.size
-          if j.positive? && (loaded_by_worker?(f) || requires_worker_file?(f))
-            worker_progress(progress, "back #{off + j}")
-            break
-          end
-          @worker[:pre] = ::Minitest::Runnable.runnables.to_h { |r| [r, true] }
-          @worker[:mismatch] = nil
-          @worker[:place] = j
-          become(f)
-          arg = f.start_with?("-") ? "./#{f}" : f
-          res = catch(:vci_worker) { [:ran, ::Minitest.run(@worker[:args] + [arg])] }
-          if res == :mismatch
-            worker_progress(progress, "back #{off + j}")
-            break
-          end
-          code = res[1]
-          pid = fork_own
-          finish_worker_file!(code) if pid.nil?
-          _, st = Process.wait2(pid)
-          # The file's CPU: the worker's own while it ran the file, and its
-          # output process's (cpu, as a file's own process has it).
-          c1 = Process.times
-          cpu = [((c1.utime - c0.utime + c1.cutime - c0.cutime) * 1000).round,
-                 ((c1.stime - c0.stime + c1.cstime - c0.cstime) * 1000).round]
-          status(id: f, exit: st.exitstatus, slot: @slot,
-                 ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round, at: batch_at,
-                 worker: [chunk.first, off + j], cpu: cpu)
-          worker_progress(progress, "done #{off + j}")
-          unless st.success?
-            failed = true
-            worker_progress(progress, "back #{off + j + 1}") if j + 1 < chunk.size
-            break
-          end
-          ::Minitest::Runnable.runnables.each do |r|
-            @worker[:own][r] = own_tests(r) unless @worker[:boot].key?(r) || @worker[:pre].key?(r)
-          end
-        end
-        flush
-        Process.exit!(failed ? 1 : 0)
-      rescue Exception => e # rubocop:disable Lint/RescueException
-        raise if @finisher
-        $stderr.puts "vci_collector: batch worker: #{e.class}: #{e.message}"
-        flush
-        Process.exit!(1)
-      end
-
-      # The arguments of a worker's Minitest.run besides the file: the seed
-      # the batch was started with (`--seed 0`).
-      def worker_args
-        a = ARGV_AT_START
-        i = a.index("--seed")
-        return ["--seed", a[i + 1].to_s] if i && a[i + 1]
-        s = a.find { |x| x.start_with?("--seed=") }
-        s ? [s] : []
-      end
-
-      # A test class's own test methods (what a file that reopens it adds).
-      def own_tests(r)
-        r.public_instance_methods(false).grep(/\Atest/).sort
-      rescue StandardError
-        []
-      end
-
-      # Whether test file `id`, or a feature of the same path, was loaded by
-      # an earlier file of this worker (not by the boot or the slot).
-      def loaded_by_worker?(id)
-        abs = VciCollector.quiet { Real.expand_path(id, VciCollector.root) }
-        real = VciCollector.real_of(abs)
-        lf = $LOADED_FEATURES
-        (@worker[:boot_features]...[@worker[:file_features], lf.size].min).any? do |i|
-          lf[i] == abs || lf[i] == real
-        end
-      rescue StandardError
-        true
-      end
-
-      # Whether test file `id`'s source names, in a `require` or
-      # `require_relative` of a string, a file of the batch (by its base
-      # name) that an earlier file of this worker loaded. A require_relative
-      # is not seen by the require hook (worker_required); this reads the
-      # source instead, and takes any file of the batch of that name.
-      def requires_worker_file?(id)
-        abs = VciCollector.quiet { Real.expand_path(id, VciCollector.root) }
-        src = VciCollector.quiet { Real.binread(abs) }.dup.force_encoding(Encoding::UTF_8).scrub
-        src.scan(/\brequire(?:_relative)?[\s(]*["']([^"'#]+)["']/).any? do |(name)|
-          base = VciCollector.quiet { Real.basename(name, ".rb") }
-          next false unless names.key?(base)
-          BATCH_IDS.any? do |other|
-            other != id && VciCollector.quiet { Real.basename(other, ".rb") } == base && loaded_by_worker?(other)
-          end
-        end
-      rescue StandardError
-        true
-      end
-
-      # In a worker: the current file requires `id`, a file of the batch,
-      # itself (not through the runner's loader). Loaded by an earlier file
-      # of the worker, its tests ran there, where a one-file run of the
-      # current file runs them: the worker stops (worker_suites).
-      def worker_required(id)
-        return if @worker.nil? || @finisher || id == @target
-        @worker[:mismatch] ||= id if loaded_by_worker?(id)
-      end
-
-      # In a worker's Minitest.run: the test classes to run, as a one-file
-      # run of the current file has them (the boot's, then those its load
-      # defined, in the order they were defined), or nil (not a worker).
-      # Throws :vci_worker, :mismatch when the worker cannot run the file as
-      # a one-file run does (run_worker).
-      def worker_suites
-        w = @worker
-        return nil if w.nil? || @finisher
-        throw :vci_worker, :mismatch if w[:mismatch]
-        w[:own].each { |r, tests| throw :vci_worker, :mismatch if own_tests(r) != tests }
-        pre = w[:pre]
-        boot = w[:boot]
-        ::Minitest::Runnable.runnables.select { |r| boot.key?(r) || !pre.key?(r) }
-      end
-
-      # Append `line` to a worker's progress file (worker_ended reads it).
-      def worker_progress(path, line)
-        VciCollector.quiet { File.open(path, "a") { |f| f.write("#{line}\n") } }
-      rescue StandardError
-        nil
-      end
-
-      # In the process forked from a worker at the end of a file's tests:
-      # end as that file's one-file run ends (Minitest's after_run hooks,
-      # then exit with Minitest's result, through the at_exit handlers,
-      # the collector's last: it writes the file's output). The worker's
-      # database connections are left to it (discarded here, not closed).
-      def finish_worker_file!(code)
-        @finisher = true
-        VciCollector.instance_variable_set(:@pid, Process.pid)
-        if defined?(::ActiveRecord::Base) && ::ActiveRecord::Base.respond_to?(:connection_handler)
-          h = ::ActiveRecord::Base.connection_handler
-          if h.respond_to?(:connection_pool_list)
-            VciCollector.quiet { h.connection_pool_list.each { |pool| pool.discard! if pool.respond_to?(:discard!) } }
-          end
-        end
-        # Minitest's own at_exit (from the batch's first process) would run
-        # them again and exit with its own (unset) result.
-        ::Minitest.allow_fork = false if ::Minitest.respond_to?(:allow_fork=)
-        hooks = ::Minitest.class_variable_defined?(:@@after_run) ? ::Minitest.class_variable_get(:@@after_run) : []
-        hooks.reverse_each(&:call)
-        exit(code || false)
-      end
-
-      # In a slot after its worker ended (`st`): what it said in its
-      # progress file decides what the slots' queue gets back. A worker
-      # that stopped gave back where to go on from; one that ended
-      # otherwise (a crash, a signal, past its time) leaves the file it was
-      # running without a result (timed out: as a one-file process; else it
-      # runs on its own) and the rest goes back.
-      def worker_ended(st, chunk, progress, idx, off, queue, n, fired)
-        lines = VciCollector.quiet { Real.exist?(progress) ? File.read(progress).split("\n") : [] }
-        done = lines.filter_map { |l| l[/\Adone (\d+)\z/, 1]&.to_i }.max
-        back = lines.filter_map { |l| l[/\Aback (\d+)\z/, 1]&.to_i }.max
-        full = off + chunk.size
-        if back
-          take(queue, n, back: [idx, back]) if back < full
-          return
-        end
-        nxt = done.nil? ? off : done + 1
-        return if nxt >= full
-        f = chunk[nxt - off]
-        how = st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"
-        if fired
-          status(id: f, exit: nil, slot: @slot, timed_out: FILE_TIMEOUT, at: batch_at)
-        else
-          status(id: f, why: "the worker process of slot #{@slot} that ran it ended (#{how}) before it said its " \
-                             "result: it runs on its own")
-        end
-        take(queue, n, back: [idx, nxt + 1]) if nxt + 1 < full
-      rescue StandardError => e
-        $stderr.puts "vci_collector: batch slot #{@slot}: a worker's end: #{e.class}: #{e.message}"
-      end
-
-      # Milliseconds since the slots were started (`run_slots`).
-      def batch_at
-        ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - (@batch_started || 0)) * 1000).round
-      end
-
-      # Rails' cleanup hooks (parallelize_teardown), as a worker runs them
-      # before it exits.
-      def cleanup_slot(i)
-        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        rails_hooks(:run_cleanup_hooks).each { |cb| cb.call(i) }
-        status(slot: i, cleanup_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round,
-               cleanup_end_at: batch_at)
-      rescue Exception => e # rubocop:disable Lint/RescueException
-        $stderr.puts "vci_collector: slot #{i}'s cleanup hooks (parallelize_teardown): #{e.class}: #{e.message}"
-      end
-
-      # The slots' shared queue (a file: the index of the next file, then
-      # those given back): the next file's index, or nil. With `back`:
-      # gives that index back instead (a slot that cannot run its first
-      # file), for the next slot that asks.
-      #
-      # An entry is [index, offset]: a worker's files from `offset` on
-      # (2.12.0: the rest of a worker that stopped, run_worker), else
-      # offset 0. Given back as "index.offset".
-      def take(queue, n, back: nil)
-        VciCollector.quiet do
-          File.open(queue, File::RDWR) do |q|
-            q.flock(File::LOCK_EX)
-            nxt, *given = q.read.split(",")
-            nxt = nxt.nil? ? n : nxt.to_i
-            i = nil
-            if back
-              given << (back.is_a?(Array) ? "#{back[0]}.#{back[1]}" : back.to_s)
-            elsif !given.empty?
-              i = given.shift
-            elsif nxt < n
-              i = nxt.to_s
-              nxt += 1
-            end
-            q.rewind
-            q.truncate(0)
-            q.write([nxt, *given].join(","))
-            q.flush
-            i && i.split(".", 2).then { |a, b| [a.to_i, b.to_i] }
-          end
-        end
-      rescue StandardError
-        nil
-      end
-
-      # Minitest's executor in a slot says the run is parallel (Oaken's
-      # TestSetup asks `should_parallelize?` in the first `before_setup` of a
-      # process and reseeds the database unless it is: the slot seeded it
-      # once, as a Rails worker does). The executor is left as it is
-      # otherwise: Rails' own (`is_a?` as before; under vci's
-      # PARALLEL_WORKERS=1 it forks no worker, and its own `start` still gets
-      # its own answer) or Minitest's.
-      def parallel_executor!
-        return unless defined?(::Minitest) && ::Minitest.respond_to?(:parallel_executor)
-        ex = ::Minitest.parallel_executor or return
-        ex.extend(SlotExecutor)
-      rescue StandardError
-        nil
-      end
-
-      # In a slot's process, or a file's process forked from it: the process
-      # wrote `abs` (VciCollector.wrote, .opened). In vci's temp dir outside
-      # its slot's own (a path computed before the slots forked, as
-      # `BOOT_TMP = Dir.tmpdir` in a helper), a process of another slot
-      # running at the same time could have read it, which nothing records
-      # (reads in vci's temp dir are not inputs): noted for the group's
-      # process, which sends every file of the group back, even when the
-      # write is undone before any snapshot of the temp dir sees it. Writes
-      # vci cannot see (a C extension's) are caught only by the snapshots.
-      def slot_wrote(abs)
-        return if @slot.nil? || @tmp_mark.nil? || @shared_dirs.nil?
-        return unless @shared_dirs.any? { |d| VciCollector.inside?(abs, d) }
-        return if (@own_dirs || []).any? { |d| VciCollector.inside?(abs, d) }
-        mark_tmp(abs)
-      end
-
-      # Note `path` (a change in vci's temp dir outside the slots' own) for
-      # the group's process.
-      def mark_tmp(path)
-        return if @tmp_mark.nil? || (@marked ||= {}).key?(path)
-        @marked[path] = true
-        VciCollector.quiet { File.open(@tmp_mark, "a") { |f| f.write("#{path}\n") } }
-      rescue StandardError
-        nil
-      end
-
-      # What the slots' processes noted (mark_tmp) so far.
-      def tmp_marked
-        return [] if @tmp_mark.nil?
-        VciCollector.quiet { Real.exist?(@tmp_mark) ? File.read(@tmp_mark).split("\n").reject(&:empty?).uniq : [] }
-      rescue StandardError
-        []
-      end
-
-      # Every entry of vci's temp dir outside the slots' temp dirs.
-      def shared_tmp_entries
-        root = slots_root
-        tmp_entries.reject { |p, _| root && (p == root || p.start_with?("#{root}/")) }
-      end
-
-      # The entries of vci's temp dir outside the slots' that are not what
-      # they were in `before` (a directory's mtime aside).
-      def shared_tmp_changes(before)
-        after = shared_tmp_entries
-        (before.keys | after.keys).select do |p|
-          b = before[p]
-          a = after[p]
-          b.nil? || a.nil? || (b[0] != "directory" && a != b)
-        end.sort
-      end
-
-      # What files.jsonl says so far: the ids it has a line of (as Json.str
-      # spells them, without the quotes) and the slots' {slot, why} lines.
-      # A shard's test methods (Batch.shard: [s, k]): of each Minitest class,
-      # the methods whose place in the sorted list, offset by a hash of the
-      # class's name, is s modulo k (the k shards of a file run each method
-      # once between them). In Minitest's own order.
-      module ShardMethods
-        def runnable_methods
-          all = super
-          sh = Batch.shard
-          return all unless sh && all.is_a?(Array)
-          s, k = sh
-          off = name.to_s.each_byte.reduce(0) { |a, b| ((a * 31) + b) % 1_000_003 } % k
-          keep = all.sort.each_with_index.filter_map { |m, i| m if (i + off) % k == s }
-          all & keep
-        end
-      end
-
-      # In a shard's process: Minitest runs only its share of the file's
-      # test methods. Without Minitest::Test (nothing to filter) every shard
-      # runs every method: redundant, never short.
-      def shard_methods!
-        return unless defined?(::Minitest::Test) && ::Minitest::Test.respond_to?(:runnable_methods)
-        ::Minitest::Test.singleton_class.prepend(ShardMethods)
-      end
-
-      # The shards each sharded file's processes said they ran, by id (as in
-      # the lines: JSON-escaped): {id => [s, ...]}.
-      def shard_lines
-        out = Hash.new { |h, k| h[k] = [] }
-        VciCollector.quiet do
-          File.readlines(File.join(OUT.to_s, "batch", "files.jsonl")).each do |l|
-            next unless (id = l[/"id":"((?:[^"\\]|\\.)*)"/, 1]) && (sh = l[/"shard":\[(\d+),\d+\]/, 1])
-            out[id] << sh.to_i
-          end
-        end
-        out
-      rescue StandardError
-        {}
-      end
-
-      def said_lines
-        ids = []
-        stops = []
-        VciCollector.quiet do
-          File.readlines(File.join(OUT.to_s, "batch", "files.jsonl")).each do |l|
-            if (id = l[/"id":"((?:[^"\\]|\\.)*)"/, 1])
-              ids << id
-            elsif l.include?("\"slot\":") && (why = l[/"why":"((?:[^"\\]|\\.)*)"/, 1])
-              stops << why
-            end
-          end
-        end
-        [ids, stops]
-      rescue StandardError
-        [ids || [], stops || []]
-      end
-
-      def loader_candidate?(abs)
-        @target.nil? && ids.key?(abs)
-      end
-
-      # The runner's handling of its arguments (Rails' extract_filters,
-      # RSpec's files_to_run) checks each file of the batch before the run
-      # forks; a one-file run checks its own file only (become).
-      def loader_check(kind, abs, where)
-        return unless @target.nil? && LOADERS.match?(where) && ids.key?(abs)
-        (@loader_checks ||= {})[[kind, abs]] = true
-      end
-
-      # After a group's process: a line for each of its files it said
-      # nothing of (it died: a signal, a crash in the boot).
-      def unsaid(files, st)
-        said = VciCollector.quiet do
-          File.readlines(File.join(OUT.to_s, "batch", "files.jsonl")).map { |l| l[/"id":"((?:[^"\\]|\\.)*)"/, 1] }
-        rescue StandardError
-          []
-        end
-        how = st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"
-        files.each do |f|
-          next if said.include?(Json.str(f)[1..-2])
-          status(id: f, why: "the process that booted its group ended (#{how}) before it ran it")
-        end
-      end
-
-      # A file's process: from now on a one-file run of `id`.
-      def become(id)
-        @target = id
-        (@loader_checks || {}).each_key { |k| VciCollector.delete_record(k) unless ids[k[1]] == id }
-        @forked_at = VciCollector.records.size
-        VciCollector.instance_variable_set(:@pid, Process.pid)
-        VciCollector.instance_variable_set(:@test_id, id)
-        # Minitest's at_exit (registered by the driver) sets the exit status
-        # only in the process that registered it, unless forks may.
-        ::Minitest.allow_fork = true if defined?(::Minitest) && ::Minitest.respond_to?(:allow_fork=)
-        if EXPERIMENT.include?("nomajor") && ::GC.respond_to?(:config)
-          VciCollector.quiet { ::GC.config(rgengc_allow_full_mark: false) }
-        end
-        Profile.start!(id)
-        id
-      end
-
-      # VCI_RAILS_EXPERIMENT "eager" or "routes" (see EXPERIMENT): load in
-      # the group's process what every file's process would otherwise load
-      # on its own. What is loaded here is recorded as read by the boot.
-      def experiment_preload!
-        return unless defined?(::Rails) && ::Rails.respond_to?(:application) && ::Rails.application
-        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        if EXPERIMENT.include?("eager")
-          ::Rails.application.eager_load!
-        end
-        if (EXPERIMENT.include?("eager") || EXPERIMENT.include?("routes")) &&
-           ::Rails.application.respond_to?(:routes_reloader)
-          rr = ::Rails.application.routes_reloader
-          rr.respond_to?(:execute_unless_loaded) ? rr.execute_unless_loaded : rr.execute
-        end
-        status(experiment: EXPERIMENT.join(","), preload_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round)
-      rescue Exception => e # rubocop:disable Lint/RescueException
-        $stderr.puts "vci_collector: experiment preload: #{e.class}: #{e.message}"
-      end
-
-      # Before the files' processes of a slot (or of a group without slots)
-      # fork from it: a full garbage collection, swept at once (2.11.0).
-      # Ruby sweeps lazily, so each file's process otherwise swept the heap
-      # its parent left unswept, writing to pages it shares with its parent
-      # (each one copied): on vex-api the files' processes spent 40% less
-      # time in the garbage collector, 0.04 s each. Nothing a test sees
-      # changes but when garbage is collected.
-      def should_gc_for_fork?(n_files)
-        return true if n_files >= 8
-        return false if n_files < 2
-        st = ::GC.stat
-        st[:heap_free_slots].to_i < 12_000 ||
-          (st[:old_objects_limit].to_i > 0 && st[:old_objects].to_i * 5 >= st[:old_objects_limit].to_i * 4) ||
-          (st[:oldmalloc_increase_bytes_limit].to_i > 0 &&
-           st[:oldmalloc_increase_bytes].to_i * 5 >= st[:oldmalloc_increase_bytes_limit].to_i * 4)
-      rescue StandardError
-        n_files >= 8
-      end
-
-      def tests_done_pending?
-        !@tests_done_w.nil?
-      end
-
-      def signal_tests_done!
-        w = @tests_done_w
-        return unless w
-        @tests_done_w = nil
-        VciCollector.quiet do
-          w.write("D")
-          w.close
-        end
-      rescue StandardError
-        nil
-      end
-
-      def close_tests_done!
-        w = @tests_done_w
-        return unless w
-        @tests_done_w = nil
-        VciCollector.quiet { w.close }
-      rescue StandardError
-        nil
-      end
-
-      def collect_garbage!(full_mark: true, **line)
-        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        ::GC.start(full_mark: full_mark, immediate_sweep: true)
-        status(**line, gc_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round)
-      rescue StandardError
-        nil
-      end
-
-      # What a slot's zygote would preload, once there is something to plan
-      # from (Zygote): from VCI_RAILS_ZYGOTE_HINTS, else from `need` files'
-      # samples; nil when there is not, or nothing to preload.
-      def zygote_plan(need)
-        s = Zygote.hinted || (need && Zygote.samples(need))
-        return nil if s.nil? || s.empty?
-        p = Zygote.plan(s)
-        @zygote_samples = s.size
-        p.empty? ? nil : p
-      rescue StandardError
-        nil
-      end
-
-      # In slot `i`: fork its zygote, which preloads `plan` (Zygote). In the
-      # zygote: :zygote, once the preload is done and recorded (it then runs
-      # the slot's remaining files). In the slot: the zygote's
-      # Process::Status once it ended (it ran them), or nil when the preload
-      # failed before it took any file (the slot runs them, as before).
-      #
-      # The zygote says its preload is done (`r`), then waits for the slot's
-      # go (`go_r`) before it takes a file: a slot that gave up on it (past
-      # Zygote::WAIT) kills it before it can have forked any file's process,
-      # and runs the files itself.
-      def zygote!(i, plan)
-        begin
-          r, w = VciCollector.quiet { IO.pipe }
-          go_r, go_w = VciCollector.quiet { IO.pipe }
-          disconnect
-          pid = fork_own
-        rescue StandardError => e
-          $stderr.puts "vci_collector: batch slot #{i}'s zygote: #{e.class}: #{e.message}"
-          return nil
-        end
-        if pid.nil?
-          begin
-            r.close
-            go_w.close
-            @zygote = true
-            started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-            before = VciCollector.records.size
-            begin
-              @preloading = true
-              Zygote.preload!(plan)
-            ensure
-              @preloading = false
-            end
-            added = VciCollector.records.keys.drop(before)
-            repo = VciCollector.repo
-            in_repo = added.select do |(_, abs)|
-              abs.is_a?(String) && VciCollector.inside?(abs, repo) && !VciCollector.quiet { Zygote.free?(abs) }
-            end
-            in_repo = in_repo.size
-            load_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
-            disconnect
-            share!(write: true)
-            collect_garbage!
-            status(slot: i, zygote: { samples: @zygote_samples, gems: plan.count { |x| x[2] == :gem },
-                                      app: plan.count { |x| x[2] == :app }, records: added.size,
-                                      repo: in_repo, load_ms: load_ms,
-                                      ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round })
-            w.write("1")
-            w.close
-            go = go_r.read(1)
-            go_r.close
-            Process.exit!(0) unless go == "1"
-            return :zygote
-          rescue Exception => e # rubocop:disable Lint/RescueException
-            status(slot: i, zygote: { failed: "#{e.class}: #{e.message.to_s.lines.first.to_s.strip}"[0, 300] })
-            flush
-            Process.exit!(0)
-          end
-        end
-        w.close
-        go_r.close
-        ok = VciCollector.quiet { IO.select([r], nil, nil, Zygote::WAIT) && r.read(1) == "1" }
-        r.close
-        if ok
-          begin
-            go_w.write("1")
-          rescue StandardError
-            ok = false
-          end
-        end
-        go_w.close
-        unless ok
-          begin
-            Process.kill("KILL", pid)
-          rescue Errno::ESRCH
-            nil
-          end
-          Process.wait2(pid)
-          status(slot: i, zygote: { failed: "it did not finish its preload in #{Zygote::WAIT} s" }) if ok.nil?
-          return nil
-        end
-        # From here the zygote runs the slot's files: the slot only waits.
-        loop do
-          _, st = Process.wait2(pid)
-          return st
-        rescue Errno::EINTR
-          next
-        end
-      end
-
-      # Close the boot's database connections before a file's process forks,
-      # as Rails' `parallelize` does before it forks its workers: a forked
-      # process that used them, and closed them at exit, would leave the
-      # next one a dead socket ("Lost connection to MySQL server during
-      # query" on vex-api). Each file's process connects anew, as its
-      # one-file run connected at boot.
-      def disconnect
-        return unless defined?(::ActiveRecord::Base) && ::ActiveRecord::Base.respond_to?(:connection_handler)
-        VciCollector.quiet { ::ActiveRecord::Base.connection_handler.clear_all_connections! }
-      rescue StandardError
-        nil
-      end
-
-      def flush
-        [$stdout, $stderr].each { |io| io.flush rescue nil }
-      end
-
-      def fork_own
-        flush
-        @own_fork = true
-        Process.fork
-      ensure
-        @own_fork = false
-      end
-
-      # A line of $VCI_OUT/batch/files.jsonl.
-      def status(line)
-        VciCollector.quiet do
-          # One write of the whole line: the slots' processes append to the
-          # same file.
-          File.open(File.join(OUT.to_s, "batch", "files.jsonl"), "a") { |f| f.write("#{Json.dump(line)}\n") }
-        end
-      end
-
-      # The driver's process ran the tests itself: the loader never asked
-      # for a file of the batch (a runner vci does not know). Every file
-      # runs again on its own.
-      def undriven!
-        return unless OUT
-        VciCollector.quiet { Dir.mkdir(File.join(OUT, "batch")) unless Real.directory?(File.join(OUT, "batch")) }
-        why = "the test runner did not load the batch's files through its own loader (Rails' Runner.load_tests, " \
-              "RSpec's load_spec_files)"
-        BATCH_IDS.uniq.each { |f| status(id: f, why: why) }
-        status(done: true)
-        Probe.write_boot_probe! if Probe.boot_captured?
-      end
-
-      # --- the boot -----------------------------------------------------------
-
-      # What the first statement of file `id` requires ([kind, name]), or
-      # nil (comments, blank lines and magic comments before it).
-      def boot_of(id)
-        abs = VciCollector.quiet { Real.expand_path(id, VciCollector.root) }
-        text = VciCollector.quiet { Real.binread(abs) }.dup.force_encoding(Encoding::UTF_8).scrub
-        in_doc = false
-        text.each_line do |raw|
-          line = raw.strip
-          if in_doc
-            in_doc = false if raw.start_with?("=end")
-            next
-          end
-          if raw.start_with?("=begin")
-            in_doc = true
-            next
-          end
-          next if line.empty? || line.start_with?("#")
-          LEADING.each do |re, kind|
-            m = re.match(line) or next
-            return [:require, m[2]] if kind == :require
-            dir = VciCollector.quiet { Real.dirname(VciCollector.real_of(abs)) }
-            return [:path, VciCollector.quiet { Real.expand_path(m[2], dir) }] if kind == :relative
-            base = m[3] == "__FILE__" ? abs : VciCollector.quiet { Real.dirname(abs) }
-            base = VciCollector.quiet { Real.dirname(VciCollector.real_of(abs)) } if m[3] == "__dir__"
-            return [:path, VciCollector.quiet { Real.expand_path(m[2], base) }]
-          end
-          return nil
-        end
-        nil
-      rescue StandardError
-        nil
-      end
-
-      # In a group's process after its boot (PRELOAD "routes", 2.11.0): draw
-      # the application's routes and build their router's tables, which a
-      # Rails application that does not eager-load leaves to the first
-      # request or URL helper of each process: on vex-api a third of the
-      # files' processes did it on their own, 0.3 s each, a fifth of the
-      # batch. Everything the draw reads or loads (config/routes.rb, the
-      # files it loads, the classes it autoloads: a route's constraint) is
-      # recorded here, before any file's process forks, so it is an input
-      # of every file of the group, as the boot is: a superset of what each
-      # file's own draw would have recorded. What a file's process then
-      # loads, reads or looks up is recorded as before. vci asks for it with
-      # rails_inputs = "loose" (the default), which leaves the routes files
-      # out of every file's inputs anyway; with "strict" the routes would
-      # become an input of every file, so vci does not ask.
-      #
-      # Returns nil, or why the group's files run on their own: a draw that
-      # raises would raise in the files' processes too, and what it left
-      # half done must not be what they start from.
-      def preload_routes!
-        return nil unless PRELOAD.include?("routes")
-        return nil unless defined?(::Rails) && ::Rails.respond_to?(:application) && ::Rails.application
-        app = ::Rails.application
-        return nil unless app.respond_to?(:routes_reloader)
-        rr = app.routes_reloader
-        return nil unless rr.respond_to?(:execute_unless_loaded) && rr.respond_to?(:route_sets)
-        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        before = VciCollector.records.size
-        rr.execute_unless_loaded
-        # A RouteSet's eager_load! (what eager_load = true does after the
-        # draw) builds the router's recognition tables from the routes
-        # drawn: no file is read, no constant is looked up.
-        rr.route_sets.each { |rs| rs.eager_load! if rs.respond_to?(:eager_load!) }
-        repo = VciCollector.repo
-        added = VciCollector.records.keys.drop(before).count { |(_, abs)| abs.is_a?(String) && VciCollector.inside?(abs, repo) }
-        status(preload: { what: "routes", ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round,
-                          records: VciCollector.records.size - before, repo: added })
-        nil
-      rescue ScriptError, StandardError, SystemExit => e
-        "drawing the application's routes in the batch's boot failed (#{e.class}: " \
-          "#{e.message.to_s.lines.first.to_s.strip}): it runs on its own"
-      end
-
-      # Run a boot as the file's first statement does (recorded as anything
-      # else the process loads). A boot may be another test file of the
-      # batch (`require_relative "queue_result_reuse_test"`, vex-api's
-      # ci/batch_queue_result_reuse_test.rb): it loads as the first
-      # statement loads it in a one-file run (its tests with it), and is not
-      # the runner's request for a file of the batch, which the boot runs
-      # inside of (gate: before this, the group's process drove the whole
-      # batch again from there).
-      def preload(boot)
-        @preloading = true
-        require boot[1]
-      ensure
-        @preloading = false
-      end
-
-      # --- the output its files share ---------------------------------------
-
-      # The shared output this process's files' processes refer to (see
-      # share!), or nil: {name:, sha256:, index: {line => its index}}.
-      attr_reader :shared
-
-      # In a group's or slot's process, before it forks its files'
-      # processes: everything recorded so far is in each of them, and most
-      # of what each writes at exit is the same (on vex-api ~14,000 lines a
-      # file, 2 to 4 s of classifying them, checking the gems' files against
-      # their archives and writing them). A child process writes those lines
-      # once (`write`), as Output.lines_of makes them in a process that ends
-      # now (`shared: true`), to $VCI_OUT/batch/shared-<pid>.jsonl, and gives
-      # this process back how it classified each path and what it found in
-      # the gems' archives (inherited by every file's process, so its own
-      # output costs only what it observed itself) and the lines (this
-      # process keeps their index, see split). The child does all of it:
-      # what Output and GemVerify load or remember (the zone data source,
-      # Active Record's database tasks, rubygems/package) must not be in
-      # the processes of the files, whose own runs load it themselves, or
-      # not.
-      #
-      # Sound by construction: the shared lines hold only what this process
-      # recorded before any file's process forked from it, which every one
-      # of them inherits; each file's process still makes all of its lines
-      # at exit and writes those that are not shared, and the shared lines
-      # that are not its own (split), so the two together are its lines
-      # whatever happened after the fork. Anything that fails here leaves
-      # each file's process writing all of its output.
-      def share!(write:)
-        @shared = nil
-        @base = nil
-        @pending_share = nil
-        return unless SHARED_OUTPUT && OUT
-        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        name = "shared-#{Process.pid}.jsonl"
-        r, w = VciCollector.quiet { IO.pipe }
-        disconnect
-        # What the shared lines are made from, as the child below has it.
-        if write && OWN_OUTPUT
-          VciCollector.start_delta!(@loader_checks)
-          dl = snapshot_dl
-        else
-          dl = nil
-        end
-        pid = fork_own
-        if pid.nil?
-          code = 1
-          begin
-            ::GC.disable
-            r.close
-            w.binmode
-            w.write(Marshal.dump(VciCollector.quiet { shared_output(write ? name : nil) }))
-            w.close
-            code = 0
-          rescue Exception => e # rubocop:disable Lint/RescueException
-            $stderr.puts "vci_collector: batch: the files' shared output: #{e.class}: #{e.message}"
-          ensure
-            Process.exit!(code)
-          end
-        end
-        w.close
-        r.binmode
-        blob = r.read
-        r.close
-        _, st = Process.wait2(pid)
-        raise "its process ended (#{st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"})" unless st.success?
-        data = Marshal.load(blob) # rubocop:disable Security/MarshalLoad
-        return :boot_probe_failed if data[:boot_probe_failed]
-        apply_share_data(data, name: name, dl: dl, write: write, started: started)
-      rescue StandardError => e
-        @shared = nil
-        @base = nil
-        $stderr.puts "vci_collector: batch: the lines its files share were not written once (#{e.class}: " \
-                     "#{e.message}); each file's process writes all of its output"
-      end
-
-      # Overlap `GemVerify.check` and writing `shared-<pid>.jsonl` with the
-      # first file of a single-slot group: Phase 1 (boot probe + record
-      # classification + `fold_probes` before any test file touches the repo)
-      # completes synchronously and signals `"K"` (or `"F"` on boot-probe
-      # mismatch); Phase 2 (`GemVerify.check` + file writes) runs concurrently
-      # with File #1. Both parent and File #1 load the resulting compact
-      # `share-data-<pid>.bin` once `share_pid` closes its done pipes.
-      def share_async!
-        @shared = nil
-        @base = nil
-        @pending_share = nil
-        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        name = "shared-#{Process.pid}.jsonl"
-        data_path = File.join(OUT, "batch", "share-data-#{Process.pid}.bin")
-        VciCollector.start_delta!(@loader_checks)
-        dl = snapshot_dl
-        go_r, go_w = VciCollector.quiet { IO.pipe }
-        p_done_r, p_done_w = VciCollector.quiet { IO.pipe }
-        f_done_r, f_done_w = VciCollector.quiet { IO.pipe }
-        disconnect
-        pid = fork_own
-        if pid.nil?
-          code = 1
-          signaled = false
-          begin
-            ::GC.disable
-            go_r.close
-            p_done_r.close
-            f_done_r.close
-            on_ready = lambda do
-              unless signaled
-                signaled = true
-                go_w.write("K")
-                go_w.close
-              end
-            end
-            data = VciCollector.quiet { shared_output(name, on_ready: on_ready) }
-            if data[:boot_probe_failed]
-              unless signaled
-                signaled = true
-                go_w.write("F")
-                go_w.close
-              end
-              code = 0
-            else
-              on_ready.call
-              VciCollector.quiet do
-                File.binwrite("#{data_path}.tmp", Marshal.dump(data))
-                File.rename("#{data_path}.tmp", data_path)
-              end
-              code = 0
-            end
-          rescue Exception => e # rubocop:disable Lint/RescueException
-            $stderr.puts "vci_collector: batch: the files' shared output: #{e.class}: #{e.message}"
-          ensure
-            go_w.close unless go_w.closed?
-            p_done_w.close unless p_done_w.closed?
-            f_done_w.close unless f_done_w.closed?
-            Process.exit!(code)
-          end
-        end
-        go_w.close
-        p_done_w.close
-        f_done_w.close
-        sig = VciCollector.quiet { go_r.read(1) }
-        go_r.close
-        if sig == "F"
-          p_done_r.close
-          f_done_r.close
-          Process.wait2(pid)
-          return :boot_probe_failed
-        end
-        unless sig == "K"
-          p_done_r.close
-          f_done_r.close
-          _, st = Process.wait2(pid)
-          raise "its process ended (#{st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"})"
-        end
-        { pid: pid, p_done_r: p_done_r, f_done_r: f_done_r, data_path: data_path,
-          name: name, dl: dl, started: started }
-      rescue StandardError => e
-        @shared = nil
-        @base = nil
-        $stderr.puts "vci_collector: batch: the lines its files share were not written once (#{e.class}: " \
-                     "#{e.message}); each file's process writes all of its output"
-        nil
-      end
-
-      # Parent side of `share_async!`: warm `Output` in parallel with `share_pid`
-      # and File #1, then load `@base` once `share_pid` finishes so Files #2..N
-      # inherit both.
-      def finish_share_async(pending)
-        VciCollector.quiet { Output.warm! }
-        VciCollector.quiet { pending[:p_done_r].read }
-        pending[:p_done_r].close
-        _, st = Process.wait2(pending[:pid])
-        raise "its process ended (#{st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"})" unless st.success?
-        blob = VciCollector.quiet { File.binread(pending[:data_path]) }
-        data = Marshal.load(blob) # rubocop:disable Security/MarshalLoad
-        apply_share_data(data, name: pending[:name], dl: pending[:dl], write: true, started: pending[:started], warm: false)
-      rescue StandardError => e
-        @shared = nil
-        @base = nil
-        $stderr.puts "vci_collector: batch: the lines its files share were not written once (#{e.class}: " \
-                     "#{e.message}); each file's process writes all of its output"
-      end
-
-      # File #1 side of `share_async!`: wait for `share_pid` to finish writing
-      # `shared-<pid>.jsonl` and `share-data-<pid>.bin` before emitting records.
-      def await_share!
-        pending = @pending_share
-        return unless pending
-        @pending_share = nil
-        VciCollector.quiet do
-          pending[:done_r].read
-          pending[:done_r].close
-          return unless Real.file?(pending[:data_path])
-          data = Marshal.load(File.binread(pending[:data_path])) # rubocop:disable Security/MarshalLoad
-          apply_share_data(data, name: pending[:name], dl: pending[:dl], write: true, warm: false)
-        end
-      rescue StandardError => e
-        @shared = nil
-        @base = nil
-        $stderr.puts "vci_collector: batch: #{e.class}: #{e.message}; the file's process writes all of its output"
-      end
-
-      def apply_share_data(data, name:, dl:, write:, started: nil, warm: true)
-        Output.learn(data[:classified])
-        Output.learn_ignored(data[:ignored])
-        DB.learn_schema_files(data[:schema_files])
-        GemVerify.learn(data[:gems])
-        GemVerify.learn_archives(data[:archive_shas])
-        VciCollector.quiet { Output.warm! } if warm
-        return unless write
-        if data[:base_index] && dl && data[:extra].is_a?(Hash)
-          @base = Output.hydrate_base(name, data[:sha256], data[:base_index], data[:extra], dl)
-          line_count = data[:base_index][:line_count]
-        else
-          index = {}
-          data[:lines].each_with_index { |l, i| index[l] = i }
-          @shared = { name: name, sha256: data[:sha256], index: index, size: data[:lines].size }
-          line_count = index.size
-        end
-        if started
-          output_line(shared: name, lines: line_count,
-                      ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round)
-        end
-      end
-
-      # In share!'s child: the shared lines (written to `name` in
-      # $VCI_OUT/batch, if given), with what the child learnt making them.
-      # The runner's checks of the batch's files (loader_check) are left
-      # out: each file's process keeps its own file's only.
-      def shared_output(name, on_ready: nil)
-        vc = VciCollector
-        (@loader_checks || {}).each_key { |k| vc.delete_record(k) }
-        sf = DB.schema_files_if_loaded
-        (sf || []).each { |f| vc.schema_input(f) }
-        if Probe.boot_captured? && !Probe.write_boot_probe!
-          return { boot_probe_failed: true }
-        end
-        lines = Output.lines_of(0, shared: true, on_ready: on_ready)
-        send_classified = name.nil? || !OWN_OUTPUT
-        out = {
-          classified: send_classified ? Output.classified : nil,
-          gems: GemVerify.done,
-          archive_shas: GemVerify.archive_sha256s,
-          ignored: Output.ignore_memo,
-          schema_files: sf
-        }
-        return out unless name
-        require "digest/sha2"
-        text = lines.map { |l| "#{Json.dump(l)}\n" }.join
-        path = File.join(OUT, "batch", name)
-        File.write("#{path}.tmp", text)
-        File.rename("#{path}.tmp", path)
-        sha256 = Digest::SHA256.hexdigest(text)
-        if OWN_OUTPUT
-          out.merge(sha256: sha256, base_index: Output.build_base_index(lines), extra: Output.shared_extra)
-        else
-          out.merge(lines: lines, sha256: sha256)
-        end
-      end
-
-      # In a file's process whose boot or slot wrote the shared lines with
-      # what it takes to add to them (share!): that, for Output.lines_of's
-      # `base`; else nil (the process makes all of its lines and splits them,
-      # split).
-      def base
-        @target ? @base : nil
-      end
-
-      # Native extensions already loaded when `share!` forked (`lines_of`
-      # records newly loaded native extensions from `$LOADED_FEATURES`).
-      def snapshot_dl
-        dl = {}
-        lf = $LOADED_FEATURES
-        lf.each { |f| dl[f] = true if f.is_a?(String) && DLEXTS.any? { |x| f.end_with?(x) } }
-        { map: dl, size: lf.size, first: lf.first, last: lf.last }
-      end
-
-      # What the shared lines are made from (share!, before its child
-      # forks): every record but the runner's checks of the batch's files
-      # (shared_output leaves them out), each by sig; and the native
-      # extensions loaded (lines_of records them from $LOADED_FEATURES).
-      def snapshot
-        checks = @loader_checks || {}
-        snap = {}
-        VciCollector.records.each { |k, v| snap[k] = sig(v) unless checks.key?(k) }
-        [snap, snapshot_dl]
-      end
-
-      # What a record's value says, for telling whether it changed since a
-      # snapshot: the value, or for a list of who made a check (walked:
-      # [:realpath, [...]], which only grows) its kind and length.
-      def sig(v)
-        v.is_a?(Array) ? v.map { |x| x.is_a?(Array) ? x.size : x } : v
-      end
-
-      # A file's process at exit, its output's `lines` (Output.lines_of):
-      # when its boot or slot wrote the shared lines, the lines to write
-      # instead: meta, {kind: "shared", base: <its name>, sha256: <of its
-      # content>, drop: [the indexes of its lines that are not this file's]},
-      # then every line of `lines` that is not one of the shared lines (a
-      # line twice: once more). vci reads the shared lines but those
-      # dropped, and these (read_batch). nil: write `lines` as they are.
-      def split(lines)
-        sh = @shared
-        return nil unless sh && @target
-        index = sh[:index]
-        used = Array.new(sh[:size], false)
-        own = []
-        lines.each do |l|
-          i = index[l]
-          if i.nil? || used[i]
-            own << l
-          else
-            used[i] = true
-          end
-        end
-        meta = own.shift
-        raise "no meta line first" unless meta.is_a?(Hash) && meta[:kind] == "meta"
-        drop = []
-        used.each_with_index { |u, i| drop << i unless u }
-        [meta, { kind: "shared", base: sh[:name], sha256: sh[:sha256], drop: drop }, *own]
-      rescue StandardError => e
-        $stderr.puts "vci_collector: batch: #{e.class}: #{e.message}; the file's process writes all of its output"
-        nil
-      end
-
-      # A file's process wrote its output: how long that took (from the
-      # start of Output.write!), and how much of it was its own.
-      def wrote_output(lines, split, started, parts = nil)
-        return unless on? && @target
-        line = { file: @target, ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round,
-                 lines: lines }
-        line.merge!(parts) if parts
-        if split
-          line[:own] = split.size - 2
-          line[:drop] = split[1][:drop].size
-        end
-        output_line(line)
-      end
-
-      # A line of $VCI_OUT/batch/output.jsonl (timings of the files'
-      # output; read by vci for its log only).
-      def output_line(line)
-        VciCollector.quiet do
-          File.open(File.join(OUT.to_s, "batch", "output.jsonl"), "a") { |f| f.write("#{Json.dump(line)}\n") }
-        end
-      rescue StandardError
-        nil
-      end
-
-      # --- vci's temp dir -----------------------------------------------------
-
-      # Everything under vci's temp dir (or `dir` in it): path => [type,
-      # size, mtime].
-      def tmp_entries(dir = TMP)
-        out = {}
-        return out if dir.nil? || dir.empty?
-        VciCollector.quiet do
-          walk = lambda do |d|
-            (Real.dir_children(d) rescue []).each do |c|
-              p = Real.join(d, c)
-              st = (Real.lstat(p) rescue nil) or next
-              out[p] = [st.ftype, st.size, st.mtime.to_r]
-              walk.call(p) if st.directory?
-            end
-          end
-          walk.call(dir)
-        end
-        out
-      end
-
-      # Remove what a file's process added to vci's temp dir (a fresh temp
-      # dir per process, as one-file runs get). Returns the files it found
-      # there before and changed or removed (the next file's process would
-      # see that).
-      def tmp_cleanup(before, dir = TMP)
-        after = tmp_entries(dir)
-        VciCollector.quiet do
-          (after.keys - before.keys).sort_by { |p| -p.length }.each do |p|
-            after[p][0] == "directory" ? (Dir.rmdir(p) rescue nil) : (File.unlink(p) rescue nil)
-          end
-        end
-        before.filter_map do |p, (type, size, mtime)|
-          next if type == "directory"
-          a = after[p]
-          p if a.nil? || a != [type, size, mtime]
-        end
-      end
-    end
-  end
-end
-
 module VciCollector
     # `require` of a feature: record the lookup (see VciCollector.lookup),
     # then hook libraries that appeared. The block does the require. In
@@ -3695,6 +1732,32 @@ module VciCollector
       return false if Batch.on? && Batch.gate(path) == :skip
       if collect?
         f = pathify(path)
+        if !@fast_bundle_handled && f == "bundler/setup"
+          if FAST_BUNDLE_PATH && !FAST_BUNDLE_PATH.empty?
+            @fast_bundle_handled = true
+            lp_raw = relative_feature?(f) ? $LOAD_PATH.dup : nil
+            if (hit = FastBundle.try_apply!(FAST_BUNDLE_PATH))
+              lookup(f, hit, lp_raw) if lp_raw
+              after_require
+              return true
+            end
+          elsif FAST_BUNDLE_WRITE && !FAST_BUNDLE_WRITE.empty?
+            @fast_bundle_handled = true
+            pre = FastBundle.snapshot_before
+            lp_raw = relative_feature?(f) ? $LOAD_PATH.dup : nil
+            n = $LOADED_FEATURES.size
+            r = Profile::ON ? Profile.require { yield } : yield
+            if r
+              if lp_raw
+                hit = $LOADED_FEATURES.size > n ? $LOADED_FEATURES.last : nil
+                lookup(f, hit, lp_raw)
+              end
+              FastBundle.capture_and_write!(FAST_BUNDLE_WRITE, pre)
+              after_require
+            end
+            return r
+          end
+        end
         lp_raw = f && relative_feature?(f) ? $LOAD_PATH.dup : nil
         n = $LOADED_FEATURES.size
         r = Profile::ON ? Profile.require { yield } : yield
@@ -4913,7 +2976,7 @@ module VciCollector
     code_stats: ->(vc) { defined?(::Rails::CodeStatistics) && ::Rails::CodeStatistics.respond_to?(:directories) && vc.install_code_stats },
     rails_config: ->(vc) { defined?(::Rails::Application) && ::Rails::Application.const_defined?(:Configuration, false) && defined?(::Rails::Application::Configuration) && vc.install_rails_config },
     rails_app: ->(vc) { defined?(::Rails::Application) && ::Rails::Application.method_defined?(:initialize!) && vc.install_rails_app },
-    parallelize: ->(_) { Batch.install_parallelize },
+    parallelize: ->(_) { Batch.on? ? Batch.install_parallelize : true },
     socket: ->(vc) { defined?(::BasicSocket) && vc.install_socket },
     pty: ->(vc) { defined?(::PTY) && vc.install_pty },
     fiddle: ->(vc) { defined?(::Fiddle::Function) && defined?(::Fiddle::Handle) && vc.install_fiddle },
@@ -5211,6 +3274,7 @@ module VciCollector
     end
 
     def install_minitest
+      Lazy.load!(:minitest)
       ::Minitest.register_plugin(MinitestPlugin)
       true
     end
@@ -5572,6 +3636,2522 @@ module VciCollector
   end
 
   # Native libraries reached through FFI (see install_ffi).
+  module SocketInit
+    def initialize(*args, **kw, &blk)
+      VciCollector.taint("network:#{self.class.name}.new") unless VciCollector.busy?
+      super
+    end
+  end
+
+  module SocketClassHooks
+    # ip_address_list and getifaddrs: the machine's network interfaces.
+    %i[tcp udp_server_sockets tcp_server_sockets unix unix_server_socket getaddrinfo gethostbyname
+       gethostbyaddr getservbyname getnameinfo ip_address_list getifaddrs].each do |m|
+      define_method(m) do |*args, **kw, &blk|
+        VciCollector.taint("network:Socket.#{m}") unless VciCollector.busy?
+        super(*args, **kw, &blk)
+      end
+    end
+  end
+
+  module AddrinfoHooks
+    %i[getaddrinfo tcp udp foreach].each do |m|
+      define_method(m) do |*args, **kw, &blk|
+        VciCollector.taint("network:Addrinfo.#{m}") unless VciCollector.busy?
+        super(*args, **kw, &blk)
+      end
+    end
+  end
+
+  # The development/test local secret is generated fresh in memory, as on a
+  # fresh checkout, instead of being kept in tmp/local_secret.txt (whose
+  # random content would otherwise be an input). The database configuration
+  # Rails reads from config/database.yml is remembered, never changed (DB).
+  module RailsConfigHooks
+    def database_configuration
+      VciCollector::DB.configured(super)
+    end
+
+    private
+
+    def generate_local_secret
+      VciCollector::DB.local_secret
+    end
+  end
+
+  # Captures the booted application's probe snapshot right after
+  # Rails::Application#initialize! finishes (collect mode, when
+  # VCI_BOOT_PROBE_FILE is set), matching the timing of a standalone
+  # `require "config/environment"` probe without requiring any extra library
+  # inside the live test process.
+  module RailsAppBootHook
+    def initialize!(*args, **kw, &blk)
+      res = super
+      if VciCollector.collect? && VciCollector::BOOT_PROBE_FILE && defined?(::Rails) &&
+         ::Rails.respond_to?(:application) && self == ::Rails.application
+        VciCollector::Probe.capture_boot!
+      end
+      res
+    end
+  end
+
+  # The test database is the test engine's business. vci does not redirect,
+  # prepare, purge or load it: Rails' maintain_test_schema! (which may shell
+  # out to `bin/rails db:test:prepare`, VciCollector.engine_child?),
+  # transactional tests and fixtures give each test its starting state, as
+  # in a plain `bin/rails test` or `rspec`. Its contents are never an input:
+  #
+  # - the SQLite files config/database.yml configures for the test
+  #   environment (every database of a multi-database app, Rails 8's
+  #   storage/*.sqlite3 included) and their -wal, -shm and -journal siblings:
+  #   opening them is accepted, and no read, stat, probe, listing entry or
+  #   write of them is recorded (Output.write_records), as long as what is
+  #   there is a SQLite database (DB.exempt): another file an entry names
+  #   (one Rails never opens) is recorded like any file;
+  # - a database server: Active Record's own connections to the test
+  #   environment's databases are accepted (VciCollector.db_client_opened).
+  #
+  # What the test sees is recorded where Ruby reads it, and the schema files
+  # every test database is loaded from (DB.schema_files) are inputs whether
+  # or not this process reads them: db/schema.rb or structure.sql,
+  # db/cache_schema.rb and the like, config/database.yml, the fixture files,
+  # the code. Still refused: a SQLite file that is not one of those (SQLite
+  # reads and writes it in C, where vci cannot see it), ATTACH, SQLite
+  # extensions, a database client a test opens itself, and an Active Record
+  # connection to any other server or database.
+end
+
+at_exit do
+  exc = $!
+  status = VciCollector.exit_status(exc)
+  fast_exit = false
+  begin
+    next unless Process.pid == VciCollector.pid
+    case VciCollector::MODE
+    when "collect"
+      # A batch whose runner never asked for one of its files through the
+      # runner's own loader (Batch.gate): nothing here is attributable.
+      next VciCollector::Batch.undriven! if VciCollector::Batch.on? && !VciCollector::Batch.target
+      VciCollector::Output.write!(status)
+      VciCollector::Batch::Zygote.note!(VciCollector::Batch.forked_at) if VciCollector::Batch.on? && !VciCollector::Batch.slot.nil?
+      fast_exit = exc.nil? || exc.is_a?(SystemExit)
+    when "probe" then VciCollector::Probe.print!
+    end
+  rescue Exception => e # rubocop:disable Lint/RescueException
+    fast_exit = false
+    $stderr.puts "vci_collector: #{e.class}: #{e.message}"
+    $stderr.puts e.backtrace.first(8)
+  end
+  if fast_exit
+    # Every other at_exit handler (test framework, SimpleCov, user hooks) has
+    # already run and output is on disk; skip Ruby VM teardown of the large
+    # CoW heap (~25 ms per process).
+    begin
+      VciCollector::Batch.disconnect if VciCollector::Batch.on?
+      $stdout.flush
+      $stderr.flush
+    rescue StandardError
+      nil
+    end
+    Process.exit!(status)
+  end
+end
+
+# RSpec processes: SimpleCov's configuration files outside the repository
+# look absent (every mode; prepended last, so in front of the collect-mode
+# hooks, which therefore record nothing for them).
+if VciCollector::RUNNER == "rspec"
+  # Pathname#exist? asks FileTest, load_global_config.rb asks File.
+  [File.singleton_class, FileTest.singleton_class].each do |t|
+    VciCollector::Redefined.watch(t, VciCollector::RSpecSupport::SimpleCovConfigGuard)
+    t.prepend(VciCollector::RSpecSupport::SimpleCovConfigGuard)
+  end
+end
+
+# Whenever a constant one of the hooked libraries defines is set (from Ruby
+# or from C, by a require vci saw or not), hook what has appeared.
+module VciCollector
+  module ConstAdded
+    def const_added(name)
+      super
+      VciCollector.on_const_added(name) if VciCollector::WATCHED_CONSTANTS[name]
+    end
+  end
+end
+Module.prepend(VciCollector::ConstAdded)
+
+VciCollector.after_require
+
+__END__
+# === VCI_LAZY: profile ===
+module VciCollector
+  module Profile
+    @req_ns = 0
+    @nreq = 0
+    @depth = 0
+    @routes_ns = 0
+    class << self
+      attr_accessor :req_ns, :nreq, :depth, :routes_ns, :started, :gc_ms0, :gc_n0
+
+      # Time `yield` as a require (nested requires count in the outermost).
+      def require
+        return yield unless ON
+        self.depth += 1
+        t = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+        yield
+      ensure
+        if ON
+          self.depth -= 1
+          if depth.zero?
+            self.req_ns += Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t
+            self.nreq += 1
+          end
+        end
+      end
+
+      # In a file's process: start counting from here, print at exit.
+      def start!(id)
+        return unless ON
+        self.req_ns = 0
+        self.nreq = 0
+        self.routes_ns = 0
+        self.started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+        self.gc_ms0 = (::GC.stat(:time) rescue 0)
+        self.gc_n0 = ::GC.stat(:count)
+        major0 = ::GC.stat(:major_gc_count)
+        minor0 = ::GC.stat(:minor_gc_count)
+        if defined?(::Rails::Application::RoutesReloader) && !::Rails::Application::RoutesReloader.ancestors.include?(Routes)
+          ::Rails::Application::RoutesReloader.prepend(Routes)
+        end
+        n0 = VciCollector.records.size
+        ::Kernel.at_exit do
+          # A worker's process (Batch.run_worker) started a profile per
+          # file: each file's own process prints its own.
+          next unless VciCollector.test_id == id
+          if (dir = ENV["VCI_RAILS_PROFILE_LOADS"]) && !dir.empty?
+            VciCollector.quiet do
+              mods = VciCollector.records.keys.drop(n0).filter_map { |(k, p)| p if k == :module && p.is_a?(String) }
+              File.write(File.join(dir, "#{id.tr("/", "_")}.txt"), mods.join("\n"))
+            end
+          end
+          ms = ->(ns) { (ns / 1_000_000.0).round(1) }
+          now = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+          $stdout.puts "vci-profile id=#{id} proc_ms=#{ms.call(now - started)} req_ms=#{ms.call(req_ns)} nreq=#{nreq} " \
+                       "routes_ms=#{ms.call(routes_ns)} gc_ms=#{((::GC.stat(:time) rescue 0) - gc_ms0)} " \
+                       "gc_n=#{::GC.stat(:count) - gc_n0} major=#{::GC.stat(:major_gc_count) - major0} " \
+                       "minor=#{::GC.stat(:minor_gc_count) - minor0} utime=#{(Process.times.utime * 1000).round} " \
+                       "stime=#{(Process.times.stime * 1000).round} iseq_hit=#{IseqCache.hits.to_i} " \
+                       "iseq_miss=#{IseqCache.misses.to_i}"
+          $stdout.flush
+        end
+      end
+    end
+
+    # Times the routes' draw (Rails loads them lazily, on first use, when
+    # it does not eager-load).
+    module Routes
+      def execute(*args, **kw, &blk)
+        t = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+        super
+      ensure
+        Profile.routes_ns += Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t
+      end
+    end
+  end
+
+  # A compile cache for the processes of a batch (VCI_RAILS_EXPERIMENT
+  # "iseq"): the instruction sequence Ruby compiles a source file to is kept
+  # under vci's output directory of this run, keyed by the file's path, size
+  # and modification time, so that a file every process requires (an app
+  # file Zeitwerk autoloads, a gem file required lazily) is parsed and
+  # compiled once per batch instead of once per process. Only this run's
+  # processes see the directory, which is made empty for each run, and the
+  # checkout must not change during a run (vci refuses a unit whose input
+  # changed), so an entry can only be the compilation of the very bytes vci
+  # hashed. What is recorded is unchanged: a require is recorded by the
+  # require hook, not by how its bytes were read. Bootsnap's compile cache
+  # stays refused (Checks): it lives across runs, and its YAML and JSON
+  # caches read files in C.
+end
+# === VCI_LAZY: iseq_cache ===
+module VciCollector
+  module IseqCache
+    DIR = OUT && !OUT.empty? ? File.join(OUT, "iseq") : nil
+
+    module Hook
+      def load_iseq(path)
+        IseqCache.load(path) { |p| compile_file(p) }
+      end
+    end
+
+    class << self
+      attr_accessor :hits, :misses
+
+      def install!
+        return false if DIR.nil?
+        return false unless defined?(::RubyVM::InstructionSequence) &&
+                            ::RubyVM::InstructionSequence.respond_to?(:load_from_binary)
+        VciCollector.quiet { Dir.mkdir(DIR) unless Real.directory?(DIR) }
+        self.hits = 0
+        self.misses = 0
+        ::RubyVM::InstructionSequence.singleton_class.prepend(Hook)
+        true
+      rescue StandardError
+        false
+      end
+
+      # Whether the load_iseq Ruby sees is this cache's.
+      def own?
+        ::RubyVM::InstructionSequence.respond_to?(:load_iseq) &&
+          ::RubyVM::InstructionSequence.method(:load_iseq).owner == Hook
+      rescue StandardError
+        false
+      end
+
+      # FNV-1a (64 bits) of `s`: a stable name for a path (String#hash is
+      # seeded per process).
+      def fnv(s)
+        h = 0xcbf29ce484222325
+        s.each_byte { |b| h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff }
+        h.to_s(16)
+      end
+
+      def load(path)
+        st = VciCollector.quiet { Real.stat(path) }
+        file = File.join(DIR, "#{fnv(path)}-#{st.size}-#{st.mtime.to_i}#{st.mtime.nsec}.bin")
+        bin = VciCollector.quiet { Real.exist?(file) ? Real.binread(file) : nil }
+        if bin
+          iseq = begin
+            ::RubyVM::InstructionSequence.load_from_binary(bin)
+          rescue StandardError
+            nil
+          end
+          if iseq
+            self.hits += 1
+            return iseq
+          end
+        end
+        self.misses += 1
+        iseq = yield(path)
+        begin
+          bin = iseq.to_binary
+          VciCollector.quiet do
+            tmp = "#{file}.#{Process.pid}"
+            File.binwrite(tmp, bin)
+            File.rename(tmp, file)
+          end
+        rescue StandardError
+          nil
+        end
+        iseq
+      rescue StandardError
+        nil
+      end
+    end
+  end
+
+end
+# === VCI_LAZY: batch_core ===
+# ---------------------------------------------------------------------------
+# Batch mode: several test files, one boot (BATCH_IDS).
+# ---------------------------------------------------------------------------
+module VciCollector
+  # `vci run` of several files of one runner starts one process
+  # (`bin/rails test <files>`, `rspec <files>`) with VCI_RAILS_BATCH naming
+  # their test ids. When the runner's loader asks for the first of them
+  # (Rails' Runner.load_tests requires each file, RSpec's load_spec_files
+  # loads each), that process (the driver) loads none of them: for each
+  # group of files whose first statement requires the same helper
+  # (test_helper, rails_helper: the boot), it forks a process that requires
+  # that helper, which then forks one process per file of the group, one at
+  # a time (they share the test database, as one-file runs do). From the
+  # fork on, a file's process is a one-file run of that file: the loader's
+  # requests for the other files of the batch are skipped, its own file
+  # loads (and whatever it requires, other test files included), its tests
+  # run, and at exit it writes its output as a one-file run does
+  # (VciCollector.test_id: its file), holding what the boot observed before
+  # the fork, which a one-file run observes too. Nothing one file's process
+  # does reaches another's: classes, monkey patches, constants, shared
+  # examples, memoized data, loaded code, threads, native libraries,
+  # results. What they share is what one process per file shares: the file
+  # system and the database, plus vci's temp dir, from which what a file's
+  # process left is removed before the next one starts (see tmp_cleanup).
+  #
+  # The boot is the file's own first statement, so a file's process has
+  # run exactly what its one-file run runs, in the same order. A file whose
+  # first statement is not a plain require of a helper (`require "x"`,
+  # `require_relative "x"`, `require File.expand_path("x", __dir__)`) has
+  # no boot in common with others: its process requires everything itself.
+  #
+  # Slots: when the project runs its tests in Rails' parallel worker
+  # processes (`parallelize`, with: :processes), or VCI_RAILS_JOBS asks for
+  # it, a group of several files runs in W slots at once (SLOTS, at most one
+  # per file). After the boot, the group's process runs Rails' before-fork
+  # hooks and forks one long-lived process per slot, which does what a Rails
+  # parallel worker does after its fork: `parallel_worker_id = i` and every
+  # after-fork hook with its index (Rails' own creates and loads the
+  # database `<db>_<i>` and reconnects to it; `parallelize_setup` blocks,
+  # Oaken's `load_seed`). Then the slot forks one process per file, one at a
+  # time: slot i's first file is the group's i-th, the rest come from a
+  # queue the slots share, in the group's order. A file's process is the
+  # same one-file run as above, against its slot's database, which it does
+  # not seed again: Minitest's executor says the run is parallel
+  # (`should_parallelize?`, which Oaken's first `before_setup` asks), as in
+  # a Rails worker. Each slot has a temp dir of its own (TMPDIR), cleaned
+  # after each file's process as above; at its end the slot runs the
+  # cleanup hooks (`parallelize_teardown`). What the files of different
+  # slots share is what Rails' workers share: the file system, the database
+  # server, and vci's temp dir outside the slots' own (any change there
+  # sends every file of the group back to run on its own).
+  #
+  # $VCI_OUT/batch/files.jsonl gets a line per file: {id, exit} (its
+  # process's exit status; null: a signal killed it; with `slot`: the slot
+  # that ran it), or {id, why}: vci must run it again on its own (a later
+  # {id, why} overrides an earlier {id, exit}). A slot that could not set up
+  # or stopped says so in a line {slot, why} with no id. The driver ends
+  # with {done: true}.
+  module Batch
+    # The loaders of the test runners (the frame that asks for a test file).
+    LOADERS = %r{/(rails/test_unit/runner|rspec/core/configuration)\.rb\z}
+    # Frames between a loader and the collector's hook: require wrappers
+    # (Zeitwerk's Kernel#require, Ruby's bundled_gems replace_require,
+    # RSpec's __send__).
+    WRAPPERS = /require|load|\A(__send__|send|public_send)\z/
+    LEADING = [
+      [/\Arequire\s*\(?\s*(["'])([^"'\\#]+)\1\s*\)?\s*(?:#.*)?\z/, :require],
+      [/\Arequire_relative\s*\(?\s*(["'])([^"'\\#]+)\1\s*\)?\s*(?:#.*)?\z/, :relative],
+      [/\Arequire\s*\(?\s*File\.expand_path\(\s*(["'])([^"'\\#]+)\1\s*,\s*(__dir__|__FILE__|File\.dirname\(__FILE__\))\s*\)\s*\)?\s*(?:#.*)?\z/,
+       :expand]
+    ].freeze
+
+    # Extends Minitest's executor in a slot (Batch.parallel_executor!):
+    # `should_parallelize?` is true, except to the executor's own `start`
+    # (Rails' ParallelizeExecutor forks its workers when it says so).
+    module ParallelizeCall
+      def parallelize(*args, **kw, &blk)
+        VciCollector::Batch.parallelize_called(kw.fetch(:workers, :number_of_processors))
+        super
+      end
+    end
+
+    # A slot's zygote (2.12.0, ZYGOTE): a process the slot forks once its
+    # files have shown what they load, which loads first what many of them
+    # loaded on their own and then runs the slot's remaining files, each
+    # forked from it instead of from the slot. Everything it loads is
+    # recorded in it before any file's process forks from it, as the boot's
+    # own loads are, so it is an input of each of those files: a superset of
+    # what each file would have recorded (the files learnt from are hints;
+    # whatever is preloaded is recorded, whoever suggested it). What it
+    # preloads:
+    # - gem files (of the bundle, under a gem root) and Ruby's own library
+    #   files that at least GEM_SHARE of the files sampled loaded. They cost
+    #   no precision: a gem is recorded by name and version, and the
+    #   toolchain already records the whole bundle and Ruby's version, so a
+    #   change to any of them already runs every file again;
+    # - with "common", also the application's files (autoloaded by Rails'
+    #   Zeitwerk loaders, outside the test directory) that at least
+    #   APP_SHARE of the files sampled loaded: each becomes an input of every
+    #   later file of the slot, a file that did not load it runs again when
+    #   it changes.
+    # The samples are the module loads of the batch's first files, each run
+    # from its bare slot (loads-<group>-<slot>.txt in $VCI_OUT/batch, by
+    # the pid of the group's process: groups running at once boot
+    # differently and learn apart): a zygote
+    # forms once there are at least min_samples of them, or at once from
+    # VCI_RAILS_ZYGOTE_HINTS (a file of paths, one a line: a diagnostic
+    # switch). A preload that raises, or takes longer than a minute, ends
+    # the zygote before it takes any file, and the slot runs its files as
+    # before.
+    class << self
+      # The test id this process runs (a file's process), or nil.
+      attr_reader :target
+      # The index of the slot this process belongs to (a slot's process or
+      # a file's process forked from it), or nil; its temp dir, or nil.
+      attr_reader :slot, :slot_tmp
+      # In a shard's process: [s, k] (shard s of k of its file), else nil.
+      attr_reader :shard
+
+      # Whether this process is a slot running Rails' after-fork hooks
+      # (creating and loading its database).
+      def slot_setup?
+        @slot_setup == true
+      end
+
+      # Whether this process is a slot's zygote, or a file's process forked
+      # from one.
+      def zygote?
+        @zygote == true
+      end
+
+      # How many records this file's process had when it forked; the pid of
+      # the group's process its slots forked from (run_slots).
+      attr_reader :forked_at, :group_pid
+
+      def on?
+        !BATCH_IDS.nil?
+      end
+
+      # Whether the running fork is the batch's own (not a test's).
+      def own_fork?
+        @own_fork
+      end
+
+      # Absolute path (as given and real) => test id.
+      def ids
+        @ids ||= VciCollector.quiet do
+          h = {}
+          BATCH_IDS.each do |id|
+            abs = Real.expand_path(id, VciCollector.root)
+            h[abs] ||= id
+            h[VciCollector.real_of(abs)] ||= id
+          end
+          h
+        end
+      end
+
+      # The base names (without .rb) of the batch's files: most requires are
+      # none of them.
+      def names
+        @names ||= VciCollector.quiet { BATCH_IDS.to_h { |id| [Real.basename(id, ".rb"), true] } }
+      end
+
+      # The test id of a file (absolute, or relative to the project), or nil.
+      def id_of(path)
+        p = VciCollector.pathify(path)
+        return nil unless p.is_a?(String) && !p.empty?
+        VciCollector.quiet do
+          abs = Real.expand_path(p, VciCollector.root)
+          ids[abs] || ids[abs.end_with?(".rb") ? abs : "#{abs}.rb"] || ids[VciCollector.real_of(abs)]
+        end
+      rescue StandardError
+        nil
+      end
+
+      # Whether the runner's loader makes the require or load being hooked.
+      def loader_call?
+        me = __FILE__
+        (caller_locations(2, 40) || []).each do |l|
+          p = (l.absolute_path || l.path).to_s
+          return true if LOADERS.match?(p)
+          next if p == me || WRAPPERS.match?(l.base_label.to_s)
+          return false
+        end
+        false
+      end
+
+      # A require or load of `path`: :skip when, in a file's process, the
+      # loader asks for another file of the batch; else :load. The first
+      # request of the loader for a file of the batch forks the run (drive!,
+      # which returns only in a file's process).
+      def gate(path)
+        p = VciCollector.pathify(path)
+        return :load unless p.is_a?(String) && names.key?(VciCollector.quiet { Real.basename(p, ".rb") })
+        id = id_of(p)
+        return :load if @preloading
+        unless id && loader_call?
+          worker_required(id) if id && @worker
+          return :load
+        end
+        drive! if @target.nil?
+        id == @target ? :load : :skip
+      end
+
+      # --- the driver ---------------------------------------------------------
+
+      def drive!
+        status_dir = File.join(OUT.to_s, "batch")
+        VciCollector.quiet { Dir.mkdir(status_dir) unless Real.directory?(status_dir) }
+        groups = BATCH_IDS.uniq.group_by { |f| boot_of(f) }
+        code = 0
+        why = nil
+        # Several groups run at once (2.2.12), each with a temp directory of
+        # its own (so no group sees another's files): on
+        # vex one file with a boot of its own ran 94 s after the main
+        # group's 255 s. VCI_RAILS_GROUPS_IN_TURN=1 runs them one after the
+        # other, as before.
+        if groups.size > 1 && VciCollector.quiet { ENV["VCI_RAILS_GROUPS_IN_TURN"] }.to_s != "1"
+          return drive_together!(groups)
+        end
+        groups.each_with_index do |(boot, files), gi|
+          last = gi == groups.size - 1
+          if why
+            files.each { |f| status(id: f, why: why) }
+            next
+          end
+          # What a group's processes leave in vci's temp dir (its boot's
+          # files, its slots' dirs and what their hooks wrote there) is
+          # removed before the next group boots, as each one-file run gets
+          # a fresh temp dir; a change to what was there before it (the
+          # runner's own files) would be seen by the next groups: they run
+          # on their own.
+          before = tmp_entries
+          group_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          pid = fork_own
+          return become(run_group(boot, files)) if pid.nil?
+          _, st = Process.wait2(pid)
+          status(group: { boot: boot.nil? ? "" : Array(boot).last.to_s, files: files.size,
+                          ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - group_started) * 1000).round })
+          c = st.exitstatus || 1
+          code = c if code.zero?
+          unsaid(files, st)
+          # The last group's leftovers need no removal here: no group runs
+          # after it, and vci removes the whole temp directory when the batch
+          # ends (2.2.10: walking and unlinking a full vex job's leftovers
+          # one entry at a time took about 80 s).
+          next if last
+          t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          changed = tmp_cleanup(before)
+          status(group_cleanup_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round)
+          unless changed.empty?
+            why = "the group of #{files.first} changed #{changed.first(3).join(", ")} in vci's temp directory, " \
+                  "which the files of the groups after it would see: they run on their own"
+          end
+        end
+        status(done: true)
+        flush
+        Process.exit!(code)
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        raise if @target
+        $stderr.puts "vci_collector: batch driver: #{e.class}: #{e.message}"
+        Process.exit!(1)
+      end
+
+      # drive! with every group running at once, each in a temp directory of
+      # its own under vci's (TMPDIR and the collector's own view of it, in
+      # that group's processes only): groups share only an empty parent.
+      def drive_together!(groups)
+        running = []
+        groups.each_with_index do |(boot, files), gi|
+          own = File.join(TMP, "vci-group-#{gi}")
+          VciCollector.quiet { Dir.mkdir(own) unless Real.directory?(own) }
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          pid = fork_own
+          if pid.nil?
+            VciCollector.quiet { ENV["TMPDIR"] = own }
+            VciCollector.send(:remove_const, :TMP)
+            VciCollector.const_set(:TMP, own)
+            # RSpec's example status file, configured before the fork in
+            # vci's temp dir, moves to the group's: the groups' processes
+            # would otherwise read what the others wrote there.
+            RSpecSupport.slot_moved!
+            return become(run_group(boot, files))
+          end
+          running << [pid, boot, files, started]
+        end
+        code = 0
+        # Each group as it ends (its own time, not the slowest's).
+        until running.empty?
+          pid, st = Process.wait2(-1)
+          i = running.index { |r| r[0] == pid }
+          next if i.nil?
+          _, boot, files, started = running.delete_at(i)
+          status(group: { boot: boot.nil? ? "" : Array(boot).last.to_s, files: files.size, at_once: true,
+                          ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round })
+          c = st.exitstatus || 1
+          code = c if code.zero?
+          unsaid(files, st)
+        end
+        status(done: true)
+        flush
+        Process.exit!(code)
+      end
+
+      # In a group's process: the boot, then one process per file (returns
+      # the file in that file's process; exits in the group's).
+      def run_group(boot, files)
+        why = nil
+        if boot
+          begin
+            preload(boot)
+          rescue ScriptError, StandardError, SystemExit => e
+            why = "its first statement failed in the batch's boot (#{e.class}: #{e.message.to_s.lines.first.to_s.strip}): " \
+                  "it runs on its own"
+          end
+        end
+        why = preload_routes! if why.nil? && boot && files.size > 1
+        if why.nil? && (w = slots_for(files, boot)) > 1
+          return run_slots(files, w)
+        end
+        pending_share = nil
+        if why.nil? && files.size > 1
+          if SHARED_OUTPUT && OWN_OUTPUT && OUT
+            pending_share = share_async!
+            if pending_share == :boot_probe_failed
+              flush
+              Process.exit!(1)
+            end
+          else
+            if share!(write: true) == :boot_probe_failed
+              flush
+              Process.exit!(1)
+            end
+            collect_garbage! if should_gc_for_fork?(files.size)
+          end
+        end
+        results = Array.new(files.size)
+        inflight = []
+        share_data_path = nil
+        reap_child = lambda do |cidx, cpid, cf|
+          _, st = Process.wait2(cpid)
+          results[cidx] = { id: cf, exit: st.exitstatus, ok: st.success? }
+        end
+        files.each_with_index do |f, idx|
+          if why
+            results[idx] = { id: f, why: why }
+            next
+          end
+          before = tmp_entries
+          disconnect
+          pipeline = (BOOT_PROBE_FILE.nil? || VciCollector.quiet { Real.file?(BOOT_PROBE_FILE) }) &&
+                     !Zygote.on? && idx < files.size - 1
+          done_r, done_w = pipeline ? VciCollector.quiet { IO.pipe } : [nil, nil]
+          pid = fork_own
+          if pid.nil?
+            if done_r
+              done_r.close
+              @tests_done_w = done_w
+            end
+            if pending_share
+              pending_share[:p_done_r].close
+              @pending_share = { done_r: pending_share[:f_done_r], data_path: pending_share[:data_path],
+                                 name: pending_share[:name], dl: pending_share[:dl] }
+            end
+            return f
+          end
+          done_w.close if done_w
+          if pending_share
+            pending_share[:f_done_r].close
+            # Overlap Output.warm! + parent GC with share_pid and File #1 so
+            # Files #2..N inherit warmed caches and a swept, CoW-ready heap
+            # without adding parent GC latency before File #1.
+            VciCollector.quiet { Output.warm! }
+            case gc_mode_for_fork(files.size)
+            when :major
+              collect_garbage!(full_mark: true, immediate_sweep: true)
+            when :major_lazy
+              collect_garbage!(full_mark: true, immediate_sweep: false)
+            when :minor
+              collect_garbage!(full_mark: false, immediate_sweep: true)
+            end
+            finish_share_async(pending_share, warmed: true)
+            share_data_path = pending_share[:data_path]
+            pending_share = nil
+          end
+          if done_r
+            sig = VciCollector.quiet { done_r.read(1) }
+            done_r.close
+            if sig == "D"
+              inflight << [idx, pid, f]
+            else
+              reap_child.call(idx, pid, f)
+            end
+          else
+            reap_child.call(idx, pid, f)
+          end
+          changed = tmp_cleanup(before)
+          unless changed.empty?
+            why = "the process of #{f} changed #{changed.first(3).join(", ")} in vci's temp directory, which the " \
+                  "files after it in the batch would see: they run on their own"
+          end
+        end
+        inflight.each { |cidx, cpid, cf| reap_child.call(cidx, cpid, cf) }
+        if share_data_path
+          VciCollector.quiet { File.unlink(share_data_path) rescue nil }
+        end
+        first = 0
+        results.each do |r|
+          next unless r
+          if r.key?(:why)
+            status(id: r[:id], why: r[:why])
+          else
+            status(id: r[:id], exit: r[:exit])
+            first = r[:exit] || 1 if first.zero? && !r[:ok]
+          end
+        end
+        flush
+        Process.exit!(first)
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        raise if @target
+        $stderr.puts "vci_collector: batch boot: #{e.class}: #{e.message}"
+        Process.exit!(1)
+      end
+
+      # --- slots --------------------------------------------------------------
+
+      # How many slots run the group's `files` (1: one file at a time, as
+      # above): SLOTS, at most one per piece of work (a file, or a shard of
+      # one; slots_for), when the project runs its tests
+      # in Rails' parallel worker processes (at most as many as its
+      # `parallelize(workers:)` asks for, unless vci's PARALLEL_WORKERS says
+      # how many: `workers: 1` is a project whose tests must not run at
+      # once) or VCI_RAILS_JOBS asked for it. Never for a group without a
+      # boot (`boot` nil): nothing is loaded when the slots fork, so no
+      # after-fork hook gives a slot its database (the files' own
+      # `require "test_helper"` registers Rails' only after the fork), and
+      # its files would run at once on one database.
+      # At most one slot per piece of work: a file, or each shard of a file
+      # vci asked to shard (2.7.34: a job that ran 8 files, four of them as
+      # 3 to 5 shards each, ran its 20 pieces on 8 slots).
+      def slots_for(files, boot)
+        work = files.sum { |f| RUNNER == "rspec" ? 1 : [SHARDS[f].to_i, 1].max }
+        if worker_files?
+          singles = files.count { |f| SHARDS[f].to_i < 2 }
+          work = work - singles + singles.fdiv(WORKER_FILES).ceil
+        end
+        w = [SLOTS, work].min
+        return 1 if w < 2 || boot.nil?
+        return w if SLOTS_ASKED
+        return 1 unless rails_parallel?
+        return w if SLOTS_WORKERS
+        n = workers_asked
+        n.nil? ? w : [w, n].min.clamp(1, w)
+      end
+
+      # The number of workers the boot's `parallelize(workers:)` asked for
+      # (an Integer), or nil (`:number_of_processors`, the default, or not
+      # seen). Recorded by ParallelizeCall: under vci's PARALLEL_WORKERS=1,
+      # Rails' executor always has size 1.
+      def workers_asked
+        v = @workers
+        return nil if v.nil? || v == :number_of_processors
+        Integer(v.is_a?(String) ? v.strip : v)
+      rescue ArgumentError, TypeError
+        nil
+      end
+
+      # ActiveSupport::TestCase.parallelize was called with `workers`.
+      def parallelize_called(workers)
+        @workers = workers
+      end
+
+      # Hook ActiveSupport::TestCase.parallelize (VciCollector::HOOKS), in
+      # batch mode only: what it was asked for decides the slots
+      # (workers_asked).
+      def install_parallelize
+        return true unless on?
+        return false unless defined?(::ActiveSupport::TestCase)
+        return false if ::ActiveSupport.respond_to?(:autoload?) && !::ActiveSupport.autoload?(:TestCase).nil?
+        return false unless ::ActiveSupport::TestCase.respond_to?(:parallelize)
+        ::ActiveSupport::TestCase.singleton_class.prepend(ParallelizeCall)
+        true
+      end
+
+      # Whether the boot called Rails' `parallelize` with processes (its
+      # executor is Rails' and forks workers): the project's test setup is
+      # made for processes with a database each.
+      def rails_parallel?
+        return false unless defined?(::Minitest) && ::Minitest.respond_to?(:parallel_executor)
+        return false unless defined?(::ActiveSupport::Testing::ParallelizeExecutor)
+        ex = ::Minitest.parallel_executor
+        ex.is_a?(::ActiveSupport::Testing::ParallelizeExecutor) && ex.parallelize_with == :processes
+      rescue StandardError
+        false
+      end
+
+      # Rails' parallelization hooks of `kind` (:before_fork_hooks,
+      # :after_fork_hooks, :run_cleanup_hooks), or none.
+      def rails_hooks(kind)
+        return [] unless defined?(::ActiveSupport::Testing::Parallelization)
+        p = ::ActiveSupport::Testing::Parallelization
+        p.respond_to?(kind) ? Array(p.public_send(kind)) : []
+      rescue StandardError
+        []
+      end
+
+      # The directory holding the slots' temp dirs, in vci's temp dir.
+      def loader_candidate?(abs)
+        @target.nil? && ids.key?(abs)
+      end
+
+      # The runner's handling of its arguments (Rails' extract_filters,
+      # RSpec's files_to_run) checks each file of the batch before the run
+      # forks; a one-file run checks its own file only (become).
+      def loader_check(kind, abs, where)
+        return unless @target.nil? && LOADERS.match?(where) && ids.key?(abs)
+        (@loader_checks ||= {})[[kind, abs]] = true
+      end
+
+      # After a group's process: a line for each of its files it said
+      # nothing of (it died: a signal, a crash in the boot).
+      def unsaid(files, st)
+        said = VciCollector.quiet do
+          File.readlines(File.join(OUT.to_s, "batch", "files.jsonl")).map { |l| l[/"id":"((?:[^"\\]|\\.)*)"/, 1] }
+        rescue StandardError
+          []
+        end
+        how = st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"
+        files.each do |f|
+          next if said.include?(Json.str(f)[1..-2])
+          status(id: f, why: "the process that booted its group ended (#{how}) before it ran it")
+        end
+      end
+
+      # A file's process: from now on a one-file run of `id`.
+      def become(id)
+        @target = id
+        (@loader_checks || {}).each_key { |k| VciCollector.delete_record(k) unless ids[k[1]] == id }
+        @forked_at = VciCollector.records.size
+        VciCollector.instance_variable_set(:@pid, Process.pid)
+        VciCollector.instance_variable_set(:@test_id, id)
+        # Minitest's at_exit (registered by the driver) sets the exit status
+        # only in the process that registered it, unless forks may.
+        ::Minitest.allow_fork = true if defined?(::Minitest) && ::Minitest.respond_to?(:allow_fork=)
+        if EXPERIMENT.include?("nomajor") && ::GC.respond_to?(:config)
+          VciCollector.quiet { ::GC.config(rgengc_allow_full_mark: false) }
+        end
+        Profile.start!(id)
+        id
+      end
+
+      # VCI_RAILS_EXPERIMENT "eager" or "routes" (see EXPERIMENT): load in
+      # the group's process what every file's process would otherwise load
+      # on its own. What is loaded here is recorded as read by the boot.
+      def experiment_preload!
+        return unless defined?(::Rails) && ::Rails.respond_to?(:application) && ::Rails.application
+        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        if EXPERIMENT.include?("eager")
+          ::Rails.application.eager_load!
+        end
+        if (EXPERIMENT.include?("eager") || EXPERIMENT.include?("routes")) &&
+           ::Rails.application.respond_to?(:routes_reloader)
+          rr = ::Rails.application.routes_reloader
+          rr.respond_to?(:execute_unless_loaded) ? rr.execute_unless_loaded : rr.execute
+        end
+        status(experiment: EXPERIMENT.join(","), preload_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round)
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        $stderr.puts "vci_collector: experiment preload: #{e.class}: #{e.message}"
+      end
+
+      # Before the files' processes of a slot (or of a group without slots)
+      # fork from it: a full garbage collection, swept at once (2.11.0).
+      # Ruby sweeps lazily, so each file's process otherwise swept the heap
+      # its parent left unswept, writing to pages it shares with its parent
+      # (each one copied): on vex-api the files' processes spent 40% less
+      # time in the garbage collector, 0.04 s each. Nothing a test sees
+      # changes but when garbage is collected.
+      def should_gc_for_fork?(n_files)
+        !gc_mode_for_fork(n_files).nil?
+      end
+
+      def gc_mode_for_fork(n_files)
+        return :major if n_files >= 3
+        nil
+      end
+
+      def tests_done_pending?
+        !@tests_done_w.nil?
+      end
+
+      def signal_tests_done!
+        w = @tests_done_w
+        return unless w
+        @tests_done_w = nil
+        VciCollector.quiet do
+          w.write("D")
+          w.close
+        end
+      rescue StandardError
+        nil
+      end
+
+      def close_tests_done!
+        w = @tests_done_w
+        return unless w
+        @tests_done_w = nil
+        VciCollector.quiet { w.close }
+      rescue StandardError
+        nil
+      end
+
+      def collect_garbage!(full_mark: true, immediate_sweep: true, **line)
+        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        ::GC.start(full_mark: full_mark, immediate_sweep: immediate_sweep)
+        status(**line, gc_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round)
+      rescue StandardError
+        nil
+      end
+
+      # What a slot's zygote would preload, once there is something to plan
+      # from (Zygote): from VCI_RAILS_ZYGOTE_HINTS, else from `need` files'
+      # samples; nil when there is not, or nothing to preload.
+      def disconnect
+        return unless defined?(::ActiveRecord::Base) && ::ActiveRecord::Base.respond_to?(:connection_handler)
+        VciCollector.quiet { ::ActiveRecord::Base.connection_handler.clear_all_connections! }
+      rescue StandardError
+        nil
+      end
+
+      def flush
+        [$stdout, $stderr].each { |io| io.flush rescue nil }
+      end
+
+      def fork_own
+        flush
+        @own_fork = true
+        Process.fork
+      ensure
+        @own_fork = false
+      end
+
+      # A line of $VCI_OUT/batch/files.jsonl.
+      def status(line)
+        VciCollector.quiet do
+          # One write of the whole line: the slots' processes append to the
+          # same file.
+          File.open(File.join(OUT.to_s, "batch", "files.jsonl"), "a") { |f| f.write("#{Json.dump(line)}\n") }
+        end
+      end
+
+      # The driver's process ran the tests itself: the loader never asked
+      # for a file of the batch (a runner vci does not know). Every file
+      # runs again on its own.
+      def undriven!
+        return unless OUT
+        VciCollector.quiet { Dir.mkdir(File.join(OUT, "batch")) unless Real.directory?(File.join(OUT, "batch")) }
+        why = "the test runner did not load the batch's files through its own loader (Rails' Runner.load_tests, " \
+              "RSpec's load_spec_files)"
+        BATCH_IDS.uniq.each { |f| status(id: f, why: why) }
+        status(done: true)
+        Probe.write_boot_probe! if Probe.boot_captured?
+      end
+
+      # --- the boot -----------------------------------------------------------
+
+      # What the first statement of file `id` requires ([kind, name]), or
+      # nil (comments, blank lines and magic comments before it).
+      def boot_of(id)
+        abs = VciCollector.quiet { Real.expand_path(id, VciCollector.root) }
+        text = VciCollector.quiet { Real.binread(abs) }.dup.force_encoding(Encoding::UTF_8).scrub
+        in_doc = false
+        text.each_line do |raw|
+          line = raw.strip
+          if in_doc
+            in_doc = false if raw.start_with?("=end")
+            next
+          end
+          if raw.start_with?("=begin")
+            in_doc = true
+            next
+          end
+          next if line.empty? || line.start_with?("#")
+          LEADING.each do |re, kind|
+            m = re.match(line) or next
+            return [:require, m[2]] if kind == :require
+            dir = VciCollector.quiet { Real.dirname(VciCollector.real_of(abs)) }
+            return [:path, VciCollector.quiet { Real.expand_path(m[2], dir) }] if kind == :relative
+            base = m[3] == "__FILE__" ? abs : VciCollector.quiet { Real.dirname(abs) }
+            base = VciCollector.quiet { Real.dirname(VciCollector.real_of(abs)) } if m[3] == "__dir__"
+            return [:path, VciCollector.quiet { Real.expand_path(m[2], base) }]
+          end
+          return nil
+        end
+        nil
+      rescue StandardError
+        nil
+      end
+
+      # In a group's process after its boot (PRELOAD "routes", 2.11.0): draw
+      # the application's routes and build their router's tables, which a
+      # Rails application that does not eager-load leaves to the first
+      # request or URL helper of each process: on vex-api a third of the
+      # files' processes did it on their own, 0.3 s each, a fifth of the
+      # batch. Everything the draw reads or loads (config/routes.rb, the
+      # files it loads, the classes it autoloads: a route's constraint) is
+      # recorded here, before any file's process forks, so it is an input
+      # of every file of the group, as the boot is: a superset of what each
+      # file's own draw would have recorded. What a file's process then
+      # loads, reads or looks up is recorded as before. vci asks for it with
+      # rails_inputs = "loose" (the default), which leaves the routes files
+      # out of every file's inputs anyway; with "strict" the routes would
+      # become an input of every file, so vci does not ask.
+      #
+      # Returns nil, or why the group's files run on their own: a draw that
+      # raises would raise in the files' processes too, and what it left
+      # half done must not be what they start from.
+      def preload_routes!
+        return nil unless PRELOAD.include?("routes")
+        return nil unless defined?(::Rails) && ::Rails.respond_to?(:application) && ::Rails.application
+        app = ::Rails.application
+        return nil unless app.respond_to?(:routes_reloader)
+        rr = app.routes_reloader
+        return nil unless rr.respond_to?(:execute_unless_loaded) && rr.respond_to?(:route_sets)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        before = VciCollector.records.size
+        rr.execute_unless_loaded
+        # A RouteSet's eager_load! (what eager_load = true does after the
+        # draw) builds the router's recognition tables from the routes
+        # drawn: no file is read, no constant is looked up.
+        rr.route_sets.each { |rs| rs.eager_load! if rs.respond_to?(:eager_load!) }
+        repo = VciCollector.repo
+        added = VciCollector.records.keys.drop(before).count { |(_, abs)| abs.is_a?(String) && VciCollector.inside?(abs, repo) }
+        status(preload: { what: "routes", ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round,
+                          records: VciCollector.records.size - before, repo: added })
+        nil
+      rescue ScriptError, StandardError, SystemExit => e
+        "drawing the application's routes in the batch's boot failed (#{e.class}: " \
+          "#{e.message.to_s.lines.first.to_s.strip}): it runs on its own"
+      end
+
+      # Run a boot as the file's first statement does (recorded as anything
+      # else the process loads). A boot may be another test file of the
+      # batch (`require_relative "queue_result_reuse_test"`, vex-api's
+      # ci/batch_queue_result_reuse_test.rb): it loads as the first
+      # statement loads it in a one-file run (its tests with it), and is not
+      # the runner's request for a file of the batch, which the boot runs
+      # inside of (gate: before this, the group's process drove the whole
+      # batch again from there).
+      def preload(boot)
+        @preloading = true
+        require boot[1]
+      ensure
+        @preloading = false
+      end
+
+      # --- the output its files share ---------------------------------------
+
+      # The shared output this process's files' processes refer to (see
+      # share!), or nil: {name:, sha256:, index: {line => its index}}.
+      attr_reader :shared
+
+      # In a group's or slot's process, before it forks its files'
+      # processes: everything recorded so far is in each of them, and most
+      # of what each writes at exit is the same (on vex-api ~14,000 lines a
+      # file, 2 to 4 s of classifying them, checking the gems' files against
+      # their archives and writing them). A child process writes those lines
+      # once (`write`), as Output.lines_of makes them in a process that ends
+      # now (`shared: true`), to $VCI_OUT/batch/shared-<pid>.jsonl, and gives
+      # this process back how it classified each path and what it found in
+      # the gems' archives (inherited by every file's process, so its own
+      # output costs only what it observed itself) and the lines (this
+      # process keeps their index, see split). The child does all of it:
+      # what Output and GemVerify load or remember (the zone data source,
+      # Active Record's database tasks, rubygems/package) must not be in
+      # the processes of the files, whose own runs load it themselves, or
+      # not.
+      #
+      # Sound by construction: the shared lines hold only what this process
+      # recorded before any file's process forked from it, which every one
+      # of them inherits; each file's process still makes all of its lines
+      # at exit and writes those that are not shared, and the shared lines
+      # that are not its own (split), so the two together are its lines
+      # whatever happened after the fork. Anything that fails here leaves
+      # each file's process writing all of its output.
+      def share!(write:)
+        @shared = nil
+        @base = nil
+        @pending_share = nil
+        return unless SHARED_OUTPUT && OUT
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        name = "shared-#{Process.pid}.jsonl"
+        r, w = VciCollector.quiet { IO.pipe }
+        disconnect
+        # What the shared lines are made from, as the child below has it.
+        if write && OWN_OUTPUT
+          VciCollector.start_delta!(@loader_checks)
+          dl = snapshot_dl
+        else
+          dl = nil
+        end
+        pid = fork_own
+        if pid.nil?
+          code = 1
+          begin
+            ::GC.disable
+            r.close
+            w.binmode
+            w.write(Marshal.dump(VciCollector.quiet { shared_output(write ? name : nil) }))
+            w.close
+            code = 0
+          rescue Exception => e # rubocop:disable Lint/RescueException
+            $stderr.puts "vci_collector: batch: the files' shared output: #{e.class}: #{e.message}"
+          ensure
+            Process.exit!(code)
+          end
+        end
+        w.close
+        r.binmode
+        blob = r.read
+        r.close
+        _, st = Process.wait2(pid)
+        raise "its process ended (#{st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"})" unless st.success?
+        data = Marshal.load(blob) # rubocop:disable Security/MarshalLoad
+        return :boot_probe_failed if data[:boot_probe_failed]
+        apply_share_data(data, name: name, dl: dl, write: write, started: started)
+      rescue StandardError => e
+        @shared = nil
+        @base = nil
+        $stderr.puts "vci_collector: batch: the lines its files share were not written once (#{e.class}: " \
+                     "#{e.message}); each file's process writes all of its output"
+      end
+
+      # Overlap `GemVerify.check` and writing `shared-<pid>.jsonl` with the
+      # first file of a single-slot group: Phase 1 (boot probe + record
+      # classification + `fold_probes` before any test file touches the repo)
+      # completes synchronously and signals `"K"` (or `"F"` on boot-probe
+      # mismatch); Phase 2 (`GemVerify.check` + file writes) runs concurrently
+      # with File #1. Both parent and File #1 load the resulting compact
+      # `share-data-<pid>.bin` once `share_pid` closes its done pipes.
+      def share_async!
+        @shared = nil
+        @base = nil
+        @pending_share = nil
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        name = "shared-#{Process.pid}.jsonl"
+        data_path = File.join(OUT, "batch", "share-data-#{Process.pid}.bin")
+        VciCollector.start_delta!(@loader_checks)
+        dl = snapshot_dl
+        go_r, go_w = VciCollector.quiet { IO.pipe }
+        p_done_r, p_done_w = VciCollector.quiet { IO.pipe }
+        f_done_r, f_done_w = VciCollector.quiet { IO.pipe }
+        disconnect
+        pid = fork_own
+        if pid.nil?
+          code = 1
+          signaled = false
+          begin
+            ::GC.disable
+            go_r.close
+            p_done_r.close
+            f_done_r.close
+            on_ready = lambda do
+              unless signaled
+                signaled = true
+                go_w.write("K")
+                go_w.close
+              end
+            end
+            data = VciCollector.quiet { shared_output(name, on_ready: on_ready) }
+            if data[:boot_probe_failed]
+              unless signaled
+                signaled = true
+                go_w.write("F")
+                go_w.close
+              end
+              code = 0
+            else
+              on_ready.call
+              VciCollector.quiet do
+                File.binwrite("#{data_path}.tmp", Marshal.dump(data))
+                File.rename("#{data_path}.tmp", data_path)
+              end
+              FastBundle.flush_pending_write! if FastBundle.pending_write?
+              code = 0
+            end
+          rescue Exception => e # rubocop:disable Lint/RescueException
+            $stderr.puts "vci_collector: batch: the files' shared output: #{e.class}: #{e.message}"
+          ensure
+            go_w.close unless go_w.closed?
+            p_done_w.close unless p_done_w.closed?
+            f_done_w.close unless f_done_w.closed?
+            Process.exit!(code)
+          end
+        end
+        go_w.close
+        p_done_w.close
+        f_done_w.close
+        sig = VciCollector.quiet { go_r.read(1) }
+        go_r.close
+        if sig == "F"
+          p_done_r.close
+          f_done_r.close
+          Process.wait2(pid)
+          return :boot_probe_failed
+        end
+        unless sig == "K"
+          p_done_r.close
+          f_done_r.close
+          _, st = Process.wait2(pid)
+          raise "its process ended (#{st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"})"
+        end
+        FastBundle.clear_pending_write!
+        { pid: pid, p_done_r: p_done_r, f_done_r: f_done_r, data_path: data_path,
+          name: name, dl: dl, started: started }
+      rescue StandardError => e
+        @shared = nil
+        @base = nil
+        $stderr.puts "vci_collector: batch: the lines its files share were not written once (#{e.class}: " \
+                     "#{e.message}); each file's process writes all of its output"
+        nil
+      end
+
+      # Parent side of `share_async!`: warm `Output` in parallel with `share_pid`
+      # and File #1, then load `@base` once `share_pid` finishes so Files #2..N
+      # inherit both.
+      def finish_share_async(pending, warmed: false)
+        VciCollector.quiet { Output.warm! } unless warmed
+        VciCollector.quiet { pending[:p_done_r].read }
+        pending[:p_done_r].close
+        _, st = Process.wait2(pending[:pid])
+        raise "its process ended (#{st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"})" unless st.success?
+        blob = VciCollector.quiet { File.binread(pending[:data_path]) }
+        data = Marshal.load(blob) # rubocop:disable Security/MarshalLoad
+        apply_share_data(data, name: pending[:name], dl: pending[:dl], write: true, started: pending[:started], warm: false)
+      rescue StandardError => e
+        @shared = nil
+        @base = nil
+        $stderr.puts "vci_collector: batch: the lines its files share were not written once (#{e.class}: " \
+                     "#{e.message}); each file's process writes all of its output"
+      end
+
+      # File #1 side of `share_async!`: wait for `share_pid` to finish writing
+      # `shared-<pid>.jsonl` and `share-data-<pid>.bin` before emitting records.
+      def await_share!
+        pending = @pending_share
+        return unless pending
+        @pending_share = nil
+        VciCollector.quiet do
+          pending[:done_r].read
+          pending[:done_r].close
+          return unless Real.file?(pending[:data_path])
+          data = Marshal.load(File.binread(pending[:data_path])) # rubocop:disable Security/MarshalLoad
+          apply_share_data(data, name: pending[:name], dl: pending[:dl], write: true, warm: false)
+        end
+      rescue StandardError => e
+        @shared = nil
+        @base = nil
+        $stderr.puts "vci_collector: batch: #{e.class}: #{e.message}; the file's process writes all of its output"
+      end
+
+      def apply_share_data(data, name:, dl:, write:, started: nil, warm: true)
+        Output.learn(data[:classified])
+        Output.learn_ignored(data[:ignored])
+        DB.learn_schema_files(data[:schema_files])
+        GemVerify.learn(data[:gems])
+        GemVerify.learn_archives(data[:archive_shas])
+        VciCollector.quiet { Output.warm! } if warm
+        return unless write
+        if data[:base_index] && dl && data[:extra].is_a?(Hash)
+          @base = Output.hydrate_base(name, data[:sha256], data[:base_index], data[:extra], dl)
+          line_count = data[:base_index][:line_count]
+        else
+          index = {}
+          data[:lines].each_with_index { |l, i| index[l] = i }
+          @shared = { name: name, sha256: data[:sha256], index: index, size: data[:lines].size }
+          line_count = index.size
+        end
+        if started
+          output_line(shared: name, lines: line_count,
+                      ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round)
+        end
+      end
+
+      # In share!'s child: the shared lines (written to `name` in
+      # $VCI_OUT/batch, if given), with what the child learnt making them.
+      # The runner's checks of the batch's files (loader_check) are left
+      # out: each file's process keeps its own file's only.
+      def shared_output(name, on_ready: nil)
+        vc = VciCollector
+        (@loader_checks || {}).each_key { |k| vc.delete_record(k) }
+        sf = DB.schema_files_if_loaded
+        (sf || []).each { |f| vc.schema_input(f) }
+        if Probe.boot_captured? && !Probe.write_boot_probe!
+          return { boot_probe_failed: true }
+        end
+        lines = Output.lines_of(0, shared: true, on_ready: on_ready)
+        send_classified = name.nil? || !OWN_OUTPUT
+        out = {
+          classified: send_classified ? Output.classified : nil,
+          gems: GemVerify.done,
+          archive_shas: GemVerify.archive_sha256s,
+          ignored: Output.ignore_memo,
+          schema_files: sf
+        }
+        return out unless name
+        require "digest/sha2"
+        text = lines.map { |l| "#{Json.dump(l)}\n" }.join
+        path = File.join(OUT, "batch", name)
+        File.write("#{path}.tmp", text)
+        File.rename("#{path}.tmp", path)
+        sha256 = Digest::SHA256.hexdigest(text)
+        if OWN_OUTPUT
+          out.merge(sha256: sha256, base_index: Output.build_base_index(lines), extra: Output.shared_extra)
+        else
+          out.merge(lines: lines, sha256: sha256)
+        end
+      end
+
+      # In a file's process whose boot or slot wrote the shared lines with
+      # what it takes to add to them (share!): that, for Output.lines_of's
+      # `base`; else nil (the process makes all of its lines and splits them,
+      # split).
+      def base
+        @target ? @base : nil
+      end
+
+      # Native extensions already loaded when `share!` forked (`lines_of`
+      # records newly loaded native extensions from `$LOADED_FEATURES`).
+      def snapshot_dl
+        dl = {}
+        lf = $LOADED_FEATURES
+        lf.each { |f| dl[f] = true if f.is_a?(String) && DLEXTS.any? { |x| f.end_with?(x) } }
+        { map: dl, size: lf.size, first: lf.first, last: lf.last }
+      end
+
+      # What the shared lines are made from (share!, before its child
+      # forks): every record but the runner's checks of the batch's files
+      # (shared_output leaves them out), each by sig; and the native
+      # extensions loaded (lines_of records them from $LOADED_FEATURES).
+      def snapshot
+        checks = @loader_checks || {}
+        snap = {}
+        VciCollector.records.each { |k, v| snap[k] = sig(v) unless checks.key?(k) }
+        [snap, snapshot_dl]
+      end
+
+      # What a record's value says, for telling whether it changed since a
+      # snapshot: the value, or for a list of who made a check (walked:
+      # [:realpath, [...]], which only grows) its kind and length.
+      def sig(v)
+        v.is_a?(Array) ? v.map { |x| x.is_a?(Array) ? x.size : x } : v
+      end
+
+      # A file's process at exit, its output's `lines` (Output.lines_of):
+      # when its boot or slot wrote the shared lines, the lines to write
+      # instead: meta, {kind: "shared", base: <its name>, sha256: <of its
+      # content>, drop: [the indexes of its lines that are not this file's]},
+      # then every line of `lines` that is not one of the shared lines (a
+      # line twice: once more). vci reads the shared lines but those
+      # dropped, and these (read_batch). nil: write `lines` as they are.
+      def split(lines)
+        sh = @shared
+        return nil unless sh && @target
+        index = sh[:index]
+        used = Array.new(sh[:size], false)
+        own = []
+        lines.each do |l|
+          i = index[l]
+          if i.nil? || used[i]
+            own << l
+          else
+            used[i] = true
+          end
+        end
+        meta = own.shift
+        raise "no meta line first" unless meta.is_a?(Hash) && meta[:kind] == "meta"
+        drop = []
+        used.each_with_index { |u, i| drop << i unless u }
+        [meta, { kind: "shared", base: sh[:name], sha256: sh[:sha256], drop: drop }, *own]
+      rescue StandardError => e
+        $stderr.puts "vci_collector: batch: #{e.class}: #{e.message}; the file's process writes all of its output"
+        nil
+      end
+
+      # A file's process wrote its output: how long that took (from the
+      # start of Output.write!), and how much of it was its own.
+      def wrote_output(lines, split, started, parts = nil)
+        return unless on? && @target
+        line = { file: @target, ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round,
+                 lines: lines }
+        line.merge!(parts) if parts
+        if split
+          line[:own] = split.size - 2
+          line[:drop] = split[1][:drop].size
+        end
+        output_line(line)
+      end
+
+      # A line of $VCI_OUT/batch/output.jsonl (timings of the files'
+      # output; read by vci for its log only).
+      def output_line(line)
+        VciCollector.quiet do
+          File.open(File.join(OUT.to_s, "batch", "output.jsonl"), "a") { |f| f.write("#{Json.dump(line)}\n") }
+        end
+      rescue StandardError
+        nil
+      end
+
+      # --- vci's temp dir -----------------------------------------------------
+
+      # Everything under vci's temp dir (or `dir` in it): path => [type,
+      # size, mtime].
+      def tmp_entries(dir = TMP)
+        out = {}
+        return out if dir.nil? || dir.empty?
+        VciCollector.quiet do
+          walk = lambda do |d|
+            (Real.dir_children(d) rescue []).each do |c|
+              p = Real.join(d, c)
+              st = (Real.lstat(p) rescue nil) or next
+              out[p] = [st.ftype, st.size, st.mtime.to_r]
+              walk.call(p) if st.directory?
+            end
+          end
+          walk.call(dir)
+        end
+        out
+      end
+
+      # Remove what a file's process added to vci's temp dir (a fresh temp
+      # dir per process, as one-file runs get). Returns the files it found
+      # there before and changed or removed (the next file's process would
+      # see that).
+      def tmp_cleanup(before, dir = TMP)
+        after = tmp_entries(dir)
+        VciCollector.quiet do
+          (after.keys - before.keys).sort_by { |p| -p.length }.each do |p|
+            after[p][0] == "directory" ? (Dir.rmdir(p) rescue nil) : (File.unlink(p) rescue nil)
+          end
+        end
+        before.filter_map do |p, (type, size, mtime)|
+          next if type == "directory"
+          a = after[p]
+          p if a.nil? || a != [type, size, mtime]
+        end
+      end
+    end
+  end
+end
+
+# === VCI_LAZY: batch_slots ===
+module VciCollector
+  module Batch
+    module SlotExecutor
+      def start(*args, **kw, &blk)
+        @vci_own_start = true
+        super if defined?(super)
+      ensure
+        @vci_own_start = false
+      end
+
+      def should_parallelize?
+        return super if @vci_own_start && defined?(super)
+        true
+      end
+    end
+
+    # Records what ActiveSupport::TestCase.parallelize was asked for
+    # (Batch.install_parallelize).
+    module Zygote
+      GEM_SHARE = 0.1
+      APP_SHARE = 0.9
+      # Seconds a zygote's preload may take.
+      WAIT = 60
+      HINTS = ENV["VCI_RAILS_ZYGOTE_HINTS"].to_s.dup.freeze
+      SAMPLES = ENV["VCI_RAILS_ZYGOTE_SAMPLES"].to_s.dup.freeze
+
+      module_function
+
+      def on?
+        !ZYGOTE.nil? && !OUT.nil? && Batch.on?
+      end
+
+      # Files each slot must still have to run after the samples for a
+      # zygote to form: its preload and its own garbage collection cost 0.7
+      # to 1.7 s a slot on vex-api, which about 6 files a slot did not repay
+      # (100 files over 12 slots used 4% more CPU than no zygote) and 13 to
+      # 16 repaid with nothing to spare (200 files: the same CPU).
+      FILES_PER_SLOT = 20
+
+      # How many files' loads a zygote is planned from: twice the slots, at
+      # least 16 (VCI_RAILS_ZYGOTE_SAMPLES: that many, a diagnostic switch),
+      # in a batch that leaves each slot FILES_PER_SLOT files after them (a
+      # smaller batch gets no zygote; with the switch, fewer than the work).
+      def min_samples(work)
+        asked = SAMPLES.to_i
+        return (asked < work ? asked : nil) if asked.positive?
+        n = [2 * SLOTS, 16].max
+        work - n >= FILES_PER_SLOT * SLOTS ? n : nil
+      end
+
+      # The first `need` pieces of `work` spread over it (each the next of
+      # `need` equal stretches), then the rest in order: the files sampled
+      # are not all of one directory.
+      def spread(work, need)
+        return work if need.nil? || need >= work.size
+        picks = (0...need).map { |j| (j * work.size) / need }.uniq
+        taken = picks.to_h { |j| [j, true] }
+        picks.map { |j| work[j] } + work.each_index.reject { |j| taken[j] }.map { |j| work[j] }
+      end
+
+      def dir
+        File.join(OUT.to_s, "batch")
+      end
+
+      # In a file's process run from its bare slot, at exit: the Ruby files
+      # it loaded itself (after the fork), in the order it loaded them.
+      #
+      # In a worker (rails_worker_files), only its first file notes: a later
+      # file of the worker does not load again what an earlier one loaded,
+      # so its loads would understate what a file loads on its own (and
+      # with it the share of files that load an application file).
+      def note!(from)
+        return unless on? && Batch.target && !Batch.zygote? && !Batch.slot.nil? && from
+        return if Batch.worker_later_file?
+        VciCollector.quiet do
+          mods = []
+          VciCollector.records.each_key.with_index do |(k, p), j|
+            next unless j >= from && k == :module && p.is_a?(String) && p.end_with?(".rb")
+            mods << p unless p.include?("\t") || p.include?("\n")
+          end
+          File.open(File.join(dir, "loads-#{Batch.group_pid}-#{Batch.slot}.txt"), "a") do |f|
+            f.write("#{mods.join("\t")}\n")
+          end
+        end
+      rescue StandardError
+        nil
+      end
+
+      # The samples so far ([[path, ...], ...]), or nil when there are not
+      # enough yet.
+      def samples(need)
+        VciCollector.quiet do
+          mine = "loads-#{Batch.group_pid}-"
+          files = Dir.children(dir).select { |n| n.start_with?(mine) && n.end_with?(".txt") }
+          texts = files.sort.map { |n| File.read(File.join(dir, n)) }
+          return nil if texts.sum { |t| t.count("\n") } < need
+          texts.flat_map { |t| t.split("\n").map { |l| l.split("\t") } }
+        end
+      rescue StandardError
+        nil
+      end
+
+      # The hints of VCI_RAILS_ZYGOTE_HINTS as one sample, or nil.
+      def hinted
+        return nil if HINTS.empty?
+        [VciCollector.quiet { File.read(HINTS).split("\n").map(&:strip).reject(&:empty?) }]
+      rescue StandardError
+        nil
+      end
+
+      # What to preload from `samples`: [[path, cpath or nil, :gem | :app]],
+      # in the order the files first loaded them (a file loaded by a file
+      # loaded before it comes after it).
+      def plan(samples)
+        n = samples.size
+        count = Hash.new(0)
+        samples.each { |s| s.uniq.each { |p| count[p] += 1 } }
+        loaders = autoloaders
+        test_dirs = %w[test spec].map { |d| File.join(VciCollector.root.to_s, d) }
+        out = []
+        count.each do |p, c|
+          next unless p.is_a?(String) && p.end_with?(".rb") && p.start_with?("/")
+          next if test_dirs.any? { |d| VciCollector.inside?(p, d) } || Batch.id_of(p)
+          kind = VciCollector.quiet { free?(p) } ? :gem : :app
+          share = kind == :gem ? GEM_SHARE : APP_SHARE
+          next if kind == :app && ZYGOTE != "common"
+          next unless c >= 2 || n == 1
+          next unless c >= share * n
+          cpath = VciCollector.quiet { cpath_of(p, loaders) }
+          next if kind == :app && (cpath.nil? || !VciCollector.inside?(p, VciCollector.repo))
+          out << [p, cpath, kind]
+        end
+        out
+      end
+
+      # A gem's file (of the bundle, under a gem root) or Ruby's own.
+      def free?(p)
+        return true if Gems.under_root?(p) && Gems.spec_for(p)
+        lib = RbConfig::CONFIG["rubylibdir"].to_s
+        !lib.empty? && VciCollector.inside?(p, lib)
+      rescue StandardError
+        false
+      end
+
+      def autoloaders
+        return [] unless defined?(::Rails) && ::Rails.respond_to?(:autoloaders)
+        ::Rails.autoloaders.to_a.select { |l| l.respond_to?(:cpath_expected_at) }
+      rescue StandardError
+        []
+      end
+
+      # The constant path Rails' loaders expect `p` to define, or nil (not
+      # theirs).
+      def cpath_of(p, loaders)
+        loaders.each do |l|
+          c = begin
+            l.cpath_expected_at(p)
+          rescue StandardError
+            nil
+          end
+          return c if c.is_a?(String) && !c.empty?
+        end
+        nil
+      end
+
+      # Load each planned file as the files loaded it: a constant Rails'
+      # loaders define by autoloading it, any other file by requiring it.
+      # Raises what a load raises.
+      def preload!(plan)
+        plan.each do |p, cpath, _|
+          if cpath
+            Object.const_get(cpath)
+          else
+            require p
+          end
+        end
+      end
+    end
+
+    @target = nil
+    @own_fork = false
+    @slot = nil
+    @slot_tmp = nil
+    @shard = nil
+    @zygote = false
+
+    class << self
+      def slots_root
+        TMP.nil? || TMP.empty? ? nil : File.join(TMP, "vci-slots")
+      end
+
+      # In a group's process after the boot: `w` slots run the files (returns
+      # the file in that file's process; exits in the group's). The group's
+      # process waits for every slot, then says why of each file no slot ran,
+      # and sends every file back when something changed in vci's temp dir
+      # outside the slots' own (a file the boot opened there, a cache another
+      # file's process could have read: who changed it, and who saw it, is
+      # unknown).
+      def run_slots(files, w)
+        root = slots_root
+        VciCollector.quiet do
+          Dir.mkdir(root) unless Real.directory?(root)
+          w.times { |i| Dir.mkdir(File.join(root, i.to_s)) unless Real.directory?(File.join(root, i.to_s)) }
+        end if root
+        queue = File.join(OUT.to_s, "batch", "queue-#{Process.pid}")
+        VciCollector.quiet { File.write(queue, w.to_s) }
+        # What the slots take, in order: a file, or each shard of a file
+        # vci asked to shard ([file, s, k]).
+        work = files.flat_map do |f|
+          k = RUNNER == "rspec" ? 0 : SHARDS[f].to_i
+          k > 1 ? (0...k).map { |sh| [f, sh, k] } : [[f, nil, nil]]
+        end
+        work = worker_work(work)
+        work = Zygote.spread(work, Zygote.min_samples(work.size)) if Zygote.on?
+        # Every slot's lines say when they were written, from here (ms).
+        @batch_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        @group_pid = Process.pid
+        status(boot_ms: ((@batch_started - VciCollector::LOADED_AT) * 1000).round)
+        spawned = VciCollector.quiet { ENV["VCI_BATCH_SPAWNED_MS"] }.to_s
+        if spawned.match?(/\A\d+\z/)
+          status(spawn_to_slots_ms: [(Time.now.to_f * 1000).round - spawned.to_i, 0].max)
+        end
+        if root
+          @tmp_mark = File.join(OUT.to_s, "batch", "tmp-shared-#{Process.pid}")
+          @shared_dirs = VciCollector.quiet { Output.both(TMP) }
+        end
+        experiment_preload!
+        begin
+          rails_hooks(:before_fork_hooks).each(&:call)
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          why = "Rails' before-fork hooks failed in the batch's boot (#{e.class}: " \
+                "#{e.message.to_s.lines.first.to_s.strip}): it runs on its own"
+          files.each { |f| status(id: f, why: why) }
+          flush
+          Process.exit!(0)
+        end
+        # What the boot recorded, classified once for every slot (each
+        # slot's own shared output then only classifies what its setup
+        # recorded).
+        if share!(write: false) == :boot_probe_failed
+          flush
+          Process.exit!(1)
+        end
+        disconnect
+        shared = shared_tmp_entries
+        pids = []
+        w.times do |i|
+          pid = fork_own
+          return run_slot(i, work, queue, shared) if pid.nil?
+          pids << pid
+        end
+        first = 0
+        died = []
+        pids.each_with_index do |pid, i|
+          _, st = Process.wait2(pid)
+          first = st.exitstatus || 1 if first.zero? && !st.success?
+          died << "slot #{i} ended (signal #{st.termsig})" if st.signaled?
+        end
+        waited_at = batch_at
+        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        said, stopped = said_lines
+        said_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round
+        stopped += died
+        # A change there that is gone by now (written and removed while
+        # other slots ran) was seen by a slot after a file, or noted when a
+        # process of a slot wrote there (slot_wrote).
+        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        changed = (shared_tmp_changes(shared) | tmp_marked).sort
+        status(after_slots: { waited_at: waited_at, said_ms: said_ms,
+                              tmp_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round })
+        shards_said = shard_lines
+        files.each do |f|
+          k = work.count { |w| w[0] == f && w[2] }
+          if !changed.empty?
+            status(id: f, why: "a process of the batch changed #{changed.first(3).join(", ")} in vci's temp " \
+                               "directory, outside its slot's, which any file of its group could have read: " \
+                               "it runs on its own")
+          elsif !said.include?(Json.str(f)[1..-2])
+            how = stopped.empty? ? "every slot stopped" : stopped.uniq.first(2).join("; ")
+            status(id: f, why: "no slot of the batch ran it (#{how}): it runs on its own")
+          elsif k > 1 && (shards_said[Json.str(f)[1..-2]] || []).uniq.size != k
+            how = stopped.empty? ? "" : " (#{stopped.uniq.first(2).join("; ")})"
+            status(id: f, why: "#{k - (shards_said[Json.str(f)[1..-2]] || []).uniq.size} of its #{k} shards " \
+                               "did not run#{how}: it runs on its own")
+          end
+        end
+        flush
+        Process.exit!(first)
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        raise if @target
+        $stderr.puts "vci_collector: batch slots: #{e.class}: #{e.message}"
+        Process.exit!(1)
+      end
+
+      # A slot's process: set up as a Rails parallel worker `i` is, then one
+      # process per file (returns the file in that file's process; exits in
+      # the slot's).
+      def run_slot(i, files, queue, shared)
+        @slot = i
+        if (root = slots_root)
+          @slot_tmp = File.join(root, i.to_s)
+          VciCollector.quiet { ENV["TMPDIR"] = @slot_tmp }
+          @own_dirs = VciCollector.quiet { Output.both(@slot_tmp) }
+          RSpecSupport.slot_moved!
+        end
+        begin
+          if defined?(::ActiveSupport::TestCase) && ::ActiveSupport::TestCase.respond_to?(:parallel_worker_id=)
+            ::ActiveSupport::TestCase.parallel_worker_id = i
+          end
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          @slot_setup = true
+          rails_hooks(:after_fork_hooks).each { |cb| cb.call(i) }
+          @slot_setup = false
+          status(slot: i, setup_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round,
+                 at: batch_at)
+          if EXPERIMENT.include?("warmup") && Process.respond_to?(:warmup)
+            t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            Process.warmup
+            status(slot: i, warmup_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t) * 1000).round)
+          end
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          status(slot: i, why: "slot #{i}'s setup (Rails' after-fork hooks: its database, parallelize_setup) " \
+                               "failed: #{e.class}: #{e.message.to_s.lines.first.to_s.strip}")
+          take(queue, files.size, back: i)
+          cleanup_slot(i)
+          flush
+          Process.exit!(0)
+        end
+        parallel_executor!
+        share!(write: true)
+        collect_garbage!(slot: i)
+        first = 0
+        nxt = [i, 0]
+        need = Zygote.on? ? Zygote.min_samples(files.size) : nil
+        while nxt && nxt[0] < files.size
+          if Zygote.on? && !@zygote && !@zygote_tried && (plan = zygote_plan(need))
+            @zygote_tried = true
+            z = zygote!(i, plan)
+            if z.is_a?(Process::Status)
+              # The zygote ran the slot's remaining files and its cleanup.
+              if z.signaled?
+                status(slot: i, why: "slot #{i}'s zygote ended (signal #{z.termsig})")
+              end
+              flush
+              Process.exit!(first.nonzero? || z.exitstatus || 1)
+            end
+          end
+          idx, off = nxt
+          f, sh, k = files[idx]
+          before = tmp_entries(@slot_tmp)
+          disconnect
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          if f.is_a?(Array)
+            # A worker: several files in one process (run_worker).
+            chunk = f[off..] || []
+            progress = File.join(OUT.to_s, "batch", "worker-#{i}-#{idx}-#{off}")
+            pid = fork_own
+            run_worker(chunk, progress, idx, off) if pid.nil?
+            watch = watch_worker(pid, chunk, progress, off)
+            _, st = Process.wait2(pid)
+            watch&.dig(:thread)&.kill
+            first = 1 if first.zero? && !st.success?
+            worker_ended(st, chunk, progress, idx, off, queue, files.size, watch&.dig(:fired))
+          else
+            pid = fork_own
+            if pid.nil?
+              if k
+                @shard = [sh, k]
+                shard_methods!
+              end
+              return f
+            end
+            watch = watch_file(pid, f)
+            c0 = Process.times
+            _, st = Process.wait2(pid)
+            c1 = Process.times
+            watch&.dig(:thread)&.kill
+            line = { id: f, exit: st.exitstatus, slot: i,
+                     ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round, at: batch_at,
+                     cpu: [((c1.cutime - c0.cutime) * 1000).round, ((c1.cstime - c0.cstime) * 1000).round] }
+            line[:timed_out] = FILE_TIMEOUT if watch&.dig(:fired)
+            line[:shard] = [sh, k] if k
+            status(line)
+            first = st.exitstatus || 1 if first.zero? && !st.success?
+          end
+          changed = @slot_tmp ? tmp_cleanup(before, @slot_tmp) : []
+          unless changed.empty?
+            status(slot: i, why: "the process of #{f} changed #{changed.first(3).join(", ")} in slot #{i}'s temp " \
+                                 "directory: the slot takes no more files")
+            break
+          end
+          seen = shared_tmp_changes(shared)
+          unless seen.empty? && tmp_marked.empty?
+            # The group's process sends every file back for this, even when
+            # the change is gone by the time the slots end.
+            seen.each { |p| mark_tmp(p) }
+            status(slot: i, why: "vci's temp directory changed outside the slots' own: slot #{i} takes no more files")
+            break
+          end
+          nxt = take(queue, files.size)
+        end
+        cleanup_slot(i)
+        flush
+        Process.exit!(first)
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        raise if @target
+        $stderr.puts "vci_collector: batch slot #{i}: #{e.class}: #{e.message}"
+        Process.exit!(1)
+      end
+
+      # A thread that names the file `pid` runs after two minutes and stops
+      # it after FILE_TIMEOUT seconds (TERM, then KILL ten seconds later);
+      # `fired` says it did. Nil without a limit.
+      def watch_file(pid, f)
+        return nil unless FILE_TIMEOUT.positive?
+
+        state = { fired: false }
+        slot = @slot
+        state[:thread] = Thread.new do
+          warn_at = [120, FILE_TIMEOUT].min
+          sleep warn_at
+          if warn_at < FILE_TIMEOUT
+            $stderr.puts "vci_collector: #{f} still running after #{warn_at}s (slot #{slot})"
+            sleep FILE_TIMEOUT - warn_at
+          end
+          state[:fired] = true
+          $stderr.puts "vci_collector: #{f} ran past #{FILE_TIMEOUT}s (VCI_RAILS_FILE_TIMEOUT) in slot #{slot}; stopping it"
+          begin
+            Process.kill("TERM", pid)
+            sleep 10
+            Process.kill("KILL", pid)
+          rescue Errno::ESRCH
+            nil
+          end
+        end
+        state
+      end
+
+      # watch_file for a worker running `chunk` (from place `off`): the limit
+      # is each file's, from when the file before it said its result in the
+      # worker's progress file (worker_progress), so that a worker of K files
+      # is stopped as soon as one of them runs past FILE_TIMEOUT, as that
+      # file's own process would be. Nil without a limit.
+      def watch_worker(pid, chunk, progress, off)
+        return nil unless FILE_TIMEOUT.positive?
+
+        state = { fired: false }
+        slot = @slot
+        state[:thread] = Thread.new do
+          seen = -1
+          since = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          warned = false
+          loop do
+            sleep 1
+            size = VciCollector.quiet { Real.exist?(progress) ? Real.stat(progress).size : 0 }
+            now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            if size != seen
+              seen = size
+              since = now
+              warned = false
+              next
+            end
+            done = VciCollector.quiet do
+              Real.exist?(progress) ? File.read(progress).scan(/^done (\d+)$/).map { |(d)| d.to_i }.max : nil
+            end
+            f = chunk[(done.nil? ? off : done + 1) - off] || chunk.last
+            if !warned && now - since >= [120, FILE_TIMEOUT].min && FILE_TIMEOUT > 120
+              warned = true
+              $stderr.puts "vci_collector: #{f} still running after 120s (slot #{slot}, in a worker)"
+            end
+            next if now - since < FILE_TIMEOUT
+
+            state[:fired] = true
+            $stderr.puts "vci_collector: #{f} ran past #{FILE_TIMEOUT}s (VCI_RAILS_FILE_TIMEOUT) in slot #{slot}; " \
+                         "stopping its worker"
+            begin
+              Process.kill("TERM", pid)
+              sleep 10
+              Process.kill("KILL", pid)
+            rescue Errno::ESRCH
+              nil
+            end
+            break
+          end
+        end
+        state
+      end
+
+      # --- workers (2.12.0) ---------------------------------------------------
+      #
+      # With WORKER_FILES = K > 1 (`rails_worker_files`, Minitest, slots), a
+      # slot runs up to K files in one process, a worker, one after the
+      # other, as a Rails parallel worker runs many: what one file loaded
+      # (the application's classes Zeitwerk autoloads, gems required lazily)
+      # is loaded once for the worker, not once per file.
+      #
+      # What makes it sound: a file's output is written by a process forked
+      # from the worker at the end of that file's tests (finish_worker_file!),
+      # so it holds everything the worker recorded from its fork to that
+      # point: the boot's and slot's records, each earlier file of the worker
+      # (its source: it was required) and everything those files loaded,
+      # read, listed, looked up or were tainted by, then the file's own. A
+      # later file's result can depend on what an earlier one left behind
+      # (loaded constants, patches, memoized reads, global state); all of
+      # that came from what the earlier files observed, which are the later
+      # file's inputs too. The price is precision: a file runs again when
+      # anything an earlier file of its worker read changes.
+      #
+      # Each file runs as a one-file run's Minitest.run does: Minitest.run
+      # with the batch's seed and that file alone (srand again, fresh
+      # reporters, Rails' plugin loads the file through its loader), its
+      # tests being the boot's test classes and the classes its own load
+      # defined (WorkerSuites), in Minitest's order for that list. The
+      # worker stops, and gives the rest of its files back to the slots'
+      # queue for a fresh worker, when that would not hold: a file whose
+      # source an earlier file of the worker already loaded (its classes
+      # ran with that file), a file that requires a file of the batch an
+      # earlier file loaded, or that adds test methods to a test class an
+      # earlier file defined. It also stops after a file that failed (whose
+      # process exited non-zero): the files after it run in a fresh worker,
+      # never in a process a failure went through, and vci runs the failed
+      # file again on its own. A worker that ends any other way (a crash, a
+      # signal) gives no result for the file it was running (it runs on its
+      # own) and gives the rest back.
+      #
+      # Which files share a worker: the group's unsharded files, sorted by
+      # test id, cut into runs of K (sharded files run as before). The files
+      # before a file in its worker, in order, are in its line of
+      # files.jsonl (`worker`: [its worker's first file, its place]); what
+      # the plan compares is their content and everything they observed, as
+      # inputs of the file.
+
+      # Whether this process runs, or ends, a file of a worker that is not
+      # the worker's first (Zygote.note!).
+      def worker_later_file?
+        !@worker.nil? && @worker[:place].to_i.positive?
+      end
+
+      # Whether this batch runs workers.
+      def worker_files?
+        WORKER_FILES > 1 && RUNNER == "minitest"
+      end
+
+      # The slots' work with workers: sharded files' shards as before, then
+      # the other files, sorted, cut into runs of WORKER_FILES ([files, nil,
+      # nil]; a run of one file is that file).
+      def worker_work(work)
+        return work unless worker_files?
+        singles = work.select { |w| w[1].nil? }.map(&:first)
+        return work if singles.size < 2
+        work.reject { |w| w[1].nil? } +
+          singles.sort.each_slice(WORKER_FILES).map { |c| c.size == 1 ? [c[0], nil, nil] : [c, nil, nil] }
+      end
+
+      # Extends Minitest's singleton in a worker: run_all_suites runs the
+      # suites a one-file run of the current file runs (worker_suites).
+      module WorkerSuites
+        def run_all_suites(reporter, options)
+          keep = VciCollector::Batch.worker_suites
+          return super if keep.nil?
+          all = ::Minitest::Runnable.runnables
+          saved = all.dup
+          all.replace(keep)
+          begin
+            super
+          ensure
+            added = all - keep
+            all.replace(saved + added)
+          end
+        end
+      end
+
+      # In a worker, from a slot: runs `chunk` (files from place `off` of the
+      # slots' work item `idx`), writes each file's line, notes progress in
+      # the file `progress` for the slot (worker_ended), and exits. Never
+      # returns: each file's output is written by a process forked at its
+      # end (finish_worker_file!), which leaves through the at_exit handlers.
+      def run_worker(chunk, progress, idx, off)
+        @worker = { boot: {}, own: {}, mismatch: nil, args: worker_args,
+                    boot_features: $LOADED_FEATURES.size, file_features: $LOADED_FEATURES.size }
+        ::Minitest::Runnable.runnables.each { |r| @worker[:boot][r] = true }
+        ::Minitest.singleton_class.prepend(WorkerSuites) unless ::Minitest.singleton_class.include?(WorkerSuites)
+        failed = false
+        chunk.each_with_index do |f, j|
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          c0 = Process.times
+          @worker[:file_features] = $LOADED_FEATURES.size
+          if j.positive? && (loaded_by_worker?(f) || requires_worker_file?(f))
+            worker_progress(progress, "back #{off + j}")
+            break
+          end
+          @worker[:pre] = ::Minitest::Runnable.runnables.to_h { |r| [r, true] }
+          @worker[:mismatch] = nil
+          @worker[:place] = j
+          become(f)
+          arg = f.start_with?("-") ? "./#{f}" : f
+          res = catch(:vci_worker) { [:ran, ::Minitest.run(@worker[:args] + [arg])] }
+          if res == :mismatch
+            worker_progress(progress, "back #{off + j}")
+            break
+          end
+          code = res[1]
+          pid = fork_own
+          finish_worker_file!(code) if pid.nil?
+          _, st = Process.wait2(pid)
+          # The file's CPU: the worker's own while it ran the file, and its
+          # output process's (cpu, as a file's own process has it).
+          c1 = Process.times
+          cpu = [((c1.utime - c0.utime + c1.cutime - c0.cutime) * 1000).round,
+                 ((c1.stime - c0.stime + c1.cstime - c0.cstime) * 1000).round]
+          status(id: f, exit: st.exitstatus, slot: @slot,
+                 ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round, at: batch_at,
+                 worker: [chunk.first, off + j], cpu: cpu)
+          worker_progress(progress, "done #{off + j}")
+          unless st.success?
+            failed = true
+            worker_progress(progress, "back #{off + j + 1}") if j + 1 < chunk.size
+            break
+          end
+          ::Minitest::Runnable.runnables.each do |r|
+            @worker[:own][r] = own_tests(r) unless @worker[:boot].key?(r) || @worker[:pre].key?(r)
+          end
+        end
+        flush
+        Process.exit!(failed ? 1 : 0)
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        raise if @finisher
+        $stderr.puts "vci_collector: batch worker: #{e.class}: #{e.message}"
+        flush
+        Process.exit!(1)
+      end
+
+      # The arguments of a worker's Minitest.run besides the file: the seed
+      # the batch was started with (`--seed 0`).
+      def worker_args
+        a = ARGV_AT_START
+        i = a.index("--seed")
+        return ["--seed", a[i + 1].to_s] if i && a[i + 1]
+        s = a.find { |x| x.start_with?("--seed=") }
+        s ? [s] : []
+      end
+
+      # A test class's own test methods (what a file that reopens it adds).
+      def own_tests(r)
+        r.public_instance_methods(false).grep(/\Atest/).sort
+      rescue StandardError
+        []
+      end
+
+      # Whether test file `id`, or a feature of the same path, was loaded by
+      # an earlier file of this worker (not by the boot or the slot).
+      def loaded_by_worker?(id)
+        abs = VciCollector.quiet { Real.expand_path(id, VciCollector.root) }
+        real = VciCollector.real_of(abs)
+        lf = $LOADED_FEATURES
+        (@worker[:boot_features]...[@worker[:file_features], lf.size].min).any? do |i|
+          lf[i] == abs || lf[i] == real
+        end
+      rescue StandardError
+        true
+      end
+
+      # Whether test file `id`'s source names, in a `require` or
+      # `require_relative` of a string, a file of the batch (by its base
+      # name) that an earlier file of this worker loaded. A require_relative
+      # is not seen by the require hook (worker_required); this reads the
+      # source instead, and takes any file of the batch of that name.
+      def requires_worker_file?(id)
+        abs = VciCollector.quiet { Real.expand_path(id, VciCollector.root) }
+        src = VciCollector.quiet { Real.binread(abs) }.dup.force_encoding(Encoding::UTF_8).scrub
+        src.scan(/\brequire(?:_relative)?[\s(]*["']([^"'#]+)["']/).any? do |(name)|
+          base = VciCollector.quiet { Real.basename(name, ".rb") }
+          next false unless names.key?(base)
+          BATCH_IDS.any? do |other|
+            other != id && VciCollector.quiet { Real.basename(other, ".rb") } == base && loaded_by_worker?(other)
+          end
+        end
+      rescue StandardError
+        true
+      end
+
+      # In a worker: the current file requires `id`, a file of the batch,
+      # itself (not through the runner's loader). Loaded by an earlier file
+      # of the worker, its tests ran there, where a one-file run of the
+      # current file runs them: the worker stops (worker_suites).
+      def worker_required(id)
+        return if @worker.nil? || @finisher || id == @target
+        @worker[:mismatch] ||= id if loaded_by_worker?(id)
+      end
+
+      # In a worker's Minitest.run: the test classes to run, as a one-file
+      # run of the current file has them (the boot's, then those its load
+      # defined, in the order they were defined), or nil (not a worker).
+      # Throws :vci_worker, :mismatch when the worker cannot run the file as
+      # a one-file run does (run_worker).
+      def worker_suites
+        w = @worker
+        return nil if w.nil? || @finisher
+        throw :vci_worker, :mismatch if w[:mismatch]
+        w[:own].each { |r, tests| throw :vci_worker, :mismatch if own_tests(r) != tests }
+        pre = w[:pre]
+        boot = w[:boot]
+        ::Minitest::Runnable.runnables.select { |r| boot.key?(r) || !pre.key?(r) }
+      end
+
+      # Append `line` to a worker's progress file (worker_ended reads it).
+      def worker_progress(path, line)
+        VciCollector.quiet { File.open(path, "a") { |f| f.write("#{line}\n") } }
+      rescue StandardError
+        nil
+      end
+
+      # In the process forked from a worker at the end of a file's tests:
+      # end as that file's one-file run ends (Minitest's after_run hooks,
+      # then exit with Minitest's result, through the at_exit handlers,
+      # the collector's last: it writes the file's output). The worker's
+      # database connections are left to it (discarded here, not closed).
+      def finish_worker_file!(code)
+        @finisher = true
+        VciCollector.instance_variable_set(:@pid, Process.pid)
+        if defined?(::ActiveRecord::Base) && ::ActiveRecord::Base.respond_to?(:connection_handler)
+          h = ::ActiveRecord::Base.connection_handler
+          if h.respond_to?(:connection_pool_list)
+            VciCollector.quiet { h.connection_pool_list.each { |pool| pool.discard! if pool.respond_to?(:discard!) } }
+          end
+        end
+        # Minitest's own at_exit (from the batch's first process) would run
+        # them again and exit with its own (unset) result.
+        ::Minitest.allow_fork = false if ::Minitest.respond_to?(:allow_fork=)
+        hooks = ::Minitest.class_variable_defined?(:@@after_run) ? ::Minitest.class_variable_get(:@@after_run) : []
+        hooks.reverse_each(&:call)
+        exit(code || false)
+      end
+
+      # In a slot after its worker ended (`st`): what it said in its
+      # progress file decides what the slots' queue gets back. A worker
+      # that stopped gave back where to go on from; one that ended
+      # otherwise (a crash, a signal, past its time) leaves the file it was
+      # running without a result (timed out: as a one-file process; else it
+      # runs on its own) and the rest goes back.
+      def worker_ended(st, chunk, progress, idx, off, queue, n, fired)
+        lines = VciCollector.quiet { Real.exist?(progress) ? File.read(progress).split("\n") : [] }
+        done = lines.filter_map { |l| l[/\Adone (\d+)\z/, 1]&.to_i }.max
+        back = lines.filter_map { |l| l[/\Aback (\d+)\z/, 1]&.to_i }.max
+        full = off + chunk.size
+        if back
+          take(queue, n, back: [idx, back]) if back < full
+          return
+        end
+        nxt = done.nil? ? off : done + 1
+        return if nxt >= full
+        f = chunk[nxt - off]
+        how = st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"
+        if fired
+          status(id: f, exit: nil, slot: @slot, timed_out: FILE_TIMEOUT, at: batch_at)
+        else
+          status(id: f, why: "the worker process of slot #{@slot} that ran it ended (#{how}) before it said its " \
+                             "result: it runs on its own")
+        end
+        take(queue, n, back: [idx, nxt + 1]) if nxt + 1 < full
+      rescue StandardError => e
+        $stderr.puts "vci_collector: batch slot #{@slot}: a worker's end: #{e.class}: #{e.message}"
+      end
+
+      # Milliseconds since the slots were started (`run_slots`).
+      def batch_at
+        ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - (@batch_started || 0)) * 1000).round
+      end
+
+      # Rails' cleanup hooks (parallelize_teardown), as a worker runs them
+      # before it exits.
+      def cleanup_slot(i)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        rails_hooks(:run_cleanup_hooks).each { |cb| cb.call(i) }
+        status(slot: i, cleanup_ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round,
+               cleanup_end_at: batch_at)
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        $stderr.puts "vci_collector: slot #{i}'s cleanup hooks (parallelize_teardown): #{e.class}: #{e.message}"
+      end
+
+      # The slots' shared queue (a file: the index of the next file, then
+      # those given back): the next file's index, or nil. With `back`:
+      # gives that index back instead (a slot that cannot run its first
+      # file), for the next slot that asks.
+      #
+      # An entry is [index, offset]: a worker's files from `offset` on
+      # (2.12.0: the rest of a worker that stopped, run_worker), else
+      # offset 0. Given back as "index.offset".
+      def take(queue, n, back: nil)
+        VciCollector.quiet do
+          File.open(queue, File::RDWR) do |q|
+            q.flock(File::LOCK_EX)
+            nxt, *given = q.read.split(",")
+            nxt = nxt.nil? ? n : nxt.to_i
+            i = nil
+            if back
+              given << (back.is_a?(Array) ? "#{back[0]}.#{back[1]}" : back.to_s)
+            elsif !given.empty?
+              i = given.shift
+            elsif nxt < n
+              i = nxt.to_s
+              nxt += 1
+            end
+            q.rewind
+            q.truncate(0)
+            q.write([nxt, *given].join(","))
+            q.flush
+            i && i.split(".", 2).then { |a, b| [a.to_i, b.to_i] }
+          end
+        end
+      rescue StandardError
+        nil
+      end
+
+      # Minitest's executor in a slot says the run is parallel (Oaken's
+      # TestSetup asks `should_parallelize?` in the first `before_setup` of a
+      # process and reseeds the database unless it is: the slot seeded it
+      # once, as a Rails worker does). The executor is left as it is
+      # otherwise: Rails' own (`is_a?` as before; under vci's
+      # PARALLEL_WORKERS=1 it forks no worker, and its own `start` still gets
+      # its own answer) or Minitest's.
+      def parallel_executor!
+        return unless defined?(::Minitest) && ::Minitest.respond_to?(:parallel_executor)
+        ex = ::Minitest.parallel_executor or return
+        ex.extend(SlotExecutor)
+      rescue StandardError
+        nil
+      end
+
+      # In a slot's process, or a file's process forked from it: the process
+      # wrote `abs` (VciCollector.wrote, .opened). In vci's temp dir outside
+      # its slot's own (a path computed before the slots forked, as
+      # `BOOT_TMP = Dir.tmpdir` in a helper), a process of another slot
+      # running at the same time could have read it, which nothing records
+      # (reads in vci's temp dir are not inputs): noted for the group's
+      # process, which sends every file of the group back, even when the
+      # write is undone before any snapshot of the temp dir sees it. Writes
+      # vci cannot see (a C extension's) are caught only by the snapshots.
+      def slot_wrote(abs)
+        return if @slot.nil? || @tmp_mark.nil? || @shared_dirs.nil?
+        return unless @shared_dirs.any? { |d| VciCollector.inside?(abs, d) }
+        return if (@own_dirs || []).any? { |d| VciCollector.inside?(abs, d) }
+        mark_tmp(abs)
+      end
+
+      # Note `path` (a change in vci's temp dir outside the slots' own) for
+      # the group's process.
+      def mark_tmp(path)
+        return if @tmp_mark.nil? || (@marked ||= {}).key?(path)
+        @marked[path] = true
+        VciCollector.quiet { File.open(@tmp_mark, "a") { |f| f.write("#{path}\n") } }
+      rescue StandardError
+        nil
+      end
+
+      # What the slots' processes noted (mark_tmp) so far.
+      def tmp_marked
+        return [] if @tmp_mark.nil?
+        VciCollector.quiet { Real.exist?(@tmp_mark) ? File.read(@tmp_mark).split("\n").reject(&:empty?).uniq : [] }
+      rescue StandardError
+        []
+      end
+
+      # Every entry of vci's temp dir outside the slots' temp dirs.
+      def shared_tmp_entries
+        root = slots_root
+        tmp_entries.reject { |p, _| root && (p == root || p.start_with?("#{root}/")) }
+      end
+
+      # The entries of vci's temp dir outside the slots' that are not what
+      # they were in `before` (a directory's mtime aside).
+      def shared_tmp_changes(before)
+        after = shared_tmp_entries
+        (before.keys | after.keys).select do |p|
+          b = before[p]
+          a = after[p]
+          b.nil? || a.nil? || (b[0] != "directory" && a != b)
+        end.sort
+      end
+
+      # What files.jsonl says so far: the ids it has a line of (as Json.str
+      # spells them, without the quotes) and the slots' {slot, why} lines.
+      # A shard's test methods (Batch.shard: [s, k]): of each Minitest class,
+      # the methods whose place in the sorted list, offset by a hash of the
+      # class's name, is s modulo k (the k shards of a file run each method
+      # once between them). In Minitest's own order.
+      module ShardMethods
+        def runnable_methods
+          all = super
+          sh = Batch.shard
+          return all unless sh && all.is_a?(Array)
+          s, k = sh
+          off = name.to_s.each_byte.reduce(0) { |a, b| ((a * 31) + b) % 1_000_003 } % k
+          keep = all.sort.each_with_index.filter_map { |m, i| m if (i + off) % k == s }
+          all & keep
+        end
+      end
+
+      # In a shard's process: Minitest runs only its share of the file's
+      # test methods. Without Minitest::Test (nothing to filter) every shard
+      # runs every method: redundant, never short.
+      def shard_methods!
+        return unless defined?(::Minitest::Test) && ::Minitest::Test.respond_to?(:runnable_methods)
+        ::Minitest::Test.singleton_class.prepend(ShardMethods)
+      end
+
+      # The shards each sharded file's processes said they ran, by id (as in
+      # the lines: JSON-escaped): {id => [s, ...]}.
+      def shard_lines
+        out = Hash.new { |h, k| h[k] = [] }
+        VciCollector.quiet do
+          File.readlines(File.join(OUT.to_s, "batch", "files.jsonl")).each do |l|
+            next unless (id = l[/"id":"((?:[^"\\]|\\.)*)"/, 1]) && (sh = l[/"shard":\[(\d+),\d+\]/, 1])
+            out[id] << sh.to_i
+          end
+        end
+        out
+      rescue StandardError
+        {}
+      end
+
+      def said_lines
+        ids = []
+        stops = []
+        VciCollector.quiet do
+          File.readlines(File.join(OUT.to_s, "batch", "files.jsonl")).each do |l|
+            if (id = l[/"id":"((?:[^"\\]|\\.)*)"/, 1])
+              ids << id
+            elsif l.include?("\"slot\":") && (why = l[/"why":"((?:[^"\\]|\\.)*)"/, 1])
+              stops << why
+            end
+          end
+        end
+        [ids, stops]
+      rescue StandardError
+        [ids || [], stops || []]
+      end
+
+      def zygote_plan(need)
+        s = Zygote.hinted || (need && Zygote.samples(need))
+        return nil if s.nil? || s.empty?
+        p = Zygote.plan(s)
+        @zygote_samples = s.size
+        p.empty? ? nil : p
+      rescue StandardError
+        nil
+      end
+
+      # In slot `i`: fork its zygote, which preloads `plan` (Zygote). In the
+      # zygote: :zygote, once the preload is done and recorded (it then runs
+      # the slot's remaining files). In the slot: the zygote's
+      # Process::Status once it ended (it ran them), or nil when the preload
+      # failed before it took any file (the slot runs them, as before).
+      #
+      # The zygote says its preload is done (`r`), then waits for the slot's
+      # go (`go_r`) before it takes a file: a slot that gave up on it (past
+      # Zygote::WAIT) kills it before it can have forked any file's process,
+      # and runs the files itself.
+      def zygote!(i, plan)
+        begin
+          r, w = VciCollector.quiet { IO.pipe }
+          go_r, go_w = VciCollector.quiet { IO.pipe }
+          disconnect
+          pid = fork_own
+        rescue StandardError => e
+          $stderr.puts "vci_collector: batch slot #{i}'s zygote: #{e.class}: #{e.message}"
+          return nil
+        end
+        if pid.nil?
+          begin
+            r.close
+            go_w.close
+            @zygote = true
+            started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            before = VciCollector.records.size
+            begin
+              @preloading = true
+              Zygote.preload!(plan)
+            ensure
+              @preloading = false
+            end
+            added = VciCollector.records.keys.drop(before)
+            repo = VciCollector.repo
+            in_repo = added.select do |(_, abs)|
+              abs.is_a?(String) && VciCollector.inside?(abs, repo) && !VciCollector.quiet { Zygote.free?(abs) }
+            end
+            in_repo = in_repo.size
+            load_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
+            disconnect
+            share!(write: true)
+            collect_garbage!
+            status(slot: i, zygote: { samples: @zygote_samples, gems: plan.count { |x| x[2] == :gem },
+                                      app: plan.count { |x| x[2] == :app }, records: added.size,
+                                      repo: in_repo, load_ms: load_ms,
+                                      ms: ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round })
+            w.write("1")
+            w.close
+            go = go_r.read(1)
+            go_r.close
+            Process.exit!(0) unless go == "1"
+            return :zygote
+          rescue Exception => e # rubocop:disable Lint/RescueException
+            status(slot: i, zygote: { failed: "#{e.class}: #{e.message.to_s.lines.first.to_s.strip}"[0, 300] })
+            flush
+            Process.exit!(0)
+          end
+        end
+        w.close
+        go_r.close
+        ok = VciCollector.quiet { IO.select([r], nil, nil, Zygote::WAIT) && r.read(1) == "1" }
+        r.close
+        if ok
+          begin
+            go_w.write("1")
+          rescue StandardError
+            ok = false
+          end
+        end
+        go_w.close
+        unless ok
+          begin
+            Process.kill("KILL", pid)
+          rescue Errno::ESRCH
+            nil
+          end
+          Process.wait2(pid)
+          status(slot: i, zygote: { failed: "it did not finish its preload in #{Zygote::WAIT} s" }) if ok.nil?
+          return nil
+        end
+        # From here the zygote runs the slot's files: the slot only waits.
+        loop do
+          _, st = Process.wait2(pid)
+          return st
+        rescue Errno::EINTR
+          next
+        end
+      end
+
+      # Close the boot's database connections before a file's process forks,
+      # as Rails' `parallelize` does before it forks its workers: a forked
+      # process that used them, and closed them at exit, would leave the
+      # next one a dead socket ("Lost connection to MySQL server during
+      # query" on vex-api). Each file's process connects anew, as its
+      # one-file run connected at boot.
+    end
+  end
+end
+# === VCI_LAZY: native ===
+module VciCollector
   module Native
     @libs = {}     # "native:<file name>" => real path, or nil when unresolved
     # FFI::Function objects attach_function returned => [policy, owner,
@@ -6057,6 +6637,9 @@ module VciCollector
   end
 
   # OpenSSL entry points that read files in C (see install_openssl).
+end
+# === VCI_LAZY: openssl_hooks ===
+module VciCollector
   module OpenSSLHooks
     # Certificate stores whose contents OpenSSL reads where vci cannot see
     # it => why (weak keys: identity, and a frozen store can be marked).
@@ -6194,89 +6777,9 @@ module VciCollector
     end
   end
 
-  module SocketInit
-    def initialize(*args, **kw, &blk)
-      VciCollector.taint("network:#{self.class.name}.new") unless VciCollector.busy?
-      super
-    end
-  end
-
-  module SocketClassHooks
-    # ip_address_list and getifaddrs: the machine's network interfaces.
-    %i[tcp udp_server_sockets tcp_server_sockets unix unix_server_socket getaddrinfo gethostbyname
-       gethostbyaddr getservbyname getnameinfo ip_address_list getifaddrs].each do |m|
-      define_method(m) do |*args, **kw, &blk|
-        VciCollector.taint("network:Socket.#{m}") unless VciCollector.busy?
-        super(*args, **kw, &blk)
-      end
-    end
-  end
-
-  module AddrinfoHooks
-    %i[getaddrinfo tcp udp foreach].each do |m|
-      define_method(m) do |*args, **kw, &blk|
-        VciCollector.taint("network:Addrinfo.#{m}") unless VciCollector.busy?
-        super(*args, **kw, &blk)
-      end
-    end
-  end
-
-  # The development/test local secret is generated fresh in memory, as on a
-  # fresh checkout, instead of being kept in tmp/local_secret.txt (whose
-  # random content would otherwise be an input). The database configuration
-  # Rails reads from config/database.yml is remembered, never changed (DB).
-  module RailsConfigHooks
-    def database_configuration
-      VciCollector::DB.configured(super)
-    end
-
-    private
-
-    def generate_local_secret
-      VciCollector::DB.local_secret
-    end
-  end
-
-  # Captures the booted application's probe snapshot right after
-  # Rails::Application#initialize! finishes (collect mode, when
-  # VCI_BOOT_PROBE_FILE is set), matching the timing of a standalone
-  # `require "config/environment"` probe without requiring any extra library
-  # inside the live test process.
-  module RailsAppBootHook
-    def initialize!(*args, **kw, &blk)
-      res = super
-      if VciCollector.collect? && VciCollector::BOOT_PROBE_FILE && defined?(::Rails) &&
-         ::Rails.respond_to?(:application) && self == ::Rails.application
-        VciCollector::Probe.capture_boot!
-      end
-      res
-    end
-  end
-
-  # The test database is the test engine's business. vci does not redirect,
-  # prepare, purge or load it: Rails' maintain_test_schema! (which may shell
-  # out to `bin/rails db:test:prepare`, VciCollector.engine_child?),
-  # transactional tests and fixtures give each test its starting state, as
-  # in a plain `bin/rails test` or `rspec`. Its contents are never an input:
-  #
-  # - the SQLite files config/database.yml configures for the test
-  #   environment (every database of a multi-database app, Rails 8's
-  #   storage/*.sqlite3 included) and their -wal, -shm and -journal siblings:
-  #   opening them is accepted, and no read, stat, probe, listing entry or
-  #   write of them is recorded (Output.write_records), as long as what is
-  #   there is a SQLite database (DB.exempt): another file an entry names
-  #   (one Rails never opens) is recorded like any file;
-  # - a database server: Active Record's own connections to the test
-  #   environment's databases are accepted (VciCollector.db_client_opened).
-  #
-  # What the test sees is recorded where Ruby reads it, and the schema files
-  # every test database is loaded from (DB.schema_files) are inputs whether
-  # or not this process reads them: db/schema.rb or structure.sql,
-  # db/cache_schema.rb and the like, config/database.yml, the fixture files,
-  # the code. Still refused: a SQLite file that is not one of those (SQLite
-  # reads and writes it in C, where vci cannot see it), ATTACH, SQLite
-  # extensions, a database client a test opens itself, and an Active Record
-  # connection to any other server or database.
+end
+# === VCI_LAZY: db ===
+module VciCollector
   module DB
     SQLITE_ATTACH = 24
     SIBLINGS = ["", "-wal", "-shm", "-journal"].freeze
@@ -6588,6 +7091,9 @@ module VciCollector
   end
 
   # Minitest: count every result.
+end
+# === VCI_LAZY: minitest ===
+module VciCollector
   module MinitestPlugin
     def self.minitest_plugin_init(_options)
       ::Minitest.reporter << Reporter.new if ::Minitest.reporter
@@ -6660,6 +7166,9 @@ module VciCollector
   #   history and JSON report: the branch and commit they record are nil.
   # In collect mode the reporter is hooked to count examples, and what makes
   # a run unattestable is refused (see `taints`).
+end
+# === VCI_LAZY: rspec ===
+module VciCollector
   module RSpecSupport
     STATUS_FILE = "vci-rspec-example-statuses.txt"
     COUNTS = %i[passed failed pending errors started finished].freeze
@@ -6904,35 +7413,12 @@ module VciCollector
       end
     end
 
-    STARTED = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
     # SimpleCov's configuration files outside the repository: ~/.simplecov
     # (simplecov/load_global_config.rb) and .simplecov in the directories
     # above the project that its upward search (simplecov/defaults.rb) tries
     # after the repository. Like ~/.rspec, never read in a vci RSpec process
     # (every mode): they look absent, on both sides.
-    SIMPLECOV_CONFIG_FRAME = %r{/simplecov-[^/]+/lib/simplecov/(defaults|load_global_config)\.rb\z}
-
-    module SimpleCovConfigGuard
-      def exist?(path, *rest)
-        return false if VciCollector::RSpecSupport.outside_simplecov_config?(path)
-        super
-      end
-    end
-
-    class << self
-      def outside_simplecov_config?(path)
-        return false if VciCollector.busy?
-        p = VciCollector.pathify(path)
-        return false unless p && Real.basename(p) == ".simplecov"
-        abs = VciCollector.expand(p)
-        return false if abs.nil? || VciCollector.inside?(VciCollector.resolve(abs), VciCollector.repo)
-        SIMPLECOV_CONFIG_FRAME.match?(VciCollector.quiet { VciCollector.frame })
-      rescue StandardError
-        false
-      end
-    end
-
     module OptionsHook
       def initialize(*args, **kw, &blk)
         super
@@ -7017,44 +7503,450 @@ module VciCollector
     end
   end
 end
+# === VCI_LAZY: fast_bundle ===
+module VciCollector
+  module FastBundle
+    MAGIC = "VCI-FAST-BUNDLE-V1\n"
+    MAGIC_BIN = MAGIC.b.freeze
+    FORMAT = 1
 
-# The first at_exit handler registered runs last: after Minitest's.
-at_exit do
-  exc = $!
-  status = VciCollector.exit_status(exc)
-  fast_exit = false
-  begin
-    next unless Process.pid == VciCollector.pid
-    case VciCollector::MODE
-    when "collect"
-      # A batch whose runner never asked for one of its files through the
-      # runner's own loader (Batch.gate): nothing here is attributable.
-      next VciCollector::Batch.undriven! if VciCollector::Batch.on? && !VciCollector::Batch.target
-      VciCollector::Output.write!(status)
-      VciCollector::Batch::Zygote.note!(VciCollector::Batch.forked_at)
-      fast_exit = exc.nil? || exc.is_a?(SystemExit)
-    when "probe" then VciCollector::Probe.print!
+    ConfiguredPath = Struct.new(:use_system_gems, :base_path, :path) do
+      def use_system_gems?
+        !!use_system_gems
+      end
     end
-  rescue Exception => e # rubocop:disable Lint/RescueException
-    fast_exit = false
-    $stderr.puts "vci_collector: #{e.class}: #{e.message}"
-    $stderr.puts e.backtrace.first(8)
-  end
-  if fast_exit
-    # Every other at_exit handler (test framework, SimpleCov, user hooks) has
-    # already run and output is on disk; skip Ruby VM teardown of the large
-    # CoW heap (~25 ms per process).
-    begin
-      VciCollector::Batch.disconnect if VciCollector::Batch.on?
-      $stdout.flush
-      $stderr.flush
+
+    class FastSpecList
+      include Enumerable
+
+      def initialize(specs_hash)
+        @specs = specs_hash
+      end
+
+      def each(&blk)
+        @specs.each_value(&blk)
+      end
+
+      def [](name)
+        s = @specs[name.to_s]
+        s ? [s] : []
+      end
+
+      def to_a
+        @specs.values
+      end
+    end
+
+    class FastLoad
+      def initialize(specs_hash)
+        @specs = FastSpecList.new(specs_hash)
+      end
+
+      attr_reader :specs
+    end
+
+    class FastSpec < ::Gem::BasicSpecification
+      attr_reader :name, :full_name, :full_gem_path, :base_dir, :gems_dir,
+                  :extension_dir, :loaded_from, :require_paths, :full_require_paths
+
+      def initialize(name, ver_str, plat_str, full_name, full_gem_path, base_dir, gems_dir,
+                     extension_dir, default_gem, loaded_from, require_paths, full_require_paths)
+        @name = name
+        @version_str = ver_str
+        @platform_str = plat_str
+        @full_name = full_name
+        @full_gem_path = full_gem_path
+        @base_dir = base_dir
+        @gems_dir = gems_dir
+        @extension_dir = extension_dir
+        @default_gem = default_gem
+        @loaded_from = loaded_from
+        @require_paths = require_paths
+        @full_require_paths = full_require_paths
+        @activated = true
+        @spec = nil
+      end
+
+      def version
+        @version ||= ::Gem::Version.new(@version_str)
+      end
+
+      def platform
+        @platform ||= ::Gem::Platform.new(@platform_str)
+      end
+
+      def default_gem?
+        @default_gem
+      end
+
+      def activated?
+        @activated
+      end
+
+      def activated=(val)
+        @activated = !!val
+      end
+
+      def stubbed?
+        true
+      end
+
+      def cache_file
+        "#{@base_dir}/cache/#{@full_name}.gem"
+      end
+
+      def spec_file
+        @loaded_from
+      end
+
+      def source
+        nil
+      end
+
+      def extensions
+        @extension_dir && !@extension_dir.empty? ? [@extension_dir] : []
+      end
+
+      def to_spec
+        @spec ||= VciCollector.quiet do
+          ::Gem::Specification.load(@loaded_from) if @loaded_from && !@loaded_from.empty?
+        end
+      end
+
+      def method_missing(meth, *args, **kw, &blk)
+        sp = to_spec
+        return super unless sp
+        sp.public_send(meth, *args, **kw, &blk)
+      end
+
+      def respond_to_missing?(meth, include_private = false)
+        sp = to_spec
+        sp ? sp.respond_to?(meth, include_private) : super
+      end
+    end
+
+    module_function
+
+    def active?
+      @active == true
+    end
+
+    def pending_write?
+      !@pending_write.nil?
+    end
+
+    def clear_pending_write!
+      @pending_write = nil
+    end
+
+    # Write a deferred FastBundle snapshot with a full SHA-256 envelope once
+    # tests have finished and `digest/sha2` is already loaded by `Output.write!`.
+    def flush_pending_write!
+      pw = @pending_write
+      return unless pw
+      @pending_write = nil
+      path, snap = pw
+      VciCollector.quiet do
+        require "digest/sha2" unless defined?(::Digest::SHA256)
+        body = Marshal.dump(snap)
+        sha = if defined?(::OpenSSL::Digest)
+                ::OpenSSL::Digest.hexdigest("SHA256", body)
+              else
+                ::Digest::SHA256.hexdigest(body)
+              end
+        payload = "#{MAGIC}#{sha}\n".b << body
+        dir = Real.dirname(path)
+        mkdir_p_quiet(dir)
+        nonce = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+        tmp = "#{path}.tmp.#{Process.pid}.#{nonce}"
+        File.binwrite(tmp, payload)
+        File.rename(tmp, path)
+      end
     rescue StandardError
       nil
     end
-    Process.exit!(status)
-  end
-end
 
+    def snapshot_before
+      VciCollector.quiet do
+        {
+          records: VciCollector.records.dup,
+          reals: VciCollector.reals.keys.each_with_object({}) { |k, h| h[k] = true },
+          env_keys: VciCollector.env_keys.transform_values { |v| v.keys.each_with_object({}) { |w, h| h[w] = true } },
+          collapsed: VciCollector.collapsed_probes.keys.each_with_object({}) { |k, h| h[k] = true },
+          load_path: $LOAD_PATH.dup,
+          loaded_features: $LOADED_FEATURES.dup,
+          env: ENV.to_h
+        }
+      end
+    rescue StandardError
+      nil
+    end
+
+    def capture_and_write!(path, pre)
+      return unless pre && path && !path.empty?
+      VciCollector.quiet do
+        return unless defined?(::Bundler) && ::Bundler.respond_to?(:definition) && ::Bundler.respond_to?(:default_gemfile)
+        specs_out = []
+        ::Gem.loaded_specs.each do |name, s|
+          if s.respond_to?(:source) && (src = s.source)
+            cn = src.class.name.to_s
+            return if cn.include?("Path") || cn.include?("Git")
+          end
+          default_gem = !!(s.respond_to?(:default_gem?) && s.default_gem?)
+          lf = s.loaded_from.to_s
+          fgp = s.full_gem_path.to_s
+          return if fgp.empty? || (!default_gem && lf.empty?)
+          bd = s.respond_to?(:base_dir) ? s.base_dir.to_s : ""
+          gd = s.respond_to?(:gems_dir) ? s.gems_dir.to_s : (bd.empty? ? "" : "#{bd}/gems")
+          ed = Gems.extension_dir_of(s)&.to_s
+          rp = Array(s.require_paths).map(&:to_s)
+          frp = Array(s.full_require_paths).map(&:to_s)
+          specs_out << [
+            name.to_s, s.version.to_s, s.platform.to_s, s.full_name.to_s,
+            fgp, bd, gd, ed, default_gem, lf, rp, frp
+          ]
+        end
+
+        deps_out = []
+        ::Bundler.definition.dependencies.each do |d|
+          next if d.respond_to?(:should_include?) && !d.should_include?
+          ar = d.autorequire.nil? ? nil : Array(d.autorequire).map(&:to_s)
+          deps_out << [d.name.to_s, d.groups.map(&:to_sym), ar]
+        end
+
+        env_before = pre[:env]
+        env_now = ENV.to_h
+        env_set = {}
+        env_now.each { |k, v| env_set[k] = v if env_before[k] != v }
+        env_del = env_before.keys.reject { |k| env_now.key?(k) }
+
+        rec_before = pre[:records]
+        records_delta = []
+        VciCollector.records.each do |k, v|
+          records_delta << [k, v] if rec_before[k] != v
+        end
+
+        lf_before = pre[:loaded_features].each_with_object({}) { |f, h| h[f] = true }
+        $LOADED_FEATURES.each do |f|
+          next if lf_before[f]
+          if f.is_a?(String) && f.start_with?("/") && f.end_with?(".so", ".bundle")
+            records_delta << [[:module, f], true]
+          end
+        end
+
+        reals_before = pre[:reals]
+        reals_delta = {}
+        VciCollector.reals.each { |k, v| reals_delta[k] = v unless reals_before[k] }
+
+        ek_before = pre[:env_keys]
+        env_keys_delta = {}
+        VciCollector.env_keys.each do |k, wheres|
+          prev = ek_before[k]
+          added = prev ? wheres.keys.reject { |w| prev[w] } : wheres.keys
+          env_keys_delta[k] = added unless added.empty?
+        end
+
+        col_before = pre[:collapsed]
+        collapsed_delta = {}
+        VciCollector.collapsed_probes.each do |k, pair|
+          collapsed_delta[k] = [pair[0], pair[1].keys] unless col_before[k]
+        end
+
+        cfg = (::Bundler.configured_bundle_path rescue nil)
+        setup_feat = $LOADED_FEATURES.reverse_each.find { |f| f.end_with?("/bundler/setup.rb") }
+
+        snap = {
+          format: FORMAT,
+          collector_version: VERSION,
+          ruby_version: RUBY_VERSION,
+          ruby_platform: RUBY_PLATFORM,
+          gemfile: ENV["BUNDLE_GEMFILE"].to_s,
+          before_load_path: pre[:load_path],
+          after_load_path: $LOAD_PATH.dup,
+          env_set: env_set,
+          env_del: env_del,
+          specs: specs_out,
+          deps: deps_out,
+          setup_feature: setup_feat,
+          bundler: {
+            version: (::Bundler::VERSION.to_s rescue ""),
+            root: ::Bundler.root.to_s,
+            default_gemfile: ::Bundler.default_gemfile.to_s,
+            default_lockfile: ::Bundler.default_lockfile.to_s,
+            bundle_path: ::Bundler.bundle_path.to_s,
+            user_cache: (::Bundler.user_cache.to_s rescue ""),
+            cfg_use_system_gems: cfg ? (cfg.use_system_gems? rescue false) : false,
+            cfg_base_path: cfg ? (cfg.base_path.to_s rescue "") : "",
+            cfg_path: cfg ? (cfg.path.to_s rescue "") : ""
+          },
+          records_delta: records_delta,
+          reals_delta: reals_delta,
+          env_keys_delta: env_keys_delta,
+          collapsed_delta: collapsed_delta
+        }
+
+        @pending_write = [path, snap]
+      end
+    rescue StandardError
+      nil
+    end
+
+    def mkdir_p_quiet(dir)
+      return if Real.directory?(dir)
+      parent = Real.dirname(dir)
+      mkdir_p_quiet(parent) if parent && parent != dir
+      Dir.mkdir(dir)
+    rescue SystemCallError
+      nil
+    end
+
+    def try_apply!(path)
+      snap = VciCollector.quiet do
+        raw = Real.binread(path)
+        bin = raw.encoding == Encoding::BINARY ? raw : raw.b
+        mlen = MAGIC_BIN.bytesize
+        hlen = mlen + 65
+        next nil if bin.bytesize <= hlen
+        next nil unless bin.start_with?(MAGIC_BIN) && bin.getbyte(mlen + 64) == 10
+        body = bin.byteslice(hlen, bin.bytesize - hlen)
+        s = Marshal.load(body) # rubocop:disable Security/MarshalLoad
+        next nil unless s.is_a?(Hash) && s[:format] == FORMAT
+        next nil unless s[:collector_version] == VERSION
+        next nil unless s[:ruby_version] == RUBY_VERSION && s[:ruby_platform] == RUBY_PLATFORM
+        next nil unless s[:gemfile] == ENV["BUNDLE_GEMFILE"].to_s
+        next nil unless $LOAD_PATH == s[:before_load_path]
+        s
+      end
+      return nil unless snap
+
+      VciCollector.quiet do
+        require "pathname" unless defined?(::Pathname)
+        $LOAD_PATH.replace(snap[:after_load_path])
+        snap[:env_set].each { |k, v| ENV[k] = v }
+        snap[:env_del].each { |k| ENV.delete(k) }
+        if snap[:env_set].key?("GEM_HOME") || snap[:env_set].key?("GEM_PATH")
+          ::Gem.paths = { "GEM_HOME" => ENV["GEM_HOME"], "GEM_PATH" => ENV["GEM_PATH"] }
+        end
+
+        loaded = ::Gem.loaded_specs
+        snap[:specs].each do |row|
+          name = row[0]
+          cur = loaded[name]
+          next if cur && cur.full_name == row[3]
+          loaded[name] = FastSpec.new(*row)
+        end
+
+        @snap = snap
+        @active = true
+        ::Gem.discover_gems_on_require = false if ::Gem.respond_to?(:discover_gems_on_require=)
+        install_bundler_shim!(snap)
+        VciCollector.merge_fast_bundle_state!(
+          snap[:records_delta],
+          snap[:reals_delta],
+          snap[:env_keys_delta],
+          snap[:collapsed_delta]
+        )
+        sf = snap[:setup_feature]
+        $LOADED_FEATURES << sf if sf && !sf.empty? && !$LOADED_FEATURES.include?(sf)
+        sf || "bundler/setup"
+      end
+    rescue StandardError
+      hydrate_real_bundler! if @active
+      nil
+    end
+
+    def install_bundler_shim!(snap)
+      meta = snap[:bundler]
+      deps = snap[:deps]
+      shim = Module.new
+      shim.const_set(:VERSION, meta[:version].dup.freeze)
+      shim.const_set(:VCI_FAST_SHIM, true)
+      cfg = ConfiguredPath.new(meta[:cfg_use_system_gems], meta[:cfg_base_path], meta[:cfg_path])
+      root_pn = ::Pathname.new(meta[:root])
+      gf_pn = ::Pathname.new(meta[:default_gemfile])
+      lf_pn = ::Pathname.new(meta[:default_lockfile])
+      bp_pn = ::Pathname.new(meta[:bundle_path])
+      uc_pn = ::Pathname.new(meta[:user_cache])
+      fast_load = FastLoad.new(::Gem.loaded_specs)
+
+      shim.singleton_class.class_eval do
+        define_method(:root) { root_pn }
+        define_method(:default_gemfile) { gf_pn }
+        define_method(:default_lockfile) { lf_pn }
+        define_method(:bundle_path) { bp_pn }
+        define_method(:user_cache) { uc_pn }
+        define_method(:configured_bundle_path) { cfg }
+        define_method(:load) { fast_load }
+
+        define_method(:setup) do |*groups|
+          return self if groups.empty?
+          VciCollector::FastBundle.hydrate_real_bundler!
+          ::Bundler.setup(*groups)
+        end
+
+        define_method(:require) do |*groups|
+          groups = groups.flatten.map(&:to_sym)
+          groups = [:default] if groups.empty?
+          deps.each do |name, dep_groups, autorequire|
+            next unless dep_groups.any? { |g| groups.include?(g) }
+            files = autorequire.nil? ? [name] : autorequire
+            files.each do |file|
+              required_file = file == true ? name : file
+              begin
+                ::Kernel.require(required_file)
+              rescue ::LoadError => e
+                if autorequire.nil? && e.path == required_file
+                  if required_file.include?("-")
+                    required_file = required_file.tr("-", "/")
+                    retry
+                  end
+                else
+                  raise
+                end
+              end
+            end
+          end
+          nil
+        end
+
+        define_method(:method_missing) do |meth, *args, **kw, &blk|
+          VciCollector::FastBundle.hydrate_real_bundler!
+          ::Bundler.public_send(meth, *args, **kw, &blk)
+        end
+
+        define_method(:respond_to_missing?) do |meth, include_private = false|
+          VciCollector::FastBundle.hydrate_real_bundler!
+          ::Bundler.respond_to?(meth, include_private)
+        end
+
+        define_method(:const_missing) do |cname|
+          VciCollector::FastBundle.hydrate_real_bundler!
+          ::Bundler.const_get(cname)
+        end
+      end
+
+      ::Object.send(:remove_const, :Bundler) if ::Object.const_defined?(:Bundler, false)
+      ::Object.const_set(:Bundler, shim)
+    end
+
+    def hydrate_real_bundler!
+      return unless @active
+      @active = false
+      snap = @snap
+      VciCollector.quiet do
+        if ::Object.const_defined?(:Bundler, false) && ::Bundler.const_defined?(:VCI_FAST_SHIM, false)
+          ::Object.send(:remove_const, :Bundler)
+        end
+        sf = snap && snap[:setup_feature]
+        $LOADED_FEATURES.delete(sf) if sf
+        $LOADED_FEATURES.delete_if { |f| f.end_with?("/bundler.rb") || f.end_with?("/bundler/setup.rb") }
+        ::Kernel.require("bundler/setup")
+      end
+    end
+  end
+
+end
+# === VCI_LAZY: output_core ===
 module VciCollector
   module Json
     module_function
@@ -7212,6 +8104,11 @@ module VciCollector
          (st = s.stub) &&
          st.respond_to?(:base_dir) && (bd = st.base_dir) &&
          st.respond_to?(:full_name) && (fn = st.full_name)
+        return "#{bd}/cache/#{fn}.gem"
+      end
+      if defined?(::Gem::StubSpecification) && s.is_a?(::Gem::StubSpecification) &&
+         s.respond_to?(:base_dir) && (bd = s.base_dir) &&
+         s.respond_to?(:full_name) && (fn = s.full_name)
         return "#{bd}/cache/#{fn}.gem"
       end
       s.respond_to?(:cache_file) ? s.cache_file : nil
@@ -7590,7 +8487,7 @@ module VciCollector
       ruby_dirs
       ruby_load_dirs
       tz_dirs
-      GemVerify.lock_checksums
+      GemVerify.lock_checksums if Lazy.loaded?(:gem_verify)
       if !DB.schema_files_cached? && defined?(::ActiveRecord::Base) && ::ActiveRecord.autoload?(:Base).nil?
         begin
           require "active_record/tasks/database_tasks"
@@ -7806,7 +8703,7 @@ module VciCollector
       VciCollector.real_of(abs)
     end
 
-    def write!(status)
+    def write_impl!(status)
       unless OUT && VciCollector.test_id
         $stderr.puts "vci_collector: VCI_OUT or VCI_TEST_ID not set; nothing written"
         return
@@ -7820,6 +8717,7 @@ module VciCollector
         rescue StandardError
           nil
         end
+        Batch.signal_tests_done!
       end
       Batch.await_share!
       # The schema files of the test databases (DB.schema_files).
@@ -7837,6 +8735,7 @@ module VciCollector
       ensure
         ::GC.enable if regc
       end
+      FastBundle.flush_pending_write! if FastBundle.pending_write?
       Probe.write_boot_probe! if Probe.boot_captured?
     end
 
@@ -8739,6 +9638,135 @@ module VciCollector
   # the archive's copy (a hot-patched installed gem taints). Files a gem
   # compiles at install time (extensions built from source) are not in the
   # archive and are covered by the version only.
+  module Checks
+    module_function
+
+    def run
+      out = []
+      if RubyVM::InstructionSequence.respond_to?(:load_iseq) && !IseqCache.own?
+        out << "ruby:iseq-cache (RubyVM::InstructionSequence.load_iseq is defined, e.g. by Bootsnap's compile cache: code may not be compiled from the hashed source; set DISABLE_BOOTSNAP=1)"
+      end
+      if defined?(::Bootsnap::LoadPathCache) && ::Bootsnap::LoadPathCache.respond_to?(:enabled?) && ::Bootsnap::LoadPathCache.enabled?
+        out << "ruby:bootsnap-load-path-cache (requires are answered from a cache; set DISABLE_BOOTSNAP=1)"
+      end
+      bs = bootsnap_patched
+      unless bs.empty?
+        out << "ruby:bootsnap-compile-cache (#{bs.join(", ")}: YAML, JSON or compiled code is served from Bootsnap's cache, read in C, not from the file vci hashes; do not call Bootsnap.setup with a compile cache in the test environment)"
+      end
+      out << "rails:spring (Spring preloads the application in another process)" if defined?(::Spring::Client) || defined?(::Spring::Application)
+      VciCollector.expanded_load_path.each do |e|
+        next if VciCollector.inside?(e, VciCollector.repo)
+        next if Output.ruby_load_dirs.any? { |d| VciCollector.inside?(e, d) }
+        next if Gems.spec_for(e) || Gems.under_root?(e)
+        next if Output.ignored_prefixes.any? { |p| VciCollector.inside?(e, p) }
+        out << "ruby:load-path-outside-repository:#{e}"
+      end
+      if defined?(::Bundler) && ::Bundler.respond_to?(:default_gemfile)
+        gf = (::Bundler.default_gemfile.to_s rescue "")
+        unless [File.join(VciCollector.root, "Gemfile"), File.join(VciCollector.root, "gems.rb")].include?(gf)
+          out << "ruby:gemfile:#{gf} (the bundle must be the project's Gemfile)"
+        end
+      else
+        out << "ruby:no-bundler (the test did not run under Bundler)"
+      end
+      Gems.specs.each do |s|
+        src = Gems.source_of(s)
+        next unless src.start_with?("path ")
+        dir = File.expand_path(s.full_gem_path)
+        out << "ruby:path-gem-outside-repository:#{s.name} (#{dir})" unless VciCollector.inside?(dir, VciCollector.repo)
+      end
+      out
+    rescue StandardError => e
+      ["vci:checks:#{e.class}: #{e.message}"]
+    end
+
+    # Bootsnap's compile caches prepend modules to YAML/Psych, JSON and
+    # RubyVM::InstructionSequence (Bootsnap.setup installs them whatever
+    # DISABLE_BOOTSNAP says).
+    def bootsnap_patched
+      targets = []
+      targets << ["YAML", ::YAML] if defined?(::YAML)
+      targets << ["Psych", ::Psych] if defined?(::Psych)
+      targets << ["JSON", ::JSON] if defined?(::JSON)
+      targets << ["RubyVM::InstructionSequence", ::RubyVM::InstructionSequence]
+      out = targets.filter_map do |name, mod|
+        name if mod.singleton_class.ancestors.any? { |a| a.name.to_s.start_with?("Bootsnap") }
+      end
+      if defined?(::Bootsnap::CompileCache)
+        %i[ISeq YAML JSON].each do |k|
+          next unless ::Bootsnap::CompileCache.const_defined?(k, false)
+          c = ::Bootsnap::CompileCache.const_get(k, false)
+          out << "Bootsnap::CompileCache::#{k}" if c.respond_to?(:cache_dir) && c.cache_dir
+        end
+      end
+      out.uniq
+    rescue StandardError => e
+      ["bootsnap check failed: #{e.class}"]
+    end
+  end
+
+  module Probe
+    module_function
+
+    def ruby_version
+      "#{RUBY_VERSION}p#{RUBY_PATCHLEVEL}"
+    end
+
+    def engine
+      "#{RUBY_ENGINE} #{RUBY_ENGINE_VERSION}"
+    end
+
+    # The Rails version: Rails::VERSION once Rails is loaded, else the
+    # bundle's railties (whose version Rails::VERSION is). A file that never
+    # loads Rails (a spec loading only spec_helper, a Minitest file under
+    # test/lib requiring only minitest and plain Ruby) reports the same
+    # version as the probe, which boots the application; with neither
+    # (a project without Rails) it is "", on both sides.
+    def rails_version
+      return ::Rails::VERSION::STRING if defined?(::Rails::VERSION::STRING)
+      spec_version("railties") || ""
+    end
+
+    def bundler_version
+      defined?(::Bundler::VERSION) ? ::Bundler::VERSION : ""
+    end
+
+    RSPEC_GEMS = %w[rspec-core rspec-expectations rspec-mocks rspec-rails rspec-support].freeze
+
+    def spec_version(name)
+      s = ::Gem.loaded_specs[name]
+      return s.version.to_s if s
+      if defined?(::Bundler) && ::Bundler.respond_to?(:load)
+        specs = (::Bundler.load.specs[name] rescue nil)
+        return specs.first.version.to_s if specs && specs.first
+      end
+      nil
+    rescue StandardError
+      nil
+    end
+
+    # The test frameworks of the bundle: "minitest 6.0.6", and when the
+    # bundle has RSpec, "; rspec-core 3.13.6, rspec-expectations ..., ...".
+    # The same in every process of a project (probe, Minitest and RSpec
+    # files): taken from the bundle's specs, not from what a file loaded.
+    def runner_version
+      parts = []
+      mt = defined?(::Minitest::VERSION) ? ::Minitest::VERSION : spec_version("minitest")
+      parts << "minitest #{mt}" if mt
+      rs = RSPEC_GEMS.filter_map { |n| (v = spec_version(n)) && "#{n} #{v}" }
+      rs << "rspec-core #{::RSpec::Core::Version::STRING}" if rs.empty? && defined?(::RSpec::Core::Version::STRING)
+      parts << rs.join(", ") unless rs.empty?
+      parts.join("; ")
+    end
+
+    # Libraries whose version the gem versions do not fix. Not OpenSSL: Ruby
+    # links the platform's (Homebrew's 3.6 on a Mac, Ubuntu's 3.0 or a 3.5 on a
+    # runner), so comparing it would rule out every cross-platform skip; its
+    # algorithms compute the same results (see README, "Rails limitations").
+  end
+end
+# === VCI_LAZY: gem_verify ===
+module VciCollector
   module GemVerify
     module_function
 
@@ -8829,19 +9857,27 @@ module VciCollector
         eligible << [:gem, s, files]
       end
 
-      # Consult the fail-closed per-gem on-disk verification cache before
-      # reading `.gem` archives or hashing installed files. Any missing,
-      # stale, symlinked, racy-clean, or stat-changed file/archive falls
-      # through to full SHA-256 verification.
+      # Consult the fail-closed bundle-level and per-gem on-disk verification
+      # caches before reading `.gem` archives or hashing installed files. Any
+      # missing, stale, symlinked, racy-clean, or stat-changed file/archive
+      # falls through to full SHA-256 verification.
       known = done[:files]
       use_verify_cache = !verify_cache_dirs.empty?
+      use_bundle_verify = use_verify_cache && eligible.count { |k, _| k == :gem } >= 2
       verify_meta = {}
       cached_verify = {}
+      bundle_key = nil
+      bundle_entries = nil
+      bundle_dirty = false
       now_ns = use_verify_cache ? now_wall_ns : 0
       if use_verify_cache
         digest = fast_sha256
         lock_sha = lockfile_sha256
         lcks = lock_checksums
+        if use_bundle_verify
+          bundle_key = bundle_verify_key(lock_sha, digest)
+          bundle_entries = load_bundle_verify(bundle_key, digest: digest) || {}
+        end
         VciCollector.quiet do
           eligible.each do |kind, s, files|
             next unless kind == :gem
@@ -8855,12 +9891,32 @@ module VciCollector
             end
             next unless archive_st && !archive_st.symlink? && archive_st.file?
             root = VciCollector.expand(s.full_gem_path) || Real.expand_path(s.full_gem_path)
-            vkey = verify_key(lock_sha, s.full_name, root, archive, digest)
-            verify_meta[s.full_name] = [vkey, root, archive, archive_st]
-            next unless racy_clean?(archive_st, now_ns)
-            entry = load_cached_verify(vkey, digest: digest)
+            ast = racy_clean_stat_bytes(archive_st, now_ns)
+            verify_meta[s.full_name] = [nil, root, archive, archive_st, ast]
+            next unless ast
+            entry = nil
+            b_entry = bundle_entries && bundle_entries[s.full_name]
+            if b_entry && b_entry[:root] == root && b_entry[:archive] == archive && b_entry[:archive_stat] == ast
+              entry = b_entry
+            else
+              vkey = verify_key(lock_sha, s.full_name, root, archive, digest)
+              verify_meta[s.full_name][0] = vkey
+              per_gem = load_cached_verify(vkey, digest: digest)
+              if per_gem && per_gem[:archive_stat] == ast
+                entry = per_gem
+                if bundle_entries
+                  bundle_entries[s.full_name] = {
+                    root: root,
+                    archive: archive,
+                    archive_sha_hex: per_gem[:archive_sha_hex],
+                    archive_stat: ast,
+                    files: per_gem[:files]
+                  }
+                  bundle_dirty = true
+                end
+              end
+            end
             next unless entry
-            next unless entry[:archive_stat] == stat_bytes(archive_st)
             want_sha = lcks[s.full_name]
             next if want_sha && entry[:archive_sha_hex] != want_sha
 
@@ -8879,8 +9935,9 @@ module VciCollector
               rescue SystemCallError
                 nil
               end
-              next unless fst && !fst.symlink? && fst.file? && racy_clean?(fst, now_ns)
-              known[[s.full_name, f]] = [nil, nil] if stat_bytes(fst) == want_st
+              next unless fst && !fst.symlink? && fst.file?
+              fst_bin = racy_clean_stat_bytes(fst, now_ns)
+              known[[s.full_name, f]] = [nil, nil] if fst_bin && fst_bin == want_st
             end
           end
         end
@@ -8976,7 +10033,11 @@ module VciCollector
           end
           if use_verify_cache && (meta = verify_meta[s.full_name]) &&
              todo.all? { |f| (r = known[[s.full_name, f]]) && r[0].nil? }
-            persist_verified_files(s, meta, cached_verify[s.full_name], todo, now_ns)
+            updated = persist_verified_files(s, meta, cached_verify[s.full_name], todo, now_ns)
+            if updated && bundle_entries
+              bundle_entries[s.full_name] = updated
+              bundle_dirty = true
+            end
           end
         end
         # In the order of a comparison of all of them at once: the files
@@ -8985,6 +10046,7 @@ module VciCollector
         out.concat(found.select { |_, at| at }.sort_by { |_, at| at }.map(&:first))
         out.concat(found.reject { |_, at| at }.map(&:first))
       end
+      save_bundle_verify(bundle_key, bundle_entries) if use_verify_cache && bundle_dirty && bundle_key && !bundle_entries.empty?
       out
     rescue StandardError, LoadError => e
       ["ruby:gem-verify:#{e.class}: #{e.message}"]
@@ -9477,6 +10539,8 @@ module VciCollector
 
     VERIFY_MAGIC = "VCI-GEM-VERIFY-V1\n"
     VERIFY_MAGIC_BIN = VERIFY_MAGIC.b.freeze
+    BUNDLE_VERIFY_MAGIC = "VCI-GEM-BUNDLE-VERIFY-V1\n"
+    BUNDLE_VERIFY_MAGIC_BIN = BUNDLE_VERIFY_MAGIC.b.freeze
     STAT_PACK = "q>q>Q>q>L>q>L>L>"
     STAT_BYTES = 52
 
@@ -9489,6 +10553,21 @@ module VciCollector
       mt = st.mtime
       ct = st.ctime
       [st.dev, st.ino, st.size, mt.tv_sec, mt.tv_nsec, ct.tv_sec, ct.tv_nsec, st.mode].pack(STAT_PACK)
+    end
+
+    # Combined racy-clean check + stat packing with a single `mtime`/`ctime`
+    # allocation pair instead of calling both twice.
+    def racy_clean_stat_bytes(st, now_ns)
+      mt = st.mtime
+      ct = st.ctime
+      mt_sec = mt.tv_sec
+      mt_nsec = mt.tv_nsec
+      ct_sec = ct.tv_sec
+      ct_nsec = ct.tv_nsec
+      margin = (ct_nsec == 0 && mt_nsec == 0) ? 2_000_000_000 : 50_000_000
+      return nil if (now_ns - (ct_sec * 1_000_000_000 + ct_nsec)) < margin
+      return nil if (now_ns - (mt_sec * 1_000_000_000 + mt_nsec)) < margin
+      [st.dev, st.ino, st.size, mt_sec, mt_nsec, ct_sec, ct_nsec, st.mode].pack(STAT_PACK)
     end
 
     # Racy-clean guard (same principle as racy-git): refuse to cache or trust
@@ -9505,6 +10584,11 @@ module VciCollector
 
     def verify_key(lock_sha, full_name, root, archive, digest = fast_sha256)
       sha256_bytes_hex("vci-gem-verify-v1\0#{lock_sha}\0#{full_name}\0#{root}\0#{archive}", digest)
+    end
+
+    def bundle_verify_key(lock_sha, digest = fast_sha256)
+      roots = Gems.roots.sort.join("\0")
+      sha256_bytes_hex("vci-gem-bundle-verify-v1\0#{lock_sha}\0#{roots}", digest)
     end
 
     def verify_cache_disabled?
@@ -9640,11 +10724,133 @@ module VciCollector
       false
     end
 
-    def persist_verified_files(_spec, meta, existing_entry, todo, now_ns)
-      vkey, root, archive, archive_st = meta
-      return unless racy_clean?(archive_st, now_ns)
+    def encode_bundle_verify(key_hex, entries)
+      return nil unless key_hex.is_a?(String) && key_hex.bytesize == 64 && entries.is_a?(Hash)
+      sorted_gems = entries.sort_by { |name, _| name }
+      body = String.new(encoding: Encoding::BINARY)
+      body << [sorted_gems.size].pack("N")
+      sorted_gems.each do |full_name, e|
+        fn_bin = full_name.b
+        root_bin = e[:root].to_s.b
+        arch_bin = e[:archive].to_s.b
+        sha_hex = e[:archive_sha_hex]
+        ast = e[:archive_stat]
+        files_map = e[:files]
+        return nil unless sha_hex.is_a?(String) && sha_hex.bytesize == 64
+        return nil unless ast.is_a?(String) && ast.bytesize == STAT_BYTES
+        return nil unless files_map.is_a?(Hash)
+        sha_bin = [sha_hex].pack("H*")
+        return nil unless sha_bin.bytesize == 32
+        sorted_files = files_map.sort_by { |rel, _| rel }
+        body << [fn_bin.bytesize].pack("N") << fn_bin
+        body << [root_bin.bytesize].pack("N") << root_bin
+        body << [arch_bin.bytesize].pack("N") << arch_bin
+        body << sha_bin << ast.b << [sorted_files.size].pack("N")
+        sorted_files.each do |rel, st_bin|
+          rel_bin = rel.b
+          return nil unless st_bin.is_a?(String) && st_bin.bytesize == STAT_BYTES
+          body << [rel_bin.bytesize].pack("N") << rel_bin << st_bin.b
+        end
+      end
+      body_sha = sha256_bytes_hex(body, fast_sha256)
+      "#{BUNDLE_VERIFY_MAGIC}#{key_hex}\n#{body_sha}\n".b << body
+    rescue StandardError
+      nil
+    end
+
+    def decode_bundle_verify(raw, expected_key, digest: fast_sha256)
+      return nil unless raw.is_a?(String)
+      bin = raw.encoding == Encoding::BINARY ? raw : raw.b
+      magic_len = BUNDLE_VERIFY_MAGIC.bytesize
+      header_len = magic_len + 65 + 65
+      return nil if bin.bytesize < header_len + 4
+      return nil unless bin.start_with?(BUNDLE_VERIFY_MAGIC_BIN)
+      return nil unless bin.byteslice(magic_len, 64) == expected_key && bin.getbyte(magic_len + 64) == 10
+      body_sha_off = magic_len + 65
+      return nil unless bin.getbyte(body_sha_off + 64) == 10
+      body = bin.byteslice(header_len, bin.bytesize - header_len)
+      return nil unless sha256_bytes_hex(body, digest) == bin.byteslice(body_sha_off, 64)
+
+      gem_count = body.unpack1("N", offset: 0)
+      pos = 4
+      len = body.bytesize
+      out = {}
+      gem_count.times do
+        return nil if pos + 4 > len
+        fn_len = body.unpack1("N", offset: pos)
+        pos += 4
+        return nil if pos + fn_len + 4 > len
+        fn = body.byteslice(pos, fn_len).force_encoding(Encoding::UTF_8)
+        pos += fn_len
+        root_len = body.unpack1("N", offset: pos)
+        pos += 4
+        return nil if pos + root_len + 4 > len
+        root = body.byteslice(pos, root_len).force_encoding(Encoding::UTF_8)
+        pos += root_len
+        arch_len = body.unpack1("N", offset: pos)
+        pos += 4
+        return nil if pos + arch_len + 32 + STAT_BYTES + 4 > len
+        arch = body.byteslice(pos, arch_len).force_encoding(Encoding::UTF_8)
+        pos += arch_len
+        sha_hex = body.byteslice(pos, 32).unpack1("H*")
+        pos += 32
+        ast = body.byteslice(pos, STAT_BYTES)
+        pos += STAT_BYTES
+        fcount = body.unpack1("N", offset: pos)
+        pos += 4
+        files = {}
+        fcount.times do
+          return nil if pos + 4 > len
+          rel_len = body.unpack1("N", offset: pos)
+          pos += 4
+          return nil if pos + rel_len + STAT_BYTES > len
+          rel = body.byteslice(pos, rel_len).force_encoding(Encoding::UTF_8)
+          rel.force_encoding(Encoding::BINARY) unless rel.valid_encoding?
+          pos += rel_len
+          files[rel] = body.byteslice(pos, STAT_BYTES)
+          pos += STAT_BYTES
+        end
+        out[fn] = { root: root, archive: arch, archive_sha_hex: sha_hex, archive_stat: ast, files: files }
+      end
+      return nil unless pos == len
+      out
+    rescue StandardError
+      nil
+    end
+
+    def load_bundle_verify(key_hex, digest: fast_sha256)
+      verify_cache_dirs.each do |dir|
+        path = "#{dir}/bundle-#{key_hex}.bvfy"
+        raw = begin
+          VciCollector.quiet { Real.binread(path) }
+        rescue SystemCallError
+          next
+        end
+        entries = decode_bundle_verify(raw, key_hex, digest: digest)
+        return entries unless entries.nil?
+      end
+      nil
+    rescue StandardError
+      nil
+    end
+
+    def save_bundle_verify(key_hex, entries)
+      payload = encode_bundle_verify(key_hex, entries)
+      return false unless payload
+      verify_cache_dirs.each do |dir|
+        return true if write_index(Real.join(dir, "bundle-#{key_hex}.bvfy"), payload)
+      end
+      false
+    rescue StandardError
+      false
+    end
+
+    def persist_verified_files(spec, meta, existing_entry, todo, now_ns)
+      vkey, root, archive, archive_st, ast = meta
+      ast ||= racy_clean_stat_bytes(archive_st, now_ns)
+      return nil unless ast
+      vkey ||= verify_key(lockfile_sha256, spec.full_name, root, archive)
       archive_sha_hex = (@archive_sha256 && @archive_sha256[archive]) || archive_sha256(archive)
-      ast = stat_bytes(archive_st)
       merged = if existing_entry &&
                   existing_entry[:archive_sha_hex] == archive_sha_hex &&
                   existing_entry[:archive_stat] == ast
@@ -9662,9 +10868,10 @@ module VciCollector
           rescue SystemCallError
             nil
           end
-          next unless fst && !fst.symlink? && fst.file? && racy_clean?(fst, now_ns)
+          next unless fst && !fst.symlink? && fst.file?
+          bin = racy_clean_stat_bytes(fst, now_ns)
+          next unless bin
           rel = f.delete_prefix(prefix)
-          bin = stat_bytes(fst)
           if merged[rel] != bin
             merged[rel] = bin
             added = true
@@ -9672,136 +10879,18 @@ module VciCollector
         end
       end
       save_verify(vkey, archive_sha_hex, ast, merged) if added
+      return nil unless added
+      { root: root, archive: archive, archive_sha_hex: archive_sha_hex, archive_stat: ast, files: merged }
     rescue StandardError
       nil
     end
   end
 
-  module Checks
-    module_function
-
-    def run
-      out = []
-      if RubyVM::InstructionSequence.respond_to?(:load_iseq) && !IseqCache.own?
-        out << "ruby:iseq-cache (RubyVM::InstructionSequence.load_iseq is defined, e.g. by Bootsnap's compile cache: code may not be compiled from the hashed source; set DISABLE_BOOTSNAP=1)"
-      end
-      if defined?(::Bootsnap::LoadPathCache) && ::Bootsnap::LoadPathCache.respond_to?(:enabled?) && ::Bootsnap::LoadPathCache.enabled?
-        out << "ruby:bootsnap-load-path-cache (requires are answered from a cache; set DISABLE_BOOTSNAP=1)"
-      end
-      bs = bootsnap_patched
-      unless bs.empty?
-        out << "ruby:bootsnap-compile-cache (#{bs.join(", ")}: YAML, JSON or compiled code is served from Bootsnap's cache, read in C, not from the file vci hashes; do not call Bootsnap.setup with a compile cache in the test environment)"
-      end
-      out << "rails:spring (Spring preloads the application in another process)" if defined?(::Spring::Client) || defined?(::Spring::Application)
-      VciCollector.expanded_load_path.each do |e|
-        next if VciCollector.inside?(e, VciCollector.repo)
-        next if Output.ruby_load_dirs.any? { |d| VciCollector.inside?(e, d) }
-        next if Gems.spec_for(e) || Gems.under_root?(e)
-        next if Output.ignored_prefixes.any? { |p| VciCollector.inside?(e, p) }
-        out << "ruby:load-path-outside-repository:#{e}"
-      end
-      if defined?(::Bundler) && ::Bundler.respond_to?(:default_gemfile)
-        gf = (::Bundler.default_gemfile.to_s rescue "")
-        unless [File.join(VciCollector.root, "Gemfile"), File.join(VciCollector.root, "gems.rb")].include?(gf)
-          out << "ruby:gemfile:#{gf} (the bundle must be the project's Gemfile)"
-        end
-      else
-        out << "ruby:no-bundler (the test did not run under Bundler)"
-      end
-      Gems.specs.each do |s|
-        src = Gems.source_of(s)
-        next unless src.start_with?("path ")
-        dir = File.expand_path(s.full_gem_path)
-        out << "ruby:path-gem-outside-repository:#{s.name} (#{dir})" unless VciCollector.inside?(dir, VciCollector.repo)
-      end
-      out
-    rescue StandardError => e
-      ["vci:checks:#{e.class}: #{e.message}"]
-    end
-
-    # Bootsnap's compile caches prepend modules to YAML/Psych, JSON and
-    # RubyVM::InstructionSequence (Bootsnap.setup installs them whatever
-    # DISABLE_BOOTSNAP says).
-    def bootsnap_patched
-      targets = []
-      targets << ["YAML", ::YAML] if defined?(::YAML)
-      targets << ["Psych", ::Psych] if defined?(::Psych)
-      targets << ["JSON", ::JSON] if defined?(::JSON)
-      targets << ["RubyVM::InstructionSequence", ::RubyVM::InstructionSequence]
-      out = targets.filter_map do |name, mod|
-        name if mod.singleton_class.ancestors.any? { |a| a.name.to_s.start_with?("Bootsnap") }
-      end
-      if defined?(::Bootsnap::CompileCache)
-        %i[ISeq YAML JSON].each do |k|
-          next unless ::Bootsnap::CompileCache.const_defined?(k, false)
-          c = ::Bootsnap::CompileCache.const_get(k, false)
-          out << "Bootsnap::CompileCache::#{k}" if c.respond_to?(:cache_dir) && c.cache_dir
-        end
-      end
-      out.uniq
-    rescue StandardError => e
-      ["bootsnap check failed: #{e.class}"]
-    end
-  end
-
+end
+# === VCI_LAZY: probe ===
+module VciCollector
   module Probe
     module_function
-
-    def ruby_version
-      "#{RUBY_VERSION}p#{RUBY_PATCHLEVEL}"
-    end
-
-    def engine
-      "#{RUBY_ENGINE} #{RUBY_ENGINE_VERSION}"
-    end
-
-    # The Rails version: Rails::VERSION once Rails is loaded, else the
-    # bundle's railties (whose version Rails::VERSION is). A file that never
-    # loads Rails (a spec loading only spec_helper, a Minitest file under
-    # test/lib requiring only minitest and plain Ruby) reports the same
-    # version as the probe, which boots the application; with neither
-    # (a project without Rails) it is "", on both sides.
-    def rails_version
-      return ::Rails::VERSION::STRING if defined?(::Rails::VERSION::STRING)
-      spec_version("railties") || ""
-    end
-
-    def bundler_version
-      defined?(::Bundler::VERSION) ? ::Bundler::VERSION : ""
-    end
-
-    RSPEC_GEMS = %w[rspec-core rspec-expectations rspec-mocks rspec-rails rspec-support].freeze
-
-    def spec_version(name)
-      s = ::Gem.loaded_specs[name]
-      return s.version.to_s if s
-      if defined?(::Bundler) && ::Bundler.respond_to?(:load)
-        specs = (::Bundler.load.specs[name] rescue nil)
-        return specs.first.version.to_s if specs && specs.first
-      end
-      nil
-    rescue StandardError
-      nil
-    end
-
-    # The test frameworks of the bundle: "minitest 6.0.6", and when the
-    # bundle has RSpec, "; rspec-core 3.13.6, rspec-expectations ..., ...".
-    # The same in every process of a project (probe, Minitest and RSpec
-    # files): taken from the bundle's specs, not from what a file loaded.
-    def runner_version
-      parts = []
-      mt = defined?(::Minitest::VERSION) ? ::Minitest::VERSION : spec_version("minitest")
-      parts << "minitest #{mt}" if mt
-      rs = RSPEC_GEMS.filter_map { |n| (v = spec_version(n)) && "#{n} #{v}" }
-      rs << "rspec-core #{::RSpec::Core::Version::STRING}" if rs.empty? && defined?(::RSpec::Core::Version::STRING)
-      parts << rs.join(", ") unless rs.empty?
-      parts.join("; ")
-    end
-
-    # Libraries whose version the gem versions do not fix. Not OpenSSL: Ruby
-    # links the platform's (Homebrew's 3.6 on a Mac, Ubuntu's 3.0 or a 3.5 on a
-    # runner), so comparing it would rule out every cross-platform skip; its
-    # algorithms compute the same results (see README, "Rails limitations").
     def libs
       l = []
       l << "sqlite=#{::SQLite3::SQLITE_LOADED_VERSION}" if defined?(::SQLite3::SQLITE_LOADED_VERSION)
@@ -10319,27 +11408,3 @@ module VciCollector
   end
 end
 
-# RSpec processes: SimpleCov's configuration files outside the repository
-# look absent (every mode; prepended last, so in front of the collect-mode
-# hooks, which therefore record nothing for them).
-if VciCollector::RUNNER == "rspec"
-  # Pathname#exist? asks FileTest, load_global_config.rb asks File.
-  [File.singleton_class, FileTest.singleton_class].each do |t|
-    VciCollector::Redefined.watch(t, VciCollector::RSpecSupport::SimpleCovConfigGuard)
-    t.prepend(VciCollector::RSpecSupport::SimpleCovConfigGuard)
-  end
-end
-
-# Whenever a constant one of the hooked libraries defines is set (from Ruby
-# or from C, by a require vci saw or not), hook what has appeared.
-module VciCollector
-  module ConstAdded
-    def const_added(name)
-      super
-      VciCollector.on_const_added(name) if VciCollector::WATCHED_CONSTANTS[name]
-    end
-  end
-end
-Module.prepend(VciCollector::ConstAdded)
-
-VciCollector.after_require

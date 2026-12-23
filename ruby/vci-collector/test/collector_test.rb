@@ -3906,6 +3906,296 @@ class CollectorTest < Minitest::Test
     assert_equal({ "done" => true }, out[:status].last)
   end
 
+  def test_lazy_sections_skip_cold_modules_at_boot_and_preserve_line_numbers
+    script = <<~RUBY
+      # On a non-batch collect run, cold lazy sections must not be loaded at boot.
+      %i[profile iseq_cache batch_core batch_slots native openssl_hooks db minitest rspec fast_bundle output_core gem_verify probe].each do |sec|
+        raise "section \#{sec} loaded eagerly" if VciCollector::Lazy.loaded?(sec)
+      end
+      # Calling into lazy sections on demand loads them cleanly and preserves __FILE__ + line numbers.
+      raise "json failed" unless VciCollector::Json.dump({ a: 1 }) == '{"a":1}'
+      raise "output_core not loaded" unless VciCollector::Lazy.loaded?(:output_core)
+      raise "probe loaded unnecessarily" if VciCollector::Lazy.loaded?(:probe)
+      raise "probe ruby_version failed" if VciCollector::Probe.ruby_version.empty?
+      raise "probe still should not load :probe for version helper" if VciCollector::Lazy.loaded?(:probe)
+      meth = VciCollector::Output.method(:lines_of)
+      file, line = meth.source_location
+      end_line = File.read(file).lines.index("__END__\n") + 1
+      raise "bad file \#{file}" unless file == #{COLLECTOR.inspect}
+      raise "bad line \#{line} <= __END__ \#{end_line}" unless line > end_line
+      puts "LAZY_OK"
+    RUBY
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => @out,
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo, "VCI_TEST_ID" => "lazy_test.rb",
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    out, err, st = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: @repo)
+    assert st.success?, err
+    assert_includes out, "LAZY_OK"
+  end
+
+  def test_batch_signals_tests_done_before_output_teardown_and_pipelines_with_boot_probe
+    put("test/test_helper.rb", "require 'minitest'\n")
+    put("test/a_test.rb", "require 'test_helper'\nclass ATest < Minitest::Test; def test_ok; assert true; end; end\n")
+    put("test/b_test.rb", "require 'test_helper'\nclass BTest < Minitest::Test; def test_ok; assert true; end; end\n")
+    boot_probe = File.join(@tmp, "boot-probe.txt")
+    File.write(boot_probe, "already-written\n")
+    ids = %w[test/a_test.rb test/b_test.rb]
+    out = batch(ids, env: { "VCI_RAILS_SLOTS" => "1", "VCI_BOOT_PROBE_FILE" => boot_probe })
+    file_rows = out[:status].select { |l| l.key?("id") }
+    assert_equal ids, file_rows.map { |l| l["id"] }, out[:said]
+    assert_equal [0, 0], file_rows.map { |l| l["exit"] }, out[:said]
+
+    # Verify Output.write! fires Batch.signal_tests_done! before Lazy.load!(:output_core).
+    script = <<~RUBY
+      r, w = IO.pipe
+      VciCollector::Batch.instance_variable_set(:@tests_done_w, w)
+      VciCollector::Batch.define_singleton_method(:on?) { true }
+      VciCollector::Batch.define_singleton_method(:disconnect) { nil }
+      VciCollector::Batch.define_singleton_method(:signal_tests_done!) do
+        raise "output_core loaded before signal_tests_done!" if VciCollector::Lazy.loaded?(:output_core)
+        @tests_done_w.write("D")
+        @tests_done_w.close
+        @tests_done_w = nil
+      end
+      VciCollector::Output.write!(0)
+      raise "expected D signal" unless r.read(1) == "D"
+      r.close
+      puts "SIGNAL_BEFORE_TEARDOWN_OK"
+    RUBY
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => @out,
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo, "VCI_TEST_ID" => "signal_test.rb",
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    sout, serr, st = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: @repo)
+    assert st.success?, serr
+    assert_includes sout, "SIGNAL_BEFORE_TEARDOWN_OK"
+  end
+
+  def test_fast_bundle_capture_replay_hydrate_and_tamper_fallback
+    require "bundler/version"
+    gem_home = Dir.mktmpdir("vci-fb-gems-")
+    cache_dir = Dir.mktmpdir("vci-fb-cache-")
+    FileUtils.mkdir_p(File.join(gem_home, "cache"))
+    FileUtils.mkdir_p(File.join(gem_home, "gems"))
+    FileUtils.mkdir_p(File.join(gem_home, "specifications"))
+
+    src = File.join(gem_home, "src-vci_fb_demo")
+    FileUtils.mkdir_p(File.join(src, "lib"))
+    File.write(File.join(src, "lib", "vci_fb_demo.rb"), "VCI_FB_DEMO = :loaded\n")
+    File.write(File.join(src, "vci_fb_demo.gemspec"), <<~RUBY)
+      Gem::Specification.new do |s|
+        s.name = "vci_fb_demo"
+        s.version = "1.0.0"
+        s.summary = "test"
+        s.authors = ["vci"]
+        s.files = ["lib/vci_fb_demo.rb"]
+      end
+    RUBY
+    gem_env = { "GEM_HOME" => gem_home, "GEM_PATH" => gem_home, "BUNDLE_GEMFILE" => nil, "RUBYOPT" => nil }
+    _, err_b, st_b = Open3.capture3(
+      gem_env,
+      RbConfig.ruby, "-S", "gem", "build", "vci_fb_demo.gemspec", chdir: src
+    )
+    assert st_b.success?, err_b
+    _, err_i, st_i = Open3.capture3(
+      gem_env,
+      RbConfig.ruby, "-S", "gem", "install", "--local", "--no-document",
+      "--install-dir", gem_home, File.join(src, "vci_fb_demo-1.0.0.gem")
+    )
+    assert st_i.success?, err_i
+
+    put("Gemfile", "source 'https://rubygems.org'\ngem 'vci_fb_demo', '1.0.0'\n")
+    put("Gemfile.lock", <<~LOCK)
+      GEM
+        remote: https://rubygems.org/
+        specs:
+          vci_fb_demo (1.0.0)
+
+      PLATFORMS
+        ruby
+
+      DEPENDENCIES
+        vci_fb_demo (= 1.0.0)
+
+      BUNDLED WITH
+         #{Bundler::VERSION}
+    LOCK
+
+    cache_file = File.join(cache_dir, "fast-bundle.bin")
+    base_env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => @out,
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo,
+      "VCI_TEST_ID" => "fb_test.rb", "TMPDIR" => @tmpdir,
+      "GEM_HOME" => gem_home, "GEM_PATH" => gem_home,
+      "BUNDLE_GEMFILE" => File.join(@repo, "Gemfile"), "RUBYLIB" => nil
+    }
+
+    # 1. Capture run writes SHA-256 enveloped snapshot at exit via flush_pending_write!.
+    out1, err1, st1 = Open3.capture3(
+      base_env.merge("VCI_FAST_BUNDLE_WRITE" => cache_file),
+      RbConfig.ruby, "-e", 'require "bundler/setup"; puts "CAP:#{VciCollector::FastBundle.active?}"',
+      chdir: @repo
+    )
+    assert st1.success?, err1
+    assert_includes out1, "CAP:false"
+    assert File.file?(cache_file), "expected FastBundle snapshot at #{cache_file}"
+    raw = File.binread(cache_file)
+    assert raw.start_with?("VCI-FAST-BUNDLE-V1\n")
+    hdr_sha = raw.byteslice(19, 64)
+    body = raw.byteslice(84, raw.bytesize - 84)
+    assert_equal Digest::SHA256.hexdigest(body), hdr_sha
+
+    # 2. Replay run activates FastBundle, runs Bundler.require, and hydrates real Bundler on unshimmed call.
+    replay_code = <<~RUBY
+      require "bundler/setup"
+      raise "expected FastBundle.active?" unless VciCollector::FastBundle.active?
+      Bundler.require(:default)
+      raise "expected VCI_FB_DEMO == :loaded" unless defined?(VCI_FB_DEMO) && VCI_FB_DEMO == :loaded
+      raise "Bundler.settings failed to hydrate" unless Bundler.settings.respond_to?(:[])
+      puts "REPLAY_OK"
+    RUBY
+    out2, err2, st2 = Open3.capture3(
+      base_env.merge("VCI_FAST_BUNDLE" => cache_file),
+      RbConfig.ruby, "-e", replay_code,
+      chdir: @repo
+    )
+    assert st2.success?, err2
+    assert_includes out2, "REPLAY_OK"
+
+    # 3. Corrupted FastBundle file fails closed and falls back cleanly to real bundler/setup.
+    File.binwrite(cache_file, "VCI-FAST-BUNDLE-V1\n#{"0" * 64}\nnot-valid-marshal")
+    out3, err3, st3 = Open3.capture3(
+      base_env.merge("VCI_FAST_BUNDLE" => cache_file),
+      RbConfig.ruby, "-e", 'require "bundler/setup"; puts "FALLBACK:#{VciCollector::FastBundle.active?}"',
+      chdir: @repo
+    )
+    assert st3.success?, err3
+    assert_includes out3, "FALLBACK:false"
+  ensure
+    FileUtils.rm_rf(gem_home) if gem_home
+    FileUtils.rm_rf(cache_dir) if cache_dir
+  end
+
+  def test_gem_verify_bundle_cache_hits_invalidates_and_fails_closed_on_tamper
+    verify_dir = Dir.mktmpdir("vci-bvfy-cache-")
+    gem_home = Dir.mktmpdir("vci-bvfy-gems-")
+    FileUtils.mkdir_p(File.join(gem_home, "cache"))
+    FileUtils.mkdir_p(File.join(gem_home, "gems"))
+    FileUtils.mkdir_p(File.join(gem_home, "specifications"))
+
+    build_gem = lambda do |name, ver, content|
+      src = File.join(gem_home, "src-#{name}")
+      FileUtils.mkdir_p(File.join(src, "lib"))
+      File.write(File.join(src, "lib", "#{name}.rb"), content)
+      spec_rb = <<~RUBY
+        Gem::Specification.new do |s|
+          s.name = #{name.inspect}
+          s.version = #{ver.inspect}
+          s.summary = "test"
+          s.authors = ["vci"]
+          s.files = ["lib/#{name}.rb"]
+        end
+      RUBY
+      File.write(File.join(src, "#{name}.gemspec"), spec_rb)
+      gem_env = { "GEM_HOME" => gem_home, "GEM_PATH" => gem_home, "BUNDLE_GEMFILE" => nil, "RUBYOPT" => nil }
+      _, err, st = Open3.capture3(
+        gem_env,
+        RbConfig.ruby, "-S", "gem", "build", "#{name}.gemspec", chdir: src
+      )
+      raise "gem build failed: #{err}" unless st.success?
+      gem_file = File.join(src, "#{name}-#{ver}.gem")
+      _, err2, st2 = Open3.capture3(
+        gem_env,
+        RbConfig.ruby, "-S", "gem", "install", "--local", "--no-document", "--install-dir", gem_home, gem_file
+      )
+      raise "gem install failed: #{err2}" unless st2.success?
+      Digest::SHA256.file(File.join(gem_home, "cache", "#{name}-#{ver}.gem")).hexdigest
+    end
+
+    sha_a = build_gem.call("vci_alpha", "1.0.0", "VCI_ALPHA = 1\n")
+    sha_b = build_gem.call("vci_beta", "1.0.0", "VCI_BETA = 2\n")
+    put("Gemfile", "source 'https://rubygems.org'\ngem 'vci_alpha', '1.0.0'\ngem 'vci_beta', '1.0.0'\n")
+    put("Gemfile.lock", <<~LOCK)
+      GEM
+        remote: https://rubygems.org/
+        specs:
+          vci_alpha (1.0.0)
+          vci_beta (1.0.0)
+
+      PLATFORMS
+        ruby
+
+      DEPENDENCIES
+        vci_alpha (= 1.0.0)
+        vci_beta (= 1.0.0)
+
+      CHECKSUMS
+        vci_alpha (1.0.0) sha256=#{sha_a}
+        vci_beta (1.0.0) sha256=#{sha_b}
+    LOCK
+
+    # Age installed files + cache archives past the racy-clean window so .bvfy can cache them.
+    old_t = Time.now - 10
+    Dir.glob(File.join(gem_home, "**", "*")).each do |p|
+      File.utime(old_t, old_t, p) if File.file?(p)
+    end
+
+    check_script = <<~RUBY
+      $LOAD_PATH.unshift(File.join(#{gem_home.inspect}, "gems/vci_alpha-1.0.0/lib"))
+      $LOAD_PATH.unshift(File.join(#{gem_home.inspect}, "gems/vci_beta-1.0.0/lib"))
+      specs = [
+        Gem::Specification.load(File.join(#{gem_home.inspect}, "specifications/vci_alpha-1.0.0.gemspec")),
+        Gem::Specification.load(File.join(#{gem_home.inspect}, "specifications/vci_beta-1.0.0.gemspec"))
+      ]
+      files_by_gem = {
+        "vci_alpha-1.0.0" => [File.join(#{gem_home.inspect}, "gems/vci_alpha-1.0.0/lib/vci_alpha.rb")],
+        "vci_beta-1.0.0" => [File.join(#{gem_home.inspect}, "gems/vci_beta-1.0.0/lib/vci_beta.rb")]
+      }
+      module ::Bundler
+        def self.default_lockfile; File.join(#{@repo.inspect}, "Gemfile.lock"); end
+      end unless defined?(::Bundler) && ::Bundler.respond_to?(:default_lockfile)
+      taints = VciCollector::GemVerify.check(specs, files_by_gem)
+      puts "TAINTS:\#{taints.inspect}"
+    RUBY
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => @out,
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo, "VCI_TEST_ID" => "bvfy_test.rb",
+      "VCI_RAILS_GEM_VERIFY_CACHE_DIR" => verify_dir, "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+
+    # 1. Cold run populates bundle-*.bvfy.
+    o1, e1, s1 = Open3.capture3(env, RbConfig.ruby, "-e", check_script, chdir: @repo)
+    assert s1.success?, e1
+    assert_includes o1, "TAINTS:[]"
+    bvfy_files = Dir.glob(File.join(verify_dir, "bundle-*.bvfy"))
+    assert_equal 1, bvfy_files.size, "expected 1 bundle .bvfy file, got #{bvfy_files}"
+
+    # 2. Warm run hits bundle-*.bvfy cleanly.
+    o2, e2, s2 = Open3.capture3(env, RbConfig.ruby, "-e", check_script, chdir: @repo)
+    assert s2.success?, e2
+    assert_includes o2, "TAINTS:[]"
+
+    # 3. Tampered .bvfy fails closed to full verification (still clean for untampered gems).
+    File.binwrite(bvfy_files.first, "VCI-BVFY-CORRUPT\n")
+    o3, e3, s3 = Open3.capture3(env, RbConfig.ruby, "-e", check_script, chdir: @repo)
+    assert s3.success?, e3
+    assert_includes o3, "TAINTS:[]"
+
+    # 4. Modifying an installed gem file invalidates .bvfy and produces a mismatch taint.
+    alpha_rb = File.join(gem_home, "gems/vci_alpha-1.0.0/lib/vci_alpha.rb")
+    File.write(alpha_rb, "VCI_ALPHA = 999 # tampered!\n")
+    o4, e4, s4 = Open3.capture3(env, RbConfig.ruby, "-e", check_script, chdir: @repo)
+    assert s4.success?, e4
+    refute_includes o4, "TAINTS:[]"
+    assert_includes o4, "vci_alpha"
+  ensure
+    FileUtils.rm_rf(verify_dir) if verify_dir
+    FileUtils.rm_rf(gem_home) if gem_home
+  end
+
   # A batch file's output lines as vci reads them (rails.rs, read_batch):
   # when they name the lines the files of their boot share, those lines
   # (their content as named, but those dropped), then the file's own.

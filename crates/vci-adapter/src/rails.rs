@@ -223,6 +223,11 @@ pub const RAILS_JOBS_ENV: &str = "VCI_RAILS_JOBS";
 /// directory (outside the repository, `TMPDIR`, and `VCI_OUT`).
 const RAILS_GEM_VERIFY_CACHE_DIR_ENV: &str = "VCI_RAILS_GEM_VERIFY_CACHE_DIR";
 
+/// Env vars (of the Ruby process) for the fail-closed cached Bundler setup
+/// fast-path (`rails_probe::resolve_fast_bundle`).
+const RAILS_FAST_BUNDLE_ENV: &str = "VCI_FAST_BUNDLE";
+const RAILS_FAST_BUNDLE_WRITE_ENV: &str = "VCI_FAST_BUNDLE_WRITE";
+
 /// Env vars (of the Ruby process): the slots of a batch run (see
 /// [`RAILS_JOBS_ENV`]), and what asked for them ([`rails_slots`]).
 const RAILS_SLOTS_ENV: &str = "VCI_RAILS_SLOTS";
@@ -972,6 +977,8 @@ impl RailsAdapter {
             RAILS_PROBE_PIPE_ENV,
             RAILS_BOOT_PROBE_FILE_ENV,
             RAILS_LIGHT_PROBE_FILE_ENV,
+            RAILS_FAST_BUNDLE_ENV,
+            RAILS_FAST_BUNDLE_WRITE_ENV,
         ] {
             c.env_remove(k);
         }
@@ -1017,6 +1024,36 @@ impl RailsAdapter {
                 let p = dir.as_std_path();
                 p.is_absolute() && !forbidden.iter().any(|root| p.starts_with(root))
             })
+    }
+
+    fn attach_fast_bundle(
+        &self,
+        cmd: &mut Command,
+        env: &ChildEnv,
+        dirs: &RunDirs,
+        collector: &Utf8Path,
+        has_boot_probe: bool,
+    ) {
+        let Some(fb) =
+            crate::rails_probe::resolve_fast_bundle(&crate::rails_probe::FastBundleInput {
+                ruby: &self.ruby,
+                project_dir: &self.project_dir,
+                raw_project_dir: &self.raw_project_dir,
+                repo_root: &self.repo_root(),
+                gemfile: &self.gemfile(),
+                collector,
+                tmpdir: &dirs.tmpdir,
+                outdir: &dirs.out,
+                env,
+            })
+        else {
+            return;
+        };
+        if !has_boot_probe && fb.hit {
+            cmd.env(RAILS_FAST_BUNDLE_ENV, fb.cache_path.as_str());
+        } else {
+            cmd.env(RAILS_FAST_BUNDLE_WRITE_ENV, fb.cache_path.as_str());
+        }
     }
 
     fn not_installed(&self, e: std::io::Error) -> AdapterError {
@@ -1755,6 +1792,7 @@ impl RailsAdapter {
         } else {
             None
         };
+        self.attach_fast_bundle(&mut cmd, env, &dirs, collector, boot_probe.is_some());
         let limit = file_timeout_secs();
         let (out, stopped) = output_within(&mut cmd, limit).map_err(|e| self.not_installed(e))?;
         let mut log = format!(
@@ -1849,6 +1887,7 @@ impl RailsAdapter {
         } else {
             None
         };
+        self.attach_fast_bundle(&mut cmd, env, &dirs, collector, boot_probe.is_some());
         if let Some(asked) = asked {
             cmd.env(RAILS_SLOTS_ASKED_ENV, asked);
         }
