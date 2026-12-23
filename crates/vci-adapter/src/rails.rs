@@ -2776,8 +2776,8 @@ type ReadOutput = Result<Observed, (Observed, String)>;
 type BatchOutputs = (BTreeMap<String, Observed>, BTreeMap<String, String>);
 
 /// The shared lines of a batch's boot or slot, by file name: their sha256
-/// (hex) and the lines, or why they cannot be read.
-type SharedLines = BTreeMap<String, std::sync::Arc<Result<(String, Vec<String>), String>>>;
+/// (hex) and raw file text, or why they cannot be read.
+type SharedLines = BTreeMap<String, std::sync::Arc<Result<(String, String), String>>>;
 
 /// The output a file's process wrote in a batch (`own`) put together with
 /// the lines it shares with the other files of its boot or slot, when it
@@ -2844,38 +2844,46 @@ fn merge_shared(
                 std::sync::Arc::new(
                     std::fs::read_to_string(&path)
                         .map(|t| {
-                            (
-                                hex::encode(Sha256::digest(t.as_bytes())),
-                                t.lines().map(str::to_owned).collect(),
-                            )
+                            let sha = hex::encode(Sha256::digest(t.as_bytes()));
+                            (sha, t)
                         })
                         .map_err(|e| format!("{path}: {e}")),
                 )
             })
             .clone()
     };
-    let (sha, lines) = entry.as_ref().as_ref().map_err(Clone::clone)?;
+    let (sha, raw) = entry.as_ref().as_ref().map_err(Clone::clone)?;
     if sha != want {
         return Err(format!(
             "batch/{name} does not have the sha256 the file's output names"
         ));
     }
-    let mut keep = vec![true; lines.len()];
-    for i in drop {
-        let slot = usize::try_from(i)
-            .ok()
-            .and_then(|i| keep.get_mut(i))
-            .ok_or_else(|| format!("batch/{name} has no line {i}"))?;
-        *slot = false;
-    }
-    let mut text =
-        String::with_capacity(own.len() + lines.iter().map(|l| l.len() + 1).sum::<usize>());
-    for (l, k) in lines.iter().zip(keep) {
-        if k {
-            text.push_str(l);
-            text.push('\n');
+    let mut text = if drop.is_empty() {
+        let mut s = String::with_capacity(raw.len() + own.len() + 1);
+        s.push_str(raw);
+        if !raw.is_empty() && !raw.ends_with('\n') {
+            s.push('\n');
         }
-    }
+        s
+    } else {
+        let lines: Vec<&str> = raw.lines().collect();
+        let mut keep = vec![true; lines.len()];
+        for i in drop {
+            let slot = usize::try_from(i)
+                .ok()
+                .and_then(|i| keep.get_mut(i))
+                .ok_or_else(|| format!("batch/{name} has no line {i}"))?;
+            *slot = false;
+        }
+        let mut s = String::with_capacity(raw.len() + own.len() + 1);
+        for (l, k) in lines.iter().zip(keep) {
+            if k {
+                s.push_str(l);
+                s.push('\n');
+            }
+        }
+        s
+    };
     for l in own.lines().filter(|l| !std::ptr::eq(*l, line)) {
         text.push_str(l);
         text.push('\n');
@@ -4208,6 +4216,12 @@ impl Adapter for RailsAdapter {
         );
         let last_ms = &hints.last_ms;
         let collector = self.collector_file()?;
+        // Reuse a fail-closed cached boot check before spawning collect-mode
+        // Ruby processes so warm runs skip writing light-probe.txt and
+        // capturing/writing the live Rails boot probe during boot.
+        if self.needs_boot_check() {
+            self.try_cached_boot_check(env);
+        }
         if files.len() < 2 || per_file_forced() {
             let out = per_file_jobs(files, self.jobs(), |f| self.run_one(&collector, f, env))?;
             self.finish_boot_check(env, out.exit_code, &out.files)?;
@@ -5029,6 +5043,37 @@ mod tests {
     }
 
     #[test]
+    fn merge_shared_empty_drop_fast_path_matches_full_shared_file() {
+        use sha2::{Digest, Sha256};
+        let t = tempfile::tempdir().unwrap();
+        let out = Utf8PathBuf::from_path_buf(t.path().to_owned()).unwrap();
+        std::fs::create_dir(out.join("batch")).unwrap();
+        let shared = [
+            r#"{"kind":"read","path":"/repo/config/boot.rb"}"#,
+            r#"{"kind":"external","name":"rack","version":"3.2.7","platform":"ruby"}"#,
+        ];
+        // Also cover a shared file without a trailing newline.
+        let text = shared.join("\n");
+        std::fs::write(out.join("batch/shared-9.jsonl"), &text).unwrap();
+        let sha = hex::encode(Sha256::digest(text.as_bytes()));
+        let own = [
+            r#"{"v":1,"kind":"meta","testId":"test/z_test.rb","adapter":"rails"}"#.to_owned(),
+            format!(r#"{{"kind":"shared","base":"shared-9.jsonl","sha256":"{sha}","drop":[]}}"#),
+            r#"{"kind":"result","state":"passed","tests":1,"failed":0,"skipped":0}"#.to_owned(),
+        ]
+        .join("\n")
+            + "\n";
+        let cache = std::sync::Mutex::new(SharedLines::default());
+        let (group, merged) = merge_shared(&own, &out, &cache).unwrap().unwrap();
+        assert_eq!(group, "shared-9.jsonl");
+        let z_name = format!("{}.jsonl", hex::encode(Sha256::digest(b"test/z_test.rb")));
+        let obs = parse_jsonl_text(&merged, &out.join(z_name));
+        assert_eq!(obs.reads.len(), 1);
+        assert_eq!(obs.externals.len(), 1);
+        assert!(obs.taints.is_empty(), "unexpected taints: {:?}", obs.taints);
+    }
+
+    #[test]
     fn probe_output_parses_and_rejects_garbage() {
         let gf = Utf8Path::new("/app/Gemfile");
         let p = parse_probe(
@@ -5364,8 +5409,11 @@ end
         std::fs::create_dir_all(proj.join("db")).unwrap();
         std::fs::create_dir_all(&collector_dir).unwrap();
 
-        std::fs::write(proj.join("Gemfile"), "source \"https://rubygems.org\"\ngem \"railties\"\n")
-            .unwrap();
+        std::fs::write(
+            proj.join("Gemfile"),
+            "source \"https://rubygems.org\"\ngem \"railties\"\n",
+        )
+        .unwrap();
         std::fs::write(
             proj.join("Gemfile.lock"),
             "GEM\n  specs:\n    railties (8.1.3)\n",
@@ -5373,7 +5421,11 @@ end
         .unwrap();
         std::fs::write(proj.join("config/environment.rb"), "# env\n").unwrap();
         std::fs::write(proj.join("config/application.rb"), "# app v1\n").unwrap();
-        std::fs::write(proj.join("config/database.yml"), "test:\n  adapter: sqlite3\n").unwrap();
+        std::fs::write(
+            proj.join("config/database.yml"),
+            "test:\n  adapter: sqlite3\n",
+        )
+        .unwrap();
         std::fs::write(proj.join("spec/rails_helper.rb"), "require 'spec_helper'\n").unwrap();
         std::fs::write(proj.join("spec/spec_helper.rb"), "# spec helper\n").unwrap();
         std::fs::write(proj.join("db/schema.rb"), "# schema v1\n").unwrap();
@@ -5401,7 +5453,11 @@ end
             .expect("valid boot check cache key");
 
         // Disabled via either env var.
-        for var in [RAILS_BOOT_CHECK_CACHE_ENV, "VCI_RAILS_PROBE_CACHE", "VCI_PROBE_CACHE"] {
+        for var in [
+            RAILS_BOOT_CHECK_CACHE_ENV,
+            "VCI_RAILS_PROBE_CACHE",
+            "VCI_PROBE_CACHE",
+        ] {
             let env_off: ChildEnv = Some(vec![
                 ("HOME".into(), base.as_str().into()),
                 (var.into(), "0".into()),
@@ -5416,7 +5472,10 @@ end
         let env_ign: ChildEnv = Some(vec![
             ("HOME".into(), base.as_str().into()),
             ("VCI_SIGNING_KEY".into(), "/tmp/other.key".into()),
-            ("OTEL_EXPORTER_OTLP_ENDPOINT".into(), "http://127.0.0.1:4318".into()),
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT".into(),
+                "http://127.0.0.1:4318".into(),
+            ),
             ("VCI_RAILS_BATCH".into(), "/tmp/batch".into()),
         ]);
         assert_eq!(a.boot_check_cache_key(&env_ign, &light).unwrap(), k0);
@@ -5439,8 +5498,11 @@ end
         assert_ne!(k_init, k_app);
 
         // Editing spec/rails_helper.rb invalidates key.
-        std::fs::write(proj.join("spec/rails_helper.rb"), "require 'spec_helper'\n# v2\n")
-            .unwrap();
+        std::fs::write(
+            proj.join("spec/rails_helper.rb"),
+            "require 'spec_helper'\n# v2\n",
+        )
+        .unwrap();
         let k_rh = a.boot_check_cache_key(&env0, &light).unwrap();
         assert_ne!(k_rh, k_init);
 
@@ -5594,7 +5656,12 @@ end
             .filter(|(k, _)| {
                 !matches!(
                     k.to_str(),
-                    Some("XDG_CACHE_HOME" | "VCI_PROBE_CACHE" | "VCI_RAILS_PROBE_CACHE" | "VCI_RAILS_BOOT_CHECK_CACHE")
+                    Some(
+                        "XDG_CACHE_HOME"
+                            | "VCI_PROBE_CACHE"
+                            | "VCI_RAILS_PROBE_CACHE"
+                            | "VCI_RAILS_BOOT_CHECK_CACHE"
+                    )
                 )
             })
             .collect();
