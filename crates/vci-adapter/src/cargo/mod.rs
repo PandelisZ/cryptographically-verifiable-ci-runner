@@ -51,6 +51,7 @@ pub(crate) mod config;
 pub(crate) mod depinfo;
 pub(crate) mod exec;
 mod lane;
+mod receipt;
 pub(crate) mod scan;
 pub(crate) mod sources;
 
@@ -793,7 +794,7 @@ fn parse_pkgid(id: &str) -> Option<PkgId> {
 }
 
 /// A `compiler-artifact` message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Artifact {
     package_id: String,
     manifest_path: Utf8PathBuf,
@@ -812,7 +813,7 @@ struct Artifact {
 }
 
 /// A `build-script-executed` message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct BuildRun {
     package_id: String,
     linked_libs: Vec<String>,
@@ -820,6 +821,22 @@ struct BuildRun {
     out_dir: Utf8PathBuf,
     /// `cargo::rustc-env` variables (also set for the package's tests).
     env: Vec<(String, String)>,
+}
+
+/// Locate the captured stdout file of a build script next to its `OUT_DIR`:
+/// `<parent>/output` in classic Cargo target layouts, or `<parent>/run/stdout`
+/// in Cargo 1.100+ build-dir layouts.
+fn build_script_output(out_dir: &Utf8Path) -> Option<Utf8PathBuf> {
+    let parent = out_dir.parent()?;
+    let classic = parent.join("output");
+    if classic.is_file() {
+        return Some(classic);
+    }
+    let new_layout = parent.join("run/stdout");
+    if new_layout.is_file() {
+        return Some(new_layout);
+    }
+    Some(classic)
 }
 
 /// Split cargo's stdout into JSON messages and everything else (the test
@@ -1603,6 +1620,7 @@ impl CargoAdapter {
         if pkgs.is_empty() {
             return Ok(vec![]);
         }
+        let _s = vci_core::span!(info, "vci.cargo.clean", packages = pkgs.len());
         let mut cmd = self.cargo_cmd(env);
         cmd.args(["clean", "--locked", "--target-dir"])
             .arg(ctx.target_dir.as_str());
@@ -1623,6 +1641,7 @@ impl CargoAdapter {
     /// What every unit of a run shares: the toolchain probe, the workspace,
     /// Cargo.lock, the repository's cargo config, the caches.
     fn run_ctx(&self, env: &ChildEnv) -> Result<RunCtx, AdapterError> {
+        let _s = vci_core::span!(info, "vci.cargo.run_ctx");
         let probe = self.probe(env)?;
         let ws = self.workspace(env)?;
         let lock = self.lock().map_err(|e| AdapterError::Parse {
@@ -1631,6 +1650,7 @@ impl CargoAdapter {
         })?;
         let repo_root = canonical(&repo_root_of(&self.project_dir));
         let cfg_files = self.config_files(env);
+        let has_bdir = has_build_dir(env, &cfg_files);
         let mut config = config::repo_facts(&cfg_files);
         let var = |k: &str| Self::child_var(env, k);
         config
@@ -1667,7 +1687,7 @@ impl CargoAdapter {
         let raw = |k: &str| Self::child_var_raw(env, k);
         let cargo_exe = exec::cargo_exe(&self.cargo, &probe.sysroot, &raw);
         let proxy_env = if cargo_exe.1 {
-            exec::proxy_env(self.cargo_cmd(env), raw("PATH"))
+            self.proxy_env_cached(env, &probe.sysroot)
         } else {
             vec![]
         };
@@ -1678,8 +1698,20 @@ impl CargoAdapter {
             repo_root.join(".vci/out"),
         ];
         excluded.extend(cargo_home.clone());
+        let crate_tree_cache_dirs = if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) {
+            vec![]
+        } else {
+            probe_cache_dirs(
+                &self.project_dir,
+                &self.raw_project_dir,
+                env,
+                CARGO_CRATE_TREE_CACHE_BUCKET,
+            )
+        };
         Ok(RunCtx {
             target_dir: ws.target_dir.join(VCI_TARGET_SUBDIR),
+            has_build_dir: has_bdir,
+            crate_tree_cache_dirs,
             excluded,
             cargo_home,
             repo_root,
@@ -1862,7 +1894,13 @@ impl CargoAdapter {
                             if src.starts_with("git+") {
                                 sources::verify_git(&dir, &p.name, &l.source)
                             } else if src.starts_with("registry+") || src.starts_with("sparse+") {
-                                sources::verify_registry(&dir, &p.name, &p.version, &l.checksum)
+                                sources::verify_registry_cached(
+                                    &dir,
+                                    &p.name,
+                                    &p.version,
+                                    &l.checksum,
+                                    &ctx.crate_tree_cache_dirs,
+                                )
                             } else {
                                 Err(format!(
                                     "{} {}: source {src} cannot be verified against Cargo.lock",
@@ -1984,11 +2022,7 @@ impl CargoAdapter {
         }
         // Build scripts: declared inputs, and native libraries.
         for r in runs {
-            let output = r
-                .out_dir
-                .parent()
-                .map(|d| d.join("output"))
-                .unwrap_or_default();
+            let output = build_script_output(&r.out_dir).unwrap_or_default();
             let decl = match std::fs::read_to_string(&output) {
                 Ok(t) => depinfo::parse_build_output(&t),
                 Err(e) => {
@@ -2232,6 +2266,7 @@ impl<K: Eq + Hash, V: Clone> Memo<K, V> {
 struct Caches {
     canonical: Memo<Utf8PathBuf, Utf8PathBuf>,
     walks: Memo<Utf8PathBuf, Arc<Walked>>,
+    dir_digests: Memo<Utf8PathBuf, Option<String>>,
     dep_info: Memo<Utf8PathBuf, Arc<Result<depinfo::DepInfo, String>>>,
     sources: Memo<(Utf8PathBuf, scan::Roles, Utf8PathBuf), Arc<SourceScan>>,
     manifests: Memo<Utf8PathBuf, Arc<Result<scan::Findings, String>>>,
@@ -2247,6 +2282,10 @@ struct RunCtx {
     lock: Vec<Locked>,
     repo_root: Utf8PathBuf,
     target_dir: Utf8PathBuf,
+    /// Whether `build.build-dir` or `CARGO_BUILD_BUILD_DIR` is configured.
+    has_build_dir: bool,
+    /// Directories for caching extracted `.crate` archive tree digests.
+    crate_tree_cache_dirs: Vec<Utf8PathBuf>,
     /// Never inputs (and left out of listings): the workspace target dir,
     /// the repository's `.git` and `.vci/out`, and `cargo_home`.
     excluded: Vec<Utf8PathBuf>,
@@ -2291,6 +2330,14 @@ impl RunCtx {
             let mut w = Walked::default();
             Walker::new(&self.repo_root, &self.excluded).walk(dir, &mut w.o, &mut w.problems);
             Arc::new(w)
+        })
+    }
+
+    /// Cryptographic directory-tree digest of `dir` (memoized across receipts
+    /// in the same run).
+    fn dir_digest(&self, dir: &Utf8Path) -> Option<String> {
+        self.caches.dir_digests.get(dir, || {
+            receipt::dir_tree_digest(dir, &self.repo_root, &self.excluded)
         })
     }
 
@@ -2379,8 +2426,17 @@ impl RunCtx {
 const CARGO_PROBE_CACHE_ENV: &str = "VCI_CARGO_PROBE_CACHE";
 const CARGO_PROBE_CACHE_BUCKET: &str = "cargo-probe-v1";
 const CARGO_WORKSPACE_CACHE_BUCKET: &str = "cargo-workspace-v1";
+const CARGO_PROXY_ENV_CACHE_BUCKET: &str = "cargo-proxy-env-v1";
+const CARGO_CRATE_TREE_CACHE_BUCKET: &str = "cargo-crate-tree-v1";
 const CARGO_MAX_RUSTUP_TOOLCHAINS: usize = 64;
 const CARGO_MAX_GLOB_ENTRIES: usize = 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CargoProxyEnvCacheEntry {
+    sysroot: String,
+    sysroot_stat: StatFingerprint,
+    proxy_env: Vec<(String, String)>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CargoProbeCacheEntry {
@@ -2836,6 +2892,88 @@ impl CargoAdapter {
         write_checked_cache(&dirs, key, &entry);
     }
 
+    fn proxy_env_cache_key(&self, env: &ChildEnv, sysroot: &Utf8Path) -> Option<String> {
+        if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) {
+            return None;
+        }
+        let cargo_id = resolve_native_executable(&self.cargo, env)?;
+        let sysroot_stat = stat_fingerprint(sysroot.as_std_path())?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"vci-cargo-proxy-env-v1\0");
+        hash_str(&mut hasher, "os", std::env::consts::OS);
+        hash_str(&mut hasher, "arch", std::env::consts::ARCH);
+        hash_str(&mut hasher, "project", self.project_dir.as_str());
+        hash_str(
+            &mut hasher,
+            "repo",
+            repo_root_of(&self.project_dir).as_str(),
+        );
+        hasher.update(serde_json::to_vec(&cargo_id).ok()?);
+        hasher.update(b"\0");
+        hash_str(&mut hasher, "sysroot", sysroot.as_str());
+        hasher.update(serde_json::to_vec(&sysroot_stat).ok()?);
+        hasher.update(b"\0");
+        let cargo_bin = sysroot_bin(sysroot.as_str(), "cargo");
+        if cargo_bin.exists() {
+            let id = native_binary_identity_at(&cargo_bin)?;
+            hasher.update(serde_json::to_vec(&id).ok()?);
+            hasher.update(b"\0");
+        }
+        hash_rustup_context(&mut hasher, &self.project_dir, env)?;
+        hash_env_matching(&mut hasher, env, |k| {
+            matches!(
+                k,
+                "PATH"
+                    | "HOME"
+                    | "USERPROFILE"
+                    | "RUST_RECURSION_COUNT"
+                    | "LD_LIBRARY_PATH"
+                    | "DYLD_LIBRARY_PATH"
+                    | "DYLD_FALLBACK_LIBRARY_PATH"
+            ) || k.starts_with("RUSTUP_")
+                || k.starts_with("CARGO_")
+        });
+        Some(hex::encode(hasher.finalize()))
+    }
+
+    fn proxy_env_cached(&self, env: &ChildEnv, sysroot: &Utf8Path) -> Vec<(String, String)> {
+        let key = self.proxy_env_cache_key(env, sysroot);
+        if let Some(ref k) = key {
+            let dirs = probe_cache_dirs(
+                &self.project_dir,
+                &self.raw_project_dir,
+                env,
+                CARGO_PROXY_ENV_CACHE_BUCKET,
+            );
+            if let Some(entry) = read_checked_cache::<CargoProxyEnvCacheEntry>(&dirs, k)
+                && entry.sysroot == sysroot.as_str()
+                && stat_fingerprint(Path::new(&entry.sysroot)).as_ref() == Some(&entry.sysroot_stat)
+            {
+                return entry.proxy_env;
+            }
+        }
+        let _s = vci_core::span!(info, "vci.cargo.proxy_env");
+        let raw_path = Self::child_var_raw(env, "PATH");
+        let out = exec::proxy_env(self.cargo_cmd(env), raw_path);
+        if let Some(ref k) = key
+            && let Some(sysroot_stat) = stat_fingerprint(sysroot.as_std_path())
+        {
+            let dirs = probe_cache_dirs(
+                &self.project_dir,
+                &self.raw_project_dir,
+                env,
+                CARGO_PROXY_ENV_CACHE_BUCKET,
+            );
+            let entry = CargoProxyEnvCacheEntry {
+                sysroot: sysroot.to_string(),
+                sysroot_stat,
+                proxy_env: out.clone(),
+            };
+            write_checked_cache(&dirs, k, &entry);
+        }
+        out
+    }
+
     fn workspace_cache_key(&self, env: &ChildEnv) -> Option<String> {
         if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) {
             return None;
@@ -3079,20 +3217,71 @@ impl Adapter for CargoAdapter {
     /// and a fresh TMPDIR, several units at once (see [`lane`]). Doctests:
     /// `cargo test --doc` in the lane.
     fn run_collect(&self, files: &[String], env: &ChildEnv) -> Result<RunOutput, AdapterError> {
+        let _s = vci_core::span!(info, "vci.cargo.run_collect", units = files.len());
         let ctx = self.run_ctx(env)?;
         // Clean only the workspace members named by `files` and their
         // transitive in-repo dependencies (normal, build, and root dev-deps).
         // Any other in-repo package unexpectedly reused is caught by the lane
         // retry and analysis taint checks.
         let pkgs = lane::clean_packages_for_units(files, &self.project_dir, &ctx);
-        let cfg_files = self.config_files(env);
-        if !ctx.target_dir.exists() && !has_build_dir(env, &cfg_files) {
+        let mut pre_warmed = None;
+        let mut verified_pkgs = BTreeSet::new();
+        if !ctx.target_dir.exists() && !ctx.has_build_dir {
             lock(&ctx.cleaned).extend(pkgs.iter().cloned());
+        } else if let Some(plan) = receipt::plan_receipts(self, files, env, &ctx, &pkgs) {
+            for key in &plan.stale_keys {
+                receipt::remove_receipt(&ctx.target_dir, key);
+            }
+            if !plan.dirty_pkgs.is_empty() {
+                let block = self.clean(&plan.dirty_pkgs, env, &ctx)?;
+                let _ = std::io::stderr().write_all(&block);
+            }
+            lock(&ctx.cleaned).extend(plan.verified_pkgs.iter().cloned());
+            verified_pkgs = plan.verified_pkgs;
+            pre_warmed = Some(plan.verified_warmed);
         } else {
             let block = self.clean(&pkgs, env, &ctx)?;
             let _ = std::io::stderr().write_all(&block);
         }
-        let results = self.run_units(files, env, &ctx, true)?;
+        let mut fresh_records = Vec::new();
+        let results = self.run_units(
+            files,
+            env,
+            &ctx,
+            true,
+            pre_warmed,
+            &verified_pkgs,
+            Some(&mut fresh_records),
+        )?;
+        if !fresh_records.is_empty() {
+            // Only persist receipts for packages whose every analysed unit in
+            // this run passed cleanly without taints.
+            let mut pkg_ok: BTreeMap<Utf8PathBuf, bool> = BTreeMap::new();
+            for (code, o) in &results {
+                let Some((pkg_rel, _)) = parse_unit(&o.test_id) else {
+                    continue;
+                };
+                let dir = ctx.canon(&self.project_dir.join(&pkg_rel));
+                let ok = *code == Some(0) && o.taints.is_empty();
+                pkg_ok.entry(dir).and_modify(|v| *v &= ok).or_insert(ok);
+            }
+            let clean_pkg_dirs: BTreeSet<Utf8PathBuf> = pkg_ok
+                .iter()
+                .filter_map(|(d, &ok)| ok.then_some(d.clone()))
+                .collect();
+            let failed_pkg_dirs: BTreeSet<Utf8PathBuf> = pkg_ok
+                .into_iter()
+                .filter_map(|(d, ok)| (!ok).then_some(d))
+                .collect();
+            receipt::write_fresh_receipts(
+                self,
+                env,
+                &ctx,
+                &fresh_records,
+                &clean_pkg_dirs,
+                &failed_pkg_dirs,
+            );
+        }
         let exit = fold_exit(results.iter().map(|(c, _)| *c));
         Ok(RunOutput {
             exit_code: exit,
@@ -3121,7 +3310,8 @@ impl Adapter for CargoAdapter {
                 return self.run_plain_serial(files, env);
             }
         };
-        let results = self.run_units(files, env, &ctx, false)?;
+        let empty = BTreeSet::new();
+        let results = self.run_units(files, env, &ctx, false, None, &empty, None)?;
         Ok(fold_exit(results.iter().map(|(c, _)| *c)))
     }
 
@@ -3267,6 +3457,29 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert_eq!(runs[0].out_dir, Utf8PathBuf::from("/t/build/c-2/out"));
         assert!(text.contains("{\"not\":\"a message\"}"));
         assert!(text.contains("test result: ok."));
+    }
+
+    #[test]
+    fn build_script_output_supports_classic_and_new_cargo_layouts() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(t.path()).unwrap();
+
+        let classic_out = root.join("classic/out");
+        std::fs::create_dir_all(&classic_out).unwrap();
+        std::fs::write(root.join("classic/output"), "cargo::rerun-if-changed=a").unwrap();
+        assert_eq!(
+            build_script_output(&classic_out),
+            Some(root.join("classic/output"))
+        );
+
+        let new_out = root.join("new/out");
+        std::fs::create_dir_all(&new_out).unwrap();
+        std::fs::create_dir_all(root.join("new/run")).unwrap();
+        std::fs::write(root.join("new/run/stdout"), "cargo::rerun-if-changed=b").unwrap();
+        assert_eq!(
+            build_script_output(&new_out),
+            Some(root.join("new/run/stdout"))
+        );
     }
 
     #[test]
@@ -3619,5 +3832,21 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         std::fs::write(ws.join("crates/b/src/lib.rs"), "#[test] fn ok_b() {}\n").unwrap();
         let k_ws_2 = a3.workspace_cache_key(&env).unwrap();
         assert_ne!(k_ws_1, k_ws_2);
+
+        // Proxy env cache key tracks PATH / RUSTUP_TOOLCHAIN and respects VCI_CARGO_PROBE_CACHE=0.
+        let probe = a3.probe(&env).unwrap();
+        let pk0 = a3.proxy_env_cache_key(&env, &probe.sysroot).unwrap();
+        let mut path_vars = base_vars.clone();
+        path_vars.push((
+            OsString::from("RUSTUP_TOOLCHAIN"),
+            OsString::from("nightly"),
+        ));
+        let path_env: ChildEnv = Some(path_vars);
+        let pk1 = a3.proxy_env_cache_key(&path_env, &probe.sysroot).unwrap();
+        assert_ne!(pk0, pk1);
+        let mut off_vars = base_vars;
+        off_vars.push((OsString::from("VCI_CARGO_PROBE_CACHE"), OsString::from("0")));
+        let off_env: ChildEnv = Some(off_vars);
+        assert!(a3.proxy_env_cache_key(&off_env, &probe.sysroot).is_none());
     }
 }

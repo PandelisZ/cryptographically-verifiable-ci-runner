@@ -1,0 +1,1617 @@
+//! Content-addressed build receipts for `target/vci`.
+//!
+//! `vci run` normally cleans every in-repo crate in `target/vci` before
+//! compiling so Cargo's mtime-based incremental reuse can never attest a stale
+//! build (a file restored with an older mtime, a build script reading an
+//! undeclared file in its package directory or an env var without
+//! `rerun-if-env-changed`, or a proc macro reading an env var).
+//!
+//! After a clean, taint-free, passing build inside `target/vci`, vci records a
+//! cryptographic [`BuildReceipt`] under `<target_dir>/.vci-receipts/v1/`. On a
+//! later `vci run`, a package whose receipt verifies 100% live against disk
+//! (full SHA-256 of every file and directory listing in its package dir and
+//! transitive in-repo dependencies, full SHA-256 of every external-to-package
+//! dep-info / `rerun-if-changed` / `build.rs` `path_ref` input, full sorted
+//! `ChildEnv`, toolchain & Cargo config digests, exact feature-unification
+//! graph, and output artifact + `.d` + `OUT_DIR` identities) is proven
+//! bit-for-bit fresh without spawning `cargo clean -p` or `cargo test --no-run`.
+//!
+//! Test executables are ALWAYS executed fresh and `analyse()` ALWAYS runs
+//! fresh (including `$CARGO_HOME` external-source verification). Any edit —
+//! even with an older mtime — invalidates the affected package and every
+//! reverse-dependent whose receipt hashes it, falling back to `cargo clean -p`
+//! and recompilation.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::io::{Read as _, Seek as _, SeekFrom};
+
+use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use super::lane::{
+    MemberGraph, PkgFeatureGraph, analyze_member_graph, clean_packages_for_units, is_custom_build,
+    is_lib_like, member_lock_index, resolve_pkgid_in_lock,
+};
+use super::{
+    Artifact, BuildRun, CargoAdapter, Package, RunCtx, UNWALKED, UnitKind, canonical, child_vars,
+    depinfo, hash_cargo_configs, hash_rustup_context, hash_str, is_rustup_proxy, parse_pkgid,
+    parse_unit, repo_root_of, rustc_sysroot, rustc_used, scan, sha256_file_hex, sysroot_bin,
+    through_links,
+};
+use crate::ChildEnv;
+use crate::golang::normalise;
+use crate::pytest::{
+    StatFingerprint, env_var_pub, hash_optional_file, hash_required_file,
+    native_binary_identity_at, read_checked_cache, resolve_native_executable, stat_fingerprint,
+    write_checked_cache,
+};
+
+/// Opt-out environment variable: set `VCI_CARGO_BUILD_CACHE=0` to disable
+/// verified build receipts and always run `cargo clean -p` + rebuild.
+pub(crate) const CARGO_BUILD_CACHE_ENV: &str = "VCI_CARGO_BUILD_CACHE";
+
+const RECEIPT_DIR_REL: &str = ".vci-receipts/v1";
+const MAX_DIR_FILES: usize = 8192;
+const MAX_DIR_BYTES: u64 = 128 * 1024 * 1024;
+const FULL_HASH_ARTIFACT_LIMIT: u64 = 512 * 1024;
+const EDGE_HASH_BYTES: usize = 64 * 1024;
+
+pub(crate) fn build_cache_disabled(env: &ChildEnv) -> bool {
+    let is_zero = |v: Option<OsString>| v.as_deref() == Some(OsStr::new("0"));
+    is_zero(env_var_pub(env, CARGO_BUILD_CACHE_ENV))
+        || is_zero(std::env::var_os(CARGO_BUILD_CACHE_ENV))
+}
+
+pub(crate) fn receipt_dirs(target_dir: &Utf8Path) -> Vec<Utf8PathBuf> {
+    vec![target_dir.join(RECEIPT_DIR_REL)]
+}
+
+pub(crate) fn remove_receipt(target_dir: &Utf8Path, key: &str) {
+    let p = target_dir.join(RECEIPT_DIR_REL).join(format!("{key}.json"));
+    let _ = std::fs::remove_file(p);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ReceiptKind {
+    /// Package compiled as a `cargo test --no-run` root (includes test
+    /// harnesses, own lib/bins/custom-build, and transitive dep artifacts).
+    RootTest,
+    /// Package compiled as a non-test library/build-script dependency (no test
+    /// harnesses; valid for downstream dependents and `--doc` builds).
+    DepLib,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum ExtraInput {
+    File {
+        path: Utf8PathBuf,
+        sha256: String,
+        symlink_target: Option<String>,
+    },
+    Dir {
+        path: Utf8PathBuf,
+        digest: String,
+    },
+    Absent {
+        path: Utf8PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ArtifactIdentity {
+    path: Utf8PathBuf,
+    stat: StatFingerprint,
+    /// Full SHA-256 for small files (and on non-Unix); edge SHA-256 (first +
+    /// last 64 KiB) for large binaries on Unix where `stat.ctime` is
+    /// kernel-enforced.
+    full_hash: bool,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct BuildReceipt {
+    kind: ReceiptKind,
+    pkg_id: String,
+    pkg_name: String,
+    pkg_version: String,
+    feature_graph_digest: String,
+    /// Every in-repo `(name, version)` package covered by this receipt.
+    pub(crate) in_repo_pkgs: BTreeSet<(String, String)>,
+    /// Canonical in-repo package directory -> full cryptographic tree digest.
+    in_repo_dirs: BTreeMap<Utf8PathBuf, String>,
+    /// External-to-package inputs (dep-info files, symlinks, build-script
+    /// `rerun-if-changed`, build.rs/proc-macro `path_refs`).
+    extra_inputs: Vec<ExtraInput>,
+    /// Compiled output artifacts, `.d` dep-info files, and build-script
+    /// `output` files in `target/vci`.
+    outputs: Vec<ArtifactIdentity>,
+    /// Build-script `OUT_DIR` directories -> full cryptographic tree digest.
+    out_dirs: BTreeMap<Utf8PathBuf, String>,
+    pub(crate) arts: Vec<Artifact>,
+    pub(crate) runs: Vec<BuildRun>,
+    pub(crate) rustc_used: Option<String>,
+    pub(crate) used_sysroot: Option<Utf8PathBuf>,
+}
+
+/// Cryptographic digest of a directory tree (sorted entry names, file types,
+/// symlink targets, and full SHA-256 of every file's contents; never trusts
+/// mtime). Returns `None` on unreadable entries, symlinks escaping `repo_root`
+/// or into `excluded`, nested `.git`/unwalked dirs, or oversized trees.
+pub(crate) fn dir_tree_digest(
+    root: &Utf8Path,
+    repo_root: &Utf8Path,
+    excluded: &[Utf8PathBuf],
+) -> Option<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"vci-cargo-tree-v1\0");
+    let mut visited: BTreeSet<Utf8PathBuf> = BTreeSet::new();
+    let mut stack: Vec<Utf8PathBuf> = vec![root.to_owned()];
+    let mut file_count = 0usize;
+    let mut byte_count = 0u64;
+
+    while let Some(dir) = stack.pop() {
+        let canon = canonical(&dir);
+        if !visited.insert(canon) {
+            continue;
+        }
+        hash_str(&mut hasher, "dir", dir.as_str());
+        let mut entries: Vec<(String, Utf8PathBuf, std::fs::FileType)> = Vec::new();
+        for ent in dir.read_dir_utf8().ok()? {
+            let ent = ent.ok()?;
+            let p = ent.path().to_owned();
+            if excluded.contains(&p) {
+                continue;
+            }
+            let ft = ent.file_type().ok()?;
+            let name = ent.file_name().to_owned();
+            if name == ".git" && p == repo_root.join(".git") {
+                continue;
+            }
+            if ft.is_dir() && (name == ".git" || UNWALKED.contains(&name.as_str())) {
+                return None;
+            }
+            entries.push((name, p, ft));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        hasher.update((entries.len() as u64).to_le_bytes());
+
+        // Push subdirectories in reverse order so the stack pops them in
+        // sorted order.
+        let mut subdirs: Vec<Utf8PathBuf> = Vec::new();
+        for (name, p, ft) in entries {
+            hash_str(&mut hasher, "ent", &name);
+            if ft.is_dir() {
+                hasher.update(b"d\0");
+                subdirs.push(p);
+            } else if ft.is_symlink() {
+                let target = std::fs::read_link(p.as_std_path()).ok()?;
+                let target_s = target.to_str()?;
+                hasher.update(b"l");
+                hash_str(&mut hasher, "to", target_s);
+                if std::fs::metadata(p.as_std_path()).is_ok_and(|m| m.is_dir()) {
+                    let resolved = canonical(&p);
+                    if !resolved.starts_with(repo_root)
+                        || excluded.iter().any(|x| resolved.starts_with(x))
+                    {
+                        return None;
+                    }
+                    subdirs.push(resolved);
+                } else if std::fs::metadata(p.as_std_path()).is_ok_and(|m| m.is_file()) {
+                    let resolved = canonical(&p);
+                    if !resolved.starts_with(repo_root) {
+                        return None;
+                    }
+                    let bytes = std::fs::read(p.as_std_path()).ok()?;
+                    file_count += 1;
+                    byte_count = byte_count.saturating_add(bytes.len() as u64);
+                    if file_count > MAX_DIR_FILES || byte_count > MAX_DIR_BYTES {
+                        return None;
+                    }
+                    hasher.update((bytes.len() as u64).to_le_bytes());
+                    hasher.update(Sha256::digest(&bytes));
+                }
+            } else if ft.is_file() {
+                let bytes = std::fs::read(p.as_std_path()).ok()?;
+                file_count += 1;
+                byte_count = byte_count.saturating_add(bytes.len() as u64);
+                if file_count > MAX_DIR_FILES || byte_count > MAX_DIR_BYTES {
+                    return None;
+                }
+                hasher.update(b"f");
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(Sha256::digest(&bytes));
+            } else {
+                return None;
+            }
+        }
+        for sd in subdirs.into_iter().rev() {
+            stack.push(sd);
+        }
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn artifact_identity(path: &Utf8Path) -> Option<ArtifactIdentity> {
+    let std_p = path.as_std_path();
+    let meta = std::fs::symlink_metadata(std_p).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let stat = stat_fingerprint(std_p)?;
+    let len = meta.len();
+    let full_hash = !cfg!(unix) || len <= FULL_HASH_ARTIFACT_LIMIT;
+    let sha256 = if full_hash {
+        let bytes = std::fs::read(std_p).ok()?;
+        hex::encode(Sha256::digest(&bytes))
+    } else {
+        let mut f = std::fs::File::open(std_p).ok()?;
+        let edge = EDGE_HASH_BYTES.min(len as usize);
+        let mut head = vec![0u8; edge];
+        f.read_exact(&mut head).ok()?;
+        let mut h = Sha256::new();
+        h.update(len.to_le_bytes());
+        h.update(&head);
+        if len > edge as u64 {
+            let mut tail = vec![0u8; edge];
+            f.seek(SeekFrom::End(-(edge as i64))).ok()?;
+            f.read_exact(&mut tail).ok()?;
+            h.update(&tail);
+        }
+        hex::encode(h.finalize())
+    };
+    Some(ArtifactIdentity {
+        path: path.to_owned(),
+        stat,
+        full_hash,
+        sha256,
+    })
+}
+
+fn verify_artifact_identity(expected: &ArtifactIdentity) -> bool {
+    let std_p = expected.path.as_std_path();
+    let Some(stat) = stat_fingerprint(std_p) else {
+        return false;
+    };
+    if stat != expected.stat {
+        return false;
+    }
+    let Some(got) = artifact_identity(&expected.path) else {
+        return false;
+    };
+    got == *expected
+}
+
+fn capture_extra_input(path: &Utf8Path, ctx: &RunCtx) -> Option<ExtraInput> {
+    match std::fs::symlink_metadata(path.as_std_path()) {
+        Ok(m) => {
+            let ft = m.file_type();
+            if ft.is_dir() {
+                let digest = ctx.dir_digest(path)?;
+                Some(ExtraInput::Dir {
+                    path: path.to_owned(),
+                    digest,
+                })
+            } else if ft.is_symlink() {
+                let target = std::fs::read_link(path.as_std_path())
+                    .ok()?
+                    .to_str()?
+                    .to_owned();
+                if std::fs::metadata(path.as_std_path()).is_ok_and(|tm| tm.is_dir()) {
+                    let digest = ctx.dir_digest(path)?;
+                    Some(ExtraInput::Dir {
+                        path: path.to_owned(),
+                        digest,
+                    })
+                } else {
+                    let sha256 = sha256_file_hex(path.as_std_path())?;
+                    Some(ExtraInput::File {
+                        path: path.to_owned(),
+                        sha256,
+                        symlink_target: Some(target),
+                    })
+                }
+            } else if ft.is_file() {
+                let sha256 = sha256_file_hex(path.as_std_path())?;
+                Some(ExtraInput::File {
+                    path: path.to_owned(),
+                    sha256,
+                    symlink_target: None,
+                })
+            } else {
+                None
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(ExtraInput::Absent {
+            path: path.to_owned(),
+        }),
+        Err(_) => None,
+    }
+}
+
+fn verify_extra_input(expected: &ExtraInput, ctx: &RunCtx) -> bool {
+    match expected {
+        ExtraInput::Absent { path } => matches!(
+            std::fs::symlink_metadata(path.as_std_path()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ),
+        ExtraInput::Dir { path, digest } => {
+            ctx.dir_digest(path).as_deref() == Some(digest.as_str())
+        }
+        ExtraInput::File {
+            path,
+            sha256,
+            symlink_target,
+        } => {
+            let Ok(m) = std::fs::symlink_metadata(path.as_std_path()) else {
+                return false;
+            };
+            match symlink_target {
+                Some(want_target) => {
+                    if !m.file_type().is_symlink() {
+                        return false;
+                    }
+                    let got_target = std::fs::read_link(path.as_std_path())
+                        .ok()
+                        .and_then(|p| p.to_str().map(str::to_owned));
+                    if got_target.as_deref() != Some(want_target.as_str()) {
+                        return false;
+                    }
+                }
+                None => {
+                    if !m.file_type().is_file() {
+                        return false;
+                    }
+                }
+            }
+            sha256_file_hex(path.as_std_path()).as_deref() == Some(sha256.as_str())
+        }
+    }
+}
+
+/// Global cryptographic fingerprint of the Cargo/rustc toolchain, complete
+/// child environment, root manifests, Cargo config files, and
+/// `.rustc_info.json`. Returns `None` if receipts cannot be safely keyed (for
+/// example, a shell-script `VCI_CARGO` wrapper or missing `.rustc_info.json`).
+pub(crate) fn build_env_key(
+    adapter: &CargoAdapter,
+    env: &ChildEnv,
+    ctx: &RunCtx,
+) -> Option<String> {
+    if ctx.has_build_dir || build_cache_disabled(env) {
+        return None;
+    }
+    let cargo_id = resolve_native_executable(&adapter.cargo, env)?;
+    let rustc = adapter.rustc_for(env);
+    let rustc_id = resolve_native_executable(&rustc, env)?;
+    let rustc_info = ctx.target_dir.join(".rustc_info.json");
+    if !rustc_info.is_file() {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"vci-cargo-build-receipt-v1\0");
+    hash_str(&mut hasher, "os", std::env::consts::OS);
+    hash_str(&mut hasher, "arch", std::env::consts::ARCH);
+    hash_str(&mut hasher, "project", adapter.project_dir.as_str());
+    hash_str(&mut hasher, "repo", ctx.repo_root.as_str());
+    hash_str(&mut hasher, "target_dir", ctx.target_dir.as_str());
+
+    hasher.update(serde_json::to_vec(&cargo_id).ok()?);
+    hasher.update(b"\0");
+    hasher.update(serde_json::to_vec(&rustc_id).ok()?);
+    hasher.update(b"\0");
+
+    if is_rustup_proxy(&cargo_id) || is_rustup_proxy(&rustc_id) {
+        hash_rustup_context(&mut hasher, &adapter.project_dir, env)?;
+    }
+
+    hash_str(&mut hasher, "runner", &ctx.probe.versions.runner);
+    hash_str(&mut hasher, "cargo_ver", &ctx.probe.versions.cargo);
+    hash_str(&mut hasher, "host", &ctx.probe.versions.rust_host);
+    hasher.update(serde_json::to_vec(&ctx.probe.versions.rust_cfg).ok()?);
+    hasher.update(b"\0");
+    hasher.update(serde_json::to_vec(&ctx.probe.rustflags).ok()?);
+    hasher.update(b"\0");
+
+    let sysroot_stat = stat_fingerprint(ctx.probe.sysroot.as_std_path())?;
+    let sysroot_rustc =
+        native_binary_identity_at(&sysroot_bin(ctx.probe.sysroot.as_str(), "rustc"))?;
+    hasher.update(serde_json::to_vec(&sysroot_stat).ok()?);
+    hasher.update(b"\0");
+    hasher.update(serde_json::to_vec(&sysroot_rustc).ok()?);
+    hasher.update(b"\0");
+
+    if let Some(used_sys) = rustc_sysroot(&ctx.target_dir) {
+        let used_stat = stat_fingerprint(used_sys.as_std_path())?;
+        let used_rustc = native_binary_identity_at(&sysroot_bin(used_sys.as_str(), "rustc"))?;
+        hash_str(&mut hasher, "used_sysroot", used_sys.as_str());
+        hasher.update(serde_json::to_vec(&used_stat).ok()?);
+        hasher.update(b"\0");
+        hasher.update(serde_json::to_vec(&used_rustc).ok()?);
+        hasher.update(b"\0");
+    } else {
+        hasher.update(b"used_sysroot=none\0");
+    }
+
+    hash_required_file(&mut hasher, "rustc-info", rustc_info.as_std_path()).ok()?;
+    hash_required_file(
+        &mut hasher,
+        "root-cargo-toml",
+        adapter.project_dir.join("Cargo.toml").as_std_path(),
+    )
+    .ok()?;
+    hash_required_file(
+        &mut hasher,
+        "root-cargo-lock",
+        adapter.project_dir.join("Cargo.lock").as_std_path(),
+    )
+    .ok()?;
+    hash_cargo_configs(&mut hasher, &adapter.project_dir, env)?;
+    for d in adapter.project_dir.ancestors() {
+        hash_optional_file(
+            &mut hasher,
+            "rust-toolchain.toml",
+            d.join("rust-toolchain.toml").as_std_path(),
+        )
+        .ok()?;
+        hash_optional_file(
+            &mut hasher,
+            "rust-toolchain",
+            d.join("rust-toolchain").as_std_path(),
+        )
+        .ok()?;
+    }
+
+    // Complete child environment: every variable cargo, rustc, build scripts,
+    // and proc macros could observe.
+    let mut vars = child_vars(env);
+    vars.sort();
+    hasher.update(b"env:");
+    hasher.update((vars.len() as u64).to_le_bytes());
+    for (k, v) in vars {
+        hash_str(&mut hasher, "k", &k);
+        hash_str(&mut hasher, "v", &v);
+    }
+    hasher.update(b"\0");
+
+    // Ensure repo_root_of consistency.
+    hash_str(
+        &mut hasher,
+        "repo_raw",
+        repo_root_of(&adapter.project_dir).as_str(),
+    );
+
+    Some(hex::encode(hasher.finalize()))
+}
+
+pub(crate) fn feature_graph_digest(graph: &PkgFeatureGraph) -> Option<String> {
+    let bytes = serde_json::to_vec(graph).ok()?;
+    Some(hex::encode(Sha256::digest(&bytes)))
+}
+
+pub(crate) fn receipt_key(
+    env_key: &str,
+    kind: ReceiptKind,
+    pkg: &Package,
+    graph_digest: &str,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"vci-cargo-receipt-key-v1\0");
+    hash_str(&mut h, "env", env_key);
+    hash_str(
+        &mut h,
+        "kind",
+        match kind {
+            ReceiptKind::RootTest => "root-test",
+            ReceiptKind::DepLib => "dep-lib",
+        },
+    );
+    hash_str(&mut h, "pkg_id", &pkg.id);
+    hash_str(&mut h, "pkg_name", &pkg.name);
+    hash_str(&mut h, "pkg_ver", &pkg.version);
+    hash_str(&mut h, "manifest", &pkg.manifest_path);
+    hash_str(&mut h, "graph", graph_digest);
+    hex::encode(h.finalize())
+}
+
+fn verify_receipt(
+    receipt: &BuildReceipt,
+    kind: ReceiptKind,
+    pkg: &Package,
+    graph_digest: &str,
+    ctx: &RunCtx,
+) -> bool {
+    if receipt.kind != kind
+        || receipt.pkg_id != pkg.id
+        || receipt.pkg_name != pkg.name
+        || receipt.pkg_version != pkg.version
+        || receipt.feature_graph_digest != graph_digest
+    {
+        return false;
+    }
+    if receipt.arts.is_empty() {
+        return false;
+    }
+    if receipt.rustc_used != rustc_used(&ctx.target_dir) {
+        return false;
+    }
+    if receipt.used_sysroot != rustc_sysroot(&ctx.target_dir) {
+        return false;
+    }
+    for (dir, expected_digest) in &receipt.in_repo_dirs {
+        if ctx.dir_digest(dir).as_deref() != Some(expected_digest.as_str()) {
+            return false;
+        }
+    }
+    for extra in &receipt.extra_inputs {
+        if !verify_extra_input(extra, ctx) {
+            return false;
+        }
+    }
+    for out in &receipt.outputs {
+        if !verify_artifact_identity(out) {
+            return false;
+        }
+    }
+    for (out_dir, expected_digest) in &receipt.out_dirs {
+        if dir_tree_digest(out_dir, &ctx.target_dir, &[]).as_deref()
+            != Some(expected_digest.as_str())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Slice a batch's `(arts, runs)` to one package's complete package slice for
+/// receipt storage (`RootTest` includes all targets of `pkg` plus transitive
+/// non-test deps; `DepLib` includes only non-test lib/custom-build artifacts
+/// in `graph.reach`).
+pub(crate) fn slice_package_batch(
+    kind: ReceiptKind,
+    pkg: &Package,
+    graph: &PkgFeatureGraph,
+    arts: &[Artifact],
+    runs: &[BuildRun],
+    ctx: &RunCtx,
+) -> Option<(Vec<Artifact>, Vec<BuildRun>)> {
+    let mut pkg_arts = Vec::new();
+    for a in arts {
+        if kind == ReceiptKind::RootTest && a.package_id == pkg.id {
+            pkg_arts.push(a.clone());
+            continue;
+        }
+        let pid = parse_pkgid(&a.package_id)?;
+        let idx = resolve_pkgid_in_lock(&ctx.lock, &pid)?;
+        if graph.reach.contains(&idx) && !a.test_profile && (is_lib_like(a) || is_custom_build(a)) {
+            pkg_arts.push(a.clone());
+        }
+    }
+    if pkg_arts.is_empty() {
+        return None;
+    }
+    if kind == ReceiptKind::DepLib {
+        let has_own_lib = pkg.targets.iter().any(|t| {
+            t.kind
+                .iter()
+                .any(|k| super::LIB_KINDS.contains(&k.as_str()))
+        });
+        if has_own_lib
+            && !pkg_arts
+                .iter()
+                .any(|a| a.package_id == pkg.id && !a.test_profile && is_lib_like(a))
+        {
+            return None;
+        }
+    }
+    let mut pkg_runs = Vec::new();
+    for r in runs {
+        if kind == ReceiptKind::RootTest && r.package_id == pkg.id {
+            pkg_runs.push(r.clone());
+            continue;
+        }
+        let pid = parse_pkgid(&r.package_id)?;
+        let idx = resolve_pkgid_in_lock(&ctx.lock, &pid)?;
+        if graph.reach.contains(&idx) {
+            pkg_runs.push(r.clone());
+        }
+    }
+    Some((pkg_arts, pkg_runs))
+}
+
+/// Construct a [`BuildReceipt`] for one freshly built, taint-free package
+/// slice. Returns `None` if any input/output cannot be captured cleanly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_receipt(
+    kind: ReceiptKind,
+    pkg: &Package,
+    _graph: &PkgFeatureGraph,
+    graph_digest: &str,
+    arts: Vec<Artifact>,
+    runs: Vec<BuildRun>,
+    rustc_used_val: Option<String>,
+    ctx: &RunCtx,
+) -> Option<BuildReceipt> {
+    let target_dir = ctx.ws.target_dir.as_path();
+    let mut in_repo_pkgs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut in_repo_by_id: BTreeMap<String, Utf8PathBuf> = BTreeMap::new();
+    let mut in_repo_dirs: BTreeMap<Utf8PathBuf, String> = BTreeMap::new();
+    let mut external_dirs: Vec<Utf8PathBuf> = Vec::new();
+
+    for a in &arts {
+        let pid = parse_pkgid(&a.package_id)?;
+        if a.manifest_path.as_str().is_empty() {
+            return None;
+        }
+        let dir = ctx.canon(a.manifest_path.parent()?);
+        if ctx.in_repo(&dir) {
+            in_repo_pkgs.insert((pid.name, pid.version));
+            in_repo_by_id.insert(a.package_id.clone(), dir.clone());
+            if let std::collections::btree_map::Entry::Vacant(e) = in_repo_dirs.entry(dir) {
+                let digest = ctx.dir_digest(e.key())?;
+                e.insert(digest);
+            }
+        } else {
+            // Path dependency outside the repository: never cache.
+            pid.source.as_ref()?;
+            external_dirs.push(dir);
+        }
+    }
+
+    let mut extra_paths: BTreeSet<Utf8PathBuf> = BTreeSet::new();
+    let mut output_paths: BTreeSet<Utf8PathBuf> = BTreeSet::new();
+
+    for a in &arts {
+        if let Some(exe) = &a.executable
+            && exe.starts_with(&ctx.target_dir)
+        {
+            output_paths.insert(exe.clone());
+        }
+        for f in &a.filenames {
+            if f.starts_with(&ctx.target_dir) {
+                output_paths.insert(f.clone());
+            }
+        }
+        let Some(pkg_dir) = in_repo_by_id.get(a.package_id.as_str()) else {
+            continue;
+        };
+        let d = depinfo::dep_info_for(&a.filenames)?;
+        output_paths.insert(d.clone());
+        let info = ctx.dep_info(&d);
+        let Ok(info) = &*info else {
+            return None;
+        };
+        let is_build_or_pm = a
+            .kind
+            .iter()
+            .any(|k| k == "custom-build" || k == "proc-macro");
+        let roles = scan::Roles {
+            runtime: false,
+            build_script: a.kind.iter().any(|k| k == "custom-build"),
+            proc_macro: a.kind.iter().any(|k| k == "proc-macro"),
+        };
+        for f in &info.files {
+            let f = normalise(f);
+            if f.starts_with(&ctx.probe.sysroot) {
+                continue;
+            }
+            let generated = f.starts_with(target_dir) || ctx.canon(&f).starts_with(target_dir);
+            if generated {
+                continue;
+            }
+            if !ctx.in_repo(&f) {
+                let real = ctx.canon(&f);
+                if real.starts_with(&ctx.probe.sysroot)
+                    || external_dirs.iter().any(|e| real.starts_with(e))
+                {
+                    continue;
+                }
+                return None;
+            }
+            let (links, real) = through_links(&f, &ctx.repo_root);
+            for l in links {
+                extra_paths.insert(l);
+            }
+            // Any file already inside one of the hashed `in_repo_dirs` is
+            // already covered by `in_repo_dirs`.
+            if !in_repo_dirs.keys().any(|d| real.starts_with(d)) {
+                extra_paths.insert(real.clone());
+            }
+            // For build scripts and proc macros, also capture any path literals
+            // leaving the package directory (e.g. a build.rs reading a sibling
+            // file declared in vci.toml without `rerun-if-changed`).
+            if is_build_or_pm {
+                let scanned = ctx.source_scan(&f, roles, pkg_dir, true);
+                let Ok(found_opt) = &*scanned else {
+                    return None;
+                };
+                if let Some(found) = found_opt {
+                    for pref in found.path_refs.keys() {
+                        let p = normalise(pref);
+                        if !ctx.in_repo(&p) {
+                            return None;
+                        }
+                        if !in_repo_dirs.keys().any(|d| p.starts_with(d)) {
+                            extra_paths.insert(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out_dirs: BTreeMap<Utf8PathBuf, String> = BTreeMap::new();
+    for r in &runs {
+        let output = super::build_script_output(&r.out_dir)?;
+        if !output.starts_with(&ctx.target_dir) {
+            return None;
+        }
+        output_paths.insert(output.clone());
+        if r.out_dir.starts_with(&ctx.target_dir) && r.out_dir.is_dir() {
+            let d = dir_tree_digest(&r.out_dir, &ctx.target_dir, &[])?;
+            out_dirs.insert(r.out_dir.clone(), d);
+        }
+        let text = std::fs::read_to_string(&output).ok()?;
+        let decl = depinfo::parse_build_output(&text);
+        if let Some(pkg_dir) = in_repo_by_id.get(r.package_id.as_str()) {
+            for p in decl.rerun_if_changed {
+                let abs = normalise(&pkg_dir.join(&p));
+                if abs.starts_with(target_dir) {
+                    continue;
+                }
+                if !ctx.in_repo(&abs) {
+                    return None;
+                }
+                if !in_repo_dirs.keys().any(|d| abs.starts_with(d)) {
+                    extra_paths.insert(abs);
+                }
+            }
+        }
+    }
+
+    let mut extra_inputs = Vec::with_capacity(extra_paths.len());
+    for p in extra_paths {
+        extra_inputs.push(capture_extra_input(&p, ctx)?);
+    }
+
+    let mut outputs = Vec::with_capacity(output_paths.len());
+    for p in output_paths {
+        outputs.push(artifact_identity(&p)?);
+    }
+
+    Some(BuildReceipt {
+        kind,
+        pkg_id: pkg.id.clone(),
+        pkg_name: pkg.name.clone(),
+        pkg_version: pkg.version.clone(),
+        feature_graph_digest: graph_digest.to_owned(),
+        in_repo_pkgs,
+        in_repo_dirs,
+        extra_inputs,
+        outputs,
+        out_dirs,
+        arts,
+        runs,
+        rustc_used: rustc_used_val,
+        used_sysroot: rustc_sysroot(&ctx.target_dir),
+    })
+}
+
+/// Decision produced before `clean()` / `run_units()` in `run_collect`.
+pub(crate) struct ReceiptPlan {
+    pub(crate) verified_warmed: super::lane::Warmed,
+    pub(crate) verified_pkgs: BTreeSet<(String, String)>,
+    pub(crate) dirty_pkgs: BTreeSet<(String, String)>,
+    pub(crate) stale_keys: Vec<String>,
+}
+
+struct VerifiedRoot {
+    canon_dir: Utf8PathBuf,
+    pkg_name_ver: (String, String),
+    graph: PkgFeatureGraph,
+    receipt: BuildReceipt,
+    key: String,
+}
+
+/// Inspect existing receipts in `<target_dir>/.vci-receipts/v1/` and partition
+/// `all_clean_pkgs` into cryptographically verified packages (which skip both
+/// `cargo clean -p` and `cargo test --no-run`) and dirty packages (which must
+/// be cleaned and rebuilt).
+pub(crate) fn plan_receipts(
+    adapter: &CargoAdapter,
+    files: &[String],
+    env: &ChildEnv,
+    ctx: &RunCtx,
+    all_clean_pkgs: &BTreeSet<(String, String)>,
+) -> Option<ReceiptPlan> {
+    let _s = vci_core::span!(info, "vci.cargo.receipt_check");
+    let env_key = build_env_key(adapter, env, ctx)?;
+    let dirs = receipt_dirs(&ctx.target_dir);
+    if !dirs[0].is_dir() {
+        return None;
+    }
+
+    let mut member_pkg_by_lock: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut member_lock_by_dir: BTreeMap<Utf8PathBuf, usize> = BTreeMap::new();
+    for (dir, &pkg_idx) in &ctx.members {
+        if let Some(lock_idx) = member_lock_index(&ctx.ws.meta.packages[pkg_idx], &ctx.lock) {
+            member_pkg_by_lock.insert(lock_idx, pkg_idx);
+            member_lock_by_dir.insert(dir.clone(), lock_idx);
+        }
+    }
+    let canon = |p: &Utf8Path| ctx.canon(p);
+    let gctx = super::lane::GraphCtx {
+        packages: &ctx.ws.meta.packages,
+        member_pkg_by_lock: &member_pkg_by_lock,
+        member_lock_by_dir: &member_lock_by_dir,
+        lock: &ctx.lock,
+        host: &ctx.probe.versions.rust_host,
+        rust_cfg: &ctx.probe.versions.rust_cfg,
+        canon: &canon,
+    };
+
+    // Unique non-doc root packages requested by `files`.
+    let mut non_doc_roots: BTreeMap<Utf8PathBuf, usize> = BTreeMap::new();
+    for f in files {
+        let Some((pkg_rel, kind)) = parse_unit(f) else {
+            continue;
+        };
+        if kind == UnitKind::Doc {
+            continue;
+        }
+        let canon_dir = ctx.canon(&adapter.project_dir.join(&pkg_rel));
+        if let Some(&pkg_idx) = ctx.members.get(&canon_dir) {
+            non_doc_roots.insert(canon_dir, pkg_idx);
+        }
+    }
+
+    let mut verified_roots: BTreeMap<Utf8PathBuf, VerifiedRoot> = BTreeMap::new();
+    let mut dirty_non_doc_roots: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut stale_keys: Vec<String> = Vec::new();
+
+    for (canon_dir, pkg_idx) in &non_doc_roots {
+        let pkg = &ctx.ws.meta.packages[*pkg_idx];
+        let nv = (pkg.name.clone(), pkg.version.clone());
+        let MemberGraph::Resolved(graph) = analyze_member_graph(*pkg_idx, &gctx) else {
+            dirty_non_doc_roots.insert(nv);
+            continue;
+        };
+        let Some(gd) = feature_graph_digest(&graph) else {
+            dirty_non_doc_roots.insert(nv);
+            continue;
+        };
+        let key = receipt_key(&env_key, ReceiptKind::RootTest, pkg, &gd);
+        if let Some(receipt) = read_checked_cache::<BuildReceipt>(&dirs, &key) {
+            if verify_receipt(&receipt, ReceiptKind::RootTest, pkg, &gd, ctx) {
+                verified_roots.insert(
+                    canon_dir.clone(),
+                    VerifiedRoot {
+                        canon_dir: canon_dir.clone(),
+                        pkg_name_ver: nv,
+                        graph,
+                        receipt,
+                        key,
+                    },
+                );
+            } else {
+                stale_keys.push(key);
+                dirty_non_doc_roots.insert(nv);
+            }
+        } else {
+            dirty_non_doc_roots.insert(nv);
+        }
+    }
+
+    // Collect every unit not yet satisfied by `verified_roots` (`#doc` units
+    // and any unit whose root package missed its receipt).
+    let mut dirty_units: Vec<String> = Vec::new();
+    for f in files {
+        let Some((pkg_rel, kind)) = parse_unit(f) else {
+            dirty_units.push(f.clone());
+            continue;
+        };
+        let canon_dir = ctx.canon(&adapter.project_dir.join(&pkg_rel));
+        if kind == UnitKind::Doc || !verified_roots.contains_key(&canon_dir) {
+            dirty_units.push(f.clone());
+        }
+    }
+
+    // Determine which packages needed by `dirty_units` can skip cleaning via
+    // verified `DepLib` receipts (or verified `RootTest` receipts that built a
+    // matching non-test library).
+    let mut dirty_pkgs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut verified_dep_pkgs: BTreeSet<(String, String)> = BTreeSet::new();
+
+    if !dirty_units.is_empty() {
+        let needed = clean_packages_for_units(&dirty_units, &adapter.project_dir, ctx);
+
+        // Compute the feature graphs of all dirty unit roots so we know the
+        // exact features requested on every dependency package.
+        let mut dirty_root_graphs: Vec<PkgFeatureGraph> = Vec::new();
+        let mut all_dirty_graphs_resolved = true;
+        let mut seen_dirty_dirs: BTreeSet<Utf8PathBuf> = BTreeSet::new();
+        for f in &dirty_units {
+            let Some((pkg_rel, _)) = parse_unit(f) else {
+                all_dirty_graphs_resolved = false;
+                continue;
+            };
+            let canon_dir = ctx.canon(&adapter.project_dir.join(&pkg_rel));
+            if !seen_dirty_dirs.insert(canon_dir.clone()) {
+                continue;
+            }
+            let Some(&pkg_idx) = ctx.members.get(&canon_dir) else {
+                all_dirty_graphs_resolved = false;
+                continue;
+            };
+            match analyze_member_graph(pkg_idx, &gctx) {
+                MemberGraph::Resolved(g) => dirty_root_graphs.push(g),
+                MemberGraph::Opaque => all_dirty_graphs_resolved = false,
+            }
+        }
+
+        // Map workspace member `(name, version)` -> `(pkg_idx, lock_idx)` when unique.
+        let mut member_by_nv: BTreeMap<(String, String), Option<(usize, usize)>> = BTreeMap::new();
+        for &pkg_idx in ctx.members.values() {
+            let p = &ctx.ws.meta.packages[pkg_idx];
+            let nv = (p.name.clone(), p.version.clone());
+            match member_by_nv.entry(nv) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(member_lock_index(p, &ctx.lock).map(|li| (pkg_idx, li)));
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    o.insert(None);
+                }
+            }
+        }
+
+        for nv in needed {
+            if dirty_non_doc_roots.contains(&nv) || !all_dirty_graphs_resolved {
+                dirty_pkgs.insert(nv);
+                continue;
+            }
+            let Some(Some((pkg_idx, lock_idx))) = member_by_nv.get(&nv).copied() else {
+                dirty_pkgs.insert(nv);
+                continue;
+            };
+            // Check every dirty root that reaches `lock_idx` agrees on its
+            // exact enabled feature set (and doesn't request conflicting
+            // host/target features).
+            let mut req_feats: Option<BTreeSet<String>> = None;
+            let mut ok = true;
+            for dg in &dirty_root_graphs {
+                if !dg.reach.contains(&lock_idx) {
+                    continue;
+                }
+                let tm = dg.target_member_feats.get(&lock_idx);
+                let hm = dg.host_member_feats.get(&lock_idx);
+                let feats = match (tm, hm) {
+                    (Some(t), None) => t.clone(),
+                    (None, Some(h)) => h.clone(),
+                    (Some(t), Some(h)) if t == h => t.clone(),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                };
+                match &req_feats {
+                    None => req_feats = Some(feats),
+                    Some(prev) if *prev == feats => {}
+                    Some(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            let Some(feats) = req_feats.filter(|_| ok) else {
+                dirty_pkgs.insert(nv);
+                continue;
+            };
+
+            let pkg = &ctx.ws.meta.packages[pkg_idx];
+            let MemberGraph::Resolved(dep_graph) =
+                super::lane::analyze_member_dep_graph(pkg_idx, &feats, &gctx)
+            else {
+                dirty_pkgs.insert(nv);
+                continue;
+            };
+            let Some(dep_gd) = feature_graph_digest(&dep_graph) else {
+                dirty_pkgs.insert(nv);
+                continue;
+            };
+            let dep_key = receipt_key(&env_key, ReceiptKind::DepLib, pkg, &dep_gd);
+            if let Some(receipt) = read_checked_cache::<BuildReceipt>(&dirs, &dep_key) {
+                if verify_receipt(&receipt, ReceiptKind::DepLib, pkg, &dep_gd, ctx) {
+                    verified_dep_pkgs.extend(receipt.in_repo_pkgs);
+                    continue;
+                }
+                stale_keys.push(dep_key);
+            }
+            dirty_pkgs.insert(nv);
+        }
+    }
+
+    // Eviction fixed point: if any package in `verified_roots` depends on a
+    // package in `dirty_pkgs`, cleaning `dirty_pkgs` will remove artifacts that
+    // the verified root expects on disk. Evict that root so it is cleaned and
+    // rebuilt cleanly too.
+    loop {
+        let mut evicted: Vec<Utf8PathBuf> = Vec::new();
+        for (dir, vr) in &verified_roots {
+            if !vr.receipt.in_repo_pkgs.is_disjoint(&dirty_pkgs) {
+                evicted.push(dir.clone());
+            }
+        }
+        if evicted.is_empty() {
+            break;
+        }
+        for dir in evicted {
+            if let Some(vr) = verified_roots.remove(&dir) {
+                stale_keys.push(vr.key);
+                dirty_pkgs.insert(vr.pkg_name_ver);
+                for dep_nv in vr.receipt.in_repo_pkgs {
+                    if !verified_dep_pkgs.contains(&dep_nv) {
+                        dirty_pkgs.insert(dep_nv);
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep `dirty_pkgs` bounded by `all_clean_pkgs` (invariant: we never clean
+    // more than `clean_packages_for_units` for the whole run).
+    dirty_pkgs.retain(|nv| all_clean_pkgs.contains(nv));
+
+    let mut verified_pkgs: BTreeSet<(String, String)> = verified_dep_pkgs;
+    let mut verified_warmed = super::lane::Warmed::default();
+    for vr in verified_roots.into_values() {
+        verified_pkgs.extend(vr.receipt.in_repo_pkgs);
+        verified_warmed.insert_verified_pkg(
+            vr.canon_dir,
+            vr.graph,
+            vr.receipt.arts,
+            vr.receipt.runs,
+            vr.receipt.rustc_used,
+        );
+    }
+    // Never treat a package we are about to clean as verified.
+    for d in &dirty_pkgs {
+        verified_pkgs.remove(d);
+    }
+
+    Some(ReceiptPlan {
+        verified_warmed,
+        verified_pkgs,
+        dirty_pkgs,
+        stale_keys,
+    })
+}
+
+/// Write fresh `RootTest` and `DepLib` receipts after a successful,
+/// taint-free `vci run`.
+pub(crate) fn write_fresh_receipts(
+    adapter: &CargoAdapter,
+    env: &ChildEnv,
+    ctx: &RunCtx,
+    fresh_batches: &[super::lane::FreshBuildRecord],
+    clean_pkg_dirs: &BTreeSet<Utf8PathBuf>,
+    failed_pkg_dirs: &BTreeSet<Utf8PathBuf>,
+) {
+    let _s = vci_core::span!(info, "vci.cargo.receipt_write");
+    if fresh_batches.is_empty() || clean_pkg_dirs.is_empty() {
+        return;
+    }
+    let Some(env_key) = build_env_key(adapter, env, ctx) else {
+        return;
+    };
+    let dirs = receipt_dirs(&ctx.target_dir);
+
+    let mut member_pkg_by_lock: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut member_lock_by_dir: BTreeMap<Utf8PathBuf, usize> = BTreeMap::new();
+    for (dir, &pkg_idx) in &ctx.members {
+        if let Some(lock_idx) = member_lock_index(&ctx.ws.meta.packages[pkg_idx], &ctx.lock) {
+            member_pkg_by_lock.insert(lock_idx, pkg_idx);
+            member_lock_by_dir.insert(dir.clone(), lock_idx);
+        }
+    }
+    let canon = |p: &Utf8Path| ctx.canon(p);
+    let gctx = super::lane::GraphCtx {
+        packages: &ctx.ws.meta.packages,
+        member_pkg_by_lock: &member_pkg_by_lock,
+        member_lock_by_dir: &member_lock_by_dir,
+        lock: &ctx.lock,
+        host: &ctx.probe.versions.rust_host,
+        rust_cfg: &ctx.probe.versions.rust_cfg,
+        canon: &canon,
+    };
+
+    let mut written_keys: BTreeSet<String> = BTreeSet::new();
+
+    for rec in fresh_batches {
+        if !clean_pkg_dirs.contains(&rec.canon_dir) {
+            continue;
+        }
+        let Some(&pkg_idx) = ctx.members.get(&rec.canon_dir) else {
+            continue;
+        };
+        let pkg = &ctx.ws.meta.packages[pkg_idx];
+
+        // 1) RootTest receipt (for warm-up root builds).
+        if rec.is_root_test
+            && let Some(gd) = feature_graph_digest(&rec.graph)
+        {
+            let key = receipt_key(&env_key, ReceiptKind::RootTest, pkg, &gd);
+            if written_keys.insert(key.clone())
+                && let Some((pkg_arts, pkg_runs)) = slice_package_batch(
+                    ReceiptKind::RootTest,
+                    pkg,
+                    &rec.graph,
+                    &rec.arts,
+                    &rec.runs,
+                    ctx,
+                )
+                && let Some(receipt) = build_receipt(
+                    ReceiptKind::RootTest,
+                    pkg,
+                    &rec.graph,
+                    &gd,
+                    pkg_arts,
+                    pkg_runs,
+                    rec.rustc_used.clone(),
+                    ctx,
+                )
+                && receipt
+                    .in_repo_dirs
+                    .keys()
+                    .all(|d| !failed_pkg_dirs.contains(d))
+            {
+                write_checked_cache(&dirs, &key, &receipt);
+            }
+        }
+
+        // 2) DepLib receipts for every workspace member compiled as a non-test
+        //    library in this batch (including `pkg` itself if its non-test lib
+        //    was compiled, e.g. `a` for `d` or `a#doc`).
+        for &li in &rec.graph.reach {
+            let Some(&dep_pkg_idx) = member_pkg_by_lock.get(&li) else {
+                continue;
+            };
+            let tm = rec.graph.target_member_feats.get(&li);
+            let hm = rec.graph.host_member_feats.get(&li);
+            let feats = match (tm, hm) {
+                (Some(t), None) => t,
+                (None, Some(h)) => h,
+                (Some(t), Some(h)) if t == h => t,
+                _ => continue,
+            };
+            let dep_pkg = &ctx.ws.meta.packages[dep_pkg_idx];
+            let MemberGraph::Resolved(dep_graph) =
+                super::lane::analyze_member_dep_graph(dep_pkg_idx, feats, &gctx)
+            else {
+                continue;
+            };
+            let Some(dep_gd) = feature_graph_digest(&dep_graph) else {
+                continue;
+            };
+            let dep_key = receipt_key(&env_key, ReceiptKind::DepLib, dep_pkg, &dep_gd);
+            if !written_keys.insert(dep_key.clone()) {
+                continue;
+            }
+            if let Some((dep_arts, dep_runs)) = slice_package_batch(
+                ReceiptKind::DepLib,
+                dep_pkg,
+                &dep_graph,
+                &rec.arts,
+                &rec.runs,
+                ctx,
+            ) && let Some(receipt) = build_receipt(
+                ReceiptKind::DepLib,
+                dep_pkg,
+                &dep_graph,
+                &dep_gd,
+                dep_arts,
+                dep_runs,
+                rec.rustc_used.clone(),
+                ctx,
+            ) && receipt
+                .in_repo_dirs
+                .keys()
+                .all(|d| !failed_pkg_dirs.contains(d))
+            {
+                write_checked_cache(&dirs, &dep_key, &receipt);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Adapter as _;
+    use std::process::Command;
+
+    fn test_env(extra: &[(&str, &str)]) -> ChildEnv {
+        let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(k, _)| {
+                k != "CARGO_TARGET_DIR"
+                    && k != "CARGO_BUILD_BUILD_DIR"
+                    && k != "VCI_CARGO"
+                    && k != "VCI_CARGO_BUILD_CACHE"
+            })
+            .collect();
+        for (k, v) in extra {
+            vars.retain(|(ek, _)| ek != OsStr::new(k));
+            vars.push((OsString::from(k), OsString::from(v)));
+        }
+        Some(vars)
+    }
+
+    fn make_workspace() -> (tempfile::TempDir, Utf8PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let ws = canonical(Utf8Path::from_path(t.path()).unwrap());
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join("shared")).unwrap();
+        std::fs::write(ws.join("shared/c-build.txt"), "build-v1\n").unwrap();
+        std::fs::write(ws.join("shared/c.txt"), "inc-v1\n").unwrap();
+
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"c\", \"d\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+
+        // Package a: lib + doc.
+        std::fs::create_dir_all(ws.join("a/src")).unwrap();
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/src/lib.rs"),
+            "/// ```\n/// assert_eq!(a::val(), 10);\n/// ```\npub fn val() -> i32 { 10 }\n\n#[test]\nfn checks_val() { assert_eq!(val(), 10); }\n",
+        )
+        .unwrap();
+
+        // Package d: depends on a.
+        std::fs::create_dir_all(ws.join("d/src")).unwrap();
+        std::fs::write(
+            ws.join("d/Cargo.toml"),
+            "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\ndoctest = false\n\n[dependencies]\na = { path = \"../a\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("d/src/lib.rs"),
+            "pub fn doubled() -> i32 { a::val() * 2 }\n\n#[test]\nfn checks_doubled() { assert_eq!(doubled(), 20); }\n",
+        )
+        .unwrap();
+
+        // Package c: build.rs reading undeclared in-pkg file + outside rerun-if-changed + env,
+        // plus include_str! on outside file.
+        std::fs::create_dir_all(ws.join("c/src")).unwrap();
+        std::fs::write(
+            ws.join("c/Cargo.toml"),
+            "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\ndoctest = false\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("c/undeclared.txt"), "u1\n").unwrap();
+        std::fs::write(
+            ws.join("c/build.rs"),
+            r#"fn main() {
+    println!("cargo::rerun-if-changed=../shared/c-build.txt");
+    let b = std::fs::read_to_string("../shared/c-build.txt").unwrap();
+    let u = std::fs::read_to_string("undeclared.txt").unwrap();
+    let m = std::env::var("APP_MODE").unwrap_or_else(|_| "default".into());
+    println!("cargo::rustc-env=C_BUILD={}", b.trim());
+    println!("cargo::rustc-env=C_UNDEC={}", u.trim());
+    println!("cargo::rustc-env=C_MODE={m}");
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("c/src/lib.rs"),
+            r#"const INC: &str = include_str!("../../shared/c.txt");
+
+#[test]
+fn checks_c() {
+    assert_eq!(env!("C_BUILD"), "build-v1");
+    assert_eq!(env!("C_UNDEC"), "u1");
+    assert_eq!(INC.trim(), "inc-v1");
+}
+"#,
+        )
+        .unwrap();
+
+        let st = Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&ws)
+            .env_remove("CARGO_TARGET_DIR")
+            .status()
+            .unwrap();
+        assert!(st.success(), "cargo generate-lockfile failed");
+        (t, ws)
+    }
+
+    type ObservedSummary = (
+        BTreeSet<Utf8PathBuf>,
+        BTreeSet<(String, String)>,
+        String,
+        Vec<String>,
+    );
+
+    fn unit_map(out: &crate::RunOutput) -> BTreeMap<String, ObservedSummary> {
+        out.files
+            .iter()
+            .map(|o| {
+                (
+                    o.test_id.clone(),
+                    (
+                        o.modules.clone(),
+                        o.externals.clone(),
+                        o.runner_version.clone(),
+                        o.taints.clone(),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn receipt_reuses_verified_build_and_matches_uncached_observed() {
+        let (_t, ws) = make_workspace();
+        let env = test_env(&[]);
+        let units: Vec<String> = ["a#lib", "a#doc", "c#lib", "d#lib"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // Run 1: cold target/vci populates receipts.
+        let a1 = CargoAdapter::new(&ws);
+        let r1 = a1.run_collect(&units, &env).unwrap();
+        assert_eq!(r1.exit_code, Some(0));
+        for o in &r1.files {
+            assert!(o.taints.is_empty(), "{}: {:?}", o.test_id, o.taints);
+        }
+
+        // Run 2: warm receipts must classify every package as verified (zero dirty).
+        let a2 = CargoAdapter::new(&ws);
+        let ctx2 = a2.run_ctx(&env).unwrap();
+        let pkgs2 = super::super::lane::clean_packages_for_units(&units, &a2.project_dir, &ctx2);
+        let plan2 = plan_receipts(&a2, &units, &env, &ctx2, &pkgs2).expect("receipt plan");
+        assert!(plan2.dirty_pkgs.is_empty(), "dirty: {:?}", plan2.dirty_pkgs);
+        assert!(plan2.verified_pkgs.contains(&("a".into(), "0.1.0".into())));
+        assert!(plan2.verified_pkgs.contains(&("c".into(), "0.1.0".into())));
+        assert!(plan2.verified_pkgs.contains(&("d".into(), "0.1.0".into())));
+
+        let r2 = a2.run_collect(&units, &env).unwrap();
+        assert_eq!(r2.exit_code, Some(0));
+        assert_eq!(unit_map(&r1), unit_map(&r2));
+
+        // 1-unit run (`a#lib`) also hits receipt with zero dirty packages.
+        let one = vec!["a#lib".to_owned()];
+        let a3 = CargoAdapter::new(&ws);
+        let ctx3 = a3.run_ctx(&env).unwrap();
+        let pkgs3 = super::super::lane::clean_packages_for_units(&one, &a3.project_dir, &ctx3);
+        let plan3 = plan_receipts(&a3, &one, &env, &ctx3, &pkgs3).expect("1-unit plan");
+        assert!(plan3.dirty_pkgs.is_empty(), "dirty: {:?}", plan3.dirty_pkgs);
+        let r3 = a3.run_collect(&one, &env).unwrap();
+        assert_eq!(r3.exit_code, Some(0));
+        assert_eq!(unit_map(&r1)["a#lib"], unit_map(&r3)["a#lib"]);
+
+        // Opt-out via VCI_CARGO_BUILD_CACHE=0 disables receipts and produces identical Observed.
+        let off_env = test_env(&[("VCI_CARGO_BUILD_CACHE", "0")]);
+        let a4 = CargoAdapter::new(&ws);
+        let ctx4 = a4.run_ctx(&off_env).unwrap();
+        let pkgs4 = super::super::lane::clean_packages_for_units(&units, &a4.project_dir, &ctx4);
+        assert!(plan_receipts(&a4, &units, &off_env, &ctx4, &pkgs4).is_none());
+        let r4 = a4.run_collect(&units, &off_env).unwrap();
+        assert_eq!(r4.exit_code, Some(0));
+        assert_eq!(unit_map(&r1), unit_map(&r4));
+    }
+
+    #[test]
+    fn receipt_invalidates_on_older_mtime_transitive_edit_and_reuses_dep_lib() {
+        let (_t, ws) = make_workspace();
+        let env = test_env(&[]);
+        let units: Vec<String> = ["a#lib", "c#lib", "d#lib"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        let a1 = CargoAdapter::new(&ws);
+        let r1 = a1.run_collect(&units, &env).unwrap();
+        assert_eq!(r1.exit_code, Some(0));
+
+        // 1) Partial edit in `d` only: `a` (DepLib + RootTest) and `c` stay verified; only `d` is dirty.
+        std::fs::write(
+            ws.join("d/src/lib.rs"),
+            "pub fn doubled() -> i32 { a::val() * 3 }\n\n#[test]\nfn checks_doubled() { assert_eq!(doubled(), 30); }\n",
+        )
+        .unwrap();
+        let a2 = CargoAdapter::new(&ws);
+        let ctx2 = a2.run_ctx(&env).unwrap();
+        let pkgs2 = super::super::lane::clean_packages_for_units(&units, &a2.project_dir, &ctx2);
+        let plan2 = plan_receipts(&a2, &units, &env, &ctx2, &pkgs2).unwrap();
+        assert_eq!(
+            plan2.dirty_pkgs,
+            BTreeSet::from([("d".into(), "0.1.0".into())]),
+            "only d should be dirty"
+        );
+        assert!(plan2.verified_pkgs.contains(&("a".into(), "0.1.0".into())));
+        assert!(plan2.verified_pkgs.contains(&("c".into(), "0.1.0".into())));
+        let r2 = a2.run_collect(&units, &env).unwrap();
+        assert_eq!(r2.exit_code, Some(0));
+        for o in &r2.files {
+            assert!(o.taints.is_empty(), "{}: {:?}", o.test_id, o.taints);
+        }
+
+        // 2) Edit upstream `a/src/lib.rs` with an OLDER mtime (defeating mtime checks):
+        //    both `a` and `d` must be dirty while `c` stays verified.
+        let a_src = ws.join("a/src/lib.rs");
+        std::fs::write(
+            &a_src,
+            "pub fn val() -> i32 { 11 }\n\n#[test]\nfn checks_val() { assert_eq!(val(), 11); }\n",
+        )
+        .unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+        std::fs::File::options()
+            .write(true)
+            .open(&a_src)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let a3 = CargoAdapter::new(&ws);
+        let ctx3 = a3.run_ctx(&env).unwrap();
+        let pkgs3 = super::super::lane::clean_packages_for_units(&units, &a3.project_dir, &ctx3);
+        let plan3 = plan_receipts(&a3, &units, &env, &ctx3, &pkgs3).unwrap();
+        assert_eq!(
+            plan3.dirty_pkgs,
+            BTreeSet::from([("a".into(), "0.1.0".into()), ("d".into(), "0.1.0".into())]),
+        );
+        assert!(plan3.verified_pkgs.contains(&("c".into(), "0.1.0".into())));
+        // `d`'s test still asserts `30` while `a::val() * 3 == 33`, proving `d` genuinely rebuilt.
+        let r3 = a3.run_collect(&units, &env).unwrap();
+        assert_ne!(r3.exit_code, Some(0));
+    }
+
+    #[test]
+    fn receipt_invalidates_on_build_script_outside_files_env_and_artifact_tamper() {
+        let (_t, ws) = make_workspace();
+        let env = test_env(&[]);
+        let units = vec!["c#lib".to_owned()];
+
+        let a1 = CargoAdapter::new(&ws);
+        assert_eq!(a1.run_collect(&units, &env).unwrap().exit_code, Some(0));
+
+        let is_c_dirty = |e: &ChildEnv| {
+            let ad = CargoAdapter::new(&ws);
+            let ctx = ad.run_ctx(e).unwrap();
+            let pkgs = super::super::lane::clean_packages_for_units(&units, &ad.project_dir, &ctx);
+            plan_receipts(&ad, &units, e, &ctx, &pkgs)
+                .unwrap()
+                .dirty_pkgs
+                .contains(&("c".into(), "0.1.0".into()))
+        };
+        assert!(!is_c_dirty(&env));
+
+        // 1) Undeclared file in c/ read by c/build.rs.
+        std::fs::write(ws.join("c/undeclared.txt"), "u2\n").unwrap();
+        assert!(is_c_dirty(&env));
+        std::fs::write(ws.join("c/undeclared.txt"), "u1\n").unwrap();
+        assert!(!is_c_dirty(&env));
+
+        // 2) Outside rerun-if-changed file read by c/build.rs.
+        std::fs::write(ws.join("shared/c-build.txt"), "build-v2\n").unwrap();
+        assert!(is_c_dirty(&env));
+        std::fs::write(ws.join("shared/c-build.txt"), "build-v1\n").unwrap();
+        assert!(!is_c_dirty(&env));
+
+        // 3) Outside include_str! file from .d dep-info.
+        std::fs::write(ws.join("shared/c.txt"), "inc-v2\n").unwrap();
+        assert!(is_c_dirty(&env));
+        std::fs::write(ws.join("shared/c.txt"), "inc-v1\n").unwrap();
+        assert!(!is_c_dirty(&env));
+
+        // 4) Environment variable change observed by build.rs.
+        let env2 = test_env(&[("APP_MODE", "other")]);
+        assert!(is_c_dirty(&env2));
+
+        // 5) Tampering with a compiled artifact in target/vci
+        // (supports both classic `debug/deps/` and Cargo 1.100+ `debug/build/<pkg>/<hash>/out/`).
+        fn find_c_bin(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+            for ent in std::fs::read_dir(dir).ok()?.filter_map(Result::ok) {
+                let p = ent.path();
+                if p.is_dir() {
+                    if let Some(found) = find_c_bin(&p) {
+                        return Some(found);
+                    }
+                } else if p
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "deps" || n == "out")
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("c-") && !n.contains('.'))
+                {
+                    return Some(p);
+                }
+            }
+            None
+        }
+        let bin = find_c_bin(ws.join("target/vci/debug").as_std_path()).expect("c test binary");
+        std::fs::write(&bin, b"corrupted").unwrap();
+        assert!(is_c_dirty(&env));
+        // Clean rebuild restores passing run.
+        let a2 = CargoAdapter::new(&ws);
+        let r2 = a2.run_collect(&units, &env).unwrap();
+        assert_eq!(r2.exit_code, Some(0));
+        assert!(r2.files[0].taints.is_empty());
+    }
+
+    #[test]
+    fn receipt_preserves_feature_unification_isolation() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = canonical(Utf8Path::from_path(t.path()).unwrap());
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"fa\", \"fb\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join("fa/src")).unwrap();
+        std::fs::write(
+            ws.join("fa/Cargo.toml"),
+            "[package]\nname = \"fa\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\ndoctest = false\n\n[features]\nx = []\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("fa/src/lib.rs"),
+            "pub fn x() -> bool { cfg!(feature = \"x\") }\n#[test] fn plain() { assert!(!x()); }\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join("fb/src")).unwrap();
+        std::fs::write(
+            ws.join("fb/Cargo.toml"),
+            "[package]\nname = \"fb\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\ndoctest = false\n\n[dependencies]\nfa = { path = \"../fa\", features = [\"x\"] }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("fb/src/lib.rs"),
+            "#[test] fn unified() { assert!(fa::x()); }\n",
+        )
+        .unwrap();
+        let st = Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&ws)
+            .env_remove("CARGO_TARGET_DIR")
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let env = test_env(&[]);
+        let units = vec!["fa#lib".to_owned(), "fb#lib".to_owned()];
+
+        let a1 = CargoAdapter::new(&ws);
+        let r1 = a1.run_collect(&units, &env).unwrap();
+        assert_eq!(r1.exit_code, Some(0));
+        for o in &r1.files {
+            assert!(o.taints.is_empty(), "{}: {:?}", o.test_id, o.taints);
+        }
+
+        // Second run: both hit their separate receipts and both pass with distinct `fa` features.
+        let a2 = CargoAdapter::new(&ws);
+        let ctx2 = a2.run_ctx(&env).unwrap();
+        let pkgs2 = super::super::lane::clean_packages_for_units(&units, &a2.project_dir, &ctx2);
+        let plan2 = plan_receipts(&a2, &units, &env, &ctx2, &pkgs2).unwrap();
+        assert!(plan2.dirty_pkgs.is_empty(), "dirty: {:?}", plan2.dirty_pkgs);
+        let r2 = a2.run_collect(&units, &env).unwrap();
+        assert_eq!(r2.exit_code, Some(0));
+        for o in &r2.files {
+            assert!(o.taints.is_empty(), "{}: {:?}", o.test_id, o.taints);
+        }
+        assert_eq!(unit_map(&r1), unit_map(&r2));
+    }
+}
