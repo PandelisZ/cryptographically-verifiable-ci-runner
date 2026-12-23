@@ -3058,16 +3058,18 @@ module VciCollector
         nil
       end
 
-      # Parent side of `share_async!`: wait for `share_pid` while File #1 runs,
-      # then populate `@base` and warm `Output` so Files #2..N inherit them.
+      # Parent side of `share_async!`: warm `Output` in parallel with `share_pid`
+      # and File #1, then load `@base` once `share_pid` finishes so Files #2..N
+      # inherit both.
       def finish_share_async(pending)
+        VciCollector.quiet { Output.warm! }
         VciCollector.quiet { pending[:p_done_r].read }
         pending[:p_done_r].close
         _, st = Process.wait2(pending[:pid])
         raise "its process ended (#{st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"})" unless st.success?
         blob = VciCollector.quiet { File.binread(pending[:data_path]) }
         data = Marshal.load(blob) # rubocop:disable Security/MarshalLoad
-        apply_share_data(data, name: pending[:name], dl: pending[:dl], write: true, started: pending[:started])
+        apply_share_data(data, name: pending[:name], dl: pending[:dl], write: true, started: pending[:started], warm: false)
       rescue StandardError => e
         @shared = nil
         @base = nil
@@ -4352,6 +4354,13 @@ end
 # `defined?(Constant)` is answered without any method vci can hook: the gap
 # the policy documents.
 module VciCollector
+  # Captured before AutoloadLookups prepends ConstHooks onto Module so
+  # collector-internal checks (after_require, AutoloadLookups) bypass the hook.
+  RAW_CONST_DEFINED = Module.instance_method(:const_defined?)
+  RAW_CONST_GET = Module.instance_method(:const_get)
+  RAW_AUTOLOAD_P = Module.instance_method(:autoload?)
+  RAW_MOD_NAME = Module.instance_method(:name)
+
   module AutoloadLookups
     module ConstHooks
       def const_missing(name)
@@ -4359,9 +4368,9 @@ module VciCollector
         super
       end
 
-      def const_defined?(name, *rest)
+      def const_defined?(name, inherit = true)
         found = super
-        AutoloadLookups.asked(self, name, found, rest)
+        AutoloadLookups.asked(self, name, found, inherit)
         found
       end
 
@@ -4378,7 +4387,7 @@ module VciCollector
         prev = Thread.current[:vci_autoload_ns]
         mod = args[1]
         Thread.current[:vci_autoload_ns] =
-          VciCollector.quiet { mod.is_a?(Module) ? (Module.instance_method(:name).bind_call(mod) || "?") : "?" }
+          VciCollector.quiet { mod.is_a?(Module) ? (RAW_MOD_NAME.bind_call(mod) || "?") : "?" }
         super
       ensure
         Thread.current[:vci_autoload_ns] = prev
@@ -4407,16 +4416,19 @@ module VciCollector
         VciCollector.quiet { keep(name) }
       end
 
-      def asked(mod, name, found, rest)
+      def asked(mod, name, found, inherit = true)
         return unless recording?
-        VciCollector.quiet do
-          n = name.to_s
-          if !found
-            keep(n) if n.match?(/\A(::)?[A-Z]/)
-          elsif !n.include?("::") && n.match?(/\A[A-Z]/)
-            inherit = rest.empty? ? true : rest[0]
-            keep(n) if Module.instance_method(:autoload?).bind_call(mod, n.to_sym, inherit)
-          end
+        n = name.is_a?(Symbol) ? name.name : name.to_s
+        if !found
+          b = n.getbyte(0)
+          return unless (b && b >= 65 && b <= 90) || (n.start_with?("::") && (b2 = n.getbyte(2)) && b2 >= 65 && b2 <= 90)
+          VciCollector.quiet { keep(n) }
+        else
+          b = n.getbyte(0)
+          return unless b && b >= 65 && b <= 90 && !n.include?("::")
+          sym = name.is_a?(Symbol) ? name : n.to_sym
+          return unless RAW_AUTOLOAD_P.bind_call(mod, sym, inherit)
+          VciCollector.quiet { keep(n) }
         end
       rescue StandardError
         nil
@@ -4430,7 +4442,7 @@ module VciCollector
       def listed(mod)
         return unless recording?
         VciCollector.quiet do
-          n = Module.instance_method(:name).bind_call(mod)
+          n = RAW_MOD_NAME.bind_call(mod)
           VciCollector.autoload_listed[n] = true if n
         end
       end
@@ -4531,7 +4543,7 @@ module VciCollector
     [:code_stats, :Rails, :CodeStatistics, HOOKS[:code_stats]],
     [:rails_config, :Rails, :Application, HOOKS[:rails_config]],
     [:rails_app, :Rails, :Application, HOOKS[:rails_app]],
-    [:parallelize, nil, nil, HOOKS[:parallelize]],
+    [:parallelize, Batch.on? ? :ActiveSupport : nil, Batch.on? ? :TestCase : nil, HOOKS[:parallelize]],
     [:socket, :BasicSocket, nil, HOOKS[:socket]],
     [:pty, :PTY, nil, HOOKS[:pty]],
     [:fiddle, :Fiddle, nil, HOOKS[:fiddle]],
@@ -4579,12 +4591,13 @@ module VciCollector
           end
           top = entry[1]
           if top
-            unless ::Object.const_defined?(top, false)
+            unless RAW_CONST_DEFINED.bind_call(::Object, top, false)
               i += 1
               next
             end
             sub = entry[2]
-            if sub && (!::Object.autoload?(top).nil? || !::Object.const_get(top, false).const_defined?(sub, false))
+            if sub && (!RAW_AUTOLOAD_P.bind_call(::Object, top).nil? ||
+                       !RAW_CONST_DEFINED.bind_call(RAW_CONST_GET.bind_call(::Object, top, false), sub, false))
               i += 1
               next
             end
@@ -4604,9 +4617,9 @@ module VciCollector
           i += 1
         end
         pending.compact! if removed
-        if collect? && (::Object.const_defined?(:PG, false) ||
-                        ::Object.const_defined?(:Mysql2, false) ||
-                        ::Object.const_defined?(:Trilogy, false))
+        if collect? && (RAW_CONST_DEFINED.bind_call(::Object, :PG, false) ||
+                        RAW_CONST_DEFINED.bind_call(::Object, :Mysql2, false) ||
+                        RAW_CONST_DEFINED.bind_call(::Object, :Trilogy, false))
           quiet { install_db_clients }
         end
       ensure
@@ -4616,8 +4629,8 @@ module VciCollector
 
     def const_path(names)
       names.inject(::Object) do |m, n|
-        return nil unless m.is_a?(Module) && m.const_defined?(n, false)
-        m.const_get(n, false)
+        return nil unless m.is_a?(Module) && RAW_CONST_DEFINED.bind_call(m, n, false)
+        RAW_CONST_GET.bind_call(m, n, false)
       end
     end
 
@@ -7245,6 +7258,15 @@ module VciCollector
     # paths, each as exact as the listing would have been. Externals, the
     # environment, autoload names, writes, taints and the result are made
     # whole, as before (the shared lines of those kinds are dropped).
+    KIND_STR = {
+      read: "read",
+      stat: "stat",
+      probe: "probe",
+      readdir: "readdir",
+      module: "module",
+      autoload_dir: "autoload_dir"
+    }.freeze
+
     def lines_of(status, unhooked = [], shared: false, base: nil, on_ready: nil)
       @dir_reals = {}
       vc = VciCollector
@@ -7266,7 +7288,7 @@ module VciCollector
       written = vc.written
       externals = {}
       gem_files = {}
-      seen = {}
+      seen = Hash.new { |h, k| h[k] = {} }
       records = base ? base_records(base) : vc.records
       # Native extensions are loaded without a script_compiled event.
       dl_records = []
@@ -7284,69 +7306,87 @@ module VciCollector
       repo = vc.repo
       log_dir = File.join(vc.root, "log")
       is_rspec = RUNNER == "rspec"
-      fast_repo_path = !any_ignored_in_repo? && !Gems.any_dir_in_repo? && !Gems.any_root_in_repo? && !any_tz_in_repo?
-      process_record = lambda do |(kind, abs), by|
-        return if kind == :write
-        return if kind == :stat && is_rspec && temp_ancestor?(abs)
-        # Not code: a Ruby file loaded from such a path is still an input.
-        if dbx_any && kind != :module
-          st = dbx[abs]
-          return if st == :all || (st == :meta && kind != :read)
-        end
-        if fast_repo_path && vc.inside?(abs, repo) && !abs.start_with?("/dev/") && !bundler_config?(abs)
-          p = abs
-        else
-          c = classify(abs)
-          return unless c
-          if dbx_any && kind != :module && c[0] == :path && c[1] != abs
-            st = dbx[c[1]]
-            return if st == :all || (st == :meta && kind != :read)
+      app_cfg = bundler_app_config
+      gems_in_repo = Gems.any_root_in_repo?
+      gem_roots = gems_in_repo ? Gems.roots : nil
+      fast_repo_path = !any_ignored_in_repo? && !Gems.any_dir_in_repo? && !gems_in_repo && !any_tz_in_repo?
+      defer_ext = !on_ready.nil?
+      deferred = defer_ext ? [] : nil
+
+      classify_batch = lambda do |items, allow_defer|
+        items.each do |(kind, abs), by|
+          next if kind == :write
+          next if kind == :stat && is_rspec && temp_ancestor?(abs)
+          # Not code: a Ruby file loaded from such a path is still an input.
+          if dbx_any && kind != :module
+            st = dbx[abs]
+            next if st == :all || (st == :meta && kind != :read)
           end
-          # RubyGems' and Bundler's existence and type checks and listings
-          # outside the repository (anywhere but under a gem root) are not
-          # inputs (see TOOLING_FILES).
-          return if by == :tooling && kind != :read && c[0] != :outside_bundle && !vc.inside?(abs, repo)
-          case c[0]
-          when :external
-            s = c[1]
-            if kind == :module || kind == :read || kind == :readdir
-              externals[[s.name, Gems.version_of(s)]] = s
-              (gem_files[s.full_name] ||= []) << abs if kind != :readdir
-            end
-            return
-          when :outside_bundle
-            # Code loaded from an installed gem that is not in the bundle. Other
-            # reads and checks there are RubyGems' and Bundler's bookkeeping
-            # (specifications, caches) when they make them; anything else
-            # depends on what happens to be installed on this machine.
-            if kind == :module
-              taints << "ruby:gem-outside-bundle:#{abs}"
-            elsif !bundle_bookkeeping?(kind, by, abs)
-              taints << "ruby:read-outside-bundle:#{kind} #{abs} (under a gem directory, not a gem of the bundle: what is installed there differs between machines)"
-            end
-            return
+          in_repo = vc.inside?(abs, repo)
+          if allow_defer && (kind == :module || kind == :read || kind == :stat) &&
+             (!in_repo || (gems_in_repo && gem_roots.any? { |r| vc.inside?(abs, r) }))
+            deferred << [[kind, abs], by]
+            next
           end
-          p = c[1]
+          if fast_repo_path && in_repo && !abs.start_with?("/dev/") &&
+             !(abs.include?("/.bundle/") && (abs.end_with?("/.bundle/config") || abs.include?("/.bundle/plugin/"))) &&
+             !(app_cfg && vc.inside?(abs, app_cfg))
+            p = abs
+          else
+            c = classify(abs)
+            next unless c
+            if dbx_any && kind != :module && c[0] == :path && c[1] != abs
+              st = dbx[c[1]]
+              next if st == :all || (st == :meta && kind != :read)
+            end
+            # RubyGems' and Bundler's existence and type checks and listings
+            # outside the repository (anywhere but under a gem root) are not
+            # inputs (see TOOLING_FILES).
+            next if by == :tooling && kind != :read && c[0] != :outside_bundle && !in_repo
+            case c[0]
+            when :external
+              s = c[1]
+              if kind == :module || kind == :read || kind == :readdir
+                externals[[s.name, Gems.version_of(s)]] = s
+                (gem_files[s.full_name] ||= []) << abs if kind != :readdir
+              end
+              next
+            when :outside_bundle
+              # Code loaded from an installed gem that is not in the bundle. Other
+              # reads and checks there are RubyGems' and Bundler's bookkeeping
+              # (specifications, caches) when they make them; anything else
+              # depends on what happens to be installed on this machine.
+              if kind == :module
+                taints << "ruby:gem-outside-bundle:#{abs}"
+              elsif !bundle_bookkeeping?(kind, by, abs)
+                taints << "ruby:read-outside-bundle:#{kind} #{abs} (under a gem directory, not a gem of the bundle: what is installed there differs between machines)"
+              end
+              next
+            end
+            p = c[1]
+          end
+          # Reads and checks of a file after this process created or replaced
+          # it were never recorded (VciCollector.add); earlier ones are inputs.
+          # The type or size of a log it appends to is not an input.
+          next if kind == :stat && written[p] && vc.inside?(p, log_dir)
+          next if kind == :probe && written.key?(p)
+          if kind == :module && p.end_with?(".so", ".bundle") && vc.inside?(p, repo)
+            taints << "native-extension-in-repository:#{p}"
+          end
+          sk = seen[kind]
+          next if sk[p]
+          sk[p] = true
+          listed[p] = true if kind == :readdir
+          lines << if kind == :autoload_dir
+                     { kind: "autoload_dir", path: p, ns: vc.autoload_ns[abs] || vc.autoload_ns[p] || "" }
+                   else
+                     { kind: KIND_STR[kind] || kind.to_s, path: p }
+                   end
         end
-        # Reads and checks of a file after this process created or replaced
-        # it were never recorded (VciCollector.add); earlier ones are inputs.
-        # The type or size of a log it appends to is not an input.
-        return if kind == :stat && written[p] && vc.inside?(p, log_dir)
-        return if kind == :probe && written.key?(p)
-        if kind == :module && p.end_with?(".so", ".bundle") && vc.inside?(p, repo)
-          taints << "native-extension-in-repository:#{p}"
-        end
-        return if seen[[kind, p]]
-        seen[[kind, p]] = true
-        listed[p] = true if kind == :readdir
-        lines << if kind == :autoload_dir
-                   { kind: "autoload_dir", path: p, ns: vc.autoload_ns[abs] || vc.autoload_ns[p] || "" }
-                 else
-                   { kind: kind.to_s, path: p }
-                 end
       end
-      records.each { |k, v| process_record.call(k, v) }
-      dl_records.each { |k, v| process_record.call(k, v) } unless dl_records.empty?
+
+      classify_batch.call(records, defer_ext)
+      classify_batch.call(dl_records, defer_ext) unless dl_records.empty?
       lap.call(:records_ms)
       vc.autoload_names.each_key { |n| lines << { kind: "autoload_miss", name: n } }
       vc.autoload_listed.each_key { |n| lines << { kind: "autoload_listed", ns: n } }
@@ -7357,15 +7397,20 @@ module VciCollector
       lap.call(:fold_ms)
       # A listing of the directory holding one leaves it out (it is not in
       # a fresh checkout, and comes and goes with the database's journal).
+      se = seen[:exclude]
       dbx.each_key do |x|
-        next unless vc.inside?(x, vc.repo) && listed[File.dirname(x)] && !seen[[:exclude, x]]
-        seen[[:exclude, x]] = true
+        next unless vc.inside?(x, vc.repo) && listed[File.dirname(x)] && !se[x]
+        se[x] = true
         lines << { kind: "exclude", path: x }
       end
       written.each_key { |p| lines << { kind: "write", path: p } if vc.inside?(p, vc.repo) && !dbx.key?(p) }
       taints.concat(DB.taints) unless shared
       lap.call(:db_ms)
       on_ready.call if on_ready
+      if deferred && !deferred.empty?
+        classify_batch.call(deferred, false)
+        lap.call(:records_ms)
+      end
       taints.concat(GemVerify.check(externals.values.uniq, gem_files))
       lap.call(:gems_ms)
       if shared
@@ -7461,25 +7506,26 @@ module VciCollector
       bidx[:by_kind].each do |ksym, (indices, packed_paths)|
         next if packed_paths.empty?
         paths = packed_paths.split("\0")
+        sk = (seen[ksym] ||= {})
         case ksym
         when :probe
           paths.each_with_index do |p, j|
-            seen[[:probe, p]] = true
+            sk[p] = true
             probe_idx[p] = indices[j]
           end
         when :readdir
           paths.each_with_index do |p, j|
-            seen[[:readdir, p]] = true
+            sk[p] = true
             listed[p] = true
             readdir_idx[p] = indices[j]
           end
         when :stat
           paths.each_with_index do |p, j|
-            seen[[:stat, p]] = true
+            sk[p] = true
             stat_log_idx[p] = indices[j] if vc.inside?(p, log)
           end
         else
-          paths.each { |p| seen[[ksym, p]] = true }
+          paths.each { |p| sk[p] = true }
         end
       end
       {
@@ -7522,29 +7568,33 @@ module VciCollector
       dbx_changed = dbx.to_a.sort_by { |k, _| k } != base[:dbx]
       # A directory this process wrote in is not folded (foldable_dir?).
       unfolded = written.empty? ? {} : base[:folded].select { |d, _| written.each_key.any? { |w| vc.inside?(w, d) } }
-      seen.replace(base[:seen])
+      seen.clear
+      base[:seen].each { |k, h| seen[k] = h.dup }
       listed.replace(base[:listed])
       always = base[:always_drop]
       drop = always.dup
       unless written.empty?
         probe_idx = base[:probe_idx]
         stat_log_idx = base[:stat_log_idx]
+        seen_probe = seen[:probe]
+        seen_stat = seen[:stat]
         written.each do |w, flag|
           if (idx = probe_idx[w])
             drop << idx
-            seen.delete([:probe, w])
+            seen_probe.delete(w)
           end
           if flag && (idx = stat_log_idx[w])
             drop << idx
-            seen.delete([:stat, w])
+            seen_stat.delete(w)
           end
         end
         unless unfolded.empty?
           readdir_idx = base[:readdir_idx]
+          seen_readdir = seen[:readdir]
           unfolded.each do |d, (_, exclusive)|
             next unless exclusive && (idx = readdir_idx[d])
             drop << idx
-            seen.delete([:readdir, d])
+            seen_readdir.delete(d)
             listed.delete(d)
           end
         end
@@ -7552,10 +7602,11 @@ module VciCollector
       if dbx_changed
         base[:by_kind].each do |ksym, (indices, packed_paths)|
           next if ksym == :module || ksym == :exclude || packed_paths.empty?
+          sk = seen[ksym]
           packed_paths.split("\0").each_with_index do |p, j|
             next unless DB.exempt?(ksym, p)
             drop << indices[j]
-            seen.delete([ksym, p])
+            sk.delete(p)
             listed.delete(p) if ksym == :readdir
           end
         end
@@ -7564,11 +7615,12 @@ module VciCollector
         drop.uniq!
         drop.sort!
       end
+      seen_probe = seen[:probe]
       unfolded.each_value do |probes_packed, _|
         next if probes_packed.empty?
         probes_packed.split("\0").each do |p|
-          next if written.key?(p) || seen[[:probe, p]]
-          seen[[:probe, p]] = true
+          next if written.key?(p) || seen_probe[p]
+          seen_probe[p] = true
           lines << { kind: "probe", path: p }
         end
       end
@@ -7666,8 +7718,8 @@ module VciCollector
         # d => [packed probe paths joined by NUL, whether its listing is here for them alone].
         folded[d] = [ps.map { |i, _| lines[i][:path] }.join("\0"), false] if folded
         listed[d] = true
-        next if seen[[:readdir, d]]
-        seen[[:readdir, d]] = true
+        next if seen[:readdir][d]
+        seen[:readdir][d] = true
         folded[d][1] = true if folded
         insert[ps[0][0]] = { kind: "readdir", path: d }
       end
@@ -7762,11 +7814,11 @@ module VciCollector
       end
       slash = p.rindex("/")
       dir = slash.zero? ? "/" : p[0, slash]
-      base = p[(slash + 1)..]
       state = dir_fold_state(dir, repo, lstats, dir_children, dir_fold)
       return fold_target(p, repo, lstats) if state == :fallback
       return nil if state == :none
       return [state[1], state[2]] if state[0] == :missing
+      base = p[(slash + 1)..]
       exact = state[1]
       folded = state[2]
       return nil if exact.key?(base)
@@ -7793,7 +7845,7 @@ module VciCollector
     def foldable_dir?(d, repo, written, lstats, seen)
       vc = VciCollector
       return false unless classify(d) == [:path, d]
-      return false if !seen[[:readdir, d]] && test_files.any? { |t| vc.inside?(t, d) }
+      return false if !seen[:readdir][d] && test_files.any? { |t| vc.inside?(t, d) }
       return false if DB.exempt?(:readdir, d) || ignored_prefixes.any? { |x| vc.inside?(d, x) }
       return false if written.each_key.any? { |w| vc.inside?(w, d) }
       cur = d
