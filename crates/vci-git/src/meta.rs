@@ -714,13 +714,21 @@ struct DedupStamp<'s> {
 /// was 4,800 commits on two connections, 0.7 s, before).
 struct BatchConns {
     root: Utf8PathBuf,
-    session: std::rc::Rc<Session>,
+    email: String,
+    /// Opened lazily only when the store does not exist yet or when
+    /// `current_is` encounters a `is_git_ref`/`is_promised` row.
+    session: Option<std::rc::Rc<Session>>,
     db: Option<(Utf8PathBuf, rusqlite::Connection)>,
     /// Batches opened on this thread and not finished (an inner one joins
     /// the outer).
     depth: usize,
     /// Whether the transaction is open on `db`.
     open: bool,
+    /// Whether `PRAGMA synchronous = OFF` was set for the batch transaction so
+    /// the single authoritative WAL+DB fsync happens during the immediately
+    /// following `PRAGMA wal_checkpoint(TRUNCATE)` instead of syncing the WAL
+    /// twice.
+    sync_deferred: bool,
     /// Auxiliary table presence observed once the transaction began.
     tables: BatchTables,
     /// The keys written, stamped once the transaction has committed (see
@@ -730,8 +738,108 @@ struct BatchConns {
     broken: Option<String>,
 }
 
+struct BatchSession<'a, 'r> {
+    store: &'a AttestStore<'r>,
+    email: &'a str,
+    session: &'a mut Option<std::rc::Rc<Session>>,
+}
+
+impl BatchSession<'_, '_> {
+    fn email(&self) -> &str {
+        self.email
+    }
+
+    fn session(&mut self) -> Result<&Session, GitError> {
+        if self.session.is_none() {
+            *self.session = Some(std::rc::Rc::new(self.store.session()?));
+        }
+        Ok(self.session.as_deref().expect("initialized above"))
+    }
+}
+
+type IncrementalPushCheck = (bool, Option<(String, BTreeSet<String>)>);
+
+fn matches_key_segments(seg_path: &str, key: &str) -> bool {
+    seg_path.len() == key.len()
+        && seg_path.bytes().zip(key.bytes()).all(|(pb, kb)| {
+            if kb == b':' {
+                pb == b'/'
+            } else {
+                pb == kb && pb != b'/'
+            }
+        })
+}
+
+fn store_sync_mode() -> &'static str {
+    if std::env::var_os("VCI_STORE_SYNC").is_some_and(|v| v == "off")
+        || std::env::var_os("CI").is_some_and(|v| !v.is_empty())
+    {
+        "OFF"
+    } else {
+        "NORMAL"
+    }
+}
+
+struct RoScopeState {
+    path: Utf8PathBuf,
+    conn: Option<rusqlite::Connection>,
+    depth: usize,
+}
+
+struct RoScopeGuard {
+    active: bool,
+}
+
+impl Drop for RoScopeGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        RO_SCOPE.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(state) = s.as_mut() {
+                if state.depth > 1 {
+                    state.depth -= 1;
+                } else {
+                    *s = None;
+                }
+            }
+        });
+    }
+}
+
+struct PooledRo {
+    path: Utf8PathBuf,
+    conn: Option<rusqlite::Connection>,
+}
+
+impl std::ops::Deref for PooledRo {
+    type Target = rusqlite::Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("PooledRo connection active")
+    }
+}
+
+impl Drop for PooledRo {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            RO_SCOPE.with(|s| {
+                let mut s = s.borrow_mut();
+                if let Some(state) = s.as_mut()
+                    && state.path == self.path
+                    && state.conn.is_none()
+                {
+                    state.conn = Some(conn);
+                }
+            });
+        }
+    }
+}
+
 thread_local! {
     static BATCH: std::cell::RefCell<Option<BatchConns>> = const { std::cell::RefCell::new(None) };
+    static RO_SCOPE: std::cell::RefCell<Option<RoScopeState>> = const { std::cell::RefCell::new(None) };
 }
 
 /// While alive, [`AttestStore`]'s writes on this thread share one git-meta
@@ -819,6 +927,7 @@ impl BatchGuard {
         let Some(BatchConns {
             db: Some((path, db)),
             open,
+            sync_deferred,
             stamps,
             broken,
             ..
@@ -852,6 +961,9 @@ impl BatchGuard {
         if let Err(e) = db.execute_batch("COMMIT") {
             let _ = db.execute_batch("ROLLBACK");
             return Err(write_err(e));
+        }
+        if sync_deferred {
+            let _ = db.pragma_update(None, "synchronous", "NORMAL");
         }
         let _ = db.busy_timeout(Duration::from_millis(100));
         let outcome = match sqlite_vacuum_plan(&db) {
@@ -923,6 +1035,7 @@ impl BatchGuard {
         let Some(BatchConns {
             db: Some((path, db)),
             open,
+            sync_deferred,
             stamps,
             broken,
             ..
@@ -957,6 +1070,9 @@ impl BatchGuard {
             let _ = db.execute_batch("ROLLBACK");
             return Err(write_err(e));
         }
+        if sync_deferred {
+            let _ = db.pragma_update(None, "synchronous", "NORMAL");
+        }
         if checkpoint {
             // Empty the write-ahead log (best effort, waiting briefly for
             // readers), as the SQLite store does when it closes: the one
@@ -990,7 +1106,7 @@ impl Drop for BatchGuard {
 /// batch).
 fn current_is(
     db: &rusqlite::Connection,
-    session: &Session,
+    session: &mut BatchSession<'_, '_>,
     target: &Target,
     key: &str,
     text: &str,
@@ -1017,7 +1133,12 @@ fn current_is(
         None => false,
         Some((_, vt, _, _)) if vt != "string" => false,
         Some((_, _, true, _)) | Some((_, _, _, true)) => {
-            session.target(target).get_value(key).ok().flatten()
+            session
+                .session()?
+                .target(target)
+                .get_value(key)
+                .ok()
+                .flatten()
                 == Some(MetaValue::String(text.to_owned()))
         }
         Some((value, _, false, false)) => {
@@ -1353,7 +1474,7 @@ fn remove_keys_batch(
 fn batch_put(
     db: &rusqlite::Connection,
     tables: BatchTables,
-    session: &Session,
+    session: &mut BatchSession<'_, '_>,
     (target, test_key, signer, storage_key): (&Target, &str, &str, &str),
     hint: Option<&KeyHint>,
     text: &str,
@@ -3032,10 +3153,18 @@ fn sqlite_vacuum_plan(db: &rusqlite::Connection) -> rusqlite::Result<Option<(u64
     let pragma = |name: &str| -> rusqlite::Result<i64> {
         db.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
     };
-    let page = pragma("page_size")?.max(0) as u64;
-    let pages = pragma("page_count")?.max(0) as u64;
     let free = pragma("freelist_count")?.max(0) as u64;
-    if free * page < 16 * 1024 * 1024 || free * 4 < pages {
+    // SQLite's maximum page size is 64 KiB, so fewer than 256 free pages can
+    // never reach the 16 MiB threshold; bail out in 1 PRAGMA instead of 3.
+    if free < 256 {
+        return Ok(None);
+    }
+    let page = pragma("page_size")?.max(0) as u64;
+    if free * page < 16 * 1024 * 1024 {
+        return Ok(None);
+    }
+    let pages = pragma("page_count")?.max(0) as u64;
+    if free * 4 < pages {
         return Ok(None);
     }
     Ok(Some((pages * page, pragma("auto_vacuum")? == 2)))
@@ -3525,15 +3654,24 @@ impl<'a> AttestStore<'a> {
             }
             None => {}
         }
-        let session = std::rc::Rc::new(self.session()?);
-        let db = self.db_rw()?;
+        let mut db = self.db_rw()?;
+        let (email, session) = if db.is_none() {
+            let s = std::rc::Rc::new(self.session()?);
+            let email = s.email().to_owned();
+            db = self.db_rw()?;
+            (email, Some(s))
+        } else {
+            (self.config_email(), None)
+        };
         BATCH.with(|b| {
             *b.borrow_mut() = Some(BatchConns {
                 root: root.clone(),
+                email,
                 session,
                 db,
                 depth: 1,
                 open: false,
+                sync_deferred: false,
                 tables: BatchTables::default(),
                 stamps: Vec::new(),
                 broken: None,
@@ -3555,7 +3693,7 @@ impl<'a> AttestStore<'a> {
         f: impl FnOnce(
             &rusqlite::Connection,
             BatchTables,
-            &Session,
+            &mut BatchSession<'_, '_>,
             &mut Vec<BatchStamp>,
         ) -> Result<T, GitError>,
     ) -> Option<Result<T, GitError>> {
@@ -3563,9 +3701,11 @@ impl<'a> AttestStore<'a> {
             let mut b = b.borrow_mut();
             let c = b.as_mut().filter(|c| c.root == self.repo.root())?;
             let BatchConns {
+                email,
                 session,
                 db,
                 open,
+                sync_deferred,
                 tables,
                 stamps,
                 broken,
@@ -3576,8 +3716,17 @@ impl<'a> AttestStore<'a> {
                 return Some(Err(GitError::Store(why.clone())));
             }
             let was_open = *open;
+            let defer_sync = !was_open && store_sync_mode() == "NORMAL";
             let begin = if was_open {
                 "SAVEPOINT vci_write"
+            } else if defer_sync {
+                // The savepoints' journal in memory, a page cache that holds
+                // the whole batch, autocheckpoint disabled, and WAL header
+                // sync deferred until `BatchGuard::finish`/`finish_and_compact`
+                // restores `PRAGMA synchronous = NORMAL` right before
+                // `PRAGMA wal_checkpoint(TRUNCATE)` (avoiding a duplicate
+                // `fsync(wal)` while preserving full durability on return).
+                "PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536; PRAGMA wal_autocheckpoint = 0; BEGIN IMMEDIATE; SAVEPOINT vci_write"
             } else {
                 // The savepoints' journal in memory, a page cache that
                 // holds the whole batch, and autocheckpoint disabled so
@@ -3589,15 +3738,24 @@ impl<'a> AttestStore<'a> {
                 if !db.is_autocommit() {
                     let _ = db.execute_batch("ROLLBACK");
                 }
+                if defer_sync {
+                    let _ = db.pragma_update(None, "synchronous", "NORMAL");
+                }
                 *open = false;
                 return Some(Err(write_err(e)));
             }
             if !was_open {
                 *tables = BatchTables::inspect(db);
+                *sync_deferred = defer_sync;
             }
             *open = true;
             let mut written = Vec::new();
-            let mut out = f(db, *tables, session, &mut written);
+            let mut ctx = BatchSession {
+                store: self,
+                email: email.as_str(),
+                session,
+            };
+            let mut out = f(db, *tables, &mut ctx, &mut written);
             let end = match &out {
                 Ok(_) => db.execute_batch("RELEASE vci_write"),
                 Err(_) => db.execute_batch("ROLLBACK TO vci_write; RELEASE vci_write"),
@@ -3676,11 +3834,22 @@ impl<'a> AttestStore<'a> {
             b.borrow()
                 .as_ref()
                 .filter(|c| c.root == self.repo.root())
-                .map(|c| c.session.clone())
+                .and_then(|c| c.session.clone())
         });
         match shared {
             Some(s) => Ok(s),
-            None => Ok(std::rc::Rc::new(self.session()?)),
+            None => {
+                let s = std::rc::Rc::new(self.session()?);
+                BATCH.with(|b| {
+                    if let Some(c) = b.borrow_mut().as_mut()
+                        && c.root == self.repo.root()
+                        && c.session.is_none()
+                    {
+                        c.session = Some(s.clone());
+                    }
+                });
+                Ok(s)
+            }
         }
     }
 
@@ -3929,6 +4098,19 @@ impl<'a> AttestStore<'a> {
     /// transaction, so two processes opening a fresh store at once can fail
     /// ("duplicate column name"). vci processes take a lock file around the
     /// open, and retry in case another git-meta client migrated concurrently.
+    /// Resolve `user.email` from git config without opening a `git_meta_lib::Session`
+    /// (matching `git-meta-lib`'s `git_utils::get_email` default `"unknown"`).
+    fn config_email(&self) -> String {
+        self.repo
+            .gix_repo()
+            .and_then(|r| {
+                r.config_snapshot()
+                    .string("user.email")
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "unknown".to_owned())
+    }
+
     fn session(&self) -> Result<Session, GitError> {
         // git-meta keeps its store in the git directory of the repository
         // it opens: a linked worktree's session is opened on the common one
@@ -4720,40 +4902,61 @@ impl<'a> AttestStore<'a> {
         let mut out = (0, 0);
         for chunk in keys.chunks(REMOVE_CHUNK) {
             let r = self.in_batch(|db, tables, session, written| {
-                use rusqlite::OptionalExtension as _;
                 let project = Target::project();
                 let now = now_ms();
                 let (mut n, mut touched) = (0, 0);
-                for key in chunk {
-                    let at: Option<i64> = db
-                        .prepare_cached(
-                            "SELECT last_timestamp FROM metadata
-                             WHERE target_type = ?1 AND target_value = '' AND key = ?2",
-                        )
-                        .and_then(|mut st| {
-                            st.query_row(
-                                rusqlite::params![TargetType::Project.as_str(), key],
-                                |r| r.get(0),
-                            )
-                            .optional()
-                        })
-                        .map_err(write_err)?;
-                    match at {
-                        None => {}
-                        Some(at) if at >= before => touched += 1,
-                        Some(_) => {
-                            if let Some(rowid) =
-                                remove_key(db, tables, &project, key, session.email(), now)?
-                            {
-                                written.push(BatchStamp {
-                                    target: project.clone(),
-                                    key: key.clone(),
-                                    log_rowid: Some(rowid),
-                                    log_ts: Some(now),
-                                });
-                                n += 1;
-                            }
+                // Bulk-read `(key, last_timestamp)` in 64-key chunks and hand
+                // all untouched keys to `remove_keys_batch` instead of running
+                // 5 per-key statements in a loop.
+                const CHECK_CHUNK: usize = 64;
+                let mut untouched: Vec<&str> = Vec::with_capacity(chunk.len());
+                let project_ty = TargetType::Project.as_str();
+                for sub in chunk.chunks(CHECK_CHUNK) {
+                    let mut sql = String::from(
+                        "SELECT key, last_timestamp FROM metadata \
+                         WHERE target_type = ?1 AND target_value = '' AND key IN (",
+                    );
+                    for i in 0..sub.len() {
+                        if i > 0 {
+                            sql.push(',');
                         }
+                        use std::fmt::Write as _;
+                        let _ = write!(sql, "?{}", i + 2);
+                    }
+                    sql.push(')');
+                    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + sub.len());
+                    params.push(&project_ty);
+                    for k in sub {
+                        params.push(k);
+                    }
+                    let mut stmt = db.prepare(&sql).map_err(write_err)?;
+                    let mut rows = stmt.query(params.as_slice()).map_err(write_err)?;
+                    let mut found: HashMap<String, i64> = HashMap::with_capacity(sub.len());
+                    while let Some(row) = rows.next().map_err(write_err)? {
+                        let k: String = row.get(0).map_err(write_err)?;
+                        let at: i64 = row.get(1).map_err(write_err)?;
+                        found.insert(k, at);
+                    }
+                    for k in sub {
+                        match found.get(k.as_str()) {
+                            None => {}
+                            Some(&at) if at >= before => touched += 1,
+                            Some(_) => untouched.push(k.as_str()),
+                        }
+                    }
+                }
+                if !untouched.is_empty() {
+                    let items: Vec<(&Target, &str)> =
+                        untouched.iter().map(|&k| (&project, k)).collect();
+                    let hits = remove_keys_batch(db, tables, &items, session.email(), now)?;
+                    for (idx, rowid) in hits {
+                        written.push(BatchStamp {
+                            target: project.clone(),
+                            key: untouched[idx].to_owned(),
+                            log_rowid: Some(rowid),
+                            log_ts: Some(now),
+                        });
+                        n += 1;
                     }
                 }
                 Ok((n, touched))
@@ -5948,8 +6151,48 @@ impl<'a> AttestStore<'a> {
             .collect())
     }
 
+    /// Keep one read-only SQLite connection cached on this thread for the
+    /// lifetime of the returned guard so multi-step operations (`fetch`,
+    /// `push`) do not re-open `.sqlite`/`-wal`/`-shm` and re-query
+    /// `sqlite_master` on every read helper. Cleared automatically whenever
+    /// any read-write connection opens so WAL checkpoints and `VACUUM` are
+    /// never blocked by a cached reader.
+    fn ro_scope(&self) -> RoScopeGuard {
+        let Ok(path) = self.db_path() else {
+            return RoScopeGuard { active: false };
+        };
+        let active = RO_SCOPE.with(|s| {
+            let mut s = s.borrow_mut();
+            match s.as_mut() {
+                Some(state) if state.path == path => {
+                    state.depth += 1;
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    *s = Some(RoScopeState {
+                        path,
+                        conn: None,
+                        depth: 1,
+                    });
+                    true
+                }
+            }
+        });
+        RoScopeGuard { active }
+    }
+
+    fn clear_ro_scope() {
+        RO_SCOPE.with(|s| {
+            if let Some(state) = s.borrow_mut().as_mut() {
+                state.conn = None;
+            }
+        });
+    }
+
     /// A read-write connection to the store, `None` when there is none yet.
     fn db_rw(&self) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
+        Self::clear_ro_scope();
         let path = self.db_path()?;
         if !path.exists() {
             return Ok(None);
@@ -5965,13 +6208,7 @@ impl<'a> AttestStore<'a> {
         // VCI_STORE_SYNC=off, no sync at all (2.7.27): the store is a cache
         // there, and a merge's commit of 15,000 rows waited 6 s for the
         // runner's disk.
-        let sync = if std::env::var_os("VCI_STORE_SYNC").is_some_and(|v| v == "off")
-            || std::env::var_os("CI").is_some_and(|v| !v.is_empty())
-        {
-            "OFF"
-        } else {
-            "NORMAL"
-        };
+        let sync = store_sync_mode();
         db.pragma_update(None, "synchronous", sync)
             .map_err(|e| sql_err(&path, e))?;
         let tables: i64 = db
@@ -5985,8 +6222,23 @@ impl<'a> AttestStore<'a> {
     }
 
     /// A read-only connection to the store, `None` when there is none yet.
-    fn db_ro(&self) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
+    fn db_ro(&self) -> Result<Option<(Utf8PathBuf, PooledRo)>, GitError> {
         let path = self.db_path()?;
+        let cached = RO_SCOPE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.as_mut()
+                .filter(|state| state.path == path)
+                .and_then(|state| state.conn.take())
+        });
+        if let Some(db) = cached {
+            return Ok(Some((
+                path.clone(),
+                PooledRo {
+                    path,
+                    conn: Some(db),
+                },
+            )));
+        }
         match std::fs::metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
@@ -6034,7 +6286,13 @@ impl<'a> AttestStore<'a> {
                 ))
             })?,
         };
-        Ok(exists.then_some((path, db)))
+        Ok(exists.then_some((
+            path.clone(),
+            PooledRo {
+                path,
+                conn: Some(db),
+            },
+        )))
     }
 
     /// The local commit the store is known to cover (2.7.5): every value of
@@ -6060,6 +6318,27 @@ impl<'a> AttestStore<'a> {
                     })
                     .ok()?;
                 if !has_gone {
+                    return Some(local);
+                }
+                // Even when `vci_cover_gone` has trigger rows (e.g. from
+                // `collect_objects` or `prune` deletes that immediately wrote
+                // tombstones), verify read-only whether any deleted key is
+                // actually missing from both `metadata` and `tombstones`. When
+                // `!lost`, the store still covers `local` — return without
+                // opening `db_rw()` or writing a `DELETE FROM vci_cover_gone`.
+                let lost: Option<bool> = ro
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM vci_cover_gone g \
+                         WHERE NOT EXISTS (SELECT 1 FROM metadata m WHERE m.target_type = g.target_type \
+                           AND m.target_value = g.target_value AND m.key = g.key) \
+                         AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.tombstone_type = 'metadata' \
+                           AND t.target_type = g.target_type AND t.target_value = g.target_value \
+                           AND t.key = g.key))",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if lost == Some(false) {
                     return Some(local);
                 }
             }
@@ -6571,56 +6850,46 @@ impl<'a> AttestStore<'a> {
                 |r| r.get::<_, bool>(0),
             )
             .map_err(e)?;
-        let mut find = if has_metadata {
-            Some(
-                tx.prepare_cached(
-                    "SELECT rowid FROM metadata WHERE target_type = ?1 AND target_value = ?2 AND key = ?3",
-                )
-                .map_err(e)?,
-            )
+        let can_bulk_delete_metadata = if has_metadata && !has_set_members && items.len() >= 16 {
+            let has_lists: bool = tx
+                .query_row("SELECT EXISTS (SELECT 1 FROM list_values)", [], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .map_err(e)?;
+            let has_sets: bool = if has_lists {
+                true
+            } else {
+                tx.query_row("SELECT EXISTS (SELECT 1 FROM set_values)", [], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .map_err(e)?
+            };
+            !has_lists && !has_sets
         } else {
-            None
-        };
-        let mut del_list = if has_metadata {
-            Some(
-                tx.prepare_cached("DELETE FROM list_values WHERE metadata_id = ?1")
-                    .map_err(e)?,
-            )
-        } else {
-            None
-        };
-        let mut del_set = if has_metadata {
-            Some(
-                tx.prepare_cached("DELETE FROM set_values WHERE metadata_id = ?1")
-                    .map_err(e)?,
-            )
-        } else {
-            None
-        };
-        let mut del_row = if has_metadata {
-            Some(
-                tx.prepare_cached("DELETE FROM metadata WHERE rowid = ?1")
-                    .map_err(e)?,
-            )
-        } else {
-            None
-        };
-        let mut del_members = if has_set_members {
-            Some(
-                tx.prepare_cached(
-                    "DELETE FROM tombstones WHERE tombstone_type = 'set_member' AND target_type = ?1 AND target_value = ?2 AND key = ?3",
-                )
-                .map_err(e)?,
-            )
-        } else {
-            None
+            false
         };
         let timed = vci_core::metrics::on();
-        // Fast path for cold/disjoint batches (no per-row metadata or set_member
-        // deletes): multi-row INSERTs cut SQLite VM setup overhead across
-        // hundreds/thousands of tombstones.
-        if !has_metadata && !has_set_members && items.len() >= 16 {
+        // Fast path for batches with no list_values/set_values/set_member
+        // side-table rows: bulk DELETE from metadata (when non-empty) plus
+        // multi-row INSERTs cut SQLite VM setup overhead across hundreds or
+        // thousands of tombstones.
+        if (!has_metadata || can_bulk_delete_metadata) && !has_set_members && items.len() >= 16 {
             const CHUNK: usize = 64;
+            let build_del_sql = |n: usize| -> String {
+                let mut sql = String::from(
+                    "DELETE FROM metadata WHERE (target_type, target_value, key) IN (VALUES ",
+                );
+                for i in 0..n {
+                    if i > 0 {
+                        sql.push(',');
+                    }
+                    let b = i * 3;
+                    use std::fmt::Write as _;
+                    let _ = write!(sql, "(?{},?{},?{})", b + 1, b + 2, b + 3);
+                }
+                sql.push(')');
+                sql
+            };
             let build_tomb_sql = |n: usize| -> String {
                 let mut sql = String::from(
                     "INSERT INTO tombstones (tombstone_type, target_type, target_value, key, entry_id, value, timestamp, email) VALUES ",
@@ -6669,13 +6938,17 @@ impl<'a> AttestStore<'a> {
                 }
                 sql
             };
+            let mut full_del = None;
             let mut full_tomb = None;
             let mut full_log = None;
+            let mut params_del: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(CHUNK * 3);
             let mut params_tomb: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(CHUNK * 5);
             let mut params_log: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(CHUNK * 5);
+            let mut del_secs = 0f64;
             let mut put_secs = 0f64;
             let mut log_secs = 0f64;
             for chunk in items.chunks(CHUNK) {
+                params_del.clear();
                 params_tomb.clear();
                 params_log.clear();
                 for (k, email, ts) in chunk {
@@ -6687,6 +6960,11 @@ impl<'a> AttestStore<'a> {
                         "change-id" => &"change-id",
                         _ => &"project",
                     };
+                    if has_metadata {
+                        params_del.push(ty);
+                        params_del.push(&k.target_value);
+                        params_del.push(&k.key);
+                    }
                     params_tomb.push(ty);
                     params_tomb.push(&k.target_value);
                     params_tomb.push(&k.key);
@@ -6700,6 +6978,20 @@ impl<'a> AttestStore<'a> {
                     params_log.push(ts);
                 }
                 if chunk.len() == CHUNK {
+                    if has_metadata {
+                        if full_del.is_none() {
+                            full_del = Some(tx.prepare(&build_del_sql(CHUNK)).map_err(e)?);
+                        }
+                        let t = timed.then(std::time::Instant::now);
+                        full_del
+                            .as_mut()
+                            .unwrap()
+                            .execute(params_del.as_slice())
+                            .map_err(e)?;
+                        if let Some(t) = t {
+                            del_secs += t.elapsed().as_secs_f64();
+                        }
+                    }
                     if full_tomb.is_none() {
                         full_tomb = Some(tx.prepare(&build_tomb_sql(CHUNK)).map_err(e)?);
                         full_log = Some(tx.prepare(&build_log_sql(CHUNK)).map_err(e)?);
@@ -6723,6 +7015,16 @@ impl<'a> AttestStore<'a> {
                         log_secs += t.elapsed().as_secs_f64();
                     }
                 } else {
+                    if has_metadata {
+                        let t = timed.then(std::time::Instant::now);
+                        tx.prepare(&build_del_sql(chunk.len()))
+                            .map_err(e)?
+                            .execute(params_del.as_slice())
+                            .map_err(e)?;
+                        if let Some(t) = t {
+                            del_secs += t.elapsed().as_secs_f64();
+                        }
+                    }
                     let t = timed.then(std::time::Instant::now);
                     tx.prepare(&build_tomb_sql(chunk.len()))
                         .map_err(e)?
@@ -6743,13 +7045,58 @@ impl<'a> AttestStore<'a> {
             }
             if timed {
                 vci_core::timing_line!(
-                    "apply records: find 0.00s, delete rows 0.00s, delete members 0.00s, put {:.2}s, log {:.2}s",
+                    "apply records: find 0.00s, delete rows {:.2}s, delete members 0.00s, put {:.2}s, log {:.2}s",
+                    del_secs,
                     put_secs,
                     log_secs
                 );
             }
             return Ok(());
         }
+        let mut find = if has_metadata {
+            Some(
+                tx.prepare_cached(
+                    "SELECT rowid FROM metadata WHERE target_type = ?1 AND target_value = ?2 AND key = ?3",
+                )
+                .map_err(e)?,
+            )
+        } else {
+            None
+        };
+        let mut del_list = if has_metadata {
+            Some(
+                tx.prepare_cached("DELETE FROM list_values WHERE metadata_id = ?1")
+                    .map_err(e)?,
+            )
+        } else {
+            None
+        };
+        let mut del_set = if has_metadata {
+            Some(
+                tx.prepare_cached("DELETE FROM set_values WHERE metadata_id = ?1")
+                    .map_err(e)?,
+            )
+        } else {
+            None
+        };
+        let mut del_row = if has_metadata {
+            Some(
+                tx.prepare_cached("DELETE FROM metadata WHERE rowid = ?1")
+                    .map_err(e)?,
+            )
+        } else {
+            None
+        };
+        let mut del_members = if has_set_members {
+            Some(
+                tx.prepare_cached(
+                    "DELETE FROM tombstones WHERE tombstone_type = 'set_member' AND target_type = ?1 AND target_value = ?2 AND key = ?3",
+                )
+                .map_err(e)?,
+            )
+        } else {
+            None
+        };
         let mut put = tx
             .prepare_cached(
                 "INSERT INTO tombstones (tombstone_type, target_type, target_value, key, entry_id, value, timestamp, email)
@@ -6938,8 +7285,6 @@ impl<'a> AttestStore<'a> {
         dedup: &[DedupStamp<'_>],
         now: i64,
     ) -> Result<(), GitError> {
-        use std::fmt::Write as _;
-
         let mut rowids: Vec<i64> = Vec::with_capacity(dedup.len());
         let mut by_key: Option<rusqlite::CachedStatement<'_>> = None;
         for s in dedup {
@@ -6966,31 +7311,50 @@ impl<'a> AttestStore<'a> {
                     .map_err(|e| sql_err(path, e))?;
             }
         }
-        if rowids.len() == 1 {
-            db.prepare_cached(
-                "UPDATE metadata_log SET timestamp = ?1 WHERE rowid = ?2 AND timestamp < ?1",
-            )
-            .map_err(|e| sql_err(path, e))?
-            .execute(rusqlite::params![now, rowids[0]])
-            .map_err(|e| sql_err(path, e))?;
-        } else if !rowids.is_empty() {
-            const CHUNK: usize = 250;
-            for chunk in rowids.chunks(CHUNK) {
-                let mut sql = String::with_capacity(72 + chunk.len() * 5);
-                sql.push_str("UPDATE metadata_log SET timestamp = ?1 WHERE rowid IN (");
-                let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
-                params.push(&now);
-                for (i, id) in chunk.iter().enumerate() {
-                    if i > 0 {
-                        sql.push(',');
-                    }
-                    let _ = write!(sql, "?{}", i + 2);
-                    params.push(id);
-                }
-                sql.push_str(") AND timestamp < ?1");
-                db.execute(&sql, params.as_slice())
+        if rowids.is_empty() {
+            return Ok(());
+        }
+        rowids.sort_unstable();
+        rowids.dedup();
+        // Collapse contiguous rowid runs (the common case for batch inserts/
+        // removals) into cached `BETWEEN` / `=` statements so SQLite executes
+        // a single B-tree range scan per run with zero dynamic SQL parsing.
+        let mut single: Option<rusqlite::CachedStatement<'_>> = None;
+        let mut range: Option<rusqlite::CachedStatement<'_>> = None;
+        let mut i = 0;
+        while i < rowids.len() {
+            let lo = rowids[i];
+            let mut hi = lo;
+            while i + 1 < rowids.len() && rowids[i + 1] == hi + 1 {
+                i += 1;
+                hi = rowids[i];
+            }
+            if lo == hi {
+                let stmt = match single.as_mut() {
+                    Some(s) => s,
+                    None => single.insert(
+                        db.prepare_cached(
+                            "UPDATE metadata_log SET timestamp = ?1 WHERE rowid = ?2 AND timestamp < ?1",
+                        )
+                        .map_err(|e| sql_err(path, e))?,
+                    ),
+                };
+                stmt.execute(rusqlite::params![now, lo])
+                    .map_err(|e| sql_err(path, e))?;
+            } else {
+                let stmt = match range.as_mut() {
+                    Some(s) => s,
+                    None => range.insert(
+                        db.prepare_cached(
+                            "UPDATE metadata_log SET timestamp = ?1 WHERE rowid BETWEEN ?2 AND ?3 AND timestamp < ?1",
+                        )
+                        .map_err(|e| sql_err(path, e))?,
+                    ),
+                };
+                stmt.execute(rusqlite::params![now, lo, hi])
                     .map_err(|e| sql_err(path, e))?;
             }
+            i += 1;
         }
         Ok(())
     }
@@ -7112,13 +7476,163 @@ impl<'a> AttestStore<'a> {
 
     /// Whether the store has no value row at all (or cannot say: `false`).
     fn store_has_no_rows(&self) -> bool {
-        let Ok(Some((_, db))) = self.db_rw() else {
+        let Ok(Some((_, db))) = self.db_ro() else {
             return false;
         };
         db.query_row("SELECT NOT EXISTS (SELECT 1 FROM metadata)", [], |r| {
             r.get::<_, bool>(0)
         })
         .unwrap_or(false)
+    }
+
+    /// Lazily open a `git_meta_lib::Session` on demand so hot fetch/push paths
+    /// that read via `db_ro()` and write via coalesced `db_rw()` transactions
+    /// pay zero `Session::open` / migration / duplicate-connection overhead.
+    fn ensure_session<'s>(&self, slot: &'s mut Option<Session>) -> Result<&'s Session, GitError> {
+        if slot.is_none() {
+            let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.session_open");
+            *slot = Some(self.session()?);
+        }
+        Ok(slot.as_ref().expect("initialized above"))
+    }
+
+    fn ro_last_materialized(
+        db: &rusqlite::Connection,
+        path: &Utf8Path,
+    ) -> Result<Option<i64>, GitError> {
+        use rusqlite::OptionalExtension as _;
+        db.prepare_cached("SELECT last_materialized FROM sync_state WHERE id = 1")
+            .and_then(|mut st| st.query_row([], |r| r.get::<_, Option<i64>>(0)).optional())
+            .map(|r| r.flatten())
+            .map_err(|e| sql_err(path, e))
+    }
+
+    fn ro_has_filter_rules(db: &rusqlite::Connection, path: &Utf8Path) -> Result<bool, GitError> {
+        db.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM metadata \
+             WHERE target_type = 'project' AND target_value = '' \
+               AND key IN ('local:meta:filter', 'meta:filter') \
+               AND value_type = 'set')",
+        )
+        .and_then(|mut st| st.query_row([], |r| r.get::<_, bool>(0)))
+        .map_err(|e| sql_err(path, e))
+    }
+
+    fn ro_has_prune_rules(db: &rusqlite::Connection, path: &Utf8Path) -> Result<bool, GitError> {
+        db.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM metadata \
+             WHERE target_type = 'project' AND target_value = '' \
+               AND key IN ('meta:prune:max-keys', 'meta:prune:max-size'))",
+        )
+        .and_then(|mut st| st.query_row([], |r| r.get::<_, bool>(0)))
+        .map_err(|e| sql_err(path, e))
+    }
+
+    fn ro_has_object_max_size_override(
+        db: &rusqlite::Connection,
+        path: &Utf8Path,
+    ) -> Result<bool, GitError> {
+        db.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM metadata \
+             WHERE target_type = 'project' AND target_value = '' \
+               AND key IN ('local:meta:sqlite:object-max-size', 'meta:sqlite:object-max-size'))",
+        )
+        .and_then(|mut st| st.query_row([], |r| r.get::<_, bool>(0)))
+        .map_err(|e| sql_err(path, e))
+    }
+
+    fn ro_modified_keys_since(
+        db: &rusqlite::Connection,
+        path: &Utf8Path,
+        since: i64,
+    ) -> Result<BTreeSet<(TargetType, String, String)>, GitError> {
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT DISTINCT target_type, target_value, key FROM metadata_log WHERE timestamp > ?1",
+            )
+            .map_err(|e| sql_err(path, e))?;
+        let rows = stmt
+            .query_map([since], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| sql_err(path, e))?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            let (tt, tv, key) = row.map_err(|e| sql_err(path, e))?;
+            if let Ok(tt) = TargetType::from_str(&tt) {
+                out.insert((tt, tv, key));
+            }
+        }
+        Ok(out)
+    }
+
+    fn ro_all_tombstones(
+        db: &rusqlite::Connection,
+        path: &Utf8Path,
+    ) -> Result<BTreeMap<Key, Tombstone>, GitError> {
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT target_type, target_value, key, timestamp, email \
+                 FROM tombstones WHERE tombstone_type = 'metadata'",
+            )
+            .map_err(|e| sql_err(path, e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| sql_err(path, e))?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (tt, tv, key, timestamp, email) = row.map_err(|e| sql_err(path, e))?;
+            if let Ok(target_type) = TargetType::from_str(&tt) {
+                out.insert(
+                    Key {
+                        target_type,
+                        target_value: tv,
+                        key,
+                    },
+                    Tombstone { timestamp, email },
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Record `sync_state.last_materialized`, `vci_complete`, and `vci_cover`
+    /// in a single `BEGIN IMMEDIATE` transaction after fast serialization so
+    /// `serialize_checked` opens SQLite once instead of twice.
+    fn record_post_serialize_meta(
+        &self,
+        serialized_at: i64,
+        complete: Option<&str>,
+        covered: Option<&str>,
+    ) {
+        let Ok(Some((_, db))) = self.db_rw() else {
+            return;
+        };
+        let Ok(tx) =
+            rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
+        else {
+            return;
+        };
+        let _ = tx.execute(
+            "UPDATE sync_state SET last_materialized = ?1 WHERE id = 1",
+            [serialized_at],
+        );
+        if complete.is_some() || covered.is_some() {
+            let _ = Self::record_post_materialize_meta_in_tx(&tx, complete, covered);
+        }
+        let _ = tx.commit();
     }
 
     /// Point the store's rows for `entries` (key -> blob id in `commit`'s
@@ -7137,7 +7651,7 @@ impl<'a> AttestStore<'a> {
         inline_max: usize,
     ) -> Result<usize, GitError> {
         Ok(self
-            .mark_values_gated(entries, commit, now, inline_max, |_| Ok(true))?
+            .mark_values_gated(entries, commit, now, inline_max, false, |_| Ok(true))?
             .unwrap_or(0))
     }
 
@@ -7147,35 +7661,42 @@ impl<'a> AttestStore<'a> {
     /// paths writes them while the deletion records it applies next are
     /// fetched (2.11: a round trip less before a fresh clone's first
     /// plan), and keeps the store as it was when they cannot be read.
+    ///
+    /// When `always_tx` is true, opens the single `BEGIN IMMEDIATE` transaction
+    /// even when `entries` is empty so `gate` can apply tombstones, dropped
+    /// deletion records, tree listing, coverage, and `last_materialized` in
+    /// one coalesced transaction.
     fn mark_values_gated(
         &self,
         entries: &BTreeMap<Key, String>,
         commit: &str,
         now: i64,
         inline_max: usize,
+        always_tx: bool,
         gate: impl FnOnce(
             Option<(&rusqlite::Transaction<'_>, &Utf8Path, bool)>,
         ) -> Result<bool, GitError>,
     ) -> Result<Option<usize>, GitError> {
-        if entries.is_empty() {
+        if entries.is_empty() && !always_tx {
             return Ok(gate(None)?.then_some(0));
         }
-        let oids: BTreeSet<String> = entries.values().cloned().collect();
-        let (sizes, read) = match crate::gix_read::present_sizes_and_read_small(
-            self.repo.root(),
-            &oids,
-            inline_max,
-        ) {
-            Some(found) => (found.sizes, found.small),
-            None => {
-                let sizes = self.present_sizes(&oids)?;
-                let small: BTreeSet<String> = sizes
-                    .iter()
-                    .filter(|(_, n)| usize::try_from(**n).is_ok_and(|n| n <= inline_max))
-                    .map(|(o, _)| o.clone())
-                    .collect();
-                let read = self.read_blobs(&small)?;
-                (sizes, read)
+        let (sizes, read) = if entries.is_empty() {
+            (BTreeMap::new(), BTreeMap::new())
+        } else {
+            let oids: BTreeSet<String> = entries.values().cloned().collect();
+            match crate::gix_read::present_sizes_and_read_small(self.repo.root(), &oids, inline_max)
+            {
+                Some(found) => (found.sizes, found.small),
+                None => {
+                    let sizes = self.present_sizes(&oids)?;
+                    let small: BTreeSet<String> = sizes
+                        .iter()
+                        .filter(|(_, n)| usize::try_from(**n).is_ok_and(|n| n <= inline_max))
+                        .map(|(o, _)| o.clone())
+                        .collect();
+                    let read = self.read_blobs(&small)?;
+                    (sizes, read)
+                }
             }
         };
         let Some((path, db)) = self.db_rw()? else {
@@ -7183,6 +7704,15 @@ impl<'a> AttestStore<'a> {
                 "the git-meta store does not exist".to_owned(),
             ));
         };
+        // Defer WAL header sync from `COMMIT` to the single immediately
+        // following `PRAGMA wal_checkpoint(PASSIVE)` (with `synchronous =
+        // NORMAL` restored) so warm incremental fetches pay one WAL+DB sync
+        // cycle (3 SQLite fsyncs) instead of syncing the WAL on COMMIT and
+        // again on close.
+        let defer_sync = store_sync_mode() == "NORMAL";
+        if defer_sync {
+            let _ = db.pragma_update(None, "synchronous", "OFF");
+        }
         // Taken for writing at once (waiting for another writer as any
         // write does), so that what is read below is what is written over.
         let tx =
@@ -7197,31 +7727,37 @@ impl<'a> AttestStore<'a> {
             .map_err(|e| sql_err(&path, e))
         };
         let store_was_empty = matches!(holds("metadata"), Ok(false));
-        let deletes: Vec<&str> = [
-            (
-                "list_values",
-                "DELETE FROM list_values WHERE metadata_id IN
-                 (SELECT rowid FROM metadata WHERE target_type = ?1 AND target_value = ?2 AND key = ?3)",
-            ),
-            (
-                "set_values",
-                "DELETE FROM set_values WHERE metadata_id IN
-                 (SELECT rowid FROM metadata WHERE target_type = ?1 AND target_value = ?2 AND key = ?3)",
-            ),
-            (
-                "tombstones",
-                "DELETE FROM tombstones WHERE tombstone_type = 'metadata'
-                 AND target_type = ?1 AND target_value = ?2 AND key = ?3",
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(table, sql)| match holds(table) {
-            Ok(false) => None,
-            _ => Some(sql),
-        })
-        .collect();
+        let deletes: Vec<&str> = if entries.is_empty() {
+            Vec::new()
+        } else {
+            [
+                (
+                    "list_values",
+                    "DELETE FROM list_values WHERE metadata_id IN
+                     (SELECT rowid FROM metadata WHERE target_type = ?1 AND target_value = ?2 AND key = ?3)",
+                ),
+                (
+                    "set_values",
+                    "DELETE FROM set_values WHERE metadata_id IN
+                     (SELECT rowid FROM metadata WHERE target_type = ?1 AND target_value = ?2 AND key = ?3)",
+                ),
+                (
+                    "tombstones",
+                    "DELETE FROM tombstones WHERE tombstone_type = 'metadata'
+                     AND target_type = ?1 AND target_value = ?2 AND key = ?3",
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(table, sql)| match holds(table) {
+                Ok(false) => None,
+                _ => Some(sql),
+            })
+            .collect()
+        };
         let mut promised = 0;
-        if deletes.is_empty() && entries.len() >= 16 {
+        if entries.is_empty() {
+            // No metadata rows to insert; `gate` still gets the open tx.
+        } else if deletes.is_empty() && entries.len() >= 16 {
             const CHUNK: usize = 64;
             let build_upsert_sql = |n: usize| -> String {
                 let mut sql = String::from(
@@ -7374,9 +7910,17 @@ impl<'a> AttestStore<'a> {
         // Dropped without a commit (a gate that fails or says no): rolled
         // back.
         if !gate(Some((&tx, &path, store_was_empty)))? {
+            drop(tx);
+            if defer_sync {
+                let _ = db.pragma_update(None, "synchronous", "NORMAL");
+            }
             return Ok(None);
         }
         tx.commit().map_err(|e| sql_err(&path, e))?;
+        if defer_sync {
+            let _ = db.pragma_update(None, "synchronous", "NORMAL");
+            let _ = db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+        }
         Ok(Some(promised))
     }
 
@@ -8965,7 +9509,7 @@ impl<'a> AttestStore<'a> {
                 // the difference between the two (2.7.31: `ls-tree -r` of vex's
                 // 50,000 entries took about a second on every fetch; the entries
                 // that change between two fetches are a few hundred).
-                owned_listing = match self.cached_tree_listing(commit, &tree) {
+                owned_listing = match self.cached_tree_listing(commit, &tree, persist_listing) {
                     Some(l) => l,
                     None => {
                         let l = match crate::gix_read::ls_tree_recursive(self.repo.root(), &tree) {
@@ -9004,16 +9548,6 @@ impl<'a> AttestStore<'a> {
             TargetType,
             std::collections::HashMap<String, Option<String>>,
         > = std::collections::HashMap::new();
-        let matches_key_segments = |seg_path: &str, key: &str| -> bool {
-            seg_path.len() == key.len()
-                && seg_path.bytes().zip(key.bytes()).all(|(pb, kb)| {
-                    if kb == b':' {
-                        pb == b'/'
-                    } else {
-                        pb == kb && pb != b'/'
-                    }
-                })
-        };
         for (mode, _, oid, path) in &records {
             let oid_str = || String::from_utf8_lossy(oid).into_owned();
             let reason = match std::str::from_utf8(path) {
@@ -9220,9 +9754,8 @@ impl<'a> AttestStore<'a> {
     /// commits (2.7.32: a diff across an evening of pushes took 6 s where a
     /// listing takes 0.9), and kept as `tree`'s. `None` when there is none
     /// or the difference is not worth taking: the caller lists the tree.
-    fn cached_tree_listing(&self, commit: &str, tree: &str) -> Option<Vec<u8>> {
-        let (_, db) = self.db_rw().ok()??;
-        Self::tree_cache_schema(&db).ok()?;
+    fn cached_tree_listing(&self, commit: &str, tree: &str, persist: bool) -> Option<Vec<u8>> {
+        let (_, db) = self.db_ro().ok()??;
         let (at_commit, at_tree, listing): (String, String, Vec<u8>) = db
             .query_row(
                 "SELECT commit_id, tree, listing FROM vci_tree_listing LIMIT 1",
@@ -9317,7 +9850,9 @@ impl<'a> AttestStore<'a> {
             out.extend_from_slice(p);
             out.push(0);
         }
-        self.store_tree_listing(commit, tree, &out);
+        if persist {
+            self.store_tree_listing(commit, tree, &out);
+        }
         Some(out)
     }
 
@@ -9377,14 +9912,10 @@ impl<'a> AttestStore<'a> {
     /// cannot serialize: one such row (left by an earlier fetch of a
     /// malformed tree) fails every serialization. Returns how many.
     fn purge_unserializable_rows(&self) -> Result<usize, GitError> {
-        let path = self.db_path()?;
-        if !path.exists() {
+        let Some((path, ro)) = self.db_ro()? else {
             return Ok(0);
-        }
-        let db = rusqlite::Connection::open(&path).map_err(|e| sql_err(&path, e))?;
-        db.busy_timeout(Duration::from_secs(5))
-            .map_err(|e| sql_err(&path, e))?;
-        let tables: i64 = db
+        };
+        let tables: i64 = ro
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('metadata', 'tombstones')",
                 [],
@@ -9394,8 +9925,8 @@ impl<'a> AttestStore<'a> {
         if tables < 2 {
             return Ok(0);
         }
-        let bad = |table: &str| -> Result<Vec<i64>, GitError> {
-            let mut stmt = db
+        let bad = |conn: &rusqlite::Connection, table: &str| -> Result<Vec<i64>, GitError> {
+            let mut stmt = conn
                 .prepare(&format!(
                     "SELECT rowid, target_type, target_value FROM {table}"
                 ))
@@ -9419,11 +9950,15 @@ impl<'a> AttestStore<'a> {
             }
             Ok(out)
         };
-        let values = bad("metadata")?;
-        let deletions = bad("tombstones")?;
+        let values = bad(&ro, "metadata")?;
+        let deletions = bad(&ro, "tombstones")?;
         if values.is_empty() && deletions.is_empty() {
             return Ok(0);
         }
+        drop(ro);
+        let Some((path, db)) = self.db_rw()? else {
+            return Ok(0);
+        };
         let tx = db.unchecked_transaction().map_err(|e| sql_err(&path, e))?;
         for id in &values {
             for sql in [
@@ -9451,7 +9986,7 @@ impl<'a> AttestStore<'a> {
     /// Returns how many entries were applied.
     fn cover_local_ref(
         &self,
-        session: &Session,
+        session: &mut Option<Session>,
         remote: &str,
         local_ref: &str,
     ) -> Result<usize, GitError> {
@@ -9463,6 +9998,7 @@ impl<'a> AttestStore<'a> {
         if self.covered_commit().as_deref() == Some(local.as_str()) {
             return Ok(0);
         }
+        let session = self.ensure_session(session)?;
         let n = self.cover_local_ref_full(session, remote, local_ref, &local)?;
         self.set_covered_commit(&local);
         Ok(n)
@@ -9626,18 +10162,37 @@ impl<'a> AttestStore<'a> {
         Ok(missing.len() + deletions.len())
     }
 
-    /// Every key the store has a deletion record for.
-    fn deletion_records(&self, session: &Session) -> Result<BTreeSet<Key>, GitError> {
-        Ok(
-            guarded("reading the store", || session.store().get_all_tombstones())?
-                .into_iter()
-                .map(|t| Key {
-                    target_type: t.target_type,
-                    target_value: t.target_value,
-                    key: t.key,
-                })
-                .collect(),
-        )
+    /// Every key the store has a deletion record for, read directly over `db_ro()`.
+    fn deletion_records_ro(&self) -> Result<BTreeSet<Key>, GitError> {
+        let Some((path, db)) = self.db_ro()? else {
+            return Ok(BTreeSet::new());
+        };
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT target_type, target_value, key FROM tombstones WHERE tombstone_type = 'metadata'",
+            )
+            .map_err(|e| sql_err(&path, e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| sql_err(&path, e))?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            let (tt, tv, key) = row.map_err(|e| sql_err(&path, e))?;
+            if let Ok(target_type) = TargetType::from_str(&tt) {
+                out.insert(Key {
+                    target_type,
+                    target_value: tv,
+                    key,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// vci attestation keys the store holds a value for (fetched or not).
@@ -9665,19 +10220,22 @@ impl<'a> AttestStore<'a> {
     /// [`AttestStore::serialize_with_git_meta`]).
     fn serialize_checked(
         &self,
-        session: &Session,
+        session: &mut Option<Session>,
         local_ref: &str,
         local_complete_hint: Option<&str>,
+        commit_parent_override: Option<&str>,
     ) -> Result<bool, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "serialize_checked");
         self.recover_serialize_journal()?;
         let prev = self.read_ref(local_ref)?;
-        let used_fast = self.serialize_checked_inner(session, local_ref, prev.clone())?;
+        let (used_fast, fast_serialized_at) =
+            self.serialize_checked_inner(session, local_ref, prev.clone(), commit_parent_override)?;
         // A commit built from a store that covered the previous one (its
         // values from the store's rows, the subtrees it reuses from that
         // commit) is covered too (2.7.5); likewise, an incremental tree built
-        // on a known-complete previous commit is complete. Coalesce both
-        // metadata updates into one SQLite transaction when `local_ref` moved.
+        // on a known-complete previous commit is complete. Coalesce
+        // `sync_state.last_materialized`, `vci_complete`, and `vci_cover` into
+        // ONE SQLite transaction when `local_ref` moved.
         if let Some(prev_oid) = prev.as_deref()
             && let Ok(Some(now)) = self.read_ref(local_ref)
             && now != prev_oid
@@ -9685,51 +10243,68 @@ impl<'a> AttestStore<'a> {
             let mark_complete = used_fast
                 && (local_complete_hint == Some(prev_oid) || self.known_complete(prev_oid));
             let mark_covered = self.covered_commit().as_deref() == Some(prev_oid);
-            self.record_post_materialize_meta(
-                mark_complete.then_some(now.as_str()),
-                mark_covered.then_some(now.as_str()),
-            );
+            if let Some(ts) = fast_serialized_at {
+                self.record_post_serialize_meta(
+                    ts,
+                    mark_complete.then_some(now.as_str()),
+                    mark_covered.then_some(now.as_str()),
+                );
+            } else {
+                self.record_post_materialize_meta(
+                    mark_complete.then_some(now.as_str()),
+                    mark_covered.then_some(now.as_str()),
+                );
+            }
             return Ok(true);
+        }
+        if let Some(ts) = fast_serialized_at {
+            self.record_post_serialize_meta(ts, None, None);
         }
         Ok(false)
     }
 
     fn serialize_checked_inner(
         &self,
-        session: &Session,
+        session: &mut Option<Session>,
         local_ref: &str,
         prev: Option<String>,
-    ) -> Result<bool, GitError> {
+        commit_parent_override: Option<&str>,
+    ) -> Result<(bool, Option<i64>), GitError> {
         // With filter rules (meta:filter, local:meta:filter), git-meta's
         // incremental serialization keeps the untouched targets' subtrees as
         // they are, so a rule that excludes vci's keys would leave the
         // published values in place but silently leave new ones out: the
         // full serialization applies the rules to everything, and the check
         // below then refuses the commit that drops values.
-        let rules = guarded("reading git-meta filter rules", || {
-            git_meta_lib::tree::filter::parse_filter_rules(session.store())
-        })?;
-        let full = !rules.is_empty();
+        let full = if let Some((db_path, ro)) = self.db_ro()? {
+            if Self::ro_has_filter_rules(&ro, &db_path)? {
+                let s = self.ensure_session(session)?;
+                !guarded("reading git-meta filter rules", || {
+                    git_meta_lib::tree::filter::parse_filter_rules(s.store())
+                })?
+                .is_empty()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         // Nothing changed in the store since it was last serialized or
         // materialized: the ref already holds it. (git-meta's serialization
         // with no modified rows rebuilds, and hashes, the whole tree.)
         if !full
             && prev.is_some()
-            && let Some(since) = guarded("reading the store", || {
-                session.store().get_last_materialized()
-            })?
-            && guarded("reading the store", || {
-                session.store().get_modified_since(since)
-            })?
-            .is_empty()
+            && let Some((db_path, ro)) = self.db_ro()?
+            && let Some(since) = Self::ro_last_materialized(&ro, &db_path)?
+            && Self::ro_modified_keys_since(&ro, &db_path, since)?.is_empty()
         {
-            return Ok(false);
+            return Ok((false, None));
         }
         // Cold clone with no local metadata commit yet and an empty SQLite
         // store: nothing to serialize, so skip creating a scratch git dir and
         // running git-meta's serializer.
         if !full && prev.is_none() && self.store_is_empty()? {
-            return Ok(false);
+            return Ok((false, None));
         }
         // Incremental: only the targets with rows modified since the last
         // materialization are rebuilt (the rest of the tree is reused by
@@ -9740,10 +10315,10 @@ impl<'a> AttestStore<'a> {
         let fast = if full {
             Ok(None)
         } else {
-            self.serialize_changed(session, local_ref)
+            self.serialize_changed(session, local_ref, commit_parent_override)
         };
         match fast {
-            Ok(Some(n)) => {
+            Ok(Some((n, serialized_at))) => {
                 if vci_core::metrics::on() {
                     vci_core::timing_line!(
                         "serialize {n} changed entr{} onto the local metadata: {:.2}s",
@@ -9754,7 +10329,7 @@ impl<'a> AttestStore<'a> {
                 // Only keys with a row or a deletion record were written:
                 // no value was dropped without one, and no value not fetched
                 // fell out (the check below is for git-meta's rebuild).
-                return Ok(true);
+                return Ok((true, Some(serialized_at)));
             }
             other => {
                 if let Err(e) = other
@@ -9766,17 +10341,11 @@ impl<'a> AttestStore<'a> {
                 }
             }
         }
-        let deleted = self.deletion_records(session)?;
+        let s = self.ensure_session(session)?;
+        let deleted = self.deletion_records_ro()?;
         let promised = self.promised_keys()?;
-        self.serialize_with_git_meta(
-            session,
-            local_ref,
-            prev.as_deref(),
-            full,
-            &deleted,
-            &promised,
-        )?;
-        Ok(false)
+        self.serialize_with_git_meta(s, local_ref, prev.as_deref(), full, &deleted, &promised)?;
+        Ok((false, None))
     }
 
     /// git-meta's serialization of the store (`full`: every target, its
@@ -10146,7 +10715,7 @@ impl<'a> AttestStore<'a> {
     /// Whether the local SQLite store holds neither metadata rows nor
     /// deletion records (cold clone before any local writes or materialize).
     fn store_is_empty(&self) -> Result<bool, GitError> {
-        let Some((db_path, db)) = self.db_rw()? else {
+        let Some((db_path, db)) = self.db_ro()? else {
             return Ok(true);
         };
         let empty: bool = db
@@ -10182,57 +10751,45 @@ impl<'a> AttestStore<'a> {
     /// without a deletion record; or `VCI_SERIALIZE=git-meta`).
     fn serialize_changed(
         &self,
-        session: &Session,
+        session: &mut Option<Session>,
         local_ref: &str,
-    ) -> Result<Option<usize>, GitError> {
+        commit_parent_override: Option<&str>,
+    ) -> Result<Option<(usize, i64)>, GitError> {
         if std::env::var_os("VCI_SERIALIZE").is_some_and(|v| v == "git-meta") {
             return Ok(None);
         }
         let prev = self.read_ref(local_ref)?;
-        let store = session.store();
-        if guarded("reading git-meta prune rules", || {
-            git_meta_lib::prune::read_prune_rules(store)
-        })?
-        .is_some()
-        {
+        let Some((db_path, db)) = self.db_ro()? else {
             return Ok(None);
+        };
+        if Self::ro_has_prune_rules(&db, &db_path)? {
+            let s = self.ensure_session(session)?;
+            if guarded("reading git-meta prune rules", || {
+                git_meta_lib::prune::read_prune_rules(s.store())
+            })?
+            .is_some()
+            {
+                return Ok(None);
+            }
         }
         // As git-meta does: the marker is the time before the store is
         // read, so a row stored meanwhile stays newer than it.
         let now = now_ms();
         type MetaKey = (TargetType, String, String);
         type MetaRow = (String, String, i64, i64);
-        let deleted: BTreeMap<MetaKey, Tombstone> =
-            guarded("reading the store", || store.get_all_tombstones())?
-                .into_iter()
-                .map(|t| {
-                    (
-                        (t.target_type, t.target_value, t.key),
-                        Tombstone {
-                            timestamp: t.timestamp,
-                            email: t.email,
-                        },
-                    )
-                })
-                .collect();
-        let Some((db_path, db)) = self.db_rw()? else {
-            return Ok(None);
-        };
+        let deleted: BTreeMap<MetaKey, Tombstone> = Self::ro_all_tombstones(&db, &db_path)?
+            .into_iter()
+            .map(|(k, t)| ((k.target_type, k.target_value, k.key), t))
+            .collect();
         let mut rows_map: BTreeMap<MetaKey, MetaRow> = BTreeMap::new();
         let keys: BTreeSet<MetaKey> = if prev.is_some() {
-            let Some(since) = guarded("reading the store", || store.get_last_materialized())?
-            else {
+            let Some(since) = Self::ro_last_materialized(&db, &db_path)? else {
                 return Ok(None);
             };
-            let modified = guarded("reading the store", || store.get_modified_since(since))?;
-            let keys: BTreeSet<MetaKey> = modified
-                .into_iter()
-                .map(|m| (m.target_type, m.target_value, m.key))
-                .collect();
+            let keys = Self::ro_modified_keys_since(&db, &db_path, since)?;
             if keys.is_empty() {
                 drop(db);
-                Self::mark_serialized(store, now);
-                return Ok(Some(0));
+                return Ok(Some((0, now)));
             }
             // Fetch the modified rows in bulk (chunks of 250 tuples = 750 bind
             // parameters) rather than one `query_row` per key.
@@ -10394,9 +10951,10 @@ impl<'a> AttestStore<'a> {
         const GIX_SERIALIZE_MAX_ENTRIES: usize = 4096;
         if n <= GIX_SERIALIZE_MAX_ENTRIES {
             let msg = format!("vci: serialize {n} change(s)");
-            if let Some(res) = crate::gix_read::write_tree_and_commit(
+            if let Some(res) = crate::gix_read::write_tree_and_commit_with_parent(
                 self.repo.root(),
                 prev.as_deref(),
+                commit_parent_override,
                 &by_oid,
                 &by_bytes,
                 &removed,
@@ -10411,8 +10969,7 @@ impl<'a> AttestStore<'a> {
                         "vci: serialize",
                     )?;
                 }
-                Self::mark_serialized(store, now);
-                return Ok(Some(n));
+                return Ok(Some((n, now)));
             }
         }
         // One `git fast-import` writes the blobs, the trees on their paths
@@ -10440,12 +10997,10 @@ impl<'a> AttestStore<'a> {
                     prev.as_deref().unwrap_or(ABSENT_REF),
                     "vci: serialize",
                 )?;
-                Self::mark_serialized(store, now);
-                return Ok(Some(n));
+                return Ok(Some((n, now)));
             }
             Ok(None) => {
-                Self::mark_serialized(store, now);
-                return Ok(Some(n));
+                return Ok(Some((n, now)));
             }
             Err(_) => {}
         }
@@ -10457,7 +11012,8 @@ impl<'a> AttestStore<'a> {
         // The new blobs and the trees on their paths, written through gix
         // (only the subtrees that change; 2,000 entries through a git
         // index took 5 s on a laptop).
-        let repo = session.repo();
+        let s = self.ensure_session(session)?;
+        let repo = s.repo();
         let gerr =
             |e: &dyn std::fmt::Display| GitError::Meta(format!("writing the metadata tree: {e}"));
         let prev_tree_id = repo
@@ -10484,12 +11040,13 @@ impl<'a> AttestStore<'a> {
         let tree = editor.write().map_err(|e| gerr(&e))?.detach().to_string();
         let prev_tree = prev_tree_id.to_string();
         if tree != prev_tree {
+            let parent = commit_parent_override.unwrap_or(&prev);
             let mut git = self.repo.git().args([
                 "commit-tree",
                 "--no-gpg-sign",
                 &tree,
                 "-p",
-                &prev,
+                parent,
                 "-m",
                 &format!("vci: serialize {n} change(s)"),
             ]);
@@ -10499,29 +11056,10 @@ impl<'a> AttestStore<'a> {
             let commit = parse_oid(&git.run()?)?;
             self.cas_ref(local_ref, Some(&commit), &prev, "vci: serialize")?;
         }
-        Self::mark_serialized(store, now);
-        Ok(Some(n))
+        Ok(Some((n, now)))
     }
 
     /// Mark the store serialized as of `now`, once the local ref holds
-    /// what [`AttestStore::serialize_changed`] read. A failure here is not
-    /// one of the serialization (2.10): the ref already holds the entries,
-    /// and a marker left behind only makes the next serialization write
-    /// them again, which changes nothing. It used to fail the
-    /// serialization and hand it to git-meta, which serialized the same
-    /// changes again by rebuilding their targets (vex, 6 November 2026:
-    /// most likely a `database is locked` here, see
-    /// [`AttestStore::serialize_with_git_meta`]).
-    fn mark_serialized(store: &git_meta_lib::db::Store, now: i64) {
-        if let Err(e) = guarded("writing the store", || store.set_last_materialized(now))
-            && std::env::var_os("VCI_TIMING").is_some()
-        {
-            eprintln!(
-                "vci: marking the store serialized failed ({e}); the next serialization writes the same entries again"
-            );
-        }
-    }
-
     /// Write a commit on `prev` with `by_oid` (path -> existing blob),
     /// `by_bytes` (path -> content) and `removed` applied, through one `git
     /// fast-import`: `Ok(None)` when the tree is unchanged, `Err` when
@@ -10944,8 +11482,17 @@ impl<'a> AttestStore<'a> {
 
     /// Warnings about project-target settings that affect attestations for
     /// everyone who exchanges metadata with this repository.
-    fn settings_warnings(&self, session: &Session, report: &mut Report) {
-        let store = session.store();
+    fn settings_warnings(&self, session: &mut Option<Session>, report: &mut Report) {
+        if let Ok(Some((db_path, ro))) = self.db_ro()
+            && !Self::ro_has_prune_rules(&ro, &db_path).unwrap_or(true)
+            && !Self::ro_has_filter_rules(&ro, &db_path).unwrap_or(true)
+        {
+            return;
+        }
+        let Ok(s) = self.ensure_session(session) else {
+            return;
+        };
+        let store = s.store();
         let mut prune = Vec::new();
         for k in PRUNE_KEYS {
             if let Ok(Some(v)) = store.get(&Target::project(), k) {
@@ -11099,6 +11646,7 @@ impl<'a> AttestStore<'a> {
             &'env vci_store::ReadsAhead,
         )>,
     ) -> Result<Round, GitError> {
+        let _ro_scope = self.ro_scope();
         let ns = self.namespace()?;
         let remote_ref = format!("refs/{ns}/main");
         let local_ref = format!("refs/{ns}/local/main");
@@ -11316,11 +11864,16 @@ impl<'a> AttestStore<'a> {
                 if purged == 1 { "y" } else { "ies" }
             ));
         }
-        // A fresh session sees the objects the fetch just wrote.
-        let mut session = {
+        // Lazily opened only if a fallback (filter/prune rules, non-lazy merge,
+        // side remote, or restore) requires `git_meta_lib::Session`. When the
+        // SQLite store does not exist yet, initialize its schema once and close
+        // that connection immediately so `materialize_lazy` owns the sole RW
+        // connection without a redundant `session` close-checkpoint.
+        if !db_existed_before_session {
             let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.session_open");
-            self.session()?
-        };
+            let _ = self.session()?;
+        }
+        let mut session: Option<Session> = None;
         let mut tip_snap: Option<KeySnapshot> = None;
         let mut deferred_listing: Option<(String, String, Vec<u8>)> = None;
         let raw_tip = if found {
@@ -11426,7 +11979,7 @@ impl<'a> AttestStore<'a> {
         let restored = if local_initial.is_none() {
             0
         } else {
-            self.cover_local_ref(&session, name, &local_ref)?
+            self.cover_local_ref(&mut session, name, &local_ref)?
         };
         step("cover the local ref", t);
         if restored > 0 {
@@ -11442,7 +11995,7 @@ impl<'a> AttestStore<'a> {
             if store_empty {
                 BTreeSet::new()
             } else {
-                self.deletion_records(&session)?
+                self.deletion_records_ro()?
             }
         } else {
             BTreeSet::new()
@@ -11450,9 +12003,35 @@ impl<'a> AttestStore<'a> {
         step("read the store's deletion records", t);
         // Taken before the serialization reads the store (see below).
         let serialized_as_of = now_ms();
+        // When pushing on top of a fetched primary tip that `local_initial`
+        // already descends from (e.g. `push_inc_after_prune`, where `prune`
+        // committed dropped tombstones onto `tip` and `collect_objects` wrote
+        // more deletions), serialize directly with `parent = tip` so
+        // `rebase_onto` becomes an instant no-op (zero extra commit, cas_ref,
+        // or `mark_complete` SQLite transaction).
+        let push_parent_override = if for_push && !side && found {
+            match (
+                sanitized_tip.as_deref().or(raw_tip.as_deref()),
+                local_initial.as_deref(),
+            ) {
+                (Some(tip), Some(prev))
+                    if prev != tip && self.is_ancestor(tip, prev).unwrap_or(false) =>
+                {
+                    Some(tip)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let t = std::time::Instant::now();
         if !store_empty
-            && self.serialize_checked(&session, &local_ref, deferred_local_complete.as_deref())?
+            && self.serialize_checked(
+                &mut session,
+                &local_ref,
+                deferred_local_complete.as_deref(),
+                push_parent_override,
+            )?
         {
             deferred_local_complete = None;
         }
@@ -11562,7 +12141,7 @@ impl<'a> AttestStore<'a> {
                         .filter(|(c, _, _)| c == tip)
                         .map(|(c, t, l)| (c.as_str(), t.as_str(), l.as_slice()));
                     match self.materialize_lazy(
-                        &session,
+                        &mut session,
                         name,
                         &local_ref,
                         &tracking,
@@ -11615,16 +12194,17 @@ impl<'a> AttestStore<'a> {
                 // and the serialization that follows takes it, while the
                 // rows the merge writes (the tree holds them) do not. A fresh
                 // session reads the blobs just fetched.
-                let marker = guarded("reading the store", || {
-                    session.store().get_last_materialized()
-                })?;
+                let marker = {
+                    let s = self.ensure_session(&mut session)?;
+                    guarded("reading the store", || s.store().get_last_materialized())?
+                };
+                session = None;
                 let as_of = marker.map_or(serialized_as_of, |m| m.max(serialized_as_of));
                 let pinned = self.session()?.with_timestamp(as_of);
                 let _ = guarded("materializing fetched metadata", || {
                     pinned.materialize(Some(&suffix))
                 })?;
                 drop(pinned);
-                session = self.session()?;
             }
             if vci_core::metrics::on() {
                 let how = match &lazy {
@@ -11671,7 +12251,7 @@ impl<'a> AttestStore<'a> {
                 let remote_object_blobs =
                     tip_snap.as_ref().map_or(&empty_blobs, |s| &s.object_blobs);
                 let back = self.restore_referenced_manifests(
-                    &session,
+                    &mut session,
                     name,
                     &manifests_before,
                     local_before.as_deref(),
@@ -11684,7 +12264,7 @@ impl<'a> AttestStore<'a> {
                     ));
                 }
                 let back = self.restore_referenced_objects(
-                    &session,
+                    &mut session,
                     name,
                     &objects_before,
                     local_before.as_deref(),
@@ -11711,21 +12291,32 @@ impl<'a> AttestStore<'a> {
             });
             let skip_post_serialize = lazy.as_ref().is_some_and(|m| m.up_to_date)
                 && restored_refs == 0
+                && !tip_has_filter
                 && if store_empty {
-                    !tip_has_filter
+                    true
+                } else if let Ok(Some((db_path, ro))) = self.db_ro() {
+                    match Self::ro_has_filter_rules(&ro, &db_path) {
+                        Ok(false) => true,
+                        Ok(true) => self
+                            .ensure_session(&mut session)
+                            .and_then(|s| {
+                                guarded("reading git-meta filter rules", || {
+                                    git_meta_lib::tree::filter::parse_filter_rules(s.store())
+                                })
+                            })
+                            .is_ok_and(|r| r.is_empty()),
+                        Err(_) => false,
+                    }
                 } else {
-                    !tip_has_filter
-                        && guarded("reading git-meta filter rules", || {
-                            git_meta_lib::tree::filter::parse_filter_rules(session.store())
-                        })
-                        .is_ok_and(|r| r.is_empty())
+                    false
                 };
             let t = std::time::Instant::now();
             if !skip_post_serialize
                 && self.serialize_checked(
-                    &session,
+                    &mut session,
                     &local_ref,
                     deferred_local_complete.as_deref(),
+                    None,
                 )?
             {
                 deferred_local_complete = None;
@@ -11819,7 +12410,7 @@ impl<'a> AttestStore<'a> {
         let t = std::time::Instant::now();
         if !cold_lazy_done || tip_has_settings_or_filter {
             let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.settings_warnings");
-            self.settings_warnings(&session, report);
+            self.settings_warnings(&mut session, report);
         }
         step("settings warnings", t);
         let attestation_count = if cold_lazy_done {
@@ -11997,45 +12588,110 @@ impl<'a> AttestStore<'a> {
         Ok(Some(note))
     }
 
+    /// Delete the store's deletion records of `keys` inside an open write
+    /// transaction using chunked bulk `VALUES` deletes.
+    fn delete_deletion_records_in_tx(
+        tx: &rusqlite::Connection,
+        path: &Utf8Path,
+        keys: &[Key],
+    ) -> Result<(), GitError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let e = |err| sql_err(path, err);
+        let _ = Self::cover_schema(tx);
+        // Bulk-delete tombstones and forget any `vci_cover_gone` entries they
+        // trigger (a record dropped on purpose does not end coverage; 2.7.31).
+        const CHUNK: usize = 64;
+        let build_sql = |prefix: &str, n: usize| -> String {
+            let mut sql = String::from(prefix);
+            for i in 0..n {
+                if i > 0 {
+                    sql.push(',');
+                }
+                let b = i * 3;
+                use std::fmt::Write as _;
+                let _ = write!(sql, "(?{},?{},?{})", b + 1, b + 2, b + 3);
+            }
+            sql.push(')');
+            sql
+        };
+        let mut full_del = None;
+        let mut full_forget = None;
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(CHUNK * 3);
+        for chunk in keys.chunks(CHUNK) {
+            params.clear();
+            for k in chunk {
+                let ty: &&str = match k.target_type.as_str() {
+                    "project" => &"project",
+                    "path" => &"path",
+                    "commit" => &"commit",
+                    "branch" => &"branch",
+                    "change-id" => &"change-id",
+                    _ => &"project",
+                };
+                params.push(ty);
+                params.push(&k.target_value);
+                params.push(&k.key);
+            }
+            if chunk.len() == CHUNK {
+                if full_del.is_none() {
+                    full_del = Some(
+                        tx.prepare(&build_sql(
+                            "DELETE FROM tombstones WHERE tombstone_type = 'metadata' AND (target_type, target_value, key) IN (VALUES ",
+                            CHUNK,
+                        ))
+                        .map_err(e)?,
+                    );
+                    full_forget = Some(
+                        tx.prepare(&build_sql(
+                            "DELETE FROM vci_cover_gone WHERE (target_type, target_value, key) IN (VALUES ",
+                            CHUNK,
+                        ))
+                        .map_err(e)?,
+                    );
+                }
+                full_del
+                    .as_mut()
+                    .unwrap()
+                    .execute(params.as_slice())
+                    .map_err(e)?;
+                full_forget
+                    .as_mut()
+                    .unwrap()
+                    .execute(params.as_slice())
+                    .map_err(e)?;
+            } else {
+                tx.prepare(&build_sql(
+                    "DELETE FROM tombstones WHERE tombstone_type = 'metadata' AND (target_type, target_value, key) IN (VALUES ",
+                    chunk.len(),
+                ))
+                .map_err(e)?
+                .execute(params.as_slice())
+                .map_err(e)?;
+                tx.prepare(&build_sql(
+                    "DELETE FROM vci_cover_gone WHERE (target_type, target_value, key) IN (VALUES ",
+                    chunk.len(),
+                ))
+                .map_err(e)?
+                .execute(params.as_slice())
+                .map_err(e)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Delete the store's deletion records of `keys` (in one transaction).
     fn delete_deletion_records(&self, keys: &[Key]) -> Result<(), GitError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
         let Some((path, mut db)) = self.db_rw()? else {
             return Ok(());
         };
         let e = |err| sql_err(&path, err);
         let tx = db.transaction().map_err(e)?;
-        let _ = Self::cover_schema(&tx);
-        {
-            let mut del = tx
-                .prepare_cached(
-                    "DELETE FROM tombstones WHERE tombstone_type = 'metadata' \
-                     AND target_type = ?1 AND target_value = ?2 AND key = ?3",
-                )
-                .map_err(e)?;
-            // A record dropped on purpose (the tree dropped it too) does not
-            // end the store's coverage of its commit (2.7.31: every fetch
-            // after a drop checked the whole store again, 1.6 s on vex).
-            let mut forget = tx
-                .prepare_cached(
-                    "DELETE FROM vci_cover_gone WHERE target_type = ?1 AND target_value = ?2 AND key = ?3",
-                )
-                .map_err(e)?;
-            for k in keys {
-                del.execute(rusqlite::params![
-                    k.target_type.as_str(),
-                    k.target_value,
-                    k.key
-                ])
-                .map_err(e)?;
-                forget
-                    .execute(rusqlite::params![
-                        k.target_type.as_str(),
-                        k.target_value,
-                        k.key
-                    ])
-                    .map_err(e)?;
-            }
-        }
+        Self::delete_deletion_records_in_tx(&tx, &path, keys)?;
         tx.commit().map_err(e)
     }
 
@@ -12346,7 +13002,7 @@ impl<'a> AttestStore<'a> {
         {
             return Ok(listing);
         }
-        if let Some(l) = self.cached_tree_listing(commit, &tree) {
+        if let Some(l) = self.cached_tree_listing(commit, &tree, false) {
             return Ok(l);
         }
         match crate::gix_read::ls_tree_recursive(self.repo.root(), &tree) {
@@ -12862,7 +13518,7 @@ impl<'a> AttestStore<'a> {
     #[allow(clippy::too_many_arguments)]
     fn materialize_lazy(
         &self,
-        session: &Session,
+        session: &mut Option<Session>,
         remote: &str,
         local_ref: &str,
         tracking: &str,
@@ -12878,8 +13534,47 @@ impl<'a> AttestStore<'a> {
         // Taken before anything is read: a row another writer stores from
         // here on is newer than the merge and stays to be serialized.
         let now = now_ms();
-        let store = session.store();
-        let since = guarded("reading the store", || store.get_last_materialized())?;
+        let (since, held, inline_max) = if let Some((db_path, ro)) = self.db_ro()? {
+            let since = Self::ro_last_materialized(&ro, &db_path)?;
+            let held = if store_empty_hint {
+                BTreeMap::new()
+            } else {
+                Self::ro_all_tombstones(&ro, &db_path)?
+            };
+            let inline_max = if Self::ro_has_object_max_size_override(&ro, &db_path)? {
+                let s = self.ensure_session(session)?;
+                guarded("reading the store", || s.store().object_max_size())?
+            } else {
+                git_meta_lib::types::GIT_REF_THRESHOLD
+            };
+            (since, held, inline_max)
+        } else {
+            let s = self.ensure_session(session)?;
+            let st = s.store();
+            let since = guarded("reading the store", || st.get_last_materialized())?;
+            let held = if store_empty_hint {
+                BTreeMap::new()
+            } else {
+                guarded("reading the store", || st.get_all_tombstones())?
+                    .into_iter()
+                    .map(|t| {
+                        (
+                            Key {
+                                target_type: t.target_type,
+                                target_value: t.target_value,
+                                key: t.key,
+                            },
+                            Tombstone {
+                                timestamp: t.timestamp,
+                                email: t.email,
+                            },
+                        )
+                    })
+                    .collect()
+            };
+            let inline_max = guarded("reading the store", || st.object_max_size())?;
+            (since, held, inline_max)
+        };
         // git-meta materializes every ref whose name starts with the
         // tracking ref's; any other such ref takes the full path.
         let dir = tracking.rsplit_once('/').map_or(tracking, |(d, _)| d);
@@ -13072,26 +13767,6 @@ impl<'a> AttestStore<'a> {
         // Compared by blob id first, the blob git-meta writes for the stored
         // record, so only a record that differs is read.
         part("diff-tree and classify");
-        let held: BTreeMap<Key, Tombstone> = if store_empty_hint {
-            BTreeMap::new()
-        } else {
-            guarded("reading the store", || store.get_all_tombstones())?
-                .into_iter()
-                .map(|t| {
-                    (
-                        Key {
-                            target_type: t.target_type,
-                            target_value: t.target_value,
-                            key: t.key,
-                        },
-                        Tombstone {
-                            timestamp: t.timestamp,
-                            email: t.email,
-                        },
-                    )
-                })
-                .collect()
-        };
         let restamp: BTreeMap<Key, String> = {
             let skip: BTreeSet<&Key> = removed.iter().chain(changed_tombstones.keys()).collect();
             to_snap
@@ -13113,7 +13788,6 @@ impl<'a> AttestStore<'a> {
             .cloned()
             .collect();
         part("read the stored deletion records and compare");
-        let inline_max = guarded("reading the store", || store.object_max_size())?;
         // Into a store without a row or a local commit (a fresh clone's
         // first merge), the deletion records are fetched (one round trip)
         // while the values' rows are written, and the rows committed once
@@ -13130,7 +13804,9 @@ impl<'a> AttestStore<'a> {
             Unreadable(String),
             NotFetched(String),
         }
-        let email = session.email().to_owned();
+        let email = session
+            .as_ref()
+            .map_or_else(|| self.config_email(), |s| s.email().to_owned());
         // The values deleted now are stamped after the tree's records, as
         // git-meta does; a merge keeps the deletion record its tree holds.
         // (A fast-forward stamps them with this merge's time and email even
@@ -13152,8 +13828,9 @@ impl<'a> AttestStore<'a> {
         };
         let covered_oid = was_covered.then_some(to_commit.as_str());
         let mut tombstones_applied_in_tx = false;
+        let mut dropped_applied_in_tx = false;
         let mut listing_written_in_tx = false;
-        let mut post_meta_written_in_tx = false;
+        let mut post_meta_written_in_tx: Option<bool> = None;
         let mut records: Option<Records> = None;
         let mut fetch_secs = 0.0;
         let promised = {
@@ -13222,7 +13899,7 @@ impl<'a> AttestStore<'a> {
                 if !overlap && let Some(h) = fetching.take() {
                     fetched = Some(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
                 }
-                self.mark_values_gated(&values, &to_commit, now, inline_max, |tx_ctx| {
+                self.mark_values_gated(&values, &to_commit, now, inline_max, true, |tx_ctx| {
                     let (got, pre_parsed, took) = match (fetched, fetching) {
                         (Some(f), _) => f,
                         (None, Some(h)) => {
@@ -13260,24 +13937,12 @@ impl<'a> AttestStore<'a> {
                         .filter_map(|(k, oid)| parsed.get(oid).cloned().map(|t| (k.clone(), t)))
                         .filter(|(k, t)| held.get(k) != Some(t))
                         .collect();
-                    // Apply deletion records and post-materialize metadata
-                    // inside the same SQLite transaction as `metadata` inserts
-                    // (eliminates extra DB opens, WAL commits, and scanning
-                    // `metadata_log` on a fresh clone).
+                    // Coalesce EVERY post-fetch SQLite write (tombstones,
+                    // dropped deletion records, tree listing cache,
+                    // `vci_complete`, `vci_cover`, and `sync_state`) into this
+                    // ONE transaction — whether `values` is empty or non-empty,
+                    // and whether the store started empty or warm.
                     if let Some((tx, db_path, store_was_empty)) = tx_ctx {
-                        let log_had_entries: bool = if store_was_empty
-                            && legacy.is_empty()
-                            && dropped_records.is_empty()
-                        {
-                            tx.query_row(
-                                "SELECT EXISTS (SELECT 1 FROM metadata_log WHERE timestamp > ?1)",
-                                [since.unwrap_or(0)],
-                                |r| r.get(0),
-                            )
-                            .unwrap_or(true)
-                        } else {
-                            true
-                        };
                         let batch: Vec<(&Key, &str, i64)> = tombstones
                             .iter()
                             .map(|(k, t)| (k, t.email.as_str(), t.timestamp))
@@ -13298,6 +13963,10 @@ impl<'a> AttestStore<'a> {
                             Self::apply_tombstones_in_tx(tx, db_path, &batch, metadata_disjoint)?;
                         }
                         tombstones_applied_in_tx = true;
+                        if !dropped_records.is_empty() {
+                            Self::delete_deletion_records_in_tx(tx, db_path, &dropped_records)?;
+                        }
+                        dropped_applied_in_tx = true;
                         if let Some((c, tree, listing)) = deferred_listing
                             && Self::tree_cache_schema(tx).is_ok()
                         {
@@ -13312,42 +13981,61 @@ impl<'a> AttestStore<'a> {
                                 listing_written_in_tx = true;
                             }
                         }
-                        if store_was_empty
-                            && legacy.is_empty()
-                            && dropped_records.is_empty()
-                            && !log_had_entries
+                        let complete_ok = match mark_complete_oid {
+                            Some(c) => {
+                                Self::complete_schema(tx).is_ok()
+                                    && tx
+                                        .execute(
+                                            "INSERT OR REPLACE INTO vci_complete (commit_id, at) VALUES (?1, ?2)",
+                                            rusqlite::params![c, now],
+                                        )
+                                        .is_ok()
+                            }
+                            None => true,
+                        };
+                        let cover_ok = match covered_oid {
+                            Some(c) => {
+                                Self::cover_schema(tx).is_ok()
+                                    && tx.execute("DELETE FROM vci_cover", []).is_ok()
+                                    && tx.execute("DELETE FROM vci_cover_gone", []).is_ok()
+                                    && tx
+                                        .execute("INSERT INTO vci_cover (local) VALUES (?1)", [c])
+                                        .is_ok()
+                            }
+                            None => true,
+                        };
+                        let ours: BTreeSet<&Key> = tombstones
+                            .keys()
+                            .chain(removed.iter())
+                            .chain(restamped.iter().map(|(k, _)| k))
+                            .collect();
+                        let others_res =
+                            Self::ro_modified_keys_since(tx, db_path, since.unwrap_or(0)).map(
+                                |modified| {
+                                    modified.into_iter().any(|(target_type, target_value, key)| {
+                                        !ours.contains(&Key {
+                                            target_type,
+                                            target_value,
+                                            key,
+                                        })
+                                    })
+                                },
+                            );
+                        if complete_ok
+                            && cover_ok
+                            && let Ok(others) = others_res
                         {
-                            let complete_ok = match mark_complete_oid {
-                                Some(c) => {
-                                    Self::complete_schema(tx).is_ok()
-                                        && tx
-                                            .execute(
-                                                "INSERT OR REPLACE INTO vci_complete (commit_id, at) VALUES (?1, ?2)",
-                                                rusqlite::params![c, now],
-                                            )
-                                            .is_ok()
-                                }
-                                None => true,
-                            };
-                            let cover_ok = match covered_oid {
-                                Some(c) => {
-                                    Self::cover_schema(tx).is_ok()
-                                        && tx.execute("DELETE FROM vci_cover", []).is_ok()
-                                        && tx.execute("DELETE FROM vci_cover_gone", []).is_ok()
-                                        && tx
-                                            .execute("INSERT INTO vci_cover (local) VALUES (?1)", [c])
-                                            .is_ok()
-                                }
-                                None => true,
-                            };
-                            let sync_ok = tx
-                                .execute(
+                            let sync_ok = if !others {
+                                tx.execute(
                                     "UPDATE sync_state SET last_materialized = ?1 WHERE id = 1",
                                     [now],
                                 )
-                                .is_ok();
-                            if complete_ok && cover_ok && sync_ok {
-                                post_meta_written_in_tx = true;
+                                .is_ok()
+                            } else {
+                                true
+                            };
+                            if sync_ok {
+                                post_meta_written_in_tx = Some(!others);
                             }
                         }
                     }
@@ -13421,14 +14109,15 @@ impl<'a> AttestStore<'a> {
                     self.apply_tombstones_batch(&batch)?
                 }
             {
+                let s = self.ensure_session(session)?;
                 for (k, mail, ts) in &batch {
                     guarded("applying a deletion record", || {
-                        store.apply_tombstone(&k.to_target(), &k.key, mail, *ts)
+                        s.store().apply_tombstone(&k.to_target(), &k.key, mail, *ts)
                     })?;
                 }
             }
         }
-        if !dropped_records.is_empty() {
+        if !dropped_applied_in_tx && !dropped_records.is_empty() {
             self.delete_deletion_records(&dropped_records)?;
         }
         if !listing_written_in_tx && let Some((c, tree, listing)) = deferred_listing {
@@ -13448,8 +14137,8 @@ impl<'a> AttestStore<'a> {
         }
         // The tip itself, or a commit git built from the tip's and the
         // local commit's trees: complete when they are (2.7.23).
-        let up_to_date = if post_meta_written_in_tx {
-            true
+        let up_to_date = if let Some(u) = post_meta_written_in_tx {
+            u
         } else {
             let _s = vci_core::span!(debug, "vci.git_meta", op = "materialize.post_ref_meta");
             self.record_post_materialize_meta(mark_complete_oid, covered_oid);
@@ -13458,8 +14147,9 @@ impl<'a> AttestStore<'a> {
                 .chain(removed.iter())
                 .chain(restamped.iter().map(|(k, _)| k))
                 .collect();
+            let s = self.ensure_session(session)?;
             let others = guarded("reading the store", || {
-                store.get_modified_since(since.unwrap_or(0))
+                s.store().get_modified_since(since.unwrap_or(0))
             })?
             .into_iter()
             .any(|m| {
@@ -13471,7 +14161,7 @@ impl<'a> AttestStore<'a> {
             });
             if !others {
                 guarded("recording the materialization", || {
-                    store.set_last_materialized(now)
+                    s.store().set_last_materialized(now)
                 })?;
             }
             !others
@@ -14220,7 +14910,7 @@ impl<'a> AttestStore<'a> {
     /// root they are stored under. Returns how many were put back.
     fn restore_referenced_manifests(
         &self,
-        session: &Session,
+        session: &mut Option<Session>,
         remote: &str,
         before: &BTreeSet<String>,
         local_before: Option<&str>,
@@ -14237,29 +14927,34 @@ impl<'a> AttestStore<'a> {
             }
             t = std::time::Instant::now();
         };
-        let store = session.store();
         if before.is_empty() && tip_blobs.is_empty() {
             return Ok(0);
         }
-        let deleted: BTreeSet<String> =
-            guarded("reading the store", || store.get_all_tombstones())?
-                .into_iter()
-                .filter(|t| t.target_type == TargetType::Project)
-                .filter_map(|t| parse_manifest_key(&t.key).map(str::to_owned))
-                .filter(|r| before.contains(r) || tip_blobs.contains_key(r))
-                .collect();
-        if deleted.is_empty() {
-            return Ok(0);
-        }
-        part(&format!(
-            "read the deletion records ({} manifests)",
-            deleted.len()
-        ));
-        let handle = session.target(&Target::project());
+        // Range-scan only deleted project manifest tombstones that have no live
+        // row in `metadata`, avoiding `Session::open()` and full tombstone scans.
         let mut candidates = BTreeSet::new();
-        for r in deleted {
-            if handle.get_value(&manifest_key(&r)).ok().flatten().is_none() {
-                candidates.insert(r);
+        if let Some((db_path, ro)) = self.db_ro()? {
+            let prefix = format!("{MANIFEST_PREFIX}:");
+            let upper = format!("{MANIFEST_PREFIX};");
+            let mut stmt = ro
+                .prepare_cached(
+                    "SELECT t.key FROM tombstones t \
+                     WHERE t.tombstone_type = 'metadata' AND t.target_type = 'project' \
+                       AND t.target_value = '' AND t.key >= ?1 AND t.key < ?2 \
+                       AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.target_type = 'project' \
+                         AND m.target_value = '' AND m.key = t.key)",
+                )
+                .map_err(|e| sql_err(&db_path, e))?;
+            let rows = stmt
+                .query_map(rusqlite::params![prefix, upper], |r| r.get::<_, String>(0))
+                .map_err(|e| sql_err(&db_path, e))?;
+            for row in rows {
+                let key = row.map_err(|e| sql_err(&db_path, e))?;
+                if let Some(r) = parse_manifest_key(&key)
+                    && (before.contains(r) || tip_blobs.contains_key(r))
+                {
+                    candidates.insert(r.to_owned());
+                }
             }
         }
         if candidates.is_empty() {
@@ -14287,10 +14982,11 @@ impl<'a> AttestStore<'a> {
         // and a store open per manifest took vex's CI jobs about 44 s when
         // master's prune deleted manifests attestations still reference).
         let wanted: Vec<&String> = candidates.intersection(&referenced).collect();
+        if wanted.is_empty() {
+            return Ok(0);
+        }
         let mut local_blobs: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(local) = local_before
-            && !wanted.is_empty()
-        {
+        if let Some(local) = local_before {
             let prefix = guarded("building a git-meta tree path", || {
                 git_meta_lib::tree_paths::tree_path(&Target::project(), &manifest_key(wanted[0]))
             })?;
@@ -14326,6 +15022,8 @@ impl<'a> AttestStore<'a> {
             .collect();
         let bytes = self.read_blobs(&oids)?;
         let reader = self.reader()?;
+        let s = self.ensure_session(session)?;
+        let handle = s.target(&project);
         for root in wanted {
             let key = manifest_key(root);
             for oid in [tip_blobs.get(root), local_blobs.get(root)]
@@ -14368,35 +15066,40 @@ impl<'a> AttestStore<'a> {
     /// was an orphan. Returns how many were put back.
     fn restore_referenced_objects(
         &self,
-        session: &Session,
+        session: &mut Option<Session>,
         remote: &str,
         before: &BTreeSet<String>,
         local_before: Option<&str>,
         tip_blobs: &BTreeMap<String, String>,
     ) -> Result<usize, GitError> {
-        let store = session.store();
         if before.is_empty() && tip_blobs.is_empty() {
             return Ok(0);
         }
-        let deleted: BTreeSet<String> =
-            guarded("reading the store", || store.get_all_tombstones())?
-                .into_iter()
-                .filter(|t| t.target_type == TargetType::Project)
-                .filter(|t| parse_object_key(&t.key).is_some())
-                .map(|t| t.key)
-                .filter(|k| before.contains(k) || tip_blobs.contains_key(k))
-                .collect();
-        if deleted.is_empty() {
-            return Ok(0);
-        }
-        let handle = session.target(&Target::project());
         let mut candidates: BTreeMap<String, (ObjectKind, String)> = BTreeMap::new();
-        for key in deleted {
-            let Some((kind, id)) = parse_object_key(&key) else {
-                continue;
-            };
-            if kind != ObjectKind::State && handle.get_value(&key).ok().flatten().is_none() {
-                candidates.insert(key.clone(), (kind, id.to_owned()));
+        if let Some((db_path, ro)) = self.db_ro()? {
+            let prefix = format!("{OBJECT_PREFIX}:");
+            let upper = format!("{OBJECT_PREFIX};");
+            let mut stmt = ro
+                .prepare_cached(
+                    "SELECT t.key FROM tombstones t \
+                     WHERE t.tombstone_type = 'metadata' AND t.target_type = 'project' \
+                       AND t.target_value = '' AND t.key >= ?1 AND t.key < ?2 \
+                       AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.target_type = 'project' \
+                         AND m.target_value = '' AND m.key = t.key)",
+                )
+                .map_err(|e| sql_err(&db_path, e))?;
+            let rows = stmt
+                .query_map(rusqlite::params![prefix, upper], |r| r.get::<_, String>(0))
+                .map_err(|e| sql_err(&db_path, e))?;
+            for row in rows {
+                let key = row.map_err(|e| sql_err(&db_path, e))?;
+                if (before.contains(&key) || tip_blobs.contains_key(&key))
+                    && let Some((kind, id)) = parse_object_key(&key)
+                    && kind != ObjectKind::State
+                {
+                    let id = id.to_owned();
+                    candidates.insert(key, (kind, id));
+                }
             }
         }
         if candidates.is_empty() {
@@ -14501,6 +15204,8 @@ impl<'a> AttestStore<'a> {
         let (present, _, fetch_error) = self.ensure_blobs(remote, &from_tip)?;
         let bytes = self.read_blobs(&oids)?;
         let project = Target::project();
+        let s = self.ensure_session(session)?;
+        let handle = s.target(&project);
         let mut put_back: Vec<String> = Vec::new();
         for key in wanted {
             let (_, id) = &candidates[key];
@@ -14580,10 +15285,10 @@ impl<'a> AttestStore<'a> {
         let mut referenced = BTreeSet::new();
         let mut unread: BTreeSet<K> = BTreeSet::new();
         let mut blob_of: BTreeMap<K, String> = BTreeMap::new();
-        if let Some((path, db)) = self.db_rw()? {
+        if let Some((path, db)) = self.db_ro()? {
             let cached = self.blob_ref_map("manifest");
             let mut stmt = db
-                .prepare(
+                .prepare_cached(
                     "SELECT target_type, target_value, key, value, is_git_ref, is_promised \
                      FROM metadata WHERE key >= ?1 AND key < ?2 AND value_type = 'string'",
                 )
@@ -14746,15 +15451,39 @@ impl<'a> AttestStore<'a> {
             key,
         };
         let target = key.to_target();
-        let canonical = guarded("building a git-meta tree path", || {
-            if tombstone {
-                git_meta_lib::tree_paths::tombstone_path(&target, &key.key)
-            } else {
-                git_meta_lib::tree_paths::tree_path(&target, &key.key)
+        let base = git_meta_lib::tree_paths::tree_base_path(&target);
+        let is_canon = if tombstone {
+            p.strip_prefix(&base)
+                .and_then(|r| r.strip_prefix('/'))
+                .and_then(|r| r.strip_prefix("__tombstones"))
+                .and_then(|r| r.strip_prefix('/'))
+                .and_then(|r| r.strip_suffix("__deleted"))
+                .and_then(|r| r.strip_suffix('/'))
+                .is_some_and(|seg| {
+                    matches_key_segments(seg, &key.key)
+                        && git_meta_lib::types::validate_key(&key.key).is_ok()
+                })
+        } else {
+            p.strip_prefix(&base)
+                .and_then(|r| r.strip_prefix('/'))
+                .and_then(|r| r.strip_suffix("__value"))
+                .and_then(|r| r.strip_suffix('/'))
+                .is_some_and(|seg| {
+                    matches_key_segments(seg, &key.key)
+                        && git_meta_lib::types::validate_key(&key.key).is_ok()
+                })
+        };
+        if !is_canon {
+            let canonical = guarded("building a git-meta tree path", || {
+                if tombstone {
+                    git_meta_lib::tree_paths::tombstone_path(&target, &key.key)
+                } else {
+                    git_meta_lib::tree_paths::tree_path(&target, &key.key)
+                }
+            });
+            if canonical.ok().as_deref() != Some(p) {
+                return Err(format!("{p} (not the path git-meta writes for its key)"));
             }
-        });
-        if canonical.ok().as_deref() != Some(p) {
-            return Err(format!("{p} (not the path git-meta writes for its key)"));
         }
         match (status, old_mode, new_mode) {
             ("A", "000000", "100644") | ("M", "100644", "100644") => Ok(Some((key, tombstone))),
@@ -14857,6 +15586,7 @@ impl<'a> AttestStore<'a> {
                 "{name} is a side git-meta remote (remote.{name}.metaside = true); vci pushes to the primary git-meta remote only"
             )));
         }
+        let _ro_scope = self.ro_scope();
         let ns = self.namespace()?;
         let local_ref = format!("refs/{ns}/local/main");
         let remote_ref = format!("refs/{ns}/main");
@@ -15013,12 +15743,12 @@ impl<'a> AttestStore<'a> {
             // avoiding two full `snapshot_keys` scans and `vci_tree_listing`
             // rewrites. Any deletion outside `round.deleted_here`, unusual mode,
             // or missing blob falls through to the full check below.
-            let incremental_ok = if let Some(tip) = &tip
+            let (incremental_ok, cached_push_missing) = if let Some(tip) = &tip
                 && !rewrite_now
             {
-                self.incremental_push_check(tip, &local, &round.deleted_here)?
+                self.incremental_push_check_and_missing(tip, &local, &round.deleted_here)?
             } else {
-                false
+                (false, None)
             };
             if !incremental_ok {
                 let mut theirs_snap = None;
@@ -15176,17 +15906,23 @@ impl<'a> AttestStore<'a> {
             if let Some(tip) = tip.as_deref() {
                 self.complete_tree(&name, tip)?;
             }
-            let mut missing = match crate::gix_read::push_missing_objects(
-                self.repo.root(),
-                &pushed,
-                tip.as_deref(),
-            ) {
-                Some(m) => m,
-                None => {
-                    let mut m = self.missing_for_push(&pushed, tip.as_deref())?;
-                    m.extend(self.changed_blobs_missing(&pushed, tip.as_deref())?);
-                    m.extend(self.changed_targets_blobs_missing(&pushed, tip.as_deref())?);
-                    m
+            let mut missing = if let Some((checked_local, cached)) = cached_push_missing
+                && checked_local == pushed
+            {
+                cached
+            } else {
+                match crate::gix_read::push_missing_objects(
+                    self.repo.root(),
+                    &pushed,
+                    tip.as_deref(),
+                ) {
+                    Some(m) => m,
+                    None => {
+                        let mut m = self.missing_for_push(&pushed, tip.as_deref())?;
+                        m.extend(self.changed_blobs_missing(&pushed, tip.as_deref())?);
+                        m.extend(self.changed_targets_blobs_missing(&pushed, tip.as_deref())?);
+                        m
+                    }
                 }
             };
             // Deletion records the store holds are written back first: their
@@ -16051,6 +16787,47 @@ impl<'a> AttestStore<'a> {
     /// modified blob OID is locally present. Returns `Ok(false)` to fall back
     /// to the full `snapshot_keys` + `unsendable` path on any deletion outside
     /// `deleted_here`, non-regular mode, non-canonical path, or missing blob.
+    /// Combined incremental push validation and pack missing-object collection
+    /// in a single `gix` ODB open + `diff_tree_pair` pass.
+    ///
+    /// Returns `(true, Some((local, missing)))` when `local` is a linear chain
+    /// (<= 16 commits) above `tip`, no value outside `deleted_here` was
+    /// removed, and every added/modified blob is locally present; falls back
+    /// to [`Self::incremental_push_check`] (returning `(ok, None)`) on merge
+    /// commits or longer chains.
+    fn incremental_push_check_and_missing(
+        &self,
+        tip: &str,
+        local: &str,
+        deleted_here: &BTreeSet<Key>,
+    ) -> Result<IncrementalPushCheck, GitError> {
+        let Some((raw, all_new_present, missing)) =
+            crate::gix_read::incremental_push_diff_and_missing(self.repo.root(), tip, local)
+        else {
+            return Ok((self.incremental_push_check(tip, local, deleted_here)?, None));
+        };
+        if !all_new_present {
+            return Ok((false, None));
+        }
+        let Some(changes) = Self::tree_changes(&raw) else {
+            return Ok((false, None));
+        };
+        for ([status, old_mode, new_mode, _new_oid], path) in changes {
+            if (status == "A" || status == "M") && new_mode == "100644" {
+                continue;
+            }
+            if status == "D" && old_mode == "100644" {
+                match Self::classify_change(status, old_mode, new_mode, path) {
+                    Ok(None) | Ok(Some((_, true))) => continue,
+                    Ok(Some((key, false))) if deleted_here.contains(&key) => continue,
+                    _ => return Ok((false, None)),
+                }
+            }
+            return Ok((false, None));
+        }
+        Ok((true, Some((local.to_owned(), missing))))
+    }
+
     fn incremental_push_check(
         &self,
         tip: &str,
@@ -16281,11 +17058,16 @@ impl<'a> AttestStore<'a> {
             local,
             "vci: rebase metadata for push",
         )?;
-        // `local`'s tree exactly: complete when it was (2.7.32: this is
+        // `local`'s tree exactly: complete/covered when it was (2.7.32: this is
         // the commit a job's cache leaves as the local metadata commit, and
         // every job restoring the cache walked its tree, 1.9 s on vex).
-        if self.known_complete(local) {
-            self.mark_complete(&commit);
+        let complete = self.known_complete(local);
+        let covered = self.covered_commit().as_deref() == Some(local);
+        if complete || covered {
+            self.record_post_materialize_meta(
+                complete.then_some(commit.as_str()),
+                covered.then_some(commit.as_str()),
+            );
         }
         Ok(())
     }

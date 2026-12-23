@@ -1425,18 +1425,36 @@ fn is_ancestor_in_repo(
     if a_id == b_id {
         return Some(true);
     }
-    // Fast path: check direct parents of `b` before constructing a graph.
+    // Fast path: walk up to 8 linear single-parent hops from `b` before
+    // constructing a merge-base graph (covers normal 1–2 hop incremental
+    // metadata commits such as `prune` -> `serialize_checked`).
     let mut buf = Vec::new();
-    if let Ok(Some(data)) = odb.try_find(&b_id, &mut buf)
-        && data.kind == Kind::Commit
-        && let Ok(c) = gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1)
-    {
-        if c.parents().any(|p| p == a_id) {
+    let mut cur = b_id;
+    for _ in 0..8 {
+        buf.clear();
+        let Ok(Some(data)) = odb.try_find(&cur, &mut buf) else {
+            break;
+        };
+        if data.kind != Kind::Commit {
+            break;
+        }
+        let Ok(c) = gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1) else {
+            break;
+        };
+        let mut parents = c.parents();
+        let Some(first) = parents.next() else {
+            return Some(false);
+        };
+        if first == a_id {
             return Some(true);
         }
-        if c.parents().next().is_none() {
-            return Some(false);
+        if let Some(second) = parents.next() {
+            if second == a_id || parents.any(|p| p == a_id) {
+                return Some(true);
+            }
+            break;
         }
+        cur = first;
     }
     match repo.merge_base(a_id, b_id) {
         Ok(base) => Some(base.detach() == a_id),
@@ -1785,6 +1803,7 @@ pub(crate) fn head_tree(root: &Utf8Path) -> Option<String> {
 
 const REPO_ID_CACHE_VERSION: &str = "v1";
 const REPO_ID_CACHE_MAX_ENTRIES: usize = 64;
+const XDG_REPO_ID_CACHE_MAX_ENTRIES: usize = 256;
 const REPO_ID_CACHE_MAX_BYTES: usize = 64 * 1024;
 
 fn is_lower_hex_sha1(s: &str) -> bool {
@@ -1793,9 +1812,71 @@ fn is_lower_hex_sha1(s: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-/// Read `<common-dir>/vci/repo-id`. Returns an empty vector on missing,
-/// unreadable, or malformed/corrupted files so callers recompute cleanly.
-fn read_repo_id_cache(path: &Path) -> Vec<(gix::ObjectId, gix::ObjectId)> {
+/// Resolve the user-level XDG cache file (`$XDG_CACHE_HOME/vci/repo-id`, or
+/// `$HOME/.cache/vci/repo-id` on Unix / `$LOCALAPPDATA/vci/repo-id` on Windows).
+///
+/// Entries are keyed by full 40-char SHA-1 commit OID (`head_oid -> min_root_oid`),
+/// which cryptographically binds the ancestor DAG in non-shallow, non-grafted,
+/// non-replace repositories, making sharing safe across clones and worktrees.
+/// Rejects relative paths and paths inside the repository or its git directories
+/// so untrusted or in-tree cache dirs are never used.
+fn xdg_repo_id_cache_path(common_dir: &Path, git_dir: Option<&Path>) -> Option<std::path::PathBuf> {
+    let xdg = std::env::var_os("XDG_CACHE_HOME");
+    #[cfg(windows)]
+    let home = std::env::var_os("LOCALAPPDATA");
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    xdg_repo_id_cache_path_from(xdg.as_deref(), home.as_deref(), common_dir, git_dir)
+}
+
+fn xdg_repo_id_cache_path_from(
+    xdg_cache_home: Option<&std::ffi::OsStr>,
+    home_or_localappdata: Option<&std::ffi::OsStr>,
+    common_dir: &Path,
+    git_dir: Option<&Path>,
+) -> Option<std::path::PathBuf> {
+    let base = if let Some(xdg) = xdg_cache_home {
+        let p = std::path::PathBuf::from(xdg);
+        if p.as_os_str().is_empty() || !p.is_absolute() {
+            return None;
+        }
+        p
+    } else {
+        #[cfg(windows)]
+        let fallback = home_or_localappdata
+            .filter(|h| !h.is_empty())
+            .map(std::path::PathBuf::from);
+        #[cfg(not(windows))]
+        let fallback = home_or_localappdata
+            .filter(|h| !h.is_empty())
+            .map(|h| std::path::PathBuf::from(h).join(".cache"));
+        let p = fallback?;
+        if !p.is_absolute() {
+            return None;
+        }
+        p
+    };
+    let candidate = base.join("vci").join("repo-id");
+    // Reject caches placed inside the repo worktree, git_dir, or common_dir.
+    if candidate.starts_with(common_dir) || git_dir.is_some_and(|gd| candidate.starts_with(gd)) {
+        return None;
+    }
+    if common_dir.file_name() == Some(std::ffi::OsStr::new(".git"))
+        && let Some(worktree) = common_dir.parent()
+        && candidate.starts_with(worktree)
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Read a `repo-id` cache file up to `max_entries`. Returns an empty vector on
+/// missing, unreadable, non-regular, oversized, or malformed/corrupted files so
+/// callers fail closed and recompute cleanly.
+fn read_repo_id_cache_bounded(
+    path: &Path,
+    max_entries: usize,
+) -> Vec<(gix::ObjectId, gix::ObjectId)> {
     let Ok(meta) = std::fs::metadata(path) else {
         return Vec::new();
     };
@@ -1837,21 +1918,28 @@ fn read_repo_id_cache(path: &Path) -> Vec<(gix::ObjectId, gix::ObjectId)> {
             continue;
         }
         seen.insert(head, root);
-        if entries.len() < REPO_ID_CACHE_MAX_ENTRIES {
+        if entries.len() < max_entries {
             entries.push((head, root));
         }
     }
     entries
 }
 
-/// Atomically write `<common-dir>/vci/repo-id` with `(head_id, root_id)` first,
-/// preserving up to `REPO_ID_CACHE_MAX_ENTRIES` recent entries. Best-effort:
-/// ignores any I/O failure (e.g. read-only `.git`).
-fn write_repo_id_cache(
+/// Read `<common-dir>/vci/repo-id`. Returns an empty vector on missing,
+/// unreadable, or malformed/corrupted files so callers recompute cleanly.
+fn read_repo_id_cache(path: &Path) -> Vec<(gix::ObjectId, gix::ObjectId)> {
+    read_repo_id_cache_bounded(path, REPO_ID_CACHE_MAX_ENTRIES)
+}
+
+/// Atomically write a `repo-id` cache file with `(head_id, root_id)` first,
+/// preserving up to `max_entries` recent entries. Best-effort with zero fsyncs:
+/// ignores any I/O failure (e.g. read-only `.git` or cache directory).
+fn write_repo_id_cache_bounded(
     path: &Path,
     head_id: gix::ObjectId,
     root_id: gix::ObjectId,
     existing: &[(gix::ObjectId, gix::ObjectId)],
+    max_entries: usize,
 ) {
     use std::fmt::Write as _;
     use std::io::Write as _;
@@ -1862,13 +1950,13 @@ fn write_repo_id_cache(
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let cap = (existing.len().min(REPO_ID_CACHE_MAX_ENTRIES) + 1) * 82 + 4;
+    let cap = (existing.len().min(max_entries) + 1) * 82 + 4;
     let mut out = String::with_capacity(cap);
     let _ = writeln!(out, "{REPO_ID_CACHE_VERSION}");
     let _ = writeln!(out, "{} {}", head_id.to_hex(), root_id.to_hex());
     let mut count = 1usize;
     for &(k, v) in existing {
-        if count >= REPO_ID_CACHE_MAX_ENTRIES {
+        if count >= max_entries {
             break;
         }
         if k == head_id {
@@ -1884,6 +1972,18 @@ fn write_repo_id_cache(
         return;
     }
     let _ = tmp.persist(path);
+}
+
+/// Atomically write `<common-dir>/vci/repo-id` with `(head_id, root_id)` first,
+/// preserving up to `REPO_ID_CACHE_MAX_ENTRIES` recent entries. Best-effort:
+/// ignores any I/O failure (e.g. read-only `.git`).
+fn write_repo_id_cache(
+    path: &Path,
+    head_id: gix::ObjectId,
+    root_id: gix::ObjectId,
+    existing: &[(gix::ObjectId, gix::ObjectId)],
+) {
+    write_repo_id_cache_bounded(path, head_id, root_id, existing, REPO_ID_CACHE_MAX_ENTRIES);
 }
 
 /// Walk the commit DAG from `head_id` to compute the minimum root commit OID,
@@ -1965,6 +2065,15 @@ fn repo_id_in_repo_inner(
     repo: &gix::Repository,
     mem_cache: Option<&std::sync::Mutex<Option<(gix::ObjectId, gix::ObjectId)>>>,
 ) -> Option<Result<String, ()>> {
+    let xdg_path = xdg_repo_id_cache_path(repo.common_dir(), Some(repo.git_dir()));
+    repo_id_in_repo_with_xdg(repo, mem_cache, xdg_path.as_deref())
+}
+
+fn repo_id_in_repo_with_xdg(
+    repo: &gix::Repository,
+    mem_cache: Option<&std::sync::Mutex<Option<(gix::ObjectId, gix::ObjectId)>>>,
+    xdg_path: Option<&Path>,
+) -> Option<Result<String, ()>> {
     let odb = &repo.objects;
     let mut buf = Vec::new();
     let head_id = match resolve_head_commit_in_repo(repo, odb, &mut buf)? {
@@ -1982,16 +2091,58 @@ fn repo_id_in_repo_inner(
             return Some(Ok(cached_root.to_hex().to_string()));
         }
     }
+    let xdg_entries = xdg_path
+        .map(|p| read_repo_id_cache_bounded(p, XDG_REPO_ID_CACHE_MAX_ENTRIES))
+        .unwrap_or_default();
     let cache_path = repo.common_dir().join("vci").join("repo-id");
+    if let Some(&(_, cached_root)) = xdg_entries.iter().find(|(k, _)| *k == head_id) {
+        if let Some(mem) = mem_cache {
+            *mem.lock().unwrap_or_else(|e| e.into_inner()) = Some((head_id, cached_root));
+        }
+        // Zero writes on a fresh clone (local cache absent). Only repair an
+        // existing local cache file if it is corrupted or missing this entry.
+        if cache_path.exists() {
+            let local_entries = read_repo_id_cache(&cache_path);
+            if !local_entries.iter().any(|(k, _)| *k == head_id) {
+                write_repo_id_cache(&cache_path, head_id, cached_root, &local_entries);
+            }
+        }
+        return Some(Ok(cached_root.to_hex().to_string()));
+    }
     let entries = read_repo_id_cache(&cache_path);
     if let Some(&(_, cached_root)) = entries.iter().find(|(k, _)| *k == head_id) {
+        if let Some(xp) = xdg_path {
+            write_repo_id_cache_bounded(
+                xp,
+                head_id,
+                cached_root,
+                &xdg_entries,
+                XDG_REPO_ID_CACHE_MAX_ENTRIES,
+            );
+        }
         if let Some(mem) = mem_cache {
             *mem.lock().unwrap_or_else(|e| e.into_inner()) = Some((head_id, cached_root));
         }
         return Some(Ok(cached_root.to_hex().to_string()));
     }
-    let cache_map: HashMap<gix::ObjectId, gix::ObjectId> = entries.iter().copied().collect();
+    let mut cache_map: HashMap<gix::ObjectId, gix::ObjectId> =
+        HashMap::with_capacity(entries.len() + xdg_entries.len());
+    for &(k, v) in &xdg_entries {
+        cache_map.insert(k, v);
+    }
+    for &(k, v) in &entries {
+        cache_map.insert(k, v);
+    }
     let (root, _) = walk_min_root_counted(repo, odb, head_id, &cache_map, &mut buf)?;
+    if let Some(xp) = xdg_path {
+        write_repo_id_cache_bounded(
+            xp,
+            head_id,
+            root,
+            &xdg_entries,
+            XDG_REPO_ID_CACHE_MAX_ENTRIES,
+        );
+    }
     write_repo_id_cache(&cache_path, head_id, root, &entries);
     if let Some(mem) = mem_cache {
         *mem.lock().unwrap_or_else(|e| e.into_inner()) = Some((head_id, root));
@@ -2013,6 +2164,16 @@ pub(crate) fn repo_id_fast_cache_hit(
     git_dir: &Path,
     common_dir: &Path,
     mem_cache: &std::sync::Mutex<Option<(gix::ObjectId, gix::ObjectId)>>,
+) -> Option<String> {
+    let xdg_path = xdg_repo_id_cache_path(common_dir, Some(git_dir));
+    repo_id_fast_cache_hit_with_xdg(git_dir, common_dir, mem_cache, xdg_path.as_deref())
+}
+
+fn repo_id_fast_cache_hit_with_xdg(
+    git_dir: &Path,
+    common_dir: &Path,
+    mem_cache: &std::sync::Mutex<Option<(gix::ObjectId, gix::ObjectId)>>,
+    xdg_path: Option<&Path>,
 ) -> Option<String> {
     if has_scrubbed_git_env() || common_dir.join("reftable").exists() {
         return None;
@@ -2105,11 +2266,30 @@ pub(crate) fn repo_id_fast_cache_hit(
     {
         return Some(cached_root.to_hex().to_string());
     }
+    let xdg_entries = xdg_path
+        .map(|p| read_repo_id_cache_bounded(p, XDG_REPO_ID_CACHE_MAX_ENTRIES))
+        .unwrap_or_default();
+    if let Some(root) = xdg_entries
+        .iter()
+        .find_map(|&(h, r)| (h == head_id).then_some(r))
+    {
+        *mem_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((head_id, root));
+        return Some(root.to_hex().to_string());
+    }
     let cache_path = common_dir.join("vci").join("repo-id");
     let entries = read_repo_id_cache(&cache_path);
     let root = entries
         .iter()
         .find_map(|&(h, r)| (h == head_id).then_some(r))?;
+    if let Some(xp) = xdg_path {
+        write_repo_id_cache_bounded(
+            xp,
+            head_id,
+            root,
+            &xdg_entries,
+            XDG_REPO_ID_CACHE_MAX_ENTRIES,
+        );
+    }
     *mem_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((head_id, root));
     Some(root.to_hex().to_string())
 }
@@ -4694,6 +4874,166 @@ pub(crate) fn push_missing_objects(
     }
 }
 
+/// Single-pass incremental push diff (`tip..local` for a non-merge linear chain
+/// of up to 16 commits): opens the ODB once, computes the raw `diff-tree`
+/// listing, verifies whether every added/modified `100644` blob is present
+/// locally, and collects every missing object along the chain and in changed
+/// target directories' `__tombstones` subtrees.
+///
+/// Returns `Some((raw_diff, all_new_blobs_present, missing_objects))`, or
+/// `None` on merge commits, chains > 16 commits, or unreadable trees so the
+/// caller falls back cleanly to the separate checks.
+pub(crate) fn incremental_push_diff_and_missing(
+    root: &Utf8Path,
+    tip: &str,
+    local: &str,
+) -> Option<(Vec<u8>, bool, BTreeSet<String>)> {
+    let local_id = gix::ObjectId::from_hex(local.as_bytes()).ok()?;
+    let stop_id = gix::ObjectId::from_hex(tip.as_bytes()).ok()?;
+    if local_id == stop_id {
+        return Some((Vec::new(), true, BTreeSet::new()));
+    }
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+
+    let mut buf = Vec::new();
+    let mut chain_trees: Vec<gix::ObjectId> = Vec::new();
+    let mut cur = local_id;
+    let mut reached_stop = false;
+    for _ in 0..16 {
+        buf.clear();
+        let data = match odb.try_find(&cur, &mut buf) {
+            Ok(Some(d)) if d.kind == Kind::Commit => d,
+            _ => return None,
+        };
+        let parsed = gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+        chain_trees.push(parsed.tree());
+        let mut parents = parsed.parents();
+        let parent = parents.next()?;
+        if parents.next().is_some() {
+            return None;
+        }
+        if parent == stop_id {
+            reached_stop = true;
+            break;
+        }
+        cur = parent;
+    }
+    if !reached_stop {
+        return None;
+    }
+    let pushed_tree = chain_trees[0];
+    buf.clear();
+    let stop_tree = {
+        let data = match odb.try_find(&stop_id, &mut buf) {
+            Ok(Some(d)) if d.kind == Kind::Commit => d,
+            _ => return None,
+        };
+        gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1)
+            .ok()?
+            .tree()
+    };
+
+    let mut missing = BTreeSet::new();
+    // For multi-commit chains, also check intermediate commits' changed trees.
+    // For the common 1-commit chain (`local`'s sole parent is `tip`),
+    // `diff_tree_pair(stop_tree, pushed_tree)` below visits every changed tree
+    // and emits every A/M blob in one pass.
+    if chain_trees.len() > 1 {
+        let mut visited_trees = HashSet::new();
+        let mut prev_tree = stop_tree;
+        for tree in chain_trees.into_iter().rev() {
+            collect_missing_diff_objects(
+                &odb,
+                Some(prev_tree),
+                tree,
+                &mut visited_trees,
+                &mut missing,
+            )?;
+            prev_tree = tree;
+        }
+    }
+
+    let mut raw = Vec::new();
+    let mut prefix = Vec::new();
+    diff_tree_pair(&odb, stop_tree, pushed_tree, &mut prefix, &mut raw)?;
+
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    let mut checked_oids: HashSet<gix::ObjectId> = HashSet::new();
+    let mut all_new_blobs_present = true;
+    let mut check_blob = |oid_str: &str, missing: &mut BTreeSet<String>| -> Option<bool> {
+        let Ok(id) = gix::ObjectId::from_hex(oid_str.as_bytes()) else {
+            return Some(true);
+        };
+        if !checked_oids.insert(id) {
+            return Some(!missing.contains(oid_str));
+        }
+        match odb.try_header(&id) {
+            Ok(Some(h)) if h.kind == Kind::Blob => Some(true),
+            Ok(Some(_)) | Ok(None) => {
+                missing.insert(oid_str.to_owned());
+                Some(false)
+            }
+            Err(_) => None,
+        }
+    };
+
+    let mut it = raw.split(|b| *b == 0);
+    while let Some(head) = it.next() {
+        if head.is_empty() {
+            continue;
+        }
+        let Some(path_bytes) = it.next() else {
+            break;
+        };
+        let p = String::from_utf8_lossy(path_bytes);
+        let dir = match p.find("/__target__/") {
+            Some(i) => Some(p[..i + "/__target__".len()].to_owned()),
+            None => p.rsplit_once('/').map(|(d, _)| d.to_owned()),
+        };
+        if let Some(d) = dir {
+            dirs.insert(d);
+        }
+        let Some(head) = head
+            .strip_prefix(b":")
+            .and_then(|h| std::str::from_utf8(h).ok())
+        else {
+            continue;
+        };
+        let mut f = head.split(' ');
+        let (_, new_mode, old, new, status) = (f.next(), f.next(), f.next(), f.next(), f.next());
+        if matches!(status, Some("A" | "M")) {
+            if let Some(n) = new.filter(|o| o.len() == 40) {
+                let ok = check_blob(n, &mut missing)?;
+                if !ok && new_mode == Some("100644") {
+                    all_new_blobs_present = false;
+                }
+            }
+            if status == Some("M")
+                && let Some(o) = old.filter(|o| o.len() == 40)
+            {
+                let _ = check_blob(o, &mut missing)?;
+            }
+        }
+    }
+    if !dirs.is_empty() {
+        let dir_bytes: Vec<&[u8]> = dirs.iter().map(|d| d.as_bytes()).collect();
+        let mut cur_path = Vec::new();
+        collect_missing_target_tombstones(
+            &odb,
+            pushed_tree,
+            &dir_bytes,
+            false,
+            false,
+            &mut cur_path,
+            &mut checked_oids,
+            &mut missing,
+        )?;
+    }
+    Some((raw, all_new_blobs_present, missing))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_missing_target_tombstones(
     odb: &gix::OdbHandle,
@@ -5127,6 +5467,26 @@ pub(crate) fn write_tree_and_commit(
     message: &str,
     when_secs: i64,
 ) -> Option<Option<String>> {
+    write_tree_and_commit_with_parent(
+        root, prev, None, by_oid, by_bytes, removed, message, when_secs,
+    )
+}
+
+/// Like [`write_tree_and_commit`], but allows specifying an explicit commit
+/// parent (`parent_override`) distinct from the base tree commit (`prev`) so
+/// `serialize_checked` during a push can commit directly onto the remote tip
+/// without a follow-up `rebase_onto` rewrite.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_tree_and_commit_with_parent(
+    root: &Utf8Path,
+    prev: Option<&str>,
+    parent_override: Option<&str>,
+    by_oid: &[(String, String)],
+    by_bytes: &[(String, Vec<u8>)],
+    removed: &[String],
+    message: &str,
+    when_secs: i64,
+) -> Option<Option<String>> {
     use gix::objs::WriteTo as _;
     let repo = open_isolated(root.as_std_path())?;
     let mut odb = repo.objects.clone();
@@ -5146,6 +5506,16 @@ pub(crate) fn write_tree_and_commit(
             (Some(cid), tree_id)
         }
         None => (None, gix::ObjectId::empty_tree(gix::hash::Kind::Sha1)),
+    };
+    let parent_commit_id = match parent_override {
+        Some(p) => {
+            let cid = gix::ObjectId::from_hex(p.as_bytes()).ok()?;
+            match odb.try_header(&cid) {
+                Ok(Some(h)) if h.kind == Kind::Commit => Some(cid),
+                _ => return None,
+            }
+        }
+        None => prev_commit_id,
     };
 
     let mut root_node = if prev_commit_id.is_some() {
@@ -5177,14 +5547,15 @@ pub(crate) fn write_tree_and_commit(
 
     let mut new_trees: Vec<(gix::ObjectId, Vec<u8>)> = Vec::new();
     let new_tree_id = serialize_mem_tree(&odb, root_node, true, &mut seen_objects, &mut new_trees)?;
-    if prev_commit_id.is_some() && new_tree_id == base_tree_id {
+    if prev_commit_id.is_some() && parent_commit_id == prev_commit_id && new_tree_id == base_tree_id
+    {
         return Some(None);
     }
 
     let sig = default_vci_signature(when_secs);
     let commit = gix::objs::Commit {
         tree: new_tree_id,
-        parents: prev_commit_id.into_iter().collect(),
+        parents: parent_commit_id.into_iter().collect(),
         author: sig.clone(),
         committer: sig,
         encoding: None,
@@ -6846,5 +7217,235 @@ mod tests {
                 "corrupted index checksum must fall back to git"
             );
         }
+    }
+
+    #[test]
+    fn xdg_repo_id_cache_hits_mirrors_recovers_and_rejects_unsafe_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg_dir = tmp.path().join("xdg-cache");
+        let xdg_file = xdg_dir.join("vci").join("repo-id");
+
+        // 1. Path resolution safety: rejects relative, in-worktree, in-git-dir.
+        let repo_a = tmp.path().join("repo-a");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        run_git(&repo_a, &["init", "-q", "-b", "main"]);
+        run_git(&repo_a, &["config", "user.email", "t@e"]);
+        run_git(&repo_a, &["config", "user.name", "T"]);
+        std::fs::write(repo_a.join("f.txt"), "root\n").unwrap();
+        run_git(&repo_a, &["add", "."]);
+        run_git(&repo_a, &["commit", "-q", "-m", "root"]);
+        let root_oid = run_git(&repo_a, &["rev-parse", "HEAD"]);
+        std::fs::write(repo_a.join("f.txt"), "second\n").unwrap();
+        run_git(&repo_a, &["commit", "-q", "-am", "second"]);
+        let head_oid = run_git(&repo_a, &["rev-parse", "HEAD"]);
+
+        let common_a = repo_a.join(".git");
+        assert_eq!(
+            xdg_repo_id_cache_path_from(
+                Some(std::ffi::OsStr::new("relative/cache")),
+                None,
+                &common_a,
+                Some(&common_a),
+            ),
+            None,
+            "relative XDG_CACHE_HOME must be rejected"
+        );
+        assert_eq!(
+            xdg_repo_id_cache_path_from(Some(repo_a.as_os_str()), None, &common_a, Some(&common_a),),
+            None,
+            "XDG_CACHE_HOME inside worktree must be rejected"
+        );
+        assert_eq!(
+            xdg_repo_id_cache_path_from(
+                Some(common_a.as_os_str()),
+                None,
+                &common_a,
+                Some(&common_a),
+            ),
+            None,
+            "XDG_CACHE_HOME inside .git must be rejected"
+        );
+        assert_eq!(
+            xdg_repo_id_cache_path_from(
+                Some(xdg_dir.as_os_str()),
+                None,
+                &common_a,
+                Some(&common_a),
+            ),
+            Some(xdg_file.clone())
+        );
+
+        // 2. Miss on repo A populates both local and XDG caches.
+        let gix_a = open_isolated(&repo_a).unwrap();
+        let mem_a = std::sync::Mutex::new(None);
+        assert_eq!(
+            repo_id_in_repo_with_xdg(&gix_a, Some(&mem_a), Some(&xdg_file)),
+            Some(Ok(root_oid.clone()))
+        );
+        assert!(common_a.join("vci/repo-id").exists());
+        assert!(xdg_file.exists());
+
+        // 3. Fresh clone B hits XDG directly with ZERO writes to B's `.git/vci/repo-id`.
+        let repo_b = tmp.path().join("repo-b");
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                repo_a.to_str().unwrap(),
+                repo_b.to_str().unwrap(),
+            ],
+        );
+        let common_b = repo_b.join(".git");
+        let mem_b = std::sync::Mutex::new(None);
+        assert!(!common_b.join("vci/repo-id").exists());
+        assert_eq!(
+            repo_id_fast_cache_hit_with_xdg(&common_b, &common_b, &mem_b, Some(&xdg_file)),
+            Some(root_oid.clone())
+        );
+        assert!(
+            !common_b.join("vci/repo-id").exists(),
+            "XDG fast hit on fresh clone must not create local .git/vci/repo-id"
+        );
+        // Full path also hits XDG with zero writes to B's local cache.
+        let gix_b = open_isolated(&repo_b).unwrap();
+        *mem_b.lock().unwrap() = None;
+        assert_eq!(
+            repo_id_in_repo_with_xdg(&gix_b, Some(&mem_b), Some(&xdg_file)),
+            Some(Ok(root_oid.clone()))
+        );
+        assert!(!common_b.join("vci/repo-id").exists());
+
+        // 4. Corrupt XDG fails closed, falls back to local on A, and heals XDG.
+        std::fs::write(&xdg_file, b"corrupt-header\nnot-an-oid\n").unwrap();
+        *mem_a.lock().unwrap() = None;
+        assert_eq!(
+            repo_id_fast_cache_hit_with_xdg(&common_a, &common_a, &mem_a, Some(&xdg_file)),
+            Some(root_oid.clone())
+        );
+        let healed = read_repo_id_cache_bounded(&xdg_file, XDG_REPO_ID_CACHE_MAX_ENTRIES);
+        assert_eq!(healed.len(), 1);
+        assert_eq!(healed[0].0.to_hex().to_string(), head_oid);
+        assert_eq!(healed[0].1.to_hex().to_string(), root_oid);
+
+        // 5. Shallow clone bypasses XDG even when its HEAD OID is present in XDG!
+        let shallow_c = tmp.path().join("shallow-c");
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--depth=1",
+                &format!("file://{}", repo_a.display()),
+                shallow_c.to_str().unwrap(),
+            ],
+        );
+        let common_c = shallow_c.join(".git");
+        let mem_c = std::sync::Mutex::new(None);
+        assert_eq!(
+            repo_id_fast_cache_hit_with_xdg(&common_c, &common_c, &mem_c, Some(&xdg_file)),
+            None,
+            "shallow clone must bypass XDG fast cache hit"
+        );
+        let gix_c = open_isolated(&shallow_c).unwrap();
+        assert_eq!(
+            repo_id_in_repo_with_xdg(&gix_c, Some(&mem_c), Some(&xdg_file)),
+            None,
+            "shallow clone must bypass XDG and fall back to git rev-list"
+        );
+        // XDG must remain unpolluted by the shallow clone's shallow root.
+        let after_shallow = read_repo_id_cache_bounded(&xdg_file, XDG_REPO_ID_CACHE_MAX_ENTRIES);
+        assert_eq!(after_shallow[0].1.to_hex().to_string(), root_oid);
+
+        // 6. Bounded eviction at XDG_REPO_ID_CACHE_MAX_ENTRIES (256).
+        let mut seed = Vec::new();
+        for i in 0..(XDG_REPO_ID_CACHE_MAX_ENTRIES + 20) {
+            let h = gix::ObjectId::from_hex(format!("{i:040x}").as_bytes()).unwrap();
+            let r = gix::ObjectId::from_hex(format!("{:040x}", i + 1000).as_bytes()).unwrap();
+            seed.push((h, r));
+        }
+        let newest_h =
+            gix::ObjectId::from_hex(b"ffffffffffffffffffffffffffffffffffffffff").unwrap();
+        let newest_r =
+            gix::ObjectId::from_hex(b"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap();
+        write_repo_id_cache_bounded(
+            &xdg_file,
+            newest_h,
+            newest_r,
+            &seed,
+            XDG_REPO_ID_CACHE_MAX_ENTRIES,
+        );
+        let bounded = read_repo_id_cache_bounded(&xdg_file, XDG_REPO_ID_CACHE_MAX_ENTRIES);
+        assert_eq!(bounded.len(), XDG_REPO_ID_CACHE_MAX_ENTRIES);
+        assert_eq!(bounded[0], (newest_h, newest_r));
+    }
+
+    #[test]
+    fn incremental_push_diff_and_write_tree_with_parent_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        run_git(&dir, &["config", "user.email", "t@e"]);
+        run_git(&dir, &["config", "user.name", "T"]);
+        std::fs::write(dir.join("seed.txt"), "seed\n").unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "seed"]);
+        let u = Utf8PathBuf::from_path_buf(dir.clone()).unwrap();
+
+        let c1 = write_tree_and_commit(
+            &u,
+            None,
+            &[],
+            &[
+                ("project/a/__value".to_owned(), b"\"v1\"".to_vec()),
+                ("project/b/__value".to_owned(), b"\"v2\"".to_vec()),
+            ],
+            &[],
+            "c1",
+            1_700_000_001,
+        )
+        .unwrap()
+        .unwrap();
+        let c2 = write_tree_and_commit(
+            &u,
+            Some(&c1),
+            &[],
+            &[("project/c/__value".to_owned(), b"\"v3\"".to_vec())],
+            &[],
+            "c2",
+            1_700_000_002,
+        )
+        .unwrap()
+        .unwrap();
+        // Write c3 starting from c2's tree, but parented directly on c1!
+        let c3 = write_tree_and_commit_with_parent(
+            &u,
+            Some(&c2),
+            Some(&c1),
+            &[],
+            &[(
+                "project/__tombstones/b/__deleted".to_owned(),
+                b"{\"timestamp\":1,\"email\":\"t@e\"}".to_vec(),
+            )],
+            &["project/b/__value".to_owned()],
+            "c3",
+            1_700_000_003,
+        )
+        .unwrap()
+        .unwrap();
+        let info = commit_info(&u, &c3).unwrap().unwrap();
+        assert_eq!(info.parents, vec![c1.clone()]);
+
+        // Single-pass incremental_push_diff_and_missing matches diff_commits_raw + push_missing_objects.
+        let (raw, all_present, missing) = incremental_push_diff_and_missing(&u, &c1, &c3).unwrap();
+        assert!(all_present);
+        assert!(missing.is_empty());
+        assert_eq!(raw, diff_commits_raw(&u, Some(&c1), &c3).unwrap());
+        assert_eq!(missing, push_missing_objects(&u, &c3, Some(&c1)).unwrap());
+
+        // Merge commits return None (caller falls back cleanly).
+        let merge = write_commit(&u, &info.tree, &[&c1, &c2], "merge", 1_700_000_004).unwrap();
+        assert!(incremental_push_diff_and_missing(&u, &c1, &merge).is_none());
     }
 }

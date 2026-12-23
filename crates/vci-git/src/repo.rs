@@ -254,7 +254,7 @@ impl Repo {
     /// Derive a thread-local `gix::Repository` from the cached
     /// `ThreadSafeRepository`, bypassing `gix` when scrubbed `GIT_*` env vars
     /// are set.
-    fn gix_repo(&self) -> Option<gix::Repository> {
+    pub(crate) fn gix_repo(&self) -> Option<gix::Repository> {
         gix_read::get_or_open_isolated(self.gix_cache.0, self.root.as_std_path())
     }
 
