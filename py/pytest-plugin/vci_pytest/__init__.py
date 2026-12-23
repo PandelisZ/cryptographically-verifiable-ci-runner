@@ -7,6 +7,8 @@ Usage (one pytest process per test file)::
 Writes ``$VCI_OUT/<sha256(testId)>.jsonl``. Without ``VCI_OUT`` the plugin is inert.
 Collection hooks are installed at import time, which with ``-p`` happens before
 entry-point plugins, conftest files and test modules are imported.
+
+PYTEST_DONT_REWRITE
 """
 
 from __future__ import annotations
@@ -101,7 +103,7 @@ if _C is not None:
             pass
         if len(codes) < 3:
             _C.taint("vci:cannot-find-parametrize-internals")
-        _C.user_ctx_codes = frozenset(codes)
+        _C.set_user_ctx_codes(frozenset(codes))
 
     _user_contexts()
 

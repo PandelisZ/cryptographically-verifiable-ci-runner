@@ -13,6 +13,8 @@ against one fresh pytest process per file.
 Deliberately imports no extra stdlib modules (no ``json``, ``hashlib``,
 ``sysconfig``, ``sqlite3``, ``vci_pytest``) before ``os.fork()`` so children
 observe the exact same initial ``sys.modules`` as ``.venv/bin/pytest``.
+
+PYTEST_DONT_REWRITE
 """
 
 import importlib

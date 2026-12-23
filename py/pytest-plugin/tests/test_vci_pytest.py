@@ -994,3 +994,138 @@ def test_batch_runner_isolation_exit_codes_and_jsonl_parity(project, tmp_path):
     assert {k: v for k, v in batch_rec.result.items() if k != "durationMs"} == {
         k: v for k, v in ref_rec.result.items() if k != "durationMs"
     }
+
+
+def _wait_stat_stable() -> None:
+    """Sleep past the 20 ms sub-second racy-timestamp guard so entries are cacheable."""
+    import time
+
+    time.sleep(0.03)
+
+
+def test_dist_index_cache_hit_and_fail_closed_invalidation(tmp_path, monkeypatch):
+    """_DistIndex caches RECORD/METADATA + verified hashes fail-closed under
+    XDG_CACHE_HOME/vci/pytest-dist-v1 and invalidates on site-packages entry
+    changes, METADATA/RECORD edits, uv.lock changes, hot-patched .py files,
+    corrupted cache files, and VCI_PYTEST_DIST_CACHE=0 opt-out."""
+    import base64
+    import hashlib
+    import importlib
+    import vci_pytest._collector as _collector
+
+    def rec_hash(data: bytes) -> str:
+        return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    lock = root / "uv.lock"
+    lock.write_text("version = 1\n# lock-a\n")
+
+    site = tmp_path / "venv" / "site-packages"
+    site.mkdir(parents=True)
+    mod_file = site / "demo_pkg.py"
+    mod_bytes = b"VALUE = 1\n"
+    mod_file.write_bytes(mod_bytes)
+    di = site / "demo_pkg-1.0.0.dist-info"
+    di.mkdir()
+    (di / "METADATA").write_text("Name: demo-pkg\nVersion: 1.0.0\n")
+    (di / "RECORD").write_text(f"demo_pkg.py,{rec_hash(mod_bytes)},{len(mod_bytes)}\n")
+    _wait_stat_stable()
+
+    xdg = tmp_path / "xdg"
+    xdg.mkdir()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg))
+    monkeypatch.delenv("VCI_PYTEST_DIST_CACHE", raising=False)
+    monkeypatch.delenv("VCI_PROBE_CACHE", raising=False)
+    monkeypatch.setattr(sys, "pycache_prefix", None, raising=False)
+    monkeypatch.setattr(sys, "path", [str(site)])
+
+    # 1. Cold build populates cache and verifies demo_pkg.py.
+    idx1 = _collector._DistIndex(root=str(root))
+    hit1, mod1 = idx1.lookup_and_modified(str(mod_file))
+    idx1.save()
+    assert hit1 == ("demo-pkg", "1.0.0")
+    assert mod1 is False
+    cache_dir = xdg / "vci" / "pytest-dist-v1"
+    cache_files = list(cache_dir.glob("*.m"))
+    assert len(cache_files) == 1
+
+    # 2. Warm build hits cache (no RECORD re-read, no re-hash of mod_file).
+    idx2 = _collector._DistIndex(root=str(root))
+    real_open = open
+    opened = []
+
+    def tracking_open(p, *a, **k):
+        opened.append(str(p))
+        return real_open(p, *a, **k)
+
+    monkeypatch.setattr("builtins.open", tracking_open)
+    hit2, mod2 = idx2.lookup_and_modified(str(mod_file))
+    monkeypatch.undo()
+    # Re-apply env/sys.path after undo.
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg))
+    monkeypatch.delenv("VCI_PYTEST_DIST_CACHE", raising=False)
+    monkeypatch.delenv("VCI_PROBE_CACHE", raising=False)
+    monkeypatch.setattr(sys, "pycache_prefix", None, raising=False)
+    monkeypatch.setattr(sys, "path", [str(site)])
+    assert hit2 == ("demo-pkg", "1.0.0")
+    assert mod2 is False
+    assert not any(p.endswith("RECORD") or p.endswith("demo_pkg.py") for p in opened), opened
+
+    # 3. Hot-patching demo_pkg.py in place MUST invalidate verified stat and report modified=True!
+    mod_file.write_bytes(b"VALUE = 999\n")
+    idx3 = _collector._DistIndex(root=str(root))
+    hit3, mod3 = idx3.lookup_and_modified(str(mod_file))
+    assert hit3 == ("demo-pkg", "1.0.0")
+    assert mod3 is True
+    # Restore mod_file for subsequent checks.
+    mod_file.write_bytes(mod_bytes)
+    _wait_stat_stable()
+
+    # 4. Editing METADATA invalidates the directory cache fail-closed.
+    (di / "METADATA").write_text("Name: demo-pkg\nVersion: 2.0.0\n")
+    _wait_stat_stable()
+    idx4 = _collector._DistIndex(root=str(root))
+    assert idx4.lookup(str(mod_file)) == ("demo-pkg", "2.0.0")
+    idx4.save()
+
+    # 5. Adding a new .dist-info in site-packages invalidates via dir_stat + dist_names.
+    extra_mod = site / "extra_pkg.py"
+    extra_bytes = b"EXTRA = True\n"
+    extra_mod.write_bytes(extra_bytes)
+    di2 = site / "extra_pkg-0.5.0.dist-info"
+    di2.mkdir()
+    (di2 / "METADATA").write_text("Name: extra-pkg\nVersion: 0.5.0\n")
+    (di2 / "RECORD").write_text(f"extra_pkg.py,{rec_hash(extra_bytes)},{len(extra_bytes)}\n")
+    _wait_stat_stable()
+    idx5 = _collector._DistIndex(root=str(root))
+    assert idx5.lookup(str(extra_mod)) == ("extra-pkg", "0.5.0")
+    assert idx5.modified(str(extra_mod)) is False
+    idx5.save()
+
+    # 6. Changing uv.lock changes the cache key (creates a distinct cache file).
+    lock.write_text("version = 1\n# lock-b\n")
+    _wait_stat_stable()
+    idx6 = _collector._DistIndex(root=str(root))
+    assert idx6.lookup(str(mod_file)) == ("demo-pkg", "2.0.0")
+    idx6.save()
+    assert len(list(cache_dir.glob("*.m"))) == 2
+
+    # 7. Corrupted cache file falls back cleanly to rebuilding from disk.
+    for cf in cache_dir.glob("*.m"):
+        cf.write_bytes(b"corrupt-not-marshal-data")
+    idx7 = _collector._DistIndex(root=str(root))
+    assert idx7.lookup(str(mod_file)) == ("demo-pkg", "2.0.0")
+    assert idx7.modified(str(mod_file)) is False
+
+    # 8. VCI_PYTEST_DIST_CACHE=0 disables reading and writing cache completely.
+    xdg_off = tmp_path / "xdg-off"
+    xdg_off.mkdir()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_off))
+    monkeypatch.setenv("VCI_PYTEST_DIST_CACHE", "0")
+    idx8 = _collector._DistIndex(root=str(root))
+    assert idx8.lookup(str(mod_file)) == ("demo-pkg", "2.0.0")
+    idx8.save()
+    assert not (xdg_off / "vci" / "pytest-dist-v1").exists()
+    _ = importlib
+

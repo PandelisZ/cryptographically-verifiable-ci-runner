@@ -29,12 +29,16 @@ loaded would be found in ``sys.modules`` by the test's own ``import``, so the
 lookup a plain run makes (and that a shadowing ``src/hashlib.py`` would win)
 would never happen. Modules imported anyway are reported by ``__init__`` and
 their lookups added at the end.
+
+PYTEST_DONT_REWRITE
 """
 
 from __future__ import annotations
 
 import importlib.machinery
 import json
+from json.encoder import encode_basestring_ascii as _enc_str
+import marshal
 import os
 import platform
 import re
@@ -71,7 +75,12 @@ _o_env_repr = _Environ.__repr__
 _o_env_copy = _Environ.copy
 _o_find_spec = importlib.machinery.FileFinder.find_spec
 
-_tls = threading.local()
+class _TLS(threading.local):
+    busy = False
+    open_override = None
+
+
+_tls = _TLS()
 _MAIN_TID = threading.main_thread().ident
 
 # sqlite3 authorizer action code for ATTACH (sqlite3.SQLITE_ATTACH).
@@ -189,15 +198,34 @@ def _norm_dist(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def _prefixes(paths) -> tuple:
+def _prefixes(paths, _real_cache=None) -> tuple:
     out = []
+    seen = set()
     for p in paths:
         if not p:
             continue
-        for q in {os.path.normpath(os.path.abspath(p)), os.path.realpath(p)}:
-            if q not in out:
-                out.append(q)
+        ap = os.path.normpath(os.path.abspath(p))
+        if ap not in seen:
+            seen.add(ap)
+            out.append(ap)
+        if _real_cache is not None:
+            rp = _real_cache.get(ap)
+            if rp is None:
+                rp = os.path.realpath(ap)
+                _real_cache[ap] = rp
+        else:
+            rp = os.path.realpath(ap)
+        if rp not in seen:
+            seen.add(rp)
+            out.append(rp)
     return tuple(out)
+
+
+def _prep_under(prefixes: tuple) -> tuple:
+    return (
+        frozenset(prefixes),
+        tuple(pre if pre.endswith(os.sep) else pre + os.sep for pre in prefixes),
+    )
 
 
 def _under(p: str, prefixes) -> bool:
@@ -244,7 +272,7 @@ def _fd_path(fd):
 
 
 def _busy() -> bool:
-    return getattr(_tls, "busy", False)
+    return _tls.busy
 
 
 def _is_import_frame(f) -> bool:
@@ -302,6 +330,10 @@ class Collector:
         self.deselected = 0
         self.finished = False
         self._frame_cache: dict = {}
+        self._code_kind: dict = {}
+        self._finder_path_cache: dict = {}
+        self._finder_suffix_cache: dict = {}
+        self._user_exec_seen = True
         self._init_prefixes()
         # Imports done before this plugin loaded (pytest start-up) were looked up on
         # the sys.path of that time without us seeing it; remember where each
@@ -329,8 +361,10 @@ class Collector:
     def _init_prefixes(self):
         # The directory of os.py is the stdlib (lib-dynload lies inside it). sysconfig
         # is not used: plain pytest does not import it (see the module docstring).
+        rc = {}
         stdlib = [os.path.dirname(os.__file__)]
-        self.stdlib = _prefixes(stdlib)
+        self.stdlib = _prefixes(stdlib, rc)
+        self._stdlib_exact, self._stdlib_seps = _prep_under(self.stdlib)
         sites = []
         try:
             sites.extend(site.getsitepackages())
@@ -344,27 +378,42 @@ class Collector:
         for e in sys.path:
             if e and os.path.basename(os.path.normpath(e)) in ("site-packages", "dist-packages"):
                 sites.append(e)
-        self.sites = _prefixes(sites)
+        self.sites = _prefixes(sites, rc)
+        self._sites_seps = tuple(pre if pre.endswith(os.sep) else pre + os.sep for pre in self.sites)
         venv = []
         if sys.prefix != sys.base_prefix:
             venv.append(sys.prefix)
         if sys.exec_prefix != sys.base_exec_prefix:
             venv.append(sys.exec_prefix)
-        self.venv = _prefixes(venv)
-        self.base = _prefixes({sys.base_prefix, sys.base_exec_prefix, sys.prefix, sys.exec_prefix})
+        self.venv = _prefixes(venv, rc)
+        self._venv_exact, self._venv_seps = _prep_under(self.venv)
+        self.base = _prefixes({sys.base_prefix, sys.base_exec_prefix, sys.prefix, sys.exec_prefix}, rc)
         # Console-script shims (.venv/bin/pytest) sit at the bottom of every stack.
         scripts = []
         for pre in {sys.prefix, sys.exec_prefix}:
             scripts.append(os.path.join(pre, "bin"))
             scripts.append(os.path.join(pre, "Scripts"))
-        self.scripts = _prefixes(scripts)
+        self.scripts = _prefixes(scripts, rc)
+        self._scripts_exact, self._scripts_seps = _prep_under(self.scripts)
         argv0 = sys.argv[0] if sys.argv else ""
         self.entry_script = None
         if os.path.basename(argv0).split(".")[0] in ("pytest", "py"):
             self.entry_script = os.path.normpath(os.path.abspath(argv0))
-        self.pkg = _prefixes([PKG_DIR])
-        self.plugin_entry = _prefixes([PLUGIN_ENTRY])
-        self.out = _prefixes([self.out_dir])
+        self.pkg = _prefixes([PKG_DIR], rc)
+        self._pkg_exact, self._pkg_seps = _prep_under(self.pkg)
+        self.plugin_entry = _prefixes([PLUGIN_ENTRY], rc)
+        self.out = _prefixes([self.out_dir], rc)
+        py_pfx = getattr(sys, "pycache_prefix", None)
+        pycache = _prefixes([py_pfx], rc) if py_pfx else ()
+        self._ignore_seps = tuple(
+            pre if pre.endswith(os.sep) else pre + os.sep
+            for pre in (self.pkg + self.out + pycache)
+        )
+
+    def set_user_ctx_codes(self, codes: frozenset):
+        self.user_ctx_codes = codes
+        for code in codes:
+            self._code_kind[code] = 2
 
     def frame_is_tool(self, fn: str) -> bool:
         k = self._frame_cache.get(fn)
@@ -379,14 +428,17 @@ class Collector:
         if fn.startswith("<"):
             return False  # exec'd / generated code: treat as user code
         p = os.path.normpath(fn) if os.path.isabs(fn) else os.path.normpath(os.path.join(_o_getcwd(), fn))
-        if _under(p, self.pkg):
+        if p.startswith(self._pkg_seps) or p in self._pkg_exact:
             return True
-        if p == self.entry_script or (_under(p, self.scripts) and _under(p, self.venv)):
+        if p == self.entry_script or (
+            (p.startswith(self._scripts_seps) or p in self._scripts_exact)
+            and (p.startswith(self._venv_seps) or p in self._venv_exact)
+        ):
             return True
-        if _under(p, self.stdlib) and not _is_site_component(p):
+        if (p.startswith(self._stdlib_seps) or p in self._stdlib_exact) and not _is_site_component(p):
             return True
-        for pre in self.sites:
-            if _under(p, (pre,)):
+        for pre, pre_sep in zip(self.sites, self._sites_seps):
+            if p.startswith(pre_sep) or p == pre:
                 rel = p[len(pre) :].lstrip(os.sep)
                 top = rel.split(os.sep, 1)[0]
                 if top.endswith(".py"):
@@ -402,25 +454,38 @@ class Collector:
         pathlib) even when the test submitted the work. So does anything below
         a frame of ``user_ctx_codes`` (pytest consuming lazy parametrize
         argvalues/ids for the test)."""
-        f = sys._getframe(1)
-        first = None
         if threading.get_ident() != _MAIN_TID:
+            f = sys._getframe(1)
             while f is not None and f.f_code.co_filename.startswith(PKG_DIR):
                 f = f.f_back
             return f, True
-        user = False
+        if not self._user_exec_seen:
+            return None, False
+        f = sys._getframe(1)
+        first = None
+        code_kind = self._code_kind
+        code_get = code_kind.get
         ctx = self.user_ctx_codes
         while f is not None:
-            fn = f.f_code.co_filename
-            if first is None and not fn.startswith(PKG_DIR):
+            code = f.f_code
+            kind = code_get(code)
+            if kind is None:
+                fn = code.co_filename
+                if fn.startswith(PKG_DIR):
+                    kind = 1
+                elif code in ctx or not self.frame_is_tool(fn):
+                    kind = 2
+                else:
+                    kind = 0
+                code_kind[code] = kind
+            if kind == 2:
+                if first is None:
+                    first = f
+                return first, True
+            if kind == 0 and first is None:
                 first = f
-            if f.f_code in ctx or not self.frame_is_tool(fn):
-                user = True
-                break
             f = f.f_back
-        if first is None:
-            first = f
-        return first, user
+        return first, False
 
     def abspath(self, p, dir_fd=None):
         s = _to_str(p)
@@ -463,12 +528,14 @@ class Collector:
         path = args[0] if args else None
         mode = args[1] if len(args) > 1 else None
         flags = args[2] if len(args) > 2 else 0
-        override = getattr(_tls, "open_override", None)
+        override = _tls.open_override
         if override is not None:
             _tls.open_override = None
             if override is False:
                 return  # os.open(dir_fd=...) we could not resolve; already tainted
         if isinstance(path, int) or path is None:
+            return
+        if override is None and isinstance(path, str) and path.startswith(self._ignore_seps) and ".." not in path:
             return
         first, user = self.stack()
         if not user:
@@ -556,8 +623,13 @@ class Collector:
     def on_exec(self, args):
         code = args[0] if args else None
         fn = getattr(code, "co_filename", None)
-        if isinstance(fn, str) and os.path.isabs(fn):
-            self.modules.setdefault(os.path.normpath(fn), "exec")
+        if isinstance(fn, str):
+            if os.path.isabs(fn):
+                self.modules.setdefault(os.path.normpath(fn), "exec")
+            if not self._user_exec_seen and not self.frame_is_tool(fn):
+                self._user_exec_seen = True
+        elif code is not None:
+            self._user_exec_seen = True
 
     def on_import(self, args):
         name = args[0] if args else ""
@@ -614,6 +686,8 @@ class Collector:
     def on_stat(self, path, dir_fd, result, missing, lstat_call):
         if isinstance(path, int):
             return
+        if dir_fd is None and isinstance(path, str) and path.startswith(self._ignore_seps) and ".." not in path:
+            return
         first, user = self.stack()
         if not user:
             return
@@ -637,20 +711,34 @@ class Collector:
             self.fs("statread", abs_path, first)
 
     def on_find_spec(self, finder, fullname, spec):
-        path = finder.path or _o_getcwd()
-        if not os.path.isabs(path):
-            path = os.path.join(_o_getcwd(), path)
-        path = os.path.normpath(path)
+        raw_path = finder.path
+        if raw_path:
+            path = self._finder_path_cache.get(raw_path)
+            if path is None:
+                p = raw_path if os.path.isabs(raw_path) else os.path.join(_o_getcwd(), raw_path)
+                path = os.path.normpath(p)
+                self._finder_path_cache[raw_path] = path
+        else:
+            path = os.path.normpath(_o_getcwd())
         tail = fullname.rpartition(".")[2]
-        try:
-            suffixes = tuple(s for s, _ in finder._loaders)
-        except Exception:
+        loaders = getattr(finder, "_loaders", None)
+        if loaders is not None:
+            lid = id(loaders)
+            suffixes = self._finder_suffix_cache.get(lid)
+            if suffixes is None:
+                try:
+                    suffixes = tuple(s for s, _ in loaders)
+                except Exception:
+                    suffixes = tuple(importlib.machinery.all_suffixes())
+                self._finder_suffix_cache[lid] = suffixes
+        else:
             suffixes = tuple(importlib.machinery.all_suffixes())
         self.finder.add((path, tail, suffixes))
         if spec is not None:
             origin = getattr(spec, "origin", None)
-            if isinstance(origin, str) and os.path.isabs(origin) and getattr(spec, "has_location", True):
-                self.modules.setdefault(os.path.normpath(origin), "finder")
+            if isinstance(origin, str) and origin and (origin[0] == "/" if os.sep == "/" else os.path.isabs(origin)) and getattr(spec, "has_location", True):
+                if origin not in self.modules:
+                    self.modules.setdefault(os.path.normpath(origin), "finder")
 
     def env_read(self, key):
         first, user = self.stack()
@@ -717,7 +805,7 @@ def _instrument_sqlite():
 
 def _guarded(fn, *args):
     c = _COLLECTOR
-    if c is None or not c.active or _busy():
+    if c is None or not c.active or _tls.busy:
         return
     _tls.busy = True
     try:
@@ -730,42 +818,66 @@ def _guarded(fn, *args):
         _tls.busy = False
 
 
-_DISPATCH = {
-    "open": "on_open",
-    "exec": "on_exec",
-    "os.listdir": "on_listdir",
-    "os.scandir": "on_listdir",
-    "import": "on_import",
-    "ctypes.dlopen": "on_dlopen",
-    "sqlite3.connect": "on_sqlite",
-    "sqlite3.connect/handle": "on_sqlite_handle",
-    "tempfile.mkdtemp": "on_tempdir",
-    "tempfile.mkstemp": "on_tempfile",
+_AUDIT_TABLE = {
+    "open": (3, Collector.on_open),
+    "exec": (0, Collector.on_exec),
+    "os.listdir": (3, Collector.on_listdir),
+    "os.scandir": (3, Collector.on_listdir),
+    "import": (0, Collector.on_import),
+    "ctypes.dlopen": (0, Collector.on_dlopen),
+    "sqlite3.connect": (0, Collector.on_sqlite),
+    "sqlite3.connect/handle": (0, Collector.on_sqlite_handle),
+    "tempfile.mkdtemp": (0, Collector.on_tempdir),
+    "tempfile.mkstemp": (0, Collector.on_tempfile),
+    "os.rename": (4, Collector.on_two_path_write),
+    "os.link": (4, Collector.on_two_path_write),
 }
-_DISPATCH_EVENT = {"os.rename": "on_two_path_write", "os.link": "on_two_path_write"}
-_DISPATCH_EVENT.update({e: "on_write_event" for e in WRITE_EVENTS})
+for _e in WRITE_EVENTS:
+    _AUDIT_TABLE[_e] = (4, Collector.on_write_event)
+for _e in TAINT_EVENTS:
+    _AUDIT_TABLE[_e] = (1, None)
 
 
-def _audit(event, args):
+def _audit(event, args, _get=_AUDIT_TABLE.get, _get_ident=threading.get_ident):
     # Called for every audit event in the process: keep the common path cheap.
+    entry = _get(event)
+    if entry is None:
+        return
     c = _COLLECTOR
     if c is None or not c.active:
         return
-    name = _DISPATCH.get(event)
-    if name is not None:
-        _guarded(getattr(c, name), args)
-    elif event in TAINT_EVENTS:
+    kind, fn = entry
+    if kind == 1:
         c.taint(event)
-    else:
-        name = _DISPATCH_EVENT.get(event)
-        if name is not None:
-            _guarded(getattr(c, name), event, args)
+        return
+    if _tls.busy:
+        return
+    if kind >= 3 and not c._user_exec_seen and _get_ident() == _MAIN_TID and _tls.open_override is None:
+        return
+    _tls.busy = True
+    try:
+        if kind == 0 or kind == 3:
+            fn(c, args)
+        else:
+            fn(c, event, args)
+    except _Unresolvable as e:
+        c.taint(f"vci:unresolvable-dir-fd:{e}")
+    except Exception as e:  # never break the test because of the collector
+        c.taint(f"vci:collector-error:{type(e).__name__}:{e}")
+    finally:
+        _tls.busy = False
 
 
-def _stat_wrapper(orig, lstat_call):
+def _stat_wrapper(orig, lstat_call, _get_ident=threading.get_ident):
     def wrapper(path, *args, **kwargs):
         c = _COLLECTOR
-        if c is None or not c.active or _busy():
+        if (
+            c is None
+            or not c.active
+            or _tls.busy
+            or isinstance(path, int)
+            or (not c._user_exec_seen and _get_ident() == _MAIN_TID)
+        ):
             return orig(path, *args, **kwargs)
         dir_fd = kwargs.get("dir_fd")
         try:
@@ -789,7 +901,13 @@ def _stat_wrapper(orig, lstat_call):
 def _access(path, mode, *args, **kwargs):
     c = _COLLECTOR
     r = _o_access(path, mode, *args, **kwargs)
-    if c is None or not c.active or _busy() or isinstance(path, int):
+    if (
+        c is None
+        or not c.active
+        or _tls.busy
+        or isinstance(path, int)
+        or (not c._user_exec_seen and threading.get_ident() == _MAIN_TID)
+    ):
         return r
     missing = False
     if not r:
@@ -805,7 +923,13 @@ def _access(path, mode, *args, **kwargs):
 
 def _readlink(path, *args, **kwargs):
     c = _COLLECTOR
-    if c is None or not c.active or _busy() or isinstance(path, int):
+    if (
+        c is None
+        or not c.active
+        or _tls.busy
+        or isinstance(path, int)
+        or (not c._user_exec_seen and threading.get_ident() == _MAIN_TID)
+    ):
         return _o_readlink(path, *args, **kwargs)
     try:
         r = _o_readlink(path, *args, **kwargs)
@@ -822,7 +946,7 @@ def _readlink(path, *args, **kwargs):
 
 def _open(path, flags, mode=0o777, *, dir_fd=None):
     c = _COLLECTOR
-    if c is not None and c.active and not _busy() and dir_fd is not None and not isinstance(path, int):
+    if c is not None and c.active and not _tls.busy and dir_fd is not None and not isinstance(path, int):
         s = _to_str(path)
         if s is not None and not os.path.isabs(s):
             base = _fd_path(dir_fd)
@@ -837,17 +961,27 @@ def _open(path, flags, mode=0o777, *, dir_fd=None):
         _tls.open_override = None
 
 
-def _env_getitem(self, key):
+def _env_getitem(self, key, _get_ident=threading.get_ident):
     c = _COLLECTOR
-    if c is not None and c.active and not _busy():
+    if (
+        c is not None
+        and c.active
+        and not _tls.busy
+        and (c._user_exec_seen or _get_ident() != _MAIN_TID)
+    ):
         _guarded(c.env_read, key)
     return _o_env_getitem(self, key)
 
 
-def _env_all_wrapper(orig):
+def _env_all_wrapper(orig, _get_ident=threading.get_ident):
     def wrapper(self, *a, **k):
         c = _COLLECTOR
-        if c is not None and c.active and not _busy():
+        if (
+            c is not None
+            and c.active
+            and not _tls.busy
+            and (c._user_exec_seen or _get_ident() != _MAIN_TID)
+        ):
             _guarded(c.env_all)
         return orig(self, *a, **k)
 
@@ -858,8 +992,14 @@ def _env_all_wrapper(orig):
 def _find_spec(self, fullname, target=None):
     spec = _o_find_spec(self, fullname, target)
     c = _COLLECTOR
-    if c is not None and c.active and not _busy():
-        _guarded(c.on_find_spec, self, fullname, spec)
+    if c is not None and c.active and not _tls.busy:
+        _tls.busy = True
+        try:
+            c.on_find_spec(self, fullname, spec)
+        except Exception as e:
+            c.taint(f"vci:collector-error:{type(e).__name__}:{e}")
+        finally:
+            _tls.busy = False
     return spec
 
 
@@ -867,7 +1007,18 @@ def install(out_dir: str) -> Collector:
     global _COLLECTOR
     if _COLLECTOR is not None:
         return _COLLECTOR
-    _COLLECTOR = Collector(out_dir)
+    c = Collector(out_dir)
+    # Only skip main-thread stack walks before the first non-tool exec when the
+    # startup call stack itself contains no user frames (e.g. `.venv/bin/pytest`).
+    user_now = False
+    f = sys._getframe(1)
+    while f is not None:
+        if not c.frame_is_tool(f.f_code.co_filename):
+            user_now = True
+            break
+        f = f.f_back
+    c._user_exec_seen = user_now
+    _COLLECTOR = c
     sys.addaudithook(_audit)
     _instrument_sqlite()
     patches = {
@@ -920,43 +1071,163 @@ def get() -> Collector | None:
 # ----- finalisation -----------------------------------------------------------------
 
 
+_B64_URLSAFE = bytes.maketrans(b"+/", b"-_")
+_DIST_CACHE_VERSION = 3
+_DIST_CACHE_TAG = sys.implementation.cache_tag or f"{sys.version_info[0]}.{sys.version_info[1]}"
+_IS_POSIX_SEP = os.sep == "/"
+
+
+def _sha256(data: bytes = b""):
+    try:
+        import _sha2
+
+        return _sha2.sha256(data)
+    except ImportError:
+        try:
+            import _sha256
+
+            return _sha256.sha256(data)
+        except ImportError:
+            import hashlib
+
+            return hashlib.sha256(data)
+
+
+def _b64url_nopad(digest: bytes) -> str:
+    try:
+        import binascii
+
+        return binascii.b2a_base64(digest, newline=False).rstrip(b"=").translate(_B64_URLSAFE).decode("ascii")
+    except Exception:
+        import base64
+
+        return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _stat_is_stable(st, now_ns: int) -> bool:
+    """Racy-timestamp guard matching Rust's `stat_is_stable_for_cache`:
+    refuse to cache entries whose latest mtime/ctime is in the future or within
+    the coarse clock tick window (20 ms on sub-second FS, 2 s on 1-second FS)."""
+    if os.name != "posix":
+        return False
+    m = st.st_mtime_ns
+    c = st.st_ctime_ns
+    latest = m if m >= c else c
+    if latest > now_ns:
+        return False
+    if m % 1_000_000_000 == 0 and c % 1_000_000_000 == 0:
+        return now_ns - latest >= 2_000_000_000
+    return now_ns - latest >= 20_000_000
+
+
+def _file_sig(st) -> list:
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def _dir_sig(st) -> list:
+    return [st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def _lstat_reg(path: str):
+    try:
+        st = _o_lstat(path)
+    except OSError:
+        return None
+    if not _stat.S_ISREG(st.st_mode):
+        return None
+    return st
+
+
+def _dist_cache_dir(root: str | None) -> str | None:
+    if os.environ.get("VCI_PYTEST_DIST_CACHE") == "0" or os.environ.get("VCI_PROBE_CACHE") == "0":
+        return None
+    if os.name != "posix":
+        return None
+    root_prefixes = _prefixes([root]) if root else ()
+    cands = []
+    py_pfx = getattr(sys, "pycache_prefix", None)
+    if isinstance(py_pfx, str) and py_pfx and os.path.isabs(py_pfx):
+        p = os.path.normpath(py_pfx)
+        parent = os.path.dirname(p)
+        grand = os.path.dirname(parent)
+        if os.path.basename(parent) == "pycache" and os.path.basename(grand) == "vci":
+            cands.append(os.path.join(grand, "pytest-dist-v1"))
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg and os.path.isabs(xdg):
+        cands.append(os.path.join(os.path.normpath(xdg), "vci", "pytest-dist-v1"))
+    home = os.environ.get("HOME")
+    if home and os.path.isabs(home):
+        cands.append(os.path.join(os.path.normpath(home), ".cache", "vci", "pytest-dist-v1"))
+    for cand in cands:
+        nc = os.path.normpath(os.path.abspath(cand))
+        if root_prefixes and (_under(nc, root_prefixes) or _under(os.path.realpath(nc), root_prefixes)):
+            continue
+        return nc
+    return None
+
+
+def _uv_lock_digest(root: str | None) -> str:
+    if not root:
+        return ""
+    p = os.path.join(root, "uv.lock")
+    try:
+        with open(p, "rb") as f:
+            return _sha256(f.read()).hexdigest()
+    except OSError:
+        return ""
+
+
 class _Classifier:
     IGNORE, STDLIB, ENV, ROOT, OUTSIDE, PLUGIN, CACHE = range(7)
     _TEMP = 100  # internal: a temp path of this run (ignored unless it links elsewhere)
 
     def __init__(self, c: Collector, root: str, temp_dirs, cache_dirs):
+        rc = {}
         self.c = c
         self.root_raw = os.path.normpath(os.path.abspath(root))
-        self.root = os.path.realpath(root)
-        self.roots = _prefixes([root])
-        self.self_dirs = _prefixes(list(c.self_dirs) + list(temp_dirs))
-        self.self_files = set(c.self_files) | {os.path.realpath(p) for p in c.self_files}
-        self.cache_dirs = _prefixes(cache_dirs)
+        self.root = rc.setdefault(self.root_raw, os.path.realpath(root))
+        self._root_sep = self.root if self.root.endswith(os.sep) else self.root + os.sep
+        self._root_sep_len = len(self._root_sep)
+        self.roots = _prefixes([root], rc)
+        self._roots_exact, self._roots_seps = _prep_under(self.roots)
+        self.self_dirs = _prefixes(list(c.self_dirs) + list(temp_dirs), rc)
+        self._self_exact, self._self_seps = _prep_under(self.self_dirs)
+        self.self_files = set(c.self_files) | {rc.setdefault(p, os.path.realpath(p)) for p in c.self_files}
+        self.cache_dirs = _prefixes(cache_dirs, rc)
+        self._cache_exact, self._cache_seps = _prep_under(self.cache_dirs)
         # vci runs pytest with PYTHONPYCACHEPREFIX=<fresh dir>: bytecode lives there
-        self.pycache = _prefixes([sys.pycache_prefix] if getattr(sys, "pycache_prefix", None) else [])
+        self.pycache = _prefixes([sys.pycache_prefix] if getattr(sys, "pycache_prefix", None) else [], rc)
+        self._out_exact, self._out_seps = _prep_under(c.out + self.pycache)
+        self._plug_exact, self._plug_seps = _prep_under(c.plugin_entry)
+        self._env_exact, self._env_seps = _prep_under(c.sites + c.venv)
+        self._base_exact, self._base_seps = _prep_under(c.base)
+        self._cache: dict = {}
 
     def _raw(self, p: str) -> int:
-        if p in ("/dev/null", os.devnull):
+        if p == "/dev/null" or p == os.devnull:
             return self.IGNORE
-        if _under(p, self.c.pkg):
+        c = self.c
+        if p.startswith(c._pkg_seps) or p in c._pkg_exact:
             return self.IGNORE
-        if _under(p, self.c.plugin_entry) and not _under(p, self.roots):
+        if (p.startswith(self._plug_seps) or p in self._plug_exact) and not (
+            p.startswith(self._roots_seps) or p in self._roots_exact
+        ):
             return self.PLUGIN
-        if _under(p, self.c.out) or _under(p, self.pycache):
+        if p.startswith(self._out_seps) or p in self._out_exact:
             return self.IGNORE
-        if _under(p, self.cache_dirs):
+        if p.startswith(self._cache_seps) or p in self._cache_exact:
             return self.CACHE
-        if p in self.self_files or _under(p, self.self_dirs):
+        if p in self.self_files or p.startswith(self._self_seps) or p in self._self_exact:
             return self._TEMP
-        if _under(p, self.c.stdlib) and not _is_site_component(p):
+        if (p.startswith(c._stdlib_seps) or p in c._stdlib_exact) and not _is_site_component(p):
             return self.STDLIB
-        if _under(p, self.c.sites) or _under(p, self.c.venv):
+        if p.startswith(self._env_seps) or p in self._env_exact:
             return self.ENV
-        if _under(p, self.roots):
+        if p.startswith(self._roots_seps) or p in self._roots_exact:
             if ".pytest_cache" in self.rel(self.emit(p)).split(os.sep):
                 return self.CACHE
             return self.ROOT
-        if _under(p, self.c.base):
+        if p.startswith(self._base_seps) or p in self._base_exact:
             return self.ENV
         return self.OUTSIDE
 
@@ -978,7 +1249,9 @@ class _Classifier:
                 cur = os.path.dirname(cur)
                 continue
             nxt = os.path.join(cur, name)
-            if _under(nxt, self.roots) and not _under(nxt, self.self_dirs):
+            if (nxt.startswith(self._roots_seps) or nxt in self._roots_exact) and not (
+                nxt.startswith(self._self_seps) or nxt in self._self_exact
+            ):
                 return os.path.normpath(os.path.join(nxt, *parts[i:]))
             try:
                 st = _o_lstat(nxt)
@@ -1002,6 +1275,9 @@ class _Classifier:
 
     def classify(self, p: str):
         """Return (class, path to emit)."""
+        hit = self._cache.get(p)
+        if hit is not None:
+            return hit
         k = self._raw(p)
         if k in (self.OUTSIDE, self._TEMP):
             # A temp path (tmp_path, mkdtemp) or an outside path may be a symlink
@@ -1011,17 +1287,25 @@ class _Classifier:
             except (OSError, ValueError):
                 q = None
             if q is None:
-                return (self.OUTSIDE, p)
-            if q != p:
+                res = (self.OUTSIDE, p)
+            elif q != p:
                 k2 = self._raw(q)
                 if k2 != self._TEMP:
-                    return k2, (self.emit(q) if k2 == self.ROOT else q)
-            return (self.IGNORE if k == self._TEMP else k), p
-        if k == self.ROOT:
-            return k, self.emit(p)
-        return k, p
+                    res = (k2, (self.emit(q) if k2 == self.ROOT else q))
+                else:
+                    res = (self.IGNORE if k == self._TEMP else k), p
+            else:
+                res = (self.IGNORE if k == self._TEMP else k), p
+        elif k == self.ROOT:
+            res = (k, self.emit(p))
+        else:
+            res = (k, p)
+        self._cache[p] = res
+        return res
 
     def emit(self, p: str) -> str:
+        if p.startswith(self._root_sep) or p == self.root:
+            return p
         for pre in self.roots:
             if p == pre:
                 return self.root
@@ -1030,6 +1314,10 @@ class _Classifier:
         return p
 
     def rel(self, p: str) -> str:
+        if p.startswith(self._root_sep):
+            return p[self._root_sep_len :]
+        if p == self.root:
+            return "."
         return os.path.relpath(p, self.root)
 
     def is_ancestor_of_root(self, p: str) -> bool:
@@ -1059,12 +1347,82 @@ class _DistIndex:
     """Installed files -> (distribution, version), from the RECORD files, with the
     RECORD hash to check that a file used by the test is the one installed."""
 
-    def __init__(self, dists=None):
+    def __init__(self, dists=None, root: str | None = None, real_cache: dict | None = None):
         self._dists = dists
+        self._root = root
         self._files = None
         self._pkgs = None
         self._has_recordless = False
         self._verified: dict = {}
+        self._real_cache: dict = real_cache if real_cache is not None else {}
+        # Cache state for external site-packages directories.
+        self._cache_dir: str | None = None
+        self._lock_hash: str = ""
+        self._root_prefixes: tuple = ()
+        # ap -> dict(path, prefix, dir_stat, dist_names, dists_meta, files, has_recordless, verified, dirty)
+        self._dir_caches: dict = {}
+        # full path -> (mode, want, sig_list) loaded from cache
+        self._verified_stats: dict = {}
+
+    def _cache_path_for(self, ap: str) -> str:
+        key = _sha256(
+            f"v{_DIST_CACHE_VERSION}\0{_DIST_CACHE_TAG}\0{ap}\0{self._lock_hash}".encode("utf-8")
+        ).hexdigest()
+        return os.path.join(self._cache_dir, key + ".m")
+
+    def _try_load_dir_cache(self, ap: str, dist_names: list, dir_st):
+        cpath = self._cache_path_for(ap)
+        try:
+            with open(cpath, "rb") as f:
+                doc = marshal.loads(f.read())
+        except Exception:
+            return None
+        if not isinstance(doc, dict) or doc.get("v") != _DIST_CACHE_VERSION or doc.get("ap") != ap:
+            return None
+        if doc.get("dir_stat") != _dir_sig(dir_st):
+            return None
+        if doc.get("dist_names") != dist_names:
+            return None
+        dists_meta = doc.get("dists_meta")
+        if not isinstance(dists_meta, list):
+            return None
+        prefix = ap + os.sep
+        for item in dists_meta:
+            if not isinstance(item, list) or len(item) != 4:
+                return None
+            entry_name, meta_name, want_meta_sig, want_rec_sig = item
+            dpath = prefix + entry_name
+            mst = _lstat_reg(dpath + os.sep + meta_name)
+            if mst is None or _file_sig(mst) != want_meta_sig:
+                return None
+            if want_rec_sig is None:
+                # Was recordless; ensure RECORD still does not exist.
+                if _exists(dpath + os.sep + "RECORD") is not None:
+                    return None
+            else:
+                rst = _lstat_reg(dpath + os.sep + "RECORD")
+                if rst is None or _file_sig(rst) != want_rec_sig:
+                    return None
+        dir_files = doc.get("files")
+        if not isinstance(dir_files, dict):
+            return None
+        verified_map = doc.get("verified")
+        if not isinstance(verified_map, dict):
+            verified_map = {}
+        if doc.get("has_recordless"):
+            self._has_recordless = True
+        self._dir_caches[ap] = {
+            "path": cpath,
+            "prefix": prefix,
+            "dir_stat": doc["dir_stat"],
+            "dist_names": dist_names,
+            "dists_meta": dists_meta,
+            "files": dir_files,
+            "has_recordless": bool(doc.get("has_recordless")),
+            "verified": verified_map,
+            "dirty": False,
+        }
+        return dir_files, verified_map
 
     def _build(self):
         self._has_recordless = False
@@ -1072,7 +1430,13 @@ class _DistIndex:
             self._has_recordless = True
             self._build_importlib()
             return
-        files = {}
+        self._cache_dir = _dist_cache_dir(self._root)
+        if self._cache_dir is not None:
+            self._lock_hash = _uv_lock_digest(self._root)
+            self._root_prefixes = _prefixes([self._root]) if self._root else ()
+        now_ns = time.time_ns()
+        files = None
+        verified_stats = None
         seen_dirs = set()
         need_fallback = False
         for sp in sys.path:
@@ -1088,25 +1452,91 @@ class _DistIndex:
                 if os.path.isfile(ap):
                     need_fallback = True
                 continue
+            dist_names = [
+                e for e in entries if e.lower().endswith((".dist-info", ".egg-info", ".egg"))
+            ]
+            if not dist_names:
+                continue
+            dist_names.sort()
+            can_cache_dir = self._cache_dir is not None
+            dir_st = None
+            if can_cache_dir:
+                try:
+                    dir_st = _o_lstat(ap)
+                    if not _stat.S_ISDIR(dir_st.st_mode):
+                        can_cache_dir = False
+                except OSError:
+                    can_cache_dir = False
+            if can_cache_dir:
+                loaded = self._try_load_dir_cache(ap, dist_names, dir_st)
+                if loaded is not None:
+                    dir_files, dir_verified = loaded
+                    if files is None:
+                        files = dir_files
+                    else:
+                        if files is self._dir_caches[next(iter(self._dir_caches))]["files"]:
+                            files = dict(files)
+                        for k, v in dir_files.items():
+                            files.setdefault(k, v)
+                    if verified_stats is None:
+                        verified_stats = dir_verified
+                    else:
+                        if verified_stats is self._dir_caches[next(iter(self._dir_caches))]["verified"]:
+                            verified_stats = dict(verified_stats)
+                        verified_stats.update(dir_verified)
+                    continue
+
+            if files is None:
+                files = {}
+            elif self._dir_caches and any(files is dc["files"] for dc in self._dir_caches.values()):
+                files = dict(files)
             prefix = ap + os.sep
-            for entry in entries:
+            dir_need_fallback = False
+            dir_has_recordless = False
+            dir_cacheable = can_cache_dir and _stat_is_stable(dir_st, now_ns)
+            dists_meta = []
+            dir_files_map = {} if dir_cacheable else None
+            for entry in dist_names:
                 low = entry.lower()
                 if low.endswith((".egg-info", ".egg")):
                     need_fallback = True
-                    continue
-                if not low.endswith(".dist-info"):
+                    dir_need_fallback = True
+                    dir_cacheable = False
                     continue
                 dpath = prefix + entry
-                meta = dpath + os.sep + "METADATA"
+                meta_name = "METADATA"
+                meta = dpath + os.sep + meta_name
                 if not os.path.isfile(meta):
-                    meta = dpath + os.sep + "PKG-INFO"
+                    meta_name = "PKG-INFO"
+                    meta = dpath + os.sep + meta_name
                     if not os.path.isfile(meta):
                         need_fallback = True
+                        dir_need_fallback = True
+                        dir_cacheable = False
                         continue
                 rec = dpath + os.sep + "RECORD"
                 if not os.path.isfile(rec):
                     self._has_recordless = True
+                    dir_has_recordless = True
+                    if dir_cacheable:
+                        mst = _lstat_reg(meta)
+                        if mst is None or not _stat_is_stable(mst, now_ns):
+                            dir_cacheable = False
+                        else:
+                            dists_meta.append([entry, meta_name, _file_sig(mst), None])
                     continue
+                if dir_cacheable:
+                    mst = _lstat_reg(meta)
+                    rst = _lstat_reg(rec)
+                    if (
+                        mst is None
+                        or rst is None
+                        or not _stat_is_stable(mst, now_ns)
+                        or not _stat_is_stable(rst, now_ns)
+                    ):
+                        dir_cacheable = False
+                    else:
+                        dists_meta.append([entry, meta_name, _file_sig(mst), _file_sig(rst)])
                 name = ver = None
                 try:
                     with open(meta, "rb") as mf:
@@ -1123,15 +1553,21 @@ class _DistIndex:
                                 break
                 except OSError:
                     need_fallback = True
+                    dir_need_fallback = True
+                    dir_cacheable = False
                     continue
                 if not name or not ver:
                     need_fallback = True
+                    dir_need_fallback = True
+                    dir_cacheable = False
                     continue
                 try:
                     with open(rec, "r", encoding="utf-8", errors="replace") as rf:
                         text = rf.read()
                 except OSError:
                     need_fallback = True
+                    dir_need_fallback = True
+                    dir_cacheable = False
                     continue
                 if '"' in text:
                     import csv
@@ -1148,14 +1584,34 @@ class _DistIndex:
                     elif ".." in rel or "//" in rel or rel.startswith("./"):
                         p = os.path.normpath(prefix + rel)
                     else:
-                        p = prefix + (rel if os.sep == "/" else rel.replace("/", os.sep))
+                        norm_rel = rel if os.sep == "/" else rel.replace("/", os.sep)
+                        p = prefix + norm_rel
                     spec = None
                     if len(row) > 1 and row[1] and "=" in row[1]:
                         mode, val = row[1].split("=", 1)
                         if mode:
                             spec = (mode, val)
-                    files.setdefault(p, (name, ver, spec))
-        self._files = files
+                    val_entry = (name, ver, spec)
+                    if p not in files:
+                        files[p] = val_entry
+                    if dir_files_map is not None and p not in dir_files_map:
+                        dir_files_map[p] = val_entry
+
+            if dir_cacheable and not dir_need_fallback and dist_names and dir_files_map is not None:
+                dists_meta.sort(key=lambda x: x[0])
+                self._dir_caches[ap] = {
+                    "path": self._cache_path_for(ap),
+                    "prefix": prefix,
+                    "dir_stat": _dir_sig(dir_st),
+                    "dist_names": dist_names,
+                    "dists_meta": dists_meta,
+                    "files": dir_files_map,
+                    "has_recordless": dir_has_recordless,
+                    "verified": {},
+                    "dirty": True,
+                }
+        self._files = files if files is not None else {}
+        self._verified_stats = verified_stats if verified_stats is not None else {}
         if need_fallback:
             self._has_recordless = True
             self._build_importlib(merge=True)
@@ -1189,12 +1645,24 @@ class _DistIndex:
             self._build()
         hit = self._files.get(p)
         if hit is None:
-            hit = self._files.get(os.path.realpath(p))
+            rp = self._real_cache.get(p)
+            if rp is None:
+                rp = os.path.realpath(p)
+                self._real_cache[p] = rp
+            hit = self._files.get(rp)
         return hit
 
     def lookup(self, p: str):
         hit = self._entry(p)
         return None if hit is None else hit[:2]
+
+    def lookup_and_modified(self, p: str):
+        hit = self._entry(p)
+        if hit is None:
+            return None, False
+        if hit[2] is None:
+            return hit[:2], False
+        return hit[:2], self._is_modified(p, hit[2])
 
     def modified(self, p: str) -> bool:
         """True if `p` belongs to a distribution whose RECORD hash it no longer
@@ -1202,23 +1670,96 @@ class _DistIndex:
         hit = self._entry(p)
         if hit is None or hit[2] is None:
             return False
+        return self._is_modified(p, hit[2])
+
+    def _is_modified(self, p: str, hash_spec) -> bool:
         if p in self._verified:
             return self._verified[p]
-        mode, want = hit[2]
-        import base64
-        import hashlib  # imported only now: see the module docstring
-
+        mode, want = hash_spec
+        cached = self._verified_stats.get(p)
+        if cached is not None and cached[0] == mode and cached[1] == want:
+            st = _lstat_reg(p)
+            if st is not None and _file_sig(st) == cached[2]:
+                self._verified[p] = False
+                return False
         try:
-            h = hashlib.new(mode)
-            with open(p, "rb") as f:
-                for chunk in iter(lambda: f.read(1 << 16), b""):
-                    h.update(chunk)
-            got = base64.urlsafe_b64encode(h.digest()).rstrip(b"=").decode("ascii")
+            if mode == "sha256":
+                h = _sha256()
+                with open(p, "rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 16), b""):
+                        h.update(chunk)
+                got = _b64url_nopad(h.digest())
+            else:
+                import base64
+                import hashlib  # imported only now: see the module docstring
+
+                h = hashlib.new(mode)
+                with open(p, "rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 16), b""):
+                        h.update(chunk)
+                got = base64.urlsafe_b64encode(h.digest()).rstrip(b"=").decode("ascii")
             bad = got != want
         except (OSError, ValueError):
             bad = True
         self._verified[p] = bad
+        if not bad and self._dir_caches:
+            for ap, dc in self._dir_caches.items():
+                if p in dc["files"]:
+                    st = _lstat_reg(p)
+                    if st is not None and _stat_is_stable(st, time.time_ns()):
+                        sig = _file_sig(st)
+                        v_entry = (mode, want, sig)
+                        dc["verified"][p] = v_entry
+                        self._verified_stats[p] = v_entry
+                        dc["dirty"] = True
+                    break
         return bad
+
+    def save(self) -> None:
+        if not self._cache_dir or not self._dir_caches:
+            return
+        made = False
+        for ap, dc in self._dir_caches.items():
+            if not dc["dirty"]:
+                continue
+            try:
+                if not made:
+                    os.makedirs(self._cache_dir, exist_ok=True)
+                    made = True
+                cpath = dc["path"]
+                merged_verified = dc["verified"]
+                # Merge any verified entries written concurrently by sibling workers.
+                try:
+                    with open(cpath, "rb") as ef:
+                        existing = marshal.loads(ef.read())
+                    if (
+                        isinstance(existing, dict)
+                        and existing.get("v") == _DIST_CACHE_VERSION
+                        and existing.get("dir_stat") == dc["dir_stat"]
+                        and existing.get("dists_meta") == dc["dists_meta"]
+                        and isinstance(existing.get("verified"), dict)
+                    ):
+                        merged_verified = dict(existing["verified"])
+                        merged_verified.update(dc["verified"])
+                except Exception:
+                    pass
+                payload = {
+                    "v": _DIST_CACHE_VERSION,
+                    "ap": ap,
+                    "dir_stat": dc["dir_stat"],
+                    "dist_names": dc["dist_names"],
+                    "dists_meta": dc["dists_meta"],
+                    "files": dc["files"],
+                    "has_recordless": dc["has_recordless"],
+                    "verified": merged_verified,
+                }
+                tmp = f"{cpath}.tmp.{os.getpid()}"
+                with open(tmp, "wb") as f:
+                    f.write(marshal.dumps(payload))
+                os.replace(tmp, cpath)
+                dc["dirty"] = False
+            except OSError:
+                pass
 
     def lookup_module(self, modname: str):
         """Fallback via packages_distributions (only for dists without a RECORD)."""
@@ -1298,7 +1839,24 @@ def _finalize(c: Collector, session, exitstatus) -> list:
         pass
     cl = _Classifier(c, root_path, temp_dirs, cache_dirs)
     root = cl.root
-    dists = _DistIndex()
+    real_cache: dict = {}
+    dists = _DistIndex(root=root, real_cache=real_cache)
+
+    exists_cache: dict = {}
+
+    def exists_c(p: str):
+        if p in exists_cache:
+            return exists_cache[p]
+        r = _exists(p)
+        exists_cache[p] = r
+        return r
+
+    def real_c(p: str) -> str:
+        r = real_cache.get(p)
+        if r is None:
+            r = os.path.realpath(p)
+            real_cache[p] = r
+        return r
 
     modules: dict = {}  # emitted path -> via
     externals: set = set()
@@ -1315,13 +1873,19 @@ def _finalize(c: Collector, session, exitstatus) -> list:
 
     # --- module sources ---
     mod_sources = dict(c.modules)
+    modname_by_file = {}
     for name, m in list(sys.modules.items()):
         if not isinstance(m, types.ModuleType):
             continue
-        d = getattr(m, "__dict__", None) or {}
+        d = getattr(m, "__dict__", None)
+        if not d:
+            continue
         f = d.get("__file__")
-        if isinstance(f, str) and os.path.isabs(f):
-            mod_sources.setdefault(os.path.normpath(f), "sys.modules")
+        if isinstance(f, str):
+            nf = os.path.normpath(f)
+            modname_by_file.setdefault(nf, name)
+            if os.path.isabs(f):
+                mod_sources.setdefault(nf, "sys.modules")
     try:
         for plugin in config.pluginmanager.get_plugins():
             f = getattr(plugin, "__file__", None) if isinstance(plugin, types.ModuleType) else None
@@ -1330,12 +1894,6 @@ def _finalize(c: Collector, session, exitstatus) -> list:
     except Exception:
         pass
     ext_suffixes = tuple(importlib.machinery.EXTENSION_SUFFIXES)
-    modname_by_file = {}
-    for name, m in list(sys.modules.items()):
-        if isinstance(m, types.ModuleType):
-            f = (getattr(m, "__dict__", None) or {}).get("__file__")
-            if isinstance(f, str):
-                modname_by_file.setdefault(os.path.normpath(f), name)
 
     for p, via in sorted(mod_sources.items()):
         k, ep = cl.classify(p)
@@ -1344,13 +1902,13 @@ def _finalize(c: Collector, session, exitstatus) -> list:
         if k == cl.PLUGIN:
             c.taint(f"vci:module-from-plugin-dir:{p}")
         elif k == cl.ENV:
-            hit = dists.lookup(p)
+            hit, is_mod = dists.lookup_and_modified(p)
             if hit is None:
                 mn = modname_by_file.get(p, "")
                 hit = dists.lookup_module(mn) if mn else None
             if hit is not None:
                 externals.add(hit)
-                if dists.modified(p):
+                if is_mod:
                     c.taint(f"external-file-modified:{hit[0]}:{p}")
             else:
                 top = os.path.basename(p).split(".", 1)[0]
@@ -1365,6 +1923,8 @@ def _finalize(c: Collector, session, exitstatus) -> list:
                 c.taint(f"native-extension-in-root:{cl.rel(ep)}")
 
     # --- fs observations ---
+    sink_map = {"read": reads, "probe": probes, "readdir": readdirs, "write": writes, "stat": stats}
+
     def put(kind, p, from_import=False):
         k, ep = cl.classify(p)
         if k in (cl.IGNORE, cl.STDLIB, cl.PLUGIN):
@@ -1384,7 +1944,7 @@ def _finalize(c: Collector, session, exitstatus) -> list:
                         c.taint(f"external-file-modified:{hit[0]}:{p}")
                 elif (
                     kind == "read"
-                    and _exists(p) == "file"
+                    and exists_c(p) == "file"
                     and not _is_bytecode_cache(p)
                     and os.path.basename(p).split(".", 1)[0] not in UNOWNED_ENV_MODULES
                 ):
@@ -1395,7 +1955,7 @@ def _finalize(c: Collector, session, exitstatus) -> list:
             return
         if kind == "statread":
             kind = "read"
-        {"read": reads, "probe": probes, "readdir": readdirs, "write": writes, "stat": stats}[kind].add(ep)
+        sink_map[kind].add(ep)
 
     for p in c.writes:
         put("write", p)
@@ -1409,19 +1969,22 @@ def _finalize(c: Collector, session, exitstatus) -> list:
         put("readdir", p)
     for kind, p in c.import_fs:
         put(kind, p, from_import=True)
+    # Persist any newly built/verified site-packages dist-info cache entries.
+    dists.save()
     # realpath(): only what lies inside the repository (its ancestors, and paths
     # outside, differ between checkouts and are not inputs).
     for src, kind in ((c.symlink_reads, "read"), (c.realpath_stats, "stat"), (c.realpath_probes, "probe")):
+        sink = sink_map[kind]
         for p in src:
             k, ep = cl.classify(p)
             if k == cl.ROOT and ep != root:  # the checkout root is a directory by definition
-                {"read": reads, "stat": stats, "probe": probes}[kind].add(ep)
+                sink.add(ep)
     # os.symlink(src, dst): the link target inside the repository is readable
     # through the link.
     for p in c.symlink_srcs:
         k, ep = cl.classify(p)
         if k == cl.ROOT:
-            (probes if _exists(ep) is None else reads).add(ep)
+            (probes if exists_c(ep) is None else reads).add(ep)
     # sqlite3 works on the database file, its -journal/-wal/-shm companions and
     # attached files in C: none of that is visible, so a database inside the
     # repository is not attestable.
@@ -1455,11 +2018,11 @@ def _finalize(c: Collector, session, exitstatus) -> list:
         index = {}
         for i, e in enumerate(c.preload_path):
             index.setdefault(e, i)
-            index.setdefault(os.path.realpath(e), i)
+            index.setdefault(real_c(e), i)
         for top, loc in c.preload:
             k = len(c.preload_path)
             if loc is not None:
-                k = index.get(loc, index.get(os.path.realpath(loc), k))
+                k = index.get(loc, index.get(real_c(loc), k))
             for i, e in root_entries:
                 if i < k:
                     c.finder.add((e, top, all_suffixes))
@@ -1468,10 +2031,11 @@ def _finalize(c: Collector, session, exitstatus) -> list:
     # Modules this plugin imported (plain pytest would not have): the test's own
     # import of such a module found it in sys.modules, so the lookup a plain run
     # makes through every sys.path entry is added here.
+    cwd = _o_getcwd()
     seen_entries = []
     for e in list(c.sys_path_seen) + list(sys.path):
         if isinstance(e, str):
-            pe = os.path.normpath(os.path.join(_o_getcwd(), e))
+            pe = os.path.normpath(os.path.join(cwd, e))
             if pe not in seen_entries and cl.classify(pe)[0] == cl.ROOT:
                 seen_entries.append(pe)
     for name in sorted(c.own_modules):
@@ -1481,24 +2045,79 @@ def _finalize(c: Collector, session, exitstatus) -> list:
         for e in seen_entries:
             c.finder.add((e, top, all_suffixes))
 
+    case_sensitive = sys.platform.startswith("linux")
+    dir_entries_cache: dict = {}
+
+    def dir_names(d: str):
+        if d in dir_entries_cache:
+            return dir_entries_cache[d]
+        try:
+            raw = os.listdir(d)
+            res = set(raw) if case_sensitive else {x.lower() for x in raw}
+        except OSError:
+            res = None
+        dir_entries_cache[d] = res
+        return res
+
+    sep = os.sep
     for d, tail, suffixes in c.finder:
         k, ed = cl.classify(d)
         if k != cl.ROOT or noise(ed):
             if k == cl.OUTSIDE:
                 outside_paths_taint.append(d)
             continue
-        base = os.path.join(ed, tail)
-        cands = [(base, "dir")]
-        cands += [(os.path.join(base, "__init__" + s), "file") for s in suffixes]
-        cands += [(base + s, "file") for s in suffixes]
-        for cp, want in cands:
-            state = _exists(cp)
-            if state is None:
-                probes.add(cp)
-            elif state != want:
-                # Exists but cannot serve this role today (e.g. a directory named
-                # x.py): hash it so a change of type is noticed.
-                reads.add(cp)
+        base = ed + sep + tail if not ed.endswith(sep) else ed + tail
+        names = dir_names(ed)
+        if names is not None:
+            tail_key = tail if case_sensitive else tail.lower()
+            if tail_key not in names:
+                probes.add(base)
+                init_pfx = base + sep + "__init__"
+                for s in suffixes:
+                    probes.add(init_pfx + s)
+            else:
+                state = exists_c(base)
+                if state is None:
+                    probes.add(base)
+                elif state != "dir":
+                    reads.add(base)
+                sub_names = dir_names(base) if state == "dir" else None
+                init_pfx = base + sep + "__init__"
+                for s in suffixes:
+                    cp = init_pfx + s
+                    if sub_names is not None:
+                        in_key = "__init__" + s if case_sensitive else ("__init__" + s).lower()
+                        if in_key not in sub_names:
+                            probes.add(cp)
+                            continue
+                    st2 = exists_c(cp)
+                    if st2 is None:
+                        probes.add(cp)
+                    elif st2 != "file":
+                        reads.add(cp)
+            for s in suffixes:
+                cand_name = tail + s
+                if (cand_name if case_sensitive else cand_name.lower()) not in names:
+                    probes.add(base + s)
+                    continue
+                cp = base + s
+                st2 = exists_c(cp)
+                if st2 is None:
+                    probes.add(cp)
+                elif st2 != "file":
+                    reads.add(cp)
+        else:
+            cands = [(base, "dir")]
+            cands += [(base + sep + "__init__" + s, "file") for s in suffixes]
+            cands += [(base + s, "file") for s in suffixes]
+            for cp, want in cands:
+                state = exists_c(cp)
+                if state is None:
+                    probes.add(cp)
+                elif state != want:
+                    # Exists but cannot serve this role today (e.g. a directory named
+                    # x.py): hash it so a change of type is noticed.
+                    reads.add(cp)
 
     # sys.path entries and every directory the path finder consulted.
     entries = set(c.sys_path_seen) | set(sys.path)
@@ -1506,14 +2125,13 @@ def _finalize(c: Collector, session, exitstatus) -> list:
         entries |= set(k for k in sys.path_importer_cache.keys() if isinstance(k, str))
     except Exception:
         pass
-    cwd = _o_getcwd()
     for e in entries:
         p = os.path.normpath(os.path.join(cwd, e)) if not os.path.isabs(e or ".") else os.path.normpath(e)
         k, ep = cl.classify(p)
         if k == cl.ROOT:
             if noise(ep):
                 continue
-            st = _exists(ep)
+            st = exists_c(ep)
             if st is None:
                 probes.add(ep)
             elif st != "dir":
@@ -1538,10 +2156,10 @@ def _finalize(c: Collector, session, exitstatus) -> list:
             c.taint(f"pytest:config-outside-root:{ini}")
     for name in ("pyproject.toml", "uv.lock", ".python-version"):
         p = os.path.join(root, name)
-        if _exists(p) == "file":
+        if exists_c(p) == "file":
             reads.add(p)
     confcut = getattr(config.pluginmanager, "_confcutdir", None)
-    confcut = os.path.realpath(str(confcut)) if confcut is not None else root
+    confcut = real_c(str(confcut)) if confcut is not None else root
     if not _under(confcut, (root,)):
         c.taint(f"pytest:confcutdir-outside-root:{confcut}")
         confcut = root
@@ -1553,14 +2171,14 @@ def _finalize(c: Collector, session, exitstatus) -> list:
         for d in _dirs_between(os.path.dirname(etf), root):
             for name in INI_NAMES:
                 p = os.path.join(d, name)
-                st = _exists(p)
+                st = exists_c(p)
                 (probes if st is None else reads).add(p)
             p = os.path.join(d, "__init__.py")
-            st = _exists(p)
+            st = exists_c(p)
             (probes if st is None else reads).add(p)
             if _under(d, (confcut,)):
                 p = os.path.join(d, "conftest.py")
-                st = _exists(p)
+                st = exists_c(p)
                 if st is None:
                     probes.add(p)
                 elif st == "file":
@@ -1570,15 +2188,15 @@ def _finalize(c: Collector, session, exitstatus) -> list:
 
     # A read of something that no longer exists was a failed open(): a probe.
     for p in list(reads):
-        if _exists(p) is None:
+        if exists_c(p) is None:
             reads.discard(p)
             probes.add(p)
     for p in list(readdirs):
-        if _exists(p) is None:
+        if exists_c(p) is None:
             readdirs.discard(p)
             probes.add(p)
     for p in list(stats):
-        if _exists(p) is None:
+        if exists_c(p) is None:
             stats.discard(p)
             probes.add(p)
         elif p in reads or p in readdirs:
@@ -1597,8 +2215,9 @@ def _finalize(c: Collector, session, exitstatus) -> list:
     env = set(c.env)
     env.update(EXPLICIT_ENV)
     pp = os.environ.get("PYTHONPATH", "")  # collector is busy here: not recorded as a test read
+    plugin_entry_real = real_c(PLUGIN_ENTRY)
     for e in [x for x in pp.split(os.pathsep) if x]:
-        if os.path.realpath(e) != os.path.realpath(PLUGIN_ENTRY):
+        if real_c(e) != plugin_entry_real:
             c.taint(f"env:PYTHONPATH-entry:{e}")
 
     # --- result ---
@@ -1624,23 +2243,19 @@ def _finalize(c: Collector, session, exitstatus) -> list:
     if not test_files:
         c.taint("pytest:no-test-file")
 
-    common = []
-    for p in sorted(modules):
-        common.append({"kind": "module", "path": p, "via": modules[p]})
-    for name, ver in sorted(externals):
-        common.append({"kind": "external", "name": name, "version": ver})
-    for p in sorted(reads):
-        common.append({"kind": "read", "path": p})
-    for p in sorted(probes):
-        common.append({"kind": "probe", "path": p})
-    for p in sorted(readdirs):
-        common.append({"kind": "readdir", "path": p})
-    for p in sorted(stats):
-        common.append({"kind": "stat", "path": p})
-    for p in sorted(writes):
-        common.append({"kind": "write", "path": p})
-    for k in sorted(env):
-        common.append({"kind": "env", "key": k})
+    common_lines = [
+        f'{{"kind":"module","path":{_enc_str(p)},"via":{_enc_str(modules[p])}}}' for p in sorted(modules)
+    ]
+    common_lines.extend(
+        f'{{"kind":"external","name":{_enc_str(name)},"version":{_enc_str(ver)}}}'
+        for name, ver in sorted(externals)
+    )
+    common_lines.extend(f'{{"kind":"read","path":{_enc_str(p)}}}' for p in sorted(reads))
+    common_lines.extend(f'{{"kind":"probe","path":{_enc_str(p)}}}' for p in sorted(probes))
+    common_lines.extend(f'{{"kind":"readdir","path":{_enc_str(p)}}}' for p in sorted(readdirs))
+    common_lines.extend(f'{{"kind":"stat","path":{_enc_str(p)}}}' for p in sorted(stats))
+    common_lines.extend(f'{{"kind":"write","path":{_enc_str(p)}}}' for p in sorted(writes))
+    common_lines.extend(f'{{"kind":"env","key":{_enc_str(k)}}}' for k in sorted(env))
 
     written = []
     os.makedirs(c.out_dir, exist_ok=True)
@@ -1654,29 +2269,34 @@ def _finalize(c: Collector, session, exitstatus) -> list:
             if k != cl.ROOT:
                 c.taint(f"pytest:test-file-outside-rootdir:{tf}")
         ids.append(test_id)
+    encode = json.JSONEncoder(sort_keys=False, separators=(",", ":")).encode
+    py_ver = platform.python_version()
+    py_impl = sys.implementation.name
+    pytest_ver = pytest.__version__
+    py_arch = platform.machine()
+    taint_lines = [f'{{"kind":"taint","reason":{_enc_str(r)}}}' for r in c.taints]
+    result_line = encode(result)
+    tail_lines = common_lines + taint_lines + [result_line]
+    tail_body = "\n".join(tail_lines) + "\n"
     for test_id in ids:
         meta = {
             "v": 1,
             "kind": "meta",
             "testId": test_id,
             "adapter": "pytest",
-            "python": platform.python_version(),
-            "implementation": sys.implementation.name,
-            "pytest": pytest.__version__,
+            "python": py_ver,
+            "implementation": py_impl,
+            "pytest": pytest_ver,
             "root": root,
             "platform": sys.platform,
-            "arch": platform.machine(),
+            "arch": py_arch,
             "collector": COLLECTOR,
         }
-        lines = [meta] + common + [{"kind": "taint", "reason": r} for r in c.taints] + [result]
-        import hashlib  # only now, after the tests ran (see the module docstring)
-
-        name = hashlib.sha256(test_id.encode("utf-8")).hexdigest() + ".jsonl"
+        name = _sha256(test_id.encode("utf-8")).hexdigest() + ".jsonl"
         dest = os.path.join(c.out_dir, name)
         tmp = dest + f".tmp{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as f:
-            for rec in lines:
-                f.write(json.dumps(rec, sort_keys=False, separators=(",", ":")) + "\n")
+            f.write(encode(meta) + "\n" + tail_body)
         os.replace(tmp, dest)
         written.append(dest)
     return written
