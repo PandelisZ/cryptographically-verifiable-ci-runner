@@ -73,7 +73,7 @@ src_inputs = git_files([
 src_hash = hash_files(src_inputs)
 
 runner_os = os.environ.get("RUNNER_OS", "Linux")
-restore_key = f"otel-ws-v4-{runner_os}-{rustc_hash}-{lock_hash}-"
+restore_key = f"otel-ws-v5-{runner_os}-{rustc_hash}-{lock_hash}-"
 key = f"{restore_key}{src_hash}"
 print(f"key={key}")
 print(f"restore_key={restore_key}")
@@ -309,7 +309,7 @@ start() {
       --config profile.release.package.vci-adapter.opt-level=0
       --config profile.release.package.vci-git.opt-level=0
     )
-    if [ "$offline" = "1" ]; then
+    if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
       cargo "${args[@]}" --offline
       rc=$?
       if [ "$rc" -ne 0 ] && grep -qiE "offline|no matching package named|not cached locally" "$log_file"; then
