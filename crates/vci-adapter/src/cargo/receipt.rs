@@ -444,6 +444,25 @@ fn parse_unix_shell_words(s: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
+#[cfg(unix)]
+fn strip_ansi_csi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if ('@'..='~').contains(&nc) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Extract the exact `rustdoc --test` invocation printed by `cargo test --doc -v`.
 /// Returns `None` on non-Unix platforms, ambiguous stderr, wrapper scripts, or
 /// any non-standard command line (caller then falls back to `cargo test --doc`).
@@ -458,15 +477,15 @@ pub(crate) fn parse_rustdoc_invocation(stderr: &str, env: &ChildEnv) -> Option<D
         let mut saw_doc_tests = false;
         let mut running_lines: Vec<&str> = Vec::new();
         for line in stderr.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("Doc-tests ") {
-                saw_doc_tests = true;
+            if !saw_doc_tests {
+                if strip_ansi_csi(line).trim_start().starts_with("Doc-tests ") {
+                    saw_doc_tests = true;
+                }
                 continue;
             }
-            if saw_doc_tests
-                && let Some(inner) = trimmed
-                    .strip_prefix("Running `")
-                    .and_then(|s| s.strip_suffix('`'))
+            if let Some((prefix, rest)) = line.split_once('`')
+                && strip_ansi_csi(prefix).trim() == "Running"
+                && let Some(inner) = rest.trim_end().strip_suffix('`')
             {
                 running_lines.push(inner);
             }
@@ -2131,6 +2150,30 @@ fn checks_c() {
         assert!(parse_unix_shell_words("/usr/bin/rustdoc 'unclosed").is_none());
         assert!(parse_unix_shell_words("/usr/bin/rustdoc \"double\"").is_none());
         assert!(parse_unix_shell_words("/usr/bin/rustdoc `backtick`").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_rustdoc_invocation_handles_ansi_colored_cargo_output() {
+        let env = test_env(&[]);
+        let rustdoc_out = std::process::Command::new("rustup")
+            .args(["which", "rustdoc"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+        let Some(rustdoc_path) = rustdoc_out.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let colored = format!(
+            "\x1b[1m\x1b[92m   Doc-tests\x1b[0m a\n\
+             \x1b[1m\x1b[92m     Running\x1b[0m `{rustdoc_path} --edition=2021 --crate-type lib --color always --crate-name a --test a/src/lib.rs --check-cfg 'cfg(docsrs,test)' --error-format json`\n"
+        );
+        let spec = parse_rustdoc_invocation(&colored, &env).expect("parsed ANSI-colored output");
+        assert_eq!(spec.rustdoc.as_str(), rustdoc_path);
+        assert_eq!(spec.crate_name, "a");
+        assert!(spec.args.iter().any(|a| a == "--test"));
+        assert!(spec.args.iter().any(|a| a == "cfg(docsrs,test)"));
     }
 
     #[cfg(unix)]
