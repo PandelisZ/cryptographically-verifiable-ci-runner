@@ -1086,3 +1086,101 @@ fn the_factory_opens_this_repository() {
         Some("k")
     );
 }
+
+/// Parallel `read_all` and `scan_all_with` match `AttestStore::list(None)`
+/// across inline rows, git-ref blob rows, promised rows, and missing-blob
+/// rows, in exact `(target, key)` order, with `scan_all_with` leaving
+/// `env.bytes` empty.
+#[test]
+fn parallel_read_all_and_scan_all_with_match_list() {
+    let r = rich();
+    let gs = GitMetaStore::new(r.repo.clone());
+    // Add enough extra large (>4 KB) blob-backed and inline records so the
+    // multi-worker parallel path is always exercised across both storage kinds.
+    let big = "x".repeat(8 * 1024);
+    for i in 10..22u8 {
+        let payload = if i % 2 == 0 {
+            format!("{{\"big\":\"{big}-{i}\"}}")
+        } else {
+            format!("small-{i}")
+        };
+        gs.put_for_test(
+            &format!("src/unit_{i}.test.ts"),
+            S1,
+            &hex64(i),
+            Some(&hint(100 + i64::from(i), None)),
+            payload.as_bytes(),
+        )
+        .unwrap();
+    }
+    let expected = AttestStore::new(&r.repo).list(None).unwrap();
+    let got_all = gs.read_all().unwrap();
+    assert_eq!(got_all, expected);
+
+    let scanned = gs
+        .scan_all_with(Vec::<u8>::new, |scratch, env, bytes| {
+            scratch.clear();
+            scratch.extend_from_slice(bytes);
+            (env.error.clone(), scratch.clone())
+        })
+        .unwrap();
+    assert_eq!(scanned.len(), expected.len());
+    for ((env, (err, bytes)), exp) in scanned.into_iter().zip(expected) {
+        assert!(env.bytes.is_empty(), "scan_all_with must not retain bytes");
+        assert_eq!(env.target, exp.target);
+        assert_eq!(env.key, exp.key);
+        assert_eq!(env.test_key, exp.test_key);
+        assert_eq!(env.signer, exp.signer);
+        assert_eq!(env.storage_key, exp.storage_key);
+        assert_eq!(env.issued, exp.issued);
+        assert_eq!(env.tree, exp.tree);
+        assert_eq!(env.error, exp.error);
+        assert_eq!(err, exp.error);
+        if exp.error.is_none() {
+            assert_eq!(bytes, exp.bytes);
+        } else {
+            assert!(bytes.is_empty());
+        }
+    }
+}
+
+/// `GitMetaStore::remove` wraps multi-envelope deletes in a single write
+/// batch: an error on a later item rolls back earlier deletes in the call
+/// instead of leaving a partial removal on disk, and a valid batch commits
+/// all deletes cleanly.
+#[test]
+fn remove_is_transactional_and_rolls_back_on_error() {
+    let (_t, root) = init_repo();
+    let gs = GitMetaStore::new(repo(&root));
+    let mut envs = Vec::new();
+    for i in 1..=6u8 {
+        let e = gs
+            .put_for_test(
+                &format!("src/u{i}.test.ts"),
+                S1,
+                &hex64(i),
+                Some(&hint(100 + i64::from(i), None)),
+                format!("payload-{i}").as_bytes(),
+            )
+            .unwrap();
+        envs.push(e);
+    }
+    assert_eq!(gs.count().unwrap(), 6);
+
+    // Put an invalid target after valid envelopes: the whole batch must roll
+    // back and leave all 6 records intact.
+    let mut bad = envs[..3].to_vec();
+    let mut poisoned = envs[3].clone();
+    poisoned.target = "not-a-valid-target:bad".to_owned();
+    bad.push(poisoned);
+    assert!(gs.remove(bad).is_err());
+    assert_eq!(gs.count().unwrap(), 6);
+
+    // Removing 5 valid envelopes in one call removes all 5 cleanly.
+    let removed = gs.remove(envs[..5].to_vec()).unwrap();
+    assert_eq!(removed.len(), 5);
+    assert_eq!(gs.count().unwrap(), 1);
+    let left = gs.read_all().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].key, envs[5].key);
+}
