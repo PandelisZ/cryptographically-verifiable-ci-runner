@@ -358,3 +358,149 @@ fn run_collect_multi_package_edge_cases_and_tmpdir_isolation() {
         );
     }
 }
+
+#[test]
+fn run_collect_warm_hits_go_deps_cache_and_invalidates_on_edit() {
+    let Some((t, dir)) = copy_fixture() else {
+        return;
+    };
+    let Some(real_go) = Command::new("which")
+        .arg("go")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    else {
+        return;
+    };
+    let inv_log = t.path().join("go-all-invocations.log");
+    let wrap_src_dir = t.path().join("go-wrapper-src");
+    std::fs::create_dir_all(&wrap_src_dir).unwrap();
+    std::fs::write(wrap_src_dir.join("go.mod"), "module wrapper\ngo 1.22\n").unwrap();
+    std::fs::write(
+        wrap_src_dir.join("main.go"),
+        format!(
+            r#"package main
+
+import (
+	"os"
+	"os/exec"
+)
+
+func main() {{
+	if len(os.Args) > 1 {{
+		f, err := os.OpenFile({log:?}, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err == nil {{
+			_, _ = f.WriteString(os.Args[1] + "\n")
+			_ = f.Close()
+		}}
+	}}
+	cmd := exec.Command({real_go:?}, os.Args[1:]...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {{
+		if ee, ok := err.(*exec.ExitError); ok {{
+			os.Exit(ee.ExitCode())
+		}}
+		os.Exit(1)
+	}}
+}}
+"#,
+            log = inv_log.to_string_lossy(),
+            real_go = real_go,
+        ),
+    )
+    .unwrap();
+    let wrapper = t.path().join(if cfg!(windows) {
+        "go-all-wrapper.exe"
+    } else {
+        "go-all-wrapper"
+    });
+    let build = Command::new(&real_go)
+        .args(["build", "-o"])
+        .arg(&wrapper)
+        .arg(".")
+        .current_dir(&wrap_src_dir)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build native go wrapper failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let make_adapter = || {
+        let _g = GO_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(vci_adapter::GO_BIN_ENV);
+        unsafe {
+            std::env::set_var(vci_adapter::GO_BIN_ENV, &wrapper);
+        }
+        let adapter = GoAdapter::new(&dir);
+        match prev {
+            Some(v) => unsafe { std::env::set_var(vci_adapter::GO_BIN_ENV, v) },
+            None => unsafe { std::env::remove_var(vci_adapter::GO_BIN_ENV) },
+        }
+        adapter
+    };
+
+    let xdg = t.path().join("xdg-cache");
+    std::fs::create_dir_all(&xdg).unwrap();
+    let mut vars = env().unwrap();
+    vars.push(("XDG_CACHE_HOME".into(), xdg.into_os_string()));
+    let run_env: vci_adapter::ChildEnv = Some(vars);
+    let files: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+
+    // Run 1 (cold XDG): runs go env, go list -e -deps, and go test.
+    let out1 = make_adapter().run_collect(&files, &run_env).unwrap();
+    assert_eq!(out1.exit_code, Some(0));
+    let log1 = std::fs::read_to_string(&inv_log).unwrap();
+    assert!(
+        log1.lines().any(|l| l == "list"),
+        "cold run must invoke go list: {log1}"
+    );
+    assert!(
+        log1.lines().any(|l| l == "test"),
+        "cold run must invoke go test: {log1}"
+    );
+
+    // Run 2 (warm XDG, fresh GoAdapter): ONLY invokes `go test` (0 `go list`, 0 `go env`)!
+    std::fs::write(&inv_log, "").unwrap();
+    let out2 = make_adapter().run_collect(&files, &run_env).unwrap();
+    assert_eq!(out2.exit_code, Some(0));
+    let log2: Vec<String> = std::fs::read_to_string(&inv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        log2,
+        vec!["test".to_owned()],
+        "warm run_collect must hit go-probe-v2 and go-deps-v1 and only spawn `go test`, got: {log2:?}"
+    );
+    for (o1, o2) in out1.files.iter().zip(&out2.files) {
+        assert_eq!(o1.test_id, o2.test_id);
+        assert_eq!(o1.modules, o2.modules, "{}", o1.test_id);
+        assert_eq!(o1.readdirs, o2.readdirs, "{}", o1.test_id);
+        assert_eq!(o1.externals, o2.externals, "{}", o1.test_id);
+        assert_eq!(o1.taints, o2.taints, "{}", o1.test_id);
+    }
+
+    // Run 3 (after editing b/b.go): invalidates go-deps-v1 fail-closed and runs `go list` again.
+    let b_go = dir.join("b/b.go");
+    let orig_b = std::fs::read_to_string(&b_go).unwrap();
+    std::fs::write(&b_go, format!("{orig_b}\n// edit invalidates go-deps-v1\n")).unwrap();
+    std::fs::write(&inv_log, "").unwrap();
+    let out3 = make_adapter().run_collect(&files, &run_env).unwrap();
+    assert_eq!(out3.exit_code, Some(0));
+    let log3: Vec<String> = std::fs::read_to_string(&inv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        log3.iter().any(|l| l == "list"),
+        "editing b/b.go must invalidate go-deps-v1 and re-run `go list`, got: {log3:?}"
+    );
+    assert!(log3.iter().any(|l| l == "test"), "{log3:?}");
+}
