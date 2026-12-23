@@ -475,27 +475,8 @@ module VciCollector
       l.join(";")
     end
 
-    # A later plan of the same bundle can print the previous light-probe
-    # line without `bundler/setup`. The cache key is the lockfile, the
-    # Gemfile, the database config, this helper, and the interpreter.
-    # Every recorded gem path must still exist. A miss runs the same
-    # setup and `light!` as before, and stores that line.
-    def cached_light!(rails_app)
-      if (line = read_light_cache(rails_app))
-        $stdout.puts line
-        @light_cache_hit = true
-        return
-      end
-      require "bundler/setup"
-      @light_cache_rails = rails_app
-      light!(rails_app)
-    end
-
-    def light_cache_hit?
-      @light_cache_hit
-    end
-
     def light!(rails_app)
+      @light_mode = true
       return unless rails_app
       @light = true
       verbose = $VERBOSE
@@ -812,6 +793,55 @@ module VciCollector
       list.map { |c| c[:adapter] }.reject(&:empty?).uniq.sort.join(";")
     end
 
+    def cache_deps
+      bundle_specs = Gems.bundle
+      has_path_gem = bundle_specs.any? { |s| Gems.source_of(s).start_with?("path ") }
+      gem_paths = bundle_specs.filter_map do |s|
+        p = s.full_gem_path
+        File.expand_path(p) if p && !p.to_s.empty?
+      end.uniq.sort
+      spec_files = bundle_specs.filter_map do |s|
+        f = s.respond_to?(:loaded_from) ? s.loaded_from : nil
+        File.expand_path(f) if f && !f.to_s.empty? && File.file?(f)
+      end.uniq.sort
+      ext_files = $LOADED_FEATURES.select do |f|
+        f.end_with?(".so", ".bundle", ".dylib", ".dll") && File.file?(f)
+      end
+      if RbConfig::CONFIG["ENABLE_SHARED"] == "yes"
+        libdir = RbConfig::CONFIG["libdir"].to_s
+        libruby = RbConfig::CONFIG["LIBRUBY"].to_s
+        if !libdir.empty? && !libruby.empty?
+          cand = File.join(libdir, libruby)
+          ext_files << cand if File.file?(cand)
+        end
+      end
+      if File.readable?("/proc/self/maps")
+        File.readlines("/proc/self/maps").each do |line|
+          p = line.split[5]
+          next unless p && p.start_with?("/")
+          next unless p.include?(".so") || p.end_with?(".bundle", ".dylib")
+          ext_files << p if File.file?(p)
+        end
+      end
+      ext_files = ext_files.map { |f| File.expand_path(f) }.uniq.sort
+      zoneinfo_files = []
+      tz = Tz.source
+      if tz.start_with?("zoneinfo ") && (dir = Tz.zoneinfo_dir)
+        %w[+VERSION tzdata.zi zone1970.tab zone.tab].each do |leaf|
+          zoneinfo_files << File.join(dir, leaf)
+        end
+      end
+      {
+        hasPathGem: has_path_gem,
+        gemPaths: gem_paths,
+        specFiles: spec_files,
+        extFiles: ext_files,
+        zoneinfoFiles: zoneinfo_files.uniq.sort
+      }
+    rescue StandardError
+      nil
+    end
+
     def print!
       gems = Gems.bundle.map do |s|
         { name: s.name, version: Gems.version_of(s), platform: s.platform.to_s, source: Gems.source_of(s) }
@@ -824,79 +854,10 @@ module VciCollector
         natives: Native.versions.map { |name, version| { name: name, version: version } }
       }
       out[:dbError] = @light_db_error if @light && @light_db.nil?
-      line = "VCI-PROBE #{Json.dump(out)}"
-      $stdout.puts line
-      write_light_cache(line) if @light_cache_rails == true || @light_cache_rails == false
-    end
-
-    def light_cache_dir
-      base = ENV["XDG_CACHE_HOME"].to_s
-      base = File.join(ENV["HOME"].to_s, ".cache") if base.empty?
-      File.join(base, "vci", "rails-light")
-    end
-
-    def light_cache_key(rails_app)
-      require "digest/sha2"
-      h = Digest::SHA256.new
-      h.update(rails_app ? "rails" : "plain")
-      h.update("\0")
-      h.update(RUBY_DESCRIPTION)
-      h.update("\0")
-      h.update(VERSION)
-      h.update("\0")
-      h.update(File.read(__FILE__))
-      %w[BUNDLE_GEMFILE BUNDLE_WITHOUT BUNDLE_WITH RAILS_ENV RACK_ENV RAILS_GROUPS].each do |k|
-        h.update(k)
-        h.update("=")
-        h.update(ENV[k].to_s)
-        h.update("\0")
+      if @light_mode && (deps = cache_deps)
+        $stdout.puts "VCI-PROBE-DEPS #{Json.dump(deps)}"
       end
-      root = VciCollector.root
-      %w[Gemfile gems.rb Gemfile.lock config/database.yml].each do |rel|
-        path = File.join(root, rel)
-        h.update(rel)
-        h.update("\0")
-        h.update(File.file?(path) ? File.read(path) : "")
-        h.update("\0")
-      end
-      h.hexdigest
-    rescue StandardError
-      nil
-    end
-
-    def read_light_cache(rails_app)
-      return nil if ENV["VCI_RAILS_PROBE_CACHE"] == "0"
-      key = light_cache_key(rails_app)
-      return nil unless key
-      path = File.join(light_cache_dir, key)
-      return nil unless File.file?(path)
-      lines = File.readlines(path, chomp: true)
-      return nil if lines.length < 2
-      paths = lines[0].split("\0")
-      return nil unless paths.all? { |p| p.empty? || File.exist?(p) }
-      line = lines[1]
-      return nil unless line.start_with?("VCI-PROBE ")
-      line
-    rescue StandardError
-      nil
-    end
-
-    def write_light_cache(line)
-      return if ENV["VCI_RAILS_PROBE_CACHE"] == "0"
-      key = light_cache_key(@light_cache_rails)
-      return unless key
-      dir = light_cache_dir
-      require "fileutils"
-      FileUtils.mkdir_p(dir)
-      paths = Gems.bundle.filter_map do |s|
-        p = s.full_gem_path
-        File.expand_path(p) if p && !p.to_s.empty?
-      end
-      tmp = File.join(dir, "#{key}.#{Process.pid}")
-      File.write(tmp, paths.join("\0") + "\n" + line + "\n")
-      File.rename(tmp, File.join(dir, key))
-    rescue StandardError
-      nil
+      $stdout.puts "VCI-PROBE #{Json.dump(out)}"
     end
   end
 end
@@ -919,4 +880,4 @@ if defined?(::FFI::DynamicLibrary)
   ::FFI::DynamicLibrary.singleton_class.prepend(VciCollector::Native::OpenHook)
 end
 
-at_exit { VciCollector::Probe.print! unless VciCollector::Probe.light_cache_hit? }
+at_exit { VciCollector::Probe.print! }

@@ -5230,3 +5230,103 @@ fn rails_early_plan_database_adapter_from_erb() {
     let full = w.plan(&work, "hashed");
     assert_within(&early, &full, "adapter from a hashed variable");
 }
+
+#[test]
+fn rails_light_probe_cache_matches_live_and_invalidates_on_config_env_erb_and_corrupt_cache() {
+    let Some(w) = World::new() else { return };
+    let work = w.work.clone();
+    let xdg = w.base.join("xdg-cache");
+    std::fs::create_dir_all(&xdg).unwrap();
+    let xdg_s = xdg.to_str().unwrap();
+
+    // Attest all units with cache enabled under external XDG_CACHE_HOME.
+    let mut run_args = vec!["run"];
+    run_args.extend(ALL);
+    run_args.extend(["--key", w.trusted.to_str().unwrap()]);
+    let run_out = w.vci_env(&work, &run_args, &[("XDG_CACHE_HOME", xdg_s)]);
+    assert!(
+        run_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let cache_dir = xdg.join("vci/rails-light-v2");
+    let entries: Vec<_> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected exactly 1 rails light-probe cache entry: {entries:?}"
+    );
+    let cache_file = entries[0].path();
+
+    // 1. Warm cached plan matches live plan (VCI_RAILS_PROBE_CACHE=0).
+    let warm = w.plan_env(&work, "main", &[("XDG_CACHE_HOME", xdg_s)]);
+    let live = w.plan_env(
+        &work,
+        "main",
+        &[("XDG_CACHE_HOME", xdg_s), ("VCI_RAILS_PROBE_CACHE", "0")],
+    );
+    assert_eq!(warm.skip, set(ALL));
+    assert_eq!(live.skip, set(ALL));
+
+    // 2. Corrupting the cache file falls back cleanly to live probe and repairs it.
+    std::fs::write(&cache_file, b"{corrupt").unwrap();
+    let repaired_plan = w.plan_env(&work, "main", &[("XDG_CACHE_HOME", xdg_s)]);
+    assert_eq!(repaired_plan.skip, set(ALL));
+    assert!(
+        std::fs::read_to_string(&cache_file)
+            .unwrap()
+            .contains("sha256")
+    );
+
+    // 3. Env var affecting database adapter (DATABASE_URL) invalidates cache.
+    let pg_plan = w.plan_env(
+        &work,
+        "main",
+        &[
+            ("XDG_CACHE_HOME", xdg_s),
+            ("DATABASE_URL", "postgres://localhost/test"),
+        ],
+    );
+    assert!(
+        pg_plan.skip.is_empty(),
+        "DATABASE_URL change must invalidate light-probe cache: {pg_plan:?}"
+    );
+
+    // 4. ERB in config/database.yml bypasses the cache without writing a new entry.
+    let count_before_erb = std::fs::read_dir(&cache_dir).unwrap().count();
+    let orig_db = w.read("config/database.yml");
+    w.put(
+        "config/database.yml",
+        &orig_db.replace("adapter: sqlite3", "adapter: <%= \"sqlite3\" %>"),
+    );
+    let erb_plan = w.plan_env(&work, "main", &[("XDG_CACHE_HOME", xdg_s)]);
+    assert!(
+        erb_plan.skip.is_empty(),
+        "database.yml changed: {erb_plan:?}"
+    );
+    let count_after_erb = std::fs::read_dir(&cache_dir).unwrap().count();
+    assert_eq!(
+        count_after_erb, count_before_erb,
+        "ERB database.yml must bypass light-probe cache"
+    );
+    w.put("config/database.yml", &orig_db);
+
+    // 5. Unwritable cache directory falls back cleanly to live probe.
+    let blocked = w.base.join("blocked-xdg");
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::write(blocked.join("vci"), b"not-a-dir").unwrap();
+    std::fs::write(work.join(".git/vci"), b"not-a-dir").unwrap();
+    let unwritable = w.plan_env(
+        &work,
+        "main",
+        &[
+            ("XDG_CACHE_HOME", blocked.to_str().unwrap()),
+            ("HOME", blocked.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(unwritable.skip, set(ALL));
+}

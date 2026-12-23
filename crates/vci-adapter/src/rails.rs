@@ -37,13 +37,20 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
-use crate::pytest::{OneRun, per_file_jobs};
+use crate::pytest::{
+    OneRun, StatFingerprint, env_var_pub, hash_env_matching, hash_optional_file,
+    hash_required_file, per_file_jobs, probe_cache_dirs, probe_cache_disabled, read_checked_cache,
+    resolve_native_executable, stat_fingerprint, write_checked_cache,
+};
 use crate::vitest::{apply_env, describe};
 use crate::{
     Adapter, AdapterError, ChildEnv, InstalledExternals, ListedFile, Observed, RunOutput,
@@ -607,13 +614,14 @@ const RAILS_LIGHT_PROBE_FILE_ENV: &str = "VCI_LIGHT_PROBE_FILE";
 
 /// The `-e` script of the probe that does not boot the application.
 fn light_script(rails_app: bool) -> String {
-    format!("VciCollector::Probe.cached_light!({rails_app})")
+    format!("require \"bundler/setup\"; VciCollector::Probe.light!({rails_app})")
 }
 
 /// The Rails adapter.
 #[derive(Debug)]
 pub struct RailsAdapter {
     project_dir: Utf8PathBuf,
+    raw_project_dir: Utf8PathBuf,
     ruby: OsString,
     collector: Option<Utf8PathBuf>,
     /// The `runner` setting; `None`: detected (see [`RailsAdapter::mode`]).
@@ -775,14 +783,23 @@ impl RunDirs {
 impl RailsAdapter {
     /// `project_dir` must be absolute (it is canonicalised if possible).
     pub fn new(project_dir: &Utf8Path) -> Self {
-        let project_dir = project_dir
+        let raw_project_dir = if project_dir.is_absolute() {
+            project_dir.to_owned()
+        } else {
+            std::env::current_dir()
+                .ok()
+                .and_then(|d| Utf8PathBuf::from_path_buf(d).ok())
+                .map_or_else(|| project_dir.to_owned(), |d| d.join(project_dir))
+        };
+        let project_dir = raw_project_dir
             .canonicalize_utf8()
-            .unwrap_or_else(|_| project_dir.to_owned());
+            .unwrap_or_else(|_| raw_project_dir.clone());
         let ruby = std::env::var_os(RUBY_BIN_ENV)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "ruby".into());
         Self {
             project_dir,
+            raw_project_dir,
             ruby,
             collector: None,
             runner: None,
@@ -996,12 +1013,35 @@ impl RailsAdapter {
 
     fn run_light(&self, env: &ChildEnv) -> Result<Probe, AdapterError> {
         let rails_app = !self.plain_ruby();
-        let mut p = self.run_probe_script_with(
-            env,
-            &light_script(rails_app),
-            rails_app,
-            &self.light_probe_file()?,
-        )?;
+        let loaded = self.light_probe_file()?;
+        let cache_key = self.light_probe_cache_key(env, rails_app, &loaded);
+        let cache_dirs = if cache_key.is_some() {
+            probe_cache_dirs(
+                &self.project_dir,
+                &self.raw_project_dir,
+                env,
+                RAILS_LIGHT_CACHE_BUCKET,
+            )
+        } else {
+            Vec::new()
+        };
+        if let Some(key) = cache_key.as_deref()
+            && let Some(p) = read_rails_light_cache(&cache_dirs, key, &self.gemfile(), rails_app)
+        {
+            return Ok(p);
+        }
+
+        let (mut p, raw_line, raw_deps) =
+            self.run_probe_script_with_raw(env, &light_script(rails_app), rails_app, &loaded)?;
+        if p.db_error.is_none()
+            && p.natives.is_empty()
+            && let Some(key) = cache_key.as_deref()
+            && !cache_dirs.is_empty()
+            && let Some(deps_line) = raw_deps.as_deref()
+            && let Ok(deps) = serde_json::from_str::<RailsLightDeps>(deps_line)
+        {
+            write_rails_light_cache(&cache_dirs, key, &raw_line, &deps);
+        }
         if let Some(why) = p.db_error.take() {
             let booted = self.probe(env).map_err(|e| AdapterError::NotFound(format!(
                 "config/database.yml could not be read without booting the application ({why}), and booting it failed: {e}"
@@ -1009,6 +1049,169 @@ impl RailsAdapter {
             p.versions.ruby_db = booted.versions.ruby_db;
         }
         Ok(p)
+    }
+
+    fn light_probe_cache_key(
+        &self,
+        env: &ChildEnv,
+        rails_app: bool,
+        loaded: &Utf8Path,
+    ) -> Option<String> {
+        if probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE") {
+            return None;
+        }
+        if loaded.file_name() != Some(RUBY_PROBE_FILE) {
+            return None;
+        }
+        let ruby_bin = resolve_native_executable(&self.ruby, env)?;
+
+        let gemfile = self.gemfile();
+        if !gemfile.is_file() {
+            return None;
+        }
+        let lockfile = if gemfile.file_name() == Some("gems.rb") {
+            self.project_dir.join("gems.locked")
+        } else {
+            self.project_dir.join("Gemfile.lock")
+        };
+        if !lockfile.is_file() {
+            return None;
+        }
+        let gemfile_bytes = std::fs::read(&gemfile).ok()?;
+        let gemfile_str = std::str::from_utf8(&gemfile_bytes).ok()?;
+        if gemfile_is_dynamic(gemfile_str) {
+            return None;
+        }
+
+        let db_yml = self.project_dir.join("config").join("database.yml");
+        let db_yml_bytes = match std::fs::read(&db_yml) {
+            Ok(bytes) => {
+                if bytes.windows(2).any(|w| w == b"<%") {
+                    return None;
+                }
+                Some(bytes)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+
+        let mut h = Sha256::new();
+        h.update(b"vci-rails-light-v2\0");
+        h.update(std::env::consts::OS.as_bytes());
+        h.update(b"\0");
+        h.update(std::env::consts::ARCH.as_bytes());
+        h.update(b"\0");
+        h.update(if rails_app { b"rails\0" } else { b"plain\0" });
+        h.update(self.project_dir.as_str().as_bytes());
+        h.update(b"\0");
+        let repo_root = self.repo_root();
+        h.update(repo_root.as_str().as_bytes());
+        h.update(b"\0");
+        h.update(gemfile.as_str().as_bytes());
+        h.update(b"\0");
+        ruby_bin.hash_into(&mut h);
+
+        hash_required_file(&mut h, "vci_probe.rb", loaded.as_std_path()).ok()?;
+        h.update(b"gemfile\0F");
+        h.update((gemfile_bytes.len() as u64).to_le_bytes());
+        h.update(&gemfile_bytes);
+        h.update(b"\0");
+        hash_required_file(&mut h, "lockfile", lockfile.as_std_path()).ok()?;
+
+        h.update(b"config/database.yml\0");
+        match db_yml_bytes {
+            Some(bytes) => {
+                h.update(b"F");
+                h.update((bytes.len() as u64).to_le_bytes());
+                h.update(&bytes);
+                h.update(b"\0");
+            }
+            None => h.update(b"A\0"),
+        }
+
+        for rel in [
+            "Gemfile",
+            "Gemfile.lock",
+            "gems.rb",
+            "gems.locked",
+            ".ruby-version",
+            ".tool-versions",
+            "mise.toml",
+            ".mise.toml",
+            ".bundle/config",
+        ] {
+            let p = self.project_dir.join(rel);
+            hash_optional_file(&mut h, rel, p.as_std_path()).ok()?;
+        }
+        if repo_root != self.project_dir {
+            hash_optional_file(
+                &mut h,
+                "repo/.bundle/config",
+                repo_root.join(".bundle/config").as_std_path(),
+            )
+            .ok()?;
+        }
+        if let Some(app_cfg) = env_var_pub(env, "BUNDLE_APP_CONFIG")
+            && !app_cfg.is_empty()
+        {
+            let p = PathBuf::from(app_cfg).join("config");
+            hash_optional_file(&mut h, "BUNDLE_APP_CONFIG/config", &p).ok()?;
+        }
+        if let Some(user_cfg) = env_var_pub(env, "BUNDLE_USER_CONFIG")
+            && !user_cfg.is_empty()
+        {
+            hash_optional_file(&mut h, "BUNDLE_USER_CONFIG", Path::new(&user_cfg)).ok()?;
+        } else if let Some(user_home) = env_var_pub(env, "BUNDLE_USER_HOME")
+            && !user_home.is_empty()
+        {
+            let p = PathBuf::from(user_home).join("config");
+            hash_optional_file(&mut h, "BUNDLE_USER_HOME/config", &p).ok()?;
+        } else if let Some(home) = env_var_pub(env, "HOME")
+            && !home.is_empty()
+        {
+            let p = PathBuf::from(&home).join(".bundle").join("config");
+            hash_optional_file(&mut h, "HOME/.bundle/config", &p).ok()?;
+        }
+        if let Some(home) = env_var_pub(env, "HOME")
+            && !home.is_empty()
+        {
+            let p = PathBuf::from(home).join(".gemrc");
+            hash_optional_file(&mut h, "HOME/.gemrc", &p).ok()?;
+        }
+
+        hash_env_matching(&mut h, env, |k| {
+            matches!(
+                k,
+                "DATABASE_URL"
+                    | "LANG"
+                    | "LC_ALL"
+                    | "LC_CTYPE"
+                    | "TZ"
+                    | "TZDIR"
+                    | "HOME"
+                    | "XDG_CONFIG_HOME"
+                    | "XDG_DATA_HOME"
+                    | "XDG_CACHE_HOME"
+                    | "LD_LIBRARY_PATH"
+                    | "LD_PRELOAD"
+                    | "DYLD_LIBRARY_PATH"
+                    | "DYLD_FALLBACK_LIBRARY_PATH"
+                    | "DYLD_INSERT_LIBRARIES"
+            ) || k.ends_with("_DATABASE_URL")
+                || (k.starts_with("BUNDLE_") && k != "BUNDLE_GEMFILE")
+                || k.starts_with("BUNDLER_")
+                || k.starts_with("GEM_")
+                || k.starts_with("RUBYGEMS_")
+                || (k.starts_with("RUBY") && !matches!(k, "RUBYOPT" | "RUBYLIB"))
+                || (k.starts_with("RAILS_") && k != "RAILS_ENV")
+                || (k.starts_with("RACK_") && k != "RACK_ENV")
+                || k.starts_with("MISE_")
+                || k.starts_with("RBENV_")
+                || k.starts_with("ASDF_")
+                || k.starts_with("CHRUBY_")
+        });
+
+        Some(hex::encode(h.finalize()))
     }
 
     /// Boot the application (test environment) once with the collector in
@@ -1087,6 +1290,17 @@ impl RailsAdapter {
         rails_app: bool,
         loaded: &Utf8Path,
     ) -> Result<Probe, AdapterError> {
+        let (probe, _, _) = self.run_probe_script_with_raw(env, script, rails_app, loaded)?;
+        Ok(probe)
+    }
+
+    fn run_probe_script_with_raw(
+        &self,
+        env: &ChildEnv,
+        script: &str,
+        rails_app: bool,
+        loaded: &Utf8Path,
+    ) -> Result<(Probe, String, Option<String>), AdapterError> {
         let _s = vci_core::span!(
             info,
             "vci.adapter.tool",
@@ -1146,7 +1360,13 @@ impl RailsAdapter {
                     String::from_utf8_lossy(&out.stderr)
                 ),
             })?;
-        parse_probe(line, &self.gemfile(), rails_app)
+        let deps = stdout
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("VCI-PROBE-DEPS "))
+            .map(str::to_owned);
+        let probe = parse_probe(line, &self.gemfile(), rails_app)?;
+        Ok((probe, line.to_owned(), deps))
     }
 
     /// The toolchain of the booted application, as [`Adapter::tool_versions`]
@@ -2668,6 +2888,206 @@ fn format_light_probe(light: &Probe, gemfile: &Utf8Path) -> String {
     out
 }
 
+const RAILS_LIGHT_CACHE_BUCKET: &str = "rails-light-v2";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RailsLightDeps {
+    has_path_gem: bool,
+    gem_paths: Vec<String>,
+    spec_files: Vec<String>,
+    ext_files: Vec<String>,
+    zoneinfo_files: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RailsLightCacheEntry {
+    probe_line: String,
+    gem_paths: Vec<(String, StatFingerprint)>,
+    spec_files: Vec<(String, StatFingerprint)>,
+    ext_files: Vec<(String, StatFingerprint)>,
+    /// `(path, Option<sha256_hex>)` (`None` = file must be absent).
+    zoneinfo_files: Vec<(String, Option<String>)>,
+}
+
+/// Conservative check for Ruby constructs in a `Gemfile` / `gems.rb` that may
+/// read environment variables, external files, or arbitrary runtime state not
+/// covered by the light-probe cache key. Any dynamic construct causes the
+/// cache to be bypassed and the live probe to run.
+fn gemfile_is_dynamic(content: &str) -> bool {
+    const DYNAMIC_IDENTS: &[&str] = &[
+        "ENV",
+        "eval_gemfile",
+        "gemspec",
+        "require",
+        "require_relative",
+        "load",
+        "system",
+        "exec",
+        "open",
+        "File",
+        "IO",
+        "Dir",
+        "Pathname",
+        "Kernel",
+        "Open3",
+        "Process",
+    ];
+
+    for raw_line in content.lines() {
+        let bytes = raw_line.as_bytes();
+        let mut code = String::with_capacity(raw_line.len());
+        let mut i = 0;
+        let mut quote: Option<u8> = None;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if q == b'"' && b == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    return true;
+                } else if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'#' => break,
+                b'"' | b'\'' => {
+                    quote = Some(b);
+                    code.push(' ');
+                }
+                b'`' => return true,
+                b'%' if i + 1 < bytes.len() && bytes[i + 1] == b'x' => return true,
+                _ => code.push(b as char),
+            }
+            i += 1;
+        }
+        if quote.is_some() {
+            return true;
+        }
+
+        let mut start = None;
+        for (idx, ch) in code.char_indices() {
+            let is_ident = ch.is_ascii_alphanumeric() || ch == '_';
+            match (start, is_ident) {
+                (None, true) => start = Some(idx),
+                (Some(s), false) => {
+                    let tok = &code[s..idx];
+                    if DYNAMIC_IDENTS.contains(&tok) {
+                        return true;
+                    }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = start {
+            let tok = &code[s..];
+            if DYNAMIC_IDENTS.contains(&tok) {
+                return true;
+            }
+        }
+
+        if let Some(pos) = raw_line.find("file:") {
+            let rest = raw_line[pos + 5..].trim_start();
+            let ok = rest.starts_with("\".ruby-version\"") || rest.starts_with("'.ruby-version'");
+            if !ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn read_rails_light_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    gemfile: &Utf8Path,
+    rails_app: bool,
+) -> Option<Probe> {
+    let entry: RailsLightCacheEntry = read_checked_cache(dirs, key)?;
+    for (path, expected) in entry
+        .gem_paths
+        .iter()
+        .chain(entry.spec_files.iter())
+        .chain(entry.ext_files.iter())
+    {
+        if stat_fingerprint(Path::new(path)).as_ref() != Some(expected) {
+            return None;
+        }
+    }
+    for (path, expected_sha) in &entry.zoneinfo_files {
+        match expected_sha.as_deref() {
+            None => {
+                if Path::new(path).exists() {
+                    return None;
+                }
+            }
+            Some(expected) => {
+                let bytes = std::fs::read(path).ok()?;
+                let got = hex::encode(Sha256::digest(&bytes));
+                if got != expected {
+                    return None;
+                }
+            }
+        }
+    }
+    parse_probe(&entry.probe_line, gemfile, rails_app).ok()
+}
+
+fn write_rails_light_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    probe_line: &str,
+    deps: &RailsLightDeps,
+) {
+    if deps.has_path_gem {
+        return;
+    }
+    let collect_stats = |paths: &[String]| -> Option<Vec<(String, StatFingerprint)>> {
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            let st = stat_fingerprint(Path::new(p))?;
+            out.push((p.clone(), st));
+        }
+        Some(out)
+    };
+    let Some(gem_paths) = collect_stats(&deps.gem_paths) else {
+        return;
+    };
+    let Some(spec_files) = collect_stats(&deps.spec_files) else {
+        return;
+    };
+    let Some(ext_files) = collect_stats(&deps.ext_files) else {
+        return;
+    };
+    let mut zoneinfo_files = Vec::with_capacity(deps.zoneinfo_files.len());
+    for p in &deps.zoneinfo_files {
+        match std::fs::read(p) {
+            Ok(bytes) => {
+                zoneinfo_files.push((p.clone(), Some(hex::encode(Sha256::digest(&bytes)))));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                zoneinfo_files.push((p.clone(), None));
+            }
+            Err(_) => return,
+        }
+    }
+    let entry = RailsLightCacheEntry {
+        probe_line: probe_line.to_owned(),
+        gem_paths,
+        spec_files,
+        ext_files,
+        zoneinfo_files,
+    };
+    write_checked_cache(dirs, key, &entry);
+}
+
 /// Test files `bin/rails test` runs by default: `test/**/*_test.rb` without
 /// `test/{system,dummy,fixtures}/**` (Rails' `DEFAULT_TEST` /
 /// `DEFAULT_TEST_EXCLUDE`; system tests drive a browser and are run by
@@ -4095,5 +4515,198 @@ mod tests {
         assert!(lines.contains(&"gemfile\t/repo/Gemfile"), "{text}");
         assert!(lines.contains(&"gem\track==3.2.7"), "{text}");
         assert!(lines.contains(&"gem\trails==8.1.3"), "{text}");
+    }
+
+    #[test]
+    fn gemfile_is_dynamic_detects_dynamic_ruby_and_allows_static_gemfiles() {
+        let static_gf = r#"
+source "https://rubygems.org"
+# ENV comment should be ignored
+ruby file: ".ruby-version"
+gem "railties", "8.1.3.1"
+gem "dotenv", "3.0.0"
+gem "execjs", "2.9.1"
+group :development, :test do
+  gem "rspec-rails", "8.0.4"
+end
+"#;
+        assert!(!gemfile_is_dynamic(static_gf));
+
+        for dynamic in [
+            "gem \"foo\" if ENV[\"EXTRA\"]\n",
+            "eval_gemfile \"Gemfile.local\"\n",
+            "gemspec\n",
+            "ruby File.read(\".ruby-version\").strip\n",
+            "require \"./helper\"\n",
+            "gem \"foo\", path: \"#{bar}\"\n",
+            "ruby file: \".custom-version\"\n",
+            "ver = `ruby -v`\n",
+        ] {
+            assert!(
+                gemfile_is_dynamic(dynamic),
+                "expected dynamic Gemfile to bypass cache: {dynamic:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rails_light_cache_key_invalidates_on_lockfile_config_env_and_bypasses_erb_or_script() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let proj = base.join("app");
+        std::fs::create_dir_all(proj.join("config")).unwrap();
+        std::fs::write(
+            proj.join("Gemfile"),
+            "source \"https://rubygems.org\"\nruby file: \".ruby-version\"\ngem \"railties\"\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("Gemfile.lock"), "GEM\n  specs:\n").unwrap();
+        std::fs::write(proj.join(".ruby-version"), "3.4.9\n").unwrap();
+        std::fs::write(
+            proj.join("config/database.yml"),
+            "test:\n  adapter: sqlite3\n",
+        )
+        .unwrap();
+        let probe_rb = base.join("vci_probe.rb");
+        std::fs::write(&probe_rb, "# v1\n").unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let mut a = RailsAdapter::new(&proj);
+        a.ruby = exe.into_os_string();
+
+        let env0: ChildEnv = Some(vec![]);
+        let k0 = a
+            .light_probe_cache_key(&env0, true, &probe_rb)
+            .expect("cacheable");
+
+        // Opt-out disables cache.
+        let off: ChildEnv = Some(vec![("VCI_RAILS_PROBE_CACHE".into(), "0".into())]);
+        assert!(a.light_probe_cache_key(&off, true, &probe_rb).is_none());
+
+        // Falling back to vci_collector.rb bypasses cache.
+        let collector_rb = base.join("vci_collector.rb");
+        std::fs::write(&collector_rb, "# collector\n").unwrap();
+        assert!(
+            a.light_probe_cache_key(&env0, true, &collector_rb)
+                .is_none()
+        );
+
+        // Env changes invalidate key.
+        for (k, v) in [
+            ("DATABASE_URL", "postgres://localhost/db"),
+            ("PRIMARY_DATABASE_URL", "postgres://localhost/db"),
+            ("BUNDLE_WITHOUT", "production"),
+            ("RAILS_GROUPS", "assets"),
+            ("GEM_HOME", "/tmp/gems"),
+        ] {
+            let e: ChildEnv = Some(vec![(k.into(), v.into())]);
+            assert_ne!(
+                a.light_probe_cache_key(&e, true, &probe_rb).unwrap(),
+                k0,
+                "env var {k} must invalidate rails light cache key"
+            );
+        }
+
+        // Lockfile change invalidates key.
+        std::fs::write(
+            proj.join("Gemfile.lock"),
+            "GEM\n  specs:\n    rake (13.0)\n",
+        )
+        .unwrap();
+        let k_lock = a.light_probe_cache_key(&env0, true, &probe_rb).unwrap();
+        assert_ne!(k_lock, k0);
+
+        // .ruby-version change invalidates key.
+        std::fs::write(proj.join(".ruby-version"), "3.4.8\n").unwrap();
+        let k_rv = a.light_probe_cache_key(&env0, true, &probe_rb).unwrap();
+        assert_ne!(k_rv, k_lock);
+
+        // vci_probe.rb change invalidates key.
+        std::fs::write(&probe_rb, "# v2\n").unwrap();
+        let k_probe = a.light_probe_cache_key(&env0, true, &probe_rb).unwrap();
+        assert_ne!(k_probe, k_rv);
+
+        // ERB in config/database.yml bypasses cache.
+        std::fs::write(
+            proj.join("config/database.yml"),
+            "test:\n  adapter: <%= ENV.fetch('DB_ADAPTER', 'sqlite3') %>\n",
+        )
+        .unwrap();
+        assert!(a.light_probe_cache_key(&env0, true, &probe_rb).is_none());
+
+        // Restore static database.yml, then verify #! script ruby bypasses cache.
+        std::fs::write(
+            proj.join("config/database.yml"),
+            "test:\n  adapter: sqlite3\n",
+        )
+        .unwrap();
+        let shim = base.join("ruby-shim");
+        std::fs::write(&shim, "#!/bin/sh\nexec ruby \"$@\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        a.ruby = shim.into_std_path_buf().into_os_string();
+        assert!(a.light_probe_cache_key(&env0, true, &probe_rb).is_none());
+    }
+
+    #[test]
+    fn rails_light_cache_entry_invalidates_on_gem_spec_ext_zoneinfo_or_tamper() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let cache_dir = base.join("cache");
+        let dirs = vec![cache_dir.clone()];
+
+        let gem_dir = base.join("gems/rack-3.2.7");
+        std::fs::create_dir_all(&gem_dir).unwrap();
+        let spec_file = base.join("specs/rack-3.2.7.gemspec");
+        std::fs::create_dir_all(spec_file.parent().unwrap()).unwrap();
+        std::fs::write(&spec_file, "spec v1").unwrap();
+        let ext_file = base.join("psych.so");
+        std::fs::write(&ext_file, b"so v1").unwrap();
+        let tz_file = base.join("zoneinfo/+VERSION");
+        std::fs::create_dir_all(tz_file.parent().unwrap()).unwrap();
+        std::fs::write(&tz_file, "2026a\n").unwrap();
+
+        let gf = Utf8Path::new("/repo/Gemfile");
+        let line = r#"{"ruby":"3.4.9p82","engine":"ruby 3.4.9","rails":"8.1.3","bundler":"4.0.9","runner":"minitest 6.0.6","libs":"yaml=0.2.5;tz=zoneinfo 2026a;encoding=UTF-8/UTF-8;collector=0.5.0","db":"sqlite3","gems":[{"name":"rack","version":"3.2.7"}],"gemfile":"/repo/Gemfile","taints":[],"natives":[]}"#;
+        let deps = RailsLightDeps {
+            has_path_gem: false,
+            gem_paths: vec![gem_dir.to_string()],
+            spec_files: vec![spec_file.to_string()],
+            ext_files: vec![ext_file.to_string()],
+            zoneinfo_files: vec![tz_file.to_string()],
+        };
+
+        write_rails_light_cache(&dirs, "rk1", line, &deps);
+        let hit = read_rails_light_cache(&dirs, "rk1", gf, true).expect("cache hit");
+        assert_eq!(hit.versions.ruby, "3.4.9p82");
+
+        // Changing zoneinfo +VERSION invalidates cache.
+        std::fs::write(&tz_file, "2026b\n").unwrap();
+        assert!(read_rails_light_cache(&dirs, "rk1", gf, true).is_none());
+        std::fs::write(&tz_file, "2026a\n").unwrap();
+        assert!(read_rails_light_cache(&dirs, "rk1", gf, true).is_some());
+
+        // Replacing ext_file invalidates cache (changes size/ctime/ino).
+        std::fs::write(&ext_file, b"so v2 updated").unwrap();
+        assert!(read_rails_light_cache(&dirs, "rk1", gf, true).is_none());
+
+        // Re-write and verify tampering cache file invalidates cache.
+        write_rails_light_cache(&dirs, "rk1", line, &deps);
+        assert!(read_rails_light_cache(&dirs, "rk1", gf, true).is_some());
+        let cache_file = cache_dir.join("rk1.json");
+        let raw = std::fs::read_to_string(&cache_file).unwrap();
+        std::fs::write(&cache_file, raw.replace("3.4.9p82", "3.4.8p0")).unwrap();
+        assert!(read_rails_light_cache(&dirs, "rk1", gf, true).is_none());
+
+        // Path gems are never cached.
+        let path_deps = RailsLightDeps {
+            has_path_gem: true,
+            ..deps
+        };
+        write_rails_light_cache(&dirs, "rk-path", line, &path_deps);
+        assert!(read_rails_light_cache(&dirs, "rk-path", gf, true).is_none());
     }
 }
