@@ -4486,6 +4486,189 @@ class CollectorTest < Minitest::Test
     refute File.exist?(marker), "no slot test file may execute when boot probe fails"
   end
 
+  def test_cross_clone_bvfy_seeds_non_boot_gems_and_fails_closed_on_post_fork_tamper
+    verify_dir = Dir.mktmpdir("vci-bvfy-nb-cache-")
+    clone1 = Dir.mktmpdir("vci-bvfy-nb-c1-")
+    clone2 = Dir.mktmpdir("vci-bvfy-nb-c2-")
+    out1 = Dir.mktmpdir("vci-bvfy-nb-o1-")
+    out2 = Dir.mktmpdir("vci-bvfy-nb-o2-")
+    list_file = File.join(verify_dir, "batch-list.txt")
+    File.write(list_file, "test/a_test.rb\ntest/b_test.rb\n")
+
+    old_t = Time.now - 10
+    setup_clone = lambda do |repo_dir|
+      vb = File.join(repo_dir, "vendor", "bundle")
+      FileUtils.mkdir_p(File.join(vb, "cache"))
+      FileUtils.mkdir_p(File.join(vb, "specifications"))
+      checksums = {}
+      [%w[vci_boot vci_boot.rb vci_boot_late.rb], %w[vci_lazy vci_lazy.rb]].each do |gname, *files|
+        gdir = File.join(vb, "gems", "#{gname}-1.0.0")
+        FileUtils.mkdir_p(File.join(gdir, "lib"))
+        files.each do |fn|
+          fp = File.join(gdir, "lib", fn)
+          File.write(fp, "CONST_#{fn.tr('.', '_').upcase} = 1\n")
+          File.utime(old_t, old_t, fp)
+        end
+        spec = Gem::Specification.new do |s|
+          s.name = gname
+          s.version = "1.0.0"
+          s.summary = "test #{gname}"
+          s.authors = ["vci"]
+          s.files = files.map { |fn| "lib/#{fn}" }
+        end
+        gem_path = File.join(vb, "cache", "#{gname}-1.0.0.gem")
+        Dir.chdir(gdir) { Gem::Package.build(spec, true, false, gem_path) }
+        File.utime(old_t, old_t, gem_path)
+        File.write(File.join(vb, "specifications", "#{gname}-1.0.0.gemspec"), spec.to_ruby)
+        checksums["#{gname}-1.0.0"] = Digest::SHA256.file(gem_path).hexdigest
+      end
+      File.write(File.join(repo_dir, "Gemfile"), "source \"https://rubygems.org\"\ngem \"vci_boot\", \"= 1.0.0\"\ngem \"vci_lazy\", \"= 1.0.0\"\n")
+      File.write(File.join(repo_dir, "Gemfile.lock"), <<~LOCK)
+        GEM
+          remote: https://rubygems.org/
+          specs:
+            vci_boot (1.0.0)
+            vci_lazy (1.0.0)
+
+        PLATFORMS
+          ruby
+
+        DEPENDENCIES
+          vci_boot (= 1.0.0)
+          vci_lazy (= 1.0.0)
+
+        CHECKSUMS
+          vci_boot (1.0.0) sha256=#{checksums["vci_boot-1.0.0"]}
+          vci_lazy (1.0.0) sha256=#{checksums["vci_lazy-1.0.0"]}
+      LOCK
+    end
+    setup_clone.call(clone1)
+    setup_clone.call(clone2)
+
+    # Helper script: simulates parent share_pid (only boot file in files_by_gem,
+    # both gems in Gems.bundle) and forked child (loads boot_late + vci_lazy).
+    make_script = lambda do |repo_dir, mode:|
+      <<~RUBY
+        vb = File.join(#{repo_dir.inspect}, "vendor", "bundle")
+        boot_spec = Gem::Specification.load(File.join(vb, "specifications", "vci_boot-1.0.0.gemspec"))
+        lazy_spec = Gem::Specification.load(File.join(vb, "specifications", "vci_lazy-1.0.0.gemspec"))
+        all_specs = [boot_spec, lazy_spec]
+        VciCollector::Gems.define_singleton_method(:bundle) { all_specs }
+        VciCollector::Gems.define_singleton_method(:roots) { [vb] }
+        VciCollector::Gems.define_singleton_method(:source_of) { |_s| "rubygems https://rubygems.org/" }
+        VciCollector::Gems.define_singleton_method(:cache_file_of) { |s| File.join(vb, "cache", "\#{s.full_name}.gem") }
+
+        f_boot = File.join(vb, "gems", "vci_boot-1.0.0", "lib", "vci_boot.rb")
+        f_late = File.join(vb, "gems", "vci_boot-1.0.0", "lib", "vci_boot_late.rb")
+        f_lazy = File.join(vb, "gems", "vci_lazy-1.0.0", "lib", "vci_lazy.rb")
+
+        case #{mode.inspect}
+        when "seed_all"
+          t = VciCollector::GemVerify.check(all_specs, { "vci_boot-1.0.0" => [f_boot, f_late], "vci_lazy-1.0.0" => [f_lazy] })
+          puts "TAINTS:\#{t.inspect}"
+        when "parent_boot_only"
+          t = VciCollector::GemVerify.check([boot_spec], { "vci_boot-1.0.0" => [f_boot] })
+          payload = {
+            gems: VciCollector::GemVerify.done_for_children,
+            pv: VciCollector::GemVerify.preverified_for_children(exclude_known: true)
+          }
+          File.binwrite(ENV["VCI_TEST_SHARE_PATH"], Marshal.dump(payload))
+          puts "TAINTS:\#{t.inspect}"
+          puts "PV_KEYS:\#{payload[:pv].keys.sort.inspect}"
+          puts "PV_BOOT_FILES:\#{(payload[:pv]["vci_boot-1.0.0"]&.dig(1)&.keys || []).sort.inspect}"
+        when "child"
+          payload = Marshal.load(File.binread(ENV["VCI_TEST_SHARE_PATH"]))
+          VciCollector::GemVerify.learn(payload[:gems])
+          VciCollector::GemVerify.learn_preverified(payload[:pv])
+          if ENV["VCI_TEST_TAMPER_FILE"]
+            File.write(ENV["VCI_TEST_TAMPER_FILE"], "TAMPERED_POST_FORK = true\\n")
+          end
+          t = VciCollector::GemVerify.check(all_specs, { "vci_boot-1.0.0" => [f_boot, f_late], "vci_lazy-1.0.0" => [f_lazy] })
+          puts "LAZY_LOADED:\#{VciCollector::Lazy.loaded?(:gem_verify)}"
+          puts "TAINTS:\#{t.inspect}"
+        end
+      RUBY
+    end
+
+    env_for = lambda do |repo_dir, out_dir, extra = {}|
+      {
+        "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => out_dir,
+        "VCI_ROOT" => repo_dir, "VCI_REPO" => repo_dir, "VCI_TEST_ID" => "nb_test.rb",
+        "VCI_RAILS_BATCH" => list_file,
+        "VCI_RAILS_GEM_VERIFY_CACHE_DIR" => verify_dir, "TMPDIR" => @tmpdir,
+        "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil, "GEM_HOME" => File.join(repo_dir, "vendor", "bundle"),
+        "GEM_PATH" => File.join(repo_dir, "vendor", "bundle")
+      }.merge(extra)
+    end
+
+    share_path = File.join(verify_dir, "share.bin")
+
+    # 1. Clone1 populates .bvfy with both boot + late + lazy files.
+    o1, e1, s1 = Open3.capture3(env_for.call(clone1, out1), RbConfig.ruby, "-e", make_script.call(clone1, mode: "seed_all"), chdir: clone1)
+    assert s1.success?, e1
+    assert_includes o1, "TAINTS:[]"
+
+    # 2. Fresh clone2 parent checks ONLY boot file (`vci_boot.rb`) in batch mode;
+    #    must migrate AND preverify `vci_boot_late.rb` (excluding already-known `vci_boot.rb`)
+    #    AND non-boot gem `vci_lazy-1.0.0`!
+    o2, e2, s2 = Open3.capture3(
+      env_for.call(clone2, out2, "VCI_TEST_SHARE_PATH" => share_path),
+      RbConfig.ruby, "-e", make_script.call(clone2, mode: "parent_boot_only"), chdir: clone2
+    )
+    assert s2.success?, e2
+    assert_includes o2, "TAINTS:[]"
+    assert_includes o2, 'PV_KEYS:["vci_boot-1.0.0", "vci_lazy-1.0.0"]'
+    assert_includes o2, 'PV_BOOT_FILES:["lib/vci_boot_late.rb"]'
+
+    # 3. Clean child in clone2 verifies boot + late + lazy files via eager stub without loading :gem_verify.
+    o3, e3, s3 = Open3.capture3(
+      env_for.call(clone2, out2, "VCI_TEST_SHARE_PATH" => share_path),
+      RbConfig.ruby, "-e", make_script.call(clone2, mode: "child"), chdir: clone2
+    )
+    assert s3.success?, e3
+    assert_includes o3, "LAZY_LOADED:false"
+    assert_includes o3, "TAINTS:[]"
+
+    # 4. Post-fork tamper of non-boot gem `vci_lazy.rb` fails closed in child!
+    lazy_file = File.join(clone2, "vendor/bundle/gems/vci_lazy-1.0.0/lib/vci_lazy.rb")
+    o4, e4, s4 = Open3.capture3(
+      env_for.call(clone2, out2, "VCI_TEST_SHARE_PATH" => share_path, "VCI_TEST_TAMPER_FILE" => lazy_file),
+      RbConfig.ruby, "-e", make_script.call(clone2, mode: "child"), chdir: clone2
+    )
+    assert s4.success?, e4
+    assert_includes o4, "LAZY_LOADED:true"
+    refute_includes o4, "TAINTS:[]"
+    assert_includes o4, "vci_lazy"
+
+    # 5. Pre-fork tamper of non-boot file `vci_boot_late.rb` in clone2 is excluded
+    #    from preverified during migration and fails closed in child!
+    File.write(lazy_file, "CONST_VCI_LAZY_RB = 1\n")
+    File.utime(old_t, old_t, lazy_file)
+    late_file = File.join(clone2, "vendor/bundle/gems/vci_boot-1.0.0/lib/vci_boot_late.rb")
+    File.write(late_file, "PRE_FORK_TAMPER = true\n")
+    File.utime(old_t, old_t, late_file)
+    # Re-seed .bvfy from clone1 so clone2 runs fresh migration with tampered `vci_boot_late.rb`.
+    FileUtils.rm_f(Dir.glob(File.join(verify_dir, "bundle-*.bvfy")))
+    _, e5a, s5a = Open3.capture3(env_for.call(clone1, out1), RbConfig.ruby, "-e", make_script.call(clone1, mode: "seed_all"), chdir: clone1)
+    assert s5a.success?, e5a
+    o5b, e5b, s5b = Open3.capture3(
+      env_for.call(clone2, out2, "VCI_TEST_SHARE_PATH" => share_path),
+      RbConfig.ruby, "-e", make_script.call(clone2, mode: "parent_boot_only"), chdir: clone2
+    )
+    assert s5b.success?, e5b
+    assert_includes o5b, "PV_BOOT_FILES:[]"
+    o5c, e5c, s5c = Open3.capture3(
+      env_for.call(clone2, out2, "VCI_TEST_SHARE_PATH" => share_path),
+      RbConfig.ruby, "-e", make_script.call(clone2, mode: "child"), chdir: clone2
+    )
+    assert s5c.success?, e5c
+    assert_includes o5c, "LAZY_LOADED:true"
+    refute_includes o5c, "TAINTS:[]"
+    assert_includes o5c, "vci_boot"
+  ensure
+    [verify_dir, clone1, clone2, out1, out2].each { |d| FileUtils.rm_rf(d) if d }
+  end
+
   # A batch file's output lines as vci reads them (rails.rs, read_batch):
   # when they name the lines the files of their boot share, those lines
   # (their content as named, but those dropped), then the file's own.

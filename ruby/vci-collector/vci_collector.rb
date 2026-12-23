@@ -582,6 +582,7 @@ module VciCollector
 
   module GemVerify
     @done = { gems: {}, files: {} }
+    @clean_by_gem = {}
     @archive_sha256 = {}
     @preverified = {}
     STUB_STAT_PACK = "q>q>Q>q>L>q>L>L>"
@@ -592,6 +593,43 @@ module VciCollector
       return unless found.is_a?(Hash)
       @done[:gems].merge!(found[:gems] || {})
       @done[:files].merge!(found[:files] || {})
+      if found[:compact] && (cbg = found[:clean_by_gem]).is_a?(Hash) && !cbg.empty?
+        cbg.each do |fn, pair|
+          prev = @clean_by_gem[fn]
+          if prev.nil?
+            @clean_by_gem[fn] = pair
+          elsif prev[0] == pair[0]
+            prev_set = prev[1].is_a?(Hash) ? prev[1] : prev[1].each_with_object({}) { |r, h| h[r] = true }
+            if pair[1].is_a?(Hash)
+              prev_set.merge!(pair[1])
+            else
+              pair[1].each { |r| prev_set[r] = true }
+            end
+            @clean_by_gem[fn] = [prev[0], prev_set]
+          else
+            prefix = "#{pair[0]}/"
+            if pair[1].is_a?(Hash)
+              pair[1].each_key { |r| @done[:files][[fn, "#{prefix}#{r}"]] = [nil, nil] }
+            else
+              pair[1].each { |r| @done[:files][[fn, "#{prefix}#{r}"]] = [nil, nil] }
+            end
+          end
+        end
+      end
+    end
+
+    def materialize_clean!
+      return if @clean_by_gem.nil? || @clean_by_gem.empty?
+      files = @done[:files]
+      @clean_by_gem.each do |fn, (root, rels)|
+        prefix = "#{root}/"
+        if rels.is_a?(Hash)
+          rels.each_key { |r| files[[fn, "#{prefix}#{r}"]] = [nil, nil] }
+        else
+          rels.each { |r| files[[fn, "#{prefix}#{r}"]] = [nil, nil] }
+        end
+      end
+      @clean_by_gem.clear
     end
 
     def learn_archives(shas)
@@ -602,8 +640,12 @@ module VciCollector
       @preverified.merge!(pv) if pv.is_a?(Hash) && !pv.empty?
     end
 
-    def preverified_for_children
+    def preverified_for_children(exclude_known: false)
       @preverified
+    end
+
+    def done_for_children
+      { compact: true, gems: @done[:gems], clean_by_gem: @clean_by_gem, files: @done[:files] }
     end
 
     def racy_clean_stat_bytes_stub(st, now_ns)
@@ -624,6 +666,7 @@ module VciCollector
       if !@done[:gems].empty?
         gems_done = @done[:gems]
         files_done = @done[:files]
+        clean_by_gem = @clean_by_gem
         pv = @preverified
         pv_ok = !pv.empty?
         if pv_ok && !VciCollector.written.empty?
@@ -639,19 +682,31 @@ module VciCollector
           src = Gems.source_of(s)
           next true if src.start_with?("path ")
           next false if src.start_with?("git ")
-          files = files_by_gem[s.full_name]
+          fn = s.full_name
+          files = files_by_gem[fn]
           next true if files.nil? || files.empty?
-          gt = gems_done[s.full_name]
+          gt = gems_done[fn]
           next false unless gt && gt.empty?
-          pv_entry = pv_ok ? pv[s.full_name] : nil
+          cbg_entry = clean_by_gem[fn]
+          cbg_prefix = cbg_entry ? "#{cbg_entry[0]}/" : nil
+          cbg_prefix_len = cbg_prefix ? cbg_prefix.bytesize : 0
+          pv_entry = pv_ok ? pv[fn] : nil
+          pv_prefix = pv_entry ? "#{pv_entry[0]}/" : nil
+          pv_prefix_len = pv_prefix ? pv_prefix.bytesize : 0
           files.all? do |f|
-            r = files_done[[s.full_name, f]]
+            r = files_done[[fn, f]]
             next true if r && r[0].nil?
-            next false unless pv_entry
-            root = pv_entry[0]
-            cfiles = pv_entry[1]
-            next false unless VciCollector.inside?(f, root)
-            want_st = cfiles[f.delete_prefix("#{root}/")]
+            if cbg_entry && f.start_with?(cbg_prefix)
+              cset = cbg_entry[1]
+              if cset.is_a?(Array)
+                h = {}
+                cset.each { |rel| h[rel] = true }
+                cbg_entry[1] = cset = h
+              end
+              next true if cset.key?(f.byteslice(cbg_prefix_len, f.bytesize - cbg_prefix_len))
+            end
+            next false unless pv_entry && f.start_with?(pv_prefix)
+            want_st = pv_entry[1][f.byteslice(pv_prefix_len, f.bytesize - pv_prefix_len)]
             next false unless want_st
             fst = begin
               VciCollector.quiet { Real.lstat(f) }
@@ -665,7 +720,7 @@ module VciCollector
             end
             fst_bin = racy_clean_stat_bytes_stub(fst, now_ns)
             if fst_bin && fst_bin == want_st
-              files_done[[s.full_name, f]] = [nil, nil]
+              files_done[[fn, f]] = [nil, nil]
               true
             else
               false
@@ -690,6 +745,10 @@ module VciCollector
 
     def boot_captured?
       !@boot_probe.nil?
+    end
+
+    def boot_probe_natives_empty?
+      @boot_probe.nil? || @boot_probe[:natives].nil? || @boot_probe[:natives].empty?
     end
 
     Lazy.stub(self, :output_core, :probe)
@@ -4348,6 +4407,8 @@ module VciCollector
         results = Array.new(files.size)
         inflight = []
         share_data_path = nil
+        share_pid = nil
+        boot_probe_ok = !pending_share.nil?
         reap_child = lambda do |cidx, cpid, cf|
           _, st = Process.wait2(cpid)
           results[cidx] = { id: cf, exit: st.exitstatus, ok: st.success? }
@@ -4359,7 +4420,7 @@ module VciCollector
           end
           before = tmp_entries
           disconnect
-          pipeline = (pending_share || BOOT_PROBE_FILE.nil? || VciCollector.quiet { Real.file?(BOOT_PROBE_FILE) }) &&
+          pipeline = (pending_share || boot_probe_ok || BOOT_PROBE_FILE.nil? || VciCollector.quiet { Real.file?(BOOT_PROBE_FILE) }) &&
                      !Zygote.on? && idx < files.size - 1
           done_r, done_w = pipeline ? VciCollector.quiet { IO.pipe } : [nil, nil]
           pid = fork_own
@@ -4381,8 +4442,8 @@ module VciCollector
             # Overlap Output.warm! + parent GC with share_pid and File #1 so
             # Files #2..N inherit warmed caches and a swept, CoW-ready heap
             # without adding parent GC latency before File #1.
-            VciCollector.quiet { Output.warm! }
-            case gc_mode_for_fork(files.size)
+            VciCollector.quiet { Output.warm!(warm_db_tasks: false) }
+            case gc_mode_for_fork(files.size - 1)
             when :major
               collect_garbage!(full_mark: true, immediate_sweep: true)
             when :major_lazy
@@ -4390,7 +4451,7 @@ module VciCollector
             when :minor
               collect_garbage!(full_mark: false, immediate_sweep: true)
             end
-            finish_share_async(pending_share, warmed: true)
+            share_pid = finish_share_async(pending_share, warmed: true)
             share_data_path = pending_share[:data_path]
             pending_share = nil
           end
@@ -4412,6 +4473,9 @@ module VciCollector
           end
         end
         inflight.each { |cidx, cpid, cf| reap_child.call(cidx, cpid, cf) }
+        if share_pid
+          VciCollector.quiet { Process.wait2(share_pid) rescue nil }
+        end
         if share_data_path
           VciCollector.quiet { File.unlink(share_data_path) rescue nil }
         end
@@ -4556,7 +4620,7 @@ module VciCollector
         if EXPERIMENT.include?("nomajor") && ::GC.respond_to?(:config)
           VciCollector.quiet { ::GC.config(rgengc_allow_full_mark: false) }
         end
-        Profile.start!(id)
+        Profile.start!(id) if Profile::ON
         id
       end
 
@@ -4592,6 +4656,7 @@ module VciCollector
 
       def gc_mode_for_fork(n_files)
         return :major if n_files >= 3
+        return :minor if n_files == 2
         nil
       end
 
@@ -4952,6 +5017,7 @@ module VciCollector
         if pid.nil?
           code = 1
           signaled = false
+          deferred_boot_probe = false
           begin
             ::GC.disable
             go_r.close
@@ -4966,12 +5032,18 @@ module VciCollector
                 code = 0
                 Process.exit!(code)
               end
+              # Phase 1 already confirmed light-probe parity and empty taints;
+              # when no native FFI libs were opened during boot, write_boot_probe!
+              # cannot fail parity and can run after unblocking File #1 & Parent.
+              deferred_boot_probe = Probe.boot_probe_natives_empty?
             end
             pre_fs = VciCollector.quiet { snapshot_probe_fs(VciCollector.repo) }
             signaled = true
             go_w.write("K")
             go_w.close
-            data = VciCollector.quiet { shared_output(name, pre_fs: pre_fs, write_boot_probe: check_boot_probe) }
+            data = VciCollector.quiet do
+              shared_output(name, pre_fs: pre_fs, write_boot_probe: check_boot_probe && !deferred_boot_probe)
+            end
             if data[:boot_probe_failed]
               code = 1
             else
@@ -4979,6 +5051,9 @@ module VciCollector
                 File.binwrite("#{data_path}.tmp", Marshal.dump(data))
                 File.rename("#{data_path}.tmp", data_path)
               end
+              p_done_w.close unless p_done_w.closed?
+              f_done_w.close unless f_done_w.closed?
+              VciCollector.quiet { Probe.write_boot_probe! } if deferred_boot_probe
               FastBundle.flush_pending_write! if FastBundle.pending_write?
               code = 0
             end
@@ -5020,22 +5095,29 @@ module VciCollector
       end
 
       # Parent side of `share_async!`: warm `Output` in parallel with `share_pid`
-      # and File #1, then load `@base` once `share_pid` finishes so Files #2..N
-      # inherit both.
+      # and File #1, then load `@base` as soon as `share-data.bin` is published
+      # so Files #2..N fork without waiting on post-publish boot-probe /
+      # FastBundle disk flushes. Returns `share_pid` when still running so the
+      # caller reaps it before batch exit (ensuring `BOOT_PROBE_FILE` is written).
       def finish_share_async(pending, warmed: false)
         VciCollector.quiet { Output.warm! } unless warmed
         VciCollector.quiet { pending[:p_done_r].read }
         pending[:p_done_r].close
-        _, st = Process.wait2(pending[:pid])
-        raise "its process ended (#{st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"})" unless st.success?
+        unless VciCollector.quiet { Real.file?(pending[:data_path]) }
+          _, st = Process.wait2(pending[:pid])
+          raise "its process ended (#{st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"})"
+        end
         blob = VciCollector.quiet { File.binread(pending[:data_path]) }
         data = Marshal.load(blob) # rubocop:disable Security/MarshalLoad
         apply_share_data(data, name: pending[:name], dl: pending[:dl], write: pending[:write], started: pending[:started], warm: false)
+        pending[:pid]
       rescue StandardError => e
         @shared = nil
         @base = nil
         $stderr.puts "vci_collector: batch: the lines its files share were not written once (#{e.class}: " \
                      "#{e.message}); each file's process writes all of its output"
+        VciCollector.quiet { Process.wait2(pending[:pid]) rescue nil } if pending
+        nil
       end
 
       # Slot side of `run_slots`'s boot `share_async!(write: false)`: wait for
@@ -5113,9 +5195,9 @@ module VciCollector
         send_classified = name.nil? || !OWN_OUTPUT
         out = {
           classified: send_classified ? Output.classified : nil,
-          gems: GemVerify.done,
+          gems: GemVerify.done_for_children,
           archive_shas: GemVerify.archive_sha256s,
-          preverified: GemVerify.preverified_for_children,
+          preverified: GemVerify.preverified_for_children(exclude_known: true),
           ignored: Output.ignore_memo,
           schema_files: sf
         }
@@ -5617,6 +5699,7 @@ module VciCollector
         await_boot_share!(boot_share)
         pending_share = nil
         share_data_path = nil
+        share_pid = nil
         est_per_slot = (files.size + [w, 1].max - 1) / [w, 1].max
         if worker_files? || files.size > w
           if !worker_files? && SHARED_OUTPUT && OWN_OUTPUT && OUT
@@ -5637,6 +5720,9 @@ module VciCollector
               # The zygote ran the slot's remaining files and its cleanup.
               if z.signaled?
                 status(slot: i, why: "slot #{i}'s zygote ended (signal #{z.termsig})")
+              end
+              if share_pid
+                VciCollector.quiet { Process.wait2(share_pid) rescue nil }
               end
               if share_data_path
                 VciCollector.quiet { File.unlink(share_data_path) rescue nil }
@@ -5677,8 +5763,8 @@ module VciCollector
             end
             if pending_share
               pending_share[:f_done_r].close
-              VciCollector.quiet { Output.warm! }
-              case gc_mode_for_fork(est_per_slot)
+              VciCollector.quiet { Output.warm!(warm_db_tasks: false) }
+              case gc_mode_for_fork(est_per_slot - 1)
               when :major
                 collect_garbage!(full_mark: true, immediate_sweep: true, slot: i)
               when :major_lazy
@@ -5686,7 +5772,7 @@ module VciCollector
               when :minor
                 collect_garbage!(full_mark: false, immediate_sweep: true, slot: i)
               end
-              finish_share_async(pending_share, warmed: true)
+              share_pid = finish_share_async(pending_share, warmed: true)
               share_data_path = pending_share[:data_path]
               pending_share = nil
             end
@@ -5718,6 +5804,9 @@ module VciCollector
             break
           end
           nxt = take(queue, files.size)
+        end
+        if share_pid
+          VciCollector.quiet { Process.wait2(share_pid) rescue nil }
         end
         if share_data_path
           VciCollector.quiet { File.unlink(share_data_path) rescue nil }
@@ -7244,14 +7333,40 @@ module VciCollector
         @cached_schema_files = schema_files
       end
 
+      def fast_schema_files_available?
+        return false unless defined?(::ActiveRecord::Base) && ::ActiveRecord.autoload?(:Base).nil? && @yaml
+        return false if defined?(::ActiveRecord::Tasks) &&
+                        ::ActiveRecord::Tasks.autoload?(:DatabaseTasks).nil? &&
+                        ::ActiveRecord::Tasks.const_defined?(:DatabaseTasks, false)
+        defined?(::Rails) && ::Rails.respond_to?(:application) && ::Rails.application &&
+          (db_paths = ::Rails.application.config.paths["db"]) && db_paths.first ? true : false
+      rescue StandardError
+        false
+      end
+
       def schema_files
         return @cached_schema_files if schema_files_cached?
         return [] unless defined?(::ActiveRecord::Base) && ::ActiveRecord.autoload?(:Base).nil? && @yaml
+        all = ::ActiveRecord::DatabaseConfigurations.new(@yaml)
+        configs = all.configs_for(env_name: env_name)
+        root = VciCollector.root
+        if fast_schema_files_available? &&
+           configs.all? { |c| c.respond_to?(:schema_dump) && c.respond_to?(:schema_format) }
+          db_dir = ::Rails.application.config.paths["db"].first
+          env_schema = ENV["SCHEMA"]
+          @cached_schema_files = configs.filter_map do |c|
+            f = env_schema
+            unless f
+              fn = c.schema_dump(c.schema_format)
+              f = fn && (File.dirname(fn) == db_dir ? fn : File.join(db_dir, fn))
+            end
+            f && Real.expand_path(f.to_s, root)
+          end.uniq
+          return @cached_schema_files
+        end
         require "active_record/tasks/database_tasks"
         tasks = ::ActiveRecord::Tasks::DatabaseTasks
-        all = ::ActiveRecord::DatabaseConfigurations.new(@yaml)
-        root = VciCollector.root
-        @cached_schema_files = all.configs_for(env_name: env_name).filter_map do |c|
+        @cached_schema_files = configs.filter_map do |c|
           f = tasks.schema_dump_path(c)
           f && Real.expand_path(f.to_s, root)
         end.uniq
@@ -8878,7 +8993,7 @@ module VciCollector
     # quarter of a file's output; the gem roots, Ruby's directories, the
     # zone database's, Gemfile.lock's checksums). Gems' are made again in a
     # process that activates more gems (Gems.specs).
-    def warm!
+    def warm!(warm_db_tasks: true)
       Gems.dir_index
       Gems.named("")
       Gems.roots
@@ -8891,7 +9006,8 @@ module VciCollector
       ruby_load_dirs
       tz_dirs
       GemVerify.lock_checksums if Lazy.loaded?(:gem_verify)
-      if !DB.schema_files_cached? && defined?(::ActiveRecord::Base) && ::ActiveRecord.autoload?(:Base).nil?
+      if warm_db_tasks && !DB.schema_files_cached? && !DB.fast_schema_files_available? &&
+         defined?(::ActiveRecord::Base) && ::ActiveRecord.autoload?(:Base).nil?
         begin
           require "active_record/tasks/database_tasks"
         rescue LoadError
@@ -9440,9 +9556,23 @@ module VciCollector
       lap.call(:db_ms)
       on_ready.call if on_ready
       Batch.signal_tests_done! if !shared && Batch.tests_done_pending?
-      if fold_prep
-        lines = apply_fold_probes(lines, fold_prep, seen, listed, folded)
-        lap.call(:fold_ms)
+      # Overlap `git check-ignore` with `GemVerify.check` when folding probes
+      # (they touch disjoint state: `lines`/`listed` vs `taints`).
+      ignore_handle = fold_prep ? start_fold_ignores(fold_prep) : nil
+      begin
+        if deferred && !deferred.empty?
+          classify_batch.call(deferred, false)
+          lap.call(:records_ms)
+        end
+        taints.concat(GemVerify.check(externals.values.uniq, gem_files))
+        lap.call(:gems_ms)
+        if fold_prep
+          lines = apply_fold_probes(lines, fold_prep, seen, listed, folded, ignore_handle: ignore_handle)
+          ignore_handle = nil
+          lap.call(:fold_ms)
+        end
+      ensure
+        close_fold_ignores(ignore_handle) if ignore_handle
       end
       # A listing of the directory holding one leaves it out (it is not in
       # a fresh checkout, and comes and goes with the database's journal).
@@ -9452,12 +9582,6 @@ module VciCollector
         se[x] = true
         lines << { kind: "exclude", path: x }
       end
-      if deferred && !deferred.empty?
-        classify_batch.call(deferred, false)
-        lap.call(:records_ms)
-      end
-      taints.concat(GemVerify.check(externals.values.uniq, gem_files))
-      lap.call(:gems_ms)
       if shared
         # What a file's process forked after this adds to these lines
         # (lines_of with a base): the taints its records gave (gems outside the
@@ -9773,9 +9897,57 @@ module VciCollector
       [groups, min, repo]
     end
 
-    def apply_fold_probes(lines, prep, seen, listed, folded = nil)
+    def start_fold_ignores(prep)
+      groups, _, repo = prep
+      children = groups.values.flat_map { |ps| ps.map { |_, c, _| c } }.uniq
+      ask = children.reject { |c| ignore_memo.key?(c) }
+      return nil if ask.empty?
+      payload = ask.flat_map { |c| ["#{c}\0", "#{c}/\0"] }.join
+      return nil if payload.bytesize >= 32_768
+      io = Real.popen(["git", "-C", repo, "check-ignore", "--stdin", "-z"], "r+", err: File::NULL)
+      io.write(payload)
+      io.close_write
+      [io, ask]
+    rescue StandardError, NotImplementedError
+      begin
+        io&.close
+      rescue StandardError
+        nil
+      end
+      nil
+    end
+
+    def close_fold_ignores(handle)
+      return unless handle
+      io = handle[0]
+      io.close if io && !io.closed?
+    rescue StandardError
+      nil
+    end
+
+    def apply_fold_probes(lines, prep, seen, listed, folded = nil, ignore_handle: nil)
       groups, min, repo = prep
-      ignored = ignored_children(groups.values.flat_map { |ps| ps.map { |_, c, _| c } }.uniq, repo)
+      ignored = if ignore_handle
+                  io, ask = ignore_handle
+                  begin
+                    out = io.read
+                    io.close
+                    if [0, 1].include?($?&.exitstatus)
+                      got = out.to_s.split("\0").to_h { |p| [p, true] }
+                      ask.each { |c| ignore_memo[c] = got.key?(c) || got.key?("#{c}/") }
+                      ignore_memo
+                    end
+                  rescue StandardError, NotImplementedError
+                    begin
+                      io.close unless io.closed?
+                    rescue StandardError
+                      nil
+                    end
+                    nil
+                  end
+                else
+                  ignored_children(groups.values.flat_map { |ps| ps.map { |_, c, _| c } }.uniq, repo)
+                end
       return lines unless ignored
       drop = {}
       insert = {}
@@ -10211,7 +10383,26 @@ module VciCollector
     # have) and its files' ([full name, path] => [taint or nil, the file's
     # place in the archive or nil]). A file is compared once.
     def done
+      materialize_clean!
       @done ||= { gems: {}, files: {} }
+    end
+
+    def done_for_children
+      d = done
+      roots = @gem_roots || {}
+      clean_roots = {}
+      other_files = {}
+      d[:files].each do |(fn, path), res|
+        if res && res[0].nil?
+          root = roots[fn]
+          if root && path.start_with?(prefix = "#{root}/")
+            (clean_roots[fn] ||= [root, []])[1] << path.byteslice(prefix.bytesize, path.bytesize - prefix.bytesize)
+            next
+          end
+        end
+        other_files[[fn, path]] = res
+      end
+      { compact: true, gems: d[:gems], clean_by_gem: clean_roots, files: other_files }
     end
 
     def archive_sha256s
@@ -10220,8 +10411,21 @@ module VciCollector
 
     def learn(found)
       return unless found.is_a?(Hash)
-      done[:gems].merge!(found[:gems] || {})
-      done[:files].merge!(found[:files] || {})
+      d = done
+      d[:gems].merge!(found[:gems] || {})
+      d[:files].merge!(found[:files] || {})
+      if found[:compact] && (cbg = found[:clean_by_gem]).is_a?(Hash) && !cbg.empty?
+        roots = (@gem_roots ||= {})
+        cbg.each do |fn, (root, rels)|
+          roots[fn] ||= root
+          prefix = "#{root}/"
+          if rels.is_a?(Hash)
+            rels.each_key { |r| d[:files][[fn, "#{prefix}#{r}"]] = [nil, nil] }
+          else
+            rels.each { |r| d[:files][[fn, "#{prefix}#{r}"]] = [nil, nil] }
+          end
+        end
+      end
     end
 
     def learn_archives(shas)
@@ -10242,8 +10446,26 @@ module VciCollector
     PARALLEL_ARCHIVE_BYTES_MIN = 32 * 1024 * 1024
     PARALLEL_COLD_ARCHIVES_MIN = 2
 
-    def preverified_for_children
-      @preverified
+    def preverified_for_children(exclude_known: false)
+      raw = @preverified_raw
+      return @preverified if raw.nil? || raw.empty?
+      out = @preverified ? @preverified.dup : {}
+      known = exclude_known ? done[:files] : nil
+      raw.each do |fn, (root, cfiles)|
+        prefix = known ? "#{root}/" : nil
+        smap = {}
+        cfiles.each do |rel, val|
+          st_bin = val.is_a?(Array) ? val[0] : val
+          next unless st_bin && st_bin != ZERO_STAT
+          if known
+            r = known[[fn, "#{prefix}#{rel}"]]
+            next if r && r[0].nil?
+          end
+          smap[rel] = st_bin
+        end
+        out[fn] = [root, smap] unless smap.empty?
+      end
+      out
     end
 
     def learn_preverified(pv)
@@ -10289,6 +10511,8 @@ module VciCollector
       # missing, stale, symlinked, racy-clean, or stat-changed file/archive
       # falls through to full SHA-256 verification.
       known = done[:files]
+      gem_roots = (@gem_roots ||= {})
+      all_clean_gems = {}
       use_verify_cache = !verify_cache_dirs.empty?
       use_bundle_verify = use_verify_cache && (eligible.count { |k, _| k == :gem } >= 2 || Batch.on?)
       verify_meta = {}
@@ -10309,7 +10533,8 @@ module VciCollector
         VciCollector.quiet do
           eligible.each do |kind, s, files|
             next unless kind == :gem
-            next if done[:gems].key?(s.full_name) && files.all? { |f| known.key?([s.full_name, f]) }
+            fn = s.full_name
+            next if done[:gems].key?(fn) && files.all? { |f| known.key?([fn, f]) }
             archive = Gems.cache_file_of(s)
             next unless archive
             archive_st = begin
@@ -10319,13 +10544,14 @@ module VciCollector
             end
             next unless archive_st && !archive_st.symlink? && archive_st.file?
             root = VciCollector.expand(s.full_gem_path) || Real.expand_path(s.full_gem_path)
+            gem_roots[fn] = root
             rel_root = relocatable_path(root)
             rel_archive = relocatable_path(archive)
             ast = racy_clean_stat_bytes(archive_st, now_ns)
-            verify_meta[s.full_name] = [nil, root, archive, archive_st, ast, rel_root, rel_archive]
-            want_sha = lcks[s.full_name]
+            verify_meta[fn] = [nil, root, archive, archive_st, ast, rel_root, rel_archive]
+            want_sha = lcks[fn]
             entry = nil
-            b_entry = bundle_entries && bundle_entries[s.full_name]
+            b_entry = bundle_entries && bundle_entries[fn]
             if b_entry && b_entry[:rel_root] == rel_root && b_entry[:rel_archive] == rel_archive &&
                (!want_sha || b_entry[:archive_sha_hex] == want_sha)
               if ast && b_entry[:origin_root] == root && b_entry[:archive_stat] == ast
@@ -10335,8 +10561,8 @@ module VciCollector
                 next
               end
             elsif ast
-              vkey = verify_key(lock_sha, s.full_name, root, archive, digest)
-              verify_meta[s.full_name][0] = vkey
+              vkey = verify_key(lock_sha, fn, root, archive, digest)
+              verify_meta[fn][0] = vkey
               per_gem = load_cached_verify(vkey, digest: digest)
               if per_gem && per_gem[:archive_stat] == ast && (!want_sha || per_gem[:archive_sha_hex] == want_sha)
                 entry = per_gem
@@ -10345,36 +10571,63 @@ module VciCollector
             next unless entry
 
             (@archive_sha256 ||= {})[archive] = entry[:archive_sha_hex]
-            done[:gems][s.full_name] ||= []
-            cached_verify[s.full_name] = entry
+            done[:gems][fn] ||= []
+            cached_verify[fn] = entry
             prefix = "#{root}/"
+            prefix_len = prefix.bytesize
             cfiles = entry[:files]
+            clean_all = done[:gems][fn].empty?
             files.each do |f|
-              next if known.key?([s.full_name, f])
-              next unless VciCollector.inside?(f, root)
-              val = cfiles[f.delete_prefix(prefix)]
-              next unless val
+              k = [fn, f]
+              if known.key?(k)
+                r = known[k]
+                clean_all = false if r && r[0]
+                next
+              end
+              unless f.start_with?(prefix)
+                clean_all = false
+                next
+              end
+              val = cfiles[f.byteslice(prefix_len, f.bytesize - prefix_len)]
+              unless val
+                clean_all = false
+                next
+              end
               want_st = val.is_a?(Array) ? val[0] : val
-              next unless want_st && want_st != ZERO_STAT
+              unless want_st && want_st != ZERO_STAT
+                clean_all = false
+                next
+              end
               fst = begin
                 Real.lstat(f)
               rescue SystemCallError
                 nil
               end
-              next unless fst && !fst.symlink? && fst.file?
+              unless fst && !fst.symlink? && fst.file?
+                clean_all = false
+                next
+              end
               fst_bin = racy_clean_stat_bytes(fst, now_ns)
-              known[[s.full_name, f]] = [nil, nil] if fst_bin && fst_bin == want_st
+              if fst_bin && fst_bin == want_st
+                known[k] = [nil, nil]
+              else
+                clean_all = false
+              end
             end
+            all_clean_gems[fn] = true if clean_all
           end
 
           # Also pre-verify any additional bundle gems already recorded in
           # `bundle_entries` (e.g. gems lazily loaded by a test file after
-          # boot) via a single archive lstat so forked children can verify
-          # their files via the eager stub without lazy-loading `:gem_verify`.
+          # boot) so forked children can verify their files via the eager stub
+          # without lazy-loading `:gem_verify`. Same-clone entries verify via a
+          # single archive lstat; cross-clone entries join `portable_candidates`
+          # for batched SHA-256 verification.
           if bundle_entries && !bundle_entries.empty? && Batch.on?
             Gems.bundle.each do |s|
-              next if done[:gems].key?(s.full_name)
-              b_entry = bundle_entries[s.full_name]
+              fn = s.full_name
+              next if done[:gems].key?(fn)
+              b_entry = bundle_entries[fn]
               next unless b_entry
               next if s.respond_to?(:default_gem?) && s.default_gem?
               src = Gems.source_of(s)
@@ -10388,21 +10641,18 @@ module VciCollector
               end
               next unless archive_st && !archive_st.symlink? && archive_st.file?
               ast = racy_clean_stat_bytes(archive_st, now_ns)
-              next unless ast
               root = VciCollector.expand(s.full_gem_path) || Real.expand_path(s.full_gem_path)
-              next unless b_entry[:origin_root] == root && b_entry[:archive_stat] == ast
               next unless b_entry[:rel_root] == relocatable_path(root) &&
                           b_entry[:rel_archive] == relocatable_path(archive)
-              want_sha = lcks[s.full_name]
+              want_sha = lcks[fn]
               next if want_sha && b_entry[:archive_sha_hex] != want_sha
-              (@archive_sha256 ||= {})[archive] = b_entry[:archive_sha_hex]
-              done[:gems][s.full_name] = []
-              smap = {}
-              b_entry[:files].each do |rel, val|
-                st_bin = val.is_a?(Array) ? val[0] : val
-                smap[rel] = st_bin if st_bin && st_bin != ZERO_STAT
+              if ast && b_entry[:origin_root] == root && b_entry[:archive_stat] == ast
+                (@archive_sha256 ||= {})[archive] = b_entry[:archive_sha_hex]
+                done[:gems][fn] = []
+                (@preverified_raw ||= {})[fn] = [root, b_entry[:files]] unless b_entry[:files].empty?
+              elsif !b_entry[:files].empty?
+                portable_candidates << [s, [], root, archive, ast, b_entry]
               end
-              (@preverified ||= {})[s.full_name] = [root, smap] unless smap.empty?
             end
           end
         end
@@ -10410,24 +10660,31 @@ module VciCollector
         # Cross-clone portable `.bvfy` V2 path: when `rel_root` and `rel_archive`
         # match an entry from another clone (different `origin_root` or stat),
         # batch-verify archive and file SHA-256 directly without unpacking or
-        # reading `.idx` files. Any mismatch falls through to full `compare`.
+        # reading `.idx` files. In batch mode, also re-verify previously
+        # recorded non-boot files in the same batched hash pass so children
+        # never miss `@preverified`. Any tampered/missing/racy file is omitted
+        # and falls through to full `compare`.
         unless portable_candidates.empty?
           p_archives = portable_candidates.map { |c| c[3] }.uniq
           warm_archive_sha256s(p_archives)
           matched_candidates = []
           p_files = []
           seen_pf = {}
+          batch_mode = Batch.on?
           VciCollector.quiet do
             portable_candidates.each do |s, files, root, archive, ast, b_entry|
               next unless (@archive_sha256 && @archive_sha256[archive]) == b_entry[:archive_sha_hex]
-              done[:gems][s.full_name] ||= []
+              fn = s.full_name
+              done[:gems][fn] ||= []
               prefix = "#{root}/"
+              prefix_len = prefix.bytesize
               cfiles = b_entry[:files]
               checked = []
+              checked_rels = batch_mode ? {} : nil
               files.each do |f|
-                next if known.key?([s.full_name, f])
-                next unless VciCollector.inside?(f, root)
-                rel = f.delete_prefix(prefix)
+                next if known.key?([fn, f])
+                next unless f.start_with?(prefix)
+                rel = f.byteslice(prefix_len, f.bytesize - prefix_len)
                 val = cfiles[rel]
                 next unless val.is_a?(Array) && val[1].is_a?(String) && val[1].bytesize == 32
                 fst = begin
@@ -10436,24 +10693,47 @@ module VciCollector
                   nil
                 end
                 next unless fst && !fst.symlink? && fst.file?
-                checked << [f, rel, val[1], racy_clean_stat_bytes(fst, now_ns)]
+                checked_rels[rel] = true if checked_rels
+                checked << [f, rel, val[1], racy_clean_stat_bytes(fst, now_ns), true]
                 unless seen_pf[f]
                   seen_pf[f] = true
                   p_files << f
                 end
               end
-              matched_candidates << [s, root, ast, b_entry, checked]
+              migrated = b_entry[:origin_root] != root
+              if batch_mode && !cfiles.empty?
+                cfiles.each do |rel, val|
+                  next if checked_rels[rel]
+                  next unless val.is_a?(Array) && val[1].is_a?(String) && val[1].bytesize == 32
+                  next unless migrated || val[0] == ZERO_STAT
+                  f = "#{prefix}#{rel}"
+                  fst = begin
+                    Real.lstat(f)
+                  rescue SystemCallError
+                    nil
+                  end
+                  next unless fst && !fst.symlink? && fst.file?
+                  fst_bin = racy_clean_stat_bytes(fst, now_ns)
+                  next unless fst_bin
+                  checked << [f, rel, val[1], fst_bin, false]
+                  unless seen_pf[f]
+                    seen_pf[f] = true
+                    p_files << f
+                  end
+                end
+              end
+              matched_candidates << [s, files, root, ast, b_entry, checked, migrated]
             end
           end
           p_digests = p_files.empty? ? {} : hash_installed_files(p_files)
-          matched_candidates.each do |s, root, ast, b_entry, checked|
-            migrated = b_entry[:origin_root] != root
+          matched_candidates.each do |s, files, root, ast, b_entry, checked, migrated|
+            fn = s.full_name
             new_files = migrated ? b_entry[:files].transform_values { |v| [ZERO_STAT, v[1]] } : b_entry[:files].dup
             refreshed = false
-            checked.each do |f, rel, want_sha_bin, fst_bin|
+            checked.each do |f, rel, want_sha_bin, fst_bin, in_boot|
               got = p_digests[f]
               next unless got && got == want_sha_bin
-              known[[s.full_name, f]] = [nil, nil]
+              known[[fn, f]] = [nil, nil] if in_boot
               if fst_bin
                 new_files[rel] = [fst_bin, want_sha_bin]
                 refreshed = true
@@ -10468,11 +10748,14 @@ module VciCollector
                 archive_stat: ast,
                 files: new_files
               }
-              bundle_entries[s.full_name] = updated_entry
-              cached_verify[s.full_name] = updated_entry
+              bundle_entries[fn] = updated_entry
+              cached_verify[fn] = updated_entry
               bundle_dirty = true
             else
-              cached_verify[s.full_name] = b_entry
+              cached_verify[fn] = b_entry
+            end
+            if files.empty? && (ce = cached_verify[fn]) && (!ce.key?(:origin_root) || ce[:origin_root] == root)
+              (@preverified_raw ||= {})[fn] = [root, ce[:files]] unless ce[:files].empty?
             end
           end
         end
@@ -10501,12 +10784,17 @@ module VciCollector
           pending << [:git, s, nil, nil]
           next
         end
-        own = (done[:gems][s.full_name] ||= gem_problems(s))
+        fn = s.full_name
+        if all_clean_gems[fn]
+          pending << [:clean, s, files, nil]
+          next
+        end
+        own = (done[:gems][fn] ||= gem_problems(s))
         unless own.empty?
           pending << [:own, s, files, own]
           next
         end
-        todo = files.reject { |f| known.key?([s.full_name, f]) }
+        todo = files.reject { |f| known.key?([fn, f]) }
         pending << [:cmp, s, files, todo]
       end
 
@@ -10562,6 +10850,16 @@ module VciCollector
           next
         end
         todo = payload
+        if kind == :clean
+          fn = s.full_name
+          if (meta = verify_meta[fn]) && (ce = cached_verify[fn])
+            root = meta[1]
+            if !ce.key?(:origin_root) || ce[:origin_root] == root
+              (@preverified_raw ||= {})[fn] = [root, ce[:files]] unless ce[:files].empty?
+            end
+          end
+          next
+        end
         unless todo.empty?
           compare(s, Gems.cache_file_of(s), todo, digests: digests, want: wants_by_spec[s.full_name]).each do |f, r|
             known[[s.full_name, f]] = r
@@ -10581,18 +10879,14 @@ module VciCollector
         end
         # In the order of a comparison of all of them at once: the files
         # that differ, in the archive's order, then those it lacks.
-        found = files.filter_map { |f| known[[s.full_name, f]] }.select { |t, _| t }
+        fn = s.full_name
+        found = files.filter_map { |f| known[[fn, f]] }.select { |t, _| t }
         out.concat(found.select { |_, at| at }.sort_by { |_, at| at }.map(&:first))
         out.concat(found.reject { |_, at| at }.map(&:first))
-        if found.empty? && (meta = verify_meta[s.full_name]) && (ce = cached_verify[s.full_name])
+        if found.empty? && (meta = verify_meta[fn]) && (ce = cached_verify[fn])
           root = meta[1]
           if !ce.key?(:origin_root) || ce[:origin_root] == root
-            smap = {}
-            ce[:files].each do |rel, val|
-              st_bin = val.is_a?(Array) ? val[0] : val
-              smap[rel] = st_bin if st_bin && st_bin != ZERO_STAT
-            end
-            (@preverified ||= {})[s.full_name] = [root, smap] unless smap.empty?
+            (@preverified_raw ||= {})[fn] = [root, ce[:files]] unless ce[:files].empty?
           end
         end
       end
@@ -11155,7 +11449,8 @@ module VciCollector
     end
 
     def bundle_verify_key(lock_sha, digest = fast_sha256)
-      roots = Gems.roots.map { |r| relocatable_path(r) }.sort.join("\0")
+      spec_cache = ::Gem.respond_to?(:spec_cache_dir) ? File.expand_path(::Gem.spec_cache_dir.to_s) : nil
+      roots = Gems.roots.reject { |r| spec_cache && r == spec_cache }.map { |r| relocatable_path(r) }.sort.join("\0")
       sha256_bytes_hex("vci-gem-bundle-verify-v2\0#{lock_sha}\0#{roots}", digest)
     end
 

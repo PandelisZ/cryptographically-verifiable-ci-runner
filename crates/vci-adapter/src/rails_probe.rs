@@ -468,6 +468,8 @@ struct DirectRubyOutput {
     sqlite_loaded_full_name: Option<String>,
     db_adapters: String,
     ext_files: Vec<String>,
+    #[serde(skip)]
+    precomputed_sha256s: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -754,6 +756,34 @@ pub(crate) fn try_direct_ruby_light_probe(
         "natives": [],
     });
 
+    let mut extra_verified_files = Vec::new();
+    if sqlite_autoreq {
+        if let Some(dir) = verified.gem_dirs_by_name.get("sqlite3") {
+            extra_verified_files.push(
+                dir.join("lib")
+                    .join("sqlite3.rb")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        if let Some(spec_path) = verified.spec_files_by_name.get("sqlite3") {
+            extra_verified_files.push(spec_path.to_string_lossy().into_owned());
+        }
+    }
+    if selected.contains_key("tzinfo-data")
+        && let Some(dir) = verified.gem_dirs_by_name.get("tzinfo-data")
+    {
+        extra_verified_files.push(
+            dir.join("lib")
+                .join("tzinfo")
+                .join("data.rb")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    extra_verified_files.sort();
+    extra_verified_files.dedup();
+
     let probe_line = serde_json::to_string(&probe_json).ok()?;
     let deps = RailsLightDeps {
         has_path_gem: false,
@@ -761,6 +791,10 @@ pub(crate) fn try_direct_ruby_light_probe(
         spec_files: verified.spec_files,
         ext_files: ruby_out.ext_files,
         zoneinfo_files,
+        extra_verified_files,
+        gem_path_stats: verified.gem_path_stats,
+        spec_file_stats: verified.spec_file_stats,
+        precomputed_sha256s: ruby_out.precomputed_sha256s,
     };
 
     Some(DirectProbeOutput { probe_line, deps })
@@ -1691,6 +1725,35 @@ struct VerifiedSpecs {
     gem_paths: Vec<String>,
     spec_files: Vec<String>,
     gem_dirs_by_name: BTreeMap<String, PathBuf>,
+    spec_files_by_name: BTreeMap<String, PathBuf>,
+    gem_path_stats: BTreeMap<String, StatFingerprint>,
+    spec_file_stats: BTreeMap<String, StatFingerprint>,
+}
+
+fn stat_is_regular_file(st: &StatFingerprint, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        (st.mode & 0o170000) == 0o100000
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = st;
+        path.is_file()
+    }
+}
+
+fn stat_is_directory(st: &StatFingerprint, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        (st.mode & 0o170000) == 0o040000
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = st;
+        path.is_dir()
+    }
 }
 
 fn verify_specs_on_disk(
@@ -1773,6 +1836,9 @@ fn verify_specs_on_disk(
     let mut gem_paths_set = BTreeSet::new();
     let mut spec_files_set = BTreeSet::new();
     let mut gem_dirs_by_name = BTreeMap::new();
+    let mut spec_files_by_name = BTreeMap::new();
+    let mut gem_path_stats = BTreeMap::new();
+    let mut spec_file_stats = BTreeMap::new();
 
     for spec in selected.values() {
         let full_name = spec.full_name();
@@ -1787,9 +1853,18 @@ fn verify_specs_on_disk(
                 .join("specifications")
                 .join(format!("{full_name}.gemspec"));
             let gem_dir = root.join("gems").join(&full_name);
-            if spec_file.is_file() && gem_dir.is_dir() {
-                spec_files_set.insert(spec_file.to_string_lossy().into_owned());
-                gem_paths_set.insert(gem_dir.to_string_lossy().into_owned());
+            if let Some(spec_st) = stat_fingerprint(&spec_file)
+                && stat_is_regular_file(&spec_st, &spec_file)
+                && let Some(dir_st) = stat_fingerprint(&gem_dir)
+                && stat_is_directory(&dir_st, &gem_dir)
+            {
+                let spec_s = spec_file.to_string_lossy().into_owned();
+                let dir_s = gem_dir.to_string_lossy().into_owned();
+                spec_file_stats.insert(spec_s.clone(), spec_st);
+                gem_path_stats.insert(dir_s.clone(), dir_st);
+                spec_files_set.insert(spec_s);
+                gem_paths_set.insert(dir_s);
+                spec_files_by_name.insert(spec.name.clone(), spec_file);
                 gem_dirs_by_name.insert(spec.name.clone(), gem_dir);
                 found = true;
                 break;
@@ -1797,11 +1872,20 @@ fn verify_specs_on_disk(
         }
         if !found && spec.platform == "ruby" {
             let def_spec = default_specs_dir.join(format!("{full_name}.gemspec"));
-            if def_spec.is_file() {
-                spec_files_set.insert(def_spec.to_string_lossy().into_owned());
+            if let Some(spec_st) = stat_fingerprint(&def_spec)
+                && stat_is_regular_file(&spec_st, &def_spec)
+            {
+                let spec_s = def_spec.to_string_lossy().into_owned();
+                spec_file_stats.insert(spec_s.clone(), spec_st);
+                spec_files_set.insert(spec_s);
+                spec_files_by_name.insert(spec.name.clone(), def_spec);
                 let gem_dir = default_root.join("gems").join(&full_name);
-                if gem_dir.is_dir() {
-                    gem_paths_set.insert(gem_dir.to_string_lossy().into_owned());
+                if let Some(dir_st) = stat_fingerprint(&gem_dir)
+                    && stat_is_directory(&dir_st, &gem_dir)
+                {
+                    let dir_s = gem_dir.to_string_lossy().into_owned();
+                    gem_path_stats.insert(dir_s.clone(), dir_st);
+                    gem_paths_set.insert(dir_s);
                     gem_dirs_by_name.insert(spec.name.clone(), gem_dir);
                 }
                 found = true;
@@ -1816,6 +1900,9 @@ fn verify_specs_on_disk(
         gem_paths: gem_paths_set.into_iter().collect(),
         spec_files: spec_files_set.into_iter().collect(),
         gem_dirs_by_name,
+        spec_files_by_name,
+        gem_path_stats,
+        spec_file_stats,
     })
 }
 
@@ -2056,12 +2143,13 @@ pub(crate) struct RelocatableTrackedFile {
     pub(crate) sha256: Option<String>,
 }
 
-pub(crate) fn collect_relocatable_tracked_file_at(
+pub(crate) fn collect_relocatable_tracked_file_with_sha_at(
     path: &Path,
     project_dir: &Utf8Path,
     repo_root: &Utf8Path,
     reject_symlinks: bool,
     written_at_sec: i64,
+    precomputed_sha256: Option<&str>,
 ) -> Option<RelocatableTrackedFile> {
     let rpath = RelocatablePath::from_path(path, project_dir, repo_root)?;
     if reject_symlinks {
@@ -2080,7 +2168,10 @@ pub(crate) fn collect_relocatable_tracked_file_at(
         return None;
     }
     let sha256 = if rpath.is_in_repo() || is_stat_racy(&stat, written_at_sec) {
-        Some(sha256_file_hex(path)?)
+        Some(match precomputed_sha256 {
+            Some(sha) => sha.to_owned(),
+            None => sha256_file_hex(path)?,
+        })
     } else {
         None
     };
@@ -2090,6 +2181,23 @@ pub(crate) fn collect_relocatable_tracked_file_at(
         stat,
         sha256,
     })
+}
+
+pub(crate) fn collect_relocatable_tracked_file_at(
+    path: &Path,
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    reject_symlinks: bool,
+    written_at_sec: i64,
+) -> Option<RelocatableTrackedFile> {
+    collect_relocatable_tracked_file_with_sha_at(
+        path,
+        project_dir,
+        repo_root,
+        reject_symlinks,
+        written_at_sec,
+        None,
+    )
 }
 
 pub(crate) fn verify_relocatable_tracked_file(
@@ -2533,9 +2641,17 @@ fn read_direct_ruby_cache(
         if sha256_file_hex(&spec_path).as_deref() != Some(sg.gemspec_sha256.as_str()) {
             return None;
         }
+        output.precomputed_sha256s.insert(
+            spec_path.to_string_lossy().into_owned(),
+            sg.gemspec_sha256.clone(),
+        );
         if sha256_file_hex(&rb_path).as_deref() != Some(sg.sqlite3_rb_sha256.as_str()) {
             return None;
         }
+        output.precomputed_sha256s.insert(
+            rb_path.to_string_lossy().into_owned(),
+            sg.sqlite3_rb_sha256.clone(),
+        );
         let mut ext_set: BTreeSet<String> =
             entry.abs_ext_files.iter().map(|f| f.path.clone()).collect();
         for rel_ext in &sg.rel_ext_files {
@@ -2555,7 +2671,11 @@ fn read_direct_ruby_cache(
             {
                 return None;
             }
-            ext_set.insert(canon_str.into_owned());
+            let canon_owned = canon_str.into_owned();
+            output
+                .precomputed_sha256s
+                .insert(canon_owned.clone(), rel_ext.sha256.clone());
+            ext_set.insert(canon_owned);
         }
         output.ext_files = ext_set.into_iter().collect();
     } else if entry.sqlite_gem.is_some() {
@@ -2572,7 +2692,7 @@ fn write_direct_ruby_cache(
     bundle_cfg: &BundleConfig,
     sqlite_autoreq: bool,
     sqlite_candidates: &str,
-) {
+) -> BTreeMap<String, String> {
     write_direct_ruby_cache_at(
         dirs,
         key,
@@ -2582,7 +2702,7 @@ fn write_direct_ruby_cache(
         sqlite_autoreq,
         sqlite_candidates,
         current_unix_secs(),
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2595,7 +2715,8 @@ fn write_direct_ruby_cache_at(
     sqlite_autoreq: bool,
     sqlite_candidates: &str,
     written_at_sec: i64,
-) {
+) -> BTreeMap<String, String> {
+    let mut precomputed = BTreeMap::new();
     let sqlite_root_and_fn = if sqlite_autoreq {
         let Some((root, found_fn)) = locate_sqlite_gem_root(
             bundle_cfg,
@@ -2604,10 +2725,10 @@ fn write_direct_ruby_cache_at(
             sqlite_candidates,
             input.env,
         ) else {
-            return;
+            return precomputed;
         };
         if output.sqlite_loaded_full_name.as_deref() != Some(found_fn.as_str()) {
-            return;
+            return precomputed;
         }
         Some((root, found_fn))
     } else {
@@ -2629,26 +2750,29 @@ fn write_direct_ruby_cache_at(
         {
             let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
             let Some(stat) = stat_fingerprint(&canon) else {
-                return;
+                return precomputed;
             };
             let Some(sha) = sha256_file_hex(&canon) else {
-                return;
+                return precomputed;
             };
+            let origin_path = canon.to_string_lossy().into_owned();
+            precomputed.insert(ext.clone(), sha.clone());
+            precomputed.insert(origin_path.clone(), sha.clone());
             sqlite_rel_ext_files.push(CachedRelExtFile {
                 rel_path: rel.to_string_lossy().into_owned(),
                 sha256: sha,
                 stat,
-                origin_path: canon.to_string_lossy().into_owned(),
+                origin_path,
             });
             continue;
         }
         // Refuse to cache if an external shared library lives inside the repo
         // outside the sqlite3 gem root (would not be portable across clones).
         if path_inside_any(p, &project_roots) {
-            return;
+            return precomputed;
         }
         let Some(tracked) = collect_tracked_file_at(p, false, written_at_sec) else {
-            return;
+            return precomputed;
         };
         abs_ext_files.push(tracked);
     }
@@ -2665,8 +2789,16 @@ fn write_direct_ruby_cache_at(
         let (Some(gemspec_sha256), Some(sqlite3_rb_sha256)) =
             (sha256_file_hex(&spec_path), sha256_file_hex(&rb_path))
         else {
-            return;
+            return precomputed;
         };
+        precomputed.insert(
+            spec_path.to_string_lossy().into_owned(),
+            gemspec_sha256.clone(),
+        );
+        precomputed.insert(
+            rb_path.to_string_lossy().into_owned(),
+            sqlite3_rb_sha256.clone(),
+        );
         sqlite_rel_ext_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         sqlite_rel_ext_files.dedup_by(|a, b| a.rel_path == b.rel_path);
         Some(CachedSqliteGem {
@@ -2686,6 +2818,7 @@ fn write_direct_ruby_cache_at(
         sqlite_gem,
     };
     write_checked_cache(dirs, key, &entry);
+    precomputed
 }
 
 fn run_direct_ruby_cached(
@@ -2724,9 +2857,9 @@ fn run_direct_ruby_cached(
     ) {
         return Some(hit);
     }
-    let out = run_direct_ruby(input, bundle_cfg, sqlite_autoreq, sqlite_candidates, ar_ver)?;
+    let mut out = run_direct_ruby(input, bundle_cfg, sqlite_autoreq, sqlite_candidates, ar_ver)?;
     if !cache_dirs.is_empty() {
-        write_direct_ruby_cache(
+        out.precomputed_sha256s = write_direct_ruby_cache(
             &cache_dirs,
             &key,
             &out,
@@ -3626,6 +3759,7 @@ BUNDLED WITH
             sqlite_loaded_full_name: Some("sqlite3-2.9.0-x86_64-linux-gnu".into()),
             db_adapters: "sqlite3".into(),
             ext_files: vec![ext_sys.to_string(), so_a.to_string()],
+            precomputed_sha256s: BTreeMap::new(),
         };
 
         let gemfile_a = clone_a.join("Gemfile");
@@ -3850,6 +3984,7 @@ BUNDLED WITH
             sqlite_loaded_full_name: Some("sqlite3-2.9.0-x86_64-linux-gnu".into()),
             db_adapters: "sqlite3".into(),
             ext_files: vec![ext_sys.to_string(), so_a.to_string()],
+            precomputed_sha256s: BTreeMap::new(),
         };
 
         let gemfile_a = clone_a.join("Gemfile");
