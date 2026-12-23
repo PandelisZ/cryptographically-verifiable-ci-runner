@@ -30,7 +30,7 @@
 //! One pytest process per test file, for attestation (`run_collect`) and in
 //! CI (`run_plain` with files), so both see the same per-file isolation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -628,6 +628,16 @@ impl PytestAdapter {
         let tmp = tempfile::Builder::new().prefix("vci-probe-").tempdir()?;
         let script = utf8_tmp(&tmp)?.join("vci_probe.py");
         std::fs::write(&script, PROBE_SCRIPT)?;
+
+        if let Some((probe, line, deps)) = self.try_direct_venv_probe(env, &script) {
+            if let Some(key) = cache_key.as_deref()
+                && !cache_dirs.is_empty()
+            {
+                write_pytest_probe_cache(&cache_dirs, key, &line, &deps);
+            }
+            return Ok(probe);
+        }
+
         let mut cmd = self.probe_cmd(env, &script);
         let _s = vci_core::span!(info, "vci.adapter.tool", tool = "uv run python (probe)");
         let out = cmd.output().map_err(|e| self.not_installed(e))?;
@@ -1432,6 +1442,892 @@ impl PytestAdapter {
 
         Some(hex::encode(h.finalize()))
     }
+
+    /// Cold-start fast-path when the warm probe cache misses (e.g. a fresh CI
+    /// runner where `uv sync --locked` already populated `.venv`): if `.venv`
+    /// is verified to match `pyproject.toml` and `uv.lock` with `--locked` and
+    /// `--exact` parity (and no overriding `uv` config/env is active), run
+    /// `.venv/bin/python <script>` directly instead of spawning `uv run`.
+    /// Returns `None` on any deviation or mismatch so the caller falls back to
+    /// `uv run --locked --exact --no-env-file`.
+    fn try_direct_venv_probe(
+        &self,
+        env: &ChildEnv,
+        script: &Utf8Path,
+    ) -> Option<(EnvProbe, String, PytestProbeDeps)> {
+        if direct_venv_probe_disabled(env) {
+            return None;
+        }
+        // Never bypass a custom VCI_UV wrapper; require native `uv` on PATH so
+        // missing-uv errors still surface through `not_installed`.
+        if self.uv != OsStr::new("uv") {
+            return None;
+        }
+        resolve_native_executable(&self.uv, env)?;
+
+        if !direct_venv_env_and_config_clean(&self.project_dir, env) {
+            return None;
+        }
+
+        let venv_raw = self.project_dir.join(".venv");
+        if !venv_raw.is_dir() {
+            return None;
+        }
+        let canon_venv = venv_raw.canonicalize_utf8().ok()?;
+        let pyvenv = parse_pyvenv_cfg(canon_venv.join("pyvenv.cfg").as_std_path())?;
+        if pyvenv.get("uv").is_none_or(|v| v.is_empty()) {
+            return None;
+        }
+        if pyvenv.get("implementation").is_some_and(|v| v != "CPython") {
+            return None;
+        }
+        if pyvenv
+            .get("include-system-site-packages")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+        {
+            return None;
+        }
+        let py_ver_str = pyvenv.get("version_info")?;
+        let py_ver = parse_py_version_3(py_ver_str)?;
+        let home = pyvenv.get("home").filter(|v| !v.is_empty())?;
+        if !python_preference_matches_home(env, home) {
+            return None;
+        }
+        if !python_version_pin_matches(&self.project_dir, py_ver_str) {
+            return None;
+        }
+
+        let (bin_dir, py_exe) = if cfg!(windows) {
+            let b = canon_venv.join("Scripts");
+            let e = b.join("python.exe");
+            (b, e)
+        } else {
+            let b = canon_venv.join("bin");
+            let e = b.join("python");
+            (b, e)
+        };
+        native_binary_identity_at(py_exe.as_std_path())?;
+
+        let expected_dists = verify_pyproject_lock_and_expected_dists(&self.project_dir, py_ver)?;
+        let installed_dists = read_exact_venv_site_packages(&canon_venv, py_ver)?;
+        if installed_dists != expected_dists {
+            return None;
+        }
+
+        let mut cmd = Command::new(py_exe.as_str());
+        cmd.current_dir(&self.project_dir)
+            .arg(script.as_str())
+            .stdin(Stdio::null());
+        apply_env(&mut cmd, env);
+        let new_path = prepend_path_dir(bin_dir.as_std_path(), env_var(env, "PATH").as_deref())?;
+        cmd.env("PATH", new_path)
+            .env("VIRTUAL_ENV", canon_venv.as_str())
+            .env_remove("PYTHONPATH")
+            .env_remove("PYTHONPYCACHEPREFIX")
+            .env_remove("UV_ENV_FILE")
+            .env("UV_NO_ENV_FILE", "1")
+            .env("PYTHONDONTWRITEBYTECODE", "1");
+
+        let out = {
+            let _s = vci_core::span!(
+                info,
+                "vci.adapter.tool",
+                tool = "python (direct venv probe)"
+            );
+            cmd.output().ok()?
+        };
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let line = stdout
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("VCI-PROBE "))?
+            .to_owned();
+        let deps_line = stdout
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("VCI-PROBE-DEPS "))?;
+        let deps = serde_json::from_str::<PytestProbeDeps>(deps_line).ok()?;
+        let probe = parse_probe(&line).ok()?;
+
+        // Post-check: the interpreter really ran inside this `.venv` and
+        // `importlib.metadata` reported the exact distribution set `uv.lock`
+        // predicted. Otherwise fall back to `uv run`.
+        let reported_prefix = Utf8Path::new(&probe.prefix).canonicalize_utf8().ok()?;
+        if reported_prefix != canon_venv || probe.dists != expected_dists {
+            return None;
+        }
+        Some((probe, line, deps))
+    }
+}
+
+const PYTEST_DIRECT_PROBE_ENV: &str = "VCI_PYTEST_DIRECT_PROBE";
+
+fn direct_venv_probe_disabled(env: &ChildEnv) -> bool {
+    let is_zero = |v: Option<OsString>| v.as_deref() == Some(OsStr::new("0"));
+    is_zero(env_var(env, PYTEST_DIRECT_PROBE_ENV))
+        || is_zero(std::env::var_os(PYTEST_DIRECT_PROBE_ENV))
+}
+
+fn non_empty_env(env: &ChildEnv, key: &str) -> bool {
+    env_var(env, key).is_some_and(|v| !v.is_empty())
+}
+
+fn direct_venv_env_and_config_clean(project_dir: &Utf8Path, env: &ChildEnv) -> bool {
+    for k in [
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "CONDA_DEFAULT_ENV",
+        "UV_PROJECT_ENVIRONMENT",
+        "UV_PYTHON",
+        "UV_NO_SYNC",
+        "UV_FROZEN",
+        "UV_CONFIG_FILE",
+        "UV_DEFAULT_GROUPS",
+        "UV_GROUP",
+        "UV_EXTRA",
+        "UV_ALL_EXTRAS",
+        "UV_NO_DEV",
+        "UV_ACTIVE",
+        "UV_NO_DEFAULT_GROUPS",
+        "UV_MANAGED_PYTHON",
+        "UV_NO_MANAGED_PYTHON",
+        "UV_SYSTEM_PYTHON",
+    ] {
+        if non_empty_env(env, k) {
+            return false;
+        }
+    }
+
+    let git_repo = find_git_repo(project_dir);
+    let stop_root = git_repo
+        .as_ref()
+        .map(|g| g.root.as_path())
+        .unwrap_or(project_dir);
+    for dir in project_dir.ancestors() {
+        if dir.join("uv.toml").exists() || dir.join(".python-versions").exists() {
+            return false;
+        }
+        if dir != project_dir && dir.join(".python-version").exists() {
+            return false;
+        }
+        if dir == stop_root {
+            break;
+        }
+    }
+    if let Some(xdg) = env_var(env, "XDG_CONFIG_HOME").filter(|v| !v.is_empty())
+        && PathBuf::from(xdg).join("uv").join("uv.toml").exists()
+    {
+        return false;
+    }
+    if let Some(home) = env_var(env, "HOME").filter(|v| !v.is_empty())
+        && PathBuf::from(home)
+            .join(".config")
+            .join("uv")
+            .join("uv.toml")
+            .exists()
+    {
+        return false;
+    }
+    true
+}
+
+fn parse_pyvenv_cfg(path: &Path) -> Option<BTreeMap<String, String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (k, v) = line.split_once('=')?;
+        out.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+    }
+    Some(out)
+}
+
+fn parse_py_version_3(s: &str) -> Option<(u32, u32, u32)> {
+    let mut it = s.trim().split('.');
+    let maj: u32 = it.next()?.parse().ok()?;
+    let min: u32 = it.next()?.parse().ok()?;
+    let pat: u32 = it.next()?.parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some((maj, min, pat))
+}
+
+fn python_preference_matches_home(env: &ChildEnv, home: &str) -> bool {
+    let Some(pref) = env_var(env, "UV_PYTHON_PREFERENCE").filter(|v| !v.is_empty()) else {
+        return true;
+    };
+    let pref = pref.to_string_lossy();
+    if pref == "managed" {
+        return true;
+    }
+    if pref != "only-managed" {
+        return false;
+    }
+    let canon_home = std::fs::canonicalize(home).unwrap_or_else(|_| PathBuf::from(home));
+    if let Some(install_dir) = env_var(env, "UV_PYTHON_INSTALL_DIR").filter(|v| !v.is_empty()) {
+        let canon_dir =
+            std::fs::canonicalize(&install_dir).unwrap_or_else(|_| PathBuf::from(install_dir));
+        return canon_home.starts_with(&canon_dir);
+    }
+    if let Some(xdg_data) = env_var(env, "XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        let d = PathBuf::from(xdg_data).join("uv").join("python");
+        let cd = std::fs::canonicalize(&d).unwrap_or(d);
+        if canon_home.starts_with(&cd) {
+            return true;
+        }
+    }
+    if let Some(home_dir) = env_var(env, "HOME").filter(|v| !v.is_empty()) {
+        let d = PathBuf::from(home_dir)
+            .join(".local")
+            .join("share")
+            .join("uv")
+            .join("python");
+        let cd = std::fs::canonicalize(&d).unwrap_or(d);
+        if canon_home.starts_with(&cd) {
+            return true;
+        }
+    }
+    false
+}
+
+fn python_version_pin_matches(project_dir: &Utf8Path, py_ver_str: &str) -> bool {
+    let pin_path = project_dir.join(".python-version");
+    if !pin_path.exists() {
+        return true;
+    }
+    let Ok(text) = std::fs::read_to_string(&pin_path) else {
+        return false;
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if lines.len() != 1 {
+        return false;
+    }
+    parse_py_version_3(lines[0]).is_some() && lines[0] == py_ver_str
+}
+
+fn prepend_path_dir(dir: &Path, existing: Option<&OsStr>) -> Option<OsString> {
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Some(p) = existing {
+        dirs.extend(std::env::split_paths(p));
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+fn pep503_norm(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut last_dash = false;
+    for ch in name.chars() {
+        if ch == '-' || ch == '_' || ch == '.' {
+            if !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        }
+    }
+    out
+}
+
+fn parse_simple_req(s: &str) -> Option<(String, String)> {
+    let s = s.trim();
+    // Bail on markers, extras, direct URLs, or quotes.
+    if s.is_empty()
+        || s.contains(';')
+        || s.contains('[')
+        || s.contains(']')
+        || s.contains('@')
+        || s.contains('(')
+        || s.contains(')')
+    {
+        return None;
+    }
+    let split = s
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.')
+        .unwrap_or(s.len());
+    let name = &s[..split];
+    if name.is_empty() {
+        return None;
+    }
+    let spec: String = s[split..]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    Some((pep503_norm(name), spec))
+}
+
+fn parse_lock_metadata_reqs(val: Option<&toml::Value>) -> Option<Vec<(String, String)>> {
+    let Some(val) = val else {
+        return Some(Vec::new());
+    };
+    let arr = val.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let tbl = item.as_table()?;
+        for forbidden in ["marker", "extras", "editable", "path", "url", "git"] {
+            if tbl.contains_key(forbidden) {
+                return None;
+            }
+        }
+        let name = pep503_norm(tbl.get("name")?.as_str()?);
+        let spec: String = tbl
+            .get("specifier")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        out.push((name, spec));
+    }
+    out.sort();
+    Some(out)
+}
+
+fn check_requires_python(spec: &str, py_ver: (u32, u32, u32)) -> Option<bool> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Some(true);
+    }
+    for raw_clause in spec.split(',') {
+        let clause: String = raw_clause
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if clause.is_empty() {
+            return None;
+        }
+        let (op, ver_str) = if let Some(v) = clause.strip_prefix(">=") {
+            (">=", v)
+        } else if let Some(v) = clause.strip_prefix("<=") {
+            ("<=", v)
+        } else if let Some(v) = clause.strip_prefix("==") {
+            ("==", v)
+        } else if let Some(v) = clause.strip_prefix("!=") {
+            ("!=", v)
+        } else if let Some(v) = clause.strip_prefix('>') {
+            (">", v)
+        } else if let Some(v) = clause.strip_prefix('<') {
+            ("<", v)
+        } else {
+            return None;
+        };
+        if ver_str.contains('*') {
+            return None;
+        }
+        let rhs = parse_version_tuple(ver_str)?;
+        let lhs = vec![py_ver.0, py_ver.1, py_ver.2];
+        if !cmp_version_tuples(&lhs, &rhs, op)? {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn parse_version_tuple(s: &str) -> Option<Vec<u32>> {
+    let parts: Vec<&str> = s.trim().split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for p in parts {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums.push(p.parse::<u32>().ok()?);
+    }
+    Some(nums)
+}
+
+fn cmp_version_tuples(lhs: &[u32], rhs: &[u32], op: &str) -> Option<bool> {
+    let len = lhs.len().max(rhs.len());
+    let mut ord = std::cmp::Ordering::Equal;
+    for i in 0..len {
+        let a = *lhs.get(i).unwrap_or(&0);
+        let b = *rhs.get(i).unwrap_or(&0);
+        if a != b {
+            ord = a.cmp(&b);
+            break;
+        }
+    }
+    Some(match op {
+        "==" => ord == std::cmp::Ordering::Equal,
+        "!=" => ord != std::cmp::Ordering::Equal,
+        "<" => ord == std::cmp::Ordering::Less,
+        "<=" => ord != std::cmp::Ordering::Greater,
+        ">" => ord == std::cmp::Ordering::Greater,
+        ">=" => ord != std::cmp::Ordering::Less,
+        _ => return None,
+    })
+}
+
+fn current_sys_platform() -> Option<&'static str> {
+    match std::env::consts::OS {
+        "linux" => Some("linux"),
+        "macos" => Some("darwin"),
+        "windows" => Some("win32"),
+        _ => None,
+    }
+}
+
+fn current_os_name() -> Option<&'static str> {
+    match std::env::consts::OS {
+        "linux" | "macos" => Some("posix"),
+        "windows" => Some("nt"),
+        _ => None,
+    }
+}
+
+fn current_platform_system() -> Option<&'static str> {
+    match std::env::consts::OS {
+        "linux" => Some("Linux"),
+        "macos" => Some("Darwin"),
+        "windows" => Some("Windows"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MarkerTok {
+    LParen,
+    RParen,
+    And,
+    Or,
+    Op(String),
+    Ident(String),
+    Str(String),
+}
+
+fn lex_pep508_marker(input: &str) -> Option<Vec<MarkerTok>> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'(' => {
+                out.push(MarkerTok::LParen);
+                i += 1;
+            }
+            b')' => {
+                out.push(MarkerTok::RParen);
+                i += 1;
+            }
+            b'\'' | b'"' => {
+                let quote = b;
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        return None;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                out.push(MarkerTok::Str(input[start..i].to_owned()));
+                i += 1;
+            }
+            b'=' | b'!' | b'<' | b'>' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    out.push(MarkerTok::Op(input[i..i + 2].to_owned()));
+                    i += 2;
+                } else if b == b'<' || b == b'>' {
+                    out.push(MarkerTok::Op(input[i..i + 1].to_owned()));
+                    i += 1;
+                } else {
+                    return None;
+                }
+            }
+            _ if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &input[start..i];
+                match word {
+                    "and" => out.push(MarkerTok::And),
+                    "or" => out.push(MarkerTok::Or),
+                    "in" | "not" => return None,
+                    _ => out.push(MarkerTok::Ident(word.to_owned())),
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone)]
+enum MarkerVal {
+    Str(String),
+    Ver(Vec<u32>),
+}
+
+fn eval_marker_atom(tok: &MarkerTok, py_ver: (u32, u32, u32)) -> Option<MarkerVal> {
+    match tok {
+        MarkerTok::Str(s) => Some(MarkerVal::Str(s.clone())),
+        MarkerTok::Ident(id) => match id.as_str() {
+            "sys_platform" => Some(MarkerVal::Str(current_sys_platform()?.to_owned())),
+            "os_name" => Some(MarkerVal::Str(current_os_name()?.to_owned())),
+            "platform_system" => Some(MarkerVal::Str(current_platform_system()?.to_owned())),
+            "implementation_name" => Some(MarkerVal::Str("cpython".to_owned())),
+            "python_full_version" => Some(MarkerVal::Ver(vec![py_ver.0, py_ver.1, py_ver.2])),
+            "python_version" => Some(MarkerVal::Ver(vec![py_ver.0, py_ver.1])),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn eval_marker_or(toks: &[MarkerTok], pos: &mut usize, py_ver: (u32, u32, u32)) -> Option<bool> {
+    let mut lhs = eval_marker_and(toks, pos, py_ver)?;
+    while matches!(toks.get(*pos), Some(MarkerTok::Or)) {
+        *pos += 1;
+        let rhs = eval_marker_and(toks, pos, py_ver)?;
+        lhs = lhs || rhs;
+    }
+    Some(lhs)
+}
+
+fn eval_marker_and(toks: &[MarkerTok], pos: &mut usize, py_ver: (u32, u32, u32)) -> Option<bool> {
+    let mut lhs = eval_marker_primary(toks, pos, py_ver)?;
+    while matches!(toks.get(*pos), Some(MarkerTok::And)) {
+        *pos += 1;
+        let rhs = eval_marker_primary(toks, pos, py_ver)?;
+        lhs = lhs && rhs;
+    }
+    Some(lhs)
+}
+
+fn eval_marker_primary(
+    toks: &[MarkerTok],
+    pos: &mut usize,
+    py_ver: (u32, u32, u32),
+) -> Option<bool> {
+    if matches!(toks.get(*pos), Some(MarkerTok::LParen)) {
+        *pos += 1;
+        let v = eval_marker_or(toks, pos, py_ver)?;
+        if !matches!(toks.get(*pos), Some(MarkerTok::RParen)) {
+            return None;
+        }
+        *pos += 1;
+        return Some(v);
+    }
+    let lhs = eval_marker_atom(toks.get(*pos)?, py_ver)?;
+    *pos += 1;
+    let MarkerTok::Op(op) = toks.get(*pos)? else {
+        return None;
+    };
+    *pos += 1;
+    let rhs = eval_marker_atom(toks.get(*pos)?, py_ver)?;
+    *pos += 1;
+    match (lhs, rhs) {
+        (MarkerVal::Ver(a), MarkerVal::Str(b)) => {
+            cmp_version_tuples(&a, &parse_version_tuple(&b)?, op)
+        }
+        (MarkerVal::Str(a), MarkerVal::Ver(b)) => {
+            cmp_version_tuples(&parse_version_tuple(&a)?, &b, op)
+        }
+        (MarkerVal::Ver(a), MarkerVal::Ver(b)) => cmp_version_tuples(&a, &b, op),
+        (MarkerVal::Str(a), MarkerVal::Str(b)) => match op.as_str() {
+            "==" => Some(a == b),
+            "!=" => Some(a != b),
+            _ => None,
+        },
+    }
+}
+
+fn eval_pep508_marker(marker: &str, py_ver: (u32, u32, u32)) -> Option<bool> {
+    let toks = lex_pep508_marker(marker)?;
+    if toks.is_empty() {
+        return None;
+    }
+    let mut pos = 0;
+    let val = eval_marker_or(&toks, &mut pos, py_ver)?;
+    (pos == toks.len()).then_some(val)
+}
+
+#[derive(Debug, Deserialize)]
+struct UvLockFile {
+    version: u32,
+    #[serde(default, rename = "requires-python")]
+    requires_python: Option<String>,
+    #[serde(default)]
+    package: Vec<UvLockPackage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UvLockPackage {
+    name: String,
+    #[serde(default)]
+    version: String,
+    source: toml::Table,
+    #[serde(default)]
+    dependencies: Vec<UvLockDep>,
+    #[serde(default, rename = "dev-dependencies")]
+    dev_dependencies: BTreeMap<String, Vec<UvLockDep>>,
+    #[serde(default)]
+    metadata: Option<toml::Table>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UvLockDep {
+    name: String,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    marker: Option<String>,
+    #[serde(default)]
+    extra: Option<String>,
+}
+
+/// Verify `pyproject.toml` matches `uv.lock` (`--locked` parity) and walk the
+/// lockfile dependency graph for `py_ver` to compute the exact distribution map
+/// (`name -> versions`) expected in `.venv`. Returns `None` on any unsupported
+/// feature or mismatch.
+fn verify_pyproject_lock_and_expected_dists(
+    project_dir: &Utf8Path,
+    py_ver: (u32, u32, u32),
+) -> Option<BTreeMap<String, Vec<String>>> {
+    let pyproject_text = std::fs::read_to_string(project_dir.join("pyproject.toml")).ok()?;
+    let pyproject: toml::Table = toml::from_str(&pyproject_text).ok()?;
+    if pyproject.contains_key("build-system") {
+        return None;
+    }
+    let uv_tbl = pyproject.get("tool")?.as_table()?.get("uv")?.as_table()?;
+    if uv_tbl.get("package").and_then(toml::Value::as_bool) != Some(false) {
+        return None;
+    }
+    for forbidden in [
+        "workspace",
+        "sources",
+        "dev-dependencies",
+        "default-groups",
+        "override-dependencies",
+        "constraint-dependencies",
+        "conflicts",
+    ] {
+        if uv_tbl.contains_key(forbidden) {
+            return None;
+        }
+    }
+
+    let proj_tbl = pyproject.get("project")?.as_table()?;
+    if let Some(opt) = proj_tbl
+        .get("optional-dependencies")
+        .and_then(toml::Value::as_table)
+        && !opt.is_empty()
+    {
+        return None;
+    }
+    let proj_name = pep503_norm(proj_tbl.get("name")?.as_str()?);
+    let proj_req_py = proj_tbl
+        .get("requires-python")
+        .and_then(toml::Value::as_str);
+
+    let mut proj_deps = Vec::new();
+    if let Some(arr) = proj_tbl.get("dependencies").and_then(toml::Value::as_array) {
+        for item in arr {
+            proj_deps.push(parse_simple_req(item.as_str()?)?);
+        }
+    }
+    proj_deps.sort();
+
+    let mut proj_dev = Vec::new();
+    if let Some(groups) = pyproject
+        .get("dependency-groups")
+        .and_then(toml::Value::as_table)
+        && let Some(arr) = groups.get("dev").and_then(toml::Value::as_array)
+    {
+        for item in arr {
+            proj_dev.push(parse_simple_req(item.as_str()?)?);
+        }
+    }
+    proj_dev.sort();
+
+    let lock_text = std::fs::read_to_string(project_dir.join("uv.lock")).ok()?;
+    let lock: UvLockFile = toml::from_str(&lock_text).ok()?;
+    if lock.version != 1 {
+        return None;
+    }
+    if proj_req_py != lock.requires_python.as_deref() {
+        return None;
+    }
+    if let Some(req_py) = lock.requires_python.as_deref()
+        && !check_requires_python(req_py, py_ver)?
+    {
+        return None;
+    }
+
+    // Locate the unique virtual root package.
+    let mut root_idx: Option<usize> = None;
+    let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, pkg) in lock.package.iter().enumerate() {
+        let is_virtual_dot = pkg.source.get("virtual").and_then(toml::Value::as_str) == Some(".");
+        if is_virtual_dot {
+            if root_idx.is_some() || pep503_norm(&pkg.name) != proj_name {
+                return None;
+            }
+            root_idx = Some(i);
+        } else {
+            by_name.entry(pep503_norm(&pkg.name)).or_default().push(i);
+        }
+    }
+    let root = &lock.package[root_idx?];
+
+    // Check `--locked` parity between pyproject.toml and uv.lock metadata.
+    let meta = root.metadata.as_ref();
+    let lock_req_dist = parse_lock_metadata_reqs(meta.and_then(|m| m.get("requires-dist")))?;
+    let lock_req_dev = parse_lock_metadata_reqs(
+        meta.and_then(|m| m.get("requires-dev"))
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("dev")),
+    )?;
+    if proj_deps != lock_req_dist || proj_dev != lock_req_dev {
+        return None;
+    }
+
+    // Walk active dependency closure from root's dependencies + dev group.
+    let mut expected: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut visited: BTreeSet<usize> = BTreeSet::new();
+    let mut queue: Vec<&UvLockDep> = Vec::new();
+    queue.extend(root.dependencies.iter());
+    if let Some(dev_deps) = root.dev_dependencies.get("dev") {
+        queue.extend(dev_deps.iter());
+    }
+    while let Some(dep) = queue.pop() {
+        if dep.extra.is_some() {
+            return None;
+        }
+        if let Some(marker) = dep.marker.as_deref()
+            && !eval_pep508_marker(marker, py_ver)?
+        {
+            continue;
+        }
+        let norm = pep503_norm(&dep.name);
+        let cands = by_name.get(&norm)?;
+        let mut matched: Option<usize> = None;
+        for &idx in cands {
+            let p = &lock.package[idx];
+            if dep.version.as_deref().is_some_and(|v| p.version != v) {
+                continue;
+            }
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(idx);
+        }
+        let idx = matched?;
+        if !visited.insert(idx) {
+            continue;
+        }
+        let pkg = &lock.package[idx];
+        // Require a simple registry package (no editable/path/git/url).
+        if pkg.source.len() != 1 || pkg.source.get("registry").is_none() || pkg.version.is_empty() {
+            return None;
+        }
+        let vs = expected.entry(pep503_norm(&pkg.name)).or_default();
+        if !vs.contains(&pkg.version) {
+            vs.push(pkg.version.clone());
+            vs.sort();
+        }
+        queue.extend(pkg.dependencies.iter());
+    }
+    Some(expected)
+}
+
+fn read_dist_info_metadata(path: &Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut name: Option<String> = None;
+    let mut version: Option<String> = None;
+    for line in text.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(v) = line.strip_prefix("Name:") {
+            name = Some(pep503_norm(v.trim()));
+        } else if let Some(v) = line.strip_prefix("Version:") {
+            version = Some(v.trim().to_owned());
+        }
+        if name.is_some() && version.is_some() {
+            break;
+        }
+    }
+    Some((name?, version?))
+}
+
+fn read_exact_venv_site_packages(
+    canon_venv: &Utf8Path,
+    py_ver: (u32, u32, u32),
+) -> Option<BTreeMap<String, Vec<String>>> {
+    let site_packages = if cfg!(windows) {
+        canon_venv.join("Lib").join("site-packages")
+    } else {
+        let lib_dir = canon_venv.join("lib");
+        let expected_py = format!("python{}.{}", py_ver.0, py_ver.1);
+        for ent in std::fs::read_dir(&lib_dir).ok()? {
+            let ent = ent.ok()?;
+            let n = ent.file_name().to_str()?.to_owned();
+            if n.starts_with("python") && n != expected_py {
+                return None;
+            }
+        }
+        lib_dir.join(expected_py).join("site-packages")
+    };
+    if !site_packages.is_dir() {
+        return None;
+    }
+
+    let mut installed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for ent in std::fs::read_dir(&site_packages).ok()? {
+        let ent = ent.ok()?;
+        let name = ent.file_name().to_str()?.to_owned();
+        if name == "_virtualenv.pth" {
+            let text = std::fs::read_to_string(ent.path()).ok()?;
+            if text.trim() != "import _virtualenv" {
+                return None;
+            }
+            continue;
+        }
+        if name.ends_with(".pth")
+            || name.ends_with(".egg")
+            || name.ends_with(".egg-info")
+            || name == "sitecustomize.py"
+            || name == "usercustomize.py"
+        {
+            return None;
+        }
+        if name.ends_with(".dist-info") {
+            let ft = ent.file_type().ok()?;
+            if !ft.is_dir() {
+                return None;
+            }
+            let (pkg_name, pkg_ver) = read_dist_info_metadata(&ent.path().join("METADATA"))?;
+            let vs = installed.entry(pkg_name).or_default();
+            if !vs.contains(&pkg_ver) {
+                vs.push(pkg_ver);
+                vs.sort();
+            }
+        }
+    }
+    Some(installed)
 }
 
 const PYTEST_PROBE_CACHE_BUCKET: &str = "pytest-probe-v1";
@@ -2749,5 +3645,115 @@ mod tests {
         std::fs::write(extra.join("METADATA"), "Name: evil\nVersion: 1.0\n").unwrap();
         let d3 = dir_dist_fingerprint(&site).unwrap();
         assert_ne!(d3, d2);
+    }
+
+    #[test]
+    fn pep508_marker_and_requires_python_evaluator() {
+        assert_eq!(
+            eval_pep508_marker("python_full_version < '3.11'", (3, 14, 4)),
+            Some(false)
+        );
+        assert_eq!(
+            eval_pep508_marker("python_full_version >= '3.11'", (3, 14, 4)),
+            Some(true)
+        );
+        assert_eq!(
+            eval_pep508_marker("python_version == '3.14'", (3, 14, 4)),
+            Some(true)
+        );
+        assert_eq!(
+            eval_pep508_marker(
+                "sys_platform == 'win32' or python_full_version < '3.10'",
+                (3, 14, 4)
+            ),
+            Some(cfg!(windows))
+        );
+        assert_eq!(
+            eval_pep508_marker(
+                "(os_name == 'posix' and python_version >= '3.12')",
+                (3, 14, 4)
+            ),
+            Some(!cfg!(windows))
+        );
+        // Unknown variables or unsupported operators bail out safely (`None`).
+        assert_eq!(
+            eval_pep508_marker("platform_machine == 'x86_64'", (3, 14, 4)),
+            None
+        );
+        assert_eq!(
+            eval_pep508_marker("'linux' in sys_platform", (3, 14, 4)),
+            None
+        );
+
+        assert_eq!(check_requires_python(">=3.10", (3, 14, 4)), Some(true));
+        assert_eq!(check_requires_python(">=3.15", (3, 14, 4)), Some(false));
+        assert_eq!(
+            check_requires_python(">=3.10,<3.15", (3, 14, 4)),
+            Some(true)
+        );
+        assert_eq!(check_requires_python("~=3.14", (3, 14, 4)), None);
+        assert_eq!(pep503_norm("Typing_Extensions"), "typing-extensions");
+    }
+
+    #[test]
+    fn direct_venv_probe_matches_uv_run_and_falls_back_on_mismatch() {
+        let demo = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("demo/pytest-app");
+        if !demo.join(".venv/pyvenv.cfg").is_file()
+            || Command::new("uv").arg("--version").output().is_err()
+        {
+            return;
+        }
+        let adapter = PytestAdapter::new(&demo);
+        let tmp = tempfile::tempdir().unwrap();
+        let script = utf8_tmp(&tmp).unwrap().join("vci_probe.py");
+        std::fs::write(&script, PROBE_SCRIPT).unwrap();
+
+        let (direct_probe, _, _) = adapter
+            .try_direct_venv_probe(&None, &script)
+            .expect("synced demo/pytest-app .venv should satisfy direct venv probe");
+
+        // Compare byte-for-byte against live `uv run --locked --exact`.
+        let mut fallback_vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        fallback_vars.push(("VCI_PYTEST_PROBE_CACHE".into(), "0".into()));
+        fallback_vars.push(("VCI_PYTEST_DIRECT_PROBE".into(), "0".into()));
+        let uv_probe = adapter.run_probe(&Some(fallback_vars)).unwrap();
+        assert_eq!(direct_probe.versions, uv_probe.versions);
+        assert_eq!(direct_probe.dists, uv_probe.dists);
+        assert_eq!(direct_probe.prefix, uv_probe.prefix);
+        assert_eq!(direct_probe.base_prefix, uv_probe.base_prefix);
+
+        // Opt-out and overriding env vars force fallback (`None`).
+        let mut opt_out: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        opt_out.push(("VCI_PYTEST_DIRECT_PROBE".into(), "0".into()));
+        assert!(
+            adapter
+                .try_direct_venv_probe(&Some(opt_out), &script)
+                .is_none()
+        );
+
+        let mut with_venv: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        with_venv.push(("VIRTUAL_ENV".into(), "/tmp/other".into()));
+        assert!(
+            adapter
+                .try_direct_venv_probe(&Some(with_venv), &script)
+                .is_none()
+        );
+
+        // Copy pyproject.toml + uv.lock into a temp dir and mutate pyproject.toml -> must reject (`--locked` parity).
+        let copy = tempfile::tempdir().unwrap();
+        let cdir = Utf8PathBuf::from_path_buf(copy.path().to_owned()).unwrap();
+        let pyproject = std::fs::read_to_string(demo.join("pyproject.toml")).unwrap();
+        std::fs::write(
+            cdir.join("pyproject.toml"),
+            pyproject.replace("idna==3.20", "idna==3.19"),
+        )
+        .unwrap();
+        std::fs::copy(demo.join("uv.lock"), cdir.join("uv.lock")).unwrap();
+        assert!(verify_pyproject_lock_and_expected_dists(&cdir, (3, 14, 4)).is_none());
     }
 }
