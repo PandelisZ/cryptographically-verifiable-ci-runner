@@ -44,8 +44,27 @@ export const PACKAGE_DIRS = (() => {
 
 /** @type {Map<string, boolean>} */
 const ownCache = new Map();
+/** @type {Map<string, string | null>} */
+const dirRealCache = new Map();
 /** The directory the test process started in (the project dir vci runs it in). */
 const PROJECT_DIR = toSlash(process.cwd());
+
+/**
+ * Memoized `realpathSync` for a directory path.
+ * @param {string} dir
+ * @returns {string | null}
+ */
+function cachedDirRealpath(dir) {
+  let hit = dirRealCache.get(dir);
+  if (hit !== undefined) return hit;
+  try {
+    hit = toSlash(realpathSync(dir));
+  } catch {
+    hit = null;
+  }
+  dirRealCache.set(dir, hit);
+  return hit;
+}
 
 /**
  * Whether `p` is one of vci's own collector files (this package), however it is spelt: under
@@ -62,15 +81,22 @@ export function isOwnPath(p) {
   let hit = ownCache.get(s);
   if (hit === undefined) {
     hit = false;
+    let isSymlink = false;
     try {
-      hit = isUnder(toSlash(realpathSync(s)), PACKAGE_DIRS);
+      isSymlink = lstatSync(s).isSymbolicLink();
     } catch {
-      // absent: its directory decides (a probe of a candidate next to a collector file)
+      isSymlink = false;
+    }
+    if (isSymlink) {
       try {
-        hit = isUnder(toSlash(path.join(realpathSync(path.dirname(s)), path.basename(s))), PACKAGE_DIRS);
+        hit = isUnder(toSlash(realpathSync(s)), PACKAGE_DIRS);
       } catch {
-        hit = false;
+        const realDir = cachedDirRealpath(path.dirname(s));
+        hit = realDir !== null && isUnder(toSlash(path.join(realDir, path.basename(s))), PACKAGE_DIRS);
       }
+    } else {
+      const realDir = cachedDirRealpath(path.dirname(s));
+      hit = realDir !== null && isUnder(toSlash(path.join(realDir, path.basename(s))), PACKAGE_DIRS);
     }
     ownCache.set(s, hit);
   }

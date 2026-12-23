@@ -91,4 +91,8 @@ test("isOwnPath recognises the collector's files through any symlink", () => {
   assert.equal(isOwnPath(path.join(dir, "mine.js")), false);
   assert.equal(isOwnPath(path.join(dir, "absent.js")), false);
   assert.equal(isOwnPath(PACKAGE_DIR + "-other/x.js"), false);
+  // Memoized directory realpath handles sibling files and probes in the same symlinked dir.
+  assert.equal(isOwnPath(path.join(link, "src/worker/collector.js")), true);
+  assert.equal(isOwnPath(path.join(link, "src/worker/preload.js")), true);
+  assert.equal(isOwnPath(path.join(link, "src/worker/nonexistent.js")), true);
 });

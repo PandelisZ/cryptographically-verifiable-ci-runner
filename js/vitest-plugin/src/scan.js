@@ -172,7 +172,7 @@ function parseGlobArgs(code, start) {
 export function scanSource(code, file, root, aliases = []) {
   if (!code.includes("import")) return null;
   const hasGlob = code.includes("import.meta.glob");
-  const hasDyn = /\bimport\s*\(/.test(code);
+  const hasDyn = code.includes("(") && (code.includes("import(") || /\bimport\s*\(/.test(code));
   if (!hasGlob && !hasDyn) return null;
   const baseDir = path.dirname(file);
   /** @type {ScanResult} */
@@ -191,11 +191,14 @@ export function scanSource(code, file, root, aliases = []) {
       if (base) {
         if (base.startsWith("/")) dirForBase = path.resolve(root, "." + base);
         else if (base.startsWith("./") || base.startsWith("../")) dirForBase = path.resolve(baseDir, base);
-        else if (applyAlias(base, aliases) != null && path.isAbsolute(/** @type {string} */ (applyAlias(base, aliases)))) {
-          dirForBase = /** @type {string} */ (applyAlias(base, aliases));
-        } else {
-          res.taints.push(`vci:unresolved-glob-base:${file}`);
-          continue;
+        else {
+          const aliasedBase = applyAlias(base, aliases);
+          if (aliasedBase != null && path.isAbsolute(aliasedBase)) {
+            dirForBase = aliasedBase;
+          } else {
+            res.taints.push(`vci:unresolved-glob-base:${file}`);
+            continue;
+          }
         }
       }
       for (const pat of patterns) {

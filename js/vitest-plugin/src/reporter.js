@@ -9,7 +9,6 @@ import { getState } from "./state.js";
 import {
   PACKAGE_DIR,
   WORKER_ENV,
-  candidateKind,
   idToFsPath,
   isOwnPath,
   origFs,
@@ -33,12 +32,13 @@ const PKG_VERSION = (() => {
   }
 })();
 
-/** @type {Map<string, {vite: string, vitestEntryUrl: string | null}>} */
+/** @type {Map<string, {vite: string, vitestEntryUrl: string | null, vitestSuppressPaths: string[]}>} */
 const vitestInfoCache = new Map();
 
 /**
- * Resolve Vitest's ESM entry URL and Vite's version once per project root, avoiding repeated
- * `createRequire` / `fs.readFileSync` across reporter init and every worker startup.
+ * Resolve Vitest's ESM entry URL, suppress-warnings preload path, and Vite's version once per
+ * project root, avoiding repeated `createRequire` / `fs.readFileSync` across reporter init and
+ * every worker startup.
  * @param {string | undefined} root
  */
 function resolveVitestInfo(root) {
@@ -48,6 +48,8 @@ function resolveVitestInfo(root) {
   let vite = "unknown";
   /** @type {string | null} */
   let vitestEntryUrl = null;
+  /** @type {string[]} */
+  const vitestSuppressPaths = [];
   const tries = [];
   if (root) tries.push(path.join(root, "package.json"));
   const main = currentMain();
@@ -58,13 +60,22 @@ function resolveVitestInfo(root) {
       const r = createRequire(path.join(key, "package.json"));
       const vitestPj = r.resolve("vitest/package.json");
       tries.push(vitestPj);
+      const vitestDir = path.dirname(vitestPj);
       const pkg = JSON.parse(origFs.readFileSync(vitestPj, "utf8"));
       const dot = pkg.exports && pkg.exports["."];
       const entry =
         (dot && dot.import && (typeof dot.import === "string" ? dot.import : dot.import.default)) ||
         pkg.module ||
         "./dist/index.js";
-      vitestEntryUrl = pathToFileURL(path.join(path.dirname(vitestPj), entry)).href;
+      vitestEntryUrl = pathToFileURL(path.join(vitestDir, entry)).href;
+      const suppress = path.join(vitestDir, "suppress-warnings.cjs");
+      vitestSuppressPaths.push(toSlash(suppress));
+      try {
+        const real = toSlash(origFs.realpathSync(suppress));
+        if (!vitestSuppressPaths.includes(real)) vitestSuppressPaths.push(real);
+      } catch {
+        // may not exist on older Vitest versions
+      }
     } catch {
       // ignore
     }
@@ -81,7 +92,7 @@ function resolveVitestInfo(root) {
   } finally {
     if (main) main.busy = wasBusy;
   }
-  const info = { vite, vitestEntryUrl };
+  const info = { vite, vitestEntryUrl, vitestSuppressPaths };
   vitestInfoCache.set(key, info);
   return info;
 }
@@ -127,17 +138,26 @@ export function setupProject(project, vitest, state) {
     taint("vci:plugin-not-in-project");
   }
 
-  try {
-    if (!Array.isArray(cfg.setupFiles)) cfg.setupFiles = cfg.setupFiles ? [cfg.setupFiles] : [];
-    if (!cfg.setupFiles.includes(SETUP_FILE)) cfg.setupFiles.unshift(SETUP_FILE);
-  } catch {
-    taint("vci:setup-file-injection-failed");
-  }
+  let preloadInjected = false;
   try {
     if (!Array.isArray(cfg.execArgv)) cfg.execArgv = [];
     if (!cfg.execArgv.includes(PRELOAD_URL)) cfg.execArgv.push("--import", PRELOAD_URL);
+    preloadInjected = cfg.execArgv.includes(PRELOAD_URL);
   } catch {
     // setup file still installs the collector; missing preload is checked per file
+  }
+  // When worker preload is injected on a supported pool, the preload hooks Vitest's worker state
+  // directly (avoiding transforming and transferring setup.js through Vite in every worker).
+  // Keep setup.js as fallback when execArgv could not be mutated or on other pools.
+  const canSkipSetupFile =
+    preloadInjected && (pool === "forks" || pool === "threads") && !(cfg.browser && cfg.browser.enabled);
+  if (!canSkipSetupFile) {
+    try {
+      if (!Array.isArray(cfg.setupFiles)) cfg.setupFiles = cfg.setupFiles ? [cfg.setupFiles] : [];
+      if (!cfg.setupFiles.includes(SETUP_FILE)) cfg.setupFiles.unshift(SETUP_FILE);
+    } catch {
+      taint("vci:setup-file-injection-failed");
+    }
   }
 
   for (const d of [
@@ -177,6 +197,7 @@ export function setupProject(project, vitest, state) {
     ignoreDirs: [...state.ignoreDirs],
     root,
     vitestEntryUrl: info.vitestEntryUrl,
+    vitestSuppressPaths: info.vitestSuppressPaths,
   });
   state.projects.set(project, recs);
 }
@@ -445,6 +466,9 @@ export class VciReporter {
     const main = currentMain();
     /** @type {Map<string, "probe" | "read" | null>} */
     const candCache = new Map();
+    /** Paths known not to be a directory or symlink (so any child `<p>/...` is guaranteed `"probe"`). */
+    /** @type {Set<string>} */
+    const nonDirBases = new Set();
     /** @type {Map<string, Array<{kind: string, path?: string, reason?: string}>>} */
     const listDirsCache = new Map();
     /** @type {Map<string, {kind: string, path: string}>} */
@@ -506,7 +530,27 @@ export class VciReporter {
           for (const c of cands) {
             let kind = candCache.get(c);
             if (kind === undefined) {
-              kind = candidateKind(c);
+              if (nonDirBases.has(path.dirname(c))) {
+                kind = "probe";
+              } else {
+                try {
+                  const s = origFs.lstatSync(c);
+                  if (s.isDirectory()) {
+                    kind = null;
+                  } else {
+                    kind = "read";
+                    if (!s.isSymbolicLink()) nonDirBases.add(c);
+                  }
+                } catch (e) {
+                  const code = /** @type {any} */ (e).code;
+                  if (code === "ENOENT" || code === "ENOTDIR") {
+                    kind = "probe";
+                    nonDirBases.add(c);
+                  } else {
+                    kind = "read";
+                  }
+                }
+              }
               candCache.set(c, kind);
             }
             if (kind) addRecord(entry, { kind, path: c });

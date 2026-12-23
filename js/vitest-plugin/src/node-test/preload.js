@@ -5,6 +5,6 @@
 // The `node --test` process itself also loads `--require` modules: there it installs the
 // main-process collector instead, whose records the reporter adds to the file. Inert unless
 // VCI_OUT and VCI_TEST_FILE are set.
-import { installNodeTest, installNodeTestParent } from "../worker/collector.js";
+import { installNodeTest, installNodeTestParent } from "./collector.js";
 
 if (!installNodeTest()) installNodeTestParent();

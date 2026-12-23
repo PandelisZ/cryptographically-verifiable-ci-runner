@@ -216,8 +216,10 @@ pub fn find_js_plugin(project_dir: &Utf8Path) -> Result<Utf8PathBuf, AdapterErro
     Ok(dir.canonicalize_utf8()?)
 }
 
-fn wrapper_module(plugin_dir: &Utf8Path) -> Result<Utf8PathBuf, AdapterError> {
-    let pj = read_json(&plugin_dir.join("package.json"))?;
+fn wrapper_module_from_json(
+    plugin_dir: &Utf8Path,
+    pj: &Value,
+) -> Result<Utf8PathBuf, AdapterError> {
     let rel = pj
         .get("exports")
         .and_then(|e| e.get("./wrapper"))
@@ -234,8 +236,8 @@ fn wrapper_module(plugin_dir: &Utf8Path) -> Result<Utf8PathBuf, AdapterError> {
 
 /// Resolve the plugin entry module (`./index.js` next to the wrapper module,
 /// matching `new URL("./index.js", import.meta.url)` in `wrapper.js`).
-fn index_module(plugin_dir: &Utf8Path) -> Result<Utf8PathBuf, AdapterError> {
-    let wrapper = wrapper_module(plugin_dir)?;
+fn index_module_from_json(plugin_dir: &Utf8Path, pj: &Value) -> Result<Utf8PathBuf, AdapterError> {
+    let wrapper = wrapper_module_from_json(plugin_dir, pj)?;
     let index = wrapper.parent().unwrap_or(plugin_dir).join("index.js");
     if !index.is_file() {
         return Err(AdapterError::NotFound(format!(
@@ -251,11 +253,18 @@ fn index_module(plugin_dir: &Utf8Path) -> Result<Utf8PathBuf, AdapterError> {
     }
 }
 
+fn index_module(plugin_dir: &Utf8Path) -> Result<Utf8PathBuf, AdapterError> {
+    let pj = read_json(&plugin_dir.join("package.json"))?;
+    index_module_from_json(plugin_dir, &pj)
+}
+
 /// The main-process collector (`@vci/vitest/main-preload`), loaded with
 /// `node --import` so it is installed before Vitest reads the config. Without
 /// it the reporter taints every file (`vci:main-collector-missing`).
-fn main_preload_module(plugin_dir: &Utf8Path) -> Result<Utf8PathBuf, AdapterError> {
-    let pj = read_json(&plugin_dir.join("package.json"))?;
+fn main_preload_module_from_json(
+    plugin_dir: &Utf8Path,
+    pj: &Value,
+) -> Result<Utf8PathBuf, AdapterError> {
     let rel = pj
         .get("exports")
         .and_then(|e| e.get("./main-preload"))
@@ -268,6 +277,17 @@ fn main_preload_module(plugin_dir: &Utf8Path) -> Result<Utf8PathBuf, AdapterErro
         )));
     }
     Ok(p)
+}
+
+/// Resolve both the plugin index and main-preload paths from a single read of
+/// `plugin_dir/package.json`.
+fn resolve_plugin_modules(
+    plugin_dir: &Utf8Path,
+) -> Result<(Utf8PathBuf, Utf8PathBuf), AdapterError> {
+    let pj = read_json(&plugin_dir.join("package.json"))?;
+    let index = index_module_from_json(plugin_dir, &pj)?;
+    let main_preload = main_preload_module_from_json(plugin_dir, &pj)?;
+    Ok((index, main_preload))
 }
 
 pub(crate) fn file_url(p: &Utf8Path) -> String {
@@ -518,13 +538,38 @@ fn stat_is_stable_for_cache(st: &StatFingerprint, now: (i64, u32)) -> bool {
     now.1.saturating_sub(latest.1) >= 20_000_000
 }
 
-fn sha256_file_hex(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
+fn sha256_file_hex_with_meta(path: &Path, meta: &std::fs::Metadata) -> Option<String> {
     if !meta.is_file() || meta.len() > MAX_RACY_HASH_BYTES {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
     Some(hex::encode(Sha256::digest(&bytes)))
+}
+
+fn dir_rows_digest(tag: &[u8], rows: &mut [(Vec<u8>, u8)]) -> String {
+    rows.sort();
+    let mut h = Sha256::new();
+    h.update(tag);
+    h.update((rows.len() as u64).to_le_bytes());
+    for (name, kind) in rows.iter() {
+        h.update([*kind]);
+        h.update((name.len() as u64).to_le_bytes());
+        h.update(name);
+        h.update(b"\0");
+    }
+    hex::encode(h.finalize())
+}
+
+fn file_type_tag(ft: std::fs::FileType) -> u8 {
+    if ft.is_symlink() {
+        b'L'
+    } else if ft.is_dir() {
+        b'D'
+    } else if ft.is_file() {
+        b'F'
+    } else {
+        b'O'
+    }
 }
 
 fn dir_entries_digest_excluding(dir: &Path, tag: &[u8], excluded: &[&str]) -> Option<String> {
@@ -538,29 +583,10 @@ fn dir_entries_digest_excluding(dir: &Path, tag: &[u8], excluded: &[&str]) -> Op
         {
             continue;
         }
-        let ft = ent.file_type().ok()?;
-        let kind = if ft.is_symlink() {
-            b'L'
-        } else if ft.is_dir() {
-            b'D'
-        } else if ft.is_file() {
-            b'F'
-        } else {
-            b'O'
-        };
+        let kind = file_type_tag(ent.file_type().ok()?);
         rows.push((os_name_bytes(&fname), kind));
     }
-    rows.sort();
-    let mut h = Sha256::new();
-    h.update(tag);
-    h.update((rows.len() as u64).to_le_bytes());
-    for (name, kind) in rows {
-        h.update([kind]);
-        h.update((name.len() as u64).to_le_bytes());
-        h.update(&name);
-        h.update(b"\0");
-    }
-    Some(hex::encode(h.finalize()))
+    Some(dir_rows_digest(tag, &mut rows))
 }
 
 fn project_dir_entries_digest(dir: &Path) -> Option<String> {
@@ -716,7 +742,7 @@ fn capture_portable_file_check(
         }
         Err(_) => return None,
     };
-    let (symlink_target, check_path) = if lmeta.file_type().is_symlink() {
+    let (symlink_target, check_path, tmeta) = if lmeta.file_type().is_symlink() {
         let canon = std::fs::canonicalize(path).ok()?;
         let canon_utf8 = Utf8PathBuf::from_path_buf(canon.clone()).ok()?;
         let classified =
@@ -724,13 +750,13 @@ fn capture_portable_file_check(
         if disallow_external_symlink && matches!(classified, PortablePath::External(_)) {
             return None;
         }
-        (Some(classified), canon)
+        let tmeta = std::fs::metadata(&canon).ok()?;
+        (Some(classified), canon, tmeta)
     } else {
-        (None, path.to_path_buf())
+        (None, path.to_path_buf(), lmeta)
     };
-    let tmeta = std::fs::metadata(&check_path).ok()?;
     if tmeta.is_file() {
-        let sha256 = sha256_file_hex(&check_path)?;
+        let sha256 = sha256_file_hex_with_meta(&check_path, &tmeta)?;
         Some(PortableFileCheck::File {
             symlink_target,
             sha256,
@@ -764,16 +790,16 @@ fn capture_node_modules_dir_check(
         }
         Err(_) => return None,
     };
-    let (symlink_target, check_path) = if lmeta.file_type().is_symlink() {
+    let (symlink_target, check_path, tmeta) = if lmeta.file_type().is_symlink() {
         let canon = std::fs::canonicalize(path).ok()?;
         let canon_utf8 = Utf8PathBuf::from_path_buf(canon.clone()).ok()?;
         let classified =
             classify_portable_path(&canon_utf8, project_dir, raw_project_dir, stop_root)?;
-        (Some(classified), canon)
+        let tmeta = std::fs::metadata(&canon).ok()?;
+        (Some(classified), canon, tmeta)
     } else {
-        (None, path.to_path_buf())
+        (None, path.to_path_buf(), lmeta)
     };
-    let tmeta = std::fs::metadata(&check_path).ok()?;
     if !tmeta.is_dir() {
         return None;
     }
@@ -1746,21 +1772,19 @@ fn capture_project_dir_checks(project_dir: &Utf8Path) -> Option<Vec<PortableDirC
             }
             rel.to_owned()
         };
-        let entries_sha256 = project_dir_entries_digest(std_dir)?;
-        out.push(PortableDirCheck {
-            rel_path,
-            entries_sha256,
-        });
-
+        let mut rows: Vec<(Vec<u8>, u8)> = Vec::new();
         let mut subdirs = Vec::new();
         for ent in std::fs::read_dir(std_dir).ok()? {
             let ent = ent.ok()?;
             let name = ent.file_name();
             let name_str = name.to_str()?;
+            let ft = ent.file_type().ok()?;
+            if !IGNORED_PROJECT_DIR_ENTRIES.contains(&name_str) {
+                rows.push((os_name_bytes(&name), file_type_tag(ft)));
+            }
             if SKIP_WALK_DIRS.contains(&name_str) {
                 continue;
             }
-            let ft = ent.file_type().ok()?;
             let child = dir.join(name_str);
             if ft.is_symlink() {
                 // Fail closed on symlinked directories (or broken symlinks) inside the project tree.
@@ -1774,6 +1798,11 @@ fn capture_project_dir_checks(project_dir: &Utf8Path) -> Option<Vec<PortableDirC
                 subdirs.push(child);
             }
         }
+        let entries_sha256 = dir_rows_digest(b"vitest-dir-v2\0", &mut rows);
+        out.push(PortableDirCheck {
+            rel_path,
+            entries_sha256,
+        });
         subdirs.sort();
         for sub in subdirs.into_iter().rev() {
             stack.push(sub);
@@ -1865,9 +1894,17 @@ impl VitestAdapter {
         plugin_dir: &Utf8Path,
         dir: &Utf8Path,
     ) -> Result<Utf8PathBuf, AdapterError> {
-        let _s = vci_core::span!(info, "vci.adapter.write_wrapper", adapter = "vitest");
         let index = index_module(plugin_dir)?;
-        let index_url = path_to_file_url(&index);
+        self.write_wrapper_with_index(&index, dir)
+    }
+
+    fn write_wrapper_with_index(
+        &self,
+        index: &Utf8Path,
+        dir: &Utf8Path,
+    ) -> Result<Utf8PathBuf, AdapterError> {
+        let _s = vci_core::span!(info, "vci.adapter.write_wrapper", adapter = "vitest");
+        let index_url = path_to_file_url(index);
         let config_file = find_user_config(&self.project_dir);
         let out_file = if dir.is_absolute() {
             dir.join("vitest.config.vci.mjs")
@@ -2590,8 +2627,8 @@ impl Adapter for VitestAdapter {
             .ok_or_else(|| AdapterError::NotFound("non-UTF-8 temp dir".into()))?;
         let out_dir_p = Utf8Path::from_path(out_dir.path())
             .ok_or_else(|| AdapterError::NotFound("non-UTF-8 temp dir".into()))?;
-        let wrapper = self.write_wrapper(&plugin, wrapper_dir_p)?;
-        let main_preload = main_preload_module(&plugin)?;
+        let (index, main_preload) = resolve_plugin_modules(&plugin)?;
+        let wrapper = self.write_wrapper_with_index(&index, wrapper_dir_p)?;
 
         let mut cmd = self.node_cmd();
         cmd.arg("--import")
@@ -3005,5 +3042,41 @@ mod tests {
         env_b2.push(("MY_FILTER".into(), "smoke".into()));
         let lb2 = b.capture_list_snapshot(&Some(env_b2)).unwrap();
         assert_ne!(la.key, lb2.key, "relevant env var must change list key");
+    }
+
+    #[test]
+    fn single_pass_project_dir_checks_matches_digest_and_fails_closed_on_dir_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(root.join("src/sub")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("package.json"), "{}\n").unwrap();
+        std::fs::write(root.join("src/a.test.ts"), "test\n").unwrap();
+        std::fs::write(root.join("src/sub/b.test.ts"), "test\n").unwrap();
+
+        let checks = capture_project_dir_checks(&root).unwrap();
+        assert_eq!(checks.len(), 3);
+        for check in &checks {
+            let dir = if check.rel_path.is_empty() {
+                root.clone()
+            } else {
+                root.join(&check.rel_path)
+            };
+            assert_eq!(
+                Some(check.entries_sha256.clone()),
+                project_dir_entries_digest(dir.as_std_path()),
+                "digest mismatch for {:?}",
+                check.rel_path
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("src/sub"), root.join("src/linked-sub")).unwrap();
+            assert!(
+                capture_project_dir_checks(&root).is_none(),
+                "symlinked subdirectory must fail closed"
+            );
+        }
     }
 }

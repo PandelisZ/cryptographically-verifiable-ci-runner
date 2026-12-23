@@ -56,6 +56,7 @@ import {
 
 const KEY = Symbol.for("vci.vitest.worker-collector");
 const MAIN_KEY = Symbol.for("vci.vitest.main-collector");
+const WORKER_STATE_HOOKED = Symbol.for("vci.vitest.worker-state-hooked");
 /** Basename of the temp module Vite bundles a config file into. */
 const CONFIG_BUNDLE_RE = /\.timestamp-\d+(?:-[0-9a-f]+)?\.[cm]?js$/;
 /** Largest directory tree recorded for one `fs.cp` source. */
@@ -70,6 +71,40 @@ const FRAME_NODE = 3;
 const FRAME_NODE_LOADER = 4;
 const FRAME_NODE_CP = 5;
 
+const TAINT_SPECS = new Set([
+  "child_process", "node:child_process",
+  "net", "node:net",
+  "dgram", "node:dgram",
+  "dns", "node:dns",
+  "dns/promises", "node:dns/promises",
+  "tls", "node:tls",
+  "http", "node:http",
+  "https", "node:https",
+  "http2", "node:http2",
+]);
+
+/** @type {NodeRequire | null} */
+let _lazyRequire = null;
+/** @type {any} */
+let _taintsMod = null;
+/** @type {any} */
+let _sqliteMod = null;
+
+function lazyRequire() {
+  if (!_lazyRequire) _lazyRequire = module.createRequire(import.meta.url);
+  return _lazyRequire;
+}
+
+function getTaintsMod() {
+  if (!_taintsMod) _taintsMod = lazyRequire()("./taints.cjs");
+  return _taintsMod;
+}
+
+function getSqliteMod() {
+  if (!_sqliteMod) _sqliteMod = lazyRequire()("./sqlite.cjs");
+  return _sqliteMod;
+}
+
 /** @param {any} _e @param {any[]} s */
 const returnSites = (_e, s) => s;
 
@@ -79,6 +114,7 @@ const orig = {
   mkdirSync: origFs.mkdirSync,
   lstatSync: origFs.lstatSync,
   readFileSync: origFs.readFileSync,
+  realpathSync: origFs.realpathSync,
 };
 
 /** @typedef {"read" | "stat" | "readdir" | "exists" | "open"} FsKind */
@@ -90,6 +126,7 @@ const orig = {
  * @property {string} root
  * @property {string} [file] node-test mode: the absolute path of the one test file
  * @property {string | null} [vitestEntryUrl] pre-resolved Vitest ESM entry URL
+ * @property {string[]} [vitestSuppressPaths] pre-resolved Vitest suppress-warnings.cjs path(s)
  */
 
 class Collector {
@@ -113,6 +150,12 @@ class Collector {
     this.patchedTaints = new Set();
     /** @type {Map<string, number>} raw CallSite filename -> FRAME_* */
     this._frameCache = new Map();
+    /** @type {Map<string, boolean>} parentURL -> is internal/own */
+    this._parentInternalCache = new Map();
+    /** @type {Set<string>} test files for which onSetup() has already run */
+    this._setupFiles = new Set();
+    /** @type {Map<string, WeakSet<object>>} per-file evaluated module nodes already snapshotted */
+    this._snapshottedNodes = new Map();
     /** @type {Map<string, Set<string>>} */
     this.seen = new Map();
     /** @type {Map<string, string>} test file -> worker part path */
@@ -251,11 +294,15 @@ class Collector {
   }
 
   /**
-   * Called by `src/worker/setup.js` once Vitest's worker state exists for a test file.
+   * Called once Vitest's worker state has a test file (either directly from the preload's
+   * `__vitest_worker__` hook or from the fallback `src/worker/setup.js`). Idempotent per file.
    */
-  async onSetup() {
+  onSetup() {
     this.userLoaded = true;
     const st = /** @type {any} */ (globalThis).__vitest_worker__;
+    const file = this.currentFile();
+    if (file && this._setupFiles.has(file)) return;
+    if (file) this._setupFiles.add(file);
     this.beginBatch();
     try {
       this.emit({
@@ -274,7 +321,15 @@ class Collector {
       this.endBatch();
     }
 
-    // Final snapshot of the runner's modules after all tests of the file (best effort).
+    // When RPC wrapping succeeded, `onCollected` / `onTaskUpdate` already trigger
+    // `snapshotRunner()` before the worker finishes. Only pay the cost of natively importing
+    // Vitest's entry to register `afterAll` when RPC wrapping was unavailable.
+    if (this.rpcWrapped) return;
+    return this._registerAfterAllFallback(st);
+  }
+
+  /** @param {any} st */
+  async _registerAfterAllFallback(st) {
     try {
       let entryUrl = this.cfg.vitestEntryUrl || null;
       if (!entryUrl) {
@@ -499,6 +554,7 @@ class Collector {
    * @param {string} abs
    */
   isSelfDirAncestor(abs) {
+    if (this.selfDirs.length === 0) return false;
     const s = toSlash(abs).replace(/\/$/, "");
     for (const d of this.selfDirs) {
       if (d.startsWith(s === "" ? "/" : s + "/")) return true;
@@ -521,8 +577,9 @@ class Collector {
       if (!this.userLoaded) return false;
       if (this.isSelfProduced(abs)) return false;
       if (kind !== "readdir" && this.isSelfDirAncestor(abs)) return false;
-      if (isOwnPath(abs)) return false;
-      return this.hasUserFrame(true, true);
+      if (isUnder(toSlash(abs), PACKAGE_DIRS)) return false;
+      if (!this.hasUserFrame(true, true)) return false;
+      return !isOwnPath(abs);
     }
     if (this.isSelfProduced(abs)) return false;
     // node-test: Node's loader reading vci's own preloads.
@@ -983,14 +1040,21 @@ class Collector {
    */
   parentIsInternal(parentURL) {
     if (!parentURL) return false;
+    let hit = this._parentInternalCache.get(parentURL);
+    if (hit !== undefined) return hit;
     let p = parentURL;
     if (p.startsWith("file://")) {
       const decoded = cachedFileURLToPath(p);
-      if (!decoded) return false;
+      if (!decoded) {
+        this._parentInternalCache.set(parentURL, false);
+        return false;
+      }
       p = decoded;
     }
     p = toSlash(p);
-    return isOwnPath(p) || isInternalPath(p);
+    hit = isInternalPath(p) || isOwnPath(p);
+    if (this._parentInternalCache.size < 4096) this._parentInternalCache.set(parentURL, hit);
+    return hit;
   }
 
   /** @param {string} url @param {string | undefined} parentURL @param {string} [spec] */
@@ -1001,7 +1065,7 @@ class Collector {
     if (!p) return;
     p = this.unlinked(p);
     const sp = toSlash(p);
-    if (!this.userLoaded && !isOwnPath(sp) && !isInternalPath(sp)) this.userLoaded = true;
+    if (!this.userLoaded && !isInNodeModules(sp) && !isOwnPath(sp)) this.userLoaded = true;
     if (typeof spec === "string" && parentURL && parentURL.startsWith("file:") && !isInNodeModules(toSlash(parentURL))) {
       let base = null;
       try {
@@ -1144,6 +1208,16 @@ class Collector {
             }
           };
         }
+        if ((prop === "onTaskUpdate" || prop === "onCollected") && typeof v === "function") {
+          return (/** @type {any[]} */ ...args) => {
+            try {
+              self.snapshotRunner();
+            } catch {
+              // ignore
+            }
+            return Reflect.apply(v, t, args);
+          };
+        }
         return v;
       },
     });
@@ -1196,10 +1270,19 @@ class Collector {
     const st = /** @type {any} */ (globalThis).__vitest_worker__;
     const em = st && st.evaluatedModules;
     if (!em || !em.idToModuleMap) return;
+    const file = this.currentFile();
+    let seenNodes = file ? this._snapshottedNodes.get(file) : undefined;
+    if (file && !seenNodes) {
+      seenNodes = new WeakSet();
+      this._snapshottedNodes.set(file, seenNodes);
+    }
     this.beginBatch();
     try {
       for (const [id, node] of em.idToModuleMap) {
-        if (node && (node.evaluated || node.promise || node.exports)) this.onRunnerModule(node.file || id);
+        if (!node || !(node.evaluated || node.promise || node.exports)) continue;
+        if (seenNodes && seenNodes.has(node)) continue;
+        this.onRunnerModule(node.file || id);
+        if (seenNodes && node.evaluated) seenNodes.add(node);
       }
     } finally {
       this.endBatch();
@@ -1234,10 +1317,23 @@ function isBareSpecifier(spec) {
   );
 }
 
+const IS_POSIX = path.sep === "/";
+
 /** @param {any} p */
 function argPath(p) {
   try {
     if (typeof p === "string") {
+      if (p.length === 0) return path.resolve(p);
+      if (
+        IS_POSIX &&
+        p.charCodeAt(0) === 47 /* '/' */ &&
+        p.length > 1 &&
+        p.charCodeAt(p.length - 1) !== 47 &&
+        p.indexOf("/.") < 0 &&
+        p.indexOf("//") < 0
+      ) {
+        return p;
+      }
       if (p.startsWith("file:")) return fileURLToPath(p);
       return path.resolve(p);
     }
@@ -1687,130 +1783,14 @@ function patchNativeReaders(c) {
 /** @param {Collector} c */
 function patchSqlite(c) {
   const g = /** @type {any} */ (globalThis);
-  const key = Symbol.for("vci.vitest.sqlite-patched");
-  if (g[key]) return;
-  g[key] = true;
+  if (g[Symbol.for("vci.vitest.sqlite-patched")]) return;
   const wasBusy = c.busy;
   c.busy = true;
   try {
-    const getBuiltin = /** @type {any} */ (process).getBuiltinModule;
-    const sqlite = getBuiltin && (getBuiltin.__vciOrig || getBuiltin)("node:sqlite");
-    if (!sqlite) return;
-    for (const name of ["DatabaseSync", "Database"]) {
-      patchSqlStatements(c, sqlite[name] && sqlite[name].prototype);
-      patch(sqlite, name, (o) => {
-        const w = function (/** @type {any[]} */ ...args) {
-          const p = sqliteFile(args[0]);
-          if (p != null) {
-            const ctx = c.pre("read", p);
-            c.post(ctx, true, true);
-          }
-          return new.target ? Reflect.construct(o, args, new.target) : Reflect.apply(o, this, args);
-        };
-        Object.setPrototypeOf(w, o);
-        w.prototype = o.prototype;
-        return w;
-      });
-    }
-    patch(sqlite, "backup", (o) =>
-      function (/** @type {any[]} */ ...args) {
-        c.taint("sqlite.backup");
-        return Reflect.apply(o, this, args);
-      },
-    );
-    module.syncBuiltinESMExports();
-  } catch {
-    c.emit({ kind: "taint", reason: "vci:sqlite-patch-failed" });
+    getSqliteMod().patchSqlite(c, patch);
   } finally {
     c.busy = wasBusy;
   }
-}
-
-/** SQL that makes SQLite open another file natively (or load code). */
-const SQL_FILE_RE = /\b(attach|load_extension)\b|\bvacuum\b[\s\S]*\binto\b/i;
-
-/**
- * The file a node:sqlite database name opens, or null for an in-memory database. SQLite reads a
- * `file:` name as a URI relative to the working directory (`file:data/db.sqlite?mode=ro`).
- * @param {any} name
- * @returns {any}
- */
-function sqliteFile(name) {
-  if (name == null || name === "" || name === ":memory:") return null;
-  if (typeof name !== "string" || !name.startsWith("file:")) return name;
-  const q = name.indexOf("?");
-  const query = q < 0 ? "" : name.slice(q + 1).replace(/#.*$/, "");
-  if (/(^|&)mode=memory(&|$)/.test(query)) return null;
-  let rest = name.slice(5).replace(/[?#].*$/, "");
-  if (rest.startsWith("//")) {
-    const i = rest.indexOf("/", 2);
-    const host = rest.slice(2, i < 0 ? undefined : i);
-    // Another host: never a file of the repository (recorded as given, outside it).
-    if (host && host !== "localhost") return `//${host}/`;
-    rest = i < 0 ? "/" : rest.slice(i);
-  }
-  try {
-    rest = decodeURIComponent(rest);
-  } catch {
-    // keep it as written
-  }
-  if (rest === "" || rest === ":memory:") return null;
-  return path.resolve(rest);
-}
-
-/**
- * node:sqlite statements: SQL that attaches another database (`ATTACH`), writes one (`VACUUM
- * INTO`) or loads an extension is read natively, where vci sees nothing: taint.
- * @param {Collector} c
- * @param {any} proto DatabaseSync.prototype (or Database.prototype)
- */
-function patchSqlStatements(c, proto) {
-  if (!proto) return;
-  /** @param {any} sql */
-  const check = (sql) => {
-    const text = Array.isArray(sql) ? sql.join(" ") : typeof sql === "string" ? sql : "";
-    const m = SQL_FILE_RE.exec(text);
-    if (m) c.taint(`sqlite:${m[1] ? m[1].toLowerCase() : "vacuum-into"} (SQLite opens files the SQL names natively)`);
-  };
-  for (const n of ["exec", "prepare"]) {
-    patch(proto, n, (o) =>
-      function (/** @type {any[]} */ ...args) {
-        check(args[0]);
-        return Reflect.apply(o, this, args);
-      },
-    );
-  }
-  patch(proto, "loadExtension", (o) =>
-    function (/** @type {any[]} */ ...args) {
-      c.taint("sqlite.loadExtension");
-      return Reflect.apply(o, this, args);
-    },
-  );
-  patch(proto, "enableLoadExtension", (o) =>
-    function (/** @type {any[]} */ ...args) {
-      if (args[0]) c.taint("sqlite.enableLoadExtension");
-      return Reflect.apply(o, this, args);
-    },
-  );
-  patch(proto, "createTagStore", (o) =>
-    function (/** @type {any[]} */ ...args) {
-      const store = Reflect.apply(o, this, args);
-      try {
-        const sp = store && Object.getPrototypeOf(store);
-        for (const n of ["get", "all", "iterate", "run"]) {
-          patch(sp, n, (f) =>
-            function (/** @type {any[]} */ ...a) {
-              check(a[0]);
-              return Reflect.apply(f, this, a);
-            },
-          );
-        }
-      } catch {
-        c.taint("vci:sqlite-tag-store-unpatched");
-      }
-      return store;
-    },
-  );
 }
 
 /** @param {any[]} args */
@@ -1837,29 +1817,6 @@ function taintOn(c, obj, name, reason) {
     return w;
   });
 }
-
-const DNS_FNS = [
-  "lookup", "lookupService", "resolve", "resolve4", "resolve6", "resolveAny", "resolveCname",
-  "resolveMx", "resolveNs", "resolveTxt", "resolveSrv", "resolvePtr", "resolveNaptr", "resolveSoa", "reverse",
-];
-
-/**
- * Transitive closure of taint-tracked Node builtins so loading e.g. `node:https` also patches
- * `http`, `tls`, and `net` even though Node loads them internally without hitting user hooks.
- */
-const TAINT_DEPS = /** @type {Record<string, string[]>} */ ({
-  child_process: ["child_process"],
-  net: ["net"],
-  dgram: ["dgram"],
-  dns: ["dns"],
-  "dns/promises": ["dns"],
-  tls: ["tls", "net"],
-  http: ["http", "net"],
-  https: ["https", "http", "tls", "net"],
-  http2: ["http2", "http", "https", "tls", "net"],
-});
-
-const ALL_TAINT_BUILTINS = ["child_process", "net", "dgram", "dns", "tls", "http", "https", "http2"];
 
 /** @param {Collector} c */
 function patchGlobalTaints(c) {
@@ -1911,85 +1868,20 @@ function patchGlobalTaints(c) {
 }
 
 /**
- * Patch a single taint-tracked builtin module in place.
- * @param {Collector} c
- * @param {string} name bare builtin name (e.g. "http", "net", "child_process")
- * @param {Function} getBuiltin unpatched `process.getBuiltinModule`
- */
-function patchOneTaintBuiltin(c, name, getBuiltin) {
-  const mod = getBuiltin(`node:${name}`);
-  if (!mod) return;
-  if (name === "child_process") {
-    for (const n of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
-      taintOn(c, mod, n, `child_process.${n}`);
-    }
-  } else if (name === "net") {
-    for (const n of ["connect", "createConnection", "createServer"]) taintOn(c, mod, n, `net.${n}`);
-    // `new net.Socket().connect()` (and net.Stream, its alias; database drivers do this) never
-    // goes through net.connect.
-    for (const n of ["connect"]) taintOn(c, mod.Socket && mod.Socket.prototype, n, `net.Socket.${n}`);
-  } else if (name === "dgram") {
-    taintOn(c, mod, "createSocket", "dgram.createSocket");
-    for (const n of ["bind", "send", "connect"]) taintOn(c, mod.Socket && mod.Socket.prototype, n, `dgram.Socket.${n}`);
-  } else if (name === "http" || name === "https") {
-    for (const n of ["request", "get", "createServer"]) taintOn(c, mod, n, `${name}.${n}`);
-  } else if (name === "http2") {
-    for (const n of ["connect", "createServer", "createSecureServer"]) taintOn(c, mod, n, `http2.${n}`);
-  } else if (name === "tls") {
-    for (const n of ["connect", "createServer"]) taintOn(c, mod, n, `tls.${n}`);
-  } else if (name === "dns") {
-    const dnsPromises = getBuiltin("node:dns/promises");
-    for (const n of DNS_FNS) {
-      taintOn(c, mod, n, `dns.${n}`);
-      taintOn(c, mod.promises, n, `dns.promises.${n}`);
-      if (dnsPromises && dnsPromises !== mod.promises) taintOn(c, dnsPromises, n, `dns.promises.${n}`);
-    }
-  }
-}
-
-/**
- * Patch a taint builtin (and its transitive builtin deps) if not already patched.
- * @param {Collector} c
- * @param {string} key key in TAINT_DEPS
- */
-function patchTaintGroup(c, key) {
-  const deps = TAINT_DEPS[key];
-  if (!deps) return;
-  let need = false;
-  for (let i = 0; i < deps.length; i++) {
-    if (!c.patchedTaints.has(deps[i])) {
-      need = true;
-      break;
-    }
-  }
-  if (!need) return;
-  const getBuiltinFn = /** @type {any} */ (process).getBuiltinModule;
-  const getBuiltin = getBuiltinFn && (getBuiltinFn.__vciOrig || getBuiltinFn);
-  const loadBuiltin = typeof getBuiltin === "function" ? getBuiltin : createRequire(import.meta.url);
-  const wasBusy = c.busy;
-  c.busy = true;
-  try {
-    for (let i = 0; i < deps.length; i++) {
-      const name = deps[i];
-      if (c.patchedTaints.has(name)) continue;
-      c.patchedTaints.add(name);
-      patchOneTaintBuiltin(c, name, loadBuiltin);
-    }
-    module.syncBuiltinESMExports();
-  } finally {
-    c.busy = wasBusy;
-  }
-}
-
-/**
  * If `spec` names a taint-tracked Node builtin, patch it lazily before returning to caller.
  * @param {Collector} c
  * @param {string} spec
  */
 function maybePatchTaint(c, spec) {
-  if (typeof spec !== "string" || !spec) return;
+  if (!TAINT_SPECS.has(spec)) return;
   const bare = spec.startsWith("node:") ? spec.slice(5) : spec;
-  if (Object.prototype.hasOwnProperty.call(TAINT_DEPS, bare)) patchTaintGroup(c, bare);
+  const wasBusy = c.busy;
+  c.busy = true;
+  try {
+    getTaintsMod().patchTaintGroup(c, bare, taintOn);
+  } finally {
+    c.busy = wasBusy;
+  }
 }
 
 /**
@@ -1998,27 +1890,24 @@ function maybePatchTaint(c, spec) {
  * @param {Collector} c
  */
 function patchAllTaints(c) {
-  const g = /** @type {any} */ (globalThis);
-  if (typeof g.WebSocket === "function") taintOn(c, g, "WebSocket", "WebSocket");
-  const getBuiltinFn = /** @type {any} */ (process).getBuiltinModule;
-  const getBuiltin = getBuiltinFn && (getBuiltinFn.__vciOrig || getBuiltinFn);
-  const loadBuiltin = typeof getBuiltin === "function" ? getBuiltin : createRequire(import.meta.url);
-  let any = false;
-  for (const name of ALL_TAINT_BUILTINS) {
-    if (c.patchedTaints.has(name)) continue;
-    c.patchedTaints.add(name);
-    patchOneTaintBuiltin(c, name, loadBuiltin);
-    any = true;
+  const wasBusy = c.busy;
+  c.busy = true;
+  try {
+    getTaintsMod().patchAllTaints(c, taintOn);
+  } finally {
+    c.busy = wasBusy;
   }
-  if (any) module.syncBuiltinESMExports();
 }
 
 /**
  * Whether `process.execArgv` or `NODE_OPTIONS` contains any preload or eval flag other than vci's
- * own `--import` preload. When true, user code may already be loaded before our preload runs.
+ * own `--import` preload (and Vitest's own `--require .../suppress-warnings.cjs` in workers).
+ * When true, user code may already be loaded before our preload runs.
+ * @param {WorkerConfig | null} [cfg]
  */
-function hasOtherPreload() {
+function hasOtherPreload(cfg = null) {
   if (nodeOptionsProblems(process.env.NODE_OPTIONS).length > 0) return true;
+  const suppressPaths = cfg && Array.isArray(cfg.vitestSuppressPaths) ? cfg.vitestSuppressPaths : null;
   const argv = process.execArgv || [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -2033,8 +1922,24 @@ function hasOtherPreload() {
       const val = eq >= 0 ? a.slice(eq + 1) : argv[++i];
       if (!val) return true;
       const p = val.startsWith("file://") ? cachedFileURLToPath(val) : path.resolve(val);
-      if (!p || !isUnder(toSlash(p), PACKAGE_DIRS)) return true;
-      continue;
+      if (!p) return true;
+      const sp = toSlash(p);
+      if (isUnder(sp, PACKAGE_DIRS)) continue;
+      if (
+        (a === "--require" || a.startsWith("--require=") || a === "-r") &&
+        suppressPaths &&
+        suppressPaths.length > 0
+      ) {
+        if (suppressPaths.includes(sp)) continue;
+        if (sp.endsWith("/suppress-warnings.cjs")) {
+          try {
+            if (suppressPaths.includes(toSlash(orig.realpathSync(p)))) continue;
+          } catch {
+            // fall through to fail closed
+          }
+        }
+      }
+      return true;
     }
     if (
       a === "--loader" ||
@@ -2148,8 +2053,9 @@ function registerResolveHooks(c, opts = {}) {
 }
 
 /**
- * Lightweight resolve hook for Vitest's main process: lazily patches taint builtins on first load
- * and flips `c.userLoaded = true` as soon as any config bundle or non-node_modules module resolves.
+ * Lightweight resolve hook for Vitest's main process: lazily patches taint builtins once user
+ * code is loaded and flips `c.userLoaded = true` as soon as any config bundle or non-node_modules
+ * module resolves.
  * @param {Collector} c
  */
 function registerMainHooks(c) {
@@ -2158,11 +2064,18 @@ function registerMainHooks(c) {
   try {
     reg({
       resolve(/** @type {string} */ spec, /** @type {any} */ ctx, /** @type {Function} */ next) {
-        if (spec === "node:sqlite" || spec === "sqlite") patchSqlite(c);
-        else maybePatchTaint(c, spec);
+        if (c.userLoaded) {
+          if (spec === "node:sqlite" || spec === "sqlite") patchSqlite(c);
+          else if (TAINT_SPECS.has(spec)) maybePatchTaint(c, spec);
+        }
         const r = next(spec, ctx);
         if (!c.userLoaded && r && typeof r.url === "string" && r.url.startsWith("file:")) {
-          const p = cachedFileURLToPath(r.url);
+          const url = r.url;
+          // Fast-path internal Vitest/Vite node_modules chunks without URL decoding.
+          if (url.includes("/node_modules/") && !url.includes(".timestamp-") && !url.includes("/.vci/")) {
+            return r;
+          }
+          const p = cachedFileURLToPath(url);
           if (p) {
             const sp = toSlash(p);
             if (!isUnder(sp, PACKAGE_DIRS) && (!isInNodeModules(sp) || CONFIG_BUNDLE_RE.test(sp) || sp.includes("/.vci/"))) {
@@ -2176,6 +2089,74 @@ function registerMainHooks(c) {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Hook Vitest's `provideWorkerState(globalThis, state)` and `workerState.filepath = ...` so
+ * `c.onSetup()` runs as soon as a test file is assigned to the worker, without requiring Vite
+ * to transform and transfer `setup.js` in every worker.
+ * @param {Collector} c
+ */
+function installWorkerStateHook(c) {
+  const origDefProp = Object.defineProperty;
+  /** @param {any} st */
+  const hookWorkerState = (st) => {
+    if (!st || typeof st !== "object" || st[WORKER_STATE_HOOKED]) return;
+    try {
+      origDefProp(st, WORKER_STATE_HOOKED, { value: true, enumerable: false, configurable: true });
+    } catch {
+      return;
+    }
+    let fp = st.filepath;
+    try {
+      origDefProp(st, "filepath", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return fp;
+        },
+        set(v) {
+          fp = v;
+          if (typeof v === "string" && v) c.onSetup();
+        },
+      });
+    } catch {
+      // ignore; setup.js fallback or reporter's worker-collector-missing taint will handle it
+    }
+    if (typeof fp === "string" && fp) c.onSetup();
+  };
+
+  Object.defineProperty = function defineProperty(obj, prop, desc) {
+    const res = origDefProp.call(this, obj, prop, desc);
+    if (prop === "__vitest_worker__" && obj === globalThis && desc && desc.value) {
+      hookWorkerState(desc.value);
+    }
+    return res;
+  };
+
+  const g = /** @type {any} */ (globalThis);
+  if (g.__vitest_worker__) {
+    hookWorkerState(g.__vitest_worker__);
+  } else {
+    // Also catch direct `globalThis.__vitest_worker__ = state` assignment if a Vitest version
+    // bypasses `Object.defineProperty`.
+    let currentState;
+    try {
+      origDefProp(globalThis, "__vitest_worker__", {
+        configurable: true,
+        enumerable: false,
+        get() {
+          return currentState;
+        },
+        set(v) {
+          currentState = v;
+          if (v) hookWorkerState(v);
+        },
+      });
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -2204,7 +2185,7 @@ export function install(opts = {}) {
   g[KEY] = c;
   c.busy = true;
   try {
-    const otherPreload = hasOtherPreload();
+    const otherPreload = hasOtherPreload(cfg);
     patchFs(c);
     patchNativeReaders(c);
     patchGlobalTaints(c);
@@ -2217,6 +2198,7 @@ export function install(opts = {}) {
     }
     module.syncBuiltinESMExports();
     proxyEnv(c);
+    if (opts.preload) installWorkerStateHook(c);
   } finally {
     c.busy = false;
   }
@@ -2260,261 +2242,20 @@ export function installMain() {
   return c;
 }
 
-/**
- * node-test: every call that creates, changes or removes a path records a `write` (the paths at
- * the given argument indexes; for `open`, only with a write flag).
- * @param {Collector} c
- */
-function patchWrites(c) {
-  const fsp = fs.promises;
-  /** @type {Array<[any, string, number[], number?]>} */
-  const specs = [];
-  /** @param {string} name @param {number[]} idx @param {number} [flagIdx] */
-  const all = (name, idx, flagIdx) => {
-    specs.push([fs, `${name}Sync`, idx, flagIdx], [fs, name, idx, flagIdx], [fsp, name, idx, flagIdx]);
-  };
-  all("appendFile", [0]);
-  all("writeFile", [0]);
-  all("mkdir", [0]);
-  all("rm", [0]);
-  all("rmdir", [0]);
-  all("unlink", [0]);
-  all("rename", [0, 1]);
-  all("copyFile", [1]);
-  all("cp", [1]);
-  all("link", [1]);
-  all("symlink", [1]);
-  all("truncate", [0]);
-  all("chmod", [0]);
-  all("lchmod", [0]);
-  all("chown", [0]);
-  all("lchown", [0]);
-  all("utimes", [0]);
-  all("lutimes", [0]);
-  all("open", [0], 1);
-  specs.push([fs, "createWriteStream", [0]]);
-  for (const [obj, name, idx, flagIdx] of specs) {
-    if (!obj) continue;
-    const o = obj[name];
-    if (typeof o !== "function" || o.__vciW) continue;
-    const w = function (/** @type {any[]} */ ...args) {
-      try {
-        if (flagIdx === undefined || (typeof args[flagIdx] !== "function" && isWriteFlag(args[flagIdx]))) {
-          for (const i of idx) c.onWrite(args[i]);
-        }
-      } catch {
-        // never break the test because of the collector
-      }
-      return Reflect.apply(o, this, args);
-    };
-    try {
-      Object.defineProperty(w, "name", { value: o.name });
-      Object.defineProperty(w, "length", { value: o.length });
-    } catch {
-      // ignore
-    }
-    for (const k of Object.keys(o)) {
-      if (!(k in w)) /** @type {any} */ (w)[k] = o[k];
-    }
-    /** @type {any} */ (w).__vciW = true;
-    try {
-      obj[name] = w;
-    } catch {
-      // non-writable: leave it
-    }
-  }
-}
-
-/**
- * Packages whose `module.register` hooks are accepted (their configuration is a global input):
- * those that only strip types or map extensions. tsx, @swc-node/register and
- * @esbuild-kit/esm-loader resolve tsconfig `paths` on the hooks thread, trying targets in order
- * where vci sees no probe, so their `module.register` is refused.
- */
-const LOADER_PACKAGES = new Set(["ts-node", "amaro"]);
-
-/**
- * node-test specifics: `process.exit` from user code (the rest of the file never runs, and node:test
- * reports the file as one passing test), and `module.register` hooks, which run on another thread
- * where nothing is observed (accepted only from known TypeScript loaders).
- * @param {Collector} c
- */
-function patchNodeTest(c) {
-  patch(process, "exit", (o) =>
-    function (/** @type {any[]} */ ...args) {
-      try {
-        if (!c.busy) {
-          c.busy = true;
-          try {
-            const s = c.stack();
-            if (s.syncUser || s.asyncUser) c.emit({ kind: "taint", reason: "process.exit" });
-          } finally {
-            c.busy = false;
-          }
-        }
-      } catch {
-        // ignore
-      }
-      return Reflect.apply(o, this, args);
-    },
-  );
-  patch(module, "register", (o) =>
-    function (/** @type {any[]} */ ...args) {
-      try {
-        const wasBusy = c.busy;
-        c.busy = true;
-        try {
-          const from = c.nearestFrameFile();
-          const pkg = from ? packageOf(from) : undefined;
-          if (pkg && LOADER_PACKAGES.has(pkg.name)) {
-            c.emit({ kind: "external", name: pkg.name, version: pkg.version });
-          } else {
-            const spec = args[0] instanceof URL ? args[0].href : String(args[0]);
-            c.emit({ kind: "taint", reason: `module.register:${spec}` });
-          }
-        } finally {
-          c.busy = wasBusy;
-        }
-      } catch {
-        c.emit({ kind: "taint", reason: "module.register" });
-      }
-      return Reflect.apply(o, this, args);
-    },
-  );
-}
-
-/**
- * Install the collector in the process `node --test` starts for one test file (from
- * src/node-test/preload.js, loaded with `--require` before the user's preloads). Inert unless
- * VCI_OUT and VCI_TEST_FILE are set and this is a node:test child process.
- * @returns {Collector | null}
- */
-export function installNodeTest() {
-  const g = /** @type {any} */ (globalThis);
-  if (g[KEY] !== undefined) return g[KEY];
-  const out = process.env.VCI_OUT;
-  const file = process.env.VCI_TEST_FILE;
-  if (!out || !file || process.env.NODE_TEST_CONTEXT === undefined || !workerThreads.isMainThread) {
-    g[KEY] = null;
-    return null;
-  }
-  const c = new Collector(
-    {
-      partsDir: path.join(out, ".vci-parts"),
-      ignoreDirs: [toSlash(out)],
-      root: process.env.VCI_ROOT || process.cwd(),
-      file: path.resolve(file),
-    },
-    { preload: true, mode: "node-test" },
-  );
-  g[KEY] = c;
-  c.busy = true;
-  try {
-    patchFs(c);
-    patchWrites(c);
-    patchNativeReaders(c);
-    patchGlobalTaints(c);
-    patchNodeTest(c);
-    c.hooks = registerResolveHooks(c);
-    if (!c.hooks) patchAllTaints(c);
-    module.syncBuiltinESMExports();
-    proxyEnv(c);
-  } finally {
-    c.busy = false;
-  }
-  c.emit({ kind: "vci-node-test", hooks: c.hooks, pid: process.pid });
-  checkNodeTestEnv(c, true);
-  return c;
-}
-
-/**
- * node-test: what reached this process through the environment rather than the command line.
- *  - NODE_OPTIONS as it is here (from vci's environment, an `--env-file`, or set by a `--require`
- *    preload of the `node --test` process): it applies before the collector, so only memory,
- *    warning and stack-trace options are accepted;
- *  - (test process) TZ: unset, ICU takes the machine's zone, which is not an input; LANG, LC_ALL
- *    and LC_MESSAGES (ICU's default locale) are recorded as read.
- * @param {Collector} c
- * @param {boolean} child
- */
-function checkNodeTestEnv(c, child) {
-  const env = process.env; // read while busy: not recorded as the test's reads
-  const wasBusy = c.busy;
-  c.busy = true;
-  try {
-    for (const tok of nodeOptionsProblems(env.NODE_OPTIONS)) {
-      c.emit({
-        kind: "taint",
-        reason: `node-test:NODE_OPTIONS:${tok} (NODE_OPTIONS, from the environment, an --env-file or a preload, reaches every process before vci's collector; only memory, warning and stack-trace options are accepted there)`,
-      });
-    }
-    if (!child) return;
-    const tz = env.TZ;
-    if (tz === undefined || tz === "") {
-      c.emit({ kind: "taint", reason: "node-test:TZ-unset (the local time zone comes from the machine, which is not an input: set TZ, e.g. TZ=UTC, where vci runs and in CI)" });
-    } else if (tz.startsWith(":") || tz.startsWith("/")) {
-      c.emit({ kind: "taint", reason: `node-test:TZ-file:${tz} (a zoneinfo file is not an input)` });
-    }
-    for (const k of ["TZ", "LANG", "LC_ALL", "LC_MESSAGES"]) c.emit({ kind: "env", key: k });
-  } finally {
-    c.busy = wasBusy;
-  }
-}
-
-/**
- * node-test: the `node --test` process itself also loads `--require` preloads (not `--import`
- * ones), so the user's `--require` modules run there too, before it starts the child process
- * for the test file (which inherits its environment). This records what user code does there,
- * like the Vitest main-process collector; the node:test reporter adds the records to the file.
- * @returns {Collector | null}
- */
-export function installNodeTestParent() {
-  const g = /** @type {any} */ (globalThis);
-  if (g[MAIN_KEY] !== undefined) return g[MAIN_KEY];
-  if (
-    !process.env.VCI_OUT ||
-    !process.env.VCI_TEST_FILE ||
-    process.env.NODE_TEST_CONTEXT !== undefined ||
-    !workerThreads.isMainThread
-  ) {
-    g[MAIN_KEY] = null;
-    return null;
-  }
-  const c = new Collector({ partsDir: "", ignoreDirs: [], root: process.cwd() }, { preload: true, mode: "main" });
-  c.nodeTestParent = true;
-  g[MAIN_KEY] = c;
-  c.busy = true;
-  try {
-    patchFs(c);
-    patchNativeReaders(c);
-    patchGlobalTaints(c);
-    // Every module the user's preloads load here (a computed `require(path.join(...))` too).
-    c.hooks = registerResolveHooks(c, { load: true });
-    if (!c.hooks) patchAllTaints(c);
-    module.syncBuiltinESMExports();
-    proxyEnv(c);
-  } finally {
-    c.busy = false;
-  }
-  c.emit({ kind: "vci-main" });
-  if (!c.hooks) c.emit({ kind: "taint", reason: "vci:module-hooks-unavailable (Node 22.15 or later is needed)" });
-  checkNodeTestEnv(c, false);
-  return c;
-}
-
-/**
- * node-test: register a second set of hooks after the user's preloads (src/node-test/late.js).
- * Hooks registered last run first, so these see every specifier and the final result of the
- * whole chain, including resolutions and loads the user's hooks answer themselves.
- * @returns {boolean}
- */
-export function installLateHooks() {
-  const c = /** @type {Collector | null | undefined} */ (/** @type {any} */ (globalThis)[KEY]);
-  if (!c || c.mode !== "node-test") return false;
-  const ok = registerResolveHooks(c, { load: true });
-  c.emit({ kind: "vci-late-hooks", ok });
-  return ok;
-}
+/** Internal helpers shared with `src/node-test/collector.js`. */
+export const _nodeTestInternals = {
+  Collector,
+  KEY,
+  MAIN_KEY,
+  isWriteFlag,
+  patch,
+  patchFs,
+  patchNativeReaders,
+  patchGlobalTaints,
+  patchAllTaints,
+  registerResolveHooks,
+  proxyEnv,
+};
 
 /** @returns {Collector | null | undefined} the main-process collector */
 export function currentMain() {
