@@ -507,3 +507,206 @@ fn hydrate_units_with_objects_isolates_beside_failure_from_primary_oids() {
     assert_eq!(cands.len(), 1);
     assert_eq!(cands[0].bytes, br#"{"v":1,"a":42}"#);
 }
+
+fn sqlite_schema_objects(db_path: &Path) -> Vec<(String, String, String, String)> {
+    let conn = rusqlite::Connection::open(db_path).expect("open sqlite");
+    let mut stmt = conn
+        .prepare(
+            "SELECT type, name, tbl_name, COALESCE(sql, '')
+             FROM sqlite_master
+             WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'vci_%'
+             ORDER BY type, name",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        let sql: String = r.get(3)?;
+        let norm = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, norm))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+#[test]
+fn cold_fetch_direct_wal_v6_matches_git_meta_lib_schema_and_leaves_zero_wal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("remote.git");
+    let seed = tmp.path().join("seed");
+    let fresh_vci = tmp.path().join("fresh-vci");
+    let fresh_ref = tmp.path().join("fresh-ref");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&seed).unwrap();
+    seed_code_repo(&bare, &seed);
+
+    let seed_repo = open_repo(&seed);
+    let seed_store = AttestStore::new(&seed_repo);
+    seed_store
+        .put("tests/a.test.ts", SIGNER, KEY1, br#"{"v":1,"a":1}"#)
+        .unwrap();
+    let env_b = seed_store
+        .put("tests/b.test.ts", SIGNER, KEY1, br#"{"v":1,"b":2}"#)
+        .unwrap();
+    seed_store.push(Some("origin")).unwrap();
+    // Create a tombstone as well so cold fetch exercises bulk rows + tombstones.
+    seed_store.remove(&env_b).unwrap();
+    seed_store.push(Some("origin")).unwrap();
+
+    // 1. Fresh clone initialized via cold `vci fetch` (direct WAL v6 path).
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            "--filter=blob:none",
+            bare.to_str().unwrap(),
+            fresh_vci.to_str().unwrap(),
+        ],
+    );
+    let vci_db = fresh_vci.join(".git/git-meta.sqlite");
+    assert!(!vci_db.exists());
+    let fresh_repo = open_repo(&fresh_vci);
+    let fresh_store = AttestStore::new(&fresh_repo);
+    assert!(fresh_store.fetch(Some("origin")).unwrap().found);
+    assert!(vci_db.exists());
+
+    // WAL must be truncated to 0 B (or removed cleanly on close).
+    let wal_len = std::fs::metadata(fresh_vci.join(".git/git-meta.sqlite-wal"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert_eq!(wal_len, 0, "cold fetch must leave WAL truncated to 0 B");
+
+    // Verify WAL mode, schema version 6, and post-materialize metadata tables.
+    {
+        let conn = rusqlite::Connection::open(&vci_db).unwrap();
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 6);
+        let complete_count: i64 = conn
+            .query_row("SELECT count(*) FROM vci_complete", [], |r| r.get(0))
+            .unwrap();
+        assert!(complete_count >= 1);
+        let cover_count: i64 = conn
+            .query_row("SELECT count(*) FROM vci_cover", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cover_count, 1);
+        let last_mat: Option<i64> = conn
+            .query_row(
+                "SELECT last_materialized FROM sync_state WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(last_mat.is_some());
+    }
+
+    // 2. Compare core schema objects against a DB created directly by `git_meta_lib::Session::open`.
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            bare.to_str().unwrap(),
+            fresh_ref.to_str().unwrap(),
+        ],
+    );
+    let _ref_session = git_meta_lib::Session::open(&fresh_ref).expect("git_meta_lib open");
+    drop(_ref_session);
+    let ref_db = fresh_ref.join(".git/git-meta.sqlite");
+    assert_eq!(
+        sqlite_schema_objects(&vci_db),
+        sqlite_schema_objects(&ref_db),
+        "direct WAL v6 schema must match git-meta-lib Session::open exactly"
+    );
+
+    // 3. Subsequent `git_meta_lib::Session::open`, `put`, and `push` must interoperate cleanly.
+    fresh_store
+        .put("tests/c.test.ts", SIGNER, KEY1, br#"{"v":1,"c":3}"#)
+        .unwrap();
+    fresh_store.push(Some("origin")).unwrap();
+    let reader = fresh_store.reader().unwrap();
+    assert_eq!(reader.candidates("tests/a.test.ts").unwrap().len(), 1);
+    assert!(reader.candidates("tests/b.test.ts").unwrap().is_empty());
+    assert_eq!(reader.candidates("tests/c.test.ts").unwrap().len(), 1);
+}
+
+#[test]
+fn fetch_with_concurrent_reader_remains_durable_and_recovers_deleted_sqlite_with_zero_wal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("remote.git");
+    let seed = tmp.path().join("seed");
+    let peer = tmp.path().join("peer");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&seed).unwrap();
+    seed_code_repo(&bare, &seed);
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            bare.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ],
+    );
+
+    let seed_repo = open_repo(&seed);
+    let seed_store = AttestStore::new(&seed_repo);
+    seed_store
+        .put("tests/a.test.ts", SIGNER, KEY1, br#"{"v":1,"a":1}"#)
+        .unwrap();
+    seed_store.push(Some("origin")).unwrap();
+
+    let peer_repo = open_repo(&peer);
+    let peer_store = AttestStore::new(&peer_repo);
+    assert!(peer_store.fetch(Some("origin")).unwrap().found);
+
+    // Push a second attestation from seed, then fetch in peer while holding an
+    // active read transaction so `wal_checkpoint(TRUNCATE)` sees `busy = 1`
+    // and exercises the durable `-wal` sync fallback.
+    seed_store
+        .put("tests/b.test.ts", SIGNER, KEY1, br#"{"v":1,"b":2}"#)
+        .unwrap();
+    seed_store.push(Some("origin")).unwrap();
+
+    let db_path = peer.join(".git/git-meta.sqlite");
+    let ro =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    ro.execute_batch("BEGIN DEFERRED; SELECT count(*) FROM metadata;")
+        .unwrap();
+    assert!(peer_store.fetch(Some("origin")).unwrap().found);
+    drop(ro);
+
+    // A fresh reader must see both attestations.
+    let reader = peer_store.reader().unwrap();
+    assert_eq!(reader.candidates("tests/a.test.ts").unwrap().len(), 1);
+    assert_eq!(reader.candidates("tests/b.test.ts").unwrap().len(), 1);
+    drop(reader);
+
+    // Delete `.git/git-meta.sqlite*` while preserving `refs/meta/local/main`
+    // (cold-DB recovery) and verify fetch restores both rows with WAL == 0 B.
+    for ext in ["", "-wal", "-shm"] {
+        let p = peer.join(format!(".git/git-meta.sqlite{ext}"));
+        let _ = std::fs::remove_file(&p);
+    }
+    assert!(!db_path.exists());
+    assert!(peer_store.fetch(Some("origin")).unwrap().found);
+    let wal_len = std::fs::metadata(peer.join(".git/git-meta.sqlite-wal"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert_eq!(
+        wal_len, 0,
+        "cold-DB recovery fetch must leave WAL truncated to 0 B"
+    );
+    let reader2 = peer_store.reader().unwrap();
+    assert_eq!(reader2.candidates("tests/a.test.ts").unwrap().len(), 1);
+    assert_eq!(reader2.candidates("tests/b.test.ts").unwrap().len(), 1);
+}

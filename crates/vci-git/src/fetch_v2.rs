@@ -431,9 +431,11 @@ fn missing_tombstone_oids(root: &Utf8Path, tip: &str) -> Option<Vec<String>> {
 
 struct TipPackInfo {
     has_parents: bool,
+    has_blobs: bool,
     tree_oid: String,
     listing: Vec<u8>,
     tombstones: BTreeSet<String>,
+    oid_to_offset: HashMap<gix::ObjectId, u64>,
 }
 
 fn missing_tombstone_oids_from_set(
@@ -472,9 +474,11 @@ fn inspect_tip_pack(pack: &[u8], tip: &str) -> Option<TipPackInfo> {
     let body_end = pack.len().checked_sub(20)?;
 
     let tip_id = gix::ObjectId::from_hex(tip.as_bytes()).ok()?;
-    let mut by_offset: HashMap<u64, (gix::objs::Kind, Vec<u8>)> = HashMap::with_capacity(count);
+    let mut by_offset: HashMap<u64, gix::ObjectId> = HashMap::with_capacity(count);
     let mut by_oid: HashMap<gix::ObjectId, (gix::objs::Kind, Vec<u8>)> =
         HashMap::with_capacity(count);
+    let mut oid_to_offset: HashMap<gix::ObjectId, u64> = HashMap::with_capacity(count);
+    let mut has_blobs = false;
     let mut decompressor = gix::zlib::Decompress::new();
     let mut offset: usize = 12;
 
@@ -505,7 +509,8 @@ fn inspect_tip_pack(pack: &[u8], tip: &str) -> Option<TipPackInfo> {
             Header::Tag => (gix::objs::Kind::Tag, raw),
             Header::OfsDelta { base_distance } => {
                 let base_offset = pack_offset.checked_sub(base_distance)?;
-                let (base_kind, base_data) = by_offset.get(&base_offset)?;
+                let base_oid = by_offset.get(&base_offset)?;
+                let (base_kind, base_data) = by_oid.get(base_oid)?;
                 let applied = apply_pack_delta(base_data, &raw)?;
                 (*base_kind, applied)
             }
@@ -516,9 +521,13 @@ fn inspect_tip_pack(pack: &[u8], tip: &str) -> Option<TipPackInfo> {
             }
         };
 
+        if kind == gix::objs::Kind::Blob {
+            has_blobs = true;
+        }
         let oid = gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, &data).ok()?;
-        by_offset.insert(pack_offset, (kind, data.clone()));
+        by_offset.insert(pack_offset, oid);
         by_oid.insert(oid, (kind, data));
+        oid_to_offset.entry(oid).or_insert(pack_offset);
     }
 
     let (commit_kind, commit_data) = by_oid.get(&tip_id)?;
@@ -542,10 +551,230 @@ fn inspect_tip_pack(pack: &[u8], tip: &str) -> Option<TipPackInfo> {
     )?;
     Some(TipPackInfo {
         has_parents,
+        has_blobs,
         tree_oid: root_tree.to_hex().to_string(),
         listing,
         tombstones,
+        oid_to_offset,
     })
+}
+
+fn encode_pack_ofs_delta_header(mut size: u64, mut distance: u64, out: &mut Vec<u8>) {
+    // Pack entry type 6 = OBJ_OFS_DELTA.
+    let mut byte = (6u8 << 4) | ((size & 0x0f) as u8);
+    size >>= 4;
+    while size > 0 {
+        out.push(byte | 0x80);
+        byte = (size & 0x7f) as u8;
+        size >>= 7;
+    }
+    out.push(byte);
+
+    let mut buf = [0u8; 10];
+    let mut i = buf.len() - 1;
+    buf[i] = (distance & 0x7f) as u8;
+    while {
+        distance >>= 7;
+        distance != 0
+    } {
+        distance -= 1;
+        i -= 1;
+        buf[i] = 0x80 | ((distance & 0x7f) as u8);
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+/// Incrementally merges `tip_pack` with secondary packs (`commits_pack`,
+/// `tomb_pack`) into a single valid packfile without re-compressing any zlib
+/// payload. Overlapping packs (like `commits_pack`, which shares `tip`) are
+/// deduplicated with `OFS_DELTA` header distance rewriting; strictly disjoint
+/// blob packs (like `tomb_pack` when `tip_pack` and `commits_pack` contain no
+/// blobs) are appended verbatim with zero decompression.
+struct ColdPackMerger {
+    out: Vec<u8>,
+    total_count: u64,
+    has_blobs: bool,
+    seen: HashMap<gix::ObjectId, u64>,
+    decompressor: gix::zlib::Decompress,
+}
+
+impl ColdPackMerger {
+    fn from_tip_pack(
+        tip_pack: &[u8],
+        tip_oids: &HashMap<gix::ObjectId, u64>,
+        tip_has_blobs: bool,
+        extra_capacity: usize,
+    ) -> Option<Self> {
+        if tip_pack.len() < 32 || &tip_pack[..4] != b"PACK" {
+            return None;
+        }
+        if u32::from_be_bytes([tip_pack[4], tip_pack[5], tip_pack[6], tip_pack[7]]) != 2 {
+            return None;
+        }
+        let tip_count = u32::from_be_bytes([tip_pack[8], tip_pack[9], tip_pack[10], tip_pack[11]]);
+        let tip_body_end = tip_pack.len().checked_sub(20)?;
+
+        let mut out = Vec::with_capacity(tip_pack.len().saturating_add(extra_capacity));
+        out.extend_from_slice(&tip_pack[..tip_body_end]);
+        Some(Self {
+            out,
+            total_count: u64::from(tip_count),
+            has_blobs: tip_has_blobs,
+            seen: tip_oids.clone(),
+            decompressor: gix::zlib::Decompress::new(),
+        })
+    }
+
+    fn append_dedup(&mut self, src: &[u8]) -> Option<()> {
+        if src.len() < 32 || &src[..4] != b"PACK" {
+            return None;
+        }
+        if u32::from_be_bytes([src[4], src[5], src[6], src[7]]) != 2 {
+            return None;
+        }
+        let src_count = u32::from_be_bytes([src[8], src[9], src[10], src[11]]) as usize;
+        if src_count == 0 {
+            return Some(());
+        }
+        let src_body_end = src.len().checked_sub(20)?;
+        let mut src_by_offset: HashMap<u64, (gix::objs::Kind, Vec<u8>)> =
+            HashMap::with_capacity(src_count);
+        let mut src_oid_to_offset: HashMap<gix::ObjectId, u64> = HashMap::with_capacity(src_count);
+        let mut src_to_out_offset: HashMap<u64, u64> = HashMap::with_capacity(src_count);
+        let mut offset = 12usize;
+
+        for _ in 0..src_count {
+            if offset >= src_body_end {
+                return None;
+            }
+            let src_offset = offset as u64;
+            let mut cursor = Cursor::new(&src[offset..src_body_end]);
+            let entry = gix::odb::pack::data::Entry::from_read(&mut cursor, src_offset, 20).ok()?;
+            let data_start = offset.checked_add(entry.header_size())?;
+            if data_start > src_body_end {
+                return None;
+            }
+            let expected = usize::try_from(entry.decompressed_size).ok()?;
+            if entry.decompressed_size > MAX_IN_MEMORY_PACK_OBJ_BYTES {
+                return None;
+            }
+            let (raw, consumed) = decompress_pack_entry(
+                &mut self.decompressor,
+                &src[data_start..src_body_end],
+                expected,
+            )?;
+            let next_offset = data_start.checked_add(consumed)?;
+
+            use gix::odb::pack::data::entry::Header;
+            let (kind, data) = match entry.header {
+                Header::Commit => (gix::objs::Kind::Commit, raw),
+                Header::Tree => (gix::objs::Kind::Tree, raw),
+                Header::Blob => (gix::objs::Kind::Blob, raw),
+                Header::Tag => (gix::objs::Kind::Tag, raw),
+                Header::OfsDelta { base_distance } => {
+                    let base_offset = src_offset.checked_sub(base_distance)?;
+                    let (base_kind, base_data) = src_by_offset.get(&base_offset)?;
+                    let applied = apply_pack_delta(base_data, &raw)?;
+                    (*base_kind, applied)
+                }
+                Header::RefDelta { base_id } => {
+                    let base_offset = src_oid_to_offset.get(&base_id)?;
+                    let (base_kind, base_data) = src_by_offset.get(base_offset)?;
+                    let applied = apply_pack_delta(base_data, &raw)?;
+                    (*base_kind, applied)
+                }
+            };
+
+            if kind == gix::objs::Kind::Blob {
+                self.has_blobs = true;
+            }
+            let oid = gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, &data).ok()?;
+            src_by_offset.insert(src_offset, (kind, data));
+            src_oid_to_offset.insert(oid, src_offset);
+
+            if let Some(&existing_out_offset) = self.seen.get(&oid) {
+                src_to_out_offset.insert(src_offset, existing_out_offset);
+            } else {
+                let new_out_offset = self.out.len() as u64;
+                src_to_out_offset.insert(src_offset, new_out_offset);
+                self.seen.insert(oid, new_out_offset);
+                self.total_count = self.total_count.checked_add(1)?;
+                match entry.header {
+                    Header::OfsDelta { base_distance } => {
+                        let base_src = src_offset.checked_sub(base_distance)?;
+                        let &base_out = src_to_out_offset.get(&base_src)?;
+                        let new_dist = new_out_offset.checked_sub(base_out)?;
+                        if new_dist == 0 {
+                            return None;
+                        }
+                        encode_pack_ofs_delta_header(
+                            entry.decompressed_size,
+                            new_dist,
+                            &mut self.out,
+                        );
+                        self.out.extend_from_slice(&src[data_start..next_offset]);
+                    }
+                    Header::Commit
+                    | Header::Tree
+                    | Header::Blob
+                    | Header::Tag
+                    | Header::RefDelta { .. } => {
+                        self.out.extend_from_slice(&src[offset..next_offset]);
+                    }
+                }
+            }
+            offset = next_offset;
+        }
+        (offset == src_body_end).then_some(())
+    }
+
+    /// Append a self-contained pack whose objects are guaranteed disjoint from
+    /// everything already in `self` (e.g. a blob-only tombstone pack when
+    /// `!self.has_blobs`) without decompressing any entry: shifting every entry
+    /// by a constant byte offset leaves all internal `OFS_DELTA` distances
+    /// unchanged.
+    fn append_disjoint_verbatim(&mut self, src: &[u8]) -> Option<()> {
+        if src.len() < 32 || &src[..4] != b"PACK" {
+            return None;
+        }
+        if u32::from_be_bytes([src[4], src[5], src[6], src[7]]) != 2 {
+            return None;
+        }
+        let src_count = u32::from_be_bytes([src[8], src[9], src[10], src[11]]);
+        if src_count == 0 {
+            return Some(());
+        }
+        let src_body_end = src.len().checked_sub(20)?;
+        self.out.extend_from_slice(&src[12..src_body_end]);
+        self.total_count = self.total_count.checked_add(u64::from(src_count))?;
+        self.has_blobs = true;
+        Some(())
+    }
+
+    fn finalize(mut self) -> Option<Vec<u8>> {
+        let count_u32 = u32::try_from(self.total_count).ok()?;
+        self.out[8..12].copy_from_slice(&count_u32.to_be_bytes());
+        let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+        hasher.update(&self.out);
+        let checksum = hasher.try_finalize().ok()?;
+        self.out.extend_from_slice(checksum.as_bytes());
+        Some(self.out)
+    }
+}
+
+/// Merge `tip_pack` with one or more self-contained secondary packs into a
+/// single valid packfile without re-compressing any zlib payload.
+fn merge_cold_fetch_packs(
+    tip_pack: &[u8],
+    tip_oids: &HashMap<gix::ObjectId, u64>,
+    extra_packs: &[&[u8]],
+) -> Option<Vec<u8>> {
+    let extra_bytes: usize = extra_packs.iter().map(|p| p.len()).sum();
+    let mut merger = ColdPackMerger::from_tip_pack(tip_pack, tip_oids, true, extra_bytes)?;
+    for src in extra_packs {
+        merger.append_dedup(src)?;
+    }
+    merger.finalize()
 }
 
 fn decompress_pack_entry(
@@ -898,23 +1127,74 @@ fn local_cold_fetch(
             }
 
             ensure_promisor().ok()?;
-            let indexed = std::thread::scope(|scope| {
-                let tip_handle = scope.spawn(|| index_non_empty_pack(&tip_pack, true, index_pack));
-                let commits_handle = tip_info
-                    .as_ref()
-                    .is_some_and(|i| i.has_parents)
-                    .then(|| scope.spawn(|| index_non_empty_pack(&commits_pack, true, index_pack)));
-                if pipelined_tombstones && let Some(tomb_pack) = read_fetch_pack_stream(&mut reader)
-                {
-                    let _ = index_non_empty_pack(&tomb_pack, true, index_pack);
+
+            // Merge `tip_pack` + `commits_pack` while `upload-pack` builds any
+            // pipelined `tomb_pack` concurrently, then append `tomb_pack`
+            // verbatim (zero decompression when neither `tip_pack` nor
+            // `commits_pack` contains blobs) so `git index-pack` runs once.
+            let mut merger = tip_info.as_ref().and_then(|info| {
+                if !info.has_parents && !pipelined_tombstones {
+                    return None;
                 }
-                let tip_ok = tip_handle.join().ok().flatten().is_some();
-                let commits_ok = match commits_handle {
-                    Some(h) => h.join().ok().flatten().is_some(),
-                    None => true,
-                };
-                tip_ok && commits_ok
+                let mut m = ColdPackMerger::from_tip_pack(
+                    &tip_pack,
+                    &info.oid_to_offset,
+                    info.has_blobs,
+                    commits_pack.len(),
+                )?;
+                if info.has_parents {
+                    m.append_dedup(&commits_pack)?;
+                }
+                Some(m)
             });
+
+            let tomb_pack = if pipelined_tombstones {
+                read_fetch_pack_stream(&mut reader)
+            } else {
+                None
+            };
+
+            let merged_indexed = if let Some(info) = &tip_info {
+                if !info.has_parents && tomb_pack.is_none() {
+                    Some(index_non_empty_pack(&tip_pack, true, index_pack).is_some())
+                } else {
+                    merger
+                        .take()
+                        .and_then(|mut m| {
+                            if let Some(tp) = &tomb_pack {
+                                if !m.has_blobs {
+                                    m.append_disjoint_verbatim(tp)?;
+                                } else {
+                                    m.append_dedup(tp)?;
+                                }
+                            }
+                            m.finalize()
+                        })
+                        .map(|merged| index_non_empty_pack(&merged, true, index_pack).is_some())
+                }
+            } else {
+                None
+            };
+            let indexed = match merged_indexed {
+                Some(ok) => ok,
+                None => std::thread::scope(|scope| {
+                    let tip_handle =
+                        scope.spawn(|| index_non_empty_pack(&tip_pack, true, index_pack));
+                    let commits_handle =
+                        tip_info.as_ref().is_some_and(|i| i.has_parents).then(|| {
+                            scope.spawn(|| index_non_empty_pack(&commits_pack, true, index_pack))
+                        });
+                    if let Some(tp) = &tomb_pack {
+                        let _ = index_non_empty_pack(tp, true, index_pack);
+                    }
+                    let tip_ok = tip_handle.join().ok().flatten().is_some();
+                    let commits_ok = match commits_handle {
+                        Some(h) => h.join().ok().flatten().is_some(),
+                        None => true,
+                    };
+                    tip_ok && commits_ok
+                }),
+            };
             if !indexed {
                 return None;
             }
@@ -1275,6 +1555,7 @@ fn https_cold_fetch(
         },
         Partial {
             tip: String,
+            merged_pack: Option<Vec<u8>>,
             tip_pack: Vec<u8>,
             commits_pack: Vec<u8>,
             /// `Some(has_parents)` when `tip_pack` was decoded in memory.
@@ -1507,9 +1788,13 @@ fn https_cold_fetch(
                         ));
                     }
                 }
-                let (tip_has_parents, tree_listing) = match tip_info {
-                    Some(info) => (Some(info.has_parents), Some((info.tree_oid, info.listing))),
-                    None => (None, None),
+                let (tip_has_parents, tree_listing, tip_oids) = match tip_info {
+                    Some(info) => (
+                        Some(info.has_parents),
+                        Some((info.tree_oid, info.listing)),
+                        Some(info.oid_to_offset),
+                    ),
+                    None => (None, None, None),
                 };
 
                 // Require the `tree:0` pack before letting the main thread
@@ -1530,12 +1815,23 @@ fn https_cold_fetch(
                     return;
                 };
 
-                // Release `tip_pack` and `commits_pack` to the main thread now
-                // so `ensure_promisor` + `index-pack` overlap with in-flight
-                // tombstone HTTP/2 streams.
+                let (merged_pack, tip_pack, commits_pack) = if tip_has_parents == Some(true)
+                    && let Some(oids) = tip_oids.as_ref()
+                    && let Some(merged) =
+                        merge_cold_fetch_packs(&tip_pack, oids, &[commits_pack.as_slice()])
+                {
+                    (Some(merged), Vec::new(), Vec::new())
+                } else {
+                    (None, tip_pack, commits_pack)
+                };
+
+                // Release `merged_pack` (or `tip_pack` and `commits_pack`) to
+                // the main thread now so `ensure_promisor` + `index-pack`
+                // overlap with in-flight tombstone HTTP/2 streams.
                 if phase_tx
                     .send(Some(NetPhase::Partial {
                         tip,
+                        merged_pack,
                         tip_pack,
                         commits_pack,
                         tip_has_parents,
@@ -1613,6 +1909,7 @@ fn https_cold_fetch(
                 }
                 NetPhase::Partial {
                     tip,
+                    merged_pack,
                     tip_pack,
                     commits_pack,
                     tip_has_parents,
@@ -1621,12 +1918,20 @@ fn https_cold_fetch(
                 } => {
                     ensure_promisor().ok()?;
                     let indexed = std::thread::scope(|idx_scope| {
-                        let tip_handle =
-                            idx_scope.spawn(|| index_non_empty_pack(&tip_pack, true, index_pack));
-                        let commits_handle = (tip_has_parents == Some(true)).then(|| {
-                            idx_scope
-                                .spawn(|| index_non_empty_pack(&commits_pack, true, index_pack))
-                        });
+                        let (tip_handle, commits_handle) = if let Some(merged) = &merged_pack {
+                            (
+                                idx_scope.spawn(|| index_non_empty_pack(merged, true, index_pack)),
+                                None,
+                            )
+                        } else {
+                            let th = idx_scope
+                                .spawn(|| index_non_empty_pack(&tip_pack, true, index_pack));
+                            let ch = (tip_has_parents == Some(true)).then(|| {
+                                idx_scope
+                                    .spawn(|| index_non_empty_pack(&commits_pack, true, index_pack))
+                            });
+                            (th, ch)
+                        };
                         if fetch_tombstones && tombstones_started {
                             for pack in &tomb_rx {
                                 if index_non_empty_pack(&pack, true, index_pack).is_none() {
@@ -1987,5 +2292,223 @@ mod tests {
             .unwrap()
             .stdout;
         assert_eq!(info2.listing, git_ls_z2);
+    }
+
+    #[test]
+    fn ofs_delta_header_roundtrips_with_gix_entry_parser() {
+        let sizes = [0u64, 1, 15, 16, 127, 128, 16_384, 1_000_000];
+        let distances = [
+            1u64, 127, 128, 129, 255, 256, 16_511, 16_512, 16_513, 2_113_663, 2_113_664,
+        ];
+        for &size in &sizes {
+            for &dist in &distances {
+                let mut buf = Vec::new();
+                encode_pack_ofs_delta_header(size, dist, &mut buf);
+                let mut cursor = Cursor::new(buf.as_slice());
+                let entry = gix::odb::pack::data::Entry::from_read(&mut cursor, dist + 100, 20)
+                    .expect("valid OFS_DELTA header");
+                assert_eq!(entry.header_size(), buf.len());
+                assert_eq!(entry.decompressed_size, size);
+                assert_eq!(
+                    entry.header,
+                    gix::odb::pack::data::entry::Header::OfsDelta {
+                        base_distance: dist
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_cold_fetch_packs_dedups_tip_rewrites_ofs_deltas_and_passes_strict_index_pack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(tmp.path())
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let pack_revs = |revs: &str| -> Vec<u8> {
+            let mut child = Command::new("git")
+                .current_dir(tmp.path())
+                .args(["pack-objects", "--stdout", "--delta-base-offset", "-q"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(revs.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            out.stdout
+        };
+
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::create_dir_all(tmp.path().join("project/__tombstones/k1")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("project/a/normal")).unwrap();
+
+        // Build several commits with shared long messages so `pack-objects --delta-base-offset`
+        // emits real OFS_DELTA commit entries referencing both `tip` and earlier commits.
+        let shared_msg = "shared commit payload for delta compression ".repeat(20);
+        let mut commits = Vec::new();
+        for i in 0..8 {
+            std::fs::write(
+                tmp.path().join("project/a/normal/__value"),
+                format!("val-{i}"),
+            )
+            .unwrap();
+            std::fs::write(
+                tmp.path().join("project/__tombstones/k1/__value"),
+                format!(r#"{{"timestamp":{},"email":"t@example.com"}}"#, 1000 + i),
+            )
+            .unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", &format!("{shared_msg} #{i}")]);
+            commits.push(run(&["rev-parse", "HEAD"]));
+        }
+        let tip = commits.last().unwrap().clone();
+
+        let tip_revs = run(&[
+            "rev-list",
+            "-n",
+            "1",
+            "--objects",
+            "--filter=blob:none",
+            &tip,
+        ]);
+        let tip_pack = pack_revs(&tip_revs);
+
+        let commits_revs = run(&["rev-list", "--objects", "--filter=tree:0", &tip]);
+        let commits_pack = pack_revs(&commits_revs);
+
+        let tip_info = inspect_tip_pack(&tip_pack, &tip).expect("inspect_tip_pack");
+        assert!(tip_info.has_parents);
+        assert_eq!(tip_info.tombstones.len(), 1);
+        let tomb_oid = tip_info.tombstones.iter().next().unwrap().clone();
+        let tomb_pack = pack_revs(&format!("{tomb_oid}\n"));
+
+        let tip_count = pack_object_count(&tip_pack).unwrap();
+        let commits_count = pack_object_count(&commits_pack).unwrap();
+        let tomb_count = pack_object_count(&tomb_pack).unwrap();
+        let merged = merge_cold_fetch_packs(
+            &tip_pack,
+            &tip_info.oid_to_offset,
+            &[commits_pack.as_slice(), tomb_pack.as_slice()],
+        )
+        .expect("merge_cold_fetch_packs");
+
+        // `tip` appears in both `tip_pack` and `commits_pack` and must be deduplicated once.
+        assert_eq!(
+            pack_object_count(&merged).unwrap(),
+            tip_count + commits_count + tomb_count - 1
+        );
+
+        // Index the merged promisor pack into a fresh bare repo and verify every
+        // entry's checksum, delta chain, and object hash with `git verify-pack`.
+        let dest = tempfile::tempdir().unwrap();
+        let out = Command::new("git")
+            .current_dir(dest.path())
+            .args(["init", "--bare", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let mut idx = Command::new("git")
+            .current_dir(dest.path())
+            .args(["index-pack", "--stdin", "--promisor"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        idx.stdin.take().unwrap().write_all(&merged).unwrap();
+        let idx_out = idx.wait_with_output().unwrap();
+        assert!(
+            idx_out.status.success(),
+            "git index-pack --stdin --promisor failed: {}",
+            String::from_utf8_lossy(&idx_out.stderr)
+        );
+        let pack_sha = String::from_utf8_lossy(&idx_out.stdout)
+            .trim()
+            .strip_prefix("pack\t")
+            .expect("pack sha output")
+            .to_owned();
+        let verify = Command::new("git")
+            .current_dir(dest.path())
+            .args([
+                "verify-pack",
+                "-v",
+                &format!("objects/pack/pack-{pack_sha}.idx"),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            verify.status.success(),
+            "git verify-pack failed: {}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
+
+        // Every commit, tip tree, and tombstone blob must resolve with exact contents.
+        for c in &commits {
+            let ty = Command::new("git")
+                .current_dir(dest.path())
+                .args(["cat-file", "-t", c])
+                .output()
+                .unwrap();
+            assert!(ty.status.success());
+            assert_eq!(String::from_utf8_lossy(&ty.stdout).trim(), "commit");
+        }
+        let blob = Command::new("git")
+            .current_dir(dest.path())
+            .args(["cat-file", "-p", &tomb_oid])
+            .output()
+            .unwrap();
+        assert!(blob.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&blob.stdout),
+            r#"{"timestamp":1007,"email":"t@example.com"}"#
+        );
+
+        // Also verify ColdPackMerger zero-copy disjoint verbatim append matches.
+        let mut merger = ColdPackMerger::from_tip_pack(
+            &tip_pack,
+            &tip_info.oid_to_offset,
+            tip_info.has_blobs,
+            commits_pack.len() + tomb_pack.len(),
+        )
+        .expect("from_tip_pack");
+        assert!(!merger.has_blobs);
+        merger.append_dedup(&commits_pack).expect("append_dedup");
+        assert!(!merger.has_blobs);
+        merger
+            .append_disjoint_verbatim(&tomb_pack)
+            .expect("append_disjoint_verbatim");
+        let merged_fast = merger.finalize().expect("finalize");
+        assert_eq!(merged_fast, merged);
+
+        // Invalid/truncated secondary packs return None cleanly for fallback.
+        assert!(merge_cold_fetch_packs(&tip_pack, &tip_info.oid_to_offset, &[b"bad"]).is_none());
+        assert!(
+            merge_cold_fetch_packs(
+                &tip_pack,
+                &tip_info.oid_to_offset,
+                &[&commits_pack[..commits_pack.len() / 2]],
+            )
+            .is_none()
+        );
     }
 }

@@ -402,6 +402,81 @@ pub const NO_LAZY_FETCH_REMOTE: &str = "vci-no-lazy-fetch";
 const STORE_FILE: &str = "git-meta.sqlite";
 /// The lock vci holds while it opens a git-meta session (next to the store).
 const SESSION_LOCK: &str = "git-meta.sqlite.vci-lock";
+/// Schema version matching `git-meta-lib` 0.1.13 (`src/db/schema.rs` MIGRATION_1..6).
+const GIT_META_SCHEMA_VERSION: i32 = 6;
+/// Fresh-database schema matching `git-meta-lib` 0.1.13's `MIGRATION_1..6`
+/// so cold `vci fetch` / fresh-store initialization creates the v6 schema
+/// directly in WAL mode inside a single transaction.
+const GIT_META_SCHEMA_V6_SQL: &str = "
+CREATE TABLE IF NOT EXISTS metadata (
+    target_type TEXT NOT NULL,
+    target_value TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    value_type TEXT NOT NULL,
+    last_timestamp INTEGER NOT NULL DEFAULT 0,
+    is_git_ref INTEGER NOT NULL DEFAULT 0,
+    is_promised INTEGER NOT NULL DEFAULT 0,
+    source_ref TEXT,
+    promised_commit TEXT,
+    UNIQUE(target_type, target_value, key)
+);
+CREATE TABLE IF NOT EXISTS list_values (
+    metadata_id INTEGER NOT NULL,
+    value TEXT NOT NULL,
+    timestamp INTEGER NOT NULL,
+    is_git_ref INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS set_values (
+    metadata_id INTEGER NOT NULL,
+    member_id TEXT NOT NULL,
+    value TEXT NOT NULL,
+    timestamp INTEGER NOT NULL,
+    UNIQUE(metadata_id, member_id)
+);
+CREATE TABLE IF NOT EXISTS tombstones (
+    tombstone_type TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_value TEXT NOT NULL,
+    key TEXT NOT NULL,
+    entry_id TEXT NOT NULL DEFAULT '',
+    value TEXT NOT NULL DEFAULT '',
+    timestamp INTEGER NOT NULL,
+    email TEXT NOT NULL,
+    UNIQUE(tombstone_type, target_type, target_value, key, entry_id)
+);
+CREATE TABLE IF NOT EXISTS metadata_log (
+    target_type TEXT NOT NULL,
+    target_value TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    value_type TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    email TEXT NOT NULL,
+    timestamp INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_materialized INTEGER
+);
+INSERT OR IGNORE INTO sync_state (id, last_materialized) VALUES (1, NULL);
+CREATE TABLE IF NOT EXISTS tree_stats (
+    tree_oid TEXT PRIMARY KEY,
+    key_count INTEGER,
+    byte_size INTEGER,
+    last_used INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_metadata_target ON metadata(target_type, target_value, key);
+CREATE INDEX IF NOT EXISTS idx_tombstones_target ON tombstones(tombstone_type, target_type, target_value, key);
+CREATE INDEX IF NOT EXISTS idx_metadata_log_lookup ON metadata_log(target_type, target_value, key);
+CREATE INDEX IF NOT EXISTS idx_list_values_metadata_timestamp ON list_values(metadata_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_set_values_metadata ON set_values(metadata_id);
+CREATE INDEX IF NOT EXISTS idx_metadata_source_ref ON metadata(source_ref);
+CREATE INDEX IF NOT EXISTS idx_metadata_log_timestamp ON metadata_log(timestamp, target_type, target_value, key);
+CREATE INDEX IF NOT EXISTS idx_tree_stats_last_used ON tree_stats(last_used);
+CREATE INDEX IF NOT EXISTS idx_metadata_recency ON metadata(last_timestamp DESC, target_type, target_value, key);
+PRAGMA user_version = 6;
+";
 /// The lock serializing a repository's fetches and pushes.
 const EXCHANGE_LOCK: &str = "git-meta.vci-exchange.lock";
 /// The files recording the tip each tracking ref last materialized.
@@ -981,11 +1056,22 @@ impl BatchGuard {
                         .max(0) as u64;
                     Ok((before, pages * page))
                 })();
-                let busy = db
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                        r.get::<_, i64>(0)
-                    })
-                    .unwrap_or(1);
+                let ckpt = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                });
+                let busy = match ckpt {
+                    Ok((0, log, done)) if done >= log => 0,
+                    _ => {
+                        if sync_deferred {
+                            AttestStore::sync_wal_file(&path);
+                        }
+                        1
+                    }
+                };
                 match vacuumed {
                     Ok(sizes) if busy == 0 => BatchCompactOutcome::Done(Some(sizes)),
                     Ok(sizes) => BatchCompactOutcome::NeedsStoreCompact(Some(sizes)),
@@ -995,22 +1081,30 @@ impl BatchGuard {
             Ok(Some((_, false))) => {
                 // Non-incremental DB above threshold needs full `VACUUM` after
                 // dropping any pooled readers; leave WAL checkpoint to it.
+                if sync_deferred {
+                    AttestStore::sync_wal_file(&path);
+                }
                 BatchCompactOutcome::NeedsStoreCompact(None)
             }
             Ok(None) => {
-                let busy = db
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                        r.get::<_, i64>(0)
-                    })
-                    .unwrap_or(1);
-                if busy == 0 {
+                let ckpt = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                });
+                if matches!(ckpt, Ok((0, log, done)) if done >= log) {
                     BatchCompactOutcome::Done(None)
                 } else {
+                    if sync_deferred {
+                        AttestStore::sync_wal_file(&path);
+                    }
                     BatchCompactOutcome::NeedsStoreCompact(None)
                 }
             }
             Err(_) => {
-                let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+                AttestStore::checkpoint_wal_durable(&path, &db, sync_deferred);
                 BatchCompactOutcome::NeedsStoreCompact(None)
             }
         };
@@ -1070,9 +1164,6 @@ impl BatchGuard {
             let _ = db.execute_batch("ROLLBACK");
             return Err(write_err(e));
         }
-        if sync_deferred {
-            let _ = db.pragma_update(None, "synchronous", "NORMAL");
-        }
         if checkpoint {
             // Empty the write-ahead log (best effort, waiting briefly for
             // readers), as the SQLite store does when it closes: the one
@@ -1080,8 +1171,10 @@ impl BatchGuard {
             // units), and a read-only connection still open (the trait store's
             // pooled reader) cannot checkpoint when it closes last, so the log
             // stayed, and the next vci to open the store read all of it first.
-            let _ = db.busy_timeout(Duration::from_millis(100));
-            let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            AttestStore::checkpoint_wal_durable(&path, &db, sync_deferred);
+        } else if sync_deferred {
+            let _ = db.pragma_update(None, "synchronous", "NORMAL");
+            AttestStore::sync_wal_file(&path);
         }
         Ok(warnings)
     }
@@ -4132,6 +4225,8 @@ impl<'a> AttestStore<'a> {
         Self::clear_ro_scope();
         let dir = self.store_dir()?;
         let _lock = self.lock_file(dir.join(SESSION_LOCK))?;
+        let store_file = dir.join(STORE_FILE);
+        let _ = Self::init_fresh_store_wal(&store_file)?;
         let mut last = None;
         for attempt in 0..5u64 {
             match Session::open(at.as_std_path()) {
@@ -6199,7 +6294,171 @@ impl<'a> AttestStore<'a> {
     fn db_schema_ready(db: &rusqlite::Connection) -> bool {
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
             .unwrap_or(0)
-            >= 6
+            >= GIT_META_SCHEMA_VERSION
+    }
+
+    fn sync_wal_file(path: &Utf8Path) {
+        let wal_path = format!("{path}-wal");
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&wal_path) {
+            let _ = f.sync_data();
+        }
+    }
+
+    /// Restore `PRAGMA synchronous = NORMAL` when `restore_sync` is set and
+    /// run a single `PRAGMA wal_checkpoint(TRUNCATE)`. If a concurrent reader
+    /// prevents checkpointing every WAL frame (`busy != 0 || checkpointed < log`),
+    /// sync `-wal` directly so frames committed under `synchronous = OFF` remain
+    /// durable on disk.
+    fn checkpoint_wal_durable(path: &Utf8Path, db: &rusqlite::Connection, restore_sync: bool) {
+        if restore_sync {
+            let _ = db.pragma_update(None, "synchronous", "NORMAL");
+        }
+        let _ = db.busy_timeout(Duration::from_millis(100));
+        let res = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        });
+        if restore_sync && !matches!(res, Ok((0, log, ckpt)) if ckpt >= log) {
+            Self::sync_wal_file(path);
+        }
+    }
+
+    /// Initialize a brand-new, empty `git-meta.sqlite` directly in WAL mode
+    /// with `git-meta-lib` 0.1.13's v6 schema in one transaction + one
+    /// `wal_checkpoint(TRUNCATE)` (`3` fsyncs instead of `git-meta-lib`'s
+    /// `DELETE`-mode switch + 6 unbatched migrations + close checkpoint).
+    ///
+    /// Caller must hold `SESSION_LOCK`. Returns `Ok(true)` if the schema was
+    /// created here, `Ok(false)` if an existing store was already present.
+    fn init_fresh_store_wal(path: &Utf8Path) -> Result<bool, GitError> {
+        // An initialized v6 schema is > 64 KiB; skip opening on warm stores.
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > 8192) {
+            return Ok(false);
+        }
+        let db = rusqlite::Connection::open(path).map_err(|e| sql_err(path, e))?;
+        db.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| sql_err(path, e))?;
+        let version: i32 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| sql_err(path, e))?;
+        let objects: i64 = db
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+            .map_err(|e| sql_err(path, e))?;
+        if version != 0 || objects != 0 {
+            return Ok(false);
+        }
+        let restore_sync = store_sync_mode() == "NORMAL";
+        db.execute_batch(
+            "PRAGMA synchronous = OFF;
+             PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -65536;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(|e| sql_err(path, e))?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| sql_err(path, e))?;
+        tx.execute_batch(GIT_META_SCHEMA_V6_SQL)
+            .map_err(|e| sql_err(path, e))?;
+        tx.commit().map_err(|e| sql_err(path, e))?;
+        Self::checkpoint_wal_durable(path, &db, restore_sync);
+        Ok(true)
+    }
+
+    /// Open `git-meta.sqlite` for a bulk write transaction (`mark_values_gated`).
+    ///
+    /// On a ready store (`user_version >= 6`), returns `(path, db, false, None)`
+    /// without taking `SESSION_LOCK`. On a brand-new empty store, takes
+    /// `SESSION_LOCK`, switches directly to WAL mode with `synchronous = OFF`
+    /// and `wal_autocheckpoint = 0`, and returns `(path, db, true, Some(lock))`
+    /// so the caller creates the v6 schema and writes all bulk rows inside ONE
+    /// single `BEGIN IMMEDIATE` transaction + ONE `wal_checkpoint(TRUNCATE)`.
+    /// Legacy (`0 < user_version < 6`) stores are upgraded via `self.session()`.
+    fn open_db_rw_for_bulk(
+        &self,
+    ) -> Result<
+        (
+            Utf8PathBuf,
+            rusqlite::Connection,
+            bool,
+            Option<std::fs::File>,
+        ),
+        GitError,
+    > {
+        Self::clear_ro_scope();
+        let path = self.db_path()?;
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 8192) {
+            let db = rusqlite::Connection::open(&path).map_err(|e| sql_err(&path, e))?;
+            db.busy_timeout(Duration::from_secs(5))
+                .map_err(|e| sql_err(&path, e))?;
+            let sync = store_sync_mode();
+            db.pragma_update(None, "synchronous", sync)
+                .map_err(|e| sql_err(&path, e))?;
+            if Self::db_schema_ready(&db) {
+                let tables: i64 = db
+                    .query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('metadata', 'tombstones', 'metadata_log', 'sync_state')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| sql_err(&path, e))?;
+                if tables >= 4 {
+                    return Ok((path, db, false, None));
+                }
+            }
+        }
+
+        let lock = self.lock_file(self.store_dir()?.join(SESSION_LOCK))?;
+        let db = rusqlite::Connection::open(&path).map_err(|e| sql_err(&path, e))?;
+        db.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| sql_err(&path, e))?;
+        let version: i32 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| sql_err(&path, e))?;
+        let objects: i64 = db
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+            .map_err(|e| sql_err(&path, e))?;
+        if version == 0 && objects == 0 {
+            db.execute_batch(
+                "PRAGMA synchronous = OFF;
+                 PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -65536;
+                 PRAGMA foreign_keys = ON;",
+            )
+            .map_err(|e| sql_err(&path, e))?;
+            return Ok((path, db, true, Some(lock)));
+        }
+        if version >= GIT_META_SCHEMA_VERSION {
+            let sync = store_sync_mode();
+            db.pragma_update(None, "synchronous", sync)
+                .map_err(|e| sql_err(&path, e))?;
+            let tables: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('metadata', 'tombstones', 'metadata_log', 'sync_state')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| sql_err(&path, e))?;
+            if tables >= 4 {
+                drop(lock);
+                return Ok((path, db, false, None));
+            }
+        }
+        // Legacy or partially initialized store: delegate migration to git-meta-lib.
+        drop(db);
+        drop(lock);
+        let _ = self.session()?;
+        let (path, db) = self
+            .db_rw()?
+            .ok_or_else(|| GitError::Store("the git-meta store does not exist".to_owned()))?;
+        Ok((path, db, false, None))
     }
 
     /// A read-write connection to the store, `None` when there is none yet.
@@ -6617,11 +6876,21 @@ impl<'a> AttestStore<'a> {
         if complete.is_none() && covered.is_none() {
             return;
         }
-        let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
-            return;
-        };
-        if Self::record_post_materialize_meta_in_tx(&tx, complete, covered).is_ok() {
+        // `vci_complete` and `vci_cover` are rebuildable cache markers: commit
+        // into the checksummed WAL with `wal_autocheckpoint = 0` and
+        // `synchronous = OFF` so we never checkpoint unsynced pages to the main
+        // DB while avoiding a separate WAL fsync cycle.
+        let restore_sync = store_sync_mode() == "NORMAL";
+        if restore_sync {
+            let _ = db.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF;");
+        }
+        if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            && Self::record_post_materialize_meta_in_tx(&tx, complete, covered).is_ok()
+        {
             let _ = tx.commit();
+        }
+        if restore_sync {
+            let _ = db.pragma_update(None, "synchronous", "NORMAL");
         }
     }
 
@@ -7632,19 +7901,31 @@ impl<'a> AttestStore<'a> {
         let Ok(Some((_, db))) = self.db_rw() else {
             return;
         };
-        let Ok(tx) =
-            rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
-        else {
-            return;
-        };
-        let _ = tx.execute(
-            "UPDATE sync_state SET last_materialized = MAX(COALESCE(last_materialized, 0), ?1) WHERE id = 1",
-            [serialized_at],
-        );
-        if complete.is_some() || covered.is_some() {
-            let _ = Self::record_post_materialize_meta_in_tx(&tx, complete, covered);
+        // All three fields (`sync_state.last_materialized`, `vci_complete`,
+        // `vci_cover`) are idempotent/rebuildable post-serialize markers:
+        // committing them to the checksummed WAL with `wal_autocheckpoint = 0`
+        // and `synchronous = OFF` eliminates a second SQLite WAL sync cycle in
+        // `vci push` (after `collect_objects`) without risking main-DB writes
+        // under `synchronous = OFF`.
+        let restore_sync = store_sync_mode() == "NORMAL";
+        if restore_sync {
+            let _ = db.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF;");
         }
-        let _ = tx.commit();
+        if let Ok(tx) =
+            rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
+        {
+            let _ = tx.execute(
+                "UPDATE sync_state SET last_materialized = MAX(COALESCE(last_materialized, 0), ?1) WHERE id = 1",
+                [serialized_at],
+            );
+            if complete.is_some() || covered.is_some() {
+                let _ = Self::record_post_materialize_meta_in_tx(&tx, complete, covered);
+            }
+            let _ = tx.commit();
+        }
+        if restore_sync {
+            let _ = db.pragma_update(None, "synchronous", "NORMAL");
+        }
     }
 
     /// Point the store's rows for `entries` (key -> blob id in `commit`'s
@@ -7711,25 +7992,25 @@ impl<'a> AttestStore<'a> {
                 }
             }
         };
-        let Some((path, db)) = self.db_rw()? else {
-            return Err(GitError::Store(
-                "the git-meta store does not exist".to_owned(),
-            ));
-        };
+        let (path, db, needs_schema_init, _session_lock) = self.open_db_rw_for_bulk()?;
         // Defer WAL header sync from `COMMIT` to the single immediately
-        // following `PRAGMA wal_checkpoint(PASSIVE)` (with `synchronous =
-        // NORMAL` restored) so warm incremental fetches pay one WAL+DB sync
-        // cycle (3 SQLite fsyncs) instead of syncing the WAL on COMMIT and
-        // again on close.
+        // following `PRAGMA wal_checkpoint(TRUNCATE)` (with `synchronous =
+        // NORMAL` restored) and disable autocheckpoint while `synchronous =
+        // OFF` so cold and incremental fetches pay one WAL+DB sync cycle
+        // (`3` SQLite fsyncs) and never write unsynced pages to the main DB.
         let defer_sync = store_sync_mode() == "NORMAL";
-        if defer_sync {
-            let _ = db.pragma_update(None, "synchronous", "OFF");
+        if defer_sync && !needs_schema_init {
+            let _ = db.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF;");
         }
         // Taken for writing at once (waiting for another writer as any
         // write does), so that what is read below is what is written over.
         let tx =
             rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| sql_err(&path, e))?;
+        if needs_schema_init {
+            tx.execute_batch(GIT_META_SCHEMA_V6_SQL)
+                .map_err(|e| sql_err(&path, e))?;
+        }
         // A table without a row has none of a key to delete (a fresh
         // clone's first merge: ~95,000 rows, three deletes each).
         let holds = |table: &str| -> Result<bool, GitError> {
@@ -7738,8 +8019,8 @@ impl<'a> AttestStore<'a> {
             })
             .map_err(|e| sql_err(&path, e))
         };
-        let store_was_empty = matches!(holds("metadata"), Ok(false));
-        let deletes: Vec<&str> = if entries.is_empty() {
+        let store_was_empty = needs_schema_init || matches!(holds("metadata"), Ok(false));
+        let deletes: Vec<&str> = if entries.is_empty() || needs_schema_init {
             Vec::new()
         } else {
             [
@@ -7929,10 +8210,7 @@ impl<'a> AttestStore<'a> {
             return Ok(None);
         }
         tx.commit().map_err(|e| sql_err(&path, e))?;
-        if defer_sync {
-            let _ = db.pragma_update(None, "synchronous", "NORMAL");
-            let _ = db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
-        }
+        Self::checkpoint_wal_durable(&path, &db, defer_sync);
         Ok(Some(promised))
     }
 
@@ -10010,42 +10288,35 @@ impl<'a> AttestStore<'a> {
         if self.covered_commit().as_deref() == Some(local.as_str()) {
             return Ok(0);
         }
-        let session = self.ensure_session(session)?;
-        let n = self.cover_local_ref_full(session, remote, local_ref, &local)?;
-        self.set_covered_commit(&local);
+        let (n, covered_in_tx) = self.cover_local_ref_full(session, remote, local_ref, &local)?;
+        if !covered_in_tx {
+            self.set_covered_commit(&local);
+        }
         Ok(n)
     }
 
     fn cover_local_ref_full(
         &self,
-        session: &Session,
+        session: &mut Option<Session>,
         remote: &str,
         local_ref: &str,
         local: &str,
-    ) -> Result<usize, GitError> {
+    ) -> Result<(usize, bool), GitError> {
         let local = local.to_owned();
-        let store = session.store();
         // Promised rows are rows: the store holds those values, unread.
         let rows: BTreeMap<Key, i64> = self
             .store_rows()?
             .into_iter()
             .map(|(k, (ts, _))| (k, ts))
             .collect();
-        let deleted: BTreeSet<Key> = guarded("reading the store", || store.get_all_tombstones())?
-            .into_iter()
-            .map(|t| Key {
-                target_type: t.target_type,
-                target_value: t.target_value,
-                key: t.key,
-            })
-            .collect();
+        let deleted: BTreeSet<Key> = self.deletion_records_ro()?;
         // The usual case, decided from the tree's paths alone: the store
         // holds (or deleted) every value of the ref, and every deletion the
         // ref records is one the store made itself (no row, a deletion
         // record), so nothing is restored and no value needs reading. A
         // deletion record for a key the store still holds needs its
         // timestamp, read below.
-        let keys = self.snapshot_keys(&local)?;
+        let keys = self.snapshot_keys_with_preloaded(&local, None, false)?;
         if keys
             .tombstones
             .iter()
@@ -10055,14 +10326,18 @@ impl<'a> AttestStore<'a> {
                 .iter()
                 .all(|k| rows.contains_key(k) || deleted.contains(k))
         {
-            return Ok(0);
+            return Ok((0, false));
         }
         if !keys.others.is_empty() {
             // A set or list value: git-meta parses the tree, every value
             // read, so every blob of it must be here first.
+            let _ = self.ensure_session(session)?;
             self.hydrate_trees(remote, &[&local])?;
             let fresh = self.session()?;
-            return self.cover_local_ref_parsed(&fresh, &local, &rows, &deleted);
+            return Ok((
+                self.cover_local_ref_parsed(&fresh, &local, &rows, &deleted)?,
+                false,
+            ));
         }
         // From the paths: a value the store lacks becomes a row pointing at
         // the ref's blob (promised when the blob is not here); only the
@@ -10105,16 +10380,35 @@ impl<'a> AttestStore<'a> {
             }
         }
         if missing.is_empty() && deletions.is_empty() {
-            return Ok(0);
+            return Ok((0, false));
         }
-        let inline_max = guarded("reading the store", || store.object_max_size())?;
-        self.mark_values(&missing, &local, now_ms(), inline_max)?;
-        for (k, t) in &deletions {
-            guarded("applying a deletion record", || {
-                store.apply_tombstone(&k.to_target(), &k.key, &t.email, t.timestamp)
-            })?;
-        }
-        Ok(missing.len() + deletions.len())
+        let inline_max = if let Some((db_path, ro)) = self.db_ro()? {
+            if Self::ro_has_object_max_size_override(&ro, &db_path)? {
+                let s = self.ensure_session(session)?;
+                guarded("reading the store", || s.store().object_max_size())?
+            } else {
+                git_meta_lib::types::GIT_REF_THRESHOLD
+            }
+        } else {
+            git_meta_lib::types::GIT_REF_THRESHOLD
+        };
+        let batch: Vec<(&Key, &str, i64)> = deletions
+            .iter()
+            .map(|(k, t)| (*k, t.email.as_str(), t.timestamp))
+            .collect();
+        let mut covered_in_tx = false;
+        self.mark_values_gated(&missing, &local, now_ms(), inline_max, true, |tx_ctx| {
+            if let Some((tx, path, store_was_empty)) = tx_ctx {
+                if !batch.is_empty() {
+                    Self::apply_tombstones_in_tx(tx, path, &batch, store_was_empty)?;
+                }
+                if Self::record_post_materialize_meta_in_tx(tx, None, Some(&local)).is_ok() {
+                    covered_in_tx = true;
+                }
+            }
+            Ok(true)
+        })?;
+        Ok((missing.len() + deletions.len(), covered_in_tx))
     }
 
     /// [`AttestStore::cover_local_ref`] for a ref holding entries only
@@ -11865,16 +12159,15 @@ impl<'a> AttestStore<'a> {
             }
             step("complete the tip's tree", t);
         }
-        // Lazily open `git_meta_lib::Session` only if the SQLite store is
-        // missing or still initializing/migrating (`user_version < 6`), or if a
-        // later fallback requires it. Checking `db_schema_ready` under `db_ro`
-        // avoids racing with a concurrent `st.put` initializing the schema on a
-        // brand-new store while costing ~1 µs on warm stores (reusing the
-        // cached RO connection).
+        // Lazily open `git_meta_lib::Session` only if an existing SQLite store
+        // needs migration (`user_version < 6`), or if a later fallback requires
+        // it. On a brand-new clone (`!has_store_file()`), skip eager session
+        // creation so `materialize_lazy` / `cover_local_ref` creates the WAL v6
+        // schema and writes all rows in ONE bulk transaction + checkpoint.
         let db_ready_before_session = self
             .db_ro()?
             .is_some_and(|(_, ro)| Self::db_schema_ready(&ro));
-        if !db_ready_before_session {
+        if !db_ready_before_session && self.has_store_file() {
             Self::clear_ro_scope();
             let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.session_open");
             let _ = self.session()?;
@@ -13561,6 +13854,14 @@ impl<'a> AttestStore<'a> {
                 git_meta_lib::types::GIT_REF_THRESHOLD
             };
             (since, held, inline_max)
+        } else if !self.has_store_file() {
+            // Brand-new store: `mark_values_gated` will create the WAL v6
+            // schema and materialize every row in a single bulk transaction.
+            (
+                None,
+                BTreeMap::new(),
+                git_meta_lib::types::GIT_REF_THRESHOLD,
+            )
         } else {
             let s = self.ensure_session(session)?;
             let st = s.store();
