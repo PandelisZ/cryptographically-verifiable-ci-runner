@@ -2510,18 +2510,30 @@ mod tests {
             !log.exists(),
             "cargo clean should be skipped when target/vci does not exist yet"
         );
-        // Verify unrelated built an artifact in target/vci/debug/deps.
-        let deps_dir = ws.join("target/vci/debug/deps");
-        let has_unrelated_rlib = || {
-            std::fs::read_dir(&deps_dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .any(|e| {
-                    let n = e.file_name().to_string_lossy().into_owned();
-                    n.starts_with("libunrelated-") && n.ends_with(".rlib")
-                })
-        };
-        assert!(has_unrelated_rlib());
+        // Verify unrelated built at least one compiled artifact under target/vci
+        // (supports both classic `debug/deps/` and newer `debug/build/<pkg>/` layouts).
+        fn find_unrelated_artifacts(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+                let path = entry.path();
+                if path.is_dir() {
+                    find_unrelated_artifacts(&path, out);
+                } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && ((name.starts_with("libunrelated-") && name.ends_with(".rlib"))
+                        || (name.starts_with("unrelated-") && !name.ends_with(".d")))
+                {
+                    out.push(path);
+                }
+            }
+        }
+        let mut unrelated_artifacts = Vec::new();
+        find_unrelated_artifacts(
+            ws.join("target/vci").as_std_path(),
+            &mut unrelated_artifacts,
+        );
+        assert!(
+            !unrelated_artifacts.is_empty(),
+            "expected compiled artifacts for unrelated under target/vci"
+        );
 
         // 2) Second run (target/vci exists) on `app#lib` only:
         //    cleans ONLY app, app_dev, core_dep, mid — NOT unrelated or mid_dev!
@@ -2544,8 +2556,8 @@ mod tests {
             );
         }
         assert!(
-            has_unrelated_rlib(),
-            "unrelated crate's compiled artifact must survive scoped clean"
+            unrelated_artifacts.iter().all(|p| p.exists()),
+            "unrelated crate's compiled artifacts must survive scoped clean: {unrelated_artifacts:?}"
         );
 
         // 3) Soundness: mutate transitive dep `core_dep/src/lib.rs` with an OLDER
