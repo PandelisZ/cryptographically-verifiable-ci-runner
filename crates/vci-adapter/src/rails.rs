@@ -1104,6 +1104,8 @@ impl RailsAdapter {
     fn run_light(&self, env: &ChildEnv) -> Result<Probe, AdapterError> {
         let rails_app = !self.plain_ruby();
         let loaded = self.light_probe_file()?;
+        let repo_root = self.repo_root();
+        let gemfile = self.gemfile();
         let cache_key = self.light_probe_cache_key(env, rails_app, &loaded);
         let cache_dirs = if cache_key.is_some() {
             rails_xdg_cache_dirs(
@@ -1116,7 +1118,14 @@ impl RailsAdapter {
             Vec::new()
         };
         if let Some(key) = cache_key.as_deref()
-            && let Some(p) = read_rails_light_cache(&cache_dirs, key, &self.gemfile(), rails_app)
+            && let Some(p) = read_rails_light_cache(
+                &cache_dirs,
+                key,
+                &self.project_dir,
+                &repo_root,
+                &gemfile,
+                rails_app,
+            )
         {
             return Ok(p);
         }
@@ -1126,13 +1135,13 @@ impl RailsAdapter {
                 ruby: &self.ruby,
                 project_dir: &self.project_dir,
                 raw_project_dir: &self.raw_project_dir,
-                repo_root: &self.repo_root(),
-                gemfile: &self.gemfile(),
+                repo_root: &repo_root,
+                gemfile: &gemfile,
                 loaded: &loaded,
                 rails_app,
                 env,
             })
-            && let Ok(probe) = parse_probe(&direct.probe_line, &self.gemfile(), rails_app)
+            && let Ok(probe) = parse_probe(&direct.probe_line, &gemfile, rails_app)
         {
             (probe, direct.probe_line, Some(direct.deps), None)
         } else {
@@ -1146,11 +1155,29 @@ impl RailsAdapter {
             && !cache_dirs.is_empty()
         {
             if let Some(deps) = direct_deps.as_ref() {
-                write_rails_light_cache(&cache_dirs, key, &raw_line, deps);
+                write_rails_light_cache(
+                    &cache_dirs,
+                    key,
+                    &self.project_dir,
+                    &repo_root,
+                    &gemfile,
+                    true,
+                    &raw_line,
+                    deps,
+                );
             } else if let Some(deps_line) = raw_deps.as_deref()
                 && let Ok(deps) = serde_json::from_str::<RailsLightDeps>(deps_line)
             {
-                write_rails_light_cache(&cache_dirs, key, &raw_line, &deps);
+                write_rails_light_cache(
+                    &cache_dirs,
+                    key,
+                    &self.project_dir,
+                    &repo_root,
+                    &gemfile,
+                    false,
+                    &raw_line,
+                    &deps,
+                );
             }
         }
         if let Some(why) = p.db_error.take() {
@@ -1235,11 +1262,15 @@ impl RailsAdapter {
         ruby_bin.hash_into(h);
 
         hash_required_file(h, "vci_probe.rb", loaded.as_std_path()).ok()?;
+        let lockfile_bytes = std::fs::read(&lockfile).ok()?;
         h.update(b"gemfile\0F");
         h.update((gemfile_bytes.len() as u64).to_le_bytes());
         h.update(&gemfile_bytes);
         h.update(b"\0");
-        hash_required_file(h, "lockfile", lockfile.as_std_path()).ok()?;
+        h.update(b"lockfile\0F");
+        h.update((lockfile_bytes.len() as u64).to_le_bytes());
+        h.update(&lockfile_bytes);
+        h.update(b"\0");
 
         h.update(b"config/database.yml\0");
         match db_yml_bytes {
@@ -1264,7 +1295,21 @@ impl RailsAdapter {
             ".bundle/config",
         ] {
             let p = self.project_dir.join(rel);
-            hash_optional_file(h, rel, p.as_std_path()).ok()?;
+            if p == gemfile {
+                h.update(rel.as_bytes());
+                h.update(b"\0F");
+                h.update((gemfile_bytes.len() as u64).to_le_bytes());
+                h.update(&gemfile_bytes);
+                h.update(b"\0");
+            } else if p == lockfile {
+                h.update(rel.as_bytes());
+                h.update(b"\0F");
+                h.update((lockfile_bytes.len() as u64).to_le_bytes());
+                h.update(&lockfile_bytes);
+                h.update(b"\0");
+            } else {
+                hash_optional_file(h, rel, p.as_std_path()).ok()?;
+            }
         }
         if repo_root != self.project_dir {
             hash_optional_file(
@@ -1344,7 +1389,7 @@ impl RailsAdapter {
         loaded: &Utf8Path,
     ) -> Option<String> {
         let mut h = Sha256::new();
-        self.hash_light_probe_inputs(&mut h, env, rails_app, loaded, false)?;
+        self.hash_light_probe_inputs(&mut h, env, rails_app, loaded, true)?;
         Some(hex::encode(h.finalize()))
     }
 
@@ -3183,9 +3228,9 @@ fn format_light_probe(light: &Probe, gemfile: &Utf8Path) -> String {
     out
 }
 
-const RAILS_LIGHT_CACHE_BUCKET: &str = "rails-light-v2";
+const RAILS_LIGHT_CACHE_BUCKET: &str = "rails-light-v3";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RailsLightDeps {
     pub(crate) has_path_gem: bool,
@@ -3193,16 +3238,38 @@ pub(crate) struct RailsLightDeps {
     pub(crate) spec_files: Vec<String>,
     pub(crate) ext_files: Vec<String>,
     pub(crate) zoneinfo_files: Vec<String>,
+    #[serde(default)]
+    pub(crate) extra_verified_files: Vec<String>,
+    #[serde(skip)]
+    pub(crate) gem_path_stats: BTreeMap<String, StatFingerprint>,
+    #[serde(skip)]
+    pub(crate) spec_file_stats: BTreeMap<String, StatFingerprint>,
+    #[serde(skip)]
+    pub(crate) precomputed_sha256s: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedZoneinfoFile {
+    path: String,
+    /// `None` = file must be absent; `Some((stat, sha256_hex))` = stat fast
+    /// path with content SHA-256 fallback when mtime/ctime changes.
+    state: Option<(StatFingerprint, String)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RailsLightCacheEntry {
+    written_at_sec: i64,
+    origin_project_dir: String,
+    origin_gemfile: String,
+    gemfile: RelocatablePath,
+    from_direct_probe: bool,
     probe_line: String,
-    gem_paths: Vec<(String, StatFingerprint)>,
-    spec_files: Vec<(String, StatFingerprint)>,
-    ext_files: Vec<(String, StatFingerprint)>,
-    /// `(path, Option<sha256_hex>)` (`None` = file must be absent).
-    zoneinfo_files: Vec<(String, Option<String>)>,
+    gem_paths: Vec<(RelocatablePath, StatFingerprint)>,
+    spec_files: Vec<(RelocatablePath, StatFingerprint)>,
+    ext_files: Vec<RelocatableTrackedFile>,
+    #[serde(default)]
+    extra_verified_files: Vec<RelocatableTrackedFile>,
+    zoneinfo_files: Vec<CachedZoneinfoFile>,
 }
 
 /// Conservative check for Ruby constructs in a `Gemfile` / `gems.rb` that may
@@ -3302,82 +3369,178 @@ pub(crate) fn gemfile_is_dynamic(content: &str) -> bool {
 fn read_rails_light_cache(
     dirs: &[Utf8PathBuf],
     key: &str,
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
     gemfile: &Utf8Path,
     rails_app: bool,
 ) -> Option<Probe> {
     let entry: RailsLightCacheEntry = read_checked_cache(dirs, key)?;
-    for (path, expected) in entry
-        .gem_paths
-        .iter()
-        .chain(entry.spec_files.iter())
-        .chain(entry.ext_files.iter())
-    {
-        if stat_fingerprint(Path::new(path)).as_ref() != Some(expected) {
+    let same_clone = entry.origin_project_dir == project_dir.as_str();
+    if !same_clone && !entry.from_direct_probe {
+        return None;
+    }
+    if entry.gemfile.resolve(project_dir, repo_root) != gemfile.as_std_path() {
+        return None;
+    }
+    for (rp, expected) in &entry.gem_paths {
+        let p = rp.resolve(project_dir, repo_root);
+        if same_clone || !rp.is_in_repo() {
+            if stat_fingerprint(&p).as_ref() != Some(expected) {
+                return None;
+            }
+        } else if !p.is_dir() {
             return None;
         }
     }
-    for (path, expected_sha) in &entry.zoneinfo_files {
-        match expected_sha.as_deref() {
+    for (rp, expected) in &entry.spec_files {
+        let p = rp.resolve(project_dir, repo_root);
+        if same_clone || !rp.is_in_repo() {
+            if stat_fingerprint(&p).as_ref() != Some(expected) {
+                return None;
+            }
+        } else if !p.is_file() {
+            return None;
+        }
+    }
+    for f in entry
+        .ext_files
+        .iter()
+        .chain(entry.extra_verified_files.iter())
+    {
+        if !verify_relocatable_tracked_file(f, project_dir, repo_root, entry.written_at_sec, false)
+        {
+            return None;
+        }
+    }
+    for zf in &entry.zoneinfo_files {
+        let p = Path::new(&zf.path);
+        match zf.state.as_ref() {
             None => {
-                if Path::new(path).exists() {
+                if p.exists() {
                     return None;
                 }
             }
-            Some(expected) => {
-                let bytes = std::fs::read(path).ok()?;
+            Some((expected_stat, expected_sha)) => {
+                let st = stat_fingerprint(p)?;
+                if st == *expected_stat && !is_stat_racy(&st, entry.written_at_sec) {
+                    continue;
+                }
+                let bytes = std::fs::read(p).ok()?;
                 let got = hex::encode(Sha256::digest(&bytes));
-                if got != expected {
+                if got != *expected_sha {
                     return None;
                 }
             }
         }
     }
-    parse_probe(&entry.probe_line, gemfile, rails_app).ok()
+    parse_probe(
+        &entry.probe_line,
+        Utf8Path::new(&entry.origin_gemfile),
+        rails_app,
+    )
+    .ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_rails_light_cache(
     dirs: &[Utf8PathBuf],
     key: &str,
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    gemfile: &Utf8Path,
+    from_direct_probe: bool,
     probe_line: &str,
     deps: &RailsLightDeps,
 ) {
     if deps.has_path_gem {
         return;
     }
-    let collect_stats = |paths: &[String]| -> Option<Vec<(String, StatFingerprint)>> {
+    let Some(gemfile_rel) =
+        RelocatablePath::from_path(gemfile.as_std_path(), project_dir, repo_root)
+    else {
+        return;
+    };
+    let written_at_sec = current_unix_secs();
+    let collect_rel_stats = |paths: &[String],
+                             cached: &BTreeMap<String, StatFingerprint>|
+     -> Option<Vec<(RelocatablePath, StatFingerprint)>> {
         let mut out = Vec::with_capacity(paths.len());
         for p in paths {
-            let st = stat_fingerprint(Path::new(p))?;
-            out.push((p.clone(), st));
+            let rp = RelocatablePath::from_path(Path::new(p), project_dir, repo_root)?;
+            let st = match cached.get(p) {
+                Some(s) => s.clone(),
+                None => stat_fingerprint(Path::new(p))?,
+            };
+            out.push((rp, st));
         }
         Some(out)
     };
-    let Some(gem_paths) = collect_stats(&deps.gem_paths) else {
+    let Some(gem_paths) = collect_rel_stats(&deps.gem_paths, &deps.gem_path_stats) else {
         return;
     };
-    let Some(spec_files) = collect_stats(&deps.spec_files) else {
+    let Some(spec_files) = collect_rel_stats(&deps.spec_files, &deps.spec_file_stats) else {
         return;
     };
-    let Some(ext_files) = collect_stats(&deps.ext_files) else {
-        return;
-    };
+    let mut ext_files = Vec::with_capacity(deps.ext_files.len());
+    for p in &deps.ext_files {
+        let Some(tf) = crate::rails_probe::collect_relocatable_tracked_file_with_sha_at(
+            Path::new(p),
+            project_dir,
+            repo_root,
+            false,
+            written_at_sec,
+            deps.precomputed_sha256s.get(p).map(String::as_str),
+        ) else {
+            return;
+        };
+        ext_files.push(tf);
+    }
+    let mut extra_verified_files = Vec::with_capacity(deps.extra_verified_files.len());
+    for p in &deps.extra_verified_files {
+        let Some(tf) = crate::rails_probe::collect_relocatable_tracked_file_with_sha_at(
+            Path::new(p),
+            project_dir,
+            repo_root,
+            false,
+            written_at_sec,
+            deps.precomputed_sha256s.get(p).map(String::as_str),
+        ) else {
+            return;
+        };
+        extra_verified_files.push(tf);
+    }
     let mut zoneinfo_files = Vec::with_capacity(deps.zoneinfo_files.len());
     for p in &deps.zoneinfo_files {
         match std::fs::read(p) {
             Ok(bytes) => {
-                zoneinfo_files.push((p.clone(), Some(hex::encode(Sha256::digest(&bytes)))));
+                let Some(st) = stat_fingerprint(Path::new(p)) else {
+                    return;
+                };
+                zoneinfo_files.push(CachedZoneinfoFile {
+                    path: p.clone(),
+                    state: Some((st, hex::encode(Sha256::digest(&bytes)))),
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                zoneinfo_files.push((p.clone(), None));
+                zoneinfo_files.push(CachedZoneinfoFile {
+                    path: p.clone(),
+                    state: None,
+                });
             }
             Err(_) => return,
         }
     }
     let entry = RailsLightCacheEntry {
+        written_at_sec,
+        origin_project_dir: project_dir.to_string(),
+        origin_gemfile: gemfile.to_string(),
+        gemfile: gemfile_rel,
+        from_direct_probe,
         probe_line: probe_line.to_owned(),
         gem_paths,
         spec_files,
         ext_files,
+        extra_verified_files,
         zoneinfo_files,
     };
     write_checked_cache(dirs, key, &entry);
@@ -5608,45 +5771,145 @@ end
         std::fs::create_dir_all(tz_file.parent().unwrap()).unwrap();
         std::fs::write(&tz_file, "2026a\n").unwrap();
 
-        let gf = Utf8Path::new("/repo/Gemfile");
-        let line = r#"{"ruby":"3.4.9p82","engine":"ruby 3.4.9","rails":"8.1.3","bundler":"4.0.9","runner":"minitest 6.0.6","libs":"yaml=0.2.5;tz=zoneinfo 2026a;encoding=UTF-8/UTF-8;collector=0.5.0","db":"sqlite3","gems":[{"name":"rack","version":"3.2.7"}],"gemfile":"/repo/Gemfile","taints":[],"natives":[]}"#;
+        let proj = base.join("repo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let gf = proj.join("Gemfile");
+        let line = format!(
+            r#"{{"ruby":"3.4.9p82","engine":"ruby 3.4.9","rails":"8.1.3","bundler":"4.0.9","runner":"minitest 6.0.6","libs":"yaml=0.2.5;tz=zoneinfo 2026a;encoding=UTF-8/UTF-8;collector=0.5.0","db":"sqlite3","gems":[{{"name":"rack","version":"3.2.7"}}],"gemfile":"{}","taints":[],"natives":[]}}"#,
+            gf
+        );
         let deps = RailsLightDeps {
             has_path_gem: false,
             gem_paths: vec![gem_dir.to_string()],
             spec_files: vec![spec_file.to_string()],
             ext_files: vec![ext_file.to_string()],
             zoneinfo_files: vec![tz_file.to_string()],
+            ..Default::default()
         };
 
-        write_rails_light_cache(&dirs, "rk1", line, &deps);
-        let hit = read_rails_light_cache(&dirs, "rk1", gf, true).expect("cache hit");
+        write_rails_light_cache(&dirs, "rk1", &proj, &proj, &gf, true, &line, &deps);
+        let hit = read_rails_light_cache(&dirs, "rk1", &proj, &proj, &gf, true).expect("cache hit");
         assert_eq!(hit.versions.ruby, "3.4.9p82");
 
         // Changing zoneinfo +VERSION invalidates cache.
         std::fs::write(&tz_file, "2026b\n").unwrap();
-        assert!(read_rails_light_cache(&dirs, "rk1", gf, true).is_none());
+        assert!(read_rails_light_cache(&dirs, "rk1", &proj, &proj, &gf, true).is_none());
         std::fs::write(&tz_file, "2026a\n").unwrap();
-        assert!(read_rails_light_cache(&dirs, "rk1", gf, true).is_some());
+        assert!(read_rails_light_cache(&dirs, "rk1", &proj, &proj, &gf, true).is_some());
 
         // Replacing ext_file invalidates cache (changes size/ctime/ino).
         std::fs::write(&ext_file, b"so v2 updated").unwrap();
-        assert!(read_rails_light_cache(&dirs, "rk1", gf, true).is_none());
+        assert!(read_rails_light_cache(&dirs, "rk1", &proj, &proj, &gf, true).is_none());
 
         // Re-write and verify tampering cache file invalidates cache.
-        write_rails_light_cache(&dirs, "rk1", line, &deps);
-        assert!(read_rails_light_cache(&dirs, "rk1", gf, true).is_some());
+        write_rails_light_cache(&dirs, "rk1", &proj, &proj, &gf, true, &line, &deps);
+        assert!(read_rails_light_cache(&dirs, "rk1", &proj, &proj, &gf, true).is_some());
         let cache_file = cache_dir.join("rk1.json");
         let raw = std::fs::read_to_string(&cache_file).unwrap();
         std::fs::write(&cache_file, raw.replace("3.4.9p82", "3.4.8p0")).unwrap();
-        assert!(read_rails_light_cache(&dirs, "rk1", gf, true).is_none());
+        assert!(read_rails_light_cache(&dirs, "rk1", &proj, &proj, &gf, true).is_none());
 
         // Path gems are never cached.
         let path_deps = RailsLightDeps {
             has_path_gem: true,
             ..deps
         };
-        write_rails_light_cache(&dirs, "rk-path", line, &path_deps);
-        assert!(read_rails_light_cache(&dirs, "rk-path", gf, true).is_none());
+        write_rails_light_cache(&dirs, "rk-path", &proj, &proj, &gf, true, &line, &path_deps);
+        assert!(read_rails_light_cache(&dirs, "rk-path", &proj, &proj, &gf, true).is_none());
+    }
+
+    #[test]
+    fn rails_light_cache_is_relocatable_across_fresh_clones_and_fails_closed() {
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let cache_dir = base.join("cache");
+        let dirs = vec![cache_dir];
+        let sys_so = base.join("sys-libruby.so");
+        std::fs::write(&sys_so, b"libruby-v1").unwrap();
+
+        let mk_clone = |name: &str| {
+            let repo = base.join(name);
+            let proj = repo.join("demo/rspec-app");
+            let vb = proj.join("vendor/bundle/ruby/3.4.0");
+            std::fs::create_dir_all(vb.join("gems/sqlite3-2.9.6/lib")).unwrap();
+            std::fs::create_dir_all(vb.join("specifications")).unwrap();
+            std::fs::write(proj.join("Gemfile"), "source 'https://rubygems.org'\n").unwrap();
+            std::fs::write(vb.join("specifications/sqlite3-2.9.6.gemspec"), "spec v1").unwrap();
+            std::fs::write(vb.join("gems/sqlite3-2.9.6/lib/sqlite3.rb"), "rb v1").unwrap();
+            std::fs::write(
+                vb.join("gems/sqlite3-2.9.6/lib/sqlite3_native.so"),
+                b"so v1",
+            )
+            .unwrap();
+            (repo, proj, vb)
+        };
+        let (repo1, proj1, vb1) = mk_clone("clone1");
+        let (repo2, proj2, vb2) = mk_clone("clone2");
+        let gf1 = proj1.join("Gemfile");
+        let gf2 = proj2.join("Gemfile");
+        let line1 = format!(
+            r#"{{"ruby":"3.4.9p82","engine":"ruby 3.4.9","rails":"8.1.3","bundler":"4.0.9","runner":"rspec-core 3.13.6","libs":"sqlite=3.53.2;tz=tzinfo-data;encoding=UTF-8/UTF-8;collector=0.5.0","db":"sqlite3","gems":[{{"name":"sqlite3","version":"2.9.6"}}],"gemfile":"{}","taints":[],"natives":[]}}"#,
+            gf1
+        );
+        let deps1 = RailsLightDeps {
+            has_path_gem: false,
+            gem_paths: vec![vb1.join("gems/sqlite3-2.9.6").to_string()],
+            spec_files: vec![vb1.join("specifications/sqlite3-2.9.6.gemspec").to_string()],
+            ext_files: vec![
+                sys_so.to_string(),
+                vb1.join("gems/sqlite3-2.9.6/lib/sqlite3_native.so")
+                    .to_string(),
+            ],
+            extra_verified_files: vec![
+                vb1.join("specifications/sqlite3-2.9.6.gemspec").to_string(),
+                vb1.join("gems/sqlite3-2.9.6/lib/sqlite3.rb").to_string(),
+            ],
+            ..Default::default()
+        };
+
+        // Direct-probe entry written from clone1 hits in clone2.
+        write_rails_light_cache(&dirs, "rel1", &proj1, &repo1, &gf1, true, &line1, &deps1);
+        let hit =
+            read_rails_light_cache(&dirs, "rel1", &proj2, &repo2, &gf2, true).expect("clone2 hit");
+        assert_eq!(hit.versions.ruby, "3.4.9p82");
+
+        // Tampering sqlite3_native.so in clone2 fails closed.
+        std::fs::write(
+            vb2.join("gems/sqlite3-2.9.6/lib/sqlite3_native.so"),
+            b"so v2",
+        )
+        .unwrap();
+        assert!(read_rails_light_cache(&dirs, "rel1", &proj2, &repo2, &gf2, true).is_none());
+        std::fs::write(
+            vb2.join("gems/sqlite3-2.9.6/lib/sqlite3_native.so"),
+            b"so v1",
+        )
+        .unwrap();
+        assert!(read_rails_light_cache(&dirs, "rel1", &proj2, &repo2, &gf2, true).is_some());
+
+        // Tampering sqlite3.rb in clone2 fails closed.
+        std::fs::write(vb2.join("gems/sqlite3-2.9.6/lib/sqlite3.rb"), "rb v2").unwrap();
+        assert!(read_rails_light_cache(&dirs, "rel1", &proj2, &repo2, &gf2, true).is_none());
+        std::fs::write(vb2.join("gems/sqlite3-2.9.6/lib/sqlite3.rb"), "rb v1").unwrap();
+
+        // Removing a gemspec in clone2 fails closed.
+        std::fs::remove_file(vb2.join("specifications/sqlite3-2.9.6.gemspec")).unwrap();
+        assert!(read_rails_light_cache(&dirs, "rel1", &proj2, &repo2, &gf2, true).is_none());
+        std::fs::write(vb2.join("specifications/sqlite3-2.9.6.gemspec"), "spec v1").unwrap();
+
+        // Non-direct-probe entries do not relocate across clones.
+        write_rails_light_cache(
+            &dirs,
+            "rel-nodir",
+            &proj1,
+            &repo1,
+            &gf1,
+            false,
+            &line1,
+            &deps1,
+        );
+        assert!(read_rails_light_cache(&dirs, "rel-nodir", &proj1, &repo1, &gf1, true).is_some());
+        assert!(read_rails_light_cache(&dirs, "rel-nodir", &proj2, &repo2, &gf2, true).is_none());
     }
 
     #[test]
