@@ -863,6 +863,16 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: "0.11.7"
+      # ubuntu-26.04 preinstalls Go 1.27.5 while demo-main attests with 1.26.2;
+      # cache the 1.26.2 toolcache directory + .complete sentinel so setup-go
+      # hits the toolcache directly (~2-4 s) instead of downloading and copying
+      # thousands of files into /opt/hostedtoolcache while Cargo compiles (~31 s).
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.tool_cache }}/go/1.26.2/x64
+            ${{ runner.tool_cache }}/go/1.26.2/x64.complete
+          key: otel-build-go-1.26.2-${{ runner.os }}-${{ runner.arch }}-v1
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.2"
@@ -1021,15 +1031,37 @@ jobs:
       - name: Start PostgreSQL and install sqld 0.24.32
         run: scripts/ci-bg.sh start store-cli-services -- scripts/ci-store-cli-services.sh
       - uses: dtolnay/rust-toolchain@stable
-      # Omit cache-workspace-crates: actions/checkout refreshes source mtimes
-      # so Cargo always recompiles the workspace crates, while caching debug
-      # test binaries bloated the archive to ~553 MB (~20 s restore).
+      # Keep third-party debug dependencies in Swatinem/rust-cache (immutable
+      # per Cargo.lock) and cache the 10 workspace crates in a separate lean
+      # source-keyed overlay below with content-hashed mtime restoration so
+      # unchanged crates stay Fresh across commits and actions/checkout.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
           key: store-cli-v2
           cache-on-failure: true
+      - name: Prepare store-cli workspace cache key
+        id: ws-key
+        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v1 >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: ws-cache
+        with:
+          path: |
+            target/debug/vci
+            target/debug/vci.d
+            target/debug/build/vci-*
+            target/debug/deps/vci-*
+            target/debug/deps/vci_*
+            target/debug/deps/libvci_*
+            target/debug/deps/store_backends-*
+            target/debug/.fingerprint/vci-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling the store CLI tests
-        run: scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_backends
+        run: |
+          scripts/ci-ws-cache.sh restore-mtimes
+          scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_backends
       # Use the runner's preinstalled Go (>=1.25.0) instead of downloading
       # exact 1.25.0 from fixtures/go-abcd/go.mod (~18-24 s toolcache copy).
       - uses: actions/setup-go@v5
@@ -1039,7 +1071,9 @@ jobs:
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the store CLI test compile
-        run: scripts/ci-bg.sh wait store-cli-compile
+        run: |
+          scripts/ci-bg.sh wait store-cli-compile
+          scripts/ci-ws-cache.sh save-manifest
       - name: Warm the Go build cache
         run: scripts/ci-warm-gocache.sh
       - name: Wait for PostgreSQL and sqld 0.24.32
@@ -1049,6 +1083,21 @@ jobs:
         # the complementary libsql filter and store-cli-credential runs
         # store_select in parallel so every test lands in exactly one job.
         run: cargo test --locked -p vci-cli --test store_backends -- --skip libsql
+      - uses: actions/cache/save@v4
+        if: success() && steps.ws-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/vci
+            target/debug/vci.d
+            target/debug/build/vci-*
+            target/debug/deps/vci-*
+            target/debug/deps/vci_*
+            target/debug/deps/libvci_*
+            target/debug/deps/store_backends-*
+            target/debug/.fingerprint/vci-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
 
   # The libSQL half of store_backends, on its own job beside store-cli so the
   # 42 end-to-end store tests split across two runners (23 + 19) using exact
@@ -1068,8 +1117,29 @@ jobs:
         with:
           key: store-cli-libsql-v1
           cache-on-failure: true
+      - name: Prepare store-cli workspace cache key
+        id: ws-key
+        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v1 >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: ws-cache
+        with:
+          path: |
+            target/debug/vci
+            target/debug/vci.d
+            target/debug/build/vci-*
+            target/debug/deps/vci-*
+            target/debug/deps/vci_*
+            target/debug/deps/libvci_*
+            target/debug/deps/store_backends-*
+            target/debug/.fingerprint/vci-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling the libSQL store CLI tests
-        run: scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_backends
+        run: |
+          scripts/ci-ws-cache.sh restore-mtimes
+          scripts/ci-bg.sh start store-cli-compile -- cargo test --locked --no-run -p vci-cli --test store_backends
       - uses: actions/setup-go@v5
         with:
           go-version: "^1.25.0"
@@ -1077,20 +1147,36 @@ jobs:
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the libSQL store CLI test compile
-        run: scripts/ci-bg.sh wait store-cli-compile
+        run: |
+          scripts/ci-bg.sh wait store-cli-compile
+          scripts/ci-ws-cache.sh save-manifest
       - name: Warm the Go build cache
         run: scripts/ci-warm-gocache.sh
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
       - name: libSQL store end to end
         run: cargo test --locked -p vci-cli --test store_backends -- libsql
+      - uses: actions/cache/save@v4
+        if: success() && steps.ws-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/vci
+            target/debug/vci.d
+            target/debug/build/vci-*
+            target/debug/deps/vci-*
+            target/debug/deps/vci_*
+            target/debug/deps/libvci_*
+            target/debug/deps/store_backends-*
+            target/debug/.fingerprint/vci-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
 
   # The credential and store-selection halves of the command-line store tests,
   # on their own job beside store-cli. These tests start a sqld that checks
   # JWTs themselves; they do not use store-cli's PostgreSQL service. Running
-  # store_select (8 tests) beside store_credential hides it inside
-  # a_token_command_that_fails_fails_open's ~28 s window while taking
-  # store_select off store-cli's critical path.
+  # store_select (8 tests) beside store_credential keeps both off store-cli's
+  # critical path.
   store-cli-credential:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1098,29 +1184,94 @@ jobs:
       VCI_TEST_LIBSQL: require
     steps:
       - uses: actions/checkout@v4
+      - name: Start installing sqld 0.24.32
+        run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
       - uses: dtolnay/rust-toolchain@stable
       # Share store-cli's third-party dependency cache (without workspace
-      # crates) so restore stays ~350 MB instead of ~609 MB.
+      # crates) so restore stays ~350 MB, and restore the workspace + dev-dep
+      # crypto overlay below so unchanged crates stay Fresh across commits.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
           shared-key: store-cli-v2-store-cli
           cache-on-failure: true
+      - name: Prepare credential workspace cache key
+        id: ws-key
+        run: scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v1 >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: ws-cache
+        with:
+          path: |
+            target/debug/vci
+            target/debug/vci.d
+            target/debug/build/vci-*
+            target/debug/build/curve25519-dalek
+            target/debug/build/ed25519
+            target/debug/build/ed25519-dalek
+            target/debug/build/ssh-key
+            target/debug/deps/vci-*
+            target/debug/deps/vci_*
+            target/debug/deps/libvci_*
+            target/debug/deps/store_credential-*
+            target/debug/deps/store_select-*
+            target/debug/deps/libsql-*
+            target/debug/deps/libcurve25519_dalek*
+            target/debug/deps/libed25519*
+            target/debug/deps/libssh_key*
+            target/debug/.fingerprint/vci-*
+            target/debug/.fingerprint/curve25519-dalek-*
+            target/debug/.fingerprint/ed25519-*
+            target/debug/.fingerprint/ssh-key-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling the credential and store-selection tests
-        run: scripts/ci-bg.sh start credential-compile -- cargo test --locked --no-run -p vci-store-libsql --test libsql -p vci-cli --test store_credential --test store_select
+        run: |
+          scripts/ci-ws-cache.sh restore-mtimes
+          scripts/ci-bg.sh start credential-compile -- cargo test --locked --no-run -p vci-store-libsql --test libsql -p vci-cli --test store_credential --test store_select
       - uses: actions/setup-go@v5
         with:
           go-version: "^1.25.0"
           cache-dependency-path: fixtures/go-abcd/go.sum
-      - name: sqld 0.24.32
-        run: scripts/ci-install-sqld.sh
       - name: The fixture's Go modules
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the credential test compile
-        run: scripts/ci-bg.sh wait credential-compile
+        run: |
+          scripts/ci-bg.sh wait credential-compile
+          scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
       - name: Warm the Go build cache
         run: scripts/ci-warm-gocache.sh
+      - name: Wait for sqld 0.24.32
+        run: scripts/ci-bg.sh wait libsql-sqld
       - name: Store selection and libSQL tokens against a server that checks them
         run: scripts/ci-credential-tests.sh
+      - uses: actions/cache/save@v4
+        if: success() && steps.ws-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/vci
+            target/debug/vci.d
+            target/debug/build/vci-*
+            target/debug/build/curve25519-dalek
+            target/debug/build/ed25519
+            target/debug/build/ed25519-dalek
+            target/debug/build/ssh-key
+            target/debug/deps/vci-*
+            target/debug/deps/vci_*
+            target/debug/deps/libvci_*
+            target/debug/deps/store_credential-*
+            target/debug/deps/store_select-*
+            target/debug/deps/libsql-*
+            target/debug/deps/libcurve25519_dalek*
+            target/debug/deps/libed25519*
+            target/debug/deps/libssh_key*
+            target/debug/.fingerprint/vci-*
+            target/debug/.fingerprint/curve25519-dalek-*
+            target/debug/.fingerprint/ed25519-*
+            target/debug/.fingerprint/ssh-key-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
 
   # The temporary-PostgreSQL helper's own path: no server is given, so
   # vci_store_postgres::testkit starts a throwaway cluster with the runner's

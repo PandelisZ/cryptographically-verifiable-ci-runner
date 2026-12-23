@@ -707,146 +707,44 @@ fn an_environment_token_is_never_sent_to_a_url_from_vci_toml() {
 }
 
 /// What a token command wrote on standard error, beside the token in each
-/// frame [`a_token_command_that_fails_fails_open`] tries.
+/// frame the fail-open tests try.
 const CANARY: &str = "stderrC4naryE2e";
 
-/// 3. A helper that cannot give a token (it fails, prints nothing, prints
-///    two lines, or is not there): the plan runs everything with a warning
-///    saying what happened, naming the command and saying to run it with
-///    its standard output discarded to see why, in every format (text,
-///    JSON, GitHub's), the commands that manage the store exit 2 saying
-///    it, `vci run` and `vci ci` keep the tests'
-///    exit code and store nothing, and the audit log's warnings say it.
-///    Nothing the helper printed, on standard output or standard error, is
-///    shown anywhere: each helper puts a canary on standard error beside the
-///    token, in the frames that slipped past scrubbing standard error of
-///    what standard output held (a pipeline whose last stage echoes its
-///    input, as jq does, and prints nothing; a wrapper that logs the token;
-///    `key=<token>&…`; `k=<token>!`; a passphrase with spaces), and neither
-///    reaches vci's standard output or error, a plan's JSON or GitHub output,
-///    its warnings, the audit log or the metrics log.
-#[test]
-fn a_token_command_that_fails_fails_open() {
-    let Some(w) = World::new() else { return };
-    let phrase = "quill zephyr mango tundra";
-    let print = w.helper("com-raw", &format!("printf '%s\\n' '{TOKEN}'"));
-    let jq = w.helper(
-        "jq",
-        &format!(
-            "IFS= read -r line\necho \"jq: error (at <stdin>:1): Cannot index string with string \\\"value\\\" (while parsing '$line') {CANARY}\" >&2\nexit 5"
-        ),
-    );
-    // A helper, how vci.toml runs it, what vci says happened, and how many
-    // helpers each run of it starts.
-    let cases = [
-        (
-            com(&w.helper(
-                "com-denied",
-                &format!(
-                    "printf '%s\\n' '{TOKEN}'\necho 'com: not an admin of vex {CANARY}' >&2\nexit 3"
-                ),
-            )),
-            "exited 3",
-            1,
-        ),
-        (
-            com(&w.helper("com-empty", "true")),
-            "printed nothing on standard output",
-            1,
-        ),
-        (
-            com(&w.helper("com-lines", &format!("echo '{TOKEN}'\necho '{TOKEN}'"))),
-            "printed more than one line on standard output: it must print the credential alone",
-            1,
-        ),
-        (
-            // JSON (a secrets CLI without its raw flag), the token echoed on
-            // standard error (debug logging).
-            com(&w.helper(
-                "com-json",
-                &format!(
-                    "printf '{{\\n  \"value\": \"%s\"\\n}}\\n' '{TOKEN}'\necho \"debug: decrypted {TOKEN} {CANARY}\" >&2"
-                ),
-            )),
-            "printed more than one line on standard output: it must print the credential alone",
-            1,
-        ),
-        (
-            // A pipeline whose last stage fails on its input and echoes it
-            // on standard error, printing nothing.
-            TokenCommand::Shell(format!("{print} | {jq} .value")),
-            "exited 5",
-            2,
-        ),
-        (
-            // A wrapper that logs the token on standard error and prints
-            // nothing.
-            com(&w.helper(
-                "com-wrapper",
-                &format!(
-                    "{print} > /dev/null\necho \"com-wrapper: fetched {TOKEN} {CANARY}\" >&2"
-                ),
-            )),
-            "printed nothing on standard output",
-            2,
-        ),
-        (
-            com(&w.helper(
-                "com-query",
-                &format!(
-                    "printf 'token=%s&expires_in=3600\\n' '{TOKEN}'\necho \"debug: token={TOKEN}&expires_in=3600 {CANARY}\" >&2\nexit 2"
-                ),
-            )),
-            "exited 2",
-            1,
-        ),
-        (
-            com(&w.helper(
-                "com-bang",
-                &format!(
-                    "printf 'k=%s!\\nexpires: 1h\\n' '{TOKEN}'\necho \"k={TOKEN}! {CANARY}\" >&2"
-                ),
-            )),
-            "printed more than one line on standard output: it must print the credential alone",
-            1,
-        ),
-        (
-            com(&w.helper(
-                "com-phrase",
-                &format!(
-                    "printf '%s\\n' '{phrase}'\necho \"unlocking with  quill  zephyr\nmango tundra {CANARY}\" >&2\nexit 1"
-                ),
-            )),
-            "exited 1",
-            1,
-        ),
-        (
-            com(w.base.join("helpers/com-missing").to_str().unwrap()),
-            "was not found (No such file or directory (os error 2))",
-            0,
-        ),
-    ];
-    let leaks = [
-        TOKEN_SIG,
-        CANARY,
-        "quill",
-        "zephyr",
-        "tundra",
-        "jq: error",
-        "not an admin",
-        "debug:",
-        "com-wrapper:",
-    ];
+/// Strings that must never leak out of a failing token command into vci's
+/// output, warnings, audit log, GitHub output, or metrics log.
+const LEAKS: &[&str] = &[
+    TOKEN_SIG,
+    CANARY,
+    "quill",
+    "zephyr",
+    "tundra",
+    "jq: error",
+    "not an admin",
+    "debug:",
+    "com-wrapper:",
+];
+
+/// 3. Shared runner for the fail-open cases below: a helper that cannot give
+///    a token (it fails, prints nothing, prints two lines, or is not there)
+///    causes the plan to run everything with a warning saying what happened,
+///    naming the command and saying to run it with its standard output
+///    discarded to see why, in every format (text, JSON, GitHub's); the
+///    commands that manage the store exit 2 saying it; `vci run` and `vci ci`
+///    keep the tests' exit code and store nothing; and the audit log's
+///    warnings say it. Nothing the helper printed, on standard output or
+///    standard error, reaches vci's standard output or error, a plan's JSON
+///    or GitHub output, its warnings, the audit log or the metrics log.
+fn assert_failing_token_commands_fail_open(w: &World, cases: &[(TokenCommand, &str, usize)]) {
     let key = w.key.to_str().unwrap().to_owned();
     let github_output = w.base.join("github-output.txt");
     let audit = w.base.join("audit.json");
     let mut outs = Vec::new();
     let mut files = String::new();
-    for (cmd, kind, per_run) in &cases {
+    for (cmd, kind, per_run) in cases {
         w.use_command(cmd);
         let says = format!("the token_command ({}) {kind}", cmd.display());
         let before = w.helper_runs();
-        outs.extend(fails_open(&w, &[], &says));
+        outs.extend(fails_open(w, &[], &says));
         // The plan's JSON warnings, its text and GitHub forms, and the
         // GitHub output file.
         let (plan, _) = w.plan(&[]);
@@ -922,14 +820,140 @@ fn a_token_command_that_fails_fails_open() {
     files.push_str(&std::fs::read_to_string(&w.metrics).unwrap_or_default());
     for out in &outs {
         let t = text(out);
-        for leak in leaks {
+        for leak in LEAKS {
             assert!(!t.contains(leak), "{leak} in {t}");
         }
     }
-    for leak in leaks {
+    for leak in LEAKS {
         assert!(!files.contains(leak), "{leak} in {files}");
     }
     w.assert_no_token(&outs);
+}
+
+#[test]
+fn a_token_command_that_fails_fails_open_exit_empty_and_missing() {
+    let Some(w) = World::new() else { return };
+    let cases = [
+        (
+            com(&w.helper(
+                "com-denied",
+                &format!(
+                    "printf '%s\\n' '{TOKEN}'\necho 'com: not an admin of vex {CANARY}' >&2\nexit 3"
+                ),
+            )),
+            "exited 3",
+            1,
+        ),
+        (
+            com(&w.helper("com-empty", "true")),
+            "printed nothing on standard output",
+            1,
+        ),
+        (
+            com(w.base.join("helpers/com-missing").to_str().unwrap()),
+            "was not found (No such file or directory (os error 2))",
+            0,
+        ),
+    ];
+    assert_failing_token_commands_fail_open(&w, &cases);
+}
+
+#[test]
+fn a_token_command_that_fails_fails_open_multiline_output() {
+    let Some(w) = World::new() else { return };
+    let cases = [
+        (
+            com(&w.helper("com-lines", &format!("echo '{TOKEN}'\necho '{TOKEN}'"))),
+            "printed more than one line on standard output: it must print the credential alone",
+            1,
+        ),
+        (
+            // JSON (a secrets CLI without its raw flag), the token echoed on
+            // standard error (debug logging).
+            com(&w.helper(
+                "com-json",
+                &format!(
+                    "printf '{{\\n  \"value\": \"%s\"\\n}}\\n' '{TOKEN}'\necho \"debug: decrypted {TOKEN} {CANARY}\" >&2"
+                ),
+            )),
+            "printed more than one line on standard output: it must print the credential alone",
+            1,
+        ),
+        (
+            com(&w.helper(
+                "com-bang",
+                &format!(
+                    "printf 'k=%s!\\nexpires: 1h\\n' '{TOKEN}'\necho \"k={TOKEN}! {CANARY}\" >&2"
+                ),
+            )),
+            "printed more than one line on standard output: it must print the credential alone",
+            1,
+        ),
+    ];
+    assert_failing_token_commands_fail_open(&w, &cases);
+}
+
+#[test]
+fn a_token_command_that_fails_fails_open_pipeline_and_wrapper() {
+    let Some(w) = World::new() else { return };
+    let print = w.helper("com-raw", &format!("printf '%s\\n' '{TOKEN}'"));
+    let jq = w.helper(
+        "jq",
+        &format!(
+            "IFS= read -r line\necho \"jq: error (at <stdin>:1): Cannot index string with string \\\"value\\\" (while parsing '$line') {CANARY}\" >&2\nexit 5"
+        ),
+    );
+    let cases = [
+        (
+            // A pipeline whose last stage fails on its input and echoes it
+            // on standard error, printing nothing.
+            TokenCommand::Shell(format!("{print} | {jq} .value")),
+            "exited 5",
+            2,
+        ),
+        (
+            // A wrapper that logs the token on standard error and prints
+            // nothing.
+            com(&w.helper(
+                "com-wrapper",
+                &format!(
+                    "{print} > /dev/null\necho \"com-wrapper: fetched {TOKEN} {CANARY}\" >&2"
+                ),
+            )),
+            "printed nothing on standard output",
+            2,
+        ),
+    ];
+    assert_failing_token_commands_fail_open(&w, &cases);
+}
+
+#[test]
+fn a_token_command_that_fails_fails_open_query_and_passphrase() {
+    let Some(w) = World::new() else { return };
+    let phrase = "quill zephyr mango tundra";
+    let cases = [
+        (
+            com(&w.helper(
+                "com-query",
+                &format!(
+                    "printf 'token=%s&expires_in=3600\\n' '{TOKEN}'\necho \"debug: token={TOKEN}&expires_in=3600 {CANARY}\" >&2\nexit 2"
+                ),
+            )),
+            "exited 2",
+            1,
+        ),
+        (
+            com(&w.helper(
+                "com-phrase",
+                &format!(
+                    "printf '%s\\n' '{phrase}'\necho \"unlocking with  quill  zephyr\nmango tundra {CANARY}\" >&2\nexit 1"
+                ),
+            )),
+            "exited 1",
+            1,
+        ),
+    ];
+    assert_failing_token_commands_fail_open(&w, &cases);
 }
 
 /// 4. A helper that hangs is stopped after its bound, with what it started
