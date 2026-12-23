@@ -2538,110 +2538,183 @@ pub fn prune(args: PruneArgs) -> Result<i32> {
             .as_ref()
             .is_none_or(|s| s.record_format.value != 1),
     };
+    let is_git_meta = store.exchange().is_some() && store.kind() == "git-meta";
     let mut removed = 0usize;
     let mut scanned_objects = ScannedObjects::NotScanned;
-    if !objects_only {
-        let mut p = if store.caps().columns {
-            prune_by_columns(&*store, &policy, now)?
-        } else {
-            prune_by_values_with_repo(Some(&repo), &*store, &policy, now)?
-        };
-        let doomed = std::mem::take(&mut p.doomed);
-        apply_removals(&*store, dry_run, doomed)?;
-        let manifests = prune_manifests(&*store, dry_run, p.referenced.clone(), fetch_hint)?;
-        let dry = if dry_run { " (dry run)" } else { "" };
-        eprintln!(
-            "vci prune: {} expired{}{dry}, {} current, {} unreadable (left alone){}",
-            p.expired,
-            if superseded {
-                format!(", {} superseded", p.older)
-            } else {
-                String::new()
-            },
-            p.kept,
-            p.unreadable,
-            if p.unconfirmed > 0 {
-                format!(", {} unconfirmed (left alone)", p.unconfirmed)
-            } else {
-                String::new()
-            }
-        );
-        eprintln!(
-            "vci prune: attestations by rule{dry}: {} expired, {} beyond the {keep} newest of their unit and signer, {} older than {} (not their unit's newest), {} format-1 (older than their unit's newest format-3 attestation by the same signer){}",
-            p.expired,
-            p.older,
-            p.aged,
-            if max_age_days > 0 {
-                format!("{max_age_days} day(s)")
-            } else {
-                "max_age_days (0: none)".to_owned()
-            },
-            p.format_one,
-            if policy.used.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "; kept whatever the rules: the {} attestation(s) a plan of the checked-out commit used",
-                    policy.used.len()
-                )
-            }
-        );
-        eprintln!(
-            "vci prune: {manifests} unreferenced input manifest(s){}",
-            if dry_run { " (dry run)" } else { " removed" }
-        );
-        if p.format_one_left == 0 {
-            eprintln!(
-                "vci prune: no format-1 attestation remains{} (`vci store upgrade --finish` says so too{})",
-                if dry_run { " after this prune" } else { "" },
-                if store.caps().columns {
-                    ", and ends the format-3 migration"
-                } else {
-                    ""
-                }
-            );
-        } else {
-            eprintln!(
-                "vci prune: {} format-1 attestation(s) remain{}",
-                p.format_one_left,
-                if policy.format_rule {
-                    " (none older than a format-3 attestation of their unit by the same signer, or made within max_age_days on a tree some branch or tag has at its tip, or a plan of the checked-out commit used them)"
-                } else {
-                    " ([store] record_format = 1 keeps them)"
-                }
-            );
-        }
-        removed += p.expired + p.older + p.aged + p.format_one + manifests;
-        scanned_objects = if dry_run {
-            match (p.kept_objects, p.doomed_objects) {
-                (ScannedObjects::Known(Some(mut kept)), ScannedObjects::Known(Some(doomed))) => {
-                    kept.extend(doomed);
-                    ScannedObjects::Known(Some(kept))
-                }
-                (ScannedObjects::Known(_), ScannedObjects::Known(_)) => ScannedObjects::Known(None),
-                _ => ScannedObjects::NotScanned,
-            }
-        } else {
-            p.kept_objects
-        };
-    }
-    if store.caps().objects {
+    if is_git_meta && !dry_run {
+        let gm_store = vci_git::GitMetaStore::new(repo.clone());
         let days = older_than.unwrap_or_else(|| {
             selection
                 .as_ref()
                 .map(|s| s.explain_hashes_days.value)
                 .unwrap_or(vci_store::select::DEFAULT_EXPLAIN_HASHES_DAYS)
         });
-        removed += prune_objects(&repo, &*store, dry_run, days, scanned_objects)?;
-    } else if objects_only {
-        eprintln!(
-            "vci prune: the {} store keeps no objects of store format 3; nothing to do",
-            store.kind()
-        );
+        let (pruned_att, doomed, planned_manifests) = if !objects_only {
+            let mut p = if store.caps().columns {
+                prune_by_columns(&*store, &policy, now)?
+            } else {
+                prune_by_values_with_repo(Some(&repo), &*store, &policy, now)?
+            };
+            let doomed = std::mem::take(&mut p.doomed);
+            let planned_manifests =
+                plan_manifest_removals(&*store, p.referenced.clone(), fetch_hint)?;
+            scanned_objects = std::mem::replace(&mut p.kept_objects, ScannedObjects::NotScanned);
+            (Some(p), doomed, planned_manifests)
+        } else {
+            (None, Vec::new(), None)
+        };
+        let (orphan_ids, orphan_keys) = if store.caps().objects {
+            match scanned_objects {
+                ScannedObjects::Known(None) => (Vec::new(), Vec::new()),
+                ScannedObjects::Known(Some(ref referenced)) => {
+                    gm_store.plan_orphan_object_keys_with_referenced(referenced)?
+                }
+                ScannedObjects::NotScanned => gm_store.plan_orphan_object_keys()?,
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let has_manifest_writes = planned_manifests.as_ref().is_some_and(|u| !u.is_empty());
+        let has_batch_writes = !doomed.is_empty() || has_manifest_writes || !orphan_keys.is_empty();
+        let outer = if has_batch_writes {
+            Some(AttestStore::new(&repo).batch()?)
+        } else {
+            None
+        };
+        let att_labels: Vec<(String, String, &'static str)> = doomed
+            .iter()
+            .map(|(e, note)| (e.target.clone(), e.key.clone(), *note))
+            .collect();
+        if !doomed.is_empty() {
+            let envs: Vec<StoredEnvelope> = doomed.into_iter().map(|(e, _)| e).collect();
+            store.remove(envs)?;
+        }
+        let mut manifest_chunks: Vec<(&[String], usize)> = Vec::new();
+        let mut manifests_removed = 0usize;
+        if let Some(unreferenced) = planned_manifests.as_deref() {
+            let _ms = vci_core::span!(info, "vci.prune.manifests");
+            for chunk in unreferenced.chunks(MANIFEST_REMOVE_BATCH) {
+                let root_refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                let n = store.remove_manifests(&root_refs)?;
+                manifests_removed += n;
+                manifest_chunks.push((chunk, n));
+            }
+        }
+        let (orphans_removed, state_removed) = if store.caps().objects {
+            let _os = vci_core::span!(info, "vci.prune.objects");
+            let orphans_removed = gm_store.remove_planned_object_keys(orphan_keys)?;
+            let state_removed = store.prune_state_objects(std::time::Duration::from_secs(
+                u64::from(days) * 24 * 60 * 60,
+            ))?;
+            (orphans_removed, state_removed)
+        } else {
+            (0, 0)
+        };
+        if outer.is_some() {
+            let _ = gm_store.compact_log_in_batch();
+        }
+        if let Some(batch) = outer {
+            for w in batch.finish_without_checkpoint()? {
+                eprintln!("vci prune: warning: {w}");
+            }
+        }
+        if let Some(p) = pruned_att {
+            for (target, key, note) in att_labels {
+                println!("removed {target} {key}{note}");
+            }
+            if planned_manifests.is_some() {
+                for (chunk, n) in manifest_chunks {
+                    report_manifest_chunk(&*store, chunk, n)?;
+                }
+            } else {
+                eprintln!(
+                    "vci prune: an attestation could not be read{fetch_hint}, so no input manifest is removed"
+                );
+            }
+            report_attestation_summary(
+                &*store,
+                &p,
+                &policy,
+                false,
+                superseded,
+                keep,
+                max_age_days,
+                manifests_removed,
+            );
+            removed += p.expired + p.older + p.aged + p.format_one + manifests_removed;
+        }
+        if store.caps().objects {
+            for id in &orphan_ids {
+                println!("removed project object {id} (unreferenced object)");
+            }
+            eprintln!("vci prune: {orphans_removed} unreferenced object(s) removed");
+            eprintln!(
+                "vci prune: {state_removed} state object(s) older than {days} day(s) removed"
+            );
+            removed += orphans_removed + state_removed;
+        } else if objects_only {
+            eprintln!(
+                "vci prune: the {} store keeps no objects of store format 3; nothing to do",
+                store.kind()
+            );
+        }
+    } else {
+        if !objects_only {
+            let mut p = if store.caps().columns {
+                prune_by_columns(&*store, &policy, now)?
+            } else {
+                prune_by_values_with_repo(Some(&repo), &*store, &policy, now)?
+            };
+            let doomed = std::mem::take(&mut p.doomed);
+            apply_removals(&*store, dry_run, doomed)?;
+            let manifests = prune_manifests(&*store, dry_run, p.referenced.clone(), fetch_hint)?;
+            report_attestation_summary(
+                &*store,
+                &p,
+                &policy,
+                dry_run,
+                superseded,
+                keep,
+                max_age_days,
+                manifests,
+            );
+            removed += p.expired + p.older + p.aged + p.format_one + manifests;
+            scanned_objects = if dry_run {
+                match (p.kept_objects, p.doomed_objects) {
+                    (
+                        ScannedObjects::Known(Some(mut kept)),
+                        ScannedObjects::Known(Some(doomed)),
+                    ) => {
+                        kept.extend(doomed);
+                        ScannedObjects::Known(Some(kept))
+                    }
+                    (ScannedObjects::Known(_), ScannedObjects::Known(_)) => {
+                        ScannedObjects::Known(None)
+                    }
+                    _ => ScannedObjects::NotScanned,
+                }
+            } else {
+                p.kept_objects
+            };
+        }
+        if store.caps().objects {
+            let days = older_than.unwrap_or_else(|| {
+                selection
+                    .as_ref()
+                    .map(|s| s.explain_hashes_days.value)
+                    .unwrap_or(vci_store::select::DEFAULT_EXPLAIN_HASHES_DAYS)
+            });
+            removed += prune_objects(&repo, &*store, dry_run, days, scanned_objects)?;
+        } else if objects_only {
+            eprintln!(
+                "vci prune: the {} store keeps no objects of store format 3; nothing to do",
+                store.kind()
+            );
+        }
     }
     // git-meta: its deletion records and its history (2.10).
     let mut published = false;
-    if store.exchange().is_some() && store.kind() == "git-meta" && !objects_only {
+    if is_git_meta && !objects_only {
         let gm = AttestStore::new(&repo);
         removed += prune_deletion_records(&gm, dry_run);
         let history_max = selection
@@ -3437,13 +3510,94 @@ fn unreadable_manifest_ref(bytes: &[u8]) -> Option<String> {
 /// manifest nothing references goes. Returns how many went (on a dry run,
 /// how many would): one the backend kept by its own rule is said so and
 /// not counted.
-fn prune_manifests(
+/// Maximum number of manifest roots sent in one `remove_manifests` call
+/// so very large stores stay well under remote SQL statement limits.
+const MANIFEST_REMOVE_BATCH: usize = 500;
+
+#[allow(clippy::too_many_arguments)]
+fn report_attestation_summary(
     store: &dyn AttestationStore,
+    p: &Pruned,
+    policy: &Policy,
     dry_run: bool,
+    superseded: bool,
+    keep: usize,
+    max_age_days: u32,
+    manifests: usize,
+) {
+    let dry = if dry_run { " (dry run)" } else { "" };
+    eprintln!(
+        "vci prune: {} expired{}{dry}, {} current, {} unreadable (left alone){}",
+        p.expired,
+        if superseded {
+            format!(", {} superseded", p.older)
+        } else {
+            String::new()
+        },
+        p.kept,
+        p.unreadable,
+        if p.unconfirmed > 0 {
+            format!(", {} unconfirmed (left alone)", p.unconfirmed)
+        } else {
+            String::new()
+        }
+    );
+    eprintln!(
+        "vci prune: attestations by rule{dry}: {} expired, {} beyond the {keep} newest of their unit and signer, {} older than {} (not their unit's newest), {} format-1 (older than their unit's newest format-3 attestation by the same signer){}",
+        p.expired,
+        p.older,
+        p.aged,
+        if max_age_days > 0 {
+            format!("{max_age_days} day(s)")
+        } else {
+            "max_age_days (0: none)".to_owned()
+        },
+        p.format_one,
+        if policy.used.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; kept whatever the rules: the {} attestation(s) a plan of the checked-out commit used",
+                policy.used.len()
+            )
+        }
+    );
+    eprintln!(
+        "vci prune: {manifests} unreferenced input manifest(s){}",
+        if dry_run { " (dry run)" } else { " removed" }
+    );
+    if p.format_one_left == 0 {
+        eprintln!(
+            "vci prune: no format-1 attestation remains{} (`vci store upgrade --finish` says so too{})",
+            if dry_run { " after this prune" } else { "" },
+            if store.caps().columns {
+                ", and ends the format-3 migration"
+            } else {
+                ""
+            }
+        );
+    } else {
+        eprintln!(
+            "vci prune: {} format-1 attestation(s) remain{}",
+            p.format_one_left,
+            if policy.format_rule {
+                " (none older than a format-3 attestation of their unit by the same signer, or made within max_age_days on a tree some branch or tag has at its tip, or a plan of the checked-out commit used them)"
+            } else {
+                " ([store] record_format = 1 keeps them)"
+            }
+        );
+    }
+}
+
+/// Read-only planning phase for manifest pruning: prefetches referenced
+/// manifests, extends the referenced set with any base manifests, and returns
+/// the deduplicated list of unreferenced manifest roots (or `None` when an
+/// attestation or manifest could not be read).
+fn plan_manifest_removals(
+    store: &dyn AttestationStore,
     mut referenced: Option<BTreeSet<String>>,
     fetch_hint: &str,
-) -> Result<usize> {
-    let _s = vci_core::span!(info, "vci.prune.manifests");
+) -> Result<Option<Vec<String>>> {
     // One that cannot be read keeps every manifest (its base is unknown).
     // One the store does not hold at all (2.10) has no base to keep: the
     // attestations that reference it cannot be verified anyway (on vex one
@@ -3480,19 +3634,66 @@ fn prune_manifests(
             set.extend(bases);
         }
     }
-    /// Maximum number of manifest roots sent in one `remove_manifests` call
-    /// so very large stores stay well under remote SQL statement limits.
-    const MANIFEST_REMOVE_BATCH: usize = 500;
+    let Some(set) = referenced else {
+        return Ok(None);
+    };
+    let mut seen = BTreeSet::new();
+    let unreferenced: Vec<String> = store
+        .manifest_roots()?
+        .into_iter()
+        .filter(|root| !set.contains(root) && seen.insert(root.clone()))
+        .collect();
+    Ok(Some(unreferenced))
+}
 
+fn report_manifest_chunk(
+    store: &dyn AttestationStore,
+    chunk: &[String],
+    removed: usize,
+) -> Result<()> {
+    if removed == chunk.len() {
+        for root in chunk {
+            let key = vci_git::manifest_key(root);
+            println!("removed project {key} (unreferenced manifest)");
+        }
+    } else if removed == 0 {
+        for root in chunk {
+            let key = vci_git::manifest_key(root);
+            // The backend's own rule kept it: a referrer it knows
+            // of (a writer that stored one since the listing), or
+            // its grace period on a shared store.
+            eprintln!(
+                "vci prune: project {key}: kept by the {} store (referenced, or put within its grace period)",
+                store.kind()
+            );
+        }
+    } else {
+        let remaining: BTreeSet<String> = store.manifest_roots()?.into_iter().collect();
+        for root in chunk {
+            let key = vci_git::manifest_key(root);
+            if remaining.contains(root) {
+                eprintln!(
+                    "vci prune: project {key}: kept by the {} store (referenced, or put within its grace period)",
+                    store.kind()
+                );
+            } else {
+                println!("removed project {key} (unreferenced manifest)");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_manifests(
+    store: &dyn AttestationStore,
+    dry_run: bool,
+    referenced: Option<BTreeSet<String>>,
+    fetch_hint: &str,
+) -> Result<usize> {
+    let _s = vci_core::span!(info, "vci.prune.manifests");
     let mut manifests = 0usize;
-    match &referenced {
-        Some(set) => {
-            let mut seen = BTreeSet::new();
-            let unreferenced: Vec<String> = store
-                .manifest_roots()?
-                .into_iter()
-                .filter(|root| !set.contains(root) && seen.insert(root.clone()))
-                .collect();
+    match plan_manifest_removals(store, referenced, fetch_hint)? {
+        Some(unreferenced) => {
             if dry_run {
                 for root in &unreferenced {
                     let key = vci_git::manifest_key(root);
@@ -3504,37 +3705,7 @@ fn prune_manifests(
                     let root_refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
                     let removed = store.remove_manifests(&root_refs)?;
                     manifests += removed;
-                    if removed == chunk.len() {
-                        for root in chunk {
-                            let key = vci_git::manifest_key(root);
-                            println!("removed project {key} (unreferenced manifest)");
-                        }
-                    } else if removed == 0 {
-                        for root in chunk {
-                            let key = vci_git::manifest_key(root);
-                            // The backend's own rule kept it: a referrer it knows
-                            // of (a writer that stored one since the listing), or
-                            // its grace period on a shared store.
-                            eprintln!(
-                                "vci prune: project {key}: kept by the {} store (referenced, or put within its grace period)",
-                                store.kind()
-                            );
-                        }
-                    } else {
-                        let remaining: BTreeSet<String> =
-                            store.manifest_roots()?.into_iter().collect();
-                        for root in chunk {
-                            let key = vci_git::manifest_key(root);
-                            if remaining.contains(root) {
-                                eprintln!(
-                                    "vci prune: project {key}: kept by the {} store (referenced, or put within its grace period)",
-                                    store.kind()
-                                );
-                            } else {
-                                println!("removed project {key} (unreferenced manifest)");
-                            }
-                        }
-                    }
+                    report_manifest_chunk(store, chunk, removed)?;
                 }
             }
         }
