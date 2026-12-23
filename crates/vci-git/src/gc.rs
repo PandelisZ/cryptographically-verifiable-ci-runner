@@ -226,12 +226,20 @@ pub fn decide(
         }
     }
     // The legacy records: read here, or keeping every hdr, tables and shape.
+    // Skip `read_legacy` completely when every non-state object is already
+    // named by a live link: no non-state object is a candidate for removal.
     out.legacy = legacy.len();
     out.legacy_unread = legacy.iter().filter(|(_, p)| *p).count();
+    let has_unnamed_non_state = keys
+        .objects
+        .iter()
+        .any(|o| o.kind != ObjectKind::State && !named.contains(o.id.as_str()));
     let legacy_names: LegacyNames = if legacy.is_empty() {
         Some(BTreeSet::new())
     } else if out.legacy_unread > 0 || legacy.len() > legacy_reads_max() {
         None
+    } else if !has_unnamed_non_state {
+        Some(BTreeSet::new())
     } else {
         let ks: Vec<&str> = legacy.iter().map(|(k, _)| *k).collect();
         read_legacy(&ks)
@@ -239,13 +247,12 @@ pub fn decide(
     out.blocked = legacy_names.is_none();
     let state_cutoff = now.saturating_sub(state_ttl_secs);
     for o in &keys.objects {
-        let key = object_key(o.kind, &o.id);
         if o.kind == ObjectKind::State {
             let aged = state_newest
                 .get(o.id.as_str())
                 .is_none_or(|t| *t < state_cutoff);
             if aged {
-                out.state.push(key);
+                out.state.push(object_key(o.kind, &o.id));
             }
             continue;
         }
@@ -253,7 +260,7 @@ pub fn decide(
             continue;
         };
         if !named.contains(o.id.as_str()) && !legacy.contains(&o.id) {
-            out.objects.push(key);
+            out.objects.push(object_key(o.kind, &o.id));
         }
     }
     out.objects.sort();
@@ -594,5 +601,129 @@ mod tests {
         };
         let named = live_named(&keys, NOW, RUN_GRACE_SECS);
         assert_eq!(named, BTreeSet::from([id('2'), id('3'), id('5'), id('7')]));
+    }
+
+    #[test]
+    fn decide_skips_read_legacy_when_all_non_state_objects_are_named() {
+        // Legacy records exist and are local, an aged state object and dead
+        // links exist, but every non-state object is already named by a live
+        // run's links -> `read_legacy` must never be invoked.
+        let legacy_key = record('d', SIGNER, NOW - 9 * DAY);
+        let dead_links = links(NOW - 10 * DAY, OTHER, &[(ObjectKind::State, '6')]);
+        let mut all_links = run_b();
+        all_links.extend(dead_links.clone());
+        let keys = Keys {
+            records: vec![
+                (record('c', SIGNER, NOW - 2 * DAY), true),
+                (legacy_key, false),
+            ],
+            run_object_links: all_links,
+            run_state_links: vec![],
+            objects: vec![
+                row(ObjectKind::Hdr, '2'),
+                row(ObjectKind::Tables, '3'),
+                row(ObjectKind::Shape, '5'),
+                row(ObjectKind::State, '6'),
+                row(ObjectKind::State, '7'),
+            ],
+        };
+        let d = decide(&keys, NOW, 7 * DAY, RUN_GRACE_SECS, never);
+        assert_eq!(
+            d,
+            Decision {
+                objects: vec![],
+                state: vec![object_key(ObjectKind::State, &id('6'))],
+                links: dead_links,
+                legacy: 1,
+                legacy_unread: 0,
+                blocked: false,
+            }
+        );
+    }
+
+    #[test]
+    fn decide_preserves_blocked_when_legacy_unread_even_if_all_non_state_named() {
+        let legacy_key = record('d', SIGNER, NOW - 9 * DAY);
+        let keys = Keys {
+            records: vec![
+                (record('c', SIGNER, NOW - 2 * DAY), true),
+                (legacy_key, true),
+            ],
+            run_object_links: run_b(),
+            run_state_links: vec![],
+            objects: vec![
+                row(ObjectKind::Hdr, '2'),
+                row(ObjectKind::Tables, '3'),
+                row(ObjectKind::Shape, '5'),
+                row(ObjectKind::State, '6'),
+                row(ObjectKind::State, '7'),
+            ],
+        };
+        let d = decide(&keys, NOW, 7 * DAY, RUN_GRACE_SECS, never);
+        assert_eq!(
+            d,
+            Decision {
+                objects: vec![],
+                state: vec![object_key(ObjectKind::State, &id('6'))],
+                links: vec![],
+                legacy: 1,
+                legacy_unread: 1,
+                blocked: true,
+            }
+        );
+    }
+
+    #[test]
+    fn decide_calls_read_legacy_when_any_non_state_object_is_unnamed() {
+        let legacy_key = record('d', SIGNER, NOW - 9 * DAY);
+        let keys = Keys {
+            records: vec![
+                (record('c', SIGNER, NOW - 2 * DAY), true),
+                (legacy_key.clone(), false),
+            ],
+            run_object_links: run_b(),
+            run_state_links: vec![],
+            objects: all_rows(),
+        };
+        // Legacy record names hdr '1' (not named by run_b), leaves shape '4' unnamed.
+        let mut called = 0usize;
+        let d = decide(&keys, NOW, 7 * DAY, RUN_GRACE_SECS, |ks| {
+            called += 1;
+            assert_eq!(ks, [legacy_key.as_str()]);
+            Some(BTreeSet::from([id('1')]))
+        });
+        assert_eq!(called, 1);
+        assert_eq!(
+            d,
+            Decision {
+                objects: vec![object_key(ObjectKind::Shape, &id('4'))],
+                state: vec![object_key(ObjectKind::State, &id('6'))],
+                links: vec![],
+                legacy: 1,
+                legacy_unread: 0,
+                blocked: false,
+            }
+        );
+
+        // Unreadable/corrupt legacy record returns None -> blocked=true,
+        // non-state objects kept, state objects still aged out.
+        let mut called_blocked = 0usize;
+        let d_blocked = decide(&keys, NOW, 7 * DAY, RUN_GRACE_SECS, |ks| {
+            called_blocked += 1;
+            assert_eq!(ks, [legacy_key.as_str()]);
+            None
+        });
+        assert_eq!(called_blocked, 1);
+        assert_eq!(
+            d_blocked,
+            Decision {
+                objects: vec![],
+                state: vec![object_key(ObjectKind::State, &id('6'))],
+                links: vec![],
+                legacy: 1,
+                legacy_unread: 0,
+                blocked: true,
+            }
+        );
     }
 }

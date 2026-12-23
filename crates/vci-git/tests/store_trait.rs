@@ -1723,3 +1723,210 @@ fn drop_deletion_records_in_batch_and_finish_and_compact_preserve_coverage_and_r
     assert_eq!(remaining[0].key, e3.key);
     AttestStore::new(&r).push(None).unwrap();
 }
+
+/// `AttestStore::flag()` on a fresh DB (or missing DB) is strictly read-only:
+/// zero writes, no WAL creation, no `vci_flags` table created. `set_flag()`
+/// creates `vci_flags` on first write and is idempotent on repeat writes.
+#[test]
+fn flag_is_read_only_on_fresh_db_and_set_flag_round_trips() {
+    let (_tmp, root) = init_repo();
+    let r = repo(&root);
+    let gs = GitMetaStore::new(r.clone());
+    let db_path = root.join(".git/git-meta.sqlite");
+    let wal_path = root.join(".git/git-meta.sqlite-wal");
+
+    // Missing DB: returns false without creating git-meta.sqlite.
+    assert!(!gs.flag("plan:natives:rails"));
+    assert!(!db_path.exists());
+
+    // Populate a fresh DB (no `vci_flags` table yet).
+    gs.put_for_test(A, S1, &hex64(1), None, b"{}").unwrap();
+    assert!(db_path.exists());
+    let mtime_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    // Concurrent read-only flag checks must not mutate git-meta.sqlite or
+    // create `vci_flags`.
+    std::thread::scope(|sc| {
+        for _ in 0..4 {
+            sc.spawn(|| {
+                let s = GitMetaStore::new(repo(&root));
+                assert!(!s.flag("plan:natives:rails"));
+                assert!(!s.flag("plan:unused_hint:rails"));
+            });
+        }
+    });
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+        mtime_before,
+        "flag() on a fresh DB must not write to git-meta.sqlite"
+    );
+    assert_eq!(
+        std::fs::metadata(&wal_path).map_or(0, |m| m.len()),
+        0,
+        "flag() must not leave WAL bytes"
+    );
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let has_table: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'vci_flags'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_table, 0, "flag() must not create vci_flags table");
+    }
+
+    // `set_flag()` creates `vci_flags` and round-trips through `flag()`.
+    gs.set_flag("plan:natives:rails");
+    assert!(gs.flag("plan:natives:rails"));
+    assert!(!gs.flag("plan:unused_hint:rails"));
+
+    // Calling `set_flag()` again for an already-set flag is read-only.
+    let mtime_after_set = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    gs.set_flag("plan:natives:rails");
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+        mtime_after_set,
+        "idempotent set_flag() must not rewrite git-meta.sqlite"
+    );
+}
+
+/// `remember_passing()` / `passing_on()` persist via an atomic checksummed
+/// sidecar (`<store_dir>/vci-memo.v1`) without touching `git-meta.sqlite`,
+/// fall back to legacy SQLite `vci_memo` when no sidecar exists, recover from
+/// corruption, and are safe under concurrent readers and writers.
+#[test]
+fn remember_passing_sidecar_round_trip_legacy_fallback_and_concurrency() {
+    let (_tmp, root) = init_repo();
+    let r = repo(&root);
+    let gs = GitMetaStore::new(r.clone());
+    let db_path = root.join(".git/git-meta.sqlite");
+    let memo_path = root.join(".git/vci-memo.v1");
+
+    // No store yet -> no-op, no sidecar created.
+    gs.remember_passing(TREE, &[(key::test_key(A), "k1".to_owned())]);
+    assert!(gs.passing_on(TREE).is_empty());
+    assert!(!memo_path.exists());
+
+    // Create the store, then verify legacy SQLite `vci_memo` fallback works
+    // read-only when `vci-memo.v1` is absent.
+    gs.put_for_test(A, S1, &hex64(1), None, b"{}").unwrap();
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE vci_memo (
+               tree16 TEXT NOT NULL, test_key TEXT NOT NULL, key TEXT NOT NULL, at INTEGER NOT NULL,
+               PRIMARY KEY (tree16, test_key));",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO vci_memo (tree16, test_key, key, at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![TREE, key::test_key(A), "legacy-key", 1_700_000_000_000i64],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        gs.passing_on(TREE)
+            .get(&key::test_key(A))
+            .map(String::as_str),
+        Some("legacy-key")
+    );
+
+    // Drop legacy table so we can verify `remember_passing` never recreates it
+    // or mutates `git-meta.sqlite`.
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("DROP TABLE vci_memo;").unwrap();
+    }
+    let mtime_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let tree2 = "fedcba9876543210";
+    let items1 = vec![
+        (key::test_key(A), "key-a1".to_owned()),
+        (key::test_key(B), "key-b1".to_owned()),
+    ];
+    let items2 = vec![(key::test_key(A), "key-a2".to_owned())];
+    gs.remember_passing(TREE, &items1);
+    gs.remember_passing(tree2, &items2);
+    assert!(memo_path.exists());
+    assert_eq!(
+        gs.passing_on(TREE),
+        items1.iter().cloned().collect::<BTreeMap<_, _>>()
+    );
+    assert_eq!(
+        gs.passing_on(tree2),
+        items2.iter().cloned().collect::<BTreeMap<_, _>>()
+    );
+    assert!(gs.passing_on("0000000000000000").is_empty());
+
+    // Re-remembering identical items within 24h is a no-op (sidecar mtime unchanged).
+    let memo_mtime = std::fs::metadata(&memo_path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    gs.remember_passing(TREE, &items1);
+    assert_eq!(
+        std::fs::metadata(&memo_path).unwrap().modified().unwrap(),
+        memo_mtime,
+        "unchanged remember_passing should not rewrite vci-memo.v1"
+    );
+
+    // Corrupt sidecar -> `passing_on` returns empty safely and next
+    // `remember_passing` rebuilds it cleanly.
+    std::fs::write(&memo_path, b"VCIMM1\0\0corrupted").unwrap();
+    assert!(gs.passing_on(TREE).is_empty());
+    gs.remember_passing(TREE, &items1);
+    assert_eq!(
+        gs.passing_on(TREE),
+        items1.iter().cloned().collect::<BTreeMap<_, _>>()
+    );
+
+    // Concurrent readers + writers must never panic, tear, or mutate SQLite.
+    let valid_keys: std::collections::BTreeSet<String> = (0..40)
+        .map(|i| format!("concurrent-key-{i}"))
+        .chain(["key-a1".to_owned(), "key-b1".to_owned()])
+        .collect();
+    let root_ref = &root;
+    let valid_keys = &valid_keys;
+    std::thread::scope(|sc| {
+        for w in 0..4usize {
+            sc.spawn(move || {
+                let s = GitMetaStore::new(repo(root_ref));
+                for step in 0..10usize {
+                    let k = format!("concurrent-key-{}", w * 10 + step);
+                    s.remember_passing(TREE, &[(key::test_key(A), k)]);
+                }
+            });
+        }
+        for _ in 0..8usize {
+            sc.spawn(move || {
+                let s = GitMetaStore::new(repo(root_ref));
+                for _ in 0..30 {
+                    let m = s.passing_on(TREE);
+                    for v in m.values() {
+                        assert!(valid_keys.contains(v), "unexpected/torn memo value: {v}");
+                    }
+                }
+            });
+        }
+    });
+
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+        mtime_before,
+        "remember_passing/passing_on must not mutate git-meta.sqlite"
+    );
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let has_table: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'vci_memo'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_table, 0, "vci_memo SQLite table must not be created");
+    }
+}

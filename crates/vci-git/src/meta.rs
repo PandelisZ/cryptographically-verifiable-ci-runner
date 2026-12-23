@@ -3418,6 +3418,76 @@ fn parse_blob_ref_cache(data: &[u8]) -> HashMap<String, String> {
     out
 }
 
+const MEMO_MAGIC: &[u8; 8] = b"VCIMM1\0\0";
+const MAX_MEMO_ENTRIES: usize = 100_000;
+const MEMO_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const MEMO_REFRESH_MS: i64 = 24 * 60 * 60 * 1000;
+static MEMO_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+type MemoEntries = BTreeMap<(String, String), (String, i64)>;
+
+fn parse_memo_cache(data: &[u8]) -> Option<MemoEntries> {
+    if data.len() < 20 || &data[..8] != MEMO_MAGIC {
+        return None;
+    }
+    let body_end = data.len() - 8;
+    let stored_hash = u64::from_le_bytes(data[body_end..].try_into().ok()?);
+    if fnv1a_64(&data[..body_end]) != stored_hash {
+        return None;
+    }
+    let count = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
+    if count > MAX_MEMO_ENTRIES {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    let mut pos = 12;
+    for _ in 0..count {
+        if body_end - pos < 2 {
+            return None;
+        }
+        let tree_len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2;
+        if body_end - pos < tree_len {
+            return None;
+        }
+        let tree16 = std::str::from_utf8(&data[pos..pos + tree_len]).ok()?;
+        pos += tree_len;
+        if body_end - pos < 2 {
+            return None;
+        }
+        let tk_len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2;
+        if body_end - pos < tk_len {
+            return None;
+        }
+        let test_key = std::str::from_utf8(&data[pos..pos + tk_len]).ok()?;
+        pos += tk_len;
+        if body_end - pos < 4 {
+            return None;
+        }
+        let key_len = u32::from_le_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+        pos += 4;
+        if body_end - pos < key_len {
+            return None;
+        }
+        let key = std::str::from_utf8(&data[pos..pos + key_len]).ok()?;
+        pos += key_len;
+        if body_end - pos < 8 {
+            return None;
+        }
+        let at = i64::from_le_bytes(data[pos..pos + 8].try_into().ok()?);
+        pos += 8;
+        out.insert(
+            (tree16.to_owned(), test_key.to_owned()),
+            (key.to_owned(), at),
+        );
+    }
+    if pos != body_end {
+        return None;
+    }
+    Some(out)
+}
+
 impl<'a> AttestStore<'a> {
     pub fn new(repo: &'a Repo) -> Self {
         AttestStore { repo }
@@ -6045,6 +6115,18 @@ impl<'a> AttestStore<'a> {
         });
     }
 
+    fn has_store_file(&self) -> bool {
+        self.db_path()
+            .ok()
+            .and_then(|p| std::fs::metadata(&p).ok())
+            .is_some_and(|m| m.len() > 0)
+    }
+
+    fn memo_cache_path(&self) -> Option<Utf8PathBuf> {
+        let dir = self.store_dir().ok()?;
+        Some(dir.join("vci-memo.v1"))
+    }
+
     /// The attestations that passed for units on the tree whose id starts
     /// with `tree16`, as a plan run on that tree remembered them (2.7.29):
     /// test key -> the git-meta key of the passing attestation. A plan whose
@@ -6054,21 +6136,30 @@ impl<'a> AttestStore<'a> {
     /// only; every candidate is verified as before.
     pub fn passing_on(&self, tree16: &str) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
+        if !self.has_store_file() {
+            return out;
+        }
+        if let Some(path) = self.memo_cache_path() {
+            match std::fs::read(&path) {
+                Ok(data) => {
+                    if let Some(entries) = parse_memo_cache(&data) {
+                        for ((t, tk), (key, _)) in entries {
+                            if t == tree16 {
+                                out.insert(tk, key);
+                            }
+                        }
+                    }
+                    return out;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return out,
+            }
+        }
+        // Fallback for stores cached by earlier vci versions that populated
+        // `vci_memo` inside `git-meta.sqlite`: read-only, zero DDL/writes.
         let Ok(Some((_, db))) = self.db_ro() else {
             return out;
         };
-        // Reading must not create the table (a write, an fsync: about 60 ms
-        // on a store's first plan); no table means nothing remembered.
-        let exists = db
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vci_memo'",
-                [],
-                |_| Ok(()),
-            )
-            .is_ok();
-        if !exists {
-            return out;
-        }
         let Ok(mut stmt) = db.prepare("SELECT test_key, key FROM vci_memo WHERE tree16 = ?1")
         else {
             return out;
@@ -6083,54 +6174,92 @@ impl<'a> AttestStore<'a> {
 
     /// Remember the attestations that passed on tree `tree16` (see
     /// [`AttestStore::passing_on`]): (test key, git-meta key) pairs.
+    /// Kept in an atomic checksummed sidecar (`<store_dir>/vci-memo.v1`)
+    /// rather than `git-meta.sqlite` so read-only `vci plan` incurs zero
+    /// SQLite write transactions or fsyncs.
     pub fn remember_passing(&self, tree16: &str, items: &[(String, String)]) {
-        if items.is_empty() {
+        if items.is_empty() || tree16.len() > u16::MAX as usize || !self.has_store_file() {
             return;
         }
-        let Ok(Some((_, mut db))) = self.db_rw() else {
+        let Some(path) = self.memo_cache_path() else {
             return;
         };
-        if Self::memo_schema(&db).is_err() {
+        let Some(dir) = path.parent() else {
             return;
-        }
+        };
         let now = now_ms();
-        let Ok(tx) = db.transaction() else { return };
-        // A row that already says this is left alone (rewriting ~2000 rows
-        // on every plan cost a write transaction); its time is refreshed
-        // once it is a day old, well inside the week it is kept for.
-        if let Ok(mut stmt) = tx.prepare_cached(
-            "INSERT INTO vci_memo (tree16, test_key, key, at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (tree16, test_key) DO UPDATE SET key = excluded.key, at = excluded.at
-             WHERE key != excluded.key OR at < excluded.at - 86400000",
-        ) {
-            for (tk, key) in items {
-                let _ = stmt.execute(rusqlite::params![tree16, tk, key, now]);
+        let cutoff = now.saturating_sub(MEMO_TTL_MS);
+        let refresh_before = now.saturating_sub(MEMO_REFRESH_MS);
+
+        let (mut entries, had_valid_file) = match std::fs::read(&path) {
+            Ok(data) => match parse_memo_cache(&data) {
+                Some(e) => (e, true),
+                None => (BTreeMap::new(), false),
+            },
+            Err(_) => (BTreeMap::new(), false),
+        };
+        // A week of trees is plenty: a base older than that is rare.
+        let before_len = entries.len();
+        entries.retain(|_, (_, at)| *at >= cutoff);
+        let mut changed = entries.len() != before_len;
+
+        // An entry that already says this is left alone; its timestamp is
+        // refreshed once it is a day old, well inside the week it is kept for.
+        for (tk, key) in items {
+            if tk.len() > u16::MAX as usize || key.len() > u32::MAX as usize {
+                continue;
+            }
+            let k = (tree16.to_owned(), tk.clone());
+            match entries.get(&k) {
+                Some((old_key, old_at)) if old_key == key && *old_at >= refresh_before => {}
+                _ => {
+                    entries.insert(k, (key.clone(), now));
+                    changed = true;
+                }
             }
         }
-        // A week of trees is plenty: a base older than that is rare.
-        let _ = tx.execute(
-            "DELETE FROM vci_memo WHERE at < ?1",
-            [now - 7 * 24 * 60 * 60 * 1000],
-        );
-        let _ = tx.commit();
-    }
-
-    fn memo_schema(db: &rusqlite::Connection) -> rusqlite::Result<()> {
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS vci_memo (
-               tree16 TEXT NOT NULL, test_key TEXT NOT NULL, key TEXT NOT NULL, at INTEGER NOT NULL,
-               PRIMARY KEY (tree16, test_key));",
-        )
+        if !changed && (had_valid_file || entries.is_empty()) {
+            return;
+        }
+        if entries.len() > MAX_MEMO_ENTRIES {
+            let mut by_age: Vec<((String, String), (String, i64))> = entries.into_iter().collect();
+            by_age.sort_by_key(|a| std::cmp::Reverse(a.1.1));
+            by_age.truncate(MAX_MEMO_ENTRIES);
+            entries = by_age.into_iter().collect();
+        }
+        let est_bytes: usize = 20
+            + entries
+                .iter()
+                .map(|((t, tk), (k, _))| 16 + t.len() + tk.len() + k.len())
+                .sum::<usize>();
+        let mut buf = Vec::with_capacity(est_bytes);
+        buf.extend_from_slice(MEMO_MAGIC);
+        buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for ((t, tk), (k, at)) in &entries {
+            buf.extend_from_slice(&(t.len() as u16).to_le_bytes());
+            buf.extend_from_slice(t.as_bytes());
+            buf.extend_from_slice(&(tk.len() as u16).to_le_bytes());
+            buf.extend_from_slice(tk.as_bytes());
+            buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            buf.extend_from_slice(k.as_bytes());
+            buf.extend_from_slice(&at.to_le_bytes());
+        }
+        let hash = fnv1a_64(&buf);
+        buf.extend_from_slice(&hash.to_le_bytes());
+        let seq = MEMO_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!(".vci-memo.tmp.{}.{seq}", std::process::id()));
+        if std::fs::write(&tmp, &buf).is_err() || std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     /// Whether `name` was flagged in this store (see [`AttestStore::set_flag`]).
+    /// Strictly read-only: missing store or missing `vci_flags` table returns
+    /// `false` with zero DDL, zero write locks, and zero fsyncs.
     pub fn flag(&self, name: &str) -> bool {
-        let Ok(Some((_, db))) = self.db_rw() else {
+        let Ok(Some((_, db))) = self.db_ro() else {
             return false;
         };
-        if Self::flag_schema(&db).is_err() {
-            return false;
-        }
         db.query_row(
             "SELECT 1 FROM vci_flags WHERE name = ?1",
             [name],
@@ -6144,6 +6273,9 @@ impl<'a> AttestStore<'a> {
     /// CI cache carries the store), such as that a plan needed the
     /// application booted.
     pub fn set_flag(&self, name: &str) {
+        if self.flag(name) {
+            return;
+        }
         let Ok(Some((_, db))) = self.db_rw() else {
             return;
         };
