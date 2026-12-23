@@ -3655,6 +3655,9 @@ impl<'a> AttestStore<'a> {
             None => {}
         }
         let mut db = self.db_rw()?;
+        if db.as_ref().is_some_and(|(_, c)| !Self::db_schema_ready(c)) {
+            db = None;
+        }
         let (email, session) = if db.is_none() {
             let s = std::rc::Rc::new(self.session()?);
             let email = s.email().to_owned();
@@ -4126,6 +4129,7 @@ impl<'a> AttestStore<'a> {
     /// A git-meta session on the repository at `at` (this one's, or a
     /// scratch git directory sharing its store: see [`ScratchGitDir`]).
     fn session_at(&self, at: &Utf8Path) -> Result<Session, GitError> {
+        Self::clear_ro_scope();
         let dir = self.store_dir()?;
         let _lock = self.lock_file(dir.join(SESSION_LOCK))?;
         let mut last = None;
@@ -6190,6 +6194,14 @@ impl<'a> AttestStore<'a> {
         });
     }
 
+    /// Whether `db` has finished `git-meta-lib`'s schema migrations (current
+    /// schema version 6, or all 4 core tables present for `db_ro`/`db_rw`).
+    fn db_schema_ready(db: &rusqlite::Connection) -> bool {
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+            .unwrap_or(0)
+            >= 6
+    }
+
     /// A read-write connection to the store, `None` when there is none yet.
     fn db_rw(&self) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
         Self::clear_ro_scope();
@@ -6213,12 +6225,12 @@ impl<'a> AttestStore<'a> {
             .map_err(|e| sql_err(&path, e))?;
         let tables: i64 = db
             .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'metadata'",
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('metadata', 'tombstones', 'metadata_log', 'sync_state')",
                 [],
                 |r| r.get(0),
             )
             .map_err(|e| sql_err(&path, e))?;
-        Ok((tables > 0).then_some((path, db)))
+        Ok((tables >= 4).then_some((path, db)))
     }
 
     /// A read-only connection to the store, `None` when there is none yet.
@@ -6251,11 +6263,11 @@ impl<'a> AttestStore<'a> {
             | OpenFlags::SQLITE_OPEN_URI;
         let has_table = |c: &rusqlite::Connection| -> rusqlite::Result<bool> {
             c.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'metadata'",
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('metadata', 'tombstones', 'metadata_log', 'sync_state')",
                 [],
                 |r| r.get::<_, i64>(0),
             )
-            .map(|n| n > 0)
+            .map(|n| n >= 4)
         };
         let try_open = |spec: &str| -> rusqlite::Result<(rusqlite::Connection, bool)> {
             let c = rusqlite::Connection::open_with_flags(spec, flags)?;
@@ -7626,7 +7638,7 @@ impl<'a> AttestStore<'a> {
             return;
         };
         let _ = tx.execute(
-            "UPDATE sync_state SET last_materialized = ?1 WHERE id = 1",
+            "UPDATE sync_state SET last_materialized = MAX(COALESCE(last_materialized, 0), ?1) WHERE id = 1",
             [serialized_at],
         );
         if complete.is_some() || covered.is_some() {
@@ -10773,8 +10785,10 @@ impl<'a> AttestStore<'a> {
             }
         }
         // As git-meta does: the marker is the time before the store is
-        // read, so a row stored meanwhile stays newer than it.
-        let now = now_ms();
+        // read, minus 1 ms so a concurrent `put` + `stamp_written` landing in
+        // the same wall-clock millisecond after our snapshot still satisfies
+        // `metadata_log.timestamp > last_materialized` on the next push.
+        let now = now_ms().saturating_sub(1);
         type MetaKey = (TargetType, String, String);
         type MetaRow = (String, String, i64, i64);
         let deleted: BTreeMap<MetaKey, Tombstone> = Self::ro_all_tombstones(&db, &db_path)?
@@ -11851,8 +11865,21 @@ impl<'a> AttestStore<'a> {
             }
             step("complete the tip's tree", t);
         }
-        let db_existed_before_session = self.db_path().is_ok_and(|p| p.exists());
-        let purged = if db_existed_before_session {
+        // Lazily open `git_meta_lib::Session` only if the SQLite store is
+        // missing or still initializing/migrating (`user_version < 6`), or if a
+        // later fallback requires it. Checking `db_schema_ready` under `db_ro`
+        // avoids racing with a concurrent `st.put` initializing the schema on a
+        // brand-new store while costing ~1 µs on warm stores (reusing the
+        // cached RO connection).
+        let db_ready_before_session = self
+            .db_ro()?
+            .is_some_and(|(_, ro)| Self::db_schema_ready(&ro));
+        if !db_ready_before_session {
+            Self::clear_ro_scope();
+            let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.session_open");
+            let _ = self.session()?;
+        }
+        let purged = if db_ready_before_session {
             let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.purge_pre");
             self.purge_unserializable_rows()?
         } else {
@@ -11864,15 +11891,6 @@ impl<'a> AttestStore<'a> {
                 if purged == 1 { "y" } else { "ies" }
             ));
         }
-        // Lazily opened only if a fallback (filter/prune rules, non-lazy merge,
-        // side remote, or restore) requires `git_meta_lib::Session`. When the
-        // SQLite store does not exist yet, initialize its schema once and close
-        // that connection immediately so `materialize_lazy` owns the sole RW
-        // connection without a redundant `session` close-checkpoint.
-        if !db_existed_before_session {
-            let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.session_open");
-            let _ = self.session()?;
-        }
         let mut session: Option<Session> = None;
         let mut tip_snap: Option<KeySnapshot> = None;
         let mut deferred_listing: Option<(String, String, Vec<u8>)> = None;
@@ -11882,12 +11900,7 @@ impl<'a> AttestStore<'a> {
             None
         };
         let local_initial = self.read_ref(&local_ref)?;
-        // If `.git/git-meta.sqlite` did not exist before `session_open` above,
-        // `session_open` just created an empty schema. `mark_values_gated`
-        // re-checks emptiness inside its `IMMEDIATE` transaction to guard
-        // against any concurrent local writer.
-        let store_empty =
-            local_initial.is_none() && (!db_existed_before_session || self.store_is_empty()?);
+        let store_empty = local_initial.is_none() && self.store_is_empty()?;
         // Also when the tip is the local metadata commit (this clone, or the
         // job whose cache it restored, pushed it): nothing to merge, so
         // nothing to list (2.7.24: the marker named the tip before that
