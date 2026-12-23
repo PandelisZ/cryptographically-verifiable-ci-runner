@@ -1007,7 +1007,8 @@ jobs:
   # 0.24.32 is installed in ~1 s so each libSQL test thread starts its own
   # server without sharing a write lock.
   # Without go the tests would skip, so setup-go selects the runner image's
-  # preinstalled Go (>=1.25.0) and pre-warms GOCACHE beside the compile.
+  # preinstalled Go (>=1.25.0) and restores GOMODCACHE/GOCACHE beside the
+  # compile.
   store-cli:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1036,7 +1037,7 @@ jobs:
           go-version: "^1.25.0"
           cache-dependency-path: fixtures/go-abcd/go.sum
       - name: The fixture's Go modules
-        run: cd fixtures/go-abcd && go mod download && go test -run='^$' ./...
+        run: cd fixtures/go-abcd && go mod download
       - name: Wait for the store CLI test compile
         run: scripts/ci-bg.sh wait store-cli-compile
       - name: Wait for PostgreSQL and sqld 0.24.32
@@ -1072,7 +1073,7 @@ jobs:
           go-version: "^1.25.0"
           cache-dependency-path: fixtures/go-abcd/go.sum
       - name: The fixture's Go modules
-        run: cd fixtures/go-abcd && go mod download && go test -run='^$' ./...
+        run: cd fixtures/go-abcd && go mod download
       - name: Wait for the libSQL store CLI test compile
         run: scripts/ci-bg.sh wait store-cli-compile
       - name: Wait for sqld 0.24.32
@@ -1109,7 +1110,7 @@ jobs:
       - name: sqld 0.24.32
         run: scripts/ci-install-sqld.sh
       - name: The fixture's Go modules
-        run: cd fixtures/go-abcd && go mod download && go test -run='^$' ./...
+        run: cd fixtures/go-abcd && go mod download
       - name: Wait for the credential test compile
         run: scripts/ci-bg.sh wait credential-compile
       - name: Store selection and libSQL tokens against a server that checks them
