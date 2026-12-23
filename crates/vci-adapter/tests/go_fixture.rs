@@ -3,9 +3,12 @@
 //! cannot be downloaded.
 
 use std::process::Command;
+use std::sync::Mutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use vci_adapter::{Adapter, GoAdapter};
+
+static GO_BIN_LOCK: Mutex<()> = Mutex::new(());
 
 fn workspace_root() -> Utf8PathBuf {
     Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -77,7 +80,10 @@ fn lists_and_collects_the_abcd_fixture() {
     let Some((_t, dir)) = copy_fixture() else {
         return;
     };
-    let a = GoAdapter::new(&dir);
+    let a = {
+        let _g = GO_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        GoAdapter::new(&dir)
+    };
     let env = env();
     let listed: Vec<String> = a
         .list_test_files(&env)
@@ -158,4 +164,197 @@ fn lists_and_collects_the_abcd_fixture() {
     // The build list CI checks externals against.
     let ext = a.installed_externals(&env).unwrap().unwrap();
     assert_eq!(ext["golang.org/x/sync"], ["v0.20.0"]);
+}
+
+#[test]
+fn run_collect_invokes_single_go_test_process_for_multiple_packages() {
+    let Some((t, dir)) = copy_fixture() else {
+        return;
+    };
+    let Some(real_go) = Command::new("which")
+        .arg("go")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    else {
+        return;
+    };
+    let inv_log = t.path().join("go-invocations.log");
+    let wrapper = t.path().join("go-wrapper.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"test\" ]; then\n  printf '%s\\n' \"$*\" >> \"{}\"\nfi\nexec \"{}\" \"$@\"\n",
+            inv_log.display(),
+            real_go
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Point VCI_GO at the recording wrapper to prove all 4 packages run in one `go test` spawn.
+    let a = {
+        let _g = GO_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(vci_adapter::GO_BIN_ENV);
+        unsafe {
+            std::env::set_var(vci_adapter::GO_BIN_ENV, &wrapper);
+        }
+        let adapter = GoAdapter::new(&dir);
+        match prev {
+            Some(v) => unsafe { std::env::set_var(vci_adapter::GO_BIN_ENV, v) },
+            None => unsafe { std::env::remove_var(vci_adapter::GO_BIN_ENV) },
+        }
+        adapter
+    };
+
+    let env = env();
+    let files: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+    let out = a.run_collect(&files, &env).unwrap();
+    assert_eq!(out.exit_code, Some(0));
+    assert_eq!(out.files.len(), 4);
+    for o in &out.files {
+        assert!(o.taints.is_empty(), "{}: {:?}", o.test_id, o.taints);
+        assert!(
+            o.result.as_ref().unwrap().is_pass(),
+            "{}: {:?}",
+            o.test_id,
+            o.result
+        );
+    }
+
+    let lines: Vec<String> = std::fs::read_to_string(&inv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly 1 `go test` process for 4 packages, got: {lines:?}"
+    );
+    for pkg in ["./a", "./b", "./c", "./d"] {
+        assert!(lines[0].contains(pkg), "{pkg} missing from {:?}", lines[0]);
+    }
+}
+
+#[test]
+fn run_collect_multi_package_edge_cases_and_tmpdir_isolation() {
+    let Some((_t, dir)) = copy_fixture() else {
+        return;
+    };
+    let put = |rel: &str, body: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    // External _test package (`package xtest_test`).
+    put(
+        "xtest/x_test.go",
+        "package xtest_test\n\nimport \"testing\"\n\nfunc TestExt(t *testing.T) { t.Run(\"sub\", func(t *testing.T) {}) }\n",
+    );
+    // Failing test package.
+    put(
+        "failpkg/fail_test.go",
+        "package failpkg\n\nimport \"testing\"\n\nfunc TestFail(t *testing.T) { t.Fatal(\"boom\") }\n",
+    );
+    // Build failure package.
+    put(
+        "builderr/b_test.go",
+        "package builderr\n\nimport \"testing\"\n\nfunc TestB(t *testing.T) { _ = undefinedSymbol }\n",
+    );
+    // No test functions.
+    put(
+        "notests/n_test.go",
+        "package notests\n\nfunc helper() int { return 1 }\n\nvar _ = helper\n",
+    );
+    // Skipped test.
+    put(
+        "skippkg/s_test.go",
+        "package skippkg\n\nimport \"testing\"\n\nfunc TestS(t *testing.T) { t.Skip(\"later\") }\n",
+    );
+    // Two packages writing/reading the SAME fixed filename in os.TempDir():
+    // private per-package TMPDIR ensures zero collision and zero taint.
+    for (pkg, val) in [("tmpiso1", "one"), ("tmpiso2", "two")] {
+        put(
+            &format!("{pkg}/{pkg}_test.go"),
+            &format!(
+                "package {pkg}\n\nimport (\n\t\"os\"\n\t\"path/filepath\"\n\t\"testing\"\n)\n\nfunc TestTmp(t *testing.T) {{\n\tp := filepath.Join(os.TempDir(), \"fixed-name.txt\")\n\tif err := os.WriteFile(p, []byte(\"{val}\"), 0o600); err != nil {{\n\t\tt.Fatal(err)\n\t}}\n\tb, err := os.ReadFile(p)\n\tif err != nil || string(b) != \"{val}\" {{\n\t\tt.Fatalf(\"got %q, %v\", b, err)\n\t}}\n}}\n"
+            ),
+        );
+    }
+    // Build-tagged test package.
+    put(
+        "tagpkg/tag_test.go",
+        "//go:build extra\n\npackage tagpkg\n\nimport \"testing\"\n\nfunc TestTagged(t *testing.T) {}\n",
+    );
+
+    let a = {
+        let _g = GO_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        GoAdapter::new(&dir)
+    };
+    let env = env();
+    let files: Vec<String> = [
+        "a", "xtest", "failpkg", "builderr", "notests", "skippkg", "tmpiso1", "tmpiso2",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let out = a.run_collect(&files, &env).unwrap();
+    assert_eq!(out.exit_code, Some(1));
+    assert_eq!(out.files.len(), files.len());
+    let by = |id: &str| out.files.iter().find(|o| o.test_id == id).unwrap();
+
+    for ok_id in ["a", "xtest", "tmpiso1", "tmpiso2"] {
+        let o = by(ok_id);
+        assert!(o.taints.is_empty(), "{ok_id} taints: {:?}", o.taints);
+        assert!(
+            o.result.as_ref().unwrap().is_pass(),
+            "{ok_id} result: {:?}",
+            o.result
+        );
+    }
+    assert_eq!(by("xtest").result.as_ref().unwrap().tests, 2);
+
+    assert_eq!(by("failpkg").result.as_ref().unwrap().state, "failed");
+    assert_eq!(by("failpkg").result.as_ref().unwrap().failed, 1);
+
+    assert_eq!(by("builderr").result.as_ref().unwrap().state, "failed");
+    assert!(
+        by("builderr")
+            .taints
+            .iter()
+            .any(|t| t.contains("vci:no-testlog")),
+        "{:?}",
+        by("builderr").taints
+    );
+
+    assert_eq!(by("notests").result.as_ref().unwrap().state, "no-tests");
+    assert_eq!(by("skippkg").result.as_ref().unwrap().skipped, 1);
+    assert!(!by("skippkg").result.as_ref().unwrap().is_pass());
+
+    // Multi-package run with GOFLAGS=-tags=extra.
+    let mut tag_env = env.unwrap();
+    tag_env.push(("GOFLAGS".into(), "-tags=extra".into()));
+    let a_tag = {
+        let _g = GO_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        GoAdapter::new(&dir)
+    };
+    let out_tag = a_tag
+        .run_collect(&["a".into(), "tagpkg".into()], &Some(tag_env))
+        .unwrap();
+    assert_eq!(out_tag.exit_code, Some(0));
+    for o in &out_tag.files {
+        assert!(o.taints.is_empty(), "{}: {:?}", o.test_id, o.taints);
+        assert!(
+            o.result.as_ref().unwrap().is_pass(),
+            "{}: {:?}",
+            o.test_id,
+            o.result
+        );
+    }
 }
