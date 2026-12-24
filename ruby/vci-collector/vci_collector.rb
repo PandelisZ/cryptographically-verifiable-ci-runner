@@ -683,6 +683,11 @@ module VciCollector
       @any_ignored_in_repo = ignored_prefixes.any? { |p| VciCollector.inside?(p, repo) || VciCollector.inside?(repo, p) }
     end
 
+    def learn_ignore_rules(rules)
+      @ignore_rules = rules.is_a?(Hash) ? rules : nil
+      @ignore_rules_compiled = nil
+    end
+
     def write!(status)
       if Batch.on? && Batch.tests_done_pending?
         Batch.disconnect
@@ -5314,6 +5319,7 @@ module VciCollector
       def apply_share_data(data, name:, dl:, write:, started: nil, apply_t0: nil, warm: true)
         Output.learn(data[:classified])
         Output.learn_ignored(data[:ignored])
+        Output.learn_ignore_rules(data[:ignore_rules])
         DB.learn_schema_files(data[:schema_files])
         GemVerify.learn(data[:gems])
         GemVerify.learn_archives(data[:archive_shas])
@@ -5360,6 +5366,7 @@ module VciCollector
           archive_shas: GemVerify.archive_sha256s,
           preverified: GemVerify.preverified_for_children(exclude_known: true),
           ignored: Output.ignore_memo_for_children,
+          ignore_rules: Output.ignore_rules_for_children,
           schema_files: sf
         }
         return out unless name
@@ -9440,9 +9447,16 @@ module VciCollector
       taints = vc.taints.dup + unhooked
       first_record_taint = taints.size
       lines = shared ? [] : [meta]
+      seen_enum = shared ? {} : nil
       vc.enumerations.each do |where, meth|
         next if Env.allowed_enumeration?(where, meth)
-        lines << { kind: "env", key: "*", where: "ENV.#{meth} at #{where}" }
+        line = { kind: "env", key: "*", where: "ENV.#{meth} at #{where}" }
+        if seen_enum
+          w = line[:where]
+          next if seen_enum[w]
+          seen_enum[w] = true
+        end
+        lines << line
       end
       written = vc.written
       externals = {}
@@ -9613,7 +9627,10 @@ module VciCollector
       Batch.signal_tests_done! if !shared && Batch.tests_done_pending?
       # Overlap `git check-ignore` with `GemVerify.check` when folding probes
       # (they touch disjoint state: `lines`/`listed` vs `taints`).
-      ignore_handle = fold_prep ? start_fold_ignores(fold_prep) : nil
+      allow_build_ignore_rules = shared || base.nil?
+      ignore_handle = if fold_prep
+                        start_fold_ignores(fold_prep, written: written, allow_build: allow_build_ignore_rules)
+                      end
       begin
         if deferred && !deferred.empty?
           classify_batch.call(deferred, false)
@@ -9628,7 +9645,10 @@ module VciCollector
         taints.concat(GemVerify.check(externals.values.uniq, gem_files))
         lap.call(:gems_ms)
         if fold_prep
-          lines = apply_fold_probes(lines, fold_prep, seen, listed, folded, ignore_handle: ignore_handle)
+          lines = apply_fold_probes(
+            lines, fold_prep, seen, listed, folded,
+            ignore_handle: ignore_handle, written: written, allow_build: allow_build_ignore_rules
+          )
           ignore_handle = nil
           lap.call(:fold_ms)
         end
@@ -9669,7 +9689,7 @@ module VciCollector
       keys = vc.env_keys.dup
       Env::ALWAYS_READ.each { |k| keys[k] ||= { "ruby" => true } }
       keys.each { |k, w| lines << { kind: "env", key: k, where: w.keys.first(3).join(" | ") } }
-      return lines.uniq if shared
+      return lines if shared
       lap.call(:externals_env_ms)
       taints.concat(base[:record_taints]) if base
       taints.concat(Checks.run)
@@ -9691,9 +9711,11 @@ module VciCollector
 
     # The kinds of line a record gives (lines_of).
     RECORD_KINDS = %w[read stat probe readdir module autoload_dir].freeze
+    RECORD_KIND_SYM = RECORD_KINDS.each_with_object({}) { |k, h| h[k] = k.to_sym }.freeze
     # The kinds of line lines_of with a base makes whole (not only of what
     # was recorded after the fork): the shared ones are dropped.
     WHOLE_KINDS = %w[env autoload_miss autoload_listed write].freeze
+    WHOLE_KIND_SET = WHOLE_KINDS.each_with_object({}) { |k, h| h[k] = true }.freeze
 
     # Single-pass streaming JSONL writer + incremental SHA-256 + optional
     # compact base index for `Batch.shared_output`, avoiding intermediate
@@ -9722,12 +9744,12 @@ module VciCollector
           end
           if build_index
             kind = l[:kind]
-            if WHOLE_KINDS.include?(kind)
+            if WHOLE_KIND_SET.key?(kind)
               always_drop << i
             elsif kind == "external"
               externals[l] = true
-            elsif RECORD_KINDS.include?(kind)
-              pair = idx_by_kind[kind.to_sym]
+            elsif (ksym = RECORD_KIND_SYM[kind])
+              pair = idx_by_kind[ksym]
               pair[0] << i
               pair[1] << l[:path]
             elsif kind == "exclude"
@@ -9761,12 +9783,12 @@ module VciCollector
       idx_by_kind = Hash.new { |h, k| h[k] = [[], []] }
       lines.each_with_index do |l, i|
         kind = l[:kind]
-        if WHOLE_KINDS.include?(kind)
+        if WHOLE_KIND_SET.key?(kind)
           always_drop << i
         elsif kind == "external"
           externals[l] = true
-        elsif RECORD_KINDS.include?(kind)
-          pair = idx_by_kind[kind.to_sym]
+        elsif (ksym = RECORD_KIND_SYM[kind])
+          pair = idx_by_kind[ksym]
           pair[0] << i
           pair[1] << l[:path]
         elsif kind == "exclude"
@@ -9988,7 +10010,7 @@ module VciCollector
     def fold_probes(lines, seen, listed, written, folded = nil, into: nil)
       prep = prepare_fold_probes(lines, seen, written, into: into)
       return lines unless prep
-      apply_fold_probes(lines, prep, seen, listed, folded)
+      apply_fold_probes(lines, prep, seen, listed, folded, written: written, allow_build: true)
     end
 
     def prepare_fold_probes(lines, seen, written, into: nil, pre_fs: nil)
@@ -10015,17 +10037,22 @@ module VciCollector
       [groups, min, repo]
     end
 
-    def start_fold_ignores(prep)
+    def start_fold_ignores(prep, written: nil, allow_build: true)
       groups, _, repo = prep
       children = groups.values.flat_map { |ps| ps.map { |_, c, _| c } }.uniq
       ask = children.reject { |c| ignore_memo.key?(c) }
-      return nil if ask.empty?
+      return [:resolved, nil] if ask.empty?
+      resolved = resolve_non_ignored_with_rules(ask, repo, groups.keys, written, allow_build: allow_build)
+      if resolved && !resolved.empty?
+        ask = ask.reject { |c| resolved.key?(c) }
+        return [:resolved, resolved] if ask.empty?
+      end
       payload = ask.flat_map { |c| ["#{c}\0", "#{c}/\0"] }.join
       return nil if payload.bytesize >= 32_768
       io = Real.popen(["git", "-C", repo, "check-ignore", "--stdin", "-z"], "r+", err: File::NULL)
       io.write(payload)
       io.close_write
-      [io, ask]
+      [io, ask, resolved]
     rescue StandardError, NotImplementedError
       begin
         io&.close
@@ -10037,34 +10064,45 @@ module VciCollector
 
     def close_fold_ignores(handle)
       return unless handle
+      return if handle[0] == :resolved
       io = handle[0]
       io.close if io && !io.closed?
     rescue StandardError
       nil
     end
 
-    def apply_fold_probes(lines, prep, seen, listed, folded = nil, ignore_handle: nil)
+    def apply_fold_probes(lines, prep, seen, listed, folded = nil, ignore_handle: nil, written: nil, allow_build: true)
       groups, min, repo = prep
       ignored = if ignore_handle
-                  io, ask = ignore_handle
-                  begin
-                    out = io.read
-                    io.close
-                    if [0, 1].include?($?&.exitstatus)
-                      got = out.to_s.split("\0").to_h { |p| [p, true] }
-                      ask.each { |c| ignore_memo[c] = got.key?(c) || got.key?("#{c}/") }
-                      ignore_memo
-                    end
-                  rescue StandardError, NotImplementedError
+                  if ignore_handle[0] == :resolved
+                    ignore_memo
+                  else
+                    io, ask, _resolved = ignore_handle
                     begin
-                      io.close unless io.closed?
-                    rescue StandardError
+                      out = io.read
+                      io.close
+                      if [0, 1].include?($?&.exitstatus)
+                        got = out.to_s.split("\0").to_h { |p| [p, true] }
+                        ask.each { |c| ignore_memo[c] = got.key?(c) || got.key?("#{c}/") }
+                        ignore_memo
+                      end
+                    rescue StandardError, NotImplementedError
+                      begin
+                        io.close unless io.closed?
+                      rescue StandardError
+                        nil
+                      end
                       nil
                     end
-                    nil
                   end
                 else
-                  ignored_children(groups.values.flat_map { |ps| ps.map { |_, c, _| c } }.uniq, repo)
+                  all_children = groups.values.flat_map { |ps| ps.map { |_, c, _| c } }.uniq
+                  ask = all_children.reject { |c| ignore_memo.key?(c) }
+                  unless ask.empty?
+                    resolved = resolve_non_ignored_with_rules(ask, repo, groups.keys, written, allow_build: allow_build)
+                    ask = ask.reject { |c| resolved.key?(c) } if resolved && !resolved.empty?
+                  end
+                  ask.empty? ? ignore_memo : ignored_children(ask, repo)
                 end
       return lines unless ignored
       drop = {}
@@ -10274,6 +10312,428 @@ module VciCollector
       elsif memo.is_a?(Hash) && !memo.empty?
         ignore_memo.merge!(memo)
       end
+    end
+
+    def ignore_rules_for_children
+      @ignore_rules
+    end
+
+    def learn_ignore_rules(rules)
+      @ignore_rules = rules.is_a?(Hash) ? rules : nil
+      @ignore_rules_compiled = nil
+    end
+
+    GIT_OVERRIDE_ENVS = %w[
+      GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_CONFIG_PARAMETERS GIT_CONFIG
+    ].freeze
+
+    GIT_IGNORE_UNSAFE_CONFIG_KEYS = {
+      "core.excludesfile" => true,
+      "core.ignorecase" => true,
+      "core.bare" => true,
+      "core.worktree" => true,
+      "include.path" => true
+    }.freeze
+
+    def git_on_path?
+      path = ENV["PATH"].to_s
+      return @git_on_path if @git_on_path_for == path
+      @git_on_path_for = path
+      @git_on_path = path.split(File::PATH_SEPARATOR).any? do |dir|
+        next false if dir.empty?
+        cand = File.join(dir, "git")
+        st = begin
+          Real.stat(cand)
+        rescue SystemCallError
+          nil
+        end
+        st&.file? && File.executable?(cand)
+      end
+    end
+
+    def safe_git_env_for_ignore?
+      return false if GIT_OVERRIDE_ENVS.any? { |k| !(v = ENV[k]).nil? && !v.empty? }
+      cnt = ENV["GIT_CONFIG_COUNT"]
+      if cnt && !cnt.empty?
+        return false unless /\A\d+\z/.match?(cnt)
+        n = cnt.to_i
+        n.times do |i|
+          k = ENV["GIT_CONFIG_KEY_#{i}"].to_s.downcase
+          return false if GIT_IGNORE_UNSAFE_CONFIG_KEYS.key?(k) || k.start_with?("includeif.")
+        end
+      end
+      true
+    end
+
+    # Stat fingerprint for a config/ignore file (or `:absent` when ENOENT,
+    # `:unsupported` when symlink/non-regular/unstatable).
+    def ignore_file_stat_token(path)
+      st = Real.lstat(path)
+      return :unsupported if st.symlink? || !st.file?
+      [st.dev, st.ino, st.mtime.tv_sec, st.mtime.tv_nsec, st.size]
+    rescue Errno::ENOENT, Errno::ENOTDIR
+      :absent
+    rescue SystemCallError
+      :unsupported
+    end
+
+    def ignore_path_stat_token(path)
+      st = Real.lstat(path)
+      return :unsupported if st.symlink?
+      [st.ftype, st.dev, st.ino, st.mtime.tv_sec, st.mtime.tv_nsec, st.size]
+    rescue Errno::ENOENT, Errno::ENOTDIR
+      :absent
+    rescue SystemCallError
+      :unsupported
+    end
+
+    def resolve_git_dirs(repo)
+      dot_git = File.join(repo, ".git")
+      st = begin
+        Real.lstat(dot_git)
+      rescue SystemCallError
+        nil
+      end
+      return nil if st.nil? || st.symlink?
+      git_dir = if st.directory?
+                  dot_git
+                elsif st.file?
+                  raw = begin
+                    Real.binread(dot_git)
+                  rescue SystemCallError
+                    return nil
+                  end
+                  m = /\Agitdir:[ \t]*([^\r\n]+)\r?\n?\z/.match(raw)
+                  return nil unless m
+                  gd = m[1].strip
+                  gd = Real.expand_path(gd, repo) unless gd.start_with?("/")
+                  gst = begin
+                    Real.lstat(gd)
+                  rescue SystemCallError
+                    nil
+                  end
+                  return nil unless gst && !gst.symlink? && gst.directory?
+                  gd
+                else
+                  return nil
+                end
+      head_st = begin
+        Real.lstat(File.join(git_dir, "HEAD"))
+      rescue SystemCallError
+        nil
+      end
+      return nil unless head_st && !head_st.symlink?
+      common_dir = git_dir
+      cd_file = File.join(git_dir, "commondir")
+      cd_st = begin
+        Real.lstat(cd_file)
+      rescue Errno::ENOENT, Errno::ENOTDIR
+        nil
+      rescue SystemCallError
+        return nil
+      end
+      if cd_st
+        return nil if cd_st.symlink? || !cd_st.file?
+        raw = begin
+          Real.binread(cd_file).strip
+        rescue SystemCallError
+          return nil
+        end
+        return nil if raw.empty?
+        cd = raw.start_with?("/") ? raw : Real.expand_path(raw, git_dir)
+        cst = begin
+          Real.lstat(cd)
+        rescue SystemCallError
+          nil
+        end
+        return nil unless cst && !cst.symlink? && cst.directory?
+        common_dir = cd
+      end
+      [dot_git, git_dir, common_dir]
+    end
+
+    def git_config_false?(val)
+      v = val.to_s.sub(/[;#].*\z/, "").strip.downcase
+      v == "false" || v == "no" || v == "off" || v == "0"
+    end
+
+    # Fail-closed check that a git config file does not alter ignore semantics
+    # via `[include]`/`[includeIf]`, `core.excludesfile`, `core.ignorecase`,
+    # `core.bare = true`, or `core.worktree`.
+    def safe_git_config_for_ignore?(content)
+      return false if content.include?("\0")
+      text = content.dup.force_encoding(Encoding::UTF_8)
+      return false unless text.valid_encoding?
+      section = nil
+      text.each_line do |raw_line|
+        line = raw_line.strip
+        next if line.empty? || line.start_with?("#", ";")
+        if line.start_with?("[")
+          m = /\A\[([A-Za-z0-9-]+)(?:[ \t]+"[^"]*")?\][ \t]*(?:[;#].*)?\z/.match(line)
+          return false unless m
+          section = m[1].downcase
+          return false if section == "include" || section == "includeif"
+          next
+        end
+        next unless section == "core"
+        return false if line.end_with?("\\")
+        k, v = line.split("=", 2)
+        key = k.to_s.strip.downcase
+        case key
+        when "excludesfile", "worktree"
+          return false
+        when "ignorecase", "bare"
+          return false if v.nil? || !git_config_false?(v)
+        end
+      end
+      true
+    end
+
+    # Parse positive patterns from a gitignore/exclude file into conservative
+    # regexps: negation (`!`) rules can only un-ignore and are skipped; any
+    # unsupported syntax (`\`, `[`, `]`, `**`, non-ASCII) fails closed (`nil`).
+    def parse_gitignore_positive_rules(content, base)
+      return nil if content.include?("\0")
+      rules = []
+      content.each_line do |raw_line|
+        line = raw_line.chomp
+        line = line.byteslice(0, line.bytesize - 1) if line.end_with?("\r")
+        next if line.empty? || line.start_with?("#")
+        return nil unless line.ascii_only?
+        return nil if line.include?("\\")
+        line = line.sub(/ +\z/, "")
+        next if line.empty? || line.start_with?("!")
+        return nil if line.include?("[") || line.include?("]") || line.include?("**")
+        line = line.byteslice(0, line.bytesize - 1) while line.end_with?("/")
+        next if line.empty?
+        anchored = line.start_with?("/") || line.include?("/")
+        pat = line.start_with?("/") ? line.byteslice(1, line.bytesize - 1) : line
+        next if pat.empty?
+        return nil if pat.include?("//")
+        re_src = +'\A'
+        pat.each_char do |ch|
+          re_src << case ch
+                    when "*" then "[^/]*"
+                    when "?" then "[^/]"
+                    else Regexp.escape(ch)
+                    end
+        end
+        re_src << '\z'
+        rules << [base, anchored, re_src]
+      end
+      rules
+    end
+
+    def build_ignore_rules(repo, dirs)
+      return nil unless repo && !repo.empty? && repo.ascii_only? && !dirs.empty?
+      return nil unless git_on_path? && safe_git_env_for_ignore?
+      gdirs = resolve_git_dirs(repo)
+      return nil unless gdirs
+      dot_git, git_dir, common_dir = gdirs
+
+      stats = []
+      seen_stat = {}
+      record_path_stat = lambda do |path, is_file|
+        return seen_stat[path] if seen_stat.key?(path)
+        tok = is_file ? ignore_file_stat_token(path) : ignore_path_stat_token(path)
+        return nil if tok == :unsupported
+        seen_stat[path] = tok
+        stats << [path, is_file, tok]
+        tok
+      end
+
+      return nil unless record_path_stat.call(dot_git, false)
+      return nil unless record_path_stat.call(File.join(git_dir, "HEAD"), true)
+      if git_dir != dot_git
+        return nil unless record_path_stat.call(File.join(git_dir, "commondir"), true)
+      end
+
+      # Validate git config files that git check-ignore reads.
+      nosys = ENV["GIT_CONFIG_NOSYSTEM"].to_s.strip.downcase
+      skip_sys = nosys == "1" || nosys == "true" || nosys == "yes" || nosys == "on"
+      config_files = []
+      config_files << "/etc/gitconfig" unless skip_sys
+      if ENV.key?("GIT_CONFIG_GLOBAL")
+        gc = ENV["GIT_CONFIG_GLOBAL"].to_s
+        config_files << gc unless gc.empty? || gc == "/dev/null"
+      else
+        xdg = ENV["XDG_CONFIG_HOME"].to_s
+        home = ENV["HOME"].to_s
+        if !xdg.empty?
+          config_files << File.join(xdg, "git", "config")
+        elsif !home.empty?
+          config_files << File.join(home, ".config", "git", "config")
+        end
+        config_files << File.join(home, ".gitconfig") unless home.empty?
+      end
+      config_files << File.join(common_dir, "config")
+      config_files << File.join(git_dir, "config.worktree")
+
+      config_files.uniq.each do |cf|
+        tok = record_path_stat.call(cf, true)
+        return nil unless tok
+        next if tok == :absent
+        raw = begin
+          Real.binread(cf)
+        rescue SystemCallError
+          return nil
+        end
+        return nil unless safe_git_config_for_ignore?(raw)
+      end
+
+      # Collect default global ignore, repo info/exclude, and ancestor .gitignore files.
+      ignore_sources = []
+      xdg = ENV["XDG_CONFIG_HOME"].to_s
+      home = ENV["HOME"].to_s
+      if !xdg.empty?
+        ignore_sources << [File.join(xdg, "git", "ignore"), ""]
+      elsif !home.empty?
+        ignore_sources << [File.join(home, ".config", "git", "ignore"), ""]
+      end
+      ignore_sources << [File.join(common_dir, "info", "exclude"), ""]
+
+      known_dirs = {}
+      seen_ignore = {}
+      vc = VciCollector
+      repo_len = repo.bytesize
+      dirs.each do |d|
+        return nil unless d.is_a?(String) && d.ascii_only? && vc.inside?(d, repo)
+        known_dirs[d] = true
+        cur = d
+        chain = []
+        loop do
+          chain << cur
+          break if cur == repo
+          # Fail closed if a nested git repository / submodule exists along the chain.
+          sub_git = File.join(cur, ".git")
+          tok = record_path_stat.call(sub_git, false)
+          return nil unless tok == :absent
+          slash = cur.rindex("/")
+          return nil unless slash
+          cur = slash.zero? ? "/" : cur[0, slash]
+          return nil unless vc.inside?(cur, repo)
+        end
+        chain.reverse_each do |dir|
+          gi = File.join(dir, ".gitignore")
+          next if seen_ignore.key?(gi)
+          seen_ignore[gi] = true
+          base = dir == repo ? "" : dir.byteslice(repo_len + 1, dir.bytesize - repo_len - 1)
+          ignore_sources << [gi, base]
+        end
+      end
+
+      rules = []
+      ignore_sources.each do |path, base|
+        tok = record_path_stat.call(path, true)
+        return nil unless tok
+        next if tok == :absent
+        raw = begin
+          Real.binread(path)
+        rescue SystemCallError
+          return nil
+        end
+        parsed = parse_gitignore_positive_rules(raw, base)
+        return nil unless parsed
+        rules.concat(parsed)
+      end
+
+      { repo: repo, known_dirs: known_dirs, stats: stats, rules: rules }
+    rescue StandardError
+      nil
+    end
+
+    def ignore_rules_valid?(snap, repo, dirs, written)
+      return false unless snap.is_a?(Hash) && snap[:repo] == repo
+      return false unless safe_git_env_for_ignore?
+      kdirs = snap[:known_dirs]
+      return false unless kdirs.is_a?(Hash) && dirs.all? { |d| kdirs.key?(d) }
+      if written && !written.empty?
+        written.each_key do |w|
+          return false if w.end_with?("/.gitignore", "/.git", "/info/exclude", "/.gitconfig", "/git/config", "/git/ignore")
+        end
+      end
+      snap[:stats].each do |path, is_file, want_tok|
+        return false if written && written.key?(path)
+        got = is_file ? ignore_file_stat_token(path) : ignore_path_stat_token(path)
+        return false unless got == want_tok
+      end
+      true
+    rescue StandardError
+      false
+    end
+
+    def compiled_ignore_rules(snap)
+      if @ignore_rules_compiled && @ignore_rules_compiled[0].equal?(snap)
+        return @ignore_rules_compiled[1]
+      end
+      compiled = snap[:rules].map do |base, anchored, re_src|
+        [base, base.empty? ? nil : "#{base}/", anchored, Regexp.new(re_src)]
+      end
+      @ignore_rules_compiled = [snap, compiled]
+      compiled
+    end
+
+    def ignore_rules_definitely_not_ignored?(snap, child, repo_prefix)
+      return false unless child.is_a?(String) && child.ascii_only? && child.start_with?(repo_prefix)
+      return false if child.end_with?("/") || child.include?("//") ||
+                      (child.include?("/.") && (child.include?("/./") || child.include?("/../") || child.end_with?("/.", "/..")))
+      rel = child.byteslice(repo_prefix.bytesize, child.bytesize - repo_prefix.bytesize)
+      return false if rel.empty?
+      compiled = compiled_ignore_rules(snap)
+      return true if compiled.empty?
+      segs = rel.split("/")
+      prefixes = nil
+      compiled.each do |base, base_prefix, anchored, re|
+        if base.empty?
+          if anchored
+            prefixes ||= begin
+              acc = +""
+              segs.map { |seg| acc = acc.empty? ? seg.dup : "#{acc}/#{seg}" }
+            end
+            return false if prefixes.any? { |pr| re.match?(pr) }
+          else
+            return false if segs.any? { |seg| re.match?(seg) }
+          end
+        else
+          next unless rel.start_with?(base_prefix)
+          sub_rel = rel.byteslice(base_prefix.bytesize, rel.bytesize - base_prefix.bytesize)
+          next if sub_rel.empty?
+          sub_segs = sub_rel.split("/")
+          if anchored
+            acc = +""
+            sub_segs.each do |seg|
+              acc = acc.empty? ? seg.dup : "#{acc}/#{seg}"
+              return false if re.match?(acc)
+            end
+          else
+            return false if sub_segs.any? { |seg| re.match?(seg) }
+          end
+        end
+      end
+      true
+    end
+
+    # Prove non-ignored children without spawning `git check-ignore --stdin -z`.
+    # In forked children (`allow_build: false`), strictly fails closed if any
+    # new directory appears or any snapshotted ignore/config file changed.
+    def resolve_non_ignored_with_rules(children, repo, dirs, written, allow_build: true)
+      snap = @ignore_rules
+      valid = snap && ignore_rules_valid?(snap, repo, dirs, written)
+      if !valid
+        return nil unless allow_build
+        snap = build_ignore_rules(repo, dirs)
+        return nil unless snap && ignore_rules_valid?(snap, repo, dirs, written)
+        @ignore_rules = snap
+        @ignore_rules_compiled = nil
+      end
+      repo_prefix = repo.end_with?("/") ? repo : "#{repo}/"
+      resolved = {}
+      children.each do |c|
+        resolved[c] = false if ignore_rules_definitely_not_ignored?(snap, c, repo_prefix)
+      end
+      resolved
+    rescue StandardError
+      nil
     end
 
     # The `paths` (absolute, in the repository) git ignores, as a Hash of
@@ -10617,9 +11077,15 @@ module VciCollector
         prefix = known_any ? "#{root}/" : nil
         smap = {}
         cfiles.each do |rel, val|
-          st_bin = val.is_a?(Array) ? val[0] : val
-          next unless st_bin && st_bin != ZERO_STAT
-          next if val.is_a?(Array) && val[1] == ZERO_SHA && !(rel.end_with?(*DLEXTS) || rel.end_with?("gem.build_complete"))
+          if val.is_a?(String) && val.bytesize == STAT_SHA_BYTES
+            next if val.start_with?(ZERO_STAT)
+            next if val.end_with?(ZERO_SHA) && !(rel.end_with?(*DLEXTS) || rel.end_with?("gem.build_complete"))
+            st_bin = val.byteslice(0, STAT_BYTES)
+          else
+            st_bin = val.is_a?(Array) ? val[0] : val
+            next unless st_bin && st_bin != ZERO_STAT
+            next if val.is_a?(Array) && val[1] == ZERO_SHA && !(rel.end_with?(*DLEXTS) || rel.end_with?("gem.build_complete"))
+          end
           next if cset && cset.key?(rel)
           if known_any
             r = known[[fn, "#{prefix}#{rel}"]]
@@ -10781,32 +11247,58 @@ module VciCollector
                 clean_all = false
                 next
               end
-              want_st = val.is_a?(Array) ? val[0] : val
-              unless want_st && want_st != ZERO_STAT
-                clean_all = false
-                next
-              end
-              if val.is_a?(Array) && val[1] == ZERO_SHA && !(rel.end_with?(*DLEXTS) || rel.end_with?("gem.build_complete"))
-                clean_all = false
-                next
-              end
-              fst = begin
-                Real.lstat(f)
-              rescue SystemCallError
-                nil
-              end
-              unless fst && !fst.symlink? && fst.file?
-                clean_all = false
-                next
-              end
-              if racy_clean_stat_bytes_into(fst, now_ns, stat_arr, stat_buf) && stat_buf == want_st
-                unless cset
-                  cset = {}
-                  clean_rels[fn] = [root, cset]
+              if val.is_a?(String) && val.bytesize == STAT_SHA_BYTES
+                if val.start_with?(ZERO_STAT) ||
+                   (val.end_with?(ZERO_SHA) && !(rel.end_with?(*DLEXTS) || rel.end_with?("gem.build_complete")))
+                  clean_all = false
+                  next
                 end
-                cset[rel] = true
+                fst = begin
+                  Real.lstat(f)
+                rescue SystemCallError
+                  nil
+                end
+                unless fst && !fst.symlink? && fst.file?
+                  clean_all = false
+                  next
+                end
+                if racy_clean_stat_bytes_into(fst, now_ns, stat_arr, stat_buf) && val.start_with?(stat_buf)
+                  unless cset
+                    cset = {}
+                    clean_rels[fn] = [root, cset]
+                  end
+                  cset[rel] = true
+                else
+                  clean_all = false
+                end
               else
-                clean_all = false
+                want_st = val.is_a?(Array) ? val[0] : val
+                unless want_st && want_st != ZERO_STAT
+                  clean_all = false
+                  next
+                end
+                if val.is_a?(Array) && val[1] == ZERO_SHA && !(rel.end_with?(*DLEXTS) || rel.end_with?("gem.build_complete"))
+                  clean_all = false
+                  next
+                end
+                fst = begin
+                  Real.lstat(f)
+                rescue SystemCallError
+                  nil
+                end
+                unless fst && !fst.symlink? && fst.file?
+                  clean_all = false
+                  next
+                end
+                if racy_clean_stat_bytes_into(fst, now_ns, stat_arr, stat_buf) && stat_buf == want_st
+                  unless cset
+                    cset = {}
+                    clean_rels[fn] = [root, cset]
+                  end
+                  cset[rel] = true
+                else
+                  clean_all = false
+                end
               end
             end
             all_clean_gems[fn] = true if clean_all
@@ -10886,8 +11378,9 @@ module VciCollector
                 next if cr && cr[0] == root && cr[1].key?(rel)
                 next if known.key?([fn, f])
                 val = cfiles[rel]
-                next unless val.is_a?(Array) && val[1].is_a?(String) && val[1].bytesize == 32
-                is_zero_sha = val[1] == ZERO_SHA
+                fsha = bvfy_sha_bin(val)
+                next unless fsha
+                is_zero_sha = fsha == ZERO_SHA
                 next if is_zero_sha && !(rel.end_with?(*DLEXTS) || rel.end_with?("gem.build_complete"))
                 fst = begin
                   Real.lstat(f)
@@ -10896,7 +11389,7 @@ module VciCollector
                 end
                 next unless fst && !fst.symlink? && fst.file?
                 checked_rels[rel] = true if checked_rels
-                checked << [f, rel, val[1], racy_clean_stat_bytes(fst, now_ns), true]
+                checked << [f, rel, fsha, racy_clean_stat_bytes(fst, now_ns), true]
                 unless is_zero_sha || seen_pf[f]
                   seen_pf[f] = true
                   p_files << f
@@ -10906,10 +11399,11 @@ module VciCollector
               if batch_mode && !cfiles.empty?
                 cfiles.each do |rel, val|
                   next if checked_rels[rel]
-                  next unless val.is_a?(Array) && val[1].is_a?(String) && val[1].bytesize == 32
-                  is_zero_sha = val[1] == ZERO_SHA
+                  fsha = bvfy_sha_bin(val)
+                  next unless fsha
+                  is_zero_sha = fsha == ZERO_SHA
                   next if is_zero_sha && !(rel.end_with?(*DLEXTS) || rel.end_with?("gem.build_complete"))
-                  next unless migrated || val[0] == ZERO_STAT
+                  next unless migrated || bvfy_zero_stat?(val)
                   f = "#{prefix}#{rel}"
                   fst = begin
                     Real.lstat(f)
@@ -10919,7 +11413,7 @@ module VciCollector
                   next unless fst && !fst.symlink? && fst.file?
                   fst_bin = racy_clean_stat_bytes(fst, now_ns)
                   next unless fst_bin
-                  checked << [f, rel, val[1], fst_bin, false]
+                  checked << [f, rel, fsha, fst_bin, false]
                   unless is_zero_sha || seen_pf[f]
                     seen_pf[f] = true
                     p_files << f
@@ -10932,7 +11426,7 @@ module VciCollector
           p_digests = p_files.empty? ? {} : hash_installed_files(p_files)
           matched_candidates.each do |s, files, root, ast, b_entry, checked, migrated|
             fn = s.full_name
-            new_files = migrated ? b_entry[:files].transform_values { |v| [ZERO_STAT, v[1]] } : b_entry[:files].dup
+            new_files = migrated ? b_entry[:files].transform_values { |v| [ZERO_STAT, bvfy_sha_bin(v)] } : b_entry[:files].dup
             refreshed = false
             cr_entry = clean_rels[fn]
             cset = (cr_entry && cr_entry[0] == root) ? cr_entry[1] : nil
@@ -11124,7 +11618,7 @@ module VciCollector
              prev[:archive_stat] == ent[:archive_stat]
             merged_files = prev[:files].dup
             ent[:files].each do |rel, pair|
-              merged_files[rel] = pair if !merged_files.key?(rel) || pair[0] != ZERO_STAT
+              merged_files[rel] = pair if !merged_files.key?(rel) || !bvfy_zero_stat?(pair)
             end
             merged_bundle[fn] = ent.merge(files: merged_files)
           else
@@ -11629,8 +12123,37 @@ module VciCollector
     BUNDLE_VERIFY_MAGIC_BIN = BUNDLE_VERIFY_MAGIC.b.freeze
     STAT_PACK = "q>q>Q>q>L>q>L>L>"
     STAT_BYTES = 52
+    STAT_SHA_BYTES = STAT_BYTES + 32
     ZERO_STAT = ("\0" * STAT_BYTES).b.freeze
     ZERO_SHA = ("\0" * 32).b.freeze
+
+    def bvfy_stat_bin(val)
+      if val.is_a?(String) && val.bytesize == STAT_SHA_BYTES
+        val.byteslice(0, STAT_BYTES)
+      elsif val.is_a?(Array)
+        val[0]
+      else
+        val
+      end
+    end
+
+    def bvfy_sha_bin(val)
+      if val.is_a?(String) && val.bytesize == STAT_SHA_BYTES
+        val.byteslice(STAT_BYTES, 32)
+      elsif val.is_a?(Array) && val[1].is_a?(String) && val[1].bytesize == 32
+        val[1]
+      end
+    end
+
+    def bvfy_zero_stat?(val)
+      if val.is_a?(String) && val.bytesize == STAT_SHA_BYTES
+        val.start_with?(ZERO_STAT)
+      elsif val.is_a?(Array)
+        val[0] == ZERO_STAT
+      else
+        val == ZERO_STAT
+      end
+    end
 
     def now_wall_ns
       t = Time.now
@@ -11862,11 +12385,15 @@ module VciCollector
         body << sha_bin << ast.b << [sorted_files.size].pack("N")
         sorted_files.each do |rel, pair|
           rel_bin = rel.b
-          return nil unless pair.is_a?(Array) && pair.size == 2
-          st_bin, fsha_bin = pair
-          return nil unless st_bin.is_a?(String) && st_bin.bytesize == STAT_BYTES
-          return nil unless fsha_bin.is_a?(String) && fsha_bin.bytesize == 32
-          body << [rel_bin.bytesize].pack("N") << rel_bin << st_bin.b << fsha_bin.b
+          if pair.is_a?(String) && pair.bytesize == STAT_SHA_BYTES
+            body << [rel_bin.bytesize].pack("N") << rel_bin << pair.b
+          else
+            return nil unless pair.is_a?(Array) && pair.size == 2
+            st_bin, fsha_bin = pair
+            return nil unless st_bin.is_a?(String) && st_bin.bytesize == STAT_BYTES
+            return nil unless fsha_bin.is_a?(String) && fsha_bin.bytesize == 32
+            body << [rel_bin.bytesize].pack("N") << rel_bin << st_bin.b << fsha_bin.b
+          end
         end
       end
       body_sha = sha256_bytes_hex(body, fast_sha256)
@@ -11925,15 +12452,12 @@ module VciCollector
           return nil if pos + 4 > len
           rel_len = body.unpack1("N", offset: pos)
           pos += 4
-          return nil if pos + rel_len + STAT_BYTES + 32 > len
+          return nil if pos + rel_len + STAT_SHA_BYTES > len
           rel = body.byteslice(pos, rel_len).force_encoding(Encoding::UTF_8)
           rel.force_encoding(Encoding::BINARY) unless rel.valid_encoding?
           pos += rel_len
-          st_bin = body.byteslice(pos, STAT_BYTES)
-          pos += STAT_BYTES
-          fsha_bin = body.byteslice(pos, 32)
-          pos += 32
-          files[rel] = [st_bin, fsha_bin]
+          files[rel] = body.byteslice(pos, STAT_SHA_BYTES)
+          pos += STAT_SHA_BYTES
         end
         out[fn] = {
           rel_root: rel_root,
@@ -12019,8 +12543,16 @@ module VciCollector
             end
           end
           next unless fsha_bin.is_a?(String) && fsha_bin.bytesize == 32
-          pair = [bin, fsha_bin]
-          if merged[rel] != pair
+          pair = "#{bin.b}#{fsha_bin.b}".b
+          prev = merged[rel]
+          same = if prev.is_a?(String)
+                   prev == pair
+                 elsif prev.is_a?(Array) && prev.size == 2
+                   prev[0] == bin && prev[1] == fsha_bin
+                 else
+                   false
+                 end
+          unless same
             merged[rel] = pair
             added = true
           end
@@ -12029,7 +12561,7 @@ module VciCollector
       if write_per_gem && added
         vkey ||= verify_key(lockfile_sha256, spec.full_name, root, archive)
         per_gem_map = {}
-        merged.each { |rel, v| per_gem_map[rel] = v.is_a?(Array) ? v[0] : v }
+        merged.each { |rel, v| per_gem_map[rel] = bvfy_stat_bin(v) }
         save_verify(vkey, archive_sha_hex, ast, per_gem_map)
       end
       return nil unless added

@@ -13,11 +13,12 @@
 //! Every check fails closed: returning `None` falls back transparently to the
 //! full Bundler `vci_probe.rb` subprocess.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -176,7 +177,7 @@ if rails_app
 
   ar_ver = ENV["VCI_DP_AR_VER"].to_s
   db_yml = File.join(root, "config", "database.yml")
-  if !ar_ver.empty? && (File.exist?(db_yml) || ENV["DATABASE_URL"])
+  if ENV["VCI_DP_SKIP_DB"] != "1" && !ar_ver.empty? && (File.exist?(db_yml) || ENV["DATABASE_URL"])
     begin
       protocol_adapters = { "sqlite" => "sqlite3", "mysql" => "mysql2", "postgres" => "postgresql" }.freeze
 
@@ -2145,12 +2146,31 @@ fn compute_tz_source(
     Some((format!("zoneinfo {ver}"), files))
 }
 
+#[cfg(test)]
 fn run_direct_ruby(
     input: &DirectProbeInput<'_>,
     bundle_cfg: &BundleConfig,
     sqlite_autoreq: bool,
     sqlite_candidates: &str,
     ar_ver: &str,
+) -> Option<DirectRubyOutput> {
+    run_direct_ruby_inner(
+        input,
+        bundle_cfg,
+        sqlite_autoreq,
+        sqlite_candidates,
+        ar_ver,
+        false,
+    )
+}
+
+fn run_direct_ruby_inner(
+    input: &DirectProbeInput<'_>,
+    bundle_cfg: &BundleConfig,
+    sqlite_autoreq: bool,
+    sqlite_candidates: &str,
+    ar_ver: &str,
+    skip_db: bool,
 ) -> Option<DirectRubyOutput> {
     let _s = vci_core::span!(
         info,
@@ -2186,6 +2206,7 @@ fn run_direct_ruby(
         .env("DISABLE_BOOTSNAP", "1")
         .env("BUNDLE_GEMFILE", input.gemfile.as_str())
         .env("VCI_DP_RAILS_APP", if input.rails_app { "1" } else { "0" })
+        .env("VCI_DP_SKIP_DB", if skip_db { "1" } else { "0" })
         .env(
             "VCI_DP_SQLITE_AUTOREQ",
             if sqlite_autoreq { "1" } else { "0" },
@@ -2869,7 +2890,7 @@ struct CachedRelExtFile {
     origin_path: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedSqliteGem {
     full_name: String,
     gemspec_sha256: String,
@@ -2877,7 +2898,7 @@ struct CachedSqliteGem {
     rel_ext_files: Vec<CachedRelExtFile>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct DirectRubyCacheEntry {
     written_at_sec: i64,
     output: DirectRubyOutput,
@@ -2885,6 +2906,498 @@ struct DirectRubyCacheEntry {
     sqlite_gem: Option<CachedSqliteGem>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SimpleYamlScalar {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+}
+
+#[derive(Debug, Clone)]
+enum SimpleYamlVal {
+    Scalar(SimpleYamlScalar),
+    Map(Vec<(String, SimpleYamlVal)>),
+}
+
+fn strip_simple_yaml_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' if i == 0 || bytes[i - 1] == b' ' => in_single = true,
+                b'"' if i == 0 || bytes[i - 1] == b' ' => in_double = true,
+                b'#' if i == 0 || bytes[i - 1] == b' ' => return s[..i].trim_end(),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    s.trim_end()
+}
+
+fn is_valid_simple_yaml_anchor(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_valid_simple_yaml_key(s: &str) -> bool {
+    if s == "<<" {
+        return true;
+    }
+    if s.is_empty() || s.starts_with(':') || s.starts_with('-') || s.starts_with('?') {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+}
+
+fn is_yaml_11_ambiguous_plain(s: &str) -> bool {
+    if matches!(
+        s,
+        "y" | "Y"
+            | "yes"
+            | "Yes"
+            | "YES"
+            | "n"
+            | "N"
+            | "no"
+            | "No"
+            | "NO"
+            | "on"
+            | "On"
+            | "ON"
+            | "off"
+            | "Off"
+            | "OFF"
+    ) {
+        return true;
+    }
+    if s.starts_with(':') {
+        return true;
+    }
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if matches!(
+        unsigned,
+        ".inf" | ".Inf" | ".INF" | ".nan" | ".NaN" | ".NAN"
+    ) {
+        return true;
+    }
+    if unsigned.starts_with("0x") || unsigned.starts_with("0X") {
+        return true;
+    }
+    if unsigned.len() >= 2
+        && unsigned.starts_with('0')
+        && unsigned.bytes().all(|b| matches!(b, b'0'..=b'7'))
+    {
+        return true;
+    }
+    if unsigned.contains('.') && unsigned.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if unsigned.contains('_') && unsigned.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let b = s.as_bytes();
+    b.len() >= 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn parse_simple_yaml_scalar(raw: &str) -> Option<SimpleYamlScalar> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Some(SimpleYamlScalar::Null);
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let inner = rest.strip_suffix('"')?;
+        if inner.contains('"') || inner.contains('\\') {
+            return None;
+        }
+        return Some(SimpleYamlScalar::Str(inner.to_owned()));
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        let inner = rest.strip_suffix('\'')?;
+        if inner.contains('\'') {
+            return None;
+        }
+        return Some(SimpleYamlScalar::Str(inner.to_owned()));
+    }
+    // Reject special YAML syntax in plain scalars (tags, aliases, anchors,
+    // flow collections, block scalars, escapes, nested colons).
+    if s.contains(": ")
+        || s.ends_with(':')
+        || s.bytes().any(|b| {
+            matches!(
+                b,
+                b'&' | b'*'
+                    | b'!'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b','
+                    | b'|'
+                    | b'>'
+                    | b'\''
+                    | b'"'
+                    | b'%'
+                    | b'@'
+                    | b'`'
+                    | b'\\'
+                    | b'#'
+            )
+        })
+    {
+        return None;
+    }
+    match s {
+        "~" | "null" | "Null" | "NULL" => Some(SimpleYamlScalar::Null),
+        "true" | "True" | "TRUE" => Some(SimpleYamlScalar::Bool(true)),
+        "false" | "False" | "FALSE" => Some(SimpleYamlScalar::Bool(false)),
+        _ => {
+            if is_yaml_11_ambiguous_plain(s) {
+                return None;
+            }
+            let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+            let is_dec_int = unsigned == "0"
+                || (!unsigned.is_empty()
+                    && !unsigned.starts_with('0')
+                    && unsigned.bytes().all(|b| b.is_ascii_digit()));
+            if is_dec_int {
+                return s.parse::<i64>().ok().map(SimpleYamlScalar::Int);
+            }
+            Some(SimpleYamlScalar::Str(s.to_owned()))
+        }
+    }
+}
+
+fn map_set(map: &mut Vec<(String, SimpleYamlVal)>, key: String, val: SimpleYamlVal) {
+    if let Some((_, slot)) = map.iter_mut().find(|(k, _)| k == &key) {
+        *slot = val;
+    } else {
+        map.push((key, val));
+    }
+}
+
+fn map_get<'a>(map: &'a [(String, SimpleYamlVal)], key: &str) -> Option<&'a SimpleYamlVal> {
+    map.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn map_reverse_merge(target: &mut Vec<(String, SimpleYamlVal)>, other: &[(String, SimpleYamlVal)]) {
+    for (k, v) in other {
+        if !target.iter().any(|(tk, _)| tk == k) {
+            target.push((k.clone(), v.clone()));
+        }
+    }
+}
+
+fn parse_simple_yaml_mapping(
+    lines: &[(usize, &str)],
+    idx: &mut usize,
+    expected_indent: usize,
+    anchors: &mut HashMap<String, Vec<(String, SimpleYamlVal)>>,
+    depth: usize,
+) -> Option<Vec<(String, SimpleYamlVal)>> {
+    if depth > 4 {
+        return None;
+    }
+    let mut map: Vec<(String, SimpleYamlVal)> = Vec::new();
+    while *idx < lines.len() {
+        let (indent, text) = lines[*idx];
+        if indent < expected_indent {
+            break;
+        }
+        if indent > expected_indent {
+            return None;
+        }
+        if text.starts_with('-') || text.starts_with('?') {
+            return None;
+        }
+        let colon = text.find(':')?;
+        let key = &text[..colon];
+        let after = &text[colon + 1..];
+        if !after.is_empty() && !after.starts_with(' ') {
+            return None;
+        }
+        if !is_valid_simple_yaml_key(key) {
+            return None;
+        }
+        let rest = after.trim();
+        *idx += 1;
+
+        if key == "<<" {
+            let alias = rest.strip_prefix('*')?;
+            if !is_valid_simple_yaml_anchor(alias) {
+                return None;
+            }
+            let src = anchors.get(alias)?.clone();
+            map_reverse_merge(&mut map, &src);
+            continue;
+        }
+
+        if let Some(anchor) = rest.strip_prefix('&') {
+            if !is_valid_simple_yaml_anchor(anchor) || anchors.contains_key(anchor) {
+                return None;
+            }
+            let next_indent = lines.get(*idx).map(|(i, _)| *i)?;
+            if next_indent <= expected_indent {
+                return None;
+            }
+            let child = parse_simple_yaml_mapping(lines, idx, next_indent, anchors, depth + 1)?;
+            if child.is_empty() {
+                return None;
+            }
+            anchors.insert(anchor.to_owned(), child.clone());
+            map_set(&mut map, key.to_owned(), SimpleYamlVal::Map(child));
+            continue;
+        }
+
+        if rest.is_empty() {
+            if let Some(&(next_indent, _)) = lines.get(*idx)
+                && next_indent > expected_indent
+            {
+                let child = parse_simple_yaml_mapping(lines, idx, next_indent, anchors, depth + 1)?;
+                if child.is_empty() {
+                    return None;
+                }
+                map_set(&mut map, key.to_owned(), SimpleYamlVal::Map(child));
+            } else {
+                map_set(
+                    &mut map,
+                    key.to_owned(),
+                    SimpleYamlVal::Scalar(SimpleYamlScalar::Null),
+                );
+            }
+            continue;
+        }
+
+        let scalar = parse_simple_yaml_scalar(rest)?;
+        map_set(&mut map, key.to_owned(), SimpleYamlVal::Scalar(scalar));
+    }
+    Some(map)
+}
+
+fn scalar_truthy(val: Option<&SimpleYamlVal>) -> Option<bool> {
+    match val {
+        None | Some(SimpleYamlVal::Scalar(SimpleYamlScalar::Null)) => Some(false),
+        Some(SimpleYamlVal::Scalar(SimpleYamlScalar::Bool(b))) => Some(*b),
+        Some(SimpleYamlVal::Scalar(SimpleYamlScalar::Int(_) | SimpleYamlScalar::Str(_))) => {
+            Some(true)
+        }
+        Some(SimpleYamlVal::Map(_)) => None,
+    }
+}
+
+fn scalar_to_i64(val: &SimpleYamlVal) -> Option<i64> {
+    match val {
+        SimpleYamlVal::Scalar(SimpleYamlScalar::Int(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+fn eval_simple_db_config(cfg: &[(String, SimpleYamlVal)]) -> Option<(String, bool)> {
+    // Reject `url:` keys so URI parsing always runs in Ruby.
+    if map_get(cfg, "url").is_some() {
+        return None;
+    }
+    let pool = map_get(cfg, "pool");
+    let max_c = map_get(cfg, "max_connections");
+    let min_c = map_get(cfg, "min_connections");
+    let pool_t = scalar_truthy(pool)?;
+    let max_t = scalar_truthy(max_c)?;
+    let min_t = scalar_truthy(min_c)?;
+    if pool_t && min_t {
+        return None;
+    }
+    if pool_t && max_t {
+        let p_i = scalar_to_i64(pool?)?;
+        let m_i = scalar_to_i64(max_c?)?;
+        if p_i != m_i {
+            return None;
+        }
+    }
+    let rep = scalar_truthy(map_get(cfg, "replica"))?;
+    let dt = match map_get(cfg, "database_tasks") {
+        Some(v) => scalar_truthy(Some(v))?,
+        None => true,
+    };
+    let adapter = match map_get(cfg, "adapter") {
+        None | Some(SimpleYamlVal::Scalar(SimpleYamlScalar::Null)) => String::new(),
+        Some(SimpleYamlVal::Scalar(SimpleYamlScalar::Str(s))) => s.clone(),
+        _ => return None,
+    };
+    Some((adapter, rep || !dt))
+}
+
+/// Fail-closed pure-Rust evaluator for simple non-ERB `config/database.yml`
+/// files, matching `DIRECT_RUBY_SCRIPT`'s ActiveRecord adapter extraction.
+///
+/// Returning `Some(db_adapters)` allows `run_direct_ruby_cached` to skip
+/// `config/database.yml` parsing inside Ruby and decouple the cross-project
+/// Ruby interpreter probe cache key from project-specific `database.yml` and
+/// ActiveRecord version. Returning `None` falls back to parsing inside Ruby.
+fn parse_simple_database_yml(
+    rails_app: bool,
+    db_yml_bytes: Option<&[u8]>,
+    ar_ver: &str,
+    env: &ChildEnv,
+) -> Option<String> {
+    if !rails_app || ar_ver.is_empty() {
+        return Some(String::new());
+    }
+    // Any DATABASE_URL or *_DATABASE_URL env var falls back to Ruby's URI logic.
+    for (k, _) in effective_env_vars(env) {
+        if k == "DATABASE_URL" || k.ends_with("_DATABASE_URL") {
+            return None;
+        }
+    }
+    let Some(bytes) = db_yml_bytes else {
+        return Some(String::new());
+    };
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text.contains("<%") || text.contains('\0') || text.contains('\t') {
+        return None;
+    }
+
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let stripped = strip_simple_yaml_comment(line);
+        let trimmed = stripped.trim_start_matches(' ');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "---"
+            || trimmed == "..."
+            || trimmed.starts_with("--- ")
+            || trimmed.starts_with("... ")
+            || trimmed.starts_with('%')
+        {
+            return None;
+        }
+        let indent = stripped.len() - trimmed.len();
+        lines.push((indent, trimmed));
+    }
+    if lines.is_empty() {
+        return Some(String::new());
+    }
+    let root_indent = lines[0].0;
+    let mut idx = 0usize;
+    let mut anchors = HashMap::new();
+    let mut root = parse_simple_yaml_mapping(&lines, &mut idx, root_indent, &mut anchors, 0)?;
+    if idx != lines.len() {
+        return None;
+    }
+
+    // Apply top-level `shared:` reverse-merge identically to ActiveRecord / DIRECT_RUBY_SCRIPT.
+    let shared = root
+        .iter()
+        .position(|(k, _)| k == "shared")
+        .map(|pos| root.remove(pos).1);
+    if let Some(shared_val) = shared {
+        match shared_val {
+            SimpleYamlVal::Scalar(SimpleYamlScalar::Null) => {}
+            SimpleYamlVal::Map(shared_map) => {
+                if shared_map.is_empty() {
+                    return None;
+                }
+                let shared_all_maps = shared_map
+                    .iter()
+                    .all(|(_, v)| matches!(v, SimpleYamlVal::Map(_)));
+                for (_, cfg_val) in &mut root {
+                    let SimpleYamlVal::Map(cfg_map) = cfg_val else {
+                        return None;
+                    };
+                    if cfg_map.is_empty() {
+                        return None;
+                    }
+                    let cfg_all_maps = cfg_map
+                        .iter()
+                        .all(|(_, v)| matches!(v, SimpleYamlVal::Map(_)));
+                    if cfg_all_maps {
+                        for (sub_name, sub_val) in cfg_map {
+                            let SimpleYamlVal::Map(sub_map) = sub_val else {
+                                return None;
+                            };
+                            if shared_all_maps {
+                                if let Some(SimpleYamlVal::Map(sm)) = map_get(&shared_map, sub_name)
+                                {
+                                    map_reverse_merge(sub_map, sm);
+                                }
+                            } else {
+                                map_reverse_merge(sub_map, &shared_map);
+                            }
+                        }
+                    } else if shared_all_maps {
+                        return None;
+                    } else {
+                        map_reverse_merge(cfg_map, &shared_map);
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    // Evaluate every top-level environment (matching DIRECT_RUBY_SCRIPT's validation
+    // of all entries) and keep `test` (`run_direct_ruby` sets RAILS_ENV=test).
+    let mut ar_parts = ar_ver.split('.');
+    let ar_major: i64 = ar_parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let ar_minor: i64 = ar_parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let include_hidden = ar_major > 6 || (ar_major == 6 && ar_minor >= 1);
+
+    let mut test_adapters = BTreeSet::new();
+    for (ename, raw) in &root {
+        let SimpleYamlVal::Map(cfg_map) = raw else {
+            return None;
+        };
+        if cfg_map.is_empty() {
+            return None;
+        }
+        let all_maps = cfg_map
+            .iter()
+            .all(|(_, v)| matches!(v, SimpleYamlVal::Map(_)));
+        if all_maps {
+            for (_, sub_val) in cfg_map {
+                let SimpleYamlVal::Map(sub_map) = sub_val else {
+                    return None;
+                };
+                if sub_map.is_empty() {
+                    return None;
+                }
+                let (adapter, hidden) = eval_simple_db_config(sub_map)?;
+                if ename == "test" && (include_hidden || !hidden) && !adapter.is_empty() {
+                    test_adapters.insert(adapter);
+                }
+            }
+        } else {
+            let (adapter, hidden) = eval_simple_db_config(cfg_map)?;
+            if ename == "test" && (include_hidden || !hidden) && !adapter.is_empty() {
+                test_adapters.insert(adapter);
+            }
+        }
+    }
+    Some(test_adapters.into_iter().collect::<Vec<_>>().join(";"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn direct_ruby_cache_key(
     input: &DirectProbeInput<'_>,
     ruby_bin: &NativeBinaryIdentity,
@@ -2892,9 +3405,10 @@ fn direct_ruby_cache_key(
     sqlite_autoreq: bool,
     sqlite_candidates: &str,
     ar_ver: &str,
+    skip_db: bool,
 ) -> String {
     let mut h = Sha256::new();
-    h.update(b"vci-rails-direct-ruby-v2\0");
+    h.update(b"vci-rails-direct-ruby-v3\0");
     h.update(std::env::consts::OS.as_bytes());
     h.update(b"\0");
     h.update(std::env::consts::ARCH.as_bytes());
@@ -2904,18 +3418,21 @@ fn direct_ruby_cache_key(
     } else {
         b"plain\0"
     });
+    h.update(if skip_db { b"DB0\0" } else { b"DB1\0" });
     ruby_bin.hash_into(&mut h);
     h.update(Sha256::digest(DIRECT_RUBY_SCRIPT.as_bytes()));
-    h.update(ar_ver.as_bytes());
-    h.update(b"\0");
-    match db_yml_bytes {
-        Some(bytes) => {
-            h.update(b"F");
-            h.update((bytes.len() as u64).to_le_bytes());
-            h.update(bytes);
-            h.update(b"\0");
+    if !skip_db {
+        h.update(ar_ver.as_bytes());
+        h.update(b"\0");
+        match db_yml_bytes {
+            Some(bytes) => {
+                h.update(b"F");
+                h.update((bytes.len() as u64).to_le_bytes());
+                h.update(bytes);
+                h.update(b"\0");
+            }
+            None => h.update(b"A\0"),
         }
-        None => h.update(b"A\0"),
     }
     h.update(if sqlite_autoreq { b"1\0" } else { b"0\0" });
     h.update(sqlite_candidates.as_bytes());
@@ -2923,8 +3440,7 @@ fn direct_ruby_cache_key(
     hash_env_matching(&mut h, input.env, |k| {
         matches!(
             k,
-            "DATABASE_URL"
-                | "LANG"
+            "LANG"
                 | "LC_ALL"
                 | "LC_CTYPE"
                 | "LD_LIBRARY_PATH"
@@ -2932,7 +3448,7 @@ fn direct_ruby_cache_key(
                 | "DYLD_LIBRARY_PATH"
                 | "DYLD_FALLBACK_LIBRARY_PATH"
                 | "DYLD_INSERT_LIBRARIES"
-        ) || k.ends_with("_DATABASE_URL")
+        ) || (!skip_db && (k == "DATABASE_URL" || k.ends_with("_DATABASE_URL")))
             || (k.starts_with("RUBY") && !matches!(k, "RUBYOPT" | "RUBYLIB"))
     });
     hex::encode(h.finalize())
@@ -3050,21 +3566,20 @@ pub(crate) fn sha256_file_hex(path: &Path) -> Option<String> {
     Some(hex::encode(Sha256::digest(&bytes)))
 }
 
-fn read_direct_ruby_cache(
-    dirs: &[Utf8PathBuf],
-    key: &str,
+fn verify_direct_ruby_cache_entry(
+    entry: &DirectRubyCacheEntry,
+    digest_dirs: &[Utf8PathBuf],
     bundle_cfg: &BundleConfig,
     sqlite_autoreq: bool,
     sqlite_candidates: &str,
     env: &ChildEnv,
 ) -> Option<DirectRubyOutput> {
-    let entry: DirectRubyCacheEntry = read_checked_cache(dirs, key)?;
     for f in &entry.abs_ext_files {
         if !verify_tracked_file(f, entry.written_at_sec, false) {
             return None;
         }
     }
-    let mut output = entry.output;
+    let mut output = entry.output.clone();
     if sqlite_autoreq {
         let sg = entry.sqlite_gem.as_ref()?;
         let (root, found_fn) = locate_sqlite_gem_root(
@@ -3101,7 +3616,6 @@ fn read_direct_ruby_cache(
             rb_path.to_string_lossy().into_owned(),
             sg.sqlite3_rb_sha256.clone(),
         );
-        let digest_dirs = inode_sha256_cache_dirs(dirs);
         let mut ext_set: BTreeSet<String> =
             entry.abs_ext_files.iter().map(|f| f.path.clone()).collect();
         for rel_ext in &sg.rel_ext_files {
@@ -3121,7 +3635,7 @@ fn read_direct_ruby_cache(
                 if st.size != rel_ext.stat.size {
                     return None;
                 }
-                if sha256_file_hex_cached(&canon, &st, &digest_dirs).as_deref()
+                if sha256_file_hex_cached(&canon, &st, digest_dirs).as_deref()
                     != Some(rel_ext.sha256.as_str())
                 {
                     return None;
@@ -3140,51 +3654,48 @@ fn read_direct_ruby_cache(
     Some(output)
 }
 
-fn write_direct_ruby_cache(
+#[cfg(test)]
+fn read_direct_ruby_cache(
     dirs: &[Utf8PathBuf],
     key: &str,
-    output: &DirectRubyOutput,
-    input: &DirectProbeInput<'_>,
     bundle_cfg: &BundleConfig,
     sqlite_autoreq: bool,
     sqlite_candidates: &str,
-) -> BTreeMap<String, String> {
-    write_direct_ruby_cache_at(
-        dirs,
-        key,
-        output,
-        input,
+    env: &ChildEnv,
+) -> Option<DirectRubyOutput> {
+    let entry: DirectRubyCacheEntry = read_checked_cache(dirs, key)?;
+    let digest_dirs = inode_sha256_cache_dirs(dirs);
+    verify_direct_ruby_cache_entry(
+        &entry,
+        &digest_dirs,
         bundle_cfg,
         sqlite_autoreq,
         sqlite_candidates,
-        current_unix_secs(),
+        env,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_direct_ruby_cache_at(
-    dirs: &[Utf8PathBuf],
-    key: &str,
+fn build_direct_ruby_cache_entry(
+    digest_dirs: &[Utf8PathBuf],
     output: &DirectRubyOutput,
     input: &DirectProbeInput<'_>,
     bundle_cfg: &BundleConfig,
     sqlite_autoreq: bool,
     sqlite_candidates: &str,
     written_at_sec: i64,
-) -> BTreeMap<String, String> {
+) -> Option<(DirectRubyCacheEntry, BTreeMap<String, String>)> {
     let mut precomputed = BTreeMap::new();
     let sqlite_root_and_fn = if sqlite_autoreq {
-        let Some((root, found_fn)) = locate_sqlite_gem_root(
+        let (root, found_fn) = locate_sqlite_gem_root(
             bundle_cfg,
             &output.ruby_api_version,
             &output.default_gem_dir,
             sqlite_candidates,
             input.env,
-        ) else {
-            return precomputed;
-        };
+        )?;
         if output.sqlite_loaded_full_name.as_deref() != Some(found_fn.as_str()) {
-            return precomputed;
+            return None;
         }
         Some((root, found_fn))
     } else {
@@ -3197,7 +3708,6 @@ fn write_direct_ruby_cache_at(
         input.repo_root.as_std_path(),
     ];
 
-    let digest_dirs = inode_sha256_cache_dirs(dirs);
     let mut abs_ext_files = Vec::new();
     let mut sqlite_rel_ext_files = Vec::new();
     for ext in &output.ext_files {
@@ -3206,12 +3716,8 @@ fn write_direct_ruby_cache_at(
             && let Some(rel) = strip_prefix_flexible(p, sqlite_root)
         {
             let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            let Some(stat) = stat_fingerprint(&canon) else {
-                return precomputed;
-            };
-            let Some(sha) = sha256_file_hex_cached(&canon, &stat, &digest_dirs) else {
-                return precomputed;
-            };
+            let stat = stat_fingerprint(&canon)?;
+            let sha = sha256_file_hex_cached(&canon, &stat, digest_dirs)?;
             let origin_path = canon.to_string_lossy().into_owned();
             precomputed.insert(ext.clone(), sha.clone());
             precomputed.insert(origin_path.clone(), sha.clone());
@@ -3226,11 +3732,9 @@ fn write_direct_ruby_cache_at(
         // Refuse to cache if an external shared library lives inside the repo
         // outside the sqlite3 gem root (would not be portable across clones).
         if path_inside_any(p, &project_roots) {
-            return precomputed;
+            return None;
         }
-        let Some(tracked) = collect_tracked_file_at(p, false, written_at_sec) else {
-            return precomputed;
-        };
+        let tracked = collect_tracked_file_at(p, false, written_at_sec)?;
         abs_ext_files.push(tracked);
     }
 
@@ -3246,7 +3750,7 @@ fn write_direct_ruby_cache_at(
         let (Some(gemspec_sha256), Some(sqlite3_rb_sha256)) =
             (sha256_file_hex(&spec_path), sha256_file_hex(&rb_path))
         else {
-            return precomputed;
+            return None;
         };
         precomputed.insert(
             spec_path.to_string_lossy().into_owned(),
@@ -3274,8 +3778,102 @@ fn write_direct_ruby_cache_at(
         abs_ext_files,
         sqlite_gem,
     };
+    Some((entry, precomputed))
+}
+
+#[cfg(test)]
+fn write_direct_ruby_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    output: &DirectRubyOutput,
+    input: &DirectProbeInput<'_>,
+    bundle_cfg: &BundleConfig,
+    sqlite_autoreq: bool,
+    sqlite_candidates: &str,
+) -> BTreeMap<String, String> {
+    write_direct_ruby_cache_at(
+        dirs,
+        key,
+        output,
+        input,
+        bundle_cfg,
+        sqlite_autoreq,
+        sqlite_candidates,
+        current_unix_secs(),
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn write_direct_ruby_cache_at(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    output: &DirectRubyOutput,
+    input: &DirectProbeInput<'_>,
+    bundle_cfg: &BundleConfig,
+    sqlite_autoreq: bool,
+    sqlite_candidates: &str,
+    written_at_sec: i64,
+) -> BTreeMap<String, String> {
+    let digest_dirs = inode_sha256_cache_dirs(dirs);
+    let Some((entry, precomputed)) = build_direct_ruby_cache_entry(
+        &digest_dirs,
+        output,
+        input,
+        bundle_cfg,
+        sqlite_autoreq,
+        sqlite_candidates,
+        written_at_sec,
+    ) else {
+        return BTreeMap::new();
+    };
     write_checked_cache(dirs, key, &entry);
     precomputed
+}
+
+enum DirectRubyFlightState {
+    InFlight,
+    Ready(Arc<DirectRubyCacheEntry>),
+    Failed,
+}
+
+type DirectRubyFlightSlot = Arc<(Mutex<DirectRubyFlightState>, Condvar)>;
+type DirectRubyFlightMap = Mutex<HashMap<(String, Option<Utf8PathBuf>), DirectRubyFlightSlot>>;
+
+fn direct_ruby_flight_map() -> &'static DirectRubyFlightMap {
+    static MAP: OnceLock<DirectRubyFlightMap> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct DirectRubyFlightGuard {
+    slot: DirectRubyFlightSlot,
+    completed: bool,
+}
+
+impl DirectRubyFlightGuard {
+    fn complete(mut self, entry: Option<Arc<DirectRubyCacheEntry>>) {
+        let (lock, cv) = &*self.slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *st = match entry {
+            Some(e) => DirectRubyFlightState::Ready(e),
+            None => DirectRubyFlightState::Failed,
+        };
+        cv.notify_all();
+        self.completed = true;
+    }
+}
+
+impl Drop for DirectRubyFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let (lock, cv) = &*self.slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*st, DirectRubyFlightState::InFlight) {
+                *st = DirectRubyFlightState::Failed;
+                cv.notify_all();
+            }
+        }
+    }
 }
 
 fn run_direct_ruby_cached(
@@ -3287,9 +3885,28 @@ fn run_direct_ruby_cached(
     sqlite_candidates: &str,
     ar_ver: &str,
 ) -> Option<DirectRubyOutput> {
+    let parsed_db_adapters =
+        parse_simple_database_yml(input.rails_app, db_yml_bytes, ar_ver, input.env);
+    let skip_db = parsed_db_adapters.is_some();
+    let apply_db = |mut out: DirectRubyOutput| {
+        if let Some(db) = parsed_db_adapters.as_ref() {
+            out.db_adapters = db.clone();
+        }
+        out
+    };
+
     if probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE") {
-        return run_direct_ruby(input, bundle_cfg, sqlite_autoreq, sqlite_candidates, ar_ver);
+        let out = run_direct_ruby_inner(
+            input,
+            bundle_cfg,
+            sqlite_autoreq,
+            sqlite_candidates,
+            ar_ver,
+            skip_db,
+        )?;
+        return Some(apply_db(out));
     }
+
     let key = direct_ruby_cache_key(
         input,
         ruby_bin,
@@ -3297,6 +3914,7 @@ fn run_direct_ruby_cached(
         sqlite_autoreq,
         sqlite_candidates,
         ar_ver,
+        skip_db,
     );
     let cache_dirs = rails_xdg_cache_dirs(
         input.project_dir,
@@ -3304,29 +3922,124 @@ fn run_direct_ruby_cached(
         input.env,
         RAILS_DIRECT_PROBE_CACHE_BUCKET,
     );
-    if let Some(hit) = read_direct_ruby_cache(
-        &cache_dirs,
-        &key,
-        bundle_cfg,
-        sqlite_autoreq,
-        sqlite_candidates,
-        input.env,
-    ) {
-        return Some(hit);
-    }
-    let mut out = run_direct_ruby(input, bundle_cfg, sqlite_autoreq, sqlite_candidates, ar_ver)?;
-    if !cache_dirs.is_empty() {
-        out.precomputed_sha256s = write_direct_ruby_cache(
-            &cache_dirs,
-            &key,
-            &out,
+    let digest_dirs = inode_sha256_cache_dirs(&cache_dirs);
+    let flight_key = (key.clone(), cache_dirs.first().cloned());
+
+    // Cross-project singleflight: when multiple Ruby/Rails/RSpec projects run
+    // `vci plan` concurrently on a cold cache, only the first thread probes
+    // the Ruby interpreter while siblings wait and then verify the shared
+    // entry fail-closed against their own bundle/sqlite3/ext files.
+    let (slot, is_owner) = {
+        let mut map = direct_ruby_flight_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match map.get(&flight_key) {
+            Some(existing) => {
+                let (lock, _) = &**existing;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*st, DirectRubyFlightState::Failed) {
+                    *st = DirectRubyFlightState::InFlight;
+                    (Arc::clone(existing), true)
+                } else {
+                    (Arc::clone(existing), false)
+                }
+            }
+            None => {
+                let new_slot =
+                    Arc::new((Mutex::new(DirectRubyFlightState::InFlight), Condvar::new()));
+                map.insert(flight_key, Arc::clone(&new_slot));
+                (new_slot, true)
+            }
+        }
+    };
+
+    if !is_owner {
+        let maybe_entry = {
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while matches!(*st, DirectRubyFlightState::InFlight) {
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            match &*st {
+                DirectRubyFlightState::Ready(entry) => Some(Arc::clone(entry)),
+                DirectRubyFlightState::InFlight | DirectRubyFlightState::Failed => None,
+            }
+        };
+        if let Some(entry) = maybe_entry
+            && let Some(hit) = verify_direct_ruby_cache_entry(
+                &entry,
+                &digest_dirs,
+                bundle_cfg,
+                sqlite_autoreq,
+                sqlite_candidates,
+                input.env,
+            )
+        {
+            return Some(apply_db(hit));
+        }
+        // Fail-closed: if the shared entry did not verify for this project's
+        // bundle/files (or the owner failed), probe this project independently.
+        let out = run_direct_ruby_inner(
             input,
             bundle_cfg,
             sqlite_autoreq,
             sqlite_candidates,
-        );
+            ar_ver,
+            skip_db,
+        )?;
+        return Some(apply_db(out));
     }
-    Some(out)
+
+    let guard = DirectRubyFlightGuard {
+        slot,
+        completed: false,
+    };
+
+    if let Some(entry) = read_checked_cache::<DirectRubyCacheEntry>(&cache_dirs, &key)
+        && let Some(hit) = verify_direct_ruby_cache_entry(
+            &entry,
+            &digest_dirs,
+            bundle_cfg,
+            sqlite_autoreq,
+            sqlite_candidates,
+            input.env,
+        )
+    {
+        guard.complete(Some(Arc::new(entry)));
+        return Some(apply_db(hit));
+    }
+
+    let Some(mut out) = run_direct_ruby_inner(
+        input,
+        bundle_cfg,
+        sqlite_autoreq,
+        sqlite_candidates,
+        ar_ver,
+        skip_db,
+    ) else {
+        guard.complete(None);
+        return None;
+    };
+
+    let built = build_direct_ruby_cache_entry(
+        &digest_dirs,
+        &out,
+        input,
+        bundle_cfg,
+        sqlite_autoreq,
+        sqlite_candidates,
+        current_unix_secs(),
+    );
+    if let Some((entry, precomputed)) = built {
+        out.precomputed_sha256s = precomputed;
+        if !cache_dirs.is_empty() {
+            write_checked_cache(&cache_dirs, &key, &entry);
+        }
+        guard.complete(Some(Arc::new(entry)));
+    } else {
+        guard.complete(None);
+    }
+    Some(apply_db(out))
 }
 
 pub(crate) struct FastBundleInput<'a> {
@@ -5241,6 +5954,248 @@ test:
         assert!(
             out_ffi.is_none(),
             "sqlite3.rb defining FFI::DynamicLibrary must fail closed to bundler fallback"
+        );
+    }
+
+    #[test]
+    fn parse_simple_database_yml_parity_and_fail_closed() {
+        let env: ChildEnv = Some(vec![("RAILS_ENV".into(), "test".into())]);
+
+        // Standard Rails / RSpec database.yml with anchor + merge key.
+        let std_yml = br#"
+default: &default
+  adapter: sqlite3
+  pool: 5
+  timeout: 5000
+
+development:
+  <<: *default
+  database: db/development.sqlite3
+
+test:
+  <<: *default
+  database: db/test.sqlite3
+"#;
+        assert_eq!(
+            parse_simple_database_yml(true, Some(std_yml), "8.1.3.1", &env).as_deref(),
+            Some("sqlite3")
+        );
+        assert_eq!(
+            parse_simple_database_yml(false, Some(std_yml), "8.1.3.1", &env).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            parse_simple_database_yml(true, None, "8.1.3.1", &env).as_deref(),
+            Some("")
+        );
+
+        // Multi-DB + shared + replica/database_tasks visibility across AR 6.0 vs 6.1+.
+        let multi_yml = br#"
+shared:
+  pool: 5
+
+test:
+  primary:
+    adapter: sqlite3
+  secondary:
+    adapter: postgresql
+    replica: true
+  analytics:
+    adapter: mysql2
+    database_tasks: false
+"#;
+        assert_eq!(
+            parse_simple_database_yml(true, Some(multi_yml), "8.1.3", &env).as_deref(),
+            Some("mysql2;postgresql;sqlite3")
+        );
+        assert_eq!(
+            parse_simple_database_yml(true, Some(multi_yml), "6.0.6", &env).as_deref(),
+            Some("sqlite3")
+        );
+
+        // DATABASE_URL or *_DATABASE_URL fails closed to Ruby.
+        let env_url: ChildEnv = Some(vec![
+            ("RAILS_ENV".into(), "test".into()),
+            ("DATABASE_URL".into(), "sqlite3:///tmp/a.db".into()),
+        ]);
+        assert!(parse_simple_database_yml(true, Some(std_yml), "8.1.3", &env_url).is_none());
+        let env_named_url: ChildEnv = Some(vec![
+            ("RAILS_ENV".into(), "test".into()),
+            (
+                "PRIMARY_DATABASE_URL".into(),
+                "postgres://localhost/db".into(),
+            ),
+        ]);
+        assert!(parse_simple_database_yml(true, Some(std_yml), "8.1.3", &env_named_url).is_none());
+
+        // Fail-closed cases: ERB, url key, YAML tag, YAML 1.1 boolean, symbol key,
+        // flow syntax, pool/max_connections conflict, unknown alias.
+        for bad in [
+            "test:\n  adapter: <%= ENV['DB'] %>\n",
+            "test:\n  url: postgres://localhost/app\n",
+            "test:\n  adapter: !str sqlite3\n",
+            "test:\n  adapter: sqlite3\n  replica: yes\n",
+            "test:\n  :adapter: sqlite3\n",
+            "test: { adapter: sqlite3 }\n",
+            "test:\n  adapter: sqlite3\n  pool: 5\n  max_connections: 10\n",
+            "test:\n  <<: *missing\n  adapter: sqlite3\n",
+        ] {
+            assert!(
+                parse_simple_database_yml(true, Some(bad.as_bytes()), "8.1.3", &env).is_none(),
+                "expected None for unsupported YAML: {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_ruby_cache_reuses_cross_project_and_singleflights() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ruby_real = match resolve_native_executable(OsStr::new("ruby"), &None) {
+            Some(id) => id.canonical_path,
+            None => return,
+        };
+        let td = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::try_from(td.path().to_path_buf()).unwrap();
+        let xdg = base.join("xdg");
+        std::fs::create_dir_all(&xdg).unwrap();
+        let count_file = base.join("ruby_invocations.log");
+
+        // Wrapper script that logs one line per spawn before exec'ing real ruby.
+        let wrapper = base.join("ruby-wrap");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho x >> '{}'\nexec '{}' \"$@\"\n",
+                count_file.as_str(),
+                ruby_real
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let proj_a = base.join("rails-app");
+        let proj_b = base.join("rspec-app");
+        std::fs::create_dir_all(proj_a.join("config")).unwrap();
+        std::fs::create_dir_all(proj_b.join("config")).unwrap();
+        let db_a = b"default: &default\n  adapter: sqlite3\ntest:\n  <<: *default\n";
+        let db_b = b"test:\n  adapter: postgresql\n";
+        std::fs::write(proj_a.join("config/database.yml"), db_a).unwrap();
+        std::fs::write(proj_b.join("config/database.yml"), db_b).unwrap();
+        let gemfile_a = proj_a.join("Gemfile");
+        let gemfile_b = proj_b.join("Gemfile");
+        std::fs::write(&gemfile_a, "").unwrap();
+        std::fs::write(&gemfile_b, "").unwrap();
+
+        let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(k, _)| {
+                k != "XDG_CACHE_HOME"
+                    && k != "VCI_RAILS_PROBE_CACHE"
+                    && k != "DATABASE_URL"
+                    && !k.to_string_lossy().ends_with("_DATABASE_URL")
+            })
+            .collect();
+        vars.push(("XDG_CACHE_HOME".into(), xdg.as_str().into()));
+        let env: ChildEnv = Some(vars);
+        let ruby_id = resolve_native_executable(OsStr::new("ruby"), &env).unwrap();
+        let bundle_cfg = BundleConfig {
+            path: None,
+            isolated: false,
+        };
+
+        // Run both distinct projects concurrently on cold XDG: singleflight
+        // must spawn Ruby exactly once and return project-specific db_adapters.
+        let (out_a, out_b) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                run_direct_ruby_cached(
+                    &DirectProbeInput {
+                        ruby: OsStr::new(wrapper.as_str()),
+                        project_dir: &proj_a,
+                        raw_project_dir: &proj_a,
+                        repo_root: &base,
+                        gemfile: &gemfile_a,
+                        loaded: &gemfile_a,
+                        rails_app: true,
+                        env: &env,
+                    },
+                    &ruby_id,
+                    &bundle_cfg,
+                    Some(db_a),
+                    false,
+                    "",
+                    "8.1.3.1",
+                )
+            });
+            let h2 = s.spawn(|| {
+                run_direct_ruby_cached(
+                    &DirectProbeInput {
+                        ruby: OsStr::new(wrapper.as_str()),
+                        project_dir: &proj_b,
+                        raw_project_dir: &proj_b,
+                        repo_root: &base,
+                        gemfile: &gemfile_b,
+                        loaded: &gemfile_b,
+                        rails_app: true,
+                        env: &env,
+                    },
+                    &ruby_id,
+                    &bundle_cfg,
+                    Some(db_b),
+                    false,
+                    "",
+                    "7.2.0",
+                )
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+
+        let out_a = out_a.expect("proj_a cached probe");
+        let out_b = out_b.expect("proj_b cached probe");
+        assert_eq!(out_a.db_adapters, "sqlite3");
+        assert_eq!(out_b.db_adapters, "postgresql");
+        assert_eq!(out_a.ruby_version, out_b.ruby_version);
+        assert_eq!(out_a.yaml_version, out_b.yaml_version);
+        let spawns = std::fs::read_to_string(&count_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            spawns, 1,
+            "concurrent cross-project probes must share 1 Ruby spawn via singleflight"
+        );
+
+        // Changing a Ruby-relevant env var must fail closed (miss cache & respawn).
+        let mut vars_changed = env.clone().unwrap();
+        vars_changed.push(("RUBY_GC_HEAP_INIT_SLOTS".into(), "20000".into()));
+        let env_changed: ChildEnv = Some(vars_changed);
+        let out_c = run_direct_ruby_cached(
+            &DirectProbeInput {
+                ruby: OsStr::new(wrapper.as_str()),
+                project_dir: &proj_b,
+                raw_project_dir: &proj_b,
+                repo_root: &base,
+                gemfile: &gemfile_b,
+                loaded: &gemfile_b,
+                rails_app: true,
+                env: &env_changed,
+            },
+            &ruby_id,
+            &bundle_cfg,
+            Some(db_b),
+            false,
+            "",
+            "7.2.0",
+        )
+        .expect("changed env probe");
+        assert_eq!(out_c.db_adapters, "postgresql");
+        let spawns_after = std::fs::read_to_string(&count_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            spawns_after, 2,
+            "RUBY_* env mismatch must fail closed and spawn Ruby again"
         );
     }
 }
