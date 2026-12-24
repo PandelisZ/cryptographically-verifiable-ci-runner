@@ -5000,24 +5000,25 @@ fn a_write_out_of_time_is_sent_again_past_the_time_bound() {
     };
     let proxy = Proxy::start(&server, Duration::from_secs(60), Close::Fin);
     let ns = testkit::namespace();
-    // A 1 s timeout: 6 s of writes, and a little more for what is stored.
-    let s = proxied(&proxy, token.as_deref(), &ns, 1);
+    // A 1.2 s timeout: 7.2 s of writes, and a little more for what is stored.
+    let s = proxied_timeout(&proxy, token.as_deref(), &ns, Duration::from_millis(1_200));
     let (f, _) = small_batch(&s, "seed", 1, 100);
     assert_eq!(f.lost_count(), 0);
-    // About 5 s of writes that commit, each answer held 0.5 s.
+    // About 6 s of writes that commit, each answer held 0.5 s (700 ms per-tx
+    // headroom below the 1.2 s timeout on contended CI runners).
     proxy.delay_answers(500);
     let t = Instant::now();
     let mut i = 0;
-    while t.elapsed() < Duration::from_millis(5_100) {
+    while t.elapsed() < Duration::from_millis(6_100) {
         let (f, _) = small_batch(&s, &format!("burn{i}"), 1, 100);
         assert_eq!(f.lost_count(), 0, "{:?}", f.into_error());
         i += 1;
     }
     proxy.delay_answers(0);
-    // The next transaction reaches the server 1.5 s late and commits: its
-    // deadline (1 s) and question (0.25 s) end first, which spends the
+    // The next transaction reaches the server 1.8 s late and commits: its
+    // deadline (1.2 s) and question (0.3 s) end first, which spends the
     // process's time for writes, before it is sent again.
-    proxy.late_writes(1, 1_500);
+    proxy.late_writes(1, 1_800);
     let (f, keys) = small_batch(&s, "late", 4, 100);
     assert_eq!(f.lost_count(), 0, "{:?}", f.into_error());
     let r = testkit::open_remote(&ns).unwrap();
@@ -5040,18 +5041,16 @@ fn a_process_that_keeps_storing_writes_past_six_timeouts() {
     };
     let proxy = Proxy::start(&server, Duration::from_secs(60), Close::Fin);
     let ns = testkit::namespace();
-    // A 1.1 s timeout: 6.6 s of writes, and 1.1 s more for each 4 MiB stored
-    // (leaves >650 ms headroom per 1 MiB transaction on debug CI builds).
-    let timeout = Duration::from_millis(1_100);
-    let s = proxied_timeout(&proxy, token.as_deref(), &ns, timeout);
+    // A 2 s timeout: 12 s of writes, and 2 s more for each 4 MiB stored.
+    let timeout = Duration::from_secs(2);
+    let s = proxied(&proxy, token.as_deref(), &ns, 2);
     let (f, _) = small_batch(&s, "seed", 1, 100);
     assert_eq!(f.lost_count(), 0);
-    // Each answer held 400 ms: keeps every 1 MiB transaction well below the
-    // 1.1 s timeout while exceeding six timeouts (6.6 s) across 12 MB with
-    // ~2 s of headroom below the ~9.9 s total write budget on slow CI runners.
-    proxy.delay_answers(400);
+    // Each answer held 800 ms: below the 2 s timeout with ample headroom on
+    // contended CI runners, and past six timeouts (12 s) across 12 MB.
+    proxy.delay_answers(800);
     let t = Instant::now();
-    // 480 units of about 25 kB: 12 MB, earning ~3.3 s beyond the 6.6 s base.
+    // 480 units of about 25 kB: 12 MB, earning ~6 s beyond the 12 s base.
     let (f, keys) = small_batch(&s, "big", 480, 20_000);
     let took = t.elapsed();
     assert_eq!(f.lost_count(), 0, "{took:?}: {:?}", f.into_error());

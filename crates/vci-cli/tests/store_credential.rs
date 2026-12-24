@@ -810,8 +810,10 @@ fn assert_failing_token_command_fails_open(
     }
     files.push_str(&std::fs::read_to_string(&github_output).unwrap());
     // vci run and vci ci keep the tests' exit code and store nothing;
-    // vci ci's audit log says why in its warnings.
-    let out = w.run(&[]);
+    // vci ci's audit log says why in its warnings. Run a single unit for
+    // `vci run` here (`vci ci` immediately below runs all 5 units including
+    // `envdump`).
+    let out = w.vci(&["run", "--key", &key, "a"], &[]);
     let all = text(&out);
     assert_eq!(out.status.code(), Some(0), "the tests passed: {all}");
     assert!(!all.contains("vci: attested"), "{all}");
