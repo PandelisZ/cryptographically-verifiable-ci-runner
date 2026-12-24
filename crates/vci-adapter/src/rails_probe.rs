@@ -158,17 +158,26 @@ if rails_app
   $VERBOSE = verbose
 
   begin
-    require "psych"
-    yaml_ver = ::Psych::LIBYAML_VERSION if defined?(::Psych::LIBYAML_VERSION)
+    require "psych.so"
+    if defined?(::Psych) && ::Psych.respond_to?(:libyaml_version)
+      yaml_ver = ::Psych.libyaml_version.join(".")
+    end
   rescue LoadError, StandardError
-    dp_fallback!
+    yaml_ver = nil
+  end
+  if yaml_ver.nil?
+    begin
+      require "psych"
+      yaml_ver = ::Psych::LIBYAML_VERSION if defined?(::Psych::LIBYAML_VERSION)
+    rescue LoadError, StandardError
+      dp_fallback!
+    end
   end
 
   ar_ver = ENV["VCI_DP_AR_VER"].to_s
   db_yml = File.join(root, "config", "database.yml")
   if !ar_ver.empty? && (File.exist?(db_yml) || ENV["DATABASE_URL"])
     begin
-      require "yaml" unless defined?(::YAML)
       protocol_adapters = { "sqlite" => "sqlite3", "mysql" => "mysql2", "postgres" => "postgresql" }.freeze
 
       hash_value = lambda do |h, k|
@@ -296,10 +305,123 @@ if rails_app
 
       config = {}
       if File.exist?(db_yml)
-        loaded = if ::YAML.respond_to?(:unsafe_load_file)
-          ::YAML.unsafe_load_file(db_yml) || {}
-        else
-          ::YAML.load_file(db_yml) || {}
+        loaded = nil
+        unless defined?(::YAML)
+          begin
+            require "psych/parser"
+            fast_yaml_handler = Class.new do
+              attr_reader :root
+              def initialize
+                @stack = []
+                @anchors = {}
+                @root = nil
+                @docs = 0
+              end
+              def event_location(*); end
+              def start_stream(_); end
+              def end_stream; end
+              def start_document(*)
+                @docs += 1
+                throw(:dp_yaml_fallback) if @docs > 1
+              end
+              def end_document(_); end
+              def empty; end
+              def start_mapping(anchor, tag, _implicit, _style)
+                throw(:dp_yaml_fallback) if tag && tag != "tag:yaml.org,2002:map"
+                h = {}
+                @anchors[anchor] = h if anchor
+                @stack.push([:map, h, nil])
+              end
+              def end_mapping
+                _, h, _ = @stack.pop
+                push_val(h)
+              end
+              def start_sequence(anchor, tag, _implicit, _style)
+                throw(:dp_yaml_fallback) if tag && tag != "tag:yaml.org,2002:seq"
+                a = []
+                @anchors[anchor] = a if anchor
+                @stack.push([:seq, a])
+              end
+              def end_sequence
+                _, a = @stack.pop
+                push_val(a)
+              end
+              def alias(anchor)
+                throw(:dp_yaml_fallback) unless @anchors.key?(anchor)
+                push_val(@anchors[anchor])
+              end
+              def scalar(value, anchor, tag, _plain, quoted, _style)
+                throw(:dp_yaml_fallback) if tag
+                throw(:dp_yaml_fallback) if quoted && value == "<<"
+                v = if quoted
+                      value
+                    else
+                      case value
+                      when "", "~", "null", "Null", "NULL" then nil
+                      when "true", "True", "TRUE" then true
+                      when "false", "False", "FALSE" then false
+                      when /\A[+-]?(?:0|[1-9]\d*)\z/ then value.to_i
+                      when /\A(?:y|Y|yes|Yes|YES|n|N|no|No|NO|on|On|ON|off|Off|OFF)\z/,
+                           /\A:/,
+                           /\A[+-]?0[0-7]+\z/,
+                           /\A[+-]?0x[0-9a-fA-F]+\z/,
+                           /\A[+-]?\d[\d_]*\.\d/,
+                           /\A[+-]?\d+_\d/,
+                           /\A\d{4}-\d{2}-\d{2}/,
+                           /\A[+-]?\.(?:inf|Inf|INF|nan|NaN|NAN)\z/
+                        throw(:dp_yaml_fallback)
+                      else
+                        value
+                      end
+                    end
+                @anchors[anchor] = v if anchor
+                push_val(v)
+              end
+              def push_val(v)
+                if @stack.empty?
+                  @root = v
+                  return
+                end
+                top = @stack.last
+                if top[0] == :seq
+                  top[1] << v
+                elsif top[2].nil?
+                  top[2] = [v]
+                else
+                  k = top[2][0]
+                  top[2] = nil
+                  if k == "<<"
+                    if v.is_a?(Hash)
+                      v.each { |mk, mv| top[1][mk] = mv unless top[1].key?(mk) }
+                    elsif v.is_a?(Array) && v.all?(Hash)
+                      v.each { |mh| mh.each { |mk, mv| top[1][mk] = mv unless top[1].key?(mk) } }
+                    else
+                      throw(:dp_yaml_fallback)
+                    end
+                  else
+                    top[1][k] = v
+                  end
+                end
+              end
+            end
+            handler = fast_yaml_handler.new
+            parsed = catch(:dp_yaml_fallback) do
+              ::Psych::Parser.new(handler).parse(File.read(db_yml))
+              :ok
+            end
+            loaded = (handler.root || {}) if parsed == :ok
+          rescue LoadError, StandardError
+            loaded = nil
+          end
+        end
+        if loaded.nil?
+          require "psych" unless defined?(::Psych::LIBYAML_VERSION)
+          require "yaml" unless defined?(::YAML)
+          loaded = if ::YAML.respond_to?(:unsafe_load_file)
+            ::YAML.unsafe_load_file(db_yml) || {}
+          else
+            ::YAML.load_file(db_yml) || {}
+          end
         end
         shared = loaded.delete("shared") if loaded.is_a?(Hash)
         shared = loaded.delete(:shared) if shared.nil? && loaded.is_a?(Hash) && loaded.key?(:shared)
@@ -393,7 +515,43 @@ if rails_app
     $LOAD_PATH.unshift(found_lib)
     $LOAD_PATH.unshift(found_ext) if found_ext
     begin
-      require "sqlite3"
+      rb_src = File.read(File.join(found_lib, "sqlite3.rb"))
+      rb_code = rb_src.gsub(/^\s*#[^\n]*/, "")
+      req_matches = rb_code.scan(/\brequire(?:_relative)?\s*\(?\s*["']([^"']+)["']/)
+      standard_sqlite_loader = rb_code.include?("sqlite3_native") &&
+        !rb_code.match?(/\b(?:FFI|Fiddle|DL|dlopen|SQLITE_LOADED_VERSION|load|autoload)\b/) &&
+        req_matches.size == rb_code.scan(/\brequire(?:_relative)?\b/).size &&
+        req_matches.all? do |m|
+          %w[
+            sqlite3/sqlite3_native
+            sqlite3/#{$1}/sqlite3_native
+            sqlite3/database
+            sqlite3/version
+            sqlite3/version_info
+            sqlite3/constants
+            sqlite3/errors
+            sqlite3/pragmas
+            sqlite3/resultset
+            sqlite3/statement
+            sqlite3/translator
+            sqlite3/value
+          ].include?(m[0])
+        end
+      loaded_native = false
+      if standard_sqlite_loader
+        begin
+          minor = RUBY_VERSION[/\A\d+\.\d+/]
+          begin
+            require "sqlite3/#{minor}/sqlite3_native"
+          rescue LoadError
+            require "sqlite3/sqlite3_native"
+          end
+          loaded_native = defined?(::SQLite3::SQLITE_LOADED_VERSION) && !defined?(::FFI::DynamicLibrary)
+        rescue LoadError, StandardError
+          loaded_native = false
+        end
+      end
+      require "sqlite3" unless loaded_native
       dp_fallback! if defined?(::FFI::DynamicLibrary)
       sqlite_ver = ::SQLite3::SQLITE_LOADED_VERSION if defined?(::SQLite3::SQLITE_LOADED_VERSION)
     rescue LoadError, StandardError
@@ -414,9 +572,11 @@ if RbConfig::CONFIG["ENABLE_SHARED"] == "yes"
   end
 end
 if File.readable?("/proc/self/maps")
-  File.readlines("/proc/self/maps").each do |line|
+  seen_maps = {}
+  File.foreach("/proc/self/maps") do |line|
     p = line.split[5]
-    next unless p && p.start_with?("/")
+    next unless p && p.start_with?("/") && !seen_maps[p]
+    seen_maps[p] = true
     next unless p.include?(".so") || p.end_with?(".bundle", ".dylib")
     ext_files << p if File.file?(p)
   end
@@ -2044,7 +2204,7 @@ fn run_direct_ruby(
             "VCI_DP_BUNDLE_ISOLATED",
             if bundle_cfg.isolated { "1" } else { "0" },
         )
-        .arg("--disable-gems")
+        .arg("--disable=all")
         .arg("-e")
         .arg(DIRECT_RUBY_SCRIPT);
 
@@ -3037,6 +3197,7 @@ fn write_direct_ruby_cache_at(
         input.repo_root.as_std_path(),
     ];
 
+    let digest_dirs = inode_sha256_cache_dirs(dirs);
     let mut abs_ext_files = Vec::new();
     let mut sqlite_rel_ext_files = Vec::new();
     for ext in &output.ext_files {
@@ -3048,7 +3209,7 @@ fn write_direct_ruby_cache_at(
             let Some(stat) = stat_fingerprint(&canon) else {
                 return precomputed;
             };
-            let Some(sha) = sha256_file_hex(&canon) else {
+            let Some(sha) = sha256_file_hex_cached(&canon, &stat, &digest_dirs) else {
                 return precomputed;
             };
             let origin_path = canon.to_string_lossy().into_owned();
@@ -4951,5 +5112,135 @@ BUNDLED WITH
                 "replaced hardlink must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn direct_probe_fast_yaml_and_sqlite_native_parity_and_fallbacks() {
+        let ruby = OsStr::new("ruby");
+        if Command::new(ruby).arg("-v").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+
+        // 1. Standard Rails database.yml (anchors, aliases, <<: *default, replica,
+        //    database_tasks: false) via fast Psych::Parser must match full YAML.
+        let proj_fast = base.join("fast-yaml");
+        std::fs::create_dir_all(proj_fast.join("config")).unwrap();
+        std::fs::write(
+            proj_fast.join("config/database.yml"),
+            r#"
+default: &default
+  adapter: sqlite3
+  pool: 5
+
+test:
+  primary:
+    <<: *default
+    database: storage/test.sqlite3
+  replica:
+    adapter: postgresql
+    database: app_replica
+    replica: true
+  queue:
+    adapter: mysql2
+    database_tasks: false
+"#,
+        )
+        .unwrap();
+
+        // 2. Non-standard YAML (explicit YAML tag + YAML 1.1 boolean `yes` +
+        //    symbol key `:adapter`) must cleanly fall back to full Psych/YAML.
+        let proj_fallback = base.join("fallback-yaml");
+        std::fs::create_dir_all(proj_fallback.join("config")).unwrap();
+        std::fs::write(
+            proj_fallback.join("config/database.yml"),
+            r#"
+test:
+  primary:
+    :adapter: !str sqlite3
+  secondary:
+    adapter: postgresql
+    replica: yes
+"#,
+        )
+        .unwrap();
+
+        let bundle_cfg = BundleConfig {
+            path: None,
+            isolated: false,
+        };
+        let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+        vars.push(("RAILS_ENV".into(), "test".into()));
+        let env: ChildEnv = Some(vars);
+        let run_yaml_case = |proj: &Utf8Path| {
+            let gemfile = proj.join("Gemfile");
+            run_direct_ruby(
+                &DirectProbeInput {
+                    ruby,
+                    project_dir: proj,
+                    raw_project_dir: proj,
+                    repo_root: &base,
+                    gemfile: &gemfile,
+                    loaded: &gemfile,
+                    rails_app: true,
+                    env: &env,
+                },
+                &bundle_cfg,
+                false,
+                "",
+                "8.1.3",
+            )
+        };
+
+        let out_fast = run_yaml_case(&proj_fast).expect("fast YAML direct probe");
+        assert!(!out_fast.yaml_version.as_deref().unwrap_or("").is_empty());
+        assert_eq!(out_fast.db_adapters, "mysql2;postgresql;sqlite3");
+
+        let out_fallback = run_yaml_case(&proj_fallback).expect("fallback YAML direct probe");
+        assert_eq!(out_fallback.yaml_version, out_fast.yaml_version);
+        assert_eq!(out_fallback.db_adapters, "postgresql;sqlite3");
+
+        // 3. Non-standard sqlite3.rb referencing FFI must NOT use the direct
+        //    sqlite3_native shortcut and must fail closed (return None so caller
+        //    falls back to full bundler probe).
+        let proj_ffi = base.join("ffi-sqlite");
+        let gem_root = proj_ffi.join("vendor/bundle/ruby");
+        let api_ver = out_fast.ruby_api_version.clone();
+        let spec_dir = gem_root.join(&api_ver).join("specifications");
+        let lib_dir = gem_root.join(&api_ver).join("gems/sqlite3-2.9.2/lib");
+        std::fs::create_dir_all(&spec_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::write(spec_dir.join("sqlite3-2.9.2.gemspec"), "# stub\n").unwrap();
+        std::fs::write(
+            lib_dir.join("sqlite3.rb"),
+            "module FFI; module DynamicLibrary; end; end\nmodule SQLite3; SQLITE_LOADED_VERSION = '3.99.0'; end\n",
+        )
+        .unwrap();
+        let ffi_bundle = BundleConfig {
+            path: Some(proj_ffi.join("vendor/bundle").into_std_path_buf()),
+            isolated: true,
+        };
+        let ffi_gemfile = proj_ffi.join("Gemfile");
+        let out_ffi = run_direct_ruby(
+            &DirectProbeInput {
+                ruby,
+                project_dir: &proj_ffi,
+                raw_project_dir: &proj_ffi,
+                repo_root: &base,
+                gemfile: &ffi_gemfile,
+                loaded: &ffi_gemfile,
+                rails_app: true,
+                env: &env,
+            },
+            &ffi_bundle,
+            true,
+            "sqlite3-2.9.2",
+            "",
+        );
+        assert!(
+            out_ffi.is_none(),
+            "sqlite3.rb defining FFI::DynamicLibrary must fail closed to bundler fallback"
+        );
     }
 }
