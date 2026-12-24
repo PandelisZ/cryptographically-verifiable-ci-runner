@@ -1540,3 +1540,84 @@ finally:
         )
 
 
+def test_precompile_cold_pycache_parallel_fail_closed_and_warm_noop(tmp_path):
+    """`_precompile_cold_pycache` populates only `PYTHONPYCACHEPREFIX`, adds zero
+    extra `sys.modules` entries, skips already-cached files on warm runs, respects
+    `VCI_PYTEST_PRECOMPILE=0` and `sys.dont_write_bytecode`, and refuses symlinks.
+    """
+    if sys.platform == "win32" or (os.cpu_count() or 1) < 2:
+        pytest.skip("parallel fork precompiler requires Unix with >= 2 CPUs")
+
+    # Build a synthetic venv with uncompiled `_pytest/config/__init__.py` + 4 modules
+    # plus a symlinked `.py` file to verify fail-closed symlink skipping.
+    fake_venv = tmp_path / "venv"
+    fake_site = (
+        fake_venv
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    (fake_site / "_pytest" / "config").mkdir(parents=True)
+    (fake_site / "_pytest" / "config" / "__init__.py").write_text("X = 1\n")
+    for i in range(4):
+        (fake_site / "_pytest" / f"mod_{i}.py").write_text(f"VAL = {i}\n")
+    outside_py = tmp_path / "outside.py"
+    outside_py.write_text("SECRET = 1\n")
+    os.symlink(outside_py, fake_site / "_pytest" / "sym_mod.py")
+
+    ext_pyc = tmp_path / "ext-pyc"
+    ext_pyc.mkdir()
+    probe_code = f"""
+import os, sys
+sys.prefix = {str(fake_venv)!r}
+sys.exec_prefix = {str(fake_venv)!r}
+sys.path.insert(0, {str(fake_site)!r})
+sys.path.insert(0, {str(PLUGIN_DIR)!r})
+import vci_pytest._batch as b
+
+# 1. Opt-out via VCI_PYTEST_PRECOMPILE=0
+os.environ["VCI_PYTEST_PRECOMPILE"] = "0"
+assert b._precompile_cold_pycache(plugin_dir={str(PLUGIN_DIR)!r}) == 0
+del os.environ["VCI_PYTEST_PRECOMPILE"]
+
+# 2. Opt-out via sys.dont_write_bytecode
+sys.dont_write_bytecode = True
+assert b._precompile_cold_pycache(plugin_dir={str(PLUGIN_DIR)!r}) == 0
+sys.dont_write_bytecode = False
+
+# 3. Cold parallel precompile: zero new sys.modules entries!
+before_mods = set(sys.modules)
+n1 = b._precompile_cold_pycache(plugin_dir={str(PLUGIN_DIR)!r})
+after_mods = set(sys.modules)
+assert after_mods == before_mods, f"precompile polluted sys.modules: {{after_mods - before_mods}}"
+assert n1 >= 5, f"expected >= 5 precompiled files, got {{n1}}"
+
+# 4. Warm second call is a fast no-op (returns 0)
+n2 = b._precompile_cold_pycache(plugin_dir={str(PLUGIN_DIR)!r})
+assert n2 == 0, f"expected warm no-op (0), got {{n2}}"
+"""
+    env_sub = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTHONPATH", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE", "VCI_PYTEST_PRECOMPILE")
+    }
+    env_sub["PYTHONPYCACHEPREFIX"] = str(ext_pyc)
+    r = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        env=env_sub,
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr
+
+    # Zero writes inside fake_venv; all .pyc files strictly inside ext_pyc; symlink skipped!
+    assert list(fake_venv.rglob("*.pyc")) == [], "precompiler must never mutate .venv"
+    written_names = {p.name for p in ext_pyc.rglob("*.pyc")}
+    assert any(n.startswith("mod_0.") for n in written_names), written_names
+    assert any(n.startswith("_collector.") for n in written_names), written_names
+    assert not any(n.startswith("sym_mod.") for n in written_names), (
+        f"symlinked .py must be skipped fail-closed: {written_names}"
+    )
+
+
+
