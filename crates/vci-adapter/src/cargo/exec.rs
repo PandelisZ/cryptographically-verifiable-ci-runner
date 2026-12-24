@@ -34,11 +34,14 @@
 //! not either.
 
 use std::ffi::OsString;
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::ChildEnv;
+use crate::pytest::NativeBinaryIdentity;
 use crate::vitest::{apply_env, describe};
 
 /// Env var: how many test executables run at once (default: the number of
@@ -359,6 +362,241 @@ const PROXY_VARS: &[&str] = &[
     "RUST_RECURSION_COUNT",
 ];
 
+/// How rustup selected the active toolchain (mirrors rustup 1.29+'s
+/// `RUSTUP_TOOLCHAIN_SOURCE` values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectToolchainSource {
+    Env,
+    PathOverride,
+    ToolchainFile,
+    Default,
+}
+
+impl DirectToolchainSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::PathOverride => "path-override",
+            Self::ToolchainFile => "toolchain-file",
+            Self::Default => "default",
+        }
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let nlen = needle.len();
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first = needle[0];
+    let last = needle[nlen - 1];
+    let end = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= end {
+        let Some(rel) = haystack[i..=end].iter().position(|&b| b == first) else {
+            return false;
+        };
+        let pos = i + rel;
+        if haystack[pos + nlen - 1] == last && &haystack[pos..pos + nlen] == needle {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+/// Inspect an ELF64 little-endian `rustup` binary's `.rodata` section to
+/// determine whether this rustup build emits `RUSTUP_TOOLCHAIN_SOURCE` with
+/// the known source vocabulary (`path-override`, `toolchain-file`).
+/// Returns `None` (fail closed to [`proxy_env`]) on non-ELF binaries,
+/// unsupported formats, oversized sections, or I/O errors.
+#[cfg(unix)]
+fn probe_elf_rustup_toolchain_source(path: &Path) -> Option<bool> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    const MAX_SHDRS_BYTES: usize = 1024 * 1024;
+    const MAX_SHSTRTAB_BYTES: u64 = 1024 * 1024;
+    const MAX_RODATA_BYTES: u64 = 16 * 1024 * 1024;
+
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut ehdr = [0u8; 64];
+    f.read_exact(&mut ehdr).ok()?;
+    if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+        return None;
+    }
+    let e_shoff = u64::from_le_bytes(ehdr[40..48].try_into().ok()?);
+    let e_shentsize = usize::from(u16::from_le_bytes(ehdr[58..60].try_into().ok()?));
+    let e_shnum = usize::from(u16::from_le_bytes(ehdr[60..62].try_into().ok()?));
+    let e_shstrndx = usize::from(u16::from_le_bytes(ehdr[62..64].try_into().ok()?));
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 || e_shnum > 4096 || e_shstrndx >= e_shnum {
+        return None;
+    }
+    let shdrs_len = e_shentsize.checked_mul(e_shnum)?;
+    if shdrs_len > MAX_SHDRS_BYTES {
+        return None;
+    }
+    f.seek(SeekFrom::Start(e_shoff)).ok()?;
+    let mut shdrs = vec![0u8; shdrs_len];
+    f.read_exact(&mut shdrs).ok()?;
+
+    let str_hdr = &shdrs[e_shstrndx * e_shentsize..];
+    let str_off = u64::from_le_bytes(str_hdr[24..32].try_into().ok()?);
+    let str_size = u64::from_le_bytes(str_hdr[32..40].try_into().ok()?);
+    if str_size == 0 || str_size > MAX_SHSTRTAB_BYTES {
+        return None;
+    }
+    f.seek(SeekFrom::Start(str_off)).ok()?;
+    let mut shstrtab = vec![0u8; str_size as usize];
+    f.read_exact(&mut shstrtab).ok()?;
+
+    for i in 0..e_shnum {
+        let hdr = &shdrs[i * e_shentsize..];
+        let sh_name = u32::from_le_bytes(hdr[0..4].try_into().ok()?) as usize;
+        let tail = shstrtab.get(sh_name..)?;
+        let end = tail.iter().position(|&b| b == 0)?;
+        if &tail[..end] == b".rodata" {
+            let off = u64::from_le_bytes(hdr[24..32].try_into().ok()?);
+            let size = u64::from_le_bytes(hdr[32..40].try_into().ok()?);
+            if size == 0 || size > MAX_RODATA_BYTES {
+                return None;
+            }
+            f.seek(SeekFrom::Start(off)).ok()?;
+            const CHUNK: usize = 64 * 1024;
+            const OVERLAP: usize = 32;
+            let mut buf = vec![0u8; CHUNK + OVERLAP];
+            let mut carry = 0usize;
+            let mut rem = size as usize;
+            let mut has_source = false;
+            let mut has_path_override = false;
+            let mut has_toolchain_file = false;
+            while rem > 0 {
+                let to_read = rem.min(CHUNK);
+                f.read_exact(&mut buf[carry..carry + to_read]).ok()?;
+                let window_len = carry + to_read;
+                let window = &buf[..window_len];
+                if !has_source && contains_bytes(window, b"RUSTUP_TOOLCHAIN_SOURCE") {
+                    has_source = true;
+                }
+                if !has_path_override && contains_bytes(window, b"path-override") {
+                    has_path_override = true;
+                }
+                if !has_toolchain_file && contains_bytes(window, b"toolchain-file") {
+                    has_toolchain_file = true;
+                }
+                if has_source && has_path_override && has_toolchain_file {
+                    return Some(true);
+                }
+                rem -= to_read;
+                if rem > 0 {
+                    let keep = window_len.min(OVERLAP);
+                    buf.copy_within(window_len - keep..window_len, 0);
+                    carry = keep;
+                }
+            }
+            if !has_source {
+                return Some(false);
+            }
+            return (has_path_override && has_toolchain_file).then_some(true);
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn probe_elf_rustup_toolchain_source(_path: &Path) -> Option<bool> {
+    None
+}
+
+fn rustup_supports_toolchain_source(rustup_id: &NativeBinaryIdentity) -> Option<bool> {
+    type ProbeEntry = (NativeBinaryIdentity, Option<bool>);
+    static CACHE: OnceLock<Mutex<Vec<ProbeEntry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((_, cached)) = guard.iter().find(|(id, _)| id == rustup_id)
+    {
+        return *cached;
+    }
+    let probed = probe_elf_rustup_toolchain_source(Path::new(&rustup_id.canonical_path));
+    if let Ok(mut guard) = cache.lock()
+        && !guard.iter().any(|(id, _)| id == rustup_id)
+    {
+        if guard.len() >= 16 {
+            guard.remove(0);
+        }
+        guard.push((rustup_id.clone(), probed));
+    }
+    probed
+}
+
+/// Derive rustup's [`PROXY_VARS`] directly without spawning `cargo
+/// vci-proxy-env` when `rustup_id` is a verified native rustup binary,
+/// `toolchain_name` / `source` were unambiguously resolved by
+/// `resolve_direct_toolchain`, and all home paths / recursion counts are
+/// unambiguous. Returns `None` (fail closed to [`proxy_env`]) on any edge case.
+pub(crate) fn direct_proxy_env(
+    rustup_id: &NativeBinaryIdentity,
+    toolchain_name: &str,
+    source: DirectToolchainSource,
+    var: &dyn Fn(&str) -> Option<String>,
+    var_raw: &dyn Fn(&str) -> Option<String>,
+) -> Option<Vec<(String, String)>> {
+    #[cfg(not(unix))]
+    {
+        let _ = (rustup_id, toolchain_name, source, var, var_raw);
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        if toolchain_name.is_empty() {
+            return None;
+        }
+        let resolve_home = |env_name: &str, dot_dir: &str| -> Option<String> {
+            if let Some(v) = var(env_name) {
+                return Path::new(&v).is_absolute().then_some(v);
+            }
+            let home = var("HOME")?;
+            let home_p = Path::new(&home);
+            if !home_p.is_absolute() {
+                return None;
+            }
+            home_p.join(dot_dir).to_str().map(str::to_owned)
+        };
+        let cargo_home = resolve_home("CARGO_HOME", ".cargo")?;
+        let rustup_home = resolve_home("RUSTUP_HOME", ".rustup")?;
+        let recursion_count = match var_raw("RUST_RECURSION_COUNT") {
+            None => 1u32,
+            Some(s) if s.is_empty() => 1u32,
+            Some(s) => match s.parse::<u32>() {
+                Ok(n) if n < 19 => n + 1,
+                Ok(_) => return None,
+                Err(_) => 1u32,
+            },
+        };
+        let supports_source = rustup_supports_toolchain_source(rustup_id)?;
+        if !supports_source && var_raw("RUSTUP_TOOLCHAIN_SOURCE").is_some() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(PROXY_VARS.len());
+        out.push(("CARGO_HOME".to_owned(), cargo_home));
+        out.push(("RUSTUP_HOME".to_owned(), rustup_home));
+        out.push(("RUSTUP_TOOLCHAIN".to_owned(), toolchain_name.to_owned()));
+        if supports_source {
+            out.push((
+                "RUSTUP_TOOLCHAIN_SOURCE".to_owned(),
+                source.as_str().to_owned(),
+            ));
+        }
+        out.push((
+            "RUST_RECURSION_COUNT".to_owned(),
+            recursion_count.to_string(),
+        ));
+        Some(out)
+    }
+}
+
 /// The external cargo subcommand [`proxy_env`] runs.
 const ENV_SUBCOMMAND: &str = "vci-proxy-env";
 
@@ -413,6 +651,37 @@ fn parse_proxy_env(text: &str) -> Vec<(String, String)> {
             Some(((*k).to_owned(), v.to_owned()))
         })
         .collect()
+}
+
+/// Fast path for [`cargo_exe`] when `SharedEnvCtx` already resolved and
+/// canonicalized the native `cargo` executable (`cargo_id`).
+pub(crate) fn cargo_exe_with_id(
+    program: &OsString,
+    sysroot: &Utf8Path,
+    cargo_id: Option<&NativeBinaryIdentity>,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> (String, bool) {
+    if let Some(id) = cargo_id {
+        let real = Utf8Path::new(&id.canonical_path);
+        let rustup = real
+            .file_stem()
+            .is_some_and(|s| s == "rustup" || s == "rustup-init");
+        if let Some(c) = var("CARGO") {
+            return (c, rustup);
+        }
+        let in_sysroot = sysroot.join(if cfg!(windows) {
+            "bin/cargo.exe"
+        } else {
+            "bin/cargo"
+        });
+        if rustup && in_sysroot.is_file() {
+            return (in_sysroot.into_string(), true);
+        }
+        if cfg!(target_os = "linux") {
+            return (id.canonical_path.clone(), rustup);
+        }
+    }
+    cargo_exe(program, sysroot, var)
 }
 
 /// The `CARGO` value cargo gives its children: `$CARGO` when set, else the
@@ -705,5 +974,147 @@ mod tests {
             ("0".into(), "10".into(), "2".into(), String::new())
         );
         assert_eq!(version_parts("1.0.0-rc.1+b5").3, "rc.1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_proxy_env_fail_closed_edge_cases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let non_elf = tmp.path().join("not-elf");
+        std::fs::write(&non_elf, b"#!/bin/sh\necho hi\n").unwrap();
+        assert_eq!(probe_elf_rustup_toolchain_source(&non_elf), None);
+
+        // Relative CARGO_HOME, high recursion count, and empty toolchain name fail closed.
+        let fake_id = NativeBinaryIdentity {
+            canonical_path: non_elf.to_string_lossy().into_owned(),
+            stat: crate::pytest::stat_fingerprint(&non_elf).unwrap(),
+            edge_sha256: "00".repeat(32),
+        };
+        let rel_var = |k: &str| match k {
+            "CARGO_HOME" => Some("rel/cargo".to_owned()),
+            "HOME" => Some("/home/u".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            direct_proxy_env(
+                &fake_id,
+                "stable-x86_64-unknown-linux-gnu",
+                DirectToolchainSource::Default,
+                &rel_var,
+                &rel_var
+            ),
+            None
+        );
+        let high_rec = |k: &str| match k {
+            "HOME" => Some("/home/u".to_owned()),
+            "RUST_RECURSION_COUNT" => Some("19".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            direct_proxy_env(
+                &fake_id,
+                "stable-x86_64-unknown-linux-gnu",
+                DirectToolchainSource::Default,
+                &high_rec,
+                &high_rec
+            ),
+            None
+        );
+        assert_eq!(
+            direct_proxy_env(
+                &fake_id,
+                "",
+                DirectToolchainSource::Default,
+                &|k| (k == "HOME").then(|| "/home/u".to_owned()),
+                &|k| (k == "HOME").then(|| "/home/u".to_owned()),
+            ),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_proxy_env_matches_real_rustup_when_present() {
+        let Some(cargo_id) =
+            crate::pytest::resolve_native_executable(std::ffi::OsStr::new("cargo"), &None)
+        else {
+            return;
+        };
+        let stem = Path::new(&cargo_id.canonical_path)
+            .file_stem()
+            .and_then(std::ffi::OsStr::to_str);
+        if stem != Some("rustup") {
+            return;
+        }
+        let path_env = std::env::var("PATH").ok();
+        let probe_real = |cwd: &Path, extra: &[(&str, Option<&str>)]| {
+            let mut cmd = Command::new("cargo");
+            cmd.current_dir(cwd);
+            for (k, v) in extra {
+                match v {
+                    Some(val) => {
+                        cmd.env(k, val);
+                    }
+                    None => {
+                        cmd.env_remove(k);
+                    }
+                }
+            }
+            proxy_env(cmd, path_env.clone())
+        };
+        let base_real = probe_real(Path::new("/tmp"), &[]);
+        let Some((_, tc_name)) = base_real.iter().find(|(k, _)| k == "RUSTUP_TOOLCHAIN") else {
+            return;
+        };
+        let Some((_, src_name)) = base_real
+            .iter()
+            .find(|(k, _)| k == "RUSTUP_TOOLCHAIN_SOURCE")
+        else {
+            return;
+        };
+        let source = match src_name.as_str() {
+            "env" => DirectToolchainSource::Env,
+            "path-override" => DirectToolchainSource::PathOverride,
+            "toolchain-file" => DirectToolchainSource::ToolchainFile,
+            "default" => DirectToolchainSource::Default,
+            _ => return,
+        };
+        let env_var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let env_raw = |k: &str| std::env::var(k).ok();
+        let direct = direct_proxy_env(&cargo_id, tc_name, source, &env_var, &env_raw)
+            .expect("ELF rustup proxy should derive directly on Linux");
+        assert_eq!(direct, base_real, "default env parity");
+
+        // Verify RUST_RECURSION_COUNT increment + custom CARGO_HOME + RUSTUP_TOOLCHAIN env source.
+        let custom_ch = "/tmp/vci-test-custom-cargo-home/";
+        let real_env_case = probe_real(
+            Path::new("/tmp"),
+            &[
+                ("RUSTUP_TOOLCHAIN", Some(tc_name.as_str())),
+                ("CARGO_HOME", Some(custom_ch)),
+                ("RUST_RECURSION_COUNT", Some("2")),
+            ],
+        );
+        let var_case = |k: &str| match k {
+            "RUSTUP_TOOLCHAIN" => Some(tc_name.clone()),
+            "CARGO_HOME" => Some(custom_ch.to_owned()),
+            "RUST_RECURSION_COUNT" => Some("2".to_owned()),
+            other => std::env::var(other).ok().filter(|v| !v.is_empty()),
+        };
+        let raw_case = |k: &str| match k {
+            "RUSTUP_TOOLCHAIN" => Some(tc_name.clone()),
+            "CARGO_HOME" => Some(custom_ch.to_owned()),
+            "RUST_RECURSION_COUNT" => Some("2".to_owned()),
+            other => std::env::var(other).ok(),
+        };
+        let direct_case = direct_proxy_env(
+            &cargo_id,
+            tc_name,
+            DirectToolchainSource::Env,
+            &var_case,
+            &raw_case,
+        )
+        .unwrap();
+        assert_eq!(direct_case, real_env_case, "env + recursion count parity");
     }
 }
