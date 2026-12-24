@@ -25,8 +25,9 @@
       <li><strong>6</strong><span>test runners: Vitest, pytest, Go, Cargo, Rails, RSpec</span></li>
     </ul>
     <div class="cta">
-      <a class="btn primary" href="get-started.html">Get started</a>
-      <a class="btn" href="github-actions.html">Add to GitHub Actions</a>
+      <a class="btn primary" href="#install-and-configure">Install &amp; configure</a>
+      <a class="btn" href="get-started.html">Full guide</a>
+      <a class="btn" href="github-actions.html">GitHub Actions</a>
     </div>
   </div>
   <img src="assets/img/hero.webp" alt="A laptop and an agent in a sandbox send a signed test result through git to a CI server, which checks it and accepts it" width="1200" height="800" style="width:100%;height:auto;border-radius:12px">
@@ -111,22 +112,160 @@
   </div>
 </section>
 
-<section>
-  <h2 id="try-it-in-five-minutes">Try it in five minutes</h2>
-  <pre><code><span class="c"># install (or, without Homebrew: see Get started)</span>
+<section id="setup">
+  <div class="setup-header">
+    <div class="setup-header-text">
+      <h2 id="install-and-configure">Install and configure vci</h2>
+      <p class="sub">Install the CLI, initialize your repository, trust signers, wire GitHub Actions, and start skipping tests in CI.</p>
+    </div>
+    <div class="setup-actions">
+      <button type="button" class="btn primary agent-copy-btn" data-copy-agent-setup data-default-label="Copy setup for agents">Copy setup for agents</button>
+      <span class="sr-only" role="status" aria-live="polite" data-copy-status></span>
+    </div>
+  </div>
+
+  <details class="agent-prompt-details">
+    <summary>Preview the setup instructions copied for coding agents (Cursor, Claude Code, Codex)</summary>
+    <p class="agent-prompt-note">Paste directly into a coding agent to install <code>vci</code>, inspect your repository, configure <code>vci.toml</code>, <code>.vci/allowed_signers</code>, and GitHub Actions, and verify with <code>vci plan</code>. To install the reusable agent skills globally, run <code>npx skills add PandelisZ/cryptographically-verifiable-ci-runner</code>.</p>
+    <pre data-nocopy><code data-agent-setup-preview></code></pre>
+  </details>
+
+  <ol class="steps setup-steps">
+    <li>
+      <h3>Install the <code>vci</code> CLI</h3>
+      <p>Runs on macOS and Linux with <code>git</code> and <code>ssh-keygen</code> (OpenSSH 8.1+).</p>
+      <div class="tabs" data-sync="install">
+        <div class="tab-panel" data-tab="Homebrew">
+          <pre><code><span class="c"># macOS and Linux: prebuilt binary with all collectors included</span>
 brew install pandelisz/tap/vci
+vci --version</code></pre>
+        </div>
+        <div class="tab-panel" data-tab="Install script (Cargo)">
+          <pre><code><span class="c"># Builds from source with Cargo (Rust 1.85+) into ~/.cargo/bin</span>
+curl -fsSL https://raw.githubusercontent.com/PandelisZ/cryptographically-verifiable-ci-runner/main/scripts/install.sh | sh
 
-<span class="c"># in your repository</span>
-vci init --adapter pytest --key ~/.ssh/id_ed25519.pub
-git add vci.toml .vci/allowed_signers .git-meta
+<span class="c"># Add collector paths to your shell profile</span>
+export VCI_PY_PLUGIN="$HOME/.local/share/vci/py/pytest-plugin"
+export VCI_JS_PLUGIN="$HOME/.local/share/vci/js/vitest-plugin"
+export VCI_RUBY_COLLECTOR="$HOME/.local/share/vci/ruby/vci-collector"</code></pre>
+          <p class="sub" style="font-size:14px;margin:6px 0 0">Or install from a local checkout with <code>cargo install --locked --path crates/vci-cli</code>.</p>
+        </div>
+        <div class="tab-panel" data-tab="Release binary">
+          <p>Download a prebuilt archive for Linux or macOS (<code>x86_64</code> / <code>arm64</code>) from the <a href="https://github.com/PandelisZ/cryptographically-verifiable-ci-runner/releases">GitHub Releases page</a>. Upgrade any install later with <code>vci update</code>.</p>
+        </div>
+      </div>
+    </li>
+
+    <li>
+      <h3>Initialize your repository (<code>vci.toml</code>)</h3>
+      <p>Pick your test runner to generate <code>vci.toml</code>, <code>.vci/allowed_signers</code>, and <code>.git-meta</code>. Use <code>--project DIR</code> if tests live in a subdirectory, or combine runners with <code>[[projects]]</code> (<a href="configuration.html">configuration</a>). <code>node-test</code> is also supported for <code>node --test</code> suites.</p>
+      <div class="tabs" data-sync="adapter">
+        <div class="tab-panel" data-tab="Vitest">
+          <pre><code>vci init --adapter vitest --key ~/.ssh/id_ed25519.pub --no-install</code></pre>
+        </div>
+        <div class="tab-panel" data-tab="pytest">
+          <pre><code><span class="c"># uv project with pinned .python-version, uv.lock, and UV_PYTHON_PREFERENCE=only-managed</span>
+vci init --adapter pytest --key ~/.ssh/id_ed25519.pub</code></pre>
+        </div>
+        <div class="tab-panel" data-tab="Go">
+          <pre><code>vci init --adapter go --key ~/.ssh/id_ed25519.pub</code></pre>
+        </div>
+        <div class="tab-panel" data-tab="Rust">
+          <pre><code><span class="c"># Cargo test targets; pin rustc/cargo in rust-toolchain.toml via rustup</span>
+vci init --adapter cargo --key ~/.ssh/id_ed25519.pub</code></pre>
+        </div>
+        <div class="tab-panel" data-tab="Rails">
+          <pre><code>vci init --adapter rails --key ~/.ssh/id_ed25519.pub</code></pre>
+        </div>
+        <div class="tab-panel" data-tab="RSpec">
+          <pre><code><span class="c"># RSpec uses the rails adapter (runner auto-detected; options in .rspec)</span>
+vci init --adapter rails --key ~/.ssh/id_ed25519.pub</code></pre>
+        </div>
+      </div>
+    </li>
+
+    <li>
+      <h3>Trust signers and merge to <code>main</code></h3>
+      <p>CI reads trust and policy only from the <strong>base branch</strong>, so commit and merge your trust files to <code>main</code> before opening pull requests.</p>
+      <div class="tabs" data-sync="trust">
+        <div class="tab-panel" data-tab="SSH keys (.vci/allowed_signers)">
+          <pre><code><span class="c"># .vci/allowed_signers — give agents their own key with an expiry</span>
+alice@example.com namespaces="vci-attest" ssh-ed25519 AAAAC3Nza...
+build-agent namespaces="vci-attest",valid-before="20270101" ssh-ed25519 AAAAC3Nza...</code></pre>
+          <pre><code>git add vci.toml .vci/allowed_signers .git-meta
 git commit -m "Enable vci"
-<span class="c"># merge this commit to main: CI trusts only the base branch</span>
+<span class="c"># Merge to main so CI trusts these signers and policy</span></code></pre>
+        </div>
+        <div class="tab-panel" data-tab="Keyless CI (OIDC)">
+          <pre><code><span class="c"># Writes .vci/identities.toml and .vci/sigstore-trusted-root.json (no secret key)</span>
+vci init --oidc</code></pre>
+          <pre><code><span class="c"># .vci/identities.toml — trust pushes from your main workflow via Sigstore</span>
+[[identity]]
+principal = "github-actions"
+issuer = "https://token.actions.githubusercontent.com"
+repository = "owner/repo"
+workflow = ".github/workflows/test.yml"
+ref = "refs/heads/main"
+event = "push"</code></pre>
+          <p class="sub" style="font-size:14px;margin:6px 0 0">Add <code>no_skip_refs_except = ["github-actions"]</code> in <code>vci.toml</code> so <code>main</code> can skip what CI itself attested (<a href="github-actions.html#keyless-attestation-oidc">keyless OIDC setup</a>).</p>
+        </div>
+      </div>
+    </li>
 
-vci run tests/test_b.py --key ~/.ssh/id_ed25519
+    <li>
+      <h3>Wire GitHub Actions and choose an attestation store</h3>
+      <p>Add one step after <code>actions/checkout@v4</code> (<code>fetch-depth: 0</code>) and your pinned toolchain setup. Run directly on the hosted runner, not inside a <code>container:</code> job.</p>
+      <pre><code>      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0      <span class="c"># base commit must be available</span>
+
+      <span class="c"># ...set up your toolchain at the same version as locally...</span>
+
+      - uses: PandelisZ/cryptographically-verifiable-ci-runner@v2
+        <span class="c"># Optional on main-branch pushes to attest CI's own runs:</span>
+        <span class="c"># with:</span>
+        <span class="c">#   oidc: true        # keyless (needs permissions: id-token: write &amp; contents: write)</span></code></pre>
+      <div class="store-grid">
+        <div class="store-pill">
+          <strong>git-meta (default)</strong>
+          <span>Travels on <code>refs/meta/main</code> over git. Zero servers or secrets to run.</span>
+        </div>
+        <div class="store-pill">
+          <strong>SQLite</strong>
+          <span>Single file (<code>.git/vci-store.sqlite</code>) for one machine or cached runner.</span>
+        </div>
+        <div class="store-pill">
+          <strong>PostgreSQL</strong>
+          <span>Shared <code>vci</code> schema if you already run Postgres.</span>
+        </div>
+        <div class="store-pill">
+          <strong>Turso (libSQL)</strong>
+          <span>Hosted shared store via <code>VCI_STORE_URL</code> &amp; <code>VCI_STORE_TOKEN</code> (<a href="stores.html">stores guide</a>).</span>
+        </div>
+      </div>
+    </li>
+
+    <li>
+      <h3>Run the everyday local loop</h3>
+      <p>Run the tests covering your change, check what CI will skip, and push both the attestations and your branch.</p>
+      <pre><code><span class="c"># 1. Run tests, collect observed inputs, sign and store attestations</span>
+vci run tests/test_b.py --key ~/.ssh/id_ed25519   <span class="c"># or set VCI_SIGNING_KEY</span>
+
+<span class="c"># 2. Preview what CI will SKIP vs. RUN against the base branch</span>
 vci plan --base-ref origin/main
-vci push</code></pre>
+
+<span class="c"># 3. Publish attestations (refs/meta/main on git-meta; no-op on shared stores) and push</span>
+vci push &amp;&amp; git push
+
+<span class="c"># Diagnose why any unit was not skipped</span>
+vci explain tests/test_b.py --base-ref origin/main</code></pre>
+    </li>
+  </ol>
+
   <div class="cta">
     <a class="btn primary" href="get-started.html">Read the full setup guide</a>
+    <a class="btn" href="github-actions.html">GitHub Actions guide</a>
+    <a class="btn" href="stores.html">Choose a store</a>
     <a class="btn" href="examples.html">See worked examples</a>
     <a class="btn" href="security.html">How verification works</a>
   </div>
