@@ -1822,12 +1822,11 @@ jobs:
   # The command line on each store, end to end (crates/vci-cli/tests/
   # store_select.rs, store_backends.rs and store_credential.rs): selection,
   # secrets kept out of every test's environment, fail open, run, plan,
-  # explain, prune, fetch, push and ci on SQLite, PostgreSQL and libSQL
-  # (local, remote and replica), and [store] token_command, against a copy of
-  # fixtures/go-abcd. PostgreSQL is reached on localhost (started beside the
-  # compile so the Docker pull stays off the critical path), and native sqld
-  # 0.24.32 is installed in ~1 s so each libSQL test thread starts its own
-  # server without sharing a write lock.
+  # explain, prune, fetch, push and ci on SQLite, PostgreSQL and git-meta,
+  # against a copy of fixtures/go-abcd. PostgreSQL is reached on localhost
+  # (started beside the compile so the Docker pull stays off the critical
+  # path); all libSQL tests run in the sibling store-cli-libsql job, so this
+  # job does not install sqld.
   # Without go the tests would skip, so setup-go selects the runner image's
   # preinstalled Go (>=1.25.0) and restores GOMODCACHE/GOCACHE beside the
   # compile.
@@ -1837,19 +1836,17 @@ jobs:
     env:
       VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres
       VCI_TEST_POSTGRES: require
-      VCI_TEST_LIBSQL: require
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
-      - name: Start PostgreSQL and install sqld 0.24.32
-        run: |
-          scripts/ci-bg.sh start store-cli-sqld -- scripts/ci-install-sqld.sh
-          scripts/ci-bg.sh start store-cli-services -- scripts/ci-store-cli-services.sh --postgres-only
+      - name: Start PostgreSQL
+        run: scripts/ci-bg.sh start store-cli-services -- scripts/ci-store-cli-services.sh --postgres-only
       - uses: dtolnay/rust-toolchain@stable
       # Keep third-party debug dependencies in Swatinem/rust-cache (immutable
-      # per Cargo.lock) and cache the 10 workspace crates in a separate lean
-      # source-keyed overlay below with content-hashed mtime restoration so
-      # unchanged crates stay Fresh across commits and actions/checkout.
+      # per Cargo.lock) and cache the workspace crates plus the crypto crates
+      # not kept in rust-cache in a lean source-keyed overlay below with
+      # content-hashed mtime restoration so unchanged crates stay Fresh across
+      # commits and actions/checkout.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
         with:
@@ -1857,7 +1854,7 @@ jobs:
           cache-on-failure: true
       - name: Prepare store-cli workspace cache key
         id: ws-key
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v3 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v4 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -1865,16 +1862,27 @@ jobs:
             target/debug/vci
             target/debug/vci.d
             target/debug/build/vci-*
+            target/debug/build/curve25519-dalek
+            target/debug/build/ed25519
+            target/debug/build/ed25519-dalek
+            target/debug/build/ssh-key
             target/debug/deps/vci-*
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
             target/debug/deps/store_backends-*
+            target/debug/deps/libcurve25519_dalek*
+            target/debug/deps/libed25519*
+            target/debug/deps/libssh_key*
             target/debug/.fingerprint/vci-*
+            target/debug/.fingerprint/curve25519-dalek-*
+            target/debug/.fingerprint/ed25519-*
+            target/debug/.fingerprint/ssh-key-*
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
+            store-cli-ws-v3-
       - name: Start compiling the store CLI tests
         env:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
@@ -1929,37 +1937,42 @@ jobs:
             ${{ steps.go-overlay-key.outputs.gomodcache }}
           key: ${{ steps.go-overlay-key.outputs.key }}
       - name: The fixture's Go modules
+        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the store CLI test compile
         run: |
           scripts/ci-bg.sh wait store-cli-compile
-          scripts/ci-ws-cache.sh save-manifest
+          scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
       - name: Warm the Go build cache
+        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: scripts/ci-warm-gocache.sh
-      - name: Wait for sqld 0.24.32
-        run: scripts/ci-bg.sh wait store-cli-sqld
       - name: Stores end to end (SQLite, PostgreSQL, git-meta)
-        # Run the non-libsql half of store_backends; store-cli-libsql runs
-        # the complementary libsql filter and store-cli-credential runs
-        # store_select in parallel so every test lands in exactly one job.
-        # Launch the timer-bound silent-port timeout test in the background
-        # alongside a 4-worker LPT queue over the remaining 22 tests, starting
-        # non-Postgres tests immediately and streaming Postgres tests into the
-        # same worker pool as soon as postgres:16 accepts connections.
+        # Run the 22 non-libsql tests of store_backends; store-cli-libsql runs
+        # the complementary 20 libsql tests (including
+        # a_shared_input_manifest_the_store_refuses_is_not_relied_on) and
+        # store-cli-credential runs store_select in parallel so every test lands
+        # in exactly one job.
+        # Run multi-threaded process groups instead of one process per test so
+        # World::new's OnceLock fixture template, SSH keypair, and Go module
+        # check are shared across tests while launching the slowest tests at
+        # t=0 (and starting non-Postgres groups before postgres:16 is ready).
         env:
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           json=$(mktemp)
-          pg_rc_file=$(mktemp)
-          trap 'rm -f "$json" "$pg_rc_file"' EXIT
+          out_timeout=$(mktemp)
+          out_non_pg_heavy=$(mktemp)
+          out_non_pg_rest=$(mktemp)
+          out_pg_slow=$(mktemp)
+          out_pg_rest=$(mktemp)
+          trap 'rm -f "$json" "$out_timeout" "$out_non_pg_heavy" "$out_non_pg_rest" "$out_pg_slow" "$out_pg_rest"' EXIT
           cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
           bin=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
-          export VCI_STORE_BACKENDS_BIN="$bin"
           fail=0
           timeout_test="a_postgres_server_that_never_answers_fails_open_in_time"
           warm_skip=""
@@ -1970,89 +1983,93 @@ jobs:
             warm_skip="nothing_configured_is_git_meta_and_pushes"
             "$bin" --exact "$warm_skip" || fail=1
           fi
-          "$bin" --exact "$timeout_test" --test-threads=1 &
-          p_timeout=$!
 
-          jobs=$(nproc 2>/dev/null || echo 4)
-          run_one() {
-            local out rc
-            out=$(mktemp)
-            rc=0
-            "$VCI_STORE_BACKENDS_BIN" --exact "$1" --test-threads=1 >"$out" 2>&1 || rc=$?
-            cat "$out"
-            rm -f "$out"
-            return "$rc"
-          }
-          export -f run_one
-
-          emit_tests() {
+          list_bucket() {
             python3 - "$bin" "$1" "$timeout_test" "$warm_skip" <<'PY'
           import subprocess, sys
 
-          exe, mode, timeout_test, warm_skip = sys.argv[1:5]
+          exe, bucket, timeout_test, warm_skip = sys.argv[1:5]
           out = subprocess.check_output([exe, "--list"], text=True)
-          priority = {
-              "postgres_supersedes_and_prunes": 0,
-              "a_connection_string_in_vci_store_reaches_no_test_and_no_output": 1,
-              "a_password_git_meta_ignores_is_never_printed": 2,
-              "sqlite_reads_the_candidates_it_set_aside": 3,
-              "postgres_ci_stores_only_with_push": 4,
-              "postgres_runs_plans_and_explains": 5,
-              "sqlite_prunes_format_3_records_by_columns_confirmed_by_the_statement": 6,
-              "sqlite_supersedes_and_prunes": 7,
-              "unreachable_postgres_fails_open_and_keeps_its_secret": 8,
-              "postgres_has_nothing_to_fetch_or_push": 9,
-              "postgres_store_upgrade_begins_and_finishes": 10,
-              "sqlite_prune_reads_a_format_1_value_under_a_frames_columns_before_counting_manifests": 11,
-              "sqlite_runs_plans_and_explains": 12,
-              "nothing_configured_is_git_meta_and_pushes": 13,
-              "a_shared_input_manifest_the_store_refuses_is_not_relied_on": 14,
-              "sqlite_store_upgrade_begins_and_finishes": 15,
-              "sqlite_has_nothing_to_fetch_or_push": 16,
-              "sqlite_prune_keep_orders_a_unit_by_the_signed_issue_time_not_by_the_key_hint": 17,
-              "a_2_8_binary_fails_open_on_a_format_3_git_meta_store": 98,
-              "a_2_8_binary_fails_open_on_a_format_3_sqlite_file": 99,
+          libsql_extra = {"a_shared_input_manifest_the_store_refuses_is_not_relied_on"}
+          non_pg_heavy = {
+              "a_connection_string_in_vci_store_reaches_no_test_and_no_output",
+              "a_password_git_meta_ignores_is_never_printed",
+              "sqlite_reads_the_candidates_it_set_aside",
+              "sqlite_supersedes_and_prunes",
+              "unreachable_postgres_fails_open_and_keeps_its_secret",
           }
-          items = []
+          pg_slow = {"postgres_supersedes_and_prunes"}
           for line in out.splitlines():
               if not line.endswith(": test"):
                   continue
               name = line[:-6]
-              if "libsql" in name or name == timeout_test or (warm_skip and name == warm_skip):
+              if "libsql" in name or name in libsql_extra:
                   continue
-              is_pg = "postgres" in name
-              if mode == "non_pg" and is_pg:
+              if name == timeout_test or (warm_skip and name == warm_skip):
                   continue
-              if mode == "pg" and not is_pg:
-                  continue
-              items.append((priority.get(name, 20), name))
-          items.sort()
-          for _, name in items:
-              sys.stdout.write(name + "\0")
+              is_live_pg = name.startswith("postgres_")
+              if bucket == "pg_slow" and name in pg_slow:
+                  print(name)
+              elif bucket == "pg_rest" and is_live_pg and name not in pg_slow:
+                  print(name)
+              elif bucket == "non_pg_heavy" and not is_live_pg and name in non_pg_heavy:
+                  print(name)
+              elif bucket == "non_pg_rest" and not is_live_pg and name not in non_pg_heavy:
+                  print(name)
           PY
           }
 
-          if [ -f "${RUNNER_TEMP:-/tmp}/ci-bg/store-cli-services.status" ]; then
-            if scripts/ci-bg.sh wait store-cli-services; then
-              emit_tests all | xargs -0 -n1 -P "$jobs" bash -c 'run_one "$1"' _ || fail=1
-            else
-              fail=1
+          mapfile -t non_pg_heavy < <(list_bucket non_pg_heavy)
+          mapfile -t non_pg_rest < <(list_bucket non_pg_rest)
+          mapfile -t pg_slow < <(list_bucket pg_slow)
+          mapfile -t pg_rest < <(list_bucket pg_rest)
+
+          "$bin" --exact "$timeout_test" --test-threads=1 >"$out_timeout" 2>&1 &
+          p_timeout=$!
+          p_non_pg_heavy=""
+          if [ "${#non_pg_heavy[@]}" -gt 0 ]; then
+            "$bin" --exact "${non_pg_heavy[@]}" --test-threads=2 >"$out_non_pg_heavy" 2>&1 &
+            p_non_pg_heavy=$!
+          fi
+          p_non_pg_rest=""
+          if [ "${#non_pg_rest[@]}" -gt 0 ]; then
+            "$bin" --exact "${non_pg_rest[@]}" --test-threads=2 >"$out_non_pg_rest" 2>&1 &
+            p_non_pg_rest=$!
+          fi
+
+          p_pg_slow=""
+          p_pg_rest=""
+          if scripts/ci-bg.sh wait store-cli-services; then
+            if [ "${#pg_slow[@]}" -gt 0 ]; then
+              "$bin" --exact "${pg_slow[@]}" --test-threads=1 >"$out_pg_slow" 2>&1 &
+              p_pg_slow=$!
+            fi
+            if [ "${#pg_rest[@]}" -gt 0 ]; then
+              "$bin" --exact "${pg_rest[@]}" --test-threads=2 >"$out_pg_rest" 2>&1 &
+              p_pg_rest=$!
             fi
           else
-            echo 0 >"$pg_rc_file"
-            {
-              emit_tests non_pg
-              if scripts/ci-bg.sh wait store-cli-services >&2; then
-                emit_tests pg
-              else
-                echo 1 >"$pg_rc_file"
-              fi
-            } | xargs -0 -n1 -P "$jobs" bash -c 'run_one "$1"' _ || fail=1
-            if [ "$(cat "$pg_rc_file")" -ne 0 ]; then
-              fail=1
-            fi
+            fail=1
           fi
+
           wait "$p_timeout" || fail=1
+          cat "$out_timeout"
+          if [ -n "$p_non_pg_heavy" ]; then
+            wait "$p_non_pg_heavy" || fail=1
+            cat "$out_non_pg_heavy"
+          fi
+          if [ -n "$p_non_pg_rest" ]; then
+            wait "$p_non_pg_rest" || fail=1
+            cat "$out_non_pg_rest"
+          fi
+          if [ -n "$p_pg_slow" ]; then
+            wait "$p_pg_slow" || fail=1
+            cat "$out_pg_slow"
+          fi
+          if [ -n "$p_pg_rest" ]; then
+            wait "$p_pg_rest" || fail=1
+            cat "$out_pg_rest"
+          fi
           exit "$fail"
       - uses: actions/cache/save@v4
         if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
@@ -2072,19 +2089,30 @@ jobs:
             target/debug/vci
             target/debug/vci.d
             target/debug/build/vci-*
+            target/debug/build/curve25519-dalek
+            target/debug/build/ed25519
+            target/debug/build/ed25519-dalek
+            target/debug/build/ssh-key
             target/debug/deps/vci-*
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
             target/debug/deps/store_backends-*
+            target/debug/deps/libcurve25519_dalek*
+            target/debug/deps/libed25519*
+            target/debug/deps/libssh_key*
             target/debug/.fingerprint/vci-*
+            target/debug/.fingerprint/curve25519-dalek-*
+            target/debug/.fingerprint/ed25519-*
+            target/debug/.fingerprint/ssh-key-*
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
 
   # The libSQL half of store_backends, on its own job beside store-cli so the
-  # 42 end-to-end store tests split across two runners (23 + 19) using exact
-  # complementary filters (--skip libsql vs libsql). Uses native sqld 0.24.32
-  # (no PostgreSQL or Docker image pulls).
+  # 42 end-to-end store tests split across two runners (22 + 20) using exact
+  # complementary filters. Shares one native sqld 0.24.32 server via
+  # VCI_TEST_LIBSQL_URL (each test isolated in its own namespace; the write-block
+  # test starts its own admin sqld). No PostgreSQL or Docker image pulls.
   store-cli-libsql:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -2097,7 +2125,7 @@ jobs:
         run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
       - uses: dtolnay/rust-toolchain@stable
       # Share store-cli's third-party dependency cache so its dependency
-      # fingerprints match the store-cli-ws-v3 workspace overlay saved by
+      # fingerprints match the store-cli-ws-v4 workspace overlay saved by
       # store-cli (both run the identical store_backends compile).
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
@@ -2106,7 +2134,7 @@ jobs:
           cache-on-failure: true
       - name: Prepare store-cli workspace cache key
         id: ws-key
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v3 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v4 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -2114,16 +2142,27 @@ jobs:
             target/debug/vci
             target/debug/vci.d
             target/debug/build/vci-*
+            target/debug/build/curve25519-dalek
+            target/debug/build/ed25519
+            target/debug/build/ed25519-dalek
+            target/debug/build/ssh-key
             target/debug/deps/vci-*
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
             target/debug/deps/store_backends-*
+            target/debug/deps/libcurve25519_dalek*
+            target/debug/deps/libed25519*
+            target/debug/deps/libssh_key*
             target/debug/.fingerprint/vci-*
+            target/debug/.fingerprint/curve25519-dalek-*
+            target/debug/.fingerprint/ed25519-*
+            target/debug/.fingerprint/ssh-key-*
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
+            store-cli-ws-v3-
       - name: Start compiling the libSQL store CLI tests
         env:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
@@ -2173,10 +2212,12 @@ jobs:
             ${{ steps.go-overlay-key.outputs.gomodcache }}
           key: ${{ steps.go-overlay-key.outputs.key }}
       - name: The fixture's Go modules
+        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the libSQL store CLI test compile
         run: scripts/ci-bg.sh wait store-cli-compile
       - name: Warm the Go build cache
+        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: scripts/ci-warm-gocache.sh
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
@@ -2186,14 +2227,50 @@ jobs:
         run: |
           set -euo pipefail
           json=$(mktemp)
-          trap 'rm -f "$json"' EXIT
+          sqld_dir=$(mktemp -d)
+          out_timeout=$(mktemp)
+          out_heavy=$(mktemp)
+          out_rest=$(mktemp)
+          sqld_pid=""
+          cleanup() {
+            if [ -n "${sqld_pid:-}" ]; then
+              kill -9 "$sqld_pid" 2>/dev/null || true
+            fi
+            rm -rf "$sqld_dir" "$json" "$out_timeout" "$out_heavy" "$out_rest"
+          }
+          trap cleanup EXIT
           cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
           bin=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
-          export VCI_STORE_BACKENDS_BIN="$bin"
+
+          # Start one shared sqld 0.24.32 server for all namespace-isolated
+          # remote/replica tests instead of booting a fresh sqld per test.
+          sqld_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+          sqld --db-path "$sqld_dir/data.sqld" --http-listen-addr "127.0.0.1:${sqld_port}" --no-welcome >"$sqld_dir/sqld.log" 2>&1 &
+          sqld_pid=$!
+          ready=0
+          for _ in $(seq 1 300); do
+            if curl -fsS "http://127.0.0.1:${sqld_port}/health" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$sqld_pid" 2>/dev/null; then
+              echo "store-cli-libsql: shared sqld exited early" >&2
+              cat "$sqld_dir/sqld.log" >&2 || true
+              exit 1
+            fi
+            sleep 0.05
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "store-cli-libsql: shared sqld did not answer /health" >&2
+            cat "$sqld_dir/sqld.log" >&2 || true
+            exit 1
+          fi
+          export VCI_TEST_LIBSQL_URL="http://127.0.0.1:${sqld_port}"
+
           fail=0
           timeout_test="a_libsql_server_that_never_answers_fails_open_in_time"
           warm_skip=""
@@ -2204,58 +2281,63 @@ jobs:
             warm_skip="libsql_has_nothing_to_fetch_or_push"
             "$bin" --exact "$warm_skip" || fail=1
           fi
-          "$bin" --exact "$timeout_test" --test-threads=1 &
-          p_timeout=$!
-          jobs=$(nproc 2>/dev/null || echo 4)
-          run_one() {
-            local out rc
-            out=$(mktemp)
-            rc=0
-            "$VCI_STORE_BACKENDS_BIN" --exact "$1" --test-threads=1 >"$out" 2>&1 || rc=$?
-            cat "$out"
-            rm -f "$out"
-            return "$rc"
-          }
-          export -f run_one
-          python3 - "$bin" "$timeout_test" "$warm_skip" <<'PY' \
-            | xargs -0 -n1 -P "$jobs" bash -c 'run_one "$1"' _ || fail=1
+
+          list_bucket() {
+            python3 - "$bin" "$1" "$timeout_test" "$warm_skip" <<'PY'
           import subprocess, sys
 
-          exe, timeout_test, warm_skip = sys.argv[1:4]
+          exe, bucket, timeout_test, warm_skip = sys.argv[1:5]
           out = subprocess.check_output([exe, "--list"], text=True)
-          priority = {
-              "libsql_remote_supersedes_and_prunes": 0,
-              "libsql_replica_supersedes_and_prunes": 1,
-              "libsql_remote_reads_newer_candidates_after_an_inputs_failure": 2,
-              "libsql_supersedes_and_prunes": 3,
-              "a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code": 4,
-              "unreachable_libsql_fails_open_and_keeps_its_tokens": 5,
-              "libsql_remote_runs_plans_and_explains": 6,
-              "libsql_replica_runs_plans_and_explains": 7,
-              "libsql_replica_ci_stores_only_with_push": 8,
-              "libsql_remote_ci_stores_only_with_push": 9,
-              "libsql_runs_plans_and_explains": 10,
-              "a_libsql_error_page_the_client_cannot_read_fails_open": 11,
-              "a_libsql_token_anywhere_in_the_settings_is_never_printed": 12,
-              "libsql_remote_has_nothing_to_fetch_or_push": 13,
-              "libsql_has_nothing_to_fetch_or_push": 14,
-              "libsql_replica_has_nothing_to_fetch_or_push": 15,
-              "a_2_8_binary_fails_open_on_a_format_3_libsql_namespace": 98,
-              "a_2_8_binary_fails_open_on_a_format_3_libsql_replica": 99,
+          libsql_extra = {"a_shared_input_manifest_the_store_refuses_is_not_relied_on"}
+          heavy = {
+              "libsql_remote_supersedes_and_prunes",
+              "libsql_replica_supersedes_and_prunes",
+              "libsql_remote_reads_newer_candidates_after_an_inputs_failure",
+              "unreachable_libsql_fails_open_and_keeps_its_tokens",
+              "a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code",
+              "libsql_supersedes_and_prunes",
           }
-          items = []
           for line in out.splitlines():
               if not line.endswith(": test"):
                   continue
               name = line[:-6]
-              if "libsql" not in name or name == timeout_test or (warm_skip and name == warm_skip):
+              if "libsql" not in name and name not in libsql_extra:
                   continue
-              items.append((priority.get(name, 20), name))
-          items.sort()
-          for _, name in items:
-              sys.stdout.write(name + "\0")
+              if name == timeout_test or (warm_skip and name == warm_skip):
+                  continue
+              if bucket == "heavy" and name in heavy:
+                  print(name)
+              elif bucket == "rest" and name not in heavy:
+                  print(name)
           PY
+          }
+
+          mapfile -t heavy < <(list_bucket heavy)
+          mapfile -t rest < <(list_bucket rest)
+
+          "$bin" --exact "$timeout_test" --test-threads=1 >"$out_timeout" 2>&1 &
+          p_timeout=$!
+          p_heavy=""
+          if [ "${#heavy[@]}" -gt 0 ]; then
+            "$bin" --exact "${heavy[@]}" --test-threads=3 >"$out_heavy" 2>&1 &
+            p_heavy=$!
+          fi
+          p_rest=""
+          if [ "${#rest[@]}" -gt 0 ]; then
+            "$bin" --exact "${rest[@]}" --test-threads=4 >"$out_rest" 2>&1 &
+            p_rest=$!
+          fi
+
           wait "$p_timeout" || fail=1
+          cat "$out_timeout"
+          if [ -n "$p_heavy" ]; then
+            wait "$p_heavy" || fail=1
+            cat "$out_heavy"
+          fi
+          if [ -n "$p_rest" ]; then
+            wait "$p_rest" || fail=1
+            cat "$out_rest"
+          fi
           exit "$fail"
       - uses: actions/cache/save@v4
         if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'

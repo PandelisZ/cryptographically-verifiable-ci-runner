@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use assert_cmd::cargo::CommandCargoExt;
@@ -43,7 +44,8 @@ fn workspace_root() -> PathBuf {
 }
 
 fn go_available() -> bool {
-    match Command::new("go").arg("version").output() {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| match Command::new("go").arg("version").output() {
         Ok(o) if o.status.success() => true,
         _ => {
             eprintln!(
@@ -51,7 +53,7 @@ fn go_available() -> bool {
             );
             false
         }
-    }
+    })
 }
 
 const VCI_TOML: &str = r#"project = "."
@@ -253,13 +255,45 @@ struct World {
     metrics: PathBuf,
 }
 
+fn keypair() -> &'static (Vec<u8>, Vec<u8>) {
+    static PAIR: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    PAIR.get_or_init(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trusted");
+        let st = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "trusted", "-f"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        (
+            std::fs::read(&path).unwrap(),
+            std::fs::read(path.with_extension("pub")).unwrap(),
+        )
+    })
+}
+
 fn keygen(path: &Path) {
-    let st = Command::new("ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-C", "trusted", "-f"])
-        .arg(path)
-        .status()
-        .unwrap();
-    assert!(st.success());
+    use std::os::unix::fs::PermissionsExt as _;
+    let (priv_bytes, pub_bytes) = keypair();
+    std::fs::write(path, priv_bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(path.with_extension("pub"), pub_bytes).unwrap();
+}
+
+fn go_modules_ready(dir: &Path) -> bool {
+    static READY: OnceLock<bool> = OnceLock::new();
+    *READY.get_or_init(|| {
+        let out = go(dir, &["mod", "download"]);
+        if !out.status.success() {
+            eprintln!(
+                "SKIPPED: `go mod download` failed for the Go fixture (offline without a module cache?): {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return false;
+        }
+        true
+    })
 }
 
 fn pubkey(path: &Path) -> String {
@@ -306,10 +340,11 @@ fn go(dir: &Path, args: &[&str]) -> Output {
 }
 
 /// A Go test that writes `os.Getenv("VCI_STORE_URL")` and its whole
-/// environment to `dump`.
-fn envdump_test(dump: &Path) -> String {
-    format!(
-        r#"package envdump
+/// environment outside the repository to `base/env-dump.txt` (two levels
+/// above `base/work/envdump`). Keeping the source byte-identical across
+/// worlds lets Go's build cache reuse the compiled `envdump` package across
+/// tests.
+const ENVDUMP_TEST: &str = r#"package envdump
 
 import (
 	"os"
@@ -317,16 +352,13 @@ import (
 	"testing"
 )
 
-func TestDumpEnvironment(t *testing.T) {{
+func TestDumpEnvironment(t *testing.T) {
 	text := "getenv:" + os.Getenv("VCI_STORE_URL") + "\n" + strings.Join(os.Environ(), "\n") + "\n"
-	if err := os.WriteFile({dump:?}, []byte(text), 0o644); err != nil {{
+	if err := os.WriteFile("../../env-dump.txt", []byte(text), 0o644); err != nil {
 		t.Fatal(err)
-	}}
-}}
-"#,
-        dump = dump.to_str().unwrap()
-    )
+	}
 }
+"#;
 
 /// What a JSON plan says.
 #[derive(Debug, Default)]
@@ -378,20 +410,117 @@ fn attested_keys(out: &Output, kind: &str) -> BTreeMap<String, String> {
     keys
 }
 
+const GITCONFIG: &str = "[user]\n\tname = Test\n\temail = test@example.com\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n";
+
+struct FixtureTemplate {
+    remote_placeholder: String,
+    dirs: Vec<PathBuf>,
+    files: Vec<(PathBuf, Vec<u8>, u32)>,
+}
+
+fn collect_template(
+    root: &Path,
+    cur: &Path,
+    dirs: &mut Vec<PathBuf>,
+    files: &mut Vec<(PathBuf, Vec<u8>, u32)>,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let rel = cur.strip_prefix(root).unwrap().to_path_buf();
+    if cur.is_dir() {
+        if !rel.as_os_str().is_empty() {
+            dirs.push(rel);
+        }
+        for entry in std::fs::read_dir(cur).unwrap() {
+            collect_template(root, &entry.unwrap().path(), dirs, files);
+        }
+    } else {
+        let mode = std::fs::metadata(cur).unwrap().permissions().mode();
+        let bytes = std::fs::read(cur).unwrap();
+        files.push((rel, bytes, mode));
+    }
+}
+
+fn run_git(dir: &Path, gitconfig: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn fixture_template() -> Option<&'static FixtureTemplate> {
+    static TEMPLATE: OnceLock<Option<FixtureTemplate>> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            if !go_available() {
+                return None;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let gitconfig = base.join("gitconfig");
+            std::fs::write(&gitconfig, GITCONFIG).unwrap();
+            let work = base.join("work");
+            let remote = base.join("remote.git");
+            let key = base.join("trusted");
+            keygen(&key);
+            run_git(&base, &gitconfig, &["init", "-q", "--bare", "remote.git"]);
+            run_git(&base, &gitconfig, &["init", "-q", work.to_str().unwrap()]);
+            let fx = workspace_root().join("fixtures/go-abcd");
+            for name in ["go.mod", "go.sum", "a", "b", "c", "d", "internal"] {
+                copy_tree(&fx.join(name), &work.join(name));
+            }
+            std::fs::write(work.join(".gitignore"), ".vci/out/\n").unwrap();
+            std::fs::write(work.join("vci.toml"), VCI_TOML).unwrap();
+            std::fs::create_dir_all(work.join(".vci")).unwrap();
+            std::fs::write(
+                work.join(".vci/allowed_signers"),
+                format!(
+                    "trusted@example.com namespaces=\"vci-attest\" {}\n",
+                    pubkey(&key)
+                ),
+            )
+            .unwrap();
+            run_git(&work, &gitconfig, &["add", "-A"]);
+            run_git(&work, &gitconfig, &["commit", "-q", "-m", "base commit"]);
+            run_git(
+                &work,
+                &gitconfig,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
+            );
+            run_git(&work, &gitconfig, &["push", "-q", "origin", "main"]);
+            run_git(&work, &gitconfig, &["checkout", "-q", "-b", "feature"]);
+            if !go_modules_ready(&work) {
+                return None;
+            }
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
+            collect_template(&base, &work, &mut dirs, &mut files);
+            collect_template(&base, &remote, &mut dirs, &mut files);
+            Some(FixtureTemplate {
+                remote_placeholder: remote.to_str().unwrap().to_owned(),
+                dirs,
+                files,
+            })
+        })
+        .as_ref()
+}
+
 impl World {
     /// `None` (test skipped) when go is unavailable.
     fn new(backend: Backend) -> Option<Self> {
-        if !go_available() {
-            return None;
-        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmpl = fixture_template()?;
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
         let gitconfig = base.join("gitconfig");
-        std::fs::write(
-            &gitconfig,
-            "[user]\n\tname = Test\n\temail = test@example.com\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n",
-        )
-        .unwrap();
+        std::fs::write(&gitconfig, GITCONFIG).unwrap();
         let w = World {
             work: base.join("work"),
             remote: base.join("remote.git"),
@@ -403,36 +532,34 @@ impl World {
             _tmp: tmp,
         };
         keygen(&w.key);
-        w.git(&w.base, &["init", "-q", "--bare", "remote.git"]);
-        w.git(&w.base, &["init", "-q", w.work.to_str().unwrap()]);
-        let fx = workspace_root().join("fixtures/go-abcd");
-        for name in ["go.mod", "go.sum", "a", "b", "c", "d", "internal"] {
-            copy_tree(&fx.join(name), &w.work.join(name));
+        for rel in &tmpl.dirs {
+            std::fs::create_dir_all(w.base.join(rel)).unwrap();
         }
-        w.put(".gitignore", ".vci/out/\n");
-        w.put("vci.toml", &format!("{VCI_TOML}{}", w.backend.toml));
-        w.put(
-            ".vci/allowed_signers",
-            &format!(
-                "trusted@example.com namespaces=\"vci-attest\" {}\n",
-                pubkey(&w.key)
-            ),
-        );
-        w.git(&w.work, &["add", "-A"]);
-        w.git(&w.work, &["commit", "-q", "-m", "base commit"]);
-        w.git(
-            &w.work,
-            &["remote", "add", "origin", w.remote.to_str().unwrap()],
-        );
-        w.git(&w.work, &["push", "-q", "origin", "main"]);
-        w.git(&w.work, &["checkout", "-q", "-b", "feature"]);
-        let out = go(&w.work, &["mod", "download"]);
-        if !out.status.success() {
-            eprintln!(
-                "SKIPPED: `go mod download` failed for the Go fixture (offline without a module cache?): {}",
-                String::from_utf8_lossy(&out.stderr)
+        let remote_str = w.remote.to_str().unwrap();
+        let git_config_rel = Path::new("work/.git/config");
+        for (rel, bytes, mode) in &tmpl.files {
+            let dst = w.base.join(rel);
+            if rel == git_config_rel {
+                let text = std::str::from_utf8(bytes)
+                    .unwrap()
+                    .replace(&tmpl.remote_placeholder, remote_str);
+                std::fs::write(&dst, text).unwrap();
+            } else {
+                std::fs::write(&dst, bytes).unwrap();
+            }
+            if mode & 0o111 != 0 {
+                std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(*mode)).unwrap();
+            }
+        }
+        if !w.backend.toml.is_empty() {
+            w.put("vci.toml", &format!("{VCI_TOML}{}", w.backend.toml));
+            w.git(&w.work, &["checkout", "-q", "main"]);
+            w.git(
+                &w.work,
+                &["commit", "-q", "--amend", "--no-edit", "vci.toml"],
             );
-            return None;
+            w.git(&w.work, &["push", "-q", "-f", "origin", "main"]);
+            w.git(&w.work, &["checkout", "-q", "-B", "feature"]);
         }
         Some(w)
     }
@@ -1235,7 +1362,7 @@ fn unreachable_postgres_fails_open_and_keeps_its_secret() {
         return;
     };
     let dump = w.base.join("env-dump.txt");
-    w.put("envdump/envdump_test.go", &envdump_test(&dump));
+    w.put("envdump/envdump_test.go", ENVDUMP_TEST);
     w.commit("envdump");
     let all = set(&["a", "b", "c", "d", "envdump"]);
     let url = format!("postgres://u:{SECRET}@127.0.0.1:{}/x", closed_port());
@@ -1421,7 +1548,7 @@ fn unreachable_libsql_fails_open_and_keeps_its_tokens() {
                         return;
                     };
                     let dump = w.base.join("env-dump.txt");
-                    w.put("envdump/envdump_test.go", &envdump_test(&dump));
+                    w.put("envdump/envdump_test.go", ENVDUMP_TEST);
                     w.commit("envdump");
                     let all = set(&["a", "b", "c", "d", "envdump"]);
                     let url = format!(
@@ -1788,7 +1915,7 @@ fn a_connection_string_in_vci_store_reaches_no_test_and_no_output() {
         return;
     };
     let dump = w.base.join("env-dump.txt");
-    w.put("envdump/envdump_test.go", &envdump_test(&dump));
+    w.put("envdump/envdump_test.go", ENVDUMP_TEST);
     w.commit("envdump");
     let all = set(&["a", "b", "c", "d", "envdump"]);
     let key = w.key.to_str().unwrap().to_owned();
@@ -2776,12 +2903,13 @@ fn sqlite_prunes_format_3_records_by_columns_confirmed_by_the_statement() {
             put(&s, "e3", now - 6_000, &current),
         )
     };
+    let put_sec = unix_secs();
     let keys = |s: &SqliteStore| -> BTreeSet<String> {
         s.list_all().unwrap().into_iter().map(|e| e.key).collect()
     };
     // The state TTL compares whole seconds: a put this second is not yet
     // older than `now`.
-    std::thread::sleep(Duration::from_millis(1_100));
+    wait_next_unix_second(put_sec);
 
     let (listed, summary) = prune_dry_run(&w);
     assert_eq!(
