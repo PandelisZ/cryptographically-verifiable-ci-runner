@@ -40,6 +40,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -53,8 +54,9 @@ use crate::pytest::{
 };
 use crate::rails_probe::{
     RelocatablePath, RelocatableTrackedFile, collect_relocatable_tracked_file_at,
-    current_unix_secs, hash_dir_immediate_entries, is_stat_racy, rails_xdg_cache_dirs,
-    verify_relocatable_tracked_file,
+    collect_relocatable_tracked_files_parallel, current_unix_secs, hash_dir_immediate_entries,
+    inode_sha256_cache_dirs, is_stat_racy, rails_xdg_cache_dirs,
+    verify_relocatable_tracked_files_parallel,
 };
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -1027,33 +1029,57 @@ impl RailsAdapter {
             })
     }
 
-    fn attach_fast_bundle(
+    fn resolve_fast_bundle_for(
         &self,
-        cmd: &mut Command,
         env: &ChildEnv,
         dirs: &RunDirs,
         collector: &Utf8Path,
+    ) -> Option<crate::rails_probe::FastBundleConfig> {
+        crate::rails_probe::resolve_fast_bundle(&crate::rails_probe::FastBundleInput {
+            ruby: &self.ruby,
+            project_dir: &self.project_dir,
+            raw_project_dir: &self.raw_project_dir,
+            repo_root: &self.repo_root(),
+            gemfile: &self.gemfile(),
+            collector,
+            tmpdir: &dirs.tmpdir,
+            outdir: &dirs.out,
+            env,
+        })
+    }
+
+    fn apply_fast_bundle(
+        cmd: &mut Command,
+        fb: Option<crate::rails_probe::FastBundleConfig>,
         has_boot_probe: bool,
     ) {
-        let Some(fb) =
-            crate::rails_probe::resolve_fast_bundle(&crate::rails_probe::FastBundleInput {
-                ruby: &self.ruby,
-                project_dir: &self.project_dir,
-                raw_project_dir: &self.raw_project_dir,
-                repo_root: &self.repo_root(),
-                gemfile: &self.gemfile(),
-                collector,
-                tmpdir: &dirs.tmpdir,
-                outdir: &dirs.out,
-                env,
-            })
-        else {
+        let Some(fb) = fb else {
             return;
         };
         if !has_boot_probe && fb.hit {
             cmd.env(RAILS_FAST_BUNDLE_ENV, fb.cache_path.as_str());
         } else {
             cmd.env(RAILS_FAST_BUNDLE_WRITE_ENV, fb.cache_path.as_str());
+        }
+    }
+
+    /// Resolve `fast_bundle` and (when needed) `try_cached_boot_check`
+    /// concurrently before spawning Ruby so cross-clone cache verifications
+    /// overlap instead of serializing on the pre-spawn critical path.
+    fn prepare_boot_and_fast_bundle(
+        &self,
+        env: &ChildEnv,
+        dirs: &RunDirs,
+        collector: &Utf8Path,
+    ) -> Option<crate::rails_probe::FastBundleConfig> {
+        if self.needs_boot_check() {
+            std::thread::scope(|s| {
+                let fb = s.spawn(|| self.resolve_fast_bundle_for(env, dirs, collector));
+                self.try_cached_boot_check(env);
+                fb.join().ok().flatten()
+            })
+        } else {
+            self.resolve_fast_bundle_for(env, dirs, collector)
         }
     }
 
@@ -1864,6 +1890,7 @@ impl RailsAdapter {
         let mut cmd = self.test_cmd(env, "collect", &dirs, collector, runner, &[file]);
         cmd.env("VCI_OUT", dirs.out.as_str())
             .env("VCI_TEST_ID", file);
+        let fb = self.prepare_boot_and_fast_bundle(env, &dirs, collector);
         let boot_probe = if self.needs_boot_check() {
             let p = dirs.base.join("boot-probe.txt");
             cmd.env(RAILS_BOOT_PROBE_FILE_ENV, p.as_str());
@@ -1871,7 +1898,7 @@ impl RailsAdapter {
         } else {
             None
         };
-        self.attach_fast_bundle(&mut cmd, env, &dirs, collector, boot_probe.is_some());
+        Self::apply_fast_bundle(&mut cmd, fb, boot_probe.is_some());
         let limit = file_timeout_secs();
         let (out, stopped) = output_within(&mut cmd, limit).map_err(|e| self.not_installed(e))?;
         let mut log = format!(
@@ -1955,6 +1982,7 @@ impl RailsAdapter {
             .env(RAILS_BATCH_ENV, list.as_str())
             .env(RAILS_SLOTS_ENV, slots.to_string())
             .env(RAILS_FILE_TIMEOUT_ENV, file_timeout_secs().to_string());
+        let fb = self.prepare_boot_and_fast_bundle(env, &dirs, collector);
         let boot_probe = if self.needs_boot_check() {
             let bp = dirs.base.join("boot-probe.txt");
             cmd.env(RAILS_BOOT_PROBE_FILE_ENV, bp.as_str());
@@ -1966,7 +1994,7 @@ impl RailsAdapter {
         } else {
             None
         };
-        self.attach_fast_bundle(&mut cmd, env, &dirs, collector, boot_probe.is_some());
+        Self::apply_fast_bundle(&mut cmd, fb, boot_probe.is_some());
         if let Some(asked) = asked {
             cmd.env(RAILS_SLOTS_ASKED_ENV, asked);
         }
@@ -3382,57 +3410,73 @@ fn read_rails_light_cache(
     if entry.gemfile.resolve(project_dir, repo_root) != gemfile.as_std_path() {
         return None;
     }
-    for (rp, expected) in &entry.gem_paths {
-        let p = rp.resolve(project_dir, repo_root);
-        if same_clone || !rp.is_in_repo() {
-            if stat_fingerprint(&p).as_ref() != Some(expected) {
-                return None;
-            }
-        } else if !p.is_dir() {
-            return None;
-        }
-    }
-    for (rp, expected) in &entry.spec_files {
-        let p = rp.resolve(project_dir, repo_root);
-        if same_clone || !rp.is_in_repo() {
-            if stat_fingerprint(&p).as_ref() != Some(expected) {
-                return None;
-            }
-        } else if !p.is_file() {
-            return None;
-        }
-    }
-    for f in entry
+    let digest_dirs = inode_sha256_cache_dirs(dirs);
+    let ext_and_extra: Vec<(&RelocatableTrackedFile, bool)> = entry
         .ext_files
         .iter()
         .chain(entry.extra_verified_files.iter())
-    {
-        if !verify_relocatable_tracked_file(f, project_dir, repo_root, entry.written_at_sec, false)
-        {
-            return None;
-        }
-    }
-    for zf in &entry.zoneinfo_files {
-        let p = Path::new(&zf.path);
-        match zf.state.as_ref() {
-            None => {
-                if p.exists() {
-                    return None;
+        .map(|f| (f, false))
+        .collect();
+
+    let verify_dirs_specs_zones = || -> bool {
+        for (rp, expected) in &entry.gem_paths {
+            let p = rp.resolve(project_dir, repo_root);
+            if same_clone || !rp.is_in_repo() {
+                if stat_fingerprint(&p).as_ref() != Some(expected) {
+                    return false;
                 }
-            }
-            Some((expected_stat, expected_sha)) => {
-                let st = stat_fingerprint(p)?;
-                if st == *expected_stat && !is_stat_racy(&st, entry.written_at_sec) {
-                    continue;
-                }
-                let bytes = std::fs::read(p).ok()?;
-                let got = hex::encode(Sha256::digest(&bytes));
-                if got != *expected_sha {
-                    return None;
-                }
+            } else if !p.is_dir() {
+                return false;
             }
         }
+        for (rp, expected) in &entry.spec_files {
+            let p = rp.resolve(project_dir, repo_root);
+            if same_clone || !rp.is_in_repo() {
+                if stat_fingerprint(&p).as_ref() != Some(expected) {
+                    return false;
+                }
+            } else if !p.is_file() {
+                return false;
+            }
+        }
+        for zf in &entry.zoneinfo_files {
+            let p = Path::new(&zf.path);
+            match zf.state.as_ref() {
+                None => {
+                    if p.exists() {
+                        return false;
+                    }
+                }
+                Some((expected_stat, expected_sha)) => {
+                    let Some(st) = stat_fingerprint(p) else {
+                        return false;
+                    };
+                    if st == *expected_stat && !is_stat_racy(&st, entry.written_at_sec) {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(p) else {
+                        return false;
+                    };
+                    let got = hex::encode(Sha256::digest(&bytes));
+                    if got != *expected_sha {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    if !verify_dirs_specs_zones() {
+        return None;
     }
+    verify_relocatable_tracked_files_parallel(
+        &ext_and_extra,
+        project_dir,
+        repo_root,
+        entry.written_at_sec,
+        &digest_dirs,
+    )?;
     parse_probe(
         &entry.probe_line,
         Utf8Path::new(&entry.origin_gemfile),
@@ -3481,34 +3525,47 @@ fn write_rails_light_cache(
     let Some(spec_files) = collect_rel_stats(&deps.spec_files, &deps.spec_file_stats) else {
         return;
     };
-    let mut ext_files = Vec::with_capacity(deps.ext_files.len());
-    for p in &deps.ext_files {
-        let Some(tf) = crate::rails_probe::collect_relocatable_tracked_file_with_sha_at(
-            Path::new(p),
-            project_dir,
-            repo_root,
-            false,
-            written_at_sec,
-            deps.precomputed_sha256s.get(p).map(String::as_str),
-        ) else {
-            return;
-        };
-        ext_files.push(tf);
-    }
-    let mut extra_verified_files = Vec::with_capacity(deps.extra_verified_files.len());
-    for p in &deps.extra_verified_files {
-        let Some(tf) = crate::rails_probe::collect_relocatable_tracked_file_with_sha_at(
-            Path::new(p),
-            project_dir,
-            repo_root,
-            false,
-            written_at_sec,
-            deps.precomputed_sha256s.get(p).map(String::as_str),
-        ) else {
-            return;
-        };
-        extra_verified_files.push(tf);
-    }
+    let digest_dirs = inode_sha256_cache_dirs(dirs);
+    let ext_items: Vec<(&Path, bool, Option<&str>)> = deps
+        .ext_files
+        .iter()
+        .map(|p| {
+            (
+                Path::new(p.as_str()),
+                false,
+                deps.precomputed_sha256s.get(p).map(String::as_str),
+            )
+        })
+        .collect();
+    let Some(ext_files) = collect_relocatable_tracked_files_parallel(
+        &ext_items,
+        project_dir,
+        repo_root,
+        written_at_sec,
+        &digest_dirs,
+    ) else {
+        return;
+    };
+    let extra_items: Vec<(&Path, bool, Option<&str>)> = deps
+        .extra_verified_files
+        .iter()
+        .map(|p| {
+            (
+                Path::new(p.as_str()),
+                false,
+                deps.precomputed_sha256s.get(p).map(String::as_str),
+            )
+        })
+        .collect();
+    let Some(extra_verified_files) = collect_relocatable_tracked_files_parallel(
+        &extra_items,
+        project_dir,
+        repo_root,
+        written_at_sec,
+        &digest_dirs,
+    ) else {
+        return;
+    };
     let mut zoneinfo_files = Vec::with_capacity(deps.zoneinfo_files.len());
     for p in &deps.zoneinfo_files {
         match std::fs::read(p) {
@@ -3791,28 +3848,80 @@ fn walk_boot_check_trees(project_dir: &Utf8Path) -> Option<(Vec<DirSnapshot>, BT
     Some((snapshots, files))
 }
 
-fn verify_relocatable_gem_dir(
-    entry: &RelocatableGemDir,
+fn verify_relocatable_gem_dirs_parallel(
+    entries: &[RelocatableGemDir],
     project_dir: &Utf8Path,
     repo_root: &Utf8Path,
     written_at_sec: i64,
-) -> bool {
-    let resolved = entry.path.resolve(project_dir, repo_root);
-    let Some(st) = stat_fingerprint(&resolved) else {
-        return false;
-    };
-    let same_origin =
-        !entry.origin_path.is_empty() && resolved.to_string_lossy().as_ref() == entry.origin_path;
-    if same_origin && st == entry.stat && !is_stat_racy(&st, written_at_sec) {
-        return true;
+) -> Option<bool> {
+    let mut relocated = false;
+    let mut need_hash: Vec<(PathBuf, &str)> = Vec::new();
+    for entry in entries {
+        let resolved = entry.path.resolve(project_dir, repo_root);
+        let st = stat_fingerprint(&resolved)?;
+        let same_origin = !entry.origin_path.is_empty()
+            && resolved.to_string_lossy().as_ref() == entry.origin_path;
+        if !same_origin {
+            relocated = true;
+        }
+        if same_origin && st == entry.stat && !is_stat_racy(&st, written_at_sec) {
+            continue;
+        }
+        if !entry.path.is_in_repo() {
+            if st != entry.stat {
+                return None;
+            }
+            continue;
+        }
+        let expected_digest = entry.dir_digest.as_deref()?;
+        need_hash.push((resolved, expected_digest));
     }
-    if !entry.path.is_in_repo() {
-        return st == entry.stat;
+    if need_hash.is_empty() {
+        return Some(relocated);
     }
-    let Some(expected_digest) = entry.dir_digest.as_deref() else {
-        return false;
+    if need_hash.len() == 1 {
+        let (resolved, expected) = &need_hash[0];
+        return (hash_dir_immediate_entries(resolved).as_deref() == Some(*expected))
+            .then_some(relocated);
+    }
+    let jobs = if need_hash.len() < 8 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, need_hash.len())
     };
-    hash_dir_immediate_entries(&resolved).as_deref() == Some(expected_digest)
+    if jobs <= 1 {
+        for (resolved, expected) in &need_hash {
+            if hash_dir_immediate_entries(resolved).as_deref() != Some(*expected) {
+                return None;
+            }
+        }
+        return Some(relocated);
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| {
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((resolved, expected)) = need_hash.get(idx) else {
+                        return;
+                    };
+                    if hash_dir_immediate_entries(resolved).as_deref() != Some(*expected) {
+                        failed.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (!failed.load(Ordering::Relaxed)).then_some(relocated)
 }
 
 fn refresh_relocatable_tracked_file(
@@ -3859,66 +3968,44 @@ fn read_boot_check_cache(
             return false;
         }
     }
-    let mut relocated = false;
-    for f in &entry.tracked_files {
-        let reject_symlinks = f.path.is_in_repo();
-        if !verify_relocatable_tracked_file(
-            f,
-            project_dir,
-            repo_root,
-            entry.written_at_sec,
-            reject_symlinks,
-        ) {
+    for (rpath, expected) in &entry.zoneinfo_files {
+        if expected.is_none() && rpath.resolve(project_dir, repo_root).exists() {
             return false;
-        }
-        let resolved = f.path.resolve(project_dir, repo_root);
-        if f.origin_path != resolved.to_string_lossy() {
-            relocated = true;
         }
     }
-    for gd in &entry.gem_paths {
-        if !verify_relocatable_gem_dir(gd, project_dir, repo_root, entry.written_at_sec) {
-            return false;
-        }
-        let resolved = gd.path.resolve(project_dir, repo_root);
-        if gd.origin_path != resolved.to_string_lossy() {
-            relocated = true;
-        }
+    let digest_dirs = inode_sha256_cache_dirs(dirs);
+    let mut all_files: Vec<(&RelocatableTrackedFile, bool)> = Vec::with_capacity(
+        entry.tracked_files.len() + entry.spec_and_ext_files.len() + entry.zoneinfo_files.len(),
+    );
+    for f in &entry.tracked_files {
+        all_files.push((f, f.path.is_in_repo()));
     }
     for f in &entry.spec_and_ext_files {
-        if !verify_relocatable_tracked_file(f, project_dir, repo_root, entry.written_at_sec, false)
-        {
-            return false;
-        }
-        let resolved = f.path.resolve(project_dir, repo_root);
-        if f.origin_path != resolved.to_string_lossy() {
-            relocated = true;
+        all_files.push((f, false));
+    }
+    for (_, expected) in &entry.zoneinfo_files {
+        if let Some(tracked) = expected {
+            all_files.push((tracked, false));
         }
     }
-    for (rpath, expected) in &entry.zoneinfo_files {
-        let resolved = rpath.resolve(project_dir, repo_root);
-        match expected {
-            None => {
-                if resolved.exists() {
-                    return false;
-                }
-            }
-            Some(tracked) => {
-                if !verify_relocatable_tracked_file(
-                    tracked,
-                    project_dir,
-                    repo_root,
-                    entry.written_at_sec,
-                    false,
-                ) {
-                    return false;
-                }
-                if tracked.origin_path != resolved.to_string_lossy() {
-                    relocated = true;
-                }
-            }
-        }
-    }
+    let Some(files_relocated) = verify_relocatable_tracked_files_parallel(
+        &all_files,
+        project_dir,
+        repo_root,
+        entry.written_at_sec,
+        &digest_dirs,
+    ) else {
+        return false;
+    };
+    let Some(gems_relocated) = verify_relocatable_gem_dirs_parallel(
+        &entry.gem_paths,
+        project_dir,
+        repo_root,
+        entry.written_at_sec,
+    ) else {
+        return false;
+    };
+    let relocated = files_relocated || gems_relocated;
     if relocated && !dirs.is_empty() {
         let mut ok = true;
         entry.written_at_sec = current_unix_secs();
@@ -3990,66 +4077,115 @@ fn write_boot_check_cache(
         }
         file_paths.insert(pb);
     }
-    let mut tracked_files = Vec::with_capacity(file_paths.len());
+    let digest_dirs = inode_sha256_cache_dirs(dirs);
+    let mut tracked_items: Vec<(&Path, bool, Option<&str>)> = Vec::with_capacity(file_paths.len());
     for p in &file_paths {
         let Some(rpath) = RelocatablePath::from_path(p, project_dir, repo_root) else {
             return;
         };
-        let reject_symlinks = rpath.is_in_repo();
-        let Some(entry) = collect_relocatable_tracked_file_at(
-            p,
-            project_dir,
-            repo_root,
-            reject_symlinks,
-            written_at_sec,
-        ) else {
-            return;
-        };
-        tracked_files.push(entry);
+        tracked_items.push((p.as_path(), rpath.is_in_repo(), None));
     }
+    let Some(tracked_files) = collect_relocatable_tracked_files_parallel(
+        &tracked_items,
+        project_dir,
+        repo_root,
+        written_at_sec,
+        &digest_dirs,
+    ) else {
+        return;
+    };
 
-    let mut gem_paths = Vec::with_capacity(deps.gem_paths.len());
-    for p in &deps.gem_paths {
+    let collect_gem_dir = |p: &String| -> Option<RelocatableGemDir> {
         let path = Path::new(p);
-        let Some(rpath) = RelocatablePath::from_path(path, project_dir, repo_root) else {
-            return;
-        };
-        let Some(st) = stat_fingerprint(path) else {
-            return;
-        };
+        let rpath = RelocatablePath::from_path(path, project_dir, repo_root)?;
+        let st = stat_fingerprint(path)?;
         let dir_digest = if rpath.is_in_repo() {
-            let Some(d) = hash_dir_immediate_entries(path) else {
-                return;
-            };
-            Some(d)
+            Some(hash_dir_immediate_entries(path)?)
         } else {
             None
         };
-        gem_paths.push(RelocatableGemDir {
+        Some(RelocatableGemDir {
             path: rpath,
             origin_path: p.clone(),
             stat: st,
             dir_digest,
+        })
+    };
+    let gem_jobs = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, deps.gem_paths.len().max(1));
+    let gem_paths = if deps.gem_paths.len() < 4 || gem_jobs <= 1 {
+        let mut out = Vec::with_capacity(deps.gem_paths.len());
+        for p in &deps.gem_paths {
+            let Some(gd) = collect_gem_dir(p) else {
+                return;
+            };
+            out.push(gd);
+        }
+        out
+    } else {
+        let slots: Vec<std::sync::Mutex<Option<RelocatableGemDir>>> = (0..deps.gem_paths.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..gem_jobs {
+                s.spawn(|| {
+                    loop {
+                        if failed.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(p) = deps.gem_paths.get(idx) else {
+                            return;
+                        };
+                        match collect_gem_dir(p) {
+                            Some(gd) => {
+                                if let Ok(mut g) = slots[idx].lock() {
+                                    *g = Some(gd);
+                                }
+                            }
+                            None => {
+                                failed.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
         });
-    }
+        if failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut out = Vec::with_capacity(deps.gem_paths.len());
+        for slot in slots {
+            let Ok(Some(gd)) = slot.into_inner() else {
+                return;
+            };
+            out.push(gd);
+        }
+        out
+    };
 
     let mut spec_and_ext_set = BTreeSet::new();
     for p in deps.spec_files.iter().chain(deps.ext_files.iter()) {
         spec_and_ext_set.insert(p.clone());
     }
-    let mut spec_and_ext_files = Vec::with_capacity(spec_and_ext_set.len());
-    for p in &spec_and_ext_set {
-        let Some(entry) = collect_relocatable_tracked_file_at(
-            Path::new(p),
-            project_dir,
-            repo_root,
-            false,
-            written_at_sec,
-        ) else {
-            return;
-        };
-        spec_and_ext_files.push(entry);
-    }
+    let spec_ext_items: Vec<(&Path, bool, Option<&str>)> = spec_and_ext_set
+        .iter()
+        .map(|p| (Path::new(p.as_str()), false, None))
+        .collect();
+    let Some(spec_and_ext_files) = collect_relocatable_tracked_files_parallel(
+        &spec_ext_items,
+        project_dir,
+        repo_root,
+        written_at_sec,
+        &digest_dirs,
+    ) else {
+        return;
+    };
 
     let mut zoneinfo_files = Vec::with_capacity(deps.zoneinfo_files.len());
     for p in &deps.zoneinfo_files {
@@ -4630,12 +4766,6 @@ impl Adapter for RailsAdapter {
         );
         let last_ms = &hints.last_ms;
         let collector = self.collector_file()?;
-        // Reuse a fail-closed cached boot check before spawning collect-mode
-        // Ruby processes so warm runs skip writing light-probe.txt and
-        // capturing/writing the live Rails boot probe during boot.
-        if self.needs_boot_check() {
-            self.try_cached_boot_check(env);
-        }
         if files.len() < 2 || per_file_forced() {
             let out = per_file_jobs(files, self.jobs(), |f| self.run_one(&collector, f, env))?;
             self.finish_boot_check(env, out.exit_code, &out.files)?;
@@ -6450,5 +6580,103 @@ end
             a_clone.probe.get().is_none(),
             "fresh clone with warm XDG must skip live ruby probe boot=True"
         );
+    }
+
+    #[test]
+    fn read_rails_light_cache_parallel_so_cross_clone_and_tamper_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let dirs = vec![base.join("xdg/vci/rails-light-v3")];
+
+        let make_clone = |name: &str| {
+            let repo = base.join(name);
+            let proj = repo.join("demo/rspec-app");
+            let gem_dir = proj.join("vendor/bundle/ruby/3.4.0/gems/sqlite3-2.9.6");
+            let spec_dir = proj.join("vendor/bundle/ruby/3.4.0/specifications");
+            let ext_dir = proj.join("vendor/bundle/ruby/3.4.0/extensions");
+            std::fs::create_dir_all(&gem_dir).unwrap();
+            std::fs::create_dir_all(&spec_dir).unwrap();
+            std::fs::create_dir_all(&ext_dir).unwrap();
+            let gemfile = proj.join("Gemfile");
+            std::fs::write(&gemfile, "source 'https://rubygems.org'\n").unwrap();
+            let spec_file = spec_dir.join("sqlite3-2.9.6.gemspec");
+            std::fs::write(
+                &spec_file,
+                "Gem::Specification.new { |s| s.name = 'sqlite3' }\n",
+            )
+            .unwrap();
+            let extra_rb = gem_dir.join("sqlite3.rb");
+            std::fs::write(&extra_rb, "module SQLite3; end\n").unwrap();
+            let mut exts = Vec::new();
+            for i in 0..24u8 {
+                let mut payload = vec![i.wrapping_add(11); 70_000];
+                payload[123] = i;
+                let p = ext_dir.join(format!("native_{i:02}.so"));
+                std::fs::write(&p, &payload).unwrap();
+                exts.push(p.to_string());
+            }
+            (repo, proj, gemfile, gem_dir, spec_file, extra_rb, exts)
+        };
+
+        let (repo_a, proj_a, gemfile_a, gem_dir_a, spec_a, extra_a, exts_a) = make_clone("clone-a");
+        let (repo_b, proj_b, gemfile_b, _gem_dir_b, _spec_b, extra_b, exts_b) =
+            make_clone("clone-b");
+
+        let probe_line = format!(
+            r#"{{"ruby":"3.4.9p82","engine":"ruby 3.4.9","rails":"8.1.4","bundler":"4.0.9","runner":"rspec-core 3.13.6","libs":"yaml=0.2.5;tz=tzinfo-data 1.2026.5;encoding=UTF-8/UTF-8;collector=0.5.0","db":"sqlite3","gems":[{{"name":"sqlite3","version":"2.9.6"}}],"gemfile":"{}","taints":[],"natives":[]}}"#,
+            gemfile_a
+        );
+        let deps_a = RailsLightDeps {
+            gem_paths: vec![gem_dir_a.to_string()],
+            spec_files: vec![spec_a.to_string()],
+            ext_files: exts_a,
+            extra_verified_files: vec![extra_a.to_string()],
+            zoneinfo_files: Vec::new(),
+            has_path_gem: false,
+            gem_path_stats: BTreeMap::new(),
+            spec_file_stats: BTreeMap::new(),
+            precomputed_sha256s: BTreeMap::new(),
+        };
+        let key = "parallel-so-test-key";
+        write_rails_light_cache(
+            &dirs,
+            key,
+            &proj_a,
+            &repo_a,
+            &gemfile_a,
+            true,
+            &probe_line,
+            &deps_a,
+        );
+
+        // Cross-clone read hits and yields identical Probe.
+        let hit_a = read_rails_light_cache(&dirs, key, &proj_a, &repo_a, &gemfile_a, true)
+            .expect("same-clone hit");
+        let hit_b = read_rails_light_cache(&dirs, key, &proj_b, &repo_b, &gemfile_b, true)
+            .expect("cross-clone parallel .so hit");
+        assert_eq!(hit_a.versions.ruby, hit_b.versions.ruby);
+        assert_eq!(hit_a.versions.rails, hit_b.versions.rails);
+
+        // Same-size 1-byte tamper of any .so in clone B must fail closed.
+        let so_target = Path::new(&exts_b[11]);
+        let mut bytes = std::fs::read(so_target).unwrap();
+        bytes[999] ^= 0x01;
+        std::fs::write(so_target, &bytes).unwrap();
+        assert!(
+            read_rails_light_cache(&dirs, key, &proj_b, &repo_b, &gemfile_b, true).is_none(),
+            "same-size .so tamper must invalidate read_rails_light_cache"
+        );
+        bytes[999] ^= 0x01;
+        std::fs::write(so_target, &bytes).unwrap();
+        assert!(read_rails_light_cache(&dirs, key, &proj_b, &repo_b, &gemfile_b, true).is_some());
+
+        // Same-size 1-byte tamper of an extra verified gem file (sqlite3.rb) must fail closed.
+        std::fs::write(&extra_b, "module SQLiteX; end\n").unwrap();
+        assert!(
+            read_rails_light_cache(&dirs, key, &proj_b, &repo_b, &gemfile_b, true).is_none(),
+            "same-size gem .rb tamper must invalidate read_rails_light_cache"
+        );
+        std::fs::write(&extra_b, "module SQLite3; end\n").unwrap();
+        assert!(read_rails_light_cache(&dirs, key, &proj_b, &repo_b, &gemfile_b, true).is_some());
     }
 }

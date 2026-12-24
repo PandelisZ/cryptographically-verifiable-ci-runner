@@ -314,25 +314,39 @@ module VciCollector
         marker = "\n__END__\n"
         idx = src.index(marker)
         raise "vci_collector: missing __END__ marker" unless idx
-        base_line = src.byteslice(0, idx + marker.bytesize).count("\n") + 1
-        tail = src.byteslice(idx + marker.bytesize, src.bytesize - idx - marker.bytesize)
+        pos = idx + marker.bytesize
+        base_line = src.byteslice(0, pos).count("\n") + 1
         sections = {}
+        tag = "# === VCI_LAZY: "
         cur_name = nil
-        cur_lines = []
-        cur_start = base_line
+        cur_body_start = nil
+        cur_start_line = base_line
         line_no = base_line
-        tail.each_line do |l|
-          if l.start_with?("# === VCI_LAZY: ") && l.end_with?(" ===\n")
-            sections[cur_name] = [cur_lines.join, cur_start] if cur_name
-            cur_name = l.byteslice(16, l.bytesize - 21).to_sym
-            cur_lines = []
-            cur_start = line_no + 1
-          elsif cur_name
-            cur_lines << l
+        counted_pos = pos
+        scan = pos
+        while (hit = src.index(tag, scan))
+          if hit == pos || src.getbyte(hit - 1) == 10
+            nl = src.index("\n", hit)
+            break unless nl
+            if nl >= hit + 20 && src.byteslice(nl - 4, 4) == " ==="
+              if cur_name
+                sections[cur_name] = [src.byteslice(cur_body_start, hit - cur_body_start), cur_start_line]
+              end
+              line_no += src.byteslice(counted_pos, hit - counted_pos).count("\n")
+              cur_name = src.byteslice(hit + 16, nl - hit - 20).to_sym
+              cur_body_start = nl + 1
+              cur_start_line = line_no + 1
+              line_no += 1
+              counted_pos = nl + 1
+              scan = nl + 1
+              next
+            end
           end
-          line_no += 1
+          scan = hit + 1
         end
-        sections[cur_name] = [cur_lines.join, cur_start] if cur_name
+        if cur_name
+          sections[cur_name] = [src.byteslice(cur_body_start, src.bytesize - cur_body_start), cur_start_line]
+        end
         @sections = sections
       end
 
@@ -493,7 +507,102 @@ module VciCollector
   end
 
   module Json
-    Lazy.stub(self, :output_core)
+    module_function
+
+    # What str escapes.
+    ESCAPED = /["\\\x00-\x1f]/
+
+    def str(s)
+      s = s.to_s
+      # ASCII is the same bytes in UTF-8 (most paths come as US-ASCII or
+      # binary strings).
+      unless (s.encoding == Encoding::UTF_8 && s.valid_encoding?) || (s.encoding.ascii_compatible? && s.ascii_only?)
+        s = s.encode("UTF-8", invalid: :replace, undef: :replace)
+      end
+      # Nothing to escape (nearly every path): the string as it is.
+      return "\"#{s}\"" unless ESCAPED.match?(s)
+      out = +"\""
+      s.each_char do |c|
+        out << case c
+               when "\"" then "\\\""
+               when "\\" then "\\\\"
+               when "\n" then "\\n"
+               when "\r" then "\\r"
+               when "\t" then "\\t"
+               else c.ord < 0x20 ? format("\\u%04x", c.ord) : c
+               end
+      end
+      out << "\""
+    end
+
+    def append_str(out, s)
+      s = s.to_s
+      unless (s.encoding == Encoding::UTF_8 && s.valid_encoding?) || (s.encoding.ascii_compatible? && s.ascii_only?)
+        s = s.encode("UTF-8", invalid: :replace, undef: :replace)
+      end
+      out << "\""
+      if ESCAPED.match?(s)
+        s.each_char do |c|
+          out << case c
+                 when "\"" then "\\\""
+                 when "\\" then "\\\\"
+                 when "\n" then "\\n"
+                 when "\r" then "\\r"
+                 when "\t" then "\\t"
+                 else c.ord < 0x20 ? format("\\u%04x", c.ord) : c
+                 end
+        end
+      else
+        out << s
+      end
+      out << "\""
+    end
+
+    def append(out, v)
+      case v
+      when Hash
+        out << "{"
+        first = true
+        v.each do |k, x|
+          if first
+            first = false
+          else
+            out << ","
+          end
+          append_str(out, k)
+          out << ":"
+          append(out, x)
+        end
+        out << "}"
+      when Array
+        out << "["
+        first = true
+        v.each do |x|
+          if first
+            first = false
+          else
+            out << ","
+          end
+          append(out, x)
+        end
+        out << "]"
+      when Integer then out << v.to_s
+      when true then out << "true"
+      when false then out << "false"
+      when nil then out << "null"
+      else append_str(out, v)
+      end
+    end
+
+    def dump(v)
+      if v.is_a?(Hash) && v.size == 2 && (k = v[:kind]).is_a?(String) && (p = v[:path]).is_a?(String) &&
+         v.each_key { |key| break key == :kind } &&
+         !ESCAPED.match?(k) && !ESCAPED.match?(p) &&
+         ((p.encoding == Encoding::UTF_8 && p.valid_encoding?) || (p.encoding.ascii_compatible? && p.ascii_only?))
+        return "{\"kind\":\"#{k}\",\"path\":\"#{p}\"}"
+      end
+      append(+"", v)
+    end
   end
 
   module Gems
@@ -573,8 +682,16 @@ module VciCollector
         end
         Batch.signal_tests_done!
       end
-      Lazy.load!(:output_core)
-      write_impl!(status)
+      # Disable GC before loading `:output_core` and hydrating shared data so a
+      # child that exits right after writing its JSONL never pauses on a major
+      # GC spike during teardown.
+      regc = !::GC.disable
+      begin
+        Lazy.load!(:output_core)
+        write_impl!(status)
+      ensure
+        ::GC.enable if regc
+      end
     end
 
     Lazy.stub(self, :output_core)
@@ -4421,7 +4538,7 @@ module VciCollector
           before = tmp_entries
           disconnect
           pipeline = (pending_share || boot_probe_ok || BOOT_PROBE_FILE.nil? || VciCollector.quiet { Real.file?(BOOT_PROBE_FILE) }) &&
-                     !Zygote.on? && idx < files.size - 1
+                     (ZYGOTE.nil? || !Zygote.on?) && idx < files.size - 1
           done_r, done_w = pipeline ? VciCollector.quiet { IO.pipe } : [nil, nil]
           pid = fork_own
           if pid.nil?
@@ -8466,105 +8583,6 @@ module VciCollector
 end
 # === VCI_LAZY: output_core ===
 module VciCollector
-  module Json
-    module_function
-
-    # What str escapes.
-    ESCAPED = /["\\\x00-\x1f]/
-
-    def str(s)
-      s = s.to_s
-      # ASCII is the same bytes in UTF-8 (most paths come as US-ASCII or
-      # binary strings).
-      unless (s.encoding == Encoding::UTF_8 && s.valid_encoding?) || (s.encoding.ascii_compatible? && s.ascii_only?)
-        s = s.encode("UTF-8", invalid: :replace, undef: :replace)
-      end
-      # Nothing to escape (nearly every path): the string as it is.
-      return "\"#{s}\"" unless ESCAPED.match?(s)
-      out = +"\""
-      s.each_char do |c|
-        out << case c
-               when "\"" then "\\\""
-               when "\\" then "\\\\"
-               when "\n" then "\\n"
-               when "\r" then "\\r"
-               when "\t" then "\\t"
-               else c.ord < 0x20 ? format("\\u%04x", c.ord) : c
-               end
-      end
-      out << "\""
-    end
-
-    def append_str(out, s)
-      s = s.to_s
-      unless (s.encoding == Encoding::UTF_8 && s.valid_encoding?) || (s.encoding.ascii_compatible? && s.ascii_only?)
-        s = s.encode("UTF-8", invalid: :replace, undef: :replace)
-      end
-      out << "\""
-      if ESCAPED.match?(s)
-        s.each_char do |c|
-          out << case c
-                 when "\"" then "\\\""
-                 when "\\" then "\\\\"
-                 when "\n" then "\\n"
-                 when "\r" then "\\r"
-                 when "\t" then "\\t"
-                 else c.ord < 0x20 ? format("\\u%04x", c.ord) : c
-                 end
-        end
-      else
-        out << s
-      end
-      out << "\""
-    end
-
-    def append(out, v)
-      case v
-      when Hash
-        out << "{"
-        first = true
-        v.each do |k, x|
-          if first
-            first = false
-          else
-            out << ","
-          end
-          append_str(out, k)
-          out << ":"
-          append(out, x)
-        end
-        out << "}"
-      when Array
-        out << "["
-        first = true
-        v.each do |x|
-          if first
-            first = false
-          else
-            out << ","
-          end
-          append(out, x)
-        end
-        out << "]"
-      when Integer then out << v.to_s
-      when true then out << "true"
-      when false then out << "false"
-      when nil then out << "null"
-      else append_str(out, v)
-      end
-    end
-
-    def dump(v)
-      if v.is_a?(Hash) && v.size == 2 && (k = v[:kind]).is_a?(String) && (p = v[:path]).is_a?(String) &&
-         v.each_key { |key| break key == :kind } &&
-         !ESCAPED.match?(k) && !ESCAPED.match?(p) &&
-         ((p.encoding == Encoding::UTF_8 && p.valid_encoding?) || (p.encoding.ascii_compatible? && p.ascii_only?))
-        return "{\"kind\":\"#{k}\",\"path\":\"#{p}\"}"
-      end
-      append(+"", v)
-    end
-  end
-
   # The bundle: every spec Bundler activated.
   module Gems
     module_function
