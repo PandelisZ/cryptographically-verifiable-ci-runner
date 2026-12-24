@@ -51,7 +51,16 @@ use crate::pytest::{
 /// verified build receipts and always run `cargo clean -p` + rebuild.
 pub(crate) const CARGO_BUILD_CACHE_ENV: &str = "VCI_CARGO_BUILD_CACHE";
 
-const RECEIPT_DIR_REL: &str = ".vci-receipts/v1";
+pub(crate) const RECEIPT_DIR_REL: &str = ".vci-receipts/v1";
+pub(crate) const RECEIPT_TC_DIR_REL: &str = ".vci-receipts/v1/tc";
+
+/// XDG cache/config variables that pure `rustc` compilation (with no build
+/// scripts, no proc-macros, and no `env!`/`option_env!` dep-info references to
+/// these variables) cannot observe. Receipts proven free of build scripts,
+/// proc-macros, and XDG env reads are keyed without these variables so a warm
+/// `target/vci` stays valid across distinct `XDG_CACHE_HOME` directories.
+const XDG_CACHE_VARS: &[&str] = &["XDG_CACHE_HOME", "XDG_CONFIG_HOME"];
+
 const MAX_DIR_FILES: usize = 8192;
 const MAX_DIR_BYTES: u64 = 128 * 1024 * 1024;
 const FULL_HASH_ARTIFACT_LIMIT: u64 = 512 * 1024;
@@ -164,6 +173,12 @@ pub(crate) struct BuildReceipt {
     /// will treat shared dependencies as fresh during concurrent `warm_up`.
     #[serde(default)]
     input_stat_digest: Option<String>,
+    /// True only when this build has zero build scripts, zero proc-macros, no
+    /// `.d` dep-info `env-dep` referencing `XDG_CACHE_HOME`/`XDG_CONFIG_HOME`,
+    /// and no `DocSpec` embedding their values. Only such receipts may be keyed
+    /// under `env_keys.xdg_free`.
+    #[serde(default)]
+    xdg_agnostic: bool,
 }
 
 /// Cryptographic content digest and stat digest of a directory tree (sorted
@@ -673,22 +688,30 @@ fn verify_extra_input(expected: &ExtraInput, ctx: &RunCtx) -> bool {
     }
 }
 
+struct EnvKeys {
+    /// Complete child environment hash (required for any receipt involving a
+    /// build script, proc-macro, or XDG env dependency).
+    strict: String,
+    /// Same hash excluding only `XDG_CACHE_HOME` and `XDG_CONFIG_HOME` (valid
+    /// only for receipts proven `xdg_agnostic`).
+    xdg_free: String,
+}
+
 /// Global cryptographic fingerprint of the Cargo/rustc toolchain, complete
 /// child environment, root manifests, Cargo config files, and
 /// `.rustc_info.json`. Returns `None` if receipts cannot be safely keyed (for
 /// example, a shell-script `VCI_CARGO` wrapper or missing `.rustc_info.json`).
-fn build_env_key_with_sysroot(
+fn build_env_keys_with_sysroot(
     adapter: &CargoAdapter,
     env: &ChildEnv,
     ctx: &RunCtx,
     used_sysroot: Option<&Utf8Path>,
-) -> Option<String> {
+) -> Option<EnvKeys> {
     if ctx.has_build_dir || build_cache_disabled(env) {
         return None;
     }
-    let cargo_id = resolve_native_executable(&adapter.cargo, env)?;
-    let rustc = adapter.rustc_for(env);
-    let rustc_id = resolve_native_executable(&rustc, env)?;
+    let cargo_id = ctx.shared_ctx.cargo_id()?;
+    let rustc_id = ctx.shared_ctx.rustc_id()?;
     let rustc_info = ctx.target_dir.join(".rustc_info.json");
     if !rustc_info.is_file() {
         return None;
@@ -702,12 +725,12 @@ fn build_env_key_with_sysroot(
     hash_str(&mut hasher, "repo", ctx.repo_root.as_str());
     hash_str(&mut hasher, "target_dir", ctx.target_dir.as_str());
 
-    hasher.update(serde_json::to_vec(&cargo_id).ok()?);
+    hasher.update(serde_json::to_vec(cargo_id).ok()?);
     hasher.update(b"\0");
-    hasher.update(serde_json::to_vec(&rustc_id).ok()?);
+    hasher.update(serde_json::to_vec(rustc_id).ok()?);
     hasher.update(b"\0");
 
-    if is_rustup_proxy(&cargo_id) || is_rustup_proxy(&rustc_id) {
+    if is_rustup_proxy(cargo_id) || is_rustup_proxy(rustc_id) {
         hash_rustup_context(&mut hasher, &adapter.project_dir, env)?;
     }
 
@@ -720,21 +743,40 @@ fn build_env_key_with_sysroot(
     hasher.update(b"\0");
 
     let sysroot_stat = stat_fingerprint(ctx.probe.sysroot.as_std_path())?;
-    let sysroot_rustc =
-        native_binary_identity_at(&sysroot_bin(ctx.probe.sysroot.as_str(), "rustc"))?;
+    let direct_rustc = ctx
+        .shared_ctx
+        .direct_toolchain(env)
+        .filter(|d| d.sysroot == ctx.probe.sysroot)
+        .and_then(|d| d.rustc_id());
+    let sysroot_rustc_owned;
+    let sysroot_rustc = match direct_rustc {
+        Some(id) => id,
+        None => {
+            sysroot_rustc_owned =
+                native_binary_identity_at(&sysroot_bin(ctx.probe.sysroot.as_str(), "rustc"))?;
+            &sysroot_rustc_owned
+        }
+    };
     hasher.update(serde_json::to_vec(&sysroot_stat).ok()?);
     hasher.update(b"\0");
-    hasher.update(serde_json::to_vec(&sysroot_rustc).ok()?);
+    hasher.update(serde_json::to_vec(sysroot_rustc).ok()?);
     hasher.update(b"\0");
 
     if let Some(used_sys) = used_sysroot {
-        let used_stat = stat_fingerprint(used_sys.as_std_path())?;
-        let used_rustc = native_binary_identity_at(&sysroot_bin(used_sys.as_str(), "rustc"))?;
         hash_str(&mut hasher, "used_sysroot", used_sys.as_str());
-        hasher.update(serde_json::to_vec(&used_stat).ok()?);
-        hasher.update(b"\0");
-        hasher.update(serde_json::to_vec(&used_rustc).ok()?);
-        hasher.update(b"\0");
+        if used_sys == ctx.probe.sysroot.as_path() {
+            hasher.update(serde_json::to_vec(&sysroot_stat).ok()?);
+            hasher.update(b"\0");
+            hasher.update(serde_json::to_vec(sysroot_rustc).ok()?);
+            hasher.update(b"\0");
+        } else {
+            let used_stat = stat_fingerprint(used_sys.as_std_path())?;
+            let used_rustc = native_binary_identity_at(&sysroot_bin(used_sys.as_str(), "rustc"))?;
+            hasher.update(serde_json::to_vec(&used_stat).ok()?);
+            hasher.update(b"\0");
+            hasher.update(serde_json::to_vec(&used_rustc).ok()?);
+            hasher.update(b"\0");
+        }
     } else {
         hasher.update(b"used_sysroot=none\0");
     }
@@ -768,26 +810,44 @@ fn build_env_key_with_sysroot(
         .ok()?;
     }
 
-    // Complete child environment: every variable cargo, rustc, build scripts,
-    // and proc macros could observe.
     let mut vars = child_vars(env);
     vars.sort();
+    let repo_raw = repo_root_of(&adapter.project_dir);
+
+    let mut xdg_free_hasher = hasher.clone();
+
+    // Complete child environment: every variable cargo, rustc, build scripts,
+    // and proc macros could observe.
     hasher.update(b"env:");
     hasher.update((vars.len() as u64).to_le_bytes());
-    for (k, v) in vars {
-        hash_str(&mut hasher, "k", &k);
-        hash_str(&mut hasher, "v", &v);
+    for (k, v) in &vars {
+        hash_str(&mut hasher, "k", k);
+        hash_str(&mut hasher, "v", v);
     }
     hasher.update(b"\0");
+    hash_str(&mut hasher, "repo_raw", repo_raw.as_str());
 
-    // Ensure repo_root_of consistency.
-    hash_str(
-        &mut hasher,
-        "repo_raw",
-        repo_root_of(&adapter.project_dir).as_str(),
-    );
+    // XDG-free child environment: identical except excluding XDG_CACHE_HOME
+    // and XDG_CONFIG_HOME (domain-separated; used only when proven agnostic).
+    xdg_free_hasher.update(b"vci-cargo-build-receipt-xdgfree-v1\0env:");
+    let filtered_count = vars
+        .iter()
+        .filter(|(k, _)| !XDG_CACHE_VARS.contains(&k.as_str()))
+        .count();
+    xdg_free_hasher.update((filtered_count as u64).to_le_bytes());
+    for (k, v) in &vars {
+        if !XDG_CACHE_VARS.contains(&k.as_str()) {
+            hash_str(&mut xdg_free_hasher, "k", k);
+            hash_str(&mut xdg_free_hasher, "v", v);
+        }
+    }
+    xdg_free_hasher.update(b"\0");
+    hash_str(&mut xdg_free_hasher, "repo_raw", repo_raw.as_str());
 
-    Some(hex::encode(hasher.finalize()))
+    Some(EnvKeys {
+        strict: hex::encode(hasher.finalize()),
+        xdg_free: hex::encode(xdg_free_hasher.finalize()),
+    })
 }
 
 pub(crate) fn feature_graph_digest(graph: &PkgFeatureGraph) -> Option<String> {
@@ -827,11 +887,21 @@ enum ReceiptVerdict {
     Valid { cargo_mtime_unchanged: bool },
 }
 
+fn receipt_has_build_or_proc_macro(arts: &[Artifact], runs: &[BuildRun]) -> bool {
+    !runs.is_empty()
+        || arts.iter().any(|a| {
+            a.kind
+                .iter()
+                .any(|k| k == "custom-build" || k == "proc-macro")
+        })
+}
+
 fn verify_receipt(
     receipt: &BuildReceipt,
     kind: ReceiptKind,
     pkg: &Package,
     graph_digest: &str,
+    require_xdg_agnostic: bool,
     ctx: &RunCtx,
     cache: &mut VerifyCache,
 ) -> ReceiptVerdict {
@@ -840,6 +910,11 @@ fn verify_receipt(
         || receipt.pkg_name != pkg.name
         || receipt.pkg_version != pkg.version
         || receipt.feature_graph_digest != graph_digest
+    {
+        return ReceiptVerdict::Invalid;
+    }
+    if require_xdg_agnostic
+        && (!receipt.xdg_agnostic || receipt_has_build_or_proc_macro(&receipt.arts, &receipt.runs))
     {
         return ReceiptVerdict::Invalid;
     }
@@ -966,6 +1041,7 @@ pub(crate) fn build_receipt(
     rustc_used_val: Option<String>,
     used_sysroot: Option<Utf8PathBuf>,
     doc_spec: Option<DocSpec>,
+    env: &ChildEnv,
     ctx: &RunCtx,
 ) -> Option<BuildReceipt> {
     let target_dir = ctx.ws.target_dir.as_path();
@@ -973,6 +1049,7 @@ pub(crate) fn build_receipt(
     let mut in_repo_by_id: BTreeMap<String, Utf8PathBuf> = BTreeMap::new();
     let mut in_repo_dirs: BTreeMap<Utf8PathBuf, String> = BTreeMap::new();
     let mut external_dirs: Vec<Utf8PathBuf> = Vec::new();
+    let mut xdg_agnostic = !receipt_has_build_or_proc_macro(&arts, &runs);
 
     for a in &arts {
         let pid = parse_pkgid(&a.package_id)?;
@@ -1009,6 +1086,23 @@ pub(crate) fn build_receipt(
             }
         }
         let Some(pkg_dir) = in_repo_by_id.get(a.package_id.as_str()) else {
+            if xdg_agnostic {
+                match depinfo::dep_info_for(&a.filenames) {
+                    Some(d) => match &*ctx.dep_info(&d) {
+                        Ok(info) => {
+                            if info
+                                .env
+                                .iter()
+                                .any(|k| XDG_CACHE_VARS.contains(&k.as_str()))
+                            {
+                                xdg_agnostic = false;
+                            }
+                        }
+                        Err(_) => xdg_agnostic = false,
+                    },
+                    None => xdg_agnostic = false,
+                }
+            }
             continue;
         };
         let d = depinfo::dep_info_for(&a.filenames)?;
@@ -1017,6 +1111,13 @@ pub(crate) fn build_receipt(
         let Ok(info) = &*info else {
             return None;
         };
+        if info
+            .env
+            .iter()
+            .any(|k| XDG_CACHE_VARS.contains(&k.as_str()))
+        {
+            xdg_agnostic = false;
+        }
         let is_build_or_pm = a
             .kind
             .iter()
@@ -1111,6 +1212,16 @@ pub(crate) fn build_receipt(
                 output_paths.insert(p);
             }
         }
+        if xdg_agnostic {
+            for k in XDG_CACHE_VARS {
+                if let Some(v) = CargoAdapter::child_var(env, k)
+                    && (ds.rustdoc.as_str().contains(&v) || ds.args.iter().any(|a| a.contains(&v)))
+                {
+                    xdg_agnostic = false;
+                    break;
+                }
+            }
+        }
     }
 
     let mut extra_inputs = Vec::with_capacity(extra_paths.len());
@@ -1142,6 +1253,7 @@ pub(crate) fn build_receipt(
         used_sysroot,
         doc_spec,
         input_stat_digest,
+        xdg_agnostic,
     })
 }
 
@@ -1185,6 +1297,42 @@ fn receipt_conflicts_with_dirty(
     })
 }
 
+/// Look up and verify a receipt under the XDG-agnostic key first (requiring
+/// `receipt.xdg_agnostic == true` and zero build scripts / proc-macros), then
+/// fall back to the strict full-environment key.
+#[allow(clippy::too_many_arguments)]
+fn load_verified_receipt(
+    dirs: &[Utf8PathBuf],
+    env_keys: &EnvKeys,
+    kind: ReceiptKind,
+    pkg: &Package,
+    graph_digest: &str,
+    ctx: &RunCtx,
+    cache: &mut VerifyCache,
+    stale_keys: &mut Vec<String>,
+) -> Option<(String, BuildReceipt, bool)> {
+    for (env_key, require_xdg_agnostic) in [(&env_keys.xdg_free, true), (&env_keys.strict, false)] {
+        let key = receipt_key(env_key, kind, pkg, graph_digest);
+        if let Some(receipt) = read_checked_cache::<BuildReceipt>(dirs, &key) {
+            match verify_receipt(
+                &receipt,
+                kind,
+                pkg,
+                graph_digest,
+                require_xdg_agnostic,
+                ctx,
+                cache,
+            ) {
+                ReceiptVerdict::Valid {
+                    cargo_mtime_unchanged,
+                } => return Some((key, receipt, cargo_mtime_unchanged)),
+                ReceiptVerdict::Invalid => stale_keys.push(key),
+            }
+        }
+    }
+    None
+}
+
 /// Inspect existing receipts in `<target_dir>/.vci-receipts/v1/` and partition
 /// `all_clean_pkgs` into cryptographically verified packages (which skip both
 /// `cargo clean -p` and `cargo test --no-run` / `cargo test --doc`) and dirty
@@ -1202,7 +1350,7 @@ pub(crate) fn plan_receipts(
         return None;
     }
     let mut cache = VerifyCache::new(&ctx.target_dir);
-    let env_key = build_env_key_with_sysroot(adapter, env, ctx, cache.used_sysroot.as_deref())?;
+    let env_keys = build_env_keys_with_sysroot(adapter, env, ctx, cache.used_sysroot.as_deref())?;
 
     let mut member_pkg_by_lock: BTreeMap<usize, usize> = BTreeMap::new();
     let mut member_lock_by_dir: BTreeMap<Utf8PathBuf, usize> = BTreeMap::new();
@@ -1263,29 +1411,27 @@ pub(crate) fn plan_receipts(
             dirty_non_doc_roots.insert(nv);
             continue;
         };
-        let key = receipt_key(&env_key, ReceiptKind::RootTest, pkg, &gd);
-        if let Some(receipt) = read_checked_cache::<BuildReceipt>(&dirs, &key) {
-            match verify_receipt(&receipt, ReceiptKind::RootTest, pkg, &gd, ctx, &mut cache) {
-                ReceiptVerdict::Valid {
+        if let Some((key, receipt, cargo_mtime_unchanged)) = load_verified_receipt(
+            &dirs,
+            &env_keys,
+            ReceiptKind::RootTest,
+            pkg,
+            &gd,
+            ctx,
+            &mut cache,
+            &mut stale_keys,
+        ) {
+            verified_roots.insert(
+                canon_dir.clone(),
+                VerifiedRoot {
+                    canon_dir: canon_dir.clone(),
+                    pkg_name_ver: nv,
+                    graph,
+                    receipt,
+                    key,
                     cargo_mtime_unchanged,
-                } => {
-                    verified_roots.insert(
-                        canon_dir.clone(),
-                        VerifiedRoot {
-                            canon_dir: canon_dir.clone(),
-                            pkg_name_ver: nv,
-                            graph,
-                            receipt,
-                            key,
-                            cargo_mtime_unchanged,
-                        },
-                    );
-                }
-                ReceiptVerdict::Invalid => {
-                    stale_keys.push(key);
-                    dirty_non_doc_roots.insert(nv);
-                }
-            }
+                },
+            );
         } else {
             dirty_non_doc_roots.insert(nv);
         }
@@ -1301,31 +1447,29 @@ pub(crate) fn plan_receipts(
         let Some(gd) = feature_graph_digest(&graph) else {
             continue;
         };
-        let key = receipt_key(&env_key, ReceiptKind::DocTest, pkg, &gd);
-        if let Some(receipt) = read_checked_cache::<BuildReceipt>(&dirs, &key) {
-            match verify_receipt(&receipt, ReceiptKind::DocTest, pkg, &gd, ctx, &mut cache) {
-                ReceiptVerdict::Valid {
+        if let Some((key, receipt, cargo_mtime_unchanged)) = load_verified_receipt(
+            &dirs,
+            &env_keys,
+            ReceiptKind::DocTest,
+            pkg,
+            &gd,
+            ctx,
+            &mut cache,
+            &mut stale_keys,
+        ) && let Some(doc_spec) = receipt.doc_spec.clone()
+        {
+            verified_docs.insert(
+                canon_dir.clone(),
+                VerifiedDoc {
+                    canon_dir: canon_dir.clone(),
+                    pkg_name_ver: nv,
+                    graph,
+                    receipt,
+                    doc_spec,
+                    key,
                     cargo_mtime_unchanged,
-                } => {
-                    if let Some(doc_spec) = receipt.doc_spec.clone() {
-                        verified_docs.insert(
-                            canon_dir.clone(),
-                            VerifiedDoc {
-                                canon_dir: canon_dir.clone(),
-                                pkg_name_ver: nv,
-                                graph,
-                                receipt,
-                                doc_spec,
-                                key,
-                                cargo_mtime_unchanged,
-                            },
-                        );
-                    }
-                }
-                ReceiptVerdict::Invalid => {
-                    stale_keys.push(key);
-                }
-            }
+                },
+            );
         }
     }
 
@@ -1448,16 +1592,18 @@ pub(crate) fn plan_receipts(
                 dirty_pkgs.insert(nv);
                 continue;
             };
-            let dep_key = receipt_key(&env_key, ReceiptKind::DepLib, pkg, &dep_gd);
-            if let Some(receipt) = read_checked_cache::<BuildReceipt>(&dirs, &dep_key) {
-                if matches!(
-                    verify_receipt(&receipt, ReceiptKind::DepLib, pkg, &dep_gd, ctx, &mut cache),
-                    ReceiptVerdict::Valid { .. }
-                ) {
-                    verified_dep_pkgs.extend(receipt.in_repo_pkgs);
-                    continue;
-                }
-                stale_keys.push(dep_key);
+            if let Some((_, receipt, _)) = load_verified_receipt(
+                &dirs,
+                &env_keys,
+                ReceiptKind::DepLib,
+                pkg,
+                &dep_gd,
+                ctx,
+                &mut cache,
+                &mut stale_keys,
+            ) {
+                verified_dep_pkgs.extend(receipt.in_repo_pkgs);
+                continue;
             }
             dirty_pkgs.insert(nv);
         }
@@ -1567,7 +1713,7 @@ pub(crate) fn write_fresh_receipts(
         return;
     }
     let (_, used_sysroot) = rustc_info(&ctx.target_dir);
-    let Some(env_key) = build_env_key_with_sysroot(adapter, env, ctx, used_sysroot.as_deref())
+    let Some(env_keys) = build_env_keys_with_sysroot(adapter, env, ctx, used_sysroot.as_deref())
     else {
         return;
     };
@@ -1592,7 +1738,7 @@ pub(crate) fn write_fresh_receipts(
         canon: &canon,
     };
 
-    let mut written_keys: BTreeSet<String> = BTreeSet::new();
+    let mut written_targets: BTreeSet<(u8, String, String)> = BTreeSet::new();
 
     for rec in fresh_batches {
         if !clean_pkg_dirs.contains(&rec.canon_dir) {
@@ -1606,71 +1752,79 @@ pub(crate) fn write_fresh_receipts(
         // 1) RootTest receipt (for warm-up root builds).
         if rec.is_root_test
             && let Some(gd) = feature_graph_digest(&rec.graph)
+            && written_targets.insert((0, pkg.id.clone(), gd.clone()))
+            && let Some((pkg_arts, pkg_runs)) = slice_package_batch(
+                ReceiptKind::RootTest,
+                pkg,
+                &rec.graph,
+                &rec.arts,
+                &rec.runs,
+                ctx,
+            )
+            && let Some(receipt) = build_receipt(
+                ReceiptKind::RootTest,
+                pkg,
+                &rec.graph,
+                &gd,
+                pkg_arts,
+                pkg_runs,
+                rec.rustc_used.clone(),
+                used_sysroot.clone(),
+                None,
+                env,
+                ctx,
+            )
+            && receipt
+                .in_repo_dirs
+                .keys()
+                .all(|d| !failed_pkg_dirs.contains(d))
         {
-            let key = receipt_key(&env_key, ReceiptKind::RootTest, pkg, &gd);
-            if written_keys.insert(key.clone())
-                && let Some((pkg_arts, pkg_runs)) = slice_package_batch(
-                    ReceiptKind::RootTest,
-                    pkg,
-                    &rec.graph,
-                    &rec.arts,
-                    &rec.runs,
-                    ctx,
-                )
-                && let Some(receipt) = build_receipt(
-                    ReceiptKind::RootTest,
-                    pkg,
-                    &rec.graph,
-                    &gd,
-                    pkg_arts,
-                    pkg_runs,
-                    rec.rustc_used.clone(),
-                    used_sysroot.clone(),
-                    None,
-                    ctx,
-                )
-                && receipt
-                    .in_repo_dirs
-                    .keys()
-                    .all(|d| !failed_pkg_dirs.contains(d))
-            {
-                write_checked_cache(&dirs, &key, &receipt);
-            }
+            let env_key = if receipt.xdg_agnostic {
+                &env_keys.xdg_free
+            } else {
+                &env_keys.strict
+            };
+            let key = receipt_key(env_key, ReceiptKind::RootTest, pkg, &gd);
+            write_checked_cache(&dirs, &key, &receipt);
         }
 
         // 2) DocTest receipt (for clean `cargo test --doc -v` runs).
         if let Some(doc_spec) = &rec.doc_spec
             && let Some(gd) = feature_graph_digest(&rec.graph)
+            && written_targets.insert((1, pkg.id.clone(), gd.clone()))
+            && let Some((doc_arts, doc_runs)) = slice_package_batch(
+                ReceiptKind::DocTest,
+                pkg,
+                &rec.graph,
+                &rec.arts,
+                &rec.runs,
+                ctx,
+            )
+            && let Some(receipt) = build_receipt(
+                ReceiptKind::DocTest,
+                pkg,
+                &rec.graph,
+                &gd,
+                doc_arts,
+                doc_runs,
+                rec.rustc_used.clone(),
+                used_sysroot.clone(),
+                Some(doc_spec.clone()),
+                env,
+                ctx,
+            )
+            && receipt
+                .in_repo_dirs
+                .keys()
+                .all(|d| !failed_pkg_dirs.contains(d))
         {
-            let key = receipt_key(&env_key, ReceiptKind::DocTest, pkg, &gd);
-            if written_keys.insert(key.clone())
-                && let Some((doc_arts, doc_runs)) = slice_package_batch(
-                    ReceiptKind::DocTest,
-                    pkg,
-                    &rec.graph,
-                    &rec.arts,
-                    &rec.runs,
-                    ctx,
-                )
-                && let Some(receipt) = build_receipt(
-                    ReceiptKind::DocTest,
-                    pkg,
-                    &rec.graph,
-                    &gd,
-                    doc_arts,
-                    doc_runs,
-                    rec.rustc_used.clone(),
-                    used_sysroot.clone(),
-                    Some(doc_spec.clone()),
-                    ctx,
-                )
-                && receipt
-                    .in_repo_dirs
-                    .keys()
-                    .all(|d| !failed_pkg_dirs.contains(d))
-            {
-                write_checked_cache(&dirs, &key, &receipt);
-            }
+            let env_key = if receipt.xdg_agnostic {
+                &env_keys.xdg_free
+            } else {
+                &env_keys.strict
+            };
+            let key = receipt_key(env_key, ReceiptKind::DocTest, pkg, &gd);
+            write_checked_cache(&dirs, &key, &receipt);
         }
 
         // 3) DepLib receipts for every workspace member compiled as a non-test
@@ -1697,12 +1851,16 @@ pub(crate) fn write_fresh_receipts(
             let Some(dep_gd) = feature_graph_digest(&dep_graph) else {
                 continue;
             };
-            let dep_key = receipt_key(&env_key, ReceiptKind::DepLib, dep_pkg, &dep_gd);
-            if !written_keys.insert(dep_key.clone()) {
+            if !written_targets.insert((2, dep_pkg.id.clone(), dep_gd.clone())) {
                 continue;
             }
+            let dep_key_xdg =
+                receipt_key(&env_keys.xdg_free, ReceiptKind::DepLib, dep_pkg, &dep_gd);
+            let dep_key_strict =
+                receipt_key(&env_keys.strict, ReceiptKind::DepLib, dep_pkg, &dep_gd);
             if already_verified.contains(&(dep_pkg.name.clone(), dep_pkg.version.clone()))
-                && dirs[0].join(format!("{dep_key}.json")).is_file()
+                && (dirs[0].join(format!("{dep_key_xdg}.json")).is_file()
+                    || dirs[0].join(format!("{dep_key_strict}.json")).is_file())
             {
                 continue;
             }
@@ -1723,12 +1881,18 @@ pub(crate) fn write_fresh_receipts(
                 rec.rustc_used.clone(),
                 used_sysroot.clone(),
                 None,
+                env,
                 ctx,
             ) && receipt
                 .in_repo_dirs
                 .keys()
                 .all(|d| !failed_pkg_dirs.contains(d))
             {
+                let dep_key = if receipt.xdg_agnostic {
+                    dep_key_xdg
+                } else {
+                    dep_key_strict
+                };
                 write_checked_cache(&dirs, &dep_key, &receipt);
             }
         }
@@ -2403,5 +2567,118 @@ fn checks_c() {
         let c_doc = r6.files.iter().find(|o| o.test_id == "c#doc").unwrap();
         assert_eq!(c_doc.result.as_ref().unwrap().state, "passed");
         assert!(c_doc.taints.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xdg_agnostic_receipts_and_in_target_tc_reuse_across_xdg_while_build_rs_and_option_env_stay_strict()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let ws = root.join("ws");
+        let xdg1 = root.join("xdg-1");
+        let xdg2 = root.join("xdg-2");
+        std::fs::create_dir_all(&xdg1).unwrap();
+        std::fs::create_dir_all(&xdg2).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join("pure/src")).unwrap();
+        std::fs::create_dir_all(ws.join("with_build/src")).unwrap();
+        std::fs::create_dir_all(ws.join("reads_xdg/src")).unwrap();
+
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"pure\", \"with_build\", \"reads_xdg\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("pure/Cargo.toml"),
+            "[package]\nname = \"pure\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("pure/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+
+        std::fs::write(
+            ws.join("with_build/Cargo.toml"),
+            "[package]\nname = \"with_build\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("with_build/build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join("with_build/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+
+        std::fs::write(
+            ws.join("reads_xdg/Cargo.toml"),
+            "[package]\nname = \"reads_xdg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("reads_xdg/src/lib.rs"),
+            "#[test] fn ok() { let _ = option_env!(\"XDG_CACHE_HOME\"); }\n",
+        )
+        .unwrap();
+
+        assert!(
+            Command::new("cargo")
+                .args(["generate-lockfile", "--offline"])
+                .current_dir(&ws)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let env1 = test_env(&[("XDG_CACHE_HOME", xdg1.as_str())]);
+        let env2 = test_env(&[("XDG_CACHE_HOME", xdg2.as_str())]);
+        let units = vec![
+            "pure#lib".to_owned(),
+            "with_build#lib".to_owned(),
+            "reads_xdg#lib".to_owned(),
+        ];
+
+        // 1) Initial clean run under xdg1 builds all three and writes receipts + in-target tc/.
+        let a1 = CargoAdapter::new(&ws);
+        let r1 = a1.run_collect(&units, &env1).unwrap();
+        assert_eq!(r1.exit_code, Some(0));
+        assert!(r1.files.iter().all(|o| o.taints.is_empty()));
+
+        // 2) Switch to brand-new empty xdg2:
+        //    - in-target direct-tc cache should hit when direct toolchain is active;
+        //    - `pure#lib` MUST hit its XDG-agnostic receipt (not dirty!);
+        //    - `with_build#lib` (build.rs) and `reads_xdg#lib` (`option_env!("XDG_CACHE_HOME")`)
+        //      MUST stay strict and be marked dirty!
+        let a2 = CargoAdapter::new(&ws);
+        let shared2 = a2.shared_ctx(&env2);
+        if let Some(d) = shared2.direct_toolchain(&env2) {
+            assert!(
+                a2.read_direct_tc_cache(&env2, d, &shared2).is_some(),
+                "empty xdg2 should hit in-target verified direct-tc cache"
+            );
+        }
+        let ctx2 = a2.run_ctx(&env2).unwrap();
+        let pkgs2 = super::super::lane::clean_packages_for_units(&units, &a2.project_dir, &ctx2);
+        let plan2 = plan_receipts(&a2, &units, &env2, &ctx2, &pkgs2).unwrap();
+        assert!(
+            plan2
+                .verified_pkgs
+                .contains(&("pure".into(), "0.1.0".into())),
+            "pure crate without build.rs/proc-macro/XDG env dep should reuse receipt across XDG_CACHE_HOME"
+        );
+        assert!(
+            !plan2.dirty_pkgs.contains(&("pure".into(), "0.1.0".into())),
+            "pure should not be dirty: {:?}",
+            plan2.dirty_pkgs
+        );
+        assert!(
+            plan2
+                .dirty_pkgs
+                .contains(&("with_build".into(), "0.1.0".into())),
+            "build.rs crate must stay strict when XDG_CACHE_HOME changes: {:?}",
+            plan2.dirty_pkgs
+        );
+        assert!(
+            plan2
+                .dirty_pkgs
+                .contains(&("reads_xdg".into(), "0.1.0".into())),
+            "crate with option_env!(\"XDG_CACHE_HOME\") must stay strict: {:?}",
+            plan2.dirty_pkgs
+        );
     }
 }

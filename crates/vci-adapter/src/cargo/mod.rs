@@ -54,6 +54,7 @@ mod lane;
 mod receipt;
 pub(crate) mod scan;
 pub(crate) mod sources;
+mod workspace;
 
 use std::borrow::Borrow;
 use std::cell::RefCell;
@@ -1483,6 +1484,7 @@ impl CargoAdapter {
     /// the cargo binary (rustup's proxies and distribution packages install
     /// them side by side; a different `rustc` earlier on PATH is not what
     /// cargo runs), else `rustc` on PATH.
+    #[cfg(test)]
     fn rustc_for(&self, env: &ChildEnv) -> OsString {
         if let Some(ctx) = self.shared_ctx.get_if_present(&EnvKey::from_child_env(env)) {
             return ctx.rustc.clone();
@@ -1616,6 +1618,9 @@ impl CargoAdapter {
 
     fn load_workspace(&self, env: &ChildEnv) -> Result<Workspace, AdapterError> {
         let ctx = self.shared_ctx(env);
+        if let Some(ws) = workspace::try_load_direct_workspace(self, env, &ctx) {
+            return Ok(ws);
+        }
         let mut cache_key = if self.cache_bucket_has_dir(env, CARGO_WORKSPACE_CACHE_BUCKET) {
             let key = self.workspace_cache_key_with_ctx(env, &ctx);
             if let Some(k) = &key
@@ -1645,8 +1650,9 @@ impl CargoAdapter {
                 let probe_cached = (self.cache_bucket_has_dir(env, CARGO_PROBE_CACHE_BUCKET)
                     && self
                         .probe_cache_key_with_ctx(env, &ctx)
-                        .is_some_and(|k| self.read_probe_cache(&k, env).is_some()))
-                    || (self.cache_bucket_has_dir(env, CARGO_DIRECT_TC_CACHE_BUCKET)
+                        .is_some_and(|k| self.read_probe_cache_with_ctx(&k, env, &ctx).is_some()))
+                    || ((self.cache_bucket_has_dir(env, CARGO_DIRECT_TC_CACHE_BUCKET)
+                        || self.in_target_tc_dir(env, &ctx).is_some_and(|p| p.is_dir()))
                         && self.read_direct_tc_cache(env, d, &ctx).is_some());
                 let spawned = (!probe_cached).then(|| self.spawn_direct_probe(d, env));
                 let _ = ctx.early_probe.set(Mutex::new(spawned));
@@ -1716,7 +1722,7 @@ impl CargoAdapter {
         let mut cache_key = if self.cache_bucket_has_dir(env, CARGO_PROBE_CACHE_BUCKET) {
             let key = self.probe_cache_key_with_ctx(env, &ctx);
             if let Some(k) = &key
-                && let Some(probe) = self.read_probe_cache(k, env)
+                && let Some(probe) = self.read_probe_cache_with_ctx(k, env, &ctx)
             {
                 return Ok(probe);
             }
@@ -1792,11 +1798,14 @@ impl CargoAdapter {
         };
 
         let cached_direct = direct.and_then(|d| {
-            self.cache_bucket_has_dir(env, CARGO_DIRECT_TC_CACHE_BUCKET)
+            let has_dir = self.cache_bucket_has_dir(env, CARGO_DIRECT_TC_CACHE_BUCKET)
+                || self.in_target_tc_dir(env, &ctx).is_some_and(|p| p.is_dir());
+            has_dir
                 .then(|| self.read_direct_tc_cache(env, d, &ctx))
                 .flatten()
         });
         let (cargo_text, rustc_out, (sysroot, plain)) = if let Some(hit) = cached_direct {
+            let _ = ctx.direct_tc_hit.set(hit.clone());
             (hit.cargo_vv, hit.rustc_vv, (hit.sysroot, hit.plain_cfg))
         } else {
             let mut early = if let Some(d) = direct {
@@ -1860,13 +1869,10 @@ impl CargoAdapter {
                     self.output(&mut c, "rustc")
                         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 });
-                let sys_cfg = if early_syscfg.is_some() {
-                    // Drain `rustc --print sysroot --print cfg` immediately on its own
-                    // thread so `overlap_prep` never delays reaping or its trace span.
-                    let sys_handle = sc.spawn(move || {
-                        let mut noop = || {};
-                        probe_sysroot_and_cfg(early_syscfg, &mut noop)
-                    });
+                let mut overlap_prep = || {
+                    // While `cargo -vV`, `rustc -vV`, and `rustc --print sysroot --print cfg`
+                    // run in parallel in the OS kernel, compute the probe cache key and
+                    // direct binary identities for free off the critical path.
                     if deferred_key.is_none() {
                         deferred_key = Some(self.probe_cache_key_with_ctx(env, &ctx));
                     }
@@ -1874,24 +1880,8 @@ impl CargoAdapter {
                         let _ = d.rustc_id();
                         let _ = d.cargo_id();
                     }
-                    sys_handle
-                        .join()
-                        .unwrap_or_else(|e| std::panic::resume_unwind(e))
-                } else {
-                    let mut overlap_prep = || {
-                        // While `cargo -vV`, `rustc -vV`, and `rustc --print sysroot --print cfg`
-                        // run in parallel in the OS kernel, compute the probe cache key and
-                        // direct binary identities for free off the critical path.
-                        if deferred_key.is_none() {
-                            deferred_key = Some(self.probe_cache_key_with_ctx(env, &ctx));
-                        }
-                        if let Some(d) = direct {
-                            let _ = d.rustc_id();
-                            let _ = d.cargo_id();
-                        }
-                    };
-                    probe_sysroot_and_cfg(None, &mut overlap_prep)
                 };
+                let sys_cfg = probe_sysroot_and_cfg(early_syscfg, &mut overlap_prep);
                 let cargo_text = match (warm_cargo, cargo_spawn) {
                     (Some(t), _) => t,
                     (None, Some(h)) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?,
@@ -1902,6 +1892,12 @@ impl CargoAdapter {
             })?;
             cache_key = deferred_key;
             if let Some(d) = direct {
+                let _ = ctx.direct_tc_hit.set(DirectTcHit {
+                    cargo_vv: raw.0.clone(),
+                    rustc_vv: raw.1.clone(),
+                    sysroot: raw.2.0.clone(),
+                    plain_cfg: raw.2.1.clone(),
+                });
                 self.write_direct_tc_cache(env, d, &ctx, &raw.0, &raw.1, &raw.2.0, &raw.2.1);
             }
             raw
@@ -2713,6 +2709,7 @@ impl<K, V> Default for Memo<K, V> {
 impl<K: Eq + Hash, V: Clone> Memo<K, V> {
     /// Return a previously computed value for `key` without triggering
     /// initialization if absent.
+    #[cfg(test)]
     fn get_if_present<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -2943,6 +2940,7 @@ struct CargoDirectTcCacheEntry {
     cargo_id: NativeBinaryIdentity,
 }
 
+#[derive(Debug, Clone)]
 struct DirectTcHit {
     cargo_vv: String,
     rustc_vv: String,
@@ -3580,6 +3578,7 @@ struct SharedEnvCtx {
     rustup: OnceLock<Option<RustupCtx>>,
     configs: OnceLock<CargoConfigsCtx>,
     direct_tc: OnceLock<Option<DirectToolchain>>,
+    direct_tc_hit: OnceLock<DirectTcHit>,
     early_probe_claimed: AtomicBool,
     early_probe: OnceLock<Mutex<Option<SpawnedDirectProbe>>>,
 }
@@ -3656,6 +3655,7 @@ impl SharedEnvCtx {
             rustup: OnceLock::new(),
             configs: OnceLock::new(),
             direct_tc: OnceLock::new(),
+            direct_tc_hit: OnceLock::new(),
             early_probe_claimed: AtomicBool::new(false),
             early_probe: OnceLock::new(),
         }
@@ -4995,19 +4995,42 @@ impl CargoAdapter {
         })
     }
 
+    #[cfg(test)]
     fn read_probe_cache(&self, key: &CargoCacheKey, env: &ChildEnv) -> Option<Probe> {
+        let ctx = self.shared_ctx(env);
+        self.read_probe_cache_with_ctx(key, env, &ctx)
+    }
+
+    fn read_probe_cache_with_ctx(
+        &self,
+        key: &CargoCacheKey,
+        env: &ChildEnv,
+        ctx: &SharedEnvCtx,
+    ) -> Option<Probe> {
         let dirs = self.cache_dirs_for(env, CARGO_PROBE_CACHE_BUCKET, key.portable);
         let entry = read_checked_cache::<CargoProbeCacheEntry>(&dirs, &key.key)?;
         if stat_fingerprint(Path::new(&entry.sysroot))? != entry.sysroot_stat {
             return None;
         }
-        if native_binary_identity_at(&sysroot_bin(&entry.sysroot, "rustc"))? != entry.sysroot_rustc
-        {
+        let direct = ctx
+            .direct_toolchain(env)
+            .filter(|d| d.sysroot.as_str() == entry.sysroot);
+        let rustc_ok = match direct.and_then(DirectToolchain::rustc_id) {
+            Some(id) => id == &entry.sysroot_rustc,
+            None => {
+                native_binary_identity_at(&sysroot_bin(&entry.sysroot, "rustc"))?
+                    == entry.sysroot_rustc
+            }
+        };
+        if !rustc_ok {
             return None;
         }
         let cargo_bin = sysroot_bin(&entry.sysroot, "cargo");
         let cargo_ok = match &entry.sysroot_cargo {
-            Some(expected) => native_binary_identity_at(&cargo_bin).as_ref() == Some(expected),
+            Some(expected) => match direct.and_then(DirectToolchain::cargo_id) {
+                Some(id) => id == expected,
+                None => native_binary_identity_at(&cargo_bin).as_ref() == Some(expected),
+            },
             None => !cargo_bin.exists(),
         };
         if !cargo_ok {
@@ -5161,13 +5184,37 @@ impl CargoAdapter {
         Some((hex::encode(hasher.finalize()), sysroot_stat))
     }
 
+    fn in_target_tc_dir(&self, env: &ChildEnv, ctx: &SharedEnvCtx) -> Option<Utf8PathBuf> {
+        if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) || receipt::build_cache_disabled(env) {
+            return None;
+        }
+        let target_dir = self
+            .workspace
+            .get()
+            .and_then(|r| r.as_ref().ok())
+            .map(|ws| ws.target_dir.clone())
+            .or_else(|| {
+                workspace::resolve_target_dir(&self.project_dir, env, &ctx.cargo_configs(env).files)
+            })?;
+        Some(
+            target_dir
+                .join(VCI_TARGET_SUBDIR)
+                .join(receipt::RECEIPT_TC_DIR_REL),
+        )
+    }
+
     fn read_direct_tc_cache(
         &self,
         env: &ChildEnv,
         direct: &DirectToolchain,
         ctx: &SharedEnvCtx,
     ) -> Option<DirectTcHit> {
-        let dirs = self.cache_dirs_for(env, CARGO_DIRECT_TC_CACHE_BUCKET, true);
+        let mut dirs = self.cache_dirs_for(env, CARGO_DIRECT_TC_CACHE_BUCKET, true);
+        if let Some(in_target) = self.in_target_tc_dir(env, ctx)
+            && in_target.is_dir()
+        {
+            dirs.push(in_target);
+        }
         if !dirs.iter().any(|d| d.is_dir()) {
             return None;
         }
@@ -5191,7 +5238,7 @@ impl CargoAdapter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_direct_tc_cache(
+    fn build_direct_tc_cache_entry(
         &self,
         env: &ChildEnv,
         direct: &DirectToolchain,
@@ -5200,16 +5247,12 @@ impl CargoAdapter {
         rustc_vv: &str,
         sysroot: &Utf8Path,
         plain_cfg: &[String],
-    ) {
+    ) -> Option<(String, CargoDirectTcCacheEntry)> {
         if sysroot != direct.sysroot {
-            return;
+            return None;
         }
-        let Some((key, sysroot_stat)) = self.direct_tc_cache_key(env, direct, ctx) else {
-            return;
-        };
-        let (Some(rustc_id), Some(cargo_id)) = (direct.rustc_id(), direct.cargo_id()) else {
-            return;
-        };
+        let (key, sysroot_stat) = self.direct_tc_cache_key(env, direct, ctx)?;
+        let (rustc_id, cargo_id) = (direct.rustc_id()?, direct.cargo_id()?);
         if plain_cfg.iter().any(|c| {
             contains_clone_path(c, &self.project_dir, &self.raw_project_dir, &ctx.repo_root)
         }) || contains_clone_path(
@@ -5223,19 +5266,88 @@ impl CargoAdapter {
             &self.raw_project_dir,
             &ctx.repo_root,
         ) {
+            return None;
+        }
+        Some((
+            key,
+            CargoDirectTcCacheEntry {
+                cargo_vv: cargo_vv.to_owned(),
+                rustc_vv: rustc_vv.to_owned(),
+                sysroot: sysroot.to_string(),
+                plain_cfg: plain_cfg.to_vec(),
+                sysroot_stat,
+                rustc_id: rustc_id.clone(),
+                cargo_id: cargo_id.clone(),
+            },
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_direct_tc_cache(
+        &self,
+        env: &ChildEnv,
+        direct: &DirectToolchain,
+        ctx: &SharedEnvCtx,
+        cargo_vv: &str,
+        rustc_vv: &str,
+        sysroot: &Utf8Path,
+        plain_cfg: &[String],
+    ) {
+        let Some((key, entry)) = self
+            .build_direct_tc_cache_entry(env, direct, ctx, cargo_vv, rustc_vv, sysroot, plain_cfg)
+        else {
+            return;
+        };
+        let mut dirs = self.cache_dirs_for(env, CARGO_DIRECT_TC_CACHE_BUCKET, true);
+        if let Some(in_target) = self.in_target_tc_dir(env, ctx)
+            && in_target.parent().is_some_and(Utf8Path::is_dir)
+        {
+            dirs.push(in_target);
+        }
+        write_checked_cache(&dirs, &key, &entry);
+    }
+
+    /// Persist a live-verified `CargoDirectTcCacheEntry` inside
+    /// `<target_dir>/.vci-receipts/v1/tc/` when receipts exist there, so a
+    /// subsequent run with an empty or different `XDG_CACHE_HOME` reuses the
+    /// warm target directory with zero `rustc`/`cargo` probe spawns.
+    fn write_in_target_direct_tc(&self, env: &ChildEnv, ctx: &RunCtx) {
+        if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) || receipt::build_cache_disabled(env) {
             return;
         }
-        let entry = CargoDirectTcCacheEntry {
-            cargo_vv: cargo_vv.to_owned(),
-            rustc_vv: rustc_vv.to_owned(),
-            sysroot: sysroot.to_string(),
-            plain_cfg: plain_cfg.to_vec(),
-            sysroot_stat,
-            rustc_id: rustc_id.clone(),
-            cargo_id: cargo_id.clone(),
+        if !ctx.target_dir.join(receipt::RECEIPT_DIR_REL).is_dir() {
+            return;
+        }
+        let Some(direct) = ctx.shared_ctx.direct_toolchain(env) else {
+            return;
         };
-        let dirs = self.cache_dirs_for(env, CARGO_DIRECT_TC_CACHE_BUCKET, true);
-        write_checked_cache(&dirs, &key, &entry);
+        let tc_dir = ctx.target_dir.join(receipt::RECEIPT_TC_DIR_REL);
+        if let Some((key, _)) = self.direct_tc_cache_key(env, direct, &ctx.shared_ctx)
+            && tc_dir.join(format!("{key}.json")).is_file()
+        {
+            return;
+        }
+        let Some(hit) = ctx
+            .shared_ctx
+            .direct_tc_hit
+            .get()
+            .cloned()
+            .or_else(|| self.read_direct_tc_cache(env, direct, &ctx.shared_ctx))
+        else {
+            return;
+        };
+        let Some((key, entry)) = self.build_direct_tc_cache_entry(
+            env,
+            direct,
+            &ctx.shared_ctx,
+            &hit.cargo_vv,
+            &hit.rustc_vv,
+            &hit.sysroot,
+            &hit.plain_cfg,
+        ) else {
+            return;
+        };
+        write_checked_cache(&[tc_dir], &key, &entry);
     }
 
     fn direct_proxy_env(
@@ -5827,6 +5939,7 @@ impl Adapter for CargoAdapter {
                 &failed_pkg_dirs,
                 &verified_pkgs,
             );
+            self.write_in_target_direct_tc(env, &ctx);
         }
         let exit = fold_exit(results.iter().map(|(c, _)| *c));
         Ok(RunOutput {
@@ -6309,6 +6422,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let mut base_vars: Vec<(OsString, OsString)> = vec![
             ("XDG_CACHE_HOME".into(), cache.as_str().into()),
             ("CARGO_NET_OFFLINE".into(), "true".into()),
+            (workspace::CARGO_DIRECT_WORKSPACE_ENV.into(), "0".into()),
         ];
         for k in [
             "PATH",
@@ -6506,6 +6620,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             ("HOME".into(), home.as_str().into()),
             ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
             ("CARGO_NET_OFFLINE".into(), "true".into()),
+            (workspace::CARGO_DIRECT_WORKSPACE_ENV.into(), "0".into()),
         ];
         for k in ["PATH", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"] {
             if let Some(v) = std::env::var_os(k) {
@@ -7423,23 +7538,39 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             }
         }
         let env: ChildEnv = Some(base_vars.clone());
-        let a = CargoAdapter::new(&ws);
-        let shared = a.shared_ctx(&env);
-        let Some(direct) = shared.direct_toolchain(&env) else {
+        let a_direct = CargoAdapter::new(&ws);
+        let shared_direct = a_direct.shared_ctx(&env);
+        let Some(direct) = shared_direct.direct_toolchain(&env) else {
             return;
         };
 
-        // Calling list_test_files first on empty XDG triggers early direct probe spawns
-        // concurrently with cargo metadata; subsequent tool_versions_with_env reaps them.
-        let files = a.list_test_files(&env).unwrap();
-        assert!(!files.is_empty());
+        // Direct Cargo.toml workspace discovery resolves demo/cargo-app without
+        // spawning `cargo metadata` or triggering early probe spawns from load_workspace.
+        let direct_files = a_direct.list_test_files(&env).unwrap();
+        assert!(!direct_files.is_empty());
+        assert!(
+            !shared_direct.early_probe_claimed.load(Ordering::Acquire),
+            "direct Cargo.toml discovery should not spawn cargo metadata or early probes"
+        );
+
+        // On the fallback path (`VCI_CARGO_DIRECT_WORKSPACE=0`), calling list_test_files
+        // first on empty XDG triggers early direct probe spawns concurrently with cargo
+        // metadata; subsequent tool_versions_with_env reaps them.
+        let mut fallback_vars = base_vars.clone();
+        fallback_vars.push((workspace::CARGO_DIRECT_WORKSPACE_ENV.into(), "0".into()));
+        let fallback_env: ChildEnv = Some(fallback_vars);
+        let a = CargoAdapter::new(&ws);
+        let shared = a.shared_ctx(&fallback_env);
+        let files = a.list_test_files(&fallback_env).unwrap();
+        assert_eq!(files, direct_files);
         assert!(
             shared.early_probe_claimed.load(Ordering::Acquire),
-            "load_workspace should claim early direct probe on cold XDG"
+            "fallback load_workspace should claim early direct probe on cold XDG"
         );
-        let tv = a.tool_versions_with_env(&env).unwrap();
+        let tv = a.tool_versions_with_env(&fallback_env).unwrap();
         assert!(
-            a.read_direct_tc_cache(&env, direct, &shared).is_some(),
+            a.read_direct_tc_cache(&fallback_env, direct, &shared)
+                .is_some(),
             "run_probe should populate cargo-direct-tc-v1 XDG cache"
         );
 
