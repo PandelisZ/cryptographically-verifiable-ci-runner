@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -37,6 +38,16 @@ const DIRECT_PROBE_ENV: &str = "VCI_RAILS_DIRECT_PROBE";
 const FAST_BUNDLE_ENV: &str = "VCI_RAILS_FAST_BUNDLE";
 const RAILS_DIRECT_PROBE_CACHE_BUCKET: &str = "rails-direct-probe-v2";
 const RAILS_FAST_BUNDLE_CACHE_BUCKET: &str = "rails-fast-bundle-v2";
+const RAILS_INODE_SHA256_CACHE_BUCKET: &str = "rails-so-sha256-v1";
+/// Minimum regular-file byte size eligible for the XDG inode->SHA-256 cache.
+/// Small files (`.rb`, `.gemspec`) are faster to read and hash directly than
+/// to look up in a separate cache file; large native `.so` extensions
+/// (>= 256 KiB) benefit substantially across repeated cross-clone verifications.
+const INODE_SHA256_MIN_BYTES: u64 = 256 * 1024;
+/// Minimum total bytes beyond the single largest file before spawning worker
+/// threads to parallelize SHA-256 hashing. Avoids thread-spawn overhead when
+/// only one `.so` plus tiny `.rb`/`.gemspec` files need hashing.
+const PARALLEL_HASH_MIN_REMAINING_BYTES: u64 = 512 * 1024;
 const RUBY_PROBE_FILE: &str = "vci_probe.rb";
 const RSPEC_GEMS: &[&str] = &[
     "rspec-core",
@@ -2200,44 +2211,322 @@ pub(crate) fn collect_relocatable_tracked_file_at(
     )
 }
 
-pub(crate) fn verify_relocatable_tracked_file(
-    entry: &RelocatableTrackedFile,
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedInodeSha256 {
+    written_at_sec: i64,
+    stat: StatFingerprint,
+    sha256: String,
+}
+
+/// Derive sibling `rails-so-sha256-v1` XDG cache directories from any existing
+/// `rails-*` cache bucket directories.
+pub(crate) fn inode_sha256_cache_dirs(bucket_dirs: &[Utf8PathBuf]) -> Vec<Utf8PathBuf> {
+    let mut out = Vec::with_capacity(bucket_dirs.len());
+    for d in bucket_dirs {
+        if let Some(parent) = d.parent() {
+            let sibling = parent.join(RAILS_INODE_SHA256_CACHE_BUCKET);
+            if !out.contains(&sibling) {
+                out.push(sibling);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn inode_sha256_key(st: &StatFingerprint) -> String {
+    format!("{:016x}-{:016x}", st.dev, st.ino)
+}
+
+#[cfg(unix)]
+fn lookup_cached_inode_sha256(dirs: &[Utf8PathBuf], st: &StatFingerprint) -> Option<String> {
+    if dirs.is_empty() || st.ino == 0 || st.size < INODE_SHA256_MIN_BYTES {
+        return None;
+    }
+    let key = inode_sha256_key(st);
+    let entry: CachedInodeSha256 = read_checked_cache(dirs, &key)?;
+    if entry.stat == *st && !is_stat_racy(st, entry.written_at_sec) {
+        Some(entry.sha256)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn lookup_cached_inode_sha256(_dirs: &[Utf8PathBuf], _st: &StatFingerprint) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn store_cached_inode_sha256(dirs: &[Utf8PathBuf], st: &StatFingerprint, sha256: &str) {
+    if dirs.is_empty() || st.ino == 0 || st.size < INODE_SHA256_MIN_BYTES {
+        return;
+    }
+    let written_at_sec = current_unix_secs();
+    if is_stat_racy(st, written_at_sec) {
+        return;
+    }
+    let key = inode_sha256_key(st);
+    let entry = CachedInodeSha256 {
+        written_at_sec,
+        stat: st.clone(),
+        sha256: sha256.to_owned(),
+    };
+    write_checked_cache(dirs, &key, &entry);
+}
+
+#[cfg(not(unix))]
+fn store_cached_inode_sha256(_dirs: &[Utf8PathBuf], _st: &StatFingerprint, _sha256: &str) {}
+
+pub(crate) fn sha256_file_hex_cached(
+    path: &Path,
+    st: &StatFingerprint,
+    digest_dirs: &[Utf8PathBuf],
+) -> Option<String> {
+    if let Some(hit) = lookup_cached_inode_sha256(digest_dirs, st) {
+        return Some(hit);
+    }
+    let got = sha256_file_hex(path)?;
+    store_cached_inode_sha256(digest_dirs, st, &got);
+    Some(got)
+}
+
+#[cfg(unix)]
+fn is_same_inode(st: &StatFingerprint, expected: &StatFingerprint) -> bool {
+    st.ino != 0 && st == expected
+}
+
+#[cfg(not(unix))]
+fn is_same_inode(_st: &StatFingerprint, _expected: &StatFingerprint) -> bool {
+    false
+}
+
+/// Verify a batch of [`RelocatableTrackedFile`] entries, running any required
+/// content-hash checks in parallel (largest files first) across available CPU
+/// threads with fail-closed early abort. Returns `Some(any_relocated)` on full
+/// success, or `None` if any file fails verification.
+pub(crate) fn verify_relocatable_tracked_files_parallel(
+    entries: &[(&RelocatableTrackedFile, bool)],
     project_dir: &Utf8Path,
     repo_root: &Utf8Path,
     written_at_sec: i64,
-    reject_symlinks: bool,
-) -> bool {
-    let resolved = entry.path.resolve(project_dir, repo_root);
-    if reject_symlinks {
-        let Ok(lmeta) = std::fs::symlink_metadata(&resolved) else {
-            return false;
-        };
-        if !lmeta.file_type().is_file() {
-            return false;
+    digest_dirs: &[Utf8PathBuf],
+) -> Option<bool> {
+    let mut relocated = false;
+    let mut need_hash: Vec<(PathBuf, StatFingerprint, &str)> = Vec::new();
+    for &(entry, reject_symlinks) in entries {
+        let resolved = entry.path.resolve(project_dir, repo_root);
+        if reject_symlinks {
+            let lmeta = std::fs::symlink_metadata(&resolved).ok()?;
+            if !lmeta.file_type().is_file() {
+                return None;
+            }
         }
+        let st = stat_fingerprint(&resolved)?;
+        #[cfg(unix)]
+        if (st.mode & 0o170000) != 0o100000 {
+            return None;
+        }
+        let same_origin = !entry.origin_path.is_empty()
+            && resolved.to_string_lossy().as_ref() == entry.origin_path;
+        if !same_origin {
+            relocated = true;
+        }
+        if (same_origin || is_same_inode(&st, &entry.stat))
+            && st == entry.stat
+            && !is_stat_racy(&st, written_at_sec)
+        {
+            continue;
+        }
+        if st.size != entry.stat.size {
+            return None;
+        }
+        let expected_sha256 = entry.sha256.as_deref()?;
+        need_hash.push((resolved, st, expected_sha256));
     }
-    let Some(st) = stat_fingerprint(&resolved) else {
-        return false;
+
+    if need_hash.is_empty() {
+        return Some(relocated);
+    }
+    if need_hash.len() == 1 {
+        let (resolved, st, expected) = &need_hash[0];
+        let actual = sha256_file_hex_cached(resolved, st, digest_dirs)?;
+        return (actual == *expected).then_some(relocated);
+    }
+
+    // LPT order: start the largest `.so` extensions first so no tail straggler
+    // extends the parallel wall time.
+    need_hash.sort_by_key(|a| std::cmp::Reverse(a.1.size));
+    let total_bytes: u64 = need_hash.iter().map(|a| a.1.size).sum();
+    let max_bytes = need_hash[0].1.size;
+    let remaining_bytes = total_bytes.saturating_sub(max_bytes);
+    let max_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let jobs = if remaining_bytes < PARALLEL_HASH_MIN_REMAINING_BYTES {
+        1
+    } else {
+        ((total_bytes / PARALLEL_HASH_MIN_REMAINING_BYTES) as usize)
+            .max(2)
+            .min(max_cpus)
+            .min(need_hash.len())
     };
-    #[cfg(unix)]
-    if (st.mode & 0o170000) != 0o100000 {
-        return false;
+    if jobs <= 1 {
+        for (resolved, st, expected) in &need_hash {
+            let actual = sha256_file_hex_cached(resolved, st, digest_dirs)?;
+            if actual != *expected {
+                return None;
+            }
+        }
+        return Some(relocated);
     }
-    let same_origin =
-        !entry.origin_path.is_empty() && resolved.to_string_lossy().as_ref() == entry.origin_path;
-    if same_origin && st == entry.stat && !is_stat_racy(&st, written_at_sec) {
-        return true;
+
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| {
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((resolved, st, expected)) = need_hash.get(idx) else {
+                        return;
+                    };
+                    let ok = sha256_file_hex_cached(resolved, st, digest_dirs)
+                        .is_some_and(|actual| actual == *expected);
+                    if !ok {
+                        failed.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (!failed.load(Ordering::Relaxed)).then_some(relocated)
+}
+
+/// Collect a batch of [`RelocatableTrackedFile`] entries in parallel when
+/// multiple files require SHA-256 hashing. Preserves input order.
+pub(crate) fn collect_relocatable_tracked_files_parallel(
+    items: &[(&Path, bool, Option<&str>)],
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    written_at_sec: i64,
+    digest_dirs: &[Utf8PathBuf],
+) -> Option<Vec<RelocatableTrackedFile>> {
+    if items.is_empty() {
+        return Some(Vec::new());
     }
-    if st.size != entry.stat.size {
-        return false;
+    let mut out: Vec<RelocatableTrackedFile> = Vec::with_capacity(items.len());
+    let mut need_hash: Vec<(usize, &Path)> = Vec::new();
+    for &(path, reject_symlinks, precomputed) in items {
+        let rpath = RelocatablePath::from_path(path, project_dir, repo_root)?;
+        if reject_symlinks {
+            let lmeta = std::fs::symlink_metadata(path).ok()?;
+            if !lmeta.file_type().is_file() {
+                return None;
+            }
+        }
+        let stat = stat_fingerprint(path)?;
+        #[cfg(unix)]
+        if (stat.mode & 0o170000) != 0o100000 {
+            return None;
+        }
+        #[cfg(not(unix))]
+        if !path.is_file() {
+            return None;
+        }
+        let sha256 = if rpath.is_in_repo() || is_stat_racy(&stat, written_at_sec) {
+            if let Some(sha) = precomputed {
+                Some(sha.to_owned())
+            } else {
+                need_hash.push((out.len(), path));
+                None
+            }
+        } else {
+            None
+        };
+        out.push(RelocatableTrackedFile {
+            path: rpath,
+            origin_path: path.to_string_lossy().into_owned(),
+            stat,
+            sha256,
+        });
     }
-    let Some(expected_sha256) = entry.sha256.as_deref() else {
-        return false;
+
+    if need_hash.is_empty() {
+        return Some(out);
+    }
+    if need_hash.len() == 1 {
+        let (idx, path) = need_hash[0];
+        let got = sha256_file_hex_cached(path, &out[idx].stat, digest_dirs)?;
+        out[idx].sha256 = Some(got);
+        return Some(out);
+    }
+
+    need_hash.sort_by_key(|&(idx, _)| std::cmp::Reverse(out[idx].stat.size));
+    let total_bytes: u64 = need_hash.iter().map(|&(idx, _)| out[idx].stat.size).sum();
+    let max_bytes = out[need_hash[0].0].stat.size;
+    let remaining_bytes = total_bytes.saturating_sub(max_bytes);
+    let max_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let jobs = if remaining_bytes < PARALLEL_HASH_MIN_REMAINING_BYTES {
+        1
+    } else {
+        ((total_bytes / PARALLEL_HASH_MIN_REMAINING_BYTES) as usize)
+            .max(2)
+            .min(max_cpus)
+            .min(need_hash.len())
     };
-    let Some(actual_sha256) = sha256_file_hex(&resolved) else {
-        return false;
-    };
-    actual_sha256 == expected_sha256
+    if jobs <= 1 {
+        for &(idx, path) in &need_hash {
+            let got = sha256_file_hex_cached(path, &out[idx].stat, digest_dirs)?;
+            out[idx].sha256 = Some(got);
+        }
+        return Some(out);
+    }
+
+    let results: Vec<std::sync::Mutex<Option<String>>> = (0..need_hash.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| {
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(idx, path)) = need_hash.get(pos) else {
+                        return;
+                    };
+                    match sha256_file_hex_cached(path, &out[idx].stat, digest_dirs) {
+                        Some(sha) => {
+                            if let Ok(mut g) = results[pos].lock() {
+                                *g = Some(sha);
+                            }
+                        }
+                        None => {
+                            failed.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if failed.load(Ordering::Relaxed) {
+        return None;
+    }
+    for (pos, &(idx, _)) in need_hash.iter().enumerate() {
+        out[idx].sha256 = Some(results[pos].lock().ok()?.take()?);
+    }
+    Some(out)
 }
 
 /// Deterministic SHA-256 of immediate directory entries (sorted `(name, kind,
@@ -2652,6 +2941,7 @@ fn read_direct_ruby_cache(
             rb_path.to_string_lossy().into_owned(),
             sg.sqlite3_rb_sha256.clone(),
         );
+        let digest_dirs = inode_sha256_cache_dirs(dirs);
         let mut ext_set: BTreeSet<String> =
             entry.abs_ext_files.iter().map(|f| f.path.clone()).collect();
         for rel_ext in &sg.rel_ext_files {
@@ -2663,13 +2953,19 @@ fn read_direct_ruby_cache(
             let canon_str = canon.to_string_lossy();
             let same_file =
                 !rel_ext.origin_path.is_empty() && canon_str.as_ref() == rel_ext.origin_path;
-            let stat_verified = same_file
-                && stat_fingerprint(&canon).is_some_and(|st| {
-                    st == rel_ext.stat && !is_stat_racy(&st, entry.written_at_sec)
-                });
-            if !stat_verified && sha256_file_hex(&canon).as_deref() != Some(rel_ext.sha256.as_str())
-            {
-                return None;
+            let st = stat_fingerprint(&canon)?;
+            let stat_verified = (same_file || is_same_inode(&st, &rel_ext.stat))
+                && st == rel_ext.stat
+                && !is_stat_racy(&st, entry.written_at_sec);
+            if !stat_verified {
+                if st.size != rel_ext.stat.size {
+                    return None;
+                }
+                if sha256_file_hex_cached(&canon, &st, &digest_dirs).as_deref()
+                    != Some(rel_ext.sha256.as_str())
+                {
+                    return None;
+                }
             }
             let canon_owned = canon_str.into_owned();
             output
@@ -3031,17 +3327,47 @@ fn build_fast_bundle_meta(
     tracked_paths: &[PathBuf],
     project_dir: &Utf8Path,
     repo_root: &Utf8Path,
+    digest_dirs: &[Utf8PathBuf],
 ) -> Option<FastBundleMeta> {
     let written_at_sec = current_unix_secs();
-    let mut files = Vec::with_capacity(tracked_paths.len());
-    for p in tracked_paths {
-        files.push(collect_relocatable_tracked_file_at(
-            p,
-            project_dir,
-            repo_root,
-            true,
-            written_at_sec,
-        )?);
+    let items: Vec<(&Path, bool, Option<&str>)> = tracked_paths
+        .iter()
+        .map(|p| (p.as_path(), true, None))
+        .collect();
+    let files = collect_relocatable_tracked_files_parallel(
+        &items,
+        project_dir,
+        repo_root,
+        written_at_sec,
+        digest_dirs,
+    )?;
+    Some(FastBundleMeta {
+        written_at_sec,
+        files,
+    })
+}
+
+fn refresh_fast_bundle_meta(
+    meta: &FastBundleMeta,
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+) -> Option<FastBundleMeta> {
+    let written_at_sec = current_unix_secs();
+    let mut files = Vec::with_capacity(meta.files.len());
+    for entry in &meta.files {
+        let resolved = entry.path.resolve(project_dir, repo_root);
+        let lmeta = std::fs::symlink_metadata(&resolved).ok()?;
+        if !lmeta.file_type().is_file() {
+            return None;
+        }
+        let st = stat_fingerprint(&resolved)?;
+        if st.size != entry.stat.size {
+            return None;
+        }
+        let mut updated = entry.clone();
+        updated.origin_path = resolved.to_string_lossy().into_owned();
+        updated.stat = st;
+        files.push(updated);
     }
     Some(FastBundleMeta {
         written_at_sec,
@@ -3054,30 +3380,25 @@ fn verify_fast_bundle_meta(
     tracked_paths: &[PathBuf],
     project_dir: &Utf8Path,
     repo_root: &Utf8Path,
+    digest_dirs: &[Utf8PathBuf],
 ) -> Option<bool> {
     if meta.files.len() != tracked_paths.len() {
         return None;
     }
-    let mut relocated = false;
     for (tracked, expected_path) in meta.files.iter().zip(tracked_paths.iter()) {
-        let resolved = tracked.path.resolve(project_dir, repo_root);
-        if resolved != *expected_path {
+        if tracked.path.resolve(project_dir, repo_root) != *expected_path {
             return None;
-        }
-        if !verify_relocatable_tracked_file(
-            tracked,
-            project_dir,
-            repo_root,
-            meta.written_at_sec,
-            true,
-        ) {
-            return None;
-        }
-        if tracked.origin_path != resolved.to_string_lossy() {
-            relocated = true;
         }
     }
-    Some(relocated)
+    let entries: Vec<(&RelocatableTrackedFile, bool)> =
+        meta.files.iter().map(|f| (f, true)).collect();
+    verify_relocatable_tracked_files_parallel(
+        &entries,
+        project_dir,
+        repo_root,
+        meta.written_at_sec,
+        digest_dirs,
+    )
 }
 
 fn collect_bundle_spec_and_ext_dirs(
@@ -3339,20 +3660,26 @@ pub(crate) fn resolve_fast_bundle(input: &FastBundleInput<'_>) -> Option<FastBun
 
     let cache_path = dir.join(format!("{key}.bin"));
     let meta_dirs = [dir];
+    let digest_dirs = inode_sha256_cache_dirs(&meta_dirs);
     let meta_key = format!("{key}.meta");
     let mut hit = false;
     let mut meta_valid = false;
     if cache_path.is_file()
         && verify_fast_bundle_envelope(cache_path.as_std_path())
         && let Some(meta) = read_checked_cache::<FastBundleMeta>(&meta_dirs, &meta_key)
-        && let Some(relocated) =
-            verify_fast_bundle_meta(&meta, &tracked_paths, input.project_dir, input.repo_root)
+        && let Some(relocated) = verify_fast_bundle_meta(
+            &meta,
+            &tracked_paths,
+            input.project_dir,
+            input.repo_root,
+            &digest_dirs,
+        )
     {
         hit = true;
         meta_valid = true;
         if relocated
             && let Some(refreshed) =
-                build_fast_bundle_meta(&tracked_paths, input.project_dir, input.repo_root)
+                refresh_fast_bundle_meta(&meta, input.project_dir, input.repo_root)
         {
             write_checked_cache(&meta_dirs, &meta_key, &refreshed);
         }
@@ -3370,14 +3697,18 @@ pub(crate) fn resolve_fast_bundle(input: &FastBundleInput<'_>) -> Option<FastBun
                         &tracked_paths,
                         input.project_dir,
                         input.repo_root,
+                        &digest_dirs,
                     )
                 })
                 .is_none()
         {
             let _ = std::fs::remove_file(cache_path.as_std_path());
-            if let Some(fresh_meta) =
-                build_fast_bundle_meta(&tracked_paths, input.project_dir, input.repo_root)
-            {
+            if let Some(fresh_meta) = build_fast_bundle_meta(
+                &tracked_paths,
+                input.project_dir,
+                input.repo_root,
+                &digest_dirs,
+            ) {
                 write_checked_cache(&meta_dirs, &meta_key, &fresh_meta);
             }
         }
@@ -4445,5 +4776,180 @@ BUNDLED WITH
         .expect("clone B no ext eligible");
         assert_ne!(fb_b_no_ext.cache_path, fb_a.cache_path);
         assert!(!fb_b_no_ext.hit);
+    }
+
+    #[test]
+    fn parallel_so_verification_inode_cache_and_tamper_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let repo_a = base.join("clone-a");
+        let repo_b = base.join("clone-b");
+        let proj_a = repo_a.join("demo/rspec-app");
+        let proj_b = repo_b.join("demo/rspec-app");
+        let ext_a = proj_a.join("vendor/bundle/ruby/3.4.0/extensions");
+        let ext_b = proj_b.join("vendor/bundle/ruby/3.4.0/extensions");
+        std::fs::create_dir_all(&ext_a).unwrap();
+        std::fs::create_dir_all(&ext_b).unwrap();
+
+        let bucket_dir = base.join("xdg/vci/rails-light-v3");
+        let digest_dirs = inode_sha256_cache_dirs(std::slice::from_ref(&bucket_dir));
+        assert_eq!(digest_dirs.len(), 1);
+        assert!(digest_dirs[0].ends_with(RAILS_INODE_SHA256_CACHE_BUCKET));
+
+        // Create 24 >=256 KiB synthetic .so files in both clones (distinct inodes).
+        let mut paths_a = Vec::new();
+        let mut paths_b = Vec::new();
+        for i in 0..24u8 {
+            let mut payload = vec![i.wrapping_mul(17).wrapping_add(3); 270_336];
+            payload[0] = i;
+            let pa = ext_a.join(format!("ext_{i:02}.so"));
+            let pb = ext_b.join(format!("ext_{i:02}.so"));
+            std::fs::write(&pa, &payload).unwrap();
+            std::fs::write(&pb, &payload).unwrap();
+            paths_a.push(pa.into_std_path_buf());
+            paths_b.push(pb.into_std_path_buf());
+        }
+
+        let written_at_sec = current_unix_secs();
+        let items: Vec<(&Path, bool, Option<&str>)> =
+            paths_a.iter().map(|p| (p.as_path(), false, None)).collect();
+        let tracked = collect_relocatable_tracked_files_parallel(
+            &items,
+            &proj_a,
+            &repo_a,
+            written_at_sec,
+            &digest_dirs,
+        )
+        .expect("collect 24 .so entries");
+        assert_eq!(tracked.len(), 24);
+        assert!(tracked.iter().all(|t| t.sha256.is_some()));
+
+        let refs: Vec<(&RelocatableTrackedFile, bool)> =
+            tracked.iter().map(|t| (t, false)).collect();
+        // Cross-clone parallel verification must succeed and report relocated=true.
+        assert_eq!(
+            verify_relocatable_tracked_files_parallel(
+                &refs,
+                &proj_b,
+                &repo_b,
+                written_at_sec,
+                &digest_dirs,
+            ),
+            Some(true)
+        );
+
+        // Same-size 1-byte tamper of any .so must fail closed.
+        let target = &paths_b[17];
+        let mut tampered = std::fs::read(target).unwrap();
+        let orig_len = tampered.len();
+        tampered[4096] ^= 0xff;
+        assert_eq!(tampered.len(), orig_len);
+        std::fs::write(target, &tampered).unwrap();
+        assert_eq!(
+            verify_relocatable_tracked_files_parallel(
+                &refs,
+                &proj_b,
+                &repo_b,
+                written_at_sec,
+                &digest_dirs,
+            ),
+            None,
+            "same-size 1-byte .so tamper must fail closed"
+        );
+
+        // Restore original bytes -> passes again.
+        tampered[4096] ^= 0xff;
+        std::fs::write(target, &tampered).unwrap();
+        assert_eq!(
+            verify_relocatable_tracked_files_parallel(
+                &refs,
+                &proj_b,
+                &repo_b,
+                written_at_sec,
+                &digest_dirs,
+            ),
+            Some(true)
+        );
+
+        // Exercise the non-racy inode->SHA-256 fast-path cache + tamper resistance.
+        #[cfg(unix)]
+        {
+            let st_b0 = stat_fingerprint(&paths_b[0]).unwrap();
+            let key_b0 = inode_sha256_key(&st_b0);
+            let future_written = st_b0.mtime_sec.max(st_b0.ctime_sec) + 10;
+            let good_sha = tracked[0].sha256.clone().unwrap();
+            write_checked_cache(
+                &digest_dirs,
+                &key_b0,
+                &CachedInodeSha256 {
+                    written_at_sec: future_written,
+                    stat: st_b0.clone(),
+                    sha256: good_sha.clone(),
+                },
+            );
+            assert_eq!(
+                lookup_cached_inode_sha256(&digest_dirs, &st_b0).as_deref(),
+                Some(good_sha.as_str())
+            );
+
+            // Corrupting the cached envelope must fail closed and fall back to real SHA-256.
+            let cache_file = digest_dirs[0].join(format!("{key_b0}.json"));
+            std::fs::write(&cache_file, b"{corrupted json").unwrap();
+            assert!(lookup_cached_inode_sha256(&digest_dirs, &st_b0).is_none());
+            assert_eq!(
+                sha256_file_hex_cached(&paths_b[0], &st_b0, &digest_dirs).as_deref(),
+                Some(good_sha.as_str())
+            );
+
+            // Hardlink (same inode) into clone-c before collecting stat so both
+            // paths share the exact (dev, ino, ctime, mtime, size, mode) inode.
+            // With non-racy written_at_sec, clone-c verifies via the same-inode
+            // fast path even when sha256 is absent, and fails closed if replaced
+            // with different same-size content.
+            let repo_c = base.join("clone-c");
+            let proj_c = repo_c.join("demo/rspec-app");
+            let ext_c = proj_c.join("vendor/bundle/ruby/3.4.0/extensions");
+            std::fs::create_dir_all(&ext_c).unwrap();
+            let hardlinked = ext_c.join("ext_00.so");
+            std::fs::hard_link(&paths_a[0], &hardlinked).unwrap();
+            let mut no_sha_entry = collect_relocatable_tracked_file_at(
+                &paths_a[0],
+                &proj_a,
+                &repo_a,
+                false,
+                written_at_sec,
+            )
+            .unwrap();
+            no_sha_entry.sha256 = None;
+            let non_racy_written =
+                no_sha_entry.stat.mtime_sec.max(no_sha_entry.stat.ctime_sec) + 10;
+            assert_eq!(
+                verify_relocatable_tracked_files_parallel(
+                    &[(&no_sha_entry, false)],
+                    &proj_c,
+                    &repo_c,
+                    non_racy_written,
+                    &digest_dirs,
+                ),
+                Some(true),
+                "hardlinked same-inode non-racy file must hit fast path"
+            );
+            // Replacing hardlink with a new same-size tampered inode must fail closed.
+            std::fs::remove_file(&hardlinked).unwrap();
+            let mut bad = std::fs::read(&paths_a[0]).unwrap();
+            bad[0] ^= 0xff;
+            std::fs::write(&hardlinked, &bad).unwrap();
+            assert_eq!(
+                verify_relocatable_tracked_files_parallel(
+                    &[(&no_sha_entry, false)],
+                    &proj_c,
+                    &repo_c,
+                    non_racy_written,
+                    &digest_dirs,
+                ),
+                None,
+                "replaced hardlink must fail closed"
+            );
+        }
     }
 }

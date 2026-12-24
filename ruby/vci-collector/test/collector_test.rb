@@ -3912,8 +3912,11 @@ class CollectorTest < Minitest::Test
       %i[profile iseq_cache batch_core batch_slots native openssl_hooks db minitest rspec fast_bundle output_core gem_verify probe].each do |sec|
         raise "section \#{sec} loaded eagerly" if VciCollector::Lazy.loaded?(sec)
       end
-      # Calling into lazy sections on demand loads them cleanly and preserves __FILE__ + line numbers.
+      # Json lives in the eager head so Batch.status never loads :output_core.
       raise "json failed" unless VciCollector::Json.dump({ a: 1 }) == '{"a":1}'
+      raise "output_core loaded by Json.dump" if VciCollector::Lazy.loaded?(:output_core)
+      # Calling into lazy sections on demand loads them cleanly and preserves __FILE__ + line numbers.
+      VciCollector::Output.lines_of([], [], {}, {}, {}, {}, [], {}, {}, {}, {}, {}, {}, nil) rescue nil
       raise "output_core not loaded" unless VciCollector::Lazy.loaded?(:output_core)
       raise "probe loaded unnecessarily" if VciCollector::Lazy.loaded?(:probe)
       raise "probe ruby_version failed" if VciCollector::Probe.ruby_version.empty?
@@ -3947,12 +3950,22 @@ class CollectorTest < Minitest::Test
     assert_equal ids, file_rows.map { |l| l["id"] }, out[:said]
     assert_equal [0, 0], file_rows.map { |l| l["exit"] }, out[:said]
 
-    # Verify Output.write! fires Batch.signal_tests_done! before Lazy.load!(:output_core).
+    # Verify Output.write! fires Batch.signal_tests_done! before Lazy.load!(:output_core)
+    # and disables GC before loading :output_core, restoring GC afterwards.
     script = <<~RUBY
       r, w = IO.pipe
       VciCollector::Batch.instance_variable_set(:@tests_done_w, w)
       VciCollector::Batch.define_singleton_method(:on?) { true }
       VciCollector::Batch.define_singleton_method(:disconnect) { nil }
+      gc_disabled_at_load = nil
+      orig_load = VciCollector::Lazy.method(:load!)
+      VciCollector::Lazy.define_singleton_method(:load!) do |sec|
+        if sec == :output_core
+          # GC.disable returns true when GC was already disabled.
+          gc_disabled_at_load = ::GC.disable
+        end
+        orig_load.call(sec)
+      end
       VciCollector::Batch.define_singleton_method(:signal_tests_done!) do
         raise "output_core loaded before signal_tests_done!" if VciCollector::Lazy.loaded?(:output_core)
         @tests_done_w.write("D")
@@ -3961,6 +3974,9 @@ class CollectorTest < Minitest::Test
       end
       VciCollector::Output.write!(0)
       raise "expected D signal" unless r.read(1) == "D"
+      raise "expected GC disabled before loading :output_core" unless gc_disabled_at_load == true
+      raise "expected GC re-enabled after Output.write!" if ::GC.disable == true
+      ::GC.enable
       r.close
       puts "SIGNAL_BEFORE_TEARDOWN_OK"
     RUBY
