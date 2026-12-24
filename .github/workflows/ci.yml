@@ -1405,9 +1405,9 @@ jobs:
           trap 'rm -f "$json" "$err_log" "$out_longest" "$out_slow" "$out_libsql" "$out_conf" "$out_other" "$out_doc"' EXIT
           "$libsql_bin" --exact "$longest_test" --test-threads=1 >"$out_longest" 2>&1 &
           p_longest=$!
-          "$libsql_bin" --exact "${slow_tests[@]}" --test-threads=8 >"$out_slow" 2>&1 &
+          "$libsql_bin" --exact "${slow_tests[@]}" --test-threads=11 >"$out_slow" 2>&1 &
           p_slow=$!
-          "$libsql_bin" "${skip_args[@]}" --test-threads=4 >"$out_libsql" 2>&1 &
+          "$libsql_bin" "${skip_args[@]}" --test-threads=6 >"$out_libsql" 2>&1 &
           p_libsql=$!
           p_conf=""
           if [ -n "$conf_bin" ]; then

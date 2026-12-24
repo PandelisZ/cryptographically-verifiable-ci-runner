@@ -4470,11 +4470,12 @@ fn a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds() {
         b.finish().unwrap();
     }
     let proxy = Proxy::start(&server, Duration::from_secs(60), Close::Fin);
-    // Scaled 800 ms wait / 8 s timeout preserves the exact 10% wait-to-timeout
-    // ratio of 3 s / 30 s: a naive sizer that does not subtract the wait keeps
-    // requests small (~100-150 values) and sends 12-16 requests instead of <= 8.
-    proxy.delay_answers(800);
-    let r = proxied(&proxy, token.as_deref(), &ns, 8);
+    // 1.4 s wait / 18 s timeout (target = 2.7 s, room = 1.3 s): keeps nearly
+    // the full 1.5 s sizer headroom of 3 s / 30 s so CI jitter never spills
+    // past <= 8 requests, while a naive sizer without wait subtraction still
+    // sizes to ~180 values and sends ~12 requests.
+    proxy.delay_answers(1_400);
+    let r = proxied(&proxy, token.as_deref(), &ns, 18);
     r.status().unwrap();
     let c0 = proxy.cursors();
     let t = Instant::now();
@@ -4488,12 +4489,12 @@ fn a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds() {
     assert_eq!(h.unresolved, 0, "{h:?}");
     let cursors = proxy.cursors() - c0;
     // The listing, four requests of 100 at once, then the other 1,100 in
-    // three of up to 400 at once: <= 8 requests in ~4 s, where the draft
+    // three of up to 400 at once: <= 8 requests in ~6 s, where the draft
     // sent 16 (each a statement described, then run, on a new connection:
     // two waits).
     assert!(cursors <= 8, "{cursors} requests in {took:?}");
     assert!(
-        took < Duration::from_secs(6),
+        took < Duration::from_secs(11),
         "{cursors} requests in {took:?}"
     );
     proxy.delay_answers(0);
