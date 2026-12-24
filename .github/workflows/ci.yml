@@ -2357,7 +2357,7 @@ jobs:
           fi
           p_non_pg_rest=""
           if [ "${#non_pg_rest[@]}" -gt 0 ]; then
-            "$bin" --exact "${non_pg_rest[@]}" --test-threads=3 >"$out_non_pg_rest" 2>&1 &
+            nice -n 5 "$bin" --exact "${non_pg_rest[@]}" --test-threads=2 >"$out_non_pg_rest" 2>&1 &
             p_non_pg_rest=$!
           fi
 
@@ -2369,7 +2369,7 @@ jobs:
               p_pg_slow=$!
             fi
             if [ "${#pg_rest[@]}" -gt 0 ]; then
-              "$bin" --exact "${pg_rest[@]}" --test-threads=2 >"$out_pg_rest" 2>&1 &
+              nice -n 5 "$bin" --exact "${pg_rest[@]}" --test-threads=2 >"$out_pg_rest" 2>&1 &
               p_pg_rest=$!
             fi
           else
