@@ -252,8 +252,12 @@ type ModulesFlightSlot = Arc<OnceLock<Result<InstalledExternals, String>>>;
 pub struct GoAdapter {
     raw_project_dir: Utf8PathBuf,
     project_dir: Utf8PathBuf,
+    project_dir_is_canonical: bool,
+    repo_root: Utf8PathBuf,
     go: OsString,
     probe: OnceLock<Result<GoEnv, String>>,
+    goroot_check: Mutex<Option<(String, GoRootCheck)>>,
+    modules_mem: Mutex<Option<(String, InstalledExternals)>>,
     modules_flight: Mutex<BTreeMap<String, ModulesFlightSlot>>,
     #[cfg(test)]
     spawns: AtomicUsize,
@@ -323,21 +327,42 @@ impl GoAdapter {
     /// `project_dir` must be absolute (it is canonicalised if possible).
     pub fn new(project_dir: &Utf8Path) -> Self {
         let raw_project_dir = project_dir.to_owned();
-        let project_dir = project_dir
-            .canonicalize_utf8()
-            .unwrap_or_else(|_| project_dir.to_owned());
+        let (project_dir, project_dir_is_canonical) = match project_dir.canonicalize_utf8() {
+            Ok(canon) => (canon, true),
+            Err(_) => (project_dir.to_owned(), false),
+        };
+        let repo_root = repo_root_of(&project_dir);
         let go = std::env::var_os(GO_BIN_ENV)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "go".into());
         Self {
             raw_project_dir,
             project_dir,
+            project_dir_is_canonical,
+            repo_root,
             go,
             probe: OnceLock::new(),
+            goroot_check: Mutex::new(None),
+            modules_mem: Mutex::new(None),
             modules_flight: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             spawns: AtomicUsize::new(0),
         }
+    }
+
+    fn capture_goroot_check_cached(&self, goroot: &str) -> Option<GoRootCheck> {
+        {
+            let guard = self.goroot_check.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((cached_root, cached)) = guard.as_ref()
+                && cached_root == goroot
+            {
+                return Some(cached.clone());
+            }
+        }
+        let check = capture_goroot_check(goroot)?;
+        let mut guard = self.goroot_check.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some((goroot.to_owned(), check.clone()));
+        Some(check)
     }
 
     /// `go <args>` in the project dir with `env` applied.
@@ -496,16 +521,30 @@ impl GoAdapter {
 
     /// `go list -e -deps -test -json=<DEPS_FIELDS> <patterns>`.
     /// Naming the exact fields of [`golist::GoPackage`] avoids computing
-    /// staleness (`Stale`/`StaleReason`), `Target`/`Export`/`BuildID`, and
-    /// VCS stamping that vci does not read.
+    /// staleness (`Stale`/`StaleReason`) and `Target`/`Export`/`BuildID`;
+    /// `-buildvcs=false` (Go 1.18+) skips `git status` / `git log` stamping on
+    /// the synthetic test main package that vci never reads.
+    #[cfg(test)]
     fn list_deps(
         &self,
         patterns: &[String],
         env: &ChildEnv,
     ) -> Result<Vec<golist::GoPackage>, String> {
+        self.list_deps_with_buildvcs(patterns, env, true)
+    }
+
+    fn list_deps_with_buildvcs(
+        &self,
+        patterns: &[String],
+        env: &ChildEnv,
+        buildvcs_false: bool,
+    ) -> Result<Vec<golist::GoPackage>, String> {
         let mut cmd = self.go_probe_cmd(env);
+        cmd.arg("list");
+        if buildvcs_false {
+            cmd.arg("-buildvcs=false");
+        }
         cmd.args([
-            "list",
             "-e",
             "-deps",
             "-test",
@@ -705,6 +744,14 @@ fn unsupported_goflag(goflags: &str) -> Option<&'static str> {
                 return Some("-compiler: only the gc toolchain is identified by the Go version");
             }
             "gccgoflags" => return Some("-gccgoflags: only the gc toolchain is supported"),
+            "buildvcs"
+                if !matches!(
+                    value,
+                    "false" | "0" | "f" | "F" | "FALSE" | "False" | "auto"
+                ) =>
+            {
+                return Some("-buildvcs=true embeds git VCS metadata that vci does not hash");
+            }
             "asmflags" | "gcflags" | "ldflags" => {
                 const PATHY: &[&str] = &[
                     "/",
@@ -742,6 +789,50 @@ fn goflags_sets_p(goflags: &str) -> bool {
             .unwrap_or(f);
         f == "p" || f.starts_with("p=")
     })
+}
+
+/// True when `GOFLAGS` already sets `-buildvcs` / `--buildvcs`, so `go test`
+/// does not receive a duplicate flag.
+fn goflags_sets_buildvcs(goflags: &str) -> bool {
+    goflags.split_whitespace().any(|f| {
+        let f = f
+            .strip_prefix("--")
+            .or_else(|| f.strip_prefix('-'))
+            .unwrap_or(f);
+        f == "buildvcs" || f.starts_with("buildvcs=")
+    })
+}
+
+/// True when `goversion` (e.g. `go1.18`, `go1.26.2`, `go1.25rc1`) supports the
+/// `-buildvcs=false` build flag introduced in Go 1.18. Fails closed (`false`)
+/// on older or unrecognized version strings.
+fn go_supports_buildvcs(goversion: &str) -> bool {
+    let Some(rest) = goversion.strip_prefix("go") else {
+        return false;
+    };
+    let major_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if major_end == 0 {
+        return false;
+    }
+    let Ok(major) = rest[..major_end].parse::<u32>() else {
+        return false;
+    };
+    if major > 1 {
+        return true;
+    }
+    if major < 1 {
+        return false;
+    }
+    let Some(after_dot) = rest[major_end..].strip_prefix('.') else {
+        return false;
+    };
+    let minor_end = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if minor_end == 0 {
+        return false;
+    }
+    after_dot[..minor_end]
+        .parse::<u32>()
+        .is_ok_and(|minor| minor >= 18)
 }
 
 /// Explicit `$VCI_JOBS` override, if set to a positive integer.
@@ -957,11 +1048,11 @@ const GO_PROBE_CACHE_ENV: &str = "VCI_GO_PROBE_CACHE";
 const GO_PROBE_CACHE_TAG: &str = "vci-go-probe-v2";
 const GO_MODULES_CACHE_TAG: &str = "vci-go-modules-v2";
 const GO_LIST_CACHE_TAG: &str = "vci-go-list-v2";
-const GO_DEPS_CACHE_TAG: &str = "vci-go-deps-v1";
+const GO_DEPS_CACHE_TAG: &str = "vci-go-deps-v2";
 const GO_PROBE_CACHE_BUCKET: &str = "go-probe-v2";
 const GO_MODULES_CACHE_BUCKET: &str = "go-modules-v2";
 const GO_LIST_CACHE_BUCKET: &str = "go-list-v2";
-const GO_DEPS_CACHE_BUCKET: &str = "go-deps-v1";
+const GO_DEPS_CACHE_BUCKET: &str = "go-deps-v2";
 const GO_OVERLAY_CACHE_BUCKET: &str = "go-overlay-v1";
 const GO_OVERLAY_FORMAT_VERSION: &str = "vci-go-overlay-v1";
 const GO_LIST_MAX_DIRS: usize = 4096;
@@ -990,6 +1081,9 @@ struct GoCacheParts {
     hasher: Sha256,
     portable: bool,
     repo_root: Utf8PathBuf,
+    go_mod_bytes: Vec<u8>,
+    has_ancestor_go_work: bool,
+    vendor_present: bool,
 }
 
 impl GoCacheParts {
@@ -1876,6 +1970,126 @@ fn go_module_tree_digest(root: &Utf8Path) -> Option<String> {
     Some(hex::encode(h.finalize()))
 }
 
+/// Fail-closed structural digest of a Go module tree for `go-deps-v2`:
+/// hashes every directory's sorted `(name, file_type)` entries (catching any
+/// added/removed/renamed file, embed asset, subdir, or nested `go.mod`), full
+/// SHA-256 of non-`.go` build files (`go.mod`, `go.sum`, C/asm/SWIG), and for
+/// `.go` files hashes strictly the parsed import header (pre-package build
+/// constraints, `package` clause, `import` paths). Any `.go` file with
+/// `//go:embed` / `import "embed"`, unrecognized `//go:` / `//line` directives,
+/// or non-trivial header syntax hashes its full bytes fail-closed; any
+/// non-`testdata` `.go` file using `import "C"` / `#cgo`, any symlink, or an
+/// oversized tree returns `None` to fall back to live `go list`.
+fn go_deps_tree_digest(root: &Utf8Path) -> Option<String> {
+    let mut h = Sha256::new();
+    h.update(b"vci-go-deps-tree-v2\0");
+    let mut stack: Vec<PathBuf> = vec![root.as_std_path().to_path_buf()];
+    let mut dirs_seen = 0usize;
+    let mut go_files = 0usize;
+    let mut go_bytes = 0u64;
+
+    while let Some(dir) = stack.pop() {
+        dirs_seen += 1;
+        if dirs_seen > GO_LIST_MAX_DIRS {
+            return None;
+        }
+        let rel = dir
+            .strip_prefix(root.as_std_path())
+            .ok()?
+            .to_str()?
+            .replace('\\', "/");
+        let in_testdata = rel.split('/').any(|seg| seg == "testdata");
+        hash_str(&mut h, "dir", &rel);
+
+        let mut entries: Vec<(String, PathBuf, u8)> = Vec::new();
+        for ent in std::fs::read_dir(&dir).ok()? {
+            let ent = ent.ok()?;
+            let name = ent.file_name().to_str()?.to_owned();
+            if name == ".git" {
+                continue;
+            }
+            let ft = ent.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            let kind = if ft.is_dir() {
+                b'd'
+            } else if ft.is_file() {
+                b'f'
+            } else {
+                b'o'
+            };
+            entries.push((name, ent.path(), kind));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for (name, path, kind) in entries {
+            h.update((name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+            h.update([kind, 0]);
+            if kind == b'd' {
+                subdirs.push(path);
+            } else if kind == b'f' && is_go_tree_hashed_file(&name) {
+                go_files += 1;
+                if go_files > GO_LIST_MAX_GO_FILES {
+                    return None;
+                }
+                let bytes = std::fs::read(&path).ok()?;
+                go_bytes = go_bytes.saturating_add(bytes.len() as u64);
+                if go_bytes > GO_LIST_MAX_GO_BYTES {
+                    return None;
+                }
+                if name.ends_with(".go") {
+                    match golist::parse_go_deps_header(&bytes) {
+                        golist::GoDepsFileKind::Header {
+                            build_preamble,
+                            package_name,
+                            imports,
+                        } => {
+                            h.update(b"hdr:");
+                            h.update((build_preamble.len() as u64).to_le_bytes());
+                            h.update(&build_preamble);
+                            h.update(b"\0");
+                            hash_str(&mut h, "pkg", &package_name);
+                            h.update((imports.len() as u64).to_le_bytes());
+                            for imp in &imports {
+                                hash_str(&mut h, "imp", imp);
+                            }
+                        }
+                        golist::GoDepsFileKind::FullBytes => {
+                            h.update(b"full:");
+                            h.update((bytes.len() as u64).to_le_bytes());
+                            h.update(Sha256::digest(&bytes));
+                            h.update(b"\0");
+                        }
+                        golist::GoDepsFileKind::CgoBailout => {
+                            if in_testdata {
+                                h.update(b"full:");
+                                h.update((bytes.len() as u64).to_le_bytes());
+                                h.update(Sha256::digest(&bytes));
+                                h.update(b"\0");
+                            } else {
+                                return None;
+                            }
+                        }
+                    }
+                } else {
+                    h.update(b"src:");
+                    h.update((bytes.len() as u64).to_le_bytes());
+                    h.update(Sha256::digest(&bytes));
+                    h.update(b"\0");
+                }
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+
+    Some(hex::encode(h.finalize()))
+}
+
 impl GoAdapter {
     fn cache_dirs_for(&self, env: &ChildEnv, bucket: &str, portable: bool) -> Vec<Utf8PathBuf> {
         if portable {
@@ -1890,6 +2104,7 @@ impl GoAdapter {
             .map(|parts| parts.finish_tagged(self, tag))
     }
 
+    #[cfg(test)]
     fn go_deps_cache_key(&self, env: &ChildEnv, go: &GoEnv) -> Option<GoCacheKey> {
         self.go_cache_key_parts(env)
             .map(|parts| parts.finish_deps(self, go))
@@ -1906,7 +2121,7 @@ impl GoAdapter {
             }
         }
         let go_id = resolve_native_executable(&self.go, env)?;
-        let repo_root = repo_root_of(&self.project_dir);
+        let repo_root = self.repo_root.clone();
 
         let go_mod_path = self.project_dir.join("go.mod");
         let go_mod_meta = std::fs::symlink_metadata(&go_mod_path).ok()?;
@@ -1916,8 +2131,7 @@ impl GoAdapter {
         let go_mod_bytes = std::fs::read(&go_mod_path).ok()?;
 
         let mut portable = self.project_dir.is_absolute()
-            && self.project_dir.canonicalize_utf8().ok().as_deref()
-                == Some(self.project_dir.as_path())
+            && self.project_dir_is_canonical
             && !is_inside_clone(
                 Path::new(&go_id.canonical_path),
                 &self.project_dir,
@@ -1994,6 +2208,7 @@ impl GoAdapter {
         h.update(b"end-gomod-replaces\0");
 
         let mut found_ancestor_work = false;
+        let mut has_ancestor_go_work = false;
         h.update(b"ancestor-go-work:\0");
         for ancestor in self.project_dir.ancestors() {
             for name in ["go.work", "go.work.sum"] {
@@ -2002,6 +2217,9 @@ impl GoAdapter {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Ok(_) => {
                         found_ancestor_work = true;
+                        if name == "go.work" {
+                            has_ancestor_go_work = true;
+                        }
                         portable = false;
                         hash_str(&mut h, "work-path", p.as_str());
                         hash_optional_file(&mut h, name, p.as_std_path()).ok()?;
@@ -2046,7 +2264,7 @@ impl GoAdapter {
         }
 
         let vendor_dir = self.project_dir.join("vendor");
-        match std::fs::symlink_metadata(&vendor_dir) {
+        let vendor_present = match std::fs::symlink_metadata(&vendor_dir) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     portable = false;
@@ -2056,12 +2274,14 @@ impl GoAdapter {
                 } else {
                     b"vendor=no\0".as_slice()
                 });
+                true
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 h.update(b"vendor=no\0");
+                false
             }
             Err(_) => return None,
-        }
+        };
         let vendor_modules =
             read_optional_non_symlink(vendor_dir.join("modules.txt").as_std_path(), &mut portable)?;
         hash_opt_bytes(&mut h, "vendor-modules", vendor_modules.as_deref());
@@ -2072,6 +2292,9 @@ impl GoAdapter {
             hasher: h,
             portable,
             repo_root,
+            go_mod_bytes,
+            has_ancestor_go_work,
+            vendor_present,
         })
     }
 
@@ -2111,17 +2334,17 @@ impl GoAdapter {
 
     fn write_probe_cache(&self, key: &GoCacheKey, env: &ChildEnv, go: &GoEnv) {
         let goroot = go.vars.get("GOROOT").map(String::as_str).unwrap_or("");
-        let Some(goroot_check) = capture_goroot_check(goroot) else {
+        let Some(goroot_check) = self.capture_goroot_check_cached(goroot) else {
             return;
         };
         let mut vars = go.vars.clone();
         let fixed_root = if key.portable {
-            let repo_root = repo_root_of(&self.project_dir);
+            let repo_root = &self.repo_root;
             if is_inside_clone(
                 Path::new(goroot),
                 &self.project_dir,
                 &self.raw_project_dir,
-                &repo_root,
+                repo_root,
             ) {
                 return;
             }
@@ -2133,21 +2356,21 @@ impl GoAdapter {
                 &go.versions.runner,
                 &self.project_dir,
                 &self.raw_project_dir,
-                &repo_root,
+                repo_root,
             ) || contains_clone_path(
                 &go.versions.go_arch_level,
                 &self.project_dir,
                 &self.raw_project_dir,
-                &repo_root,
+                repo_root,
             ) || contains_clone_path(
                 &go.versions.go_work,
                 &self.project_dir,
                 &self.raw_project_dir,
-                &repo_root,
+                repo_root,
             ) || go.versions.go_env.iter().any(|s| {
-                contains_clone_path(s, &self.project_dir, &self.raw_project_dir, &repo_root)
+                contains_clone_path(s, &self.project_dir, &self.raw_project_dir, repo_root)
             }) || vars.values().any(|v| {
-                contains_clone_path(v, &self.project_dir, &self.raw_project_dir, &repo_root)
+                contains_clone_path(v, &self.project_dir, &self.raw_project_dir, repo_root)
             }) {
                 return;
             }
@@ -2218,16 +2441,16 @@ impl GoAdapter {
         goroot: &str,
         go_work: &str,
     ) {
-        let Some(goroot_check) = capture_goroot_check(goroot) else {
+        let Some(goroot_check) = self.capture_goroot_check_cached(goroot) else {
             return;
         };
-        let repo_root = repo_root_of(&self.project_dir);
+        let repo_root = &self.repo_root;
         if key.portable {
             if is_inside_clone(
                 Path::new(goroot),
                 &self.project_dir,
                 &self.raw_project_dir,
-                &repo_root,
+                repo_root,
             ) {
                 return;
             }
@@ -2235,9 +2458,9 @@ impl GoAdapter {
                 return;
             }
             if modules.iter().any(|(k, vs)| {
-                contains_clone_path(k, &self.project_dir, &self.raw_project_dir, &repo_root)
+                contains_clone_path(k, &self.project_dir, &self.raw_project_dir, repo_root)
                     || vs.iter().any(|v| {
-                        contains_clone_path(v, &self.project_dir, &self.raw_project_dir, &repo_root)
+                        contains_clone_path(v, &self.project_dir, &self.raw_project_dir, repo_root)
                     })
             }) {
                 return;
@@ -2265,7 +2488,7 @@ impl GoAdapter {
                         Path::new(p),
                         &self.project_dir,
                         &self.raw_project_dir,
-                        &repo_root,
+                        repo_root,
                     )
                 {
                     return;
@@ -2338,16 +2561,15 @@ impl GoAdapter {
         goroot: &str,
         go_work: &str,
     ) {
-        let Some(goroot_check) = capture_goroot_check(goroot) else {
+        let Some(goroot_check) = self.capture_goroot_check_cached(goroot) else {
             return;
         };
         if key.portable {
-            let repo_root = repo_root_of(&self.project_dir);
             if is_inside_clone(
                 Path::new(goroot),
                 &self.project_dir,
                 &self.raw_project_dir,
-                &repo_root,
+                &self.repo_root,
             ) {
                 return;
             }
@@ -2481,25 +2703,25 @@ impl GoAdapter {
         if goroot.is_empty() || gomodcache.is_empty() {
             return;
         }
-        let Some(goroot_check) = capture_goroot_check(goroot) else {
+        let Some(goroot_check) = self.capture_goroot_check_cached(goroot) else {
             return;
         };
         let Ok(goroot_canon) = std::fs::canonicalize(goroot) else {
             return;
         };
         let gomodcache_canon = std::fs::canonicalize(gomodcache).ok();
-        let repo_root = repo_root_of(&self.project_dir);
+        let repo_root = &self.repo_root;
         if key.portable {
             if is_inside_clone(
                 Path::new(goroot),
                 &self.project_dir,
                 &self.raw_project_dir,
-                &repo_root,
+                repo_root,
             ) || is_inside_clone(
                 Path::new(gomodcache),
                 &self.project_dir,
                 &self.raw_project_dir,
-                &repo_root,
+                repo_root,
             ) {
                 return;
             }
@@ -2566,7 +2788,7 @@ impl GoAdapter {
                 &serialized,
                 &self.project_dir,
                 &self.raw_project_dir,
-                &repo_root,
+                repo_root,
             ) {
                 return;
             }
@@ -2580,11 +2802,22 @@ impl GoAdapter {
         cache_key: Option<GoCacheKey>,
         env: &ChildEnv,
         probe_key: Option<GoCacheKey>,
+        skip_disk_read: bool,
     ) -> Result<InstalledExternals, AdapterError> {
         let Some(key) = cache_key else {
             return self.run_installed_externals(None, env, None);
         };
-        if let Some(cached) = self.read_modules_cache(&key, env) {
+        {
+            let guard = self.modules_mem.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((cached_key, cached)) = guard.as_ref()
+                && cached_key == &key.key
+            {
+                return Ok(cached.clone());
+            }
+        }
+        if !skip_disk_read && let Some(cached) = self.read_modules_cache(&key, env) {
+            let mut guard = self.modules_mem.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some((key.key.clone(), cached.clone()));
             return Ok(cached);
         }
         let slot = {
@@ -2611,6 +2844,10 @@ impl GoAdapter {
             if map.get(&key.key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
                 map.remove(&key.key);
             }
+        }
+        if let Ok(ref mods) = res {
+            let mut guard = self.modules_mem.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some((key.key.clone(), mods.clone()));
         }
         res.map_err(|detail| AdapterError::Parse {
             what: "go list -m -json all".into(),
@@ -3007,18 +3244,34 @@ fn decode_cached_package(
     })
 }
 
+#[cfg(test)]
 fn fast_list_env_ok(
     go_bin: &OsString,
     project_dir: &Utf8Path,
     env: &ChildEnv,
 ) -> Result<(), &'static str> {
-    if !project_dir.is_absolute()
-        || project_dir.canonicalize_utf8().ok().as_deref() != Some(project_dir)
-    {
+    fast_list_env_ok_with_parts(go_bin, project_dir, true, env, None)
+}
+
+fn fast_list_env_ok_with_parts(
+    go_bin: &OsString,
+    project_dir: &Utf8Path,
+    project_dir_is_canonical: bool,
+    env: &ChildEnv,
+    parts: Option<&GoCacheParts>,
+) -> Result<(), &'static str> {
+    if parts.is_none() {
+        if !project_dir.is_absolute()
+            || !project_dir_is_canonical
+            || project_dir.canonicalize_utf8().ok().as_deref() != Some(project_dir)
+        {
+            return Err("non-canonical project_dir");
+        }
+        if resolve_native_executable(go_bin, env).is_none() {
+            return Err("go binary unavailable");
+        }
+    } else if !project_dir.is_absolute() || !project_dir_is_canonical {
         return Err("non-canonical project_dir");
-    }
-    if resolve_native_executable(go_bin, env).is_none() {
-        return Err("go binary unavailable");
     }
     if let Some(gf) = env_var_pub(env, "GOFLAGS")
         && !gf.to_string_lossy().trim().is_empty()
@@ -3044,10 +3297,16 @@ fn fast_list_env_ok(
         }
     };
     if !gowork_off {
-        for ancestor in project_dir.ancestors() {
-            match std::fs::symlink_metadata(ancestor.join("go.work")) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                _ => return Err("ancestor go.work present"),
+        if let Some(p) = parts {
+            if p.has_ancestor_go_work {
+                return Err("ancestor go.work present");
+            }
+        } else {
+            for ancestor in project_dir.ancestors() {
+                match std::fs::symlink_metadata(ancestor.join("go.work")) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    _ => return Err("ancestor go.work present"),
+                }
             }
         }
     }
@@ -3075,6 +3334,11 @@ fn fast_list_probed_ok(go: &GoEnv) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn testlog_src_sha256() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| Sha256::digest(TESTLOG_SRC.as_bytes()).into())
+}
+
 fn overlay_cache_key(goroot: &str, goroot_check: &GoRootCheck) -> Option<String> {
     let root = Path::new(goroot);
     let src_root = root.join("src");
@@ -3089,7 +3353,7 @@ fn overlay_cache_key(goroot: &str, goroot_check: &GoRootCheck) -> Option<String>
     hash_str(&mut h, "goroot", goroot);
     h.update(serde_json::to_vec(goroot_check).ok()?);
     h.update(b"\0");
-    h.update(Sha256::digest(TESTLOG_SRC.as_bytes()));
+    h.update(testlog_src_sha256());
     h.update(b"\0");
     for rel in GO_OVERLAY_PATCHED_STDLIB {
         let meta = std::fs::metadata(src_root.join(rel)).ok()?;
@@ -3142,14 +3406,16 @@ fn verify_cached_overlay(dir: &Utf8Path, key: &str, goroot: &str) -> bool {
 }
 
 impl GoAdapter {
-    fn overlay_cache_dir(&self, env: &ChildEnv, gomodcache: &str) -> Option<Utf8PathBuf> {
+    fn overlay_cache_dir(
+        &self,
+        env: &ChildEnv,
+        gomodcache: &str,
+        gomodcache_canon: Option<&Path>,
+    ) -> Option<Utf8PathBuf> {
         if probe_cache_disabled(env, GO_PROBE_CACHE_ENV) {
             return None;
         }
-        let repo_root = repo_root_of(&self.project_dir);
-        let gomodcache_canon = (!gomodcache.is_empty())
-            .then(|| std::fs::canonicalize(gomodcache).ok())
-            .flatten();
+        let repo_root = &self.repo_root;
         let gomodcache_path = (!gomodcache.is_empty()).then(|| Path::new(gomodcache));
         for dir in go_xdg_cache_dirs(
             &self.project_dir,
@@ -3161,14 +3427,14 @@ impl GoAdapter {
                 dir.as_std_path(),
                 &self.project_dir,
                 &self.raw_project_dir,
-                &repo_root,
+                repo_root,
             ) {
                 continue;
             }
             if gomodcache_path.is_some_and(|gmc| dir.as_std_path().starts_with(gmc)) {
                 continue;
             }
-            if let Some(ref gmc_c) = gomodcache_canon
+            if let Some(gmc_c) = gomodcache_canon
                 && std::fs::canonicalize(&dir)
                     .ok()
                     .is_some_and(|c| c.starts_with(gmc_c))
@@ -3186,24 +3452,24 @@ impl GoAdapter {
         gomodcache: &str,
         env: &ChildEnv,
     ) -> Option<PreparedOverlay> {
-        let goroot_check = capture_goroot_check(goroot)?;
+        let goroot_check = self.capture_goroot_check_cached(goroot)?;
         let key = overlay_cache_key(goroot, &goroot_check)?;
-        let raw_cache_dir = self.overlay_cache_dir(env, gomodcache)?;
+        let gomodcache_canon = (!gomodcache.is_empty())
+            .then(|| std::fs::canonicalize(gomodcache).ok())
+            .flatten();
+        let raw_cache_dir = self.overlay_cache_dir(env, gomodcache, gomodcache_canon.as_deref())?;
         std::fs::create_dir_all(&raw_cache_dir).ok()?;
         let cache_dir = raw_cache_dir.canonicalize_utf8().ok()?;
-        let repo_root = repo_root_of(&self.project_dir);
         if is_inside_clone(
             cache_dir.as_std_path(),
             &self.project_dir,
             &self.raw_project_dir,
-            &repo_root,
+            &self.repo_root,
         ) {
             return None;
         }
-        if !gomodcache.is_empty()
-            && std::fs::canonicalize(gomodcache)
-                .ok()
-                .is_some_and(|gmc| cache_dir.as_std_path().starts_with(&gmc))
+        if let Some(ref gmc) = gomodcache_canon
+            && cache_dir.as_std_path().starts_with(gmc)
         {
             return None;
         }
@@ -3330,9 +3596,22 @@ impl GoAdapter {
         )
     }
 
+    #[cfg(test)]
     fn run_live_go_list(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
+        self.run_live_go_list_with_buildvcs(env, true)
+    }
+
+    fn run_live_go_list_with_buildvcs(
+        &self,
+        env: &ChildEnv,
+        buildvcs_false: bool,
+    ) -> Result<Vec<ListedFile>, AdapterError> {
         let mut cmd = self.go_probe_cmd(env);
-        cmd.args(["list", &format!("-json={}", LIST_FIELDS.join(",")), "./..."]);
+        cmd.arg("list");
+        if buildvcs_false {
+            cmd.arg("-buildvcs=false");
+        }
+        cmd.args([&format!("-json={}", LIST_FIELDS.join(",")), "./..."]);
         let out = self.output(&mut cmd)?;
         let pkgs = golist::parse_packages(&String::from_utf8_lossy(&out.stdout)).map_err(|e| {
             AdapterError::Parse {
@@ -3410,10 +3689,32 @@ impl Adapter for GoAdapter {
         let mod_key = cache_parts
             .as_ref()
             .map(|p| p.finish_tagged(self, GO_MODULES_CACHE_TAG));
-        let need_mod_prefetch = mod_key
-            .as_ref()
-            .is_some_and(|mk| self.read_modules_cache(mk, env).is_none());
-        let env_fast_ok = fast_list_env_ok(&self.go, &self.project_dir, env).is_ok();
+        let need_mod_prefetch = mod_key.as_ref().is_some_and(|mk| {
+            let mem_hit = {
+                let guard = self.modules_mem.lock().unwrap_or_else(|p| p.into_inner());
+                guard
+                    .as_ref()
+                    .is_some_and(|(cached_key, _)| cached_key == &mk.key)
+            };
+            if mem_hit {
+                return false;
+            }
+            if let Some(cached) = self.read_modules_cache(mk, env) {
+                let mut guard = self.modules_mem.lock().unwrap_or_else(|p| p.into_inner());
+                *guard = Some((mk.key.clone(), cached));
+                false
+            } else {
+                true
+            }
+        });
+        let env_fast_ok = fast_list_env_ok_with_parts(
+            &self.go,
+            &self.project_dir,
+            self.project_dir_is_canonical,
+            env,
+            cache_parts.as_ref(),
+        )
+        .is_ok();
 
         let tctx = vci_core::trace::capture();
         let (files_res, probed) = std::thread::scope(|sc| {
@@ -3431,14 +3732,16 @@ impl Adapter for GoAdapter {
                 let tctx = &tctx;
                 sc.spawn(move || {
                     let _e = tctx.enter();
-                    self.installed_externals_with_key(mk, env, pk).is_ok()
+                    self.installed_externals_with_key(mk, env, pk, true).is_ok()
                 })
             });
 
             let fast_dirs = if env_fast_ok {
                 let _s = vci_core::span!(info, "vci.adapter.go_fast_list");
-                golist::scan_module_test_dirs(
+                golist::scan_module_test_dirs_with_gomod(
                     &self.project_dir,
+                    cache_parts.as_ref().map(|p| p.go_mod_bytes.as_slice()),
+                    cache_parts.as_ref().map(|p| p.vendor_present),
                     GO_LIST_MAX_DIRS,
                     GO_LIST_MAX_GO_FILES,
                     GO_LIST_MAX_GO_BYTES,
@@ -3468,10 +3771,18 @@ impl Adapter for GoAdapter {
                         .collect();
                     (Ok(files), probed)
                 } else {
-                    (self.run_live_go_list(env), probed)
+                    let buildvcs_false = probed
+                        .as_ref()
+                        .is_none_or(|go| go_supports_buildvcs(&go.versions.runner));
+                    (
+                        self.run_live_go_list_with_buildvcs(env, buildvcs_false),
+                        probed,
+                    )
                 }
             } else {
-                let res = self.run_live_go_list(env);
+                // `go list -json=<LIST_FIELDS>` itself requires Go 1.22+, which
+                // always supports `-buildvcs=false`.
+                let res = self.run_live_go_list_with_buildvcs(env, true);
                 let probed = probe_handle
                     .and_then(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
                 if let Some(h) = mod_handle {
@@ -3523,7 +3834,7 @@ impl Adapter for GoAdapter {
         let probe_key = cache_parts
             .as_ref()
             .map(|p| p.finish_tagged(self, GO_PROBE_CACHE_TAG));
-        self.installed_externals_with_key(mod_key, env, probe_key)
+        self.installed_externals_with_key(mod_key, env, probe_key, false)
             .map(Some)
     }
 
@@ -3554,7 +3865,11 @@ impl Adapter for GoAdapter {
     /// all requested packages, with per-package log files under one temp dir
     /// (`VCI_GO_TESTLOG=<dir>/`) and per-package private `TMPDIR` subdirs.
     fn run_collect(&self, files: &[String], env: &ChildEnv) -> Result<RunOutput, AdapterError> {
-        let go = self.probe(env)?;
+        let cache_parts = self.go_cache_key_parts(env);
+        let probe_key = cache_parts
+            .as_ref()
+            .map(|p| p.finish_tagged(self, GO_PROBE_CACHE_TAG));
+        let go = self.probe_with_key(env, probe_key)?;
         let goflags = go.vars.get("GOFLAGS").cloned().unwrap_or_default();
         if let Some(why) = unsupported_goflag(&goflags) {
             return Err(AdapterError::NotFound(format!(
@@ -3590,9 +3905,13 @@ impl Adapter for GoAdapter {
         let logdir_p = utf8_tmp(&logdir)?;
         let logdir_env = format!("{}/", logdir_p.as_str().trim_end_matches('/'));
 
+        let supports_buildvcs = go_supports_buildvcs(&go.versions.runner);
         let mut cmd = self.go_cmd(env);
-        cmd.args(["test", "-count=1", "-json"])
-            .arg(format!("-overlay={overlay}"));
+        cmd.args(["test", "-count=1", "-json"]);
+        if supports_buildvcs && !goflags_sets_buildvcs(&goflags) {
+            cmd.arg("-buildvcs=false");
+        }
+        cmd.arg(format!("-overlay={overlay}"));
         if unique_patterns.len() > 1
             && !goflags_sets_p(&goflags)
             && let Some(jobs) = explicit_vci_jobs()
@@ -3604,6 +3923,7 @@ impl Adapter for GoAdapter {
             .env(TESTLOG_ENV, &logdir_env);
 
         let sorted_patterns = canonical_deps_patterns(&unique_patterns);
+        let deps_key = cache_parts.as_ref().map(|p| p.finish_deps(self, &go));
 
         let tctx = vci_core::trace::capture();
         let (out, per_pkg) = std::thread::scope(|sc| {
@@ -3611,14 +3931,14 @@ impl Adapter for GoAdapter {
             let sorted_patterns_ref = &sorted_patterns;
             let patterns_ref = &patterns;
             let go_ref = &go;
+            let deps_key_ref = &deps_key;
             let tctx_ref = &tctx;
             let analysis_handle = sc.spawn(move || {
                 let _e = tctx_ref.enter();
-                let deps_key = self.go_deps_cache_key(env, go_ref);
-                let pre_tree_digest = deps_key
+                let pre_tree_digest = deps_key_ref
                     .as_ref()
-                    .and_then(|_| go_module_tree_digest(&self.project_dir));
-                let lookup = match (&deps_key, &pre_tree_digest) {
+                    .and_then(|_| go_deps_tree_digest(&self.project_dir));
+                let lookup = match (deps_key_ref, &pre_tree_digest) {
                     (Some(key), Some(digest)) => {
                         self.read_deps_cache_partial(key, env, go_ref, sorted_patterns_ref, digest)
                     }
@@ -3626,28 +3946,36 @@ impl Adapter for GoAdapter {
                 };
                 let list_res = match lookup {
                     Some(hit) if hit.missing.is_empty() => Ok(hit.pkgs),
-                    Some(partial) => match self.list_deps(&partial.missing, env) {
-                        Ok(live_pkgs) => {
-                            let merged = golist::merge_packages(partial.pkgs, live_pkgs);
-                            if let (Some(key), Some(pre_digest)) = (&deps_key, &pre_tree_digest)
-                                && go_module_tree_digest(&self.project_dir).as_deref()
-                                    == Some(pre_digest.as_str())
-                            {
-                                let mut all_pats = partial.cached_patterns;
-                                all_pats.extend(partial.missing);
-                                self.write_deps_cache(
-                                    key, env, go_ref, &all_pats, &merged, pre_digest,
-                                );
+                    Some(partial) => {
+                        match self.list_deps_with_buildvcs(&partial.missing, env, supports_buildvcs)
+                        {
+                            Ok(live_pkgs) => {
+                                let merged = golist::merge_packages(partial.pkgs, live_pkgs);
+                                if let (Some(key), Some(pre_digest)) =
+                                    (deps_key_ref, &pre_tree_digest)
+                                    && go_deps_tree_digest(&self.project_dir).as_deref()
+                                        == Some(pre_digest.as_str())
+                                {
+                                    let mut all_pats = partial.cached_patterns;
+                                    all_pats.extend(partial.missing);
+                                    self.write_deps_cache(
+                                        key, env, go_ref, &all_pats, &merged, pre_digest,
+                                    );
+                                }
+                                Ok(merged)
                             }
-                            Ok(merged)
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
-                    },
+                    }
                     None => {
-                        let res = self.list_deps(sorted_patterns_ref, env);
+                        let res = self.list_deps_with_buildvcs(
+                            sorted_patterns_ref,
+                            env,
+                            supports_buildvcs,
+                        );
                         if let (Ok(pkgs), Some(key), Some(pre_digest)) =
-                            (&res, &deps_key, &pre_tree_digest)
-                            && go_module_tree_digest(&self.project_dir).as_deref()
+                            (&res, deps_key_ref, &pre_tree_digest)
+                            && go_deps_tree_digest(&self.project_dir).as_deref()
                                 == Some(pre_digest.as_str())
                         {
                             self.write_deps_cache(
@@ -3764,8 +4092,21 @@ impl Adapter for GoAdapter {
     fn run_plain(&self, files: &[String], env: &ChildEnv) -> Result<Option<i32>, AdapterError> {
         let tmp = tempfile::Builder::new().prefix("vci-gotmp-").tempdir()?;
         let tmp_p = utf8_tmp(&tmp)?;
+        let probed_go = self.probe.get().and_then(|r| r.as_ref().ok());
+        let env_sets_buildvcs = env_var_pub(env, "GOFLAGS")
+            .is_some_and(|v| goflags_sets_buildvcs(&v.to_string_lossy()));
+        let pass_buildvcs_false = !env_sets_buildvcs
+            && probed_go.is_none_or(|go| {
+                go_supports_buildvcs(&go.versions.runner)
+                    && !goflags_sets_buildvcs(
+                        go.vars.get("GOFLAGS").map(String::as_str).unwrap_or(""),
+                    )
+            });
         let mut cmd = self.go_cmd(env);
         cmd.args(["test", "-count=1", "-json"]);
+        if pass_buildvcs_false {
+            cmd.arg("-buildvcs=false");
+        }
         if files.is_empty() {
             cmd.arg("./...");
         } else {
@@ -4316,16 +4657,24 @@ replace ( example.com/inline => ./inline )
         let pa = GoAdapter {
             raw_project_dir: clone_a.clone(),
             project_dir: clone_a.clone(),
+            project_dir_is_canonical: true,
+            repo_root: repo_root_of(&clone_a),
             go: poison_go.clone().into_os_string(),
             probe: OnceLock::new(),
+            goroot_check: Mutex::new(None),
+            modules_mem: Mutex::new(None),
             modules_flight: Mutex::new(BTreeMap::new()),
             spawns: AtomicUsize::new(0),
         };
         let pb = GoAdapter {
             raw_project_dir: clone_b.clone(),
             project_dir: clone_b.clone(),
+            project_dir_is_canonical: true,
+            repo_root: repo_root_of(&clone_b),
             go: poison_go.into_os_string(),
             probe: OnceLock::new(),
+            goroot_check: Mutex::new(None),
+            modules_mem: Mutex::new(None),
             modules_flight: Mutex::new(BTreeMap::new()),
             spawns: AtomicUsize::new(0),
         };
@@ -4809,7 +5158,7 @@ replace ( example.com/inline => ./inline )
         let goroot = go_b.vars.get("GOROOT").unwrap();
         let key_b = b.go_deps_cache_key(&env, &go_b).unwrap();
         assert_eq!(key_a, key_b);
-        let digest_b = go_module_tree_digest(&clone_b).unwrap();
+        let digest_b = go_deps_tree_digest(&clone_b).unwrap();
         let cached_pkgs = b
             .read_deps_cache(&key_b, &env, &go_b, &patterns, &digest_b)
             .unwrap();
@@ -4840,7 +5189,7 @@ replace ( example.com/inline => ./inline )
                 .map(|s| s.to_string())
                 .collect();
             let dkey = da.go_deps_cache_key(&env, &dgo).unwrap();
-            let ddigest = go_module_tree_digest(&demo).unwrap();
+            let ddigest = go_deps_tree_digest(&demo).unwrap();
             let dlive = da.list_deps(&dpats, &env).unwrap();
             da.write_deps_cache(&dkey, &env, &dgo, &dpats, &dlive, &ddigest);
             let dcached = da
@@ -4922,7 +5271,7 @@ replace ( example.com/inline => ./inline )
         assert_eq!(out0.exit_code, Some(0));
         let go = a.probe(&env).unwrap();
         let key0 = a.go_deps_cache_key(&env, &go).unwrap();
-        let digest0 = go_module_tree_digest(&proj).unwrap();
+        let digest0 = go_deps_tree_digest(&proj).unwrap();
         assert!(
             a.read_deps_cache(&key0, &env, &go, &patterns, &digest0)
                 .is_some()
@@ -4934,7 +5283,7 @@ replace ( example.com/inline => ./inline )
             "package a\n\nimport \"strings\"\n\nfunc F() int { return len(strings.TrimSpace(\"1\")) }\n",
         )
         .unwrap();
-        let digest_edit = go_module_tree_digest(&proj).unwrap();
+        let digest_edit = go_deps_tree_digest(&proj).unwrap();
         assert_ne!(digest_edit, digest0);
         assert!(
             a.read_deps_cache(&key0, &env, &go, &patterns, &digest_edit)
@@ -4952,7 +5301,7 @@ replace ( example.com/inline => ./inline )
             "package a\n\nimport _ \"net\"\n",
         )
         .unwrap();
-        let digest_new = go_module_tree_digest(&proj).unwrap();
+        let digest_new = go_deps_tree_digest(&proj).unwrap();
         assert_ne!(digest_new, digest0);
         assert!(
             a.read_deps_cache(&key0, &env, &go, &patterns, &digest_new)
@@ -4971,7 +5320,7 @@ replace ( example.com/inline => ./inline )
 
         // 3. Adding a new //go:embed asset invalidates tree digest.
         std::fs::write(proj.join("c/data/y.txt"), "y").unwrap();
-        let digest_embed = go_module_tree_digest(&proj).unwrap();
+        let digest_embed = go_deps_tree_digest(&proj).unwrap();
         assert_ne!(digest_embed, digest0);
         assert!(
             a.read_deps_cache(&key0, &env, &go, &patterns, &digest_embed)
@@ -5092,7 +5441,7 @@ replace ( example.com/inline => ./inline )
         let out_n1 = an1.run_collect(&["a".into()], &env).unwrap();
         assert_eq!(out_n1.exit_code, Some(0));
         // Even if someone manually feeds kn1's key to an2, fixed_root check rejects it.
-        let dig_n2 = go_module_tree_digest(&np2).unwrap();
+        let dig_n2 = go_deps_tree_digest(&np2).unwrap();
         assert!(
             an2.read_deps_cache(&kn1, &env, &go_n2, &pat_a, &dig_n2)
                 .is_none()
@@ -5129,7 +5478,7 @@ replace ( example.com/inline => ./inline )
         let a_ext = GoAdapter::new(&ext_proj);
         let go_ext = a_ext.probe(&env).unwrap();
         let k_ext = a_ext.go_deps_cache_key(&env, &go_ext).unwrap();
-        let d_ext = go_module_tree_digest(&ext_proj).unwrap();
+        let d_ext = go_deps_tree_digest(&ext_proj).unwrap();
         let _ = a_ext.run_collect(&["a".into()], &env).unwrap();
         assert!(
             a_ext
@@ -5155,7 +5504,7 @@ replace ( example.com/inline => ./inline )
         let go_err = a_err.probe(&env).unwrap();
         let pat_bad = vec!["./bad".to_owned()];
         let k_err = a_err.go_deps_cache_key(&env, &go_err).unwrap();
-        let d_err = go_module_tree_digest(&err_proj).unwrap();
+        let d_err = go_deps_tree_digest(&err_proj).unwrap();
         let _ = a_err.run_collect(&["bad".into()], &env).unwrap();
         assert!(
             a_err
@@ -5177,6 +5526,7 @@ replace ( example.com/inline => ./inline )
         {
             std::os::unix::fs::symlink(proj.join("go.mod"), proj.join("a/link.txt")).unwrap();
             assert!(go_module_tree_digest(&proj).is_none());
+            assert!(go_deps_tree_digest(&proj).is_none());
             std::fs::remove_file(proj.join("a/link.txt")).unwrap();
         }
     }
@@ -5908,7 +6258,7 @@ replace ( example.com/inline => ./inline )
         let go1 = a5.probe(&env1).unwrap();
         let goroot = go1.vars.get("GOROOT").unwrap();
         let key1 = a5.go_deps_cache_key(&env1, &go1).unwrap();
-        let digest = go_module_tree_digest(&proj).unwrap();
+        let digest = go_deps_tree_digest(&proj).unwrap();
         let cached1 = a5
             .read_deps_cache(&key1, &env1, &go1, &all_pats, &digest)
             .unwrap();
@@ -6053,5 +6403,334 @@ replace ( example.com/inline => ./inline )
             .unwrap();
         assert!(ov_bad._temp.is_some());
         assert!(ov_bad.hooks.is_err());
+    }
+
+    #[test]
+    fn buildvcs_flag_detection_version_check_and_goflags_policy() {
+        assert!(!go_supports_buildvcs(""));
+        assert!(!go_supports_buildvcs("devel"));
+        assert!(!go_supports_buildvcs("go1.17"));
+        assert!(!go_supports_buildvcs("go1.17.13"));
+        assert!(go_supports_buildvcs("go1.18"));
+        assert!(go_supports_buildvcs("go1.18rc1"));
+        assert!(go_supports_buildvcs("go1.22.0"));
+        assert!(go_supports_buildvcs("go1.26.11"));
+        assert!(go_supports_buildvcs("go2.0"));
+
+        assert!(!goflags_sets_buildvcs(""));
+        assert!(!goflags_sets_buildvcs("-tags=foo -race"));
+        assert!(goflags_sets_buildvcs("-buildvcs=false"));
+        assert!(goflags_sets_buildvcs("--buildvcs=false"));
+        assert!(goflags_sets_buildvcs("-tags=foo -buildvcs"));
+        assert!(goflags_sets_buildvcs("-buildvcs=auto"));
+
+        assert!(unsupported_goflag("-buildvcs=false").is_none());
+        assert!(unsupported_goflag("--buildvcs=false").is_none());
+        assert!(unsupported_goflag("-buildvcs=0").is_none());
+        assert!(unsupported_goflag("-buildvcs=auto").is_none());
+        assert!(unsupported_goflag("-buildvcs").is_some());
+        assert!(unsupported_goflag("-buildvcs=true").is_some());
+        assert!(unsupported_goflag("--buildvcs=true").is_some());
+        assert!(unsupported_goflag("-buildvcs=1").is_some());
+        assert!(unsupported_goflag("-buildvcs=TRUE").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn buildvcs_false_passed_on_go_list_and_go_test_and_not_duplicated() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if Command::new("go").arg("version").output().is_err() {
+            return;
+        }
+        let real_go = resolve_native_executable(&OsString::from("go"), &None)
+            .expect("real go on PATH")
+            .canonical_path;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_tmp(&tmp).unwrap();
+        let proj = root.join("proj");
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        let argv_log = root.join("argv.log");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::create_dir_all(proj.join("a")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            proj.join("go.mod"),
+            "module example.com/bvcs\n\ngo 1.25.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("a/a_test.go"),
+            "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+        )
+        .unwrap();
+
+        let wrapper = root.join("go-wrap.sh");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+                argv_log.as_str(),
+                real_go
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut base_vars: Vec<(OsString, OsString)> = vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+            ("VCI_GO_PROBE_CACHE".into(), "0".into()),
+        ];
+        for k in [
+            "PATH",
+            "GOPATH",
+            "GOMODCACHE",
+            "GOCACHE",
+            "GOROOT",
+            "GOTOOLCHAIN",
+        ] {
+            if let Some(v) = std::env::var_os(k) {
+                base_vars.push((k.into(), v));
+            }
+        }
+        let env: ChildEnv = Some(base_vars.clone());
+
+        let mut adapter = GoAdapter::new(&proj);
+        adapter.go = wrapper.as_str().into();
+
+        // 1. run_collect passes -buildvcs=false to both `go test` and `go list -e -deps -test`.
+        let out = adapter.run_collect(&["a".into()], &env).unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        // 2. run_live_go_list passes -buildvcs=false.
+        let listed = adapter.run_live_go_list(&env).unwrap();
+        assert_eq!(listed.len(), 1);
+        // 3. run_plain passes -buildvcs=false.
+        assert_eq!(adapter.run_plain(&["a".into()], &env).unwrap(), Some(0));
+
+        let lines: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let test_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("test ")).collect();
+        let list_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("list ")).collect();
+        assert_eq!(
+            test_lines.len(),
+            2,
+            "expected run_collect + run_plain: {lines:?}"
+        );
+        assert!(
+            test_lines.iter().all(|l| l.contains("-buildvcs=false")),
+            "go test must pass -buildvcs=false: {test_lines:?}"
+        );
+        assert_eq!(
+            list_lines.len(),
+            2,
+            "expected list_deps + run_live_go_list: {lines:?}"
+        );
+        assert!(
+            list_lines.iter().all(|l| l.contains("-buildvcs=false")),
+            "go list must pass -buildvcs=false: {list_lines:?}"
+        );
+
+        // 4. When GOFLAGS already sets -buildvcs=false, go test must not duplicate the flag.
+        std::fs::write(&argv_log, "").unwrap();
+        let mut gf_vars = base_vars;
+        gf_vars.push(("GOFLAGS".into(), "-buildvcs=false".into()));
+        let gf_env: ChildEnv = Some(gf_vars);
+        let mut adapter2 = GoAdapter::new(&proj);
+        adapter2.go = wrapper.as_str().into();
+        let out2 = adapter2.run_collect(&["a".into()], &gf_env).unwrap();
+        assert_eq!(out2.exit_code, Some(0));
+        let lines2: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let test_line = lines2
+            .iter()
+            .find(|l| l.starts_with("test "))
+            .expect("expected go test invocation");
+        assert!(
+            !test_line.contains("-buildvcs=false"),
+            "go test must not duplicate -buildvcs when GOFLAGS already sets it: {test_line}"
+        );
+    }
+
+    #[test]
+    fn go_deps_header_cache_hits_on_body_edits_and_fails_closed_on_directives() {
+        if Command::new("go").arg("version").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_tmp(&tmp).unwrap();
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::create_dir_all(proj.join("a")).unwrap();
+        std::fs::create_dir_all(proj.join("c/data")).unwrap();
+
+        let orig_a = "// Package a docs.\npackage a\n\nfunc F() int { return 1 }\n";
+        let orig_a_test = "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { if F() != 1 { t.Fatal() } }\n";
+        let orig_tagged = format!(
+            "//go:build {}\n\npackage a\n\nfunc TagVal() int {{ return 10 }}\n",
+            std::env::consts::OS
+        );
+        let orig_c =
+            "package c\n\nimport _ \"embed\"\n\n//go:embed data/*.txt\nvar s string\n\nvar _ = s\n";
+        let orig_c_test = "package c\n\nimport \"testing\"\n\nfunc TestC(t *testing.T) {}\n";
+        std::fs::write(proj.join("go.mod"), "module example.com/hdr\n\ngo 1.25.0\n").unwrap();
+        std::fs::write(proj.join("a/a.go"), orig_a).unwrap();
+        std::fs::write(proj.join("a/a_test.go"), orig_a_test).unwrap();
+        std::fs::write(proj.join("a/tagged.go"), &orig_tagged).unwrap();
+        std::fs::write(proj.join("c/c.go"), orig_c).unwrap();
+        std::fs::write(proj.join("c/data/x.txt"), "x").unwrap();
+        std::fs::write(proj.join("c/c_test.go"), orig_c_test).unwrap();
+
+        let mut vars: Vec<(OsString, OsString)> = vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+        ];
+        for k in [
+            "PATH",
+            "GOPATH",
+            "GOMODCACHE",
+            "GOCACHE",
+            "GOROOT",
+            "GOTOOLCHAIN",
+        ] {
+            if let Some(v) = std::env::var_os(k) {
+                vars.push((k.into(), v));
+            }
+        }
+        let env: ChildEnv = Some(vars);
+        let units: Vec<String> = vec!["a".into(), "c".into()];
+
+        // Warm go-deps-v2 cache.
+        let a0 = GoAdapter::new(&proj);
+        assert_eq!(a0.run_collect(&units, &env).unwrap().exit_code, Some(0));
+        let d0 = go_deps_tree_digest(&proj).unwrap();
+
+        // 1. Body edit + comment edit + test body/name edit + floating-point literal in body:
+        //    digest stays identical, warm run hits go-deps-v2 with 0 helper spawns, AND
+        //    live golist::analyse still detects the new floating-point literal in the body!
+        std::fs::write(
+            proj.join("a/a.go"),
+            "// Updated doc comment.\npackage a\n\nfunc F() int { _ = 1.5; return 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("a/a_test.go"),
+            "package a\n\nimport \"testing\"\n\nfunc TestARenamed(t *testing.T) { if F() != 2 || TagVal() != 10 { t.Fatal() } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("a/tagged.go"),
+            format!(
+                "//go:build {}\n\npackage a\n\nfunc TagVal() int {{ return 10 }}\n// trailing comment\n",
+                std::env::consts::OS
+            ),
+        )
+        .unwrap();
+        assert_eq!(go_deps_tree_digest(&proj).unwrap(), d0);
+        let a1 = GoAdapter::new(&proj);
+        let out1 = a1.run_collect(&["a".into()], &env).unwrap();
+        assert_eq!(out1.exit_code, Some(0));
+        assert_eq!(
+            a1.spawns.load(Ordering::Relaxed),
+            0,
+            "body/comment edits must hit go-deps-v2 with 0 spawns"
+        );
+        assert!(
+            out1.files[0]
+                .arch_specific
+                .iter()
+                .any(|s| s.contains("floating point in a.go")),
+            "live body scan must still detect new float literal on cache hit: {:?}",
+            out1.files[0].arch_specific
+        );
+
+        // Restore baseline files.
+        std::fs::write(proj.join("a/a.go"), orig_a).unwrap();
+        std::fs::write(proj.join("a/a_test.go"), orig_a_test).unwrap();
+        std::fs::write(proj.join("a/tagged.go"), &orig_tagged).unwrap();
+        assert_eq!(go_deps_tree_digest(&proj).unwrap(), d0);
+
+        // 2. Changing //go:build constraint invalidates digest fail-closed.
+        std::fs::write(
+            proj.join("a/tagged.go"),
+            "//go:build plan9\n\npackage a\n\nfunc TagVal() int { return 10 }\n",
+        )
+        .unwrap();
+        assert_ne!(go_deps_tree_digest(&proj).unwrap(), d0);
+        std::fs::write(proj.join("a/tagged.go"), &orig_tagged).unwrap();
+
+        // 3. Adding // +build constraint invalidates digest fail-closed.
+        std::fs::write(
+            proj.join("a/a.go"),
+            "// +build ignore\n\npackage a\n\nfunc F() int { return 1 }\n",
+        )
+        .unwrap();
+        assert_ne!(go_deps_tree_digest(&proj).unwrap(), d0);
+        std::fs::write(proj.join("a/a.go"), orig_a).unwrap();
+
+        // 4. Changing package clause (package a -> package a_test) invalidates digest.
+        std::fs::write(
+            proj.join("a/a_test.go"),
+            "package a_test\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+        )
+        .unwrap();
+        assert_ne!(go_deps_tree_digest(&proj).unwrap(), d0);
+        std::fs::write(proj.join("a/a_test.go"), orig_a_test).unwrap();
+
+        // 5. Adding //go:embed, //go:debug, //go:linkname, or //line in body invalidates digest.
+        for extra in [
+            "\n//go:embed data/*.txt\nvar _ string\n",
+            "\n//go:debug panicnil=1\n",
+            "\n//go:linkname foo bar\n",
+            "\n//line fake.go:1\n",
+        ] {
+            std::fs::write(proj.join("a/a.go"), format!("{orig_a}{extra}")).unwrap();
+            assert_ne!(
+                go_deps_tree_digest(&proj).unwrap(),
+                d0,
+                "adding directive {extra:?} must invalidate digest"
+            );
+        }
+        std::fs::write(proj.join("a/a.go"), orig_a).unwrap();
+
+        // 6. Editing an existing //go:embed file invalidates digest (full-bytes fallback).
+        std::fs::write(
+            proj.join("c/c.go"),
+            format!("{orig_c}\n// edit embed file\n"),
+        )
+        .unwrap();
+        assert_ne!(go_deps_tree_digest(&proj).unwrap(), d0);
+        std::fs::write(proj.join("c/c.go"), orig_c).unwrap();
+
+        // 7. Adding import "C" or #cgo bails out completely (returns None -> live go list).
+        std::fs::write(
+            proj.join("a/a.go"),
+            "package a\n\nimport \"C\"\n\nfunc F() int { return 1 }\n",
+        )
+        .unwrap();
+        assert!(go_deps_tree_digest(&proj).is_none());
+        std::fs::write(
+            proj.join("a/a.go"),
+            "package a\n\n// #cgo LDFLAGS: -lm\nfunc F() int { return 1 }\n",
+        )
+        .unwrap();
+        assert!(go_deps_tree_digest(&proj).is_none());
+        std::fs::write(proj.join("a/a.go"), orig_a).unwrap();
+
+        // 8. Corrupted header syntax falls back to FullBytes and invalidates digest.
+        std::fs::write(proj.join("a/a.go"), "package ???\n").unwrap();
+        assert_ne!(go_deps_tree_digest(&proj).unwrap(), d0);
     }
 }
