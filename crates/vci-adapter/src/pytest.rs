@@ -5518,24 +5518,85 @@ fn extract_elf64_static_builtin_libs(exe_path: &Path, py_ver: (u32, u32, u32)) -
         return None;
     }
 
-    // 2. Overlap `.symtab`/`.strtab` (`sqlite3_version`) and `.rodata`/`.bolt.org.rodata`
-    //    (`OPENSSL_VERSION_TEXT`) reads & scans on 2 threads via `pread`.
-    let (sqlite_opt, openssl_opt) = std::thread::scope(|s| {
-        let sqlite_h = s.spawn(|| -> Option<String> {
-            let symtab_bytes = read_section_bytes_at(
-                &file,
-                sh_symtab.sh_offset,
-                sh_symtab.sh_size,
-                32 * 1024 * 1024,
-            )?;
-            let strtab_bytes = read_section_bytes_at(
-                &file,
-                sh_strtab.sh_offset,
-                sh_strtab.sh_size,
-                32 * 1024 * 1024,
-            )?;
-            let mut sqlite_loc: Option<(u16, u64, u64)> = None;
-            for chunk in symtab_bytes.as_chunks::<24>().0 {
+    // 2. Stream `.strtab`/`.symtab` (`sqlite3_version`) and `.rodata`/`.bolt.org.rodata`
+    //    (`OPENSSL_VERSION_TEXT`) through a single reusable 64 KiB buffer.
+    //    Avoids multi-MB `mmap`/`munmap` allocations (and cross-core TLB
+    //    shootdowns during parallel multi-project `vci plan`) and spawns zero
+    //    extra threads.
+    const CHUNK: usize = 64 * 1024;
+    let mut buf = vec![0u8; CHUNK + 128];
+
+    // 2a. Find the exact `.strtab` offset(s) of `"sqlite3_version"` by
+    //     streaming `.strtab` in 64 KiB chunks with overlap.
+    const SQLITE_SYM: &[u8] = b"sqlite3_version";
+    let mut sqlite_name_offs: Vec<u32> = Vec::new();
+    {
+        const OVERLAP: usize = 32;
+        if sh_strtab.sh_size > 32 * 1024 * 1024 {
+            return None;
+        }
+        let mut off = 0u64;
+        let mut carry = 0usize;
+        while off < sh_strtab.sh_size {
+            let take = ((sh_strtab.sh_size - off) as usize).min(CHUNK);
+            file.read_exact_at(&mut buf[carry..carry + take], sh_strtab.sh_offset + off)
+                .ok()?;
+            let total = carry + take;
+            let base_strtab_off = off - carry as u64;
+            let slice = &buf[..total];
+            let mut i = 0usize;
+            while i + SQLITE_SYM.len() < slice.len() {
+                let Some(rel) = slice[i..].iter().position(|&b| b == b's') else {
+                    break;
+                };
+                let pos = i + rel;
+                i = pos + 1;
+                if pos + SQLITE_SYM.len() >= slice.len() {
+                    break;
+                }
+                let at_start = pos == 0 && base_strtab_off == 0;
+                let prev_nul = pos > 0 && slice[pos - 1] == 0;
+                if (at_start || prev_nul)
+                    && slice[pos..pos + SQLITE_SYM.len()] == *SQLITE_SYM
+                    && slice[pos + SQLITE_SYM.len()] == 0
+                {
+                    let abs_off = base_strtab_off + pos as u64;
+                    if let Ok(u) = u32::try_from(abs_off)
+                        && !sqlite_name_offs.contains(&u)
+                    {
+                        sqlite_name_offs.push(u);
+                    }
+                }
+            }
+            off += take as u64;
+            if off < sh_strtab.sh_size {
+                let keep = total.min(OVERLAP);
+                buf.copy_within(total - keep..total, 0);
+                carry = keep;
+            }
+        }
+    }
+    if sqlite_name_offs.is_empty() {
+        return None;
+    }
+
+    // 2b. Stream `.symtab` in 24-byte-aligned chunks matching `st_name` directly.
+    if sh_symtab.sh_size > 32 * 1024 * 1024 || !sh_symtab.sh_size.is_multiple_of(24) {
+        return None;
+    }
+    const SYM_CHUNK: usize = (CHUNK / 24) * 24;
+    let mut sqlite_loc: Option<(u16, u64, u64)> = None;
+    {
+        let mut off = 0u64;
+        while off < sh_symtab.sh_size {
+            let take = ((sh_symtab.sh_size - off) as usize).min(SYM_CHUNK);
+            file.read_exact_at(&mut buf[..take], sh_symtab.sh_offset + off)
+                .ok()?;
+            for chunk in buf[..take].as_chunks::<24>().0 {
+                let st_name = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
+                if !sqlite_name_offs.contains(&st_name) {
+                    continue;
+                }
                 let st_info = chunk[4];
                 if (st_info & 0x0f) != 1 {
                     continue;
@@ -5548,72 +5609,85 @@ fn extract_elf64_static_builtin_libs(exe_path: &Path, py_ver: (u32, u32, u32)) -
                 if st_shndx == 0 || usize::from(st_shndx) >= sections.len() {
                     continue;
                 }
-                let st_name = u32::from_le_bytes(chunk[0..4].try_into().ok()?) as usize;
-                if read_cstr_at(&strtab_bytes, st_name) == Some("sqlite3_version") {
-                    let st_value = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
-                    if sqlite_loc.is_some() {
-                        return None;
+                let st_value = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
+                if sqlite_loc.is_some() {
+                    return None;
+                }
+                sqlite_loc = Some((st_shndx, st_value, st_size));
+            }
+            off += take as u64;
+        }
+    }
+    let (sq_shndx, sq_addr, sq_size) = sqlite_loc?;
+    let sq_sec = sections[usize::from(sq_shndx)];
+    if sq_sec.sh_type == 8 || sq_addr < sq_sec.sh_addr {
+        return None;
+    }
+    let sq_off = sq_sec
+        .sh_offset
+        .checked_add(sq_addr.checked_sub(sq_sec.sh_addr)?)?;
+    let sq_raw = read_section_bytes_at(&file, sq_off, sq_size, 32)?;
+    let sq_nul = sq_raw.iter().position(|&b| b == 0)?;
+    let sqlite_ver = std::str::from_utf8(&sq_raw[..sq_nul]).ok()?.to_owned();
+    if !is_valid_sqlite_version(&sqlite_ver) {
+        return None;
+    }
+
+    // 2c. Stream `.rodata` / `.bolt.org.rodata` in 64 KiB chunks with 96-byte
+    //     overlap to find the unique `OPENSSL_VERSION_TEXT`.
+    let mut openssl_ver: Option<String> = None;
+    const NEEDLE: &[u8] = b"OpenSSL ";
+    const RO_OVERLAP: usize = 96;
+    for rsh in &rodata_secs {
+        if rsh.sh_size > 32 * 1024 * 1024 {
+            return None;
+        }
+        let mut off = 0u64;
+        let mut carry = 0usize;
+        while off < rsh.sh_size {
+            let take = ((rsh.sh_size - off) as usize).min(CHUNK);
+            file.read_exact_at(&mut buf[carry..carry + take], rsh.sh_offset + off)
+                .ok()?;
+            let total = carry + take;
+            let base_ro_off = off - carry as u64;
+            let rbytes = &buf[..total];
+            let mut i = 0usize;
+            while i + NEEDLE.len() <= rbytes.len() {
+                let Some(rel) = rbytes[i..].iter().position(|&b| b == b'O') else {
+                    break;
+                };
+                let pos = i + rel;
+                i = pos + 1;
+                if !rbytes[pos..].starts_with(NEEDLE) {
+                    continue;
+                }
+                if (pos > 0 && rbytes[pos - 1] != 0) || (pos == 0 && base_ro_off > 0) {
+                    continue;
+                }
+                let max_end = (pos + 65).min(rbytes.len());
+                let Some(nul_rel) = rbytes[pos..max_end].iter().position(|&b| b == 0) else {
+                    continue;
+                };
+                let Ok(cand) = std::str::from_utf8(&rbytes[pos..pos + nul_rel]) else {
+                    continue;
+                };
+                if is_valid_openssl_version_text(cand) {
+                    match openssl_ver.as_deref() {
+                        None => openssl_ver = Some(cand.to_owned()),
+                        Some(prev) if prev == cand => {}
+                        Some(_) => return None,
                     }
-                    sqlite_loc = Some((st_shndx, st_value, st_size));
                 }
             }
-            let (sq_shndx, sq_addr, sq_size) = sqlite_loc?;
-            let sq_sec = sections[usize::from(sq_shndx)];
-            if sq_sec.sh_type == 8 || sq_addr < sq_sec.sh_addr {
-                return None;
+            off += take as u64;
+            if off < rsh.sh_size {
+                let keep = total.min(RO_OVERLAP);
+                buf.copy_within(total - keep..total, 0);
+                carry = keep;
             }
-            let sq_off = sq_sec
-                .sh_offset
-                .checked_add(sq_addr.checked_sub(sq_sec.sh_addr)?)?;
-            let sq_raw = read_section_bytes_at(&file, sq_off, sq_size, 32)?;
-            let sq_nul = sq_raw.iter().position(|&b| b == 0)?;
-            let sqlite_ver = std::str::from_utf8(&sq_raw[..sq_nul]).ok()?.to_owned();
-            is_valid_sqlite_version(&sqlite_ver).then_some(sqlite_ver)
-        });
-
-        let openssl_res = (|| -> Option<String> {
-            let mut openssl_ver: Option<String> = None;
-            const NEEDLE: &[u8] = b"OpenSSL ";
-            for rsh in &rodata_secs {
-                let rbytes =
-                    read_section_bytes_at(&file, rsh.sh_offset, rsh.sh_size, 32 * 1024 * 1024)?;
-                let mut i = 0usize;
-                while i + NEEDLE.len() <= rbytes.len() {
-                    let Some(rel) = rbytes[i..].iter().position(|&b| b == b'O') else {
-                        break;
-                    };
-                    let pos = i + rel;
-                    i = pos + 1;
-                    if !rbytes[pos..].starts_with(NEEDLE) {
-                        continue;
-                    }
-                    if pos > 0 && rbytes[pos - 1] != 0 {
-                        continue;
-                    }
-                    let max_end = (pos + 65).min(rbytes.len());
-                    let Some(nul_rel) = rbytes[pos..max_end].iter().position(|&b| b == 0) else {
-                        continue;
-                    };
-                    let Ok(cand) = std::str::from_utf8(&rbytes[pos..pos + nul_rel]) else {
-                        continue;
-                    };
-                    if is_valid_openssl_version_text(cand) {
-                        match openssl_ver.as_deref() {
-                            None => openssl_ver = Some(cand.to_owned()),
-                            Some(prev) if prev == cand => {}
-                            Some(_) => return None,
-                        }
-                    }
-                }
-            }
-            openssl_ver
-        })();
-
-        (sqlite_h.join().ok().flatten(), openssl_res)
-    });
-
-    let sqlite_ver = sqlite_opt?;
-    let openssl_ver = openssl_opt?;
+        }
+    }
+    let openssl_ver = openssl_ver?;
     Some(format!("sqlite={sqlite_ver};openssl={openssl_ver}"))
 }
 
@@ -5637,19 +5711,14 @@ fn inspect_linux_elf_base_interp(
         _ => return None,
     }
     let lib_dynload = base_lib_dir.join("lib-dynload");
-    let (checks_ok, libs) = std::thread::scope(|s| {
-        let elf_h = s
-            .spawn(|| extract_elf64_static_builtin_libs(Path::new(&py_bin.canonical_path), py_ver));
-        let ok = base_dir_is_clean_stdlib(base_lib_dir, false)
-            && base_dir_is_clean_stdlib(&lib_dynload, true)
-            && verify_patchlevel_header(base_prefix, py_ver, py_ver_str)
-            && verify_linux_sysconfigdata(base_lib_dir, py_ver);
-        (ok, elf_h.join().ok().flatten())
-    });
-    if !checks_ok {
+    if !(base_dir_is_clean_stdlib(base_lib_dir, false)
+        && base_dir_is_clean_stdlib(&lib_dynload, true)
+        && verify_patchlevel_header(base_prefix, py_ver, py_ver_str)
+        && verify_linux_sysconfigdata(base_lib_dir, py_ver))
+    {
         return None;
     }
-    let libs = libs?;
+    let libs = extract_elf64_static_builtin_libs(Path::new(&py_bin.canonical_path), py_ver)?;
     Some(ResolvedBaseInterp {
         python: py_ver_str.to_owned(),
         implementation: "cpython".to_owned(),
