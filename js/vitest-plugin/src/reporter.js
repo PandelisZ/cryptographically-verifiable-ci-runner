@@ -192,7 +192,15 @@ export function setupProject(project, vitest, state) {
   const root = (vitest && vitest.config ? vitest.config.root : cfg.root) || process.cwd();
   const info = resolveVitestInfo(root);
   const main = currentMain();
-  if (main) main.userLoaded = true;
+  if (main) {
+    const canStayQuiet =
+      !!(state.staticConfig && main._staticWrapperPaths && main.hooks && !main.otherPreload) &&
+      toArray(cfg.globalSetup).length === 0 &&
+      !cfg.snapshotEnvironment &&
+      !(cfg.coverage && cfg.coverage.enabled) &&
+      !(cfg.typecheck && cfg.typecheck.enabled);
+    if (!canStayQuiet) main.userLoaded = true;
+  }
   process.env[WORKER_ENV] = JSON.stringify({
     partsDir: state.partsDir,
     ignoreDirs: [...state.ignoreDirs],

@@ -146,6 +146,13 @@ class Collector {
     this.busy = false;
     /** Whether any non-internal user code has been loaded in this process yet. */
     this.userLoaded = true;
+    /** Whether a non-vci preload/eval flag was present at startup. */
+    this.otherPreload = false;
+    /** Main mode: normalized path(s) of VCI's static native wrapper, if active. */
+    /** @type {string[] | null} */
+    this._staticWrapperPaths = null;
+    /** Main mode: whether NODE_COMPILE_CACHE was set internally by VCI. */
+    this._internalCompileCache = false;
     /** Builtin taint modules already patched in this process. */
     /** @type {Set<string>} */
     this.patchedTaints = new Set();
@@ -1973,17 +1980,39 @@ function hasOtherPreload(cfg = null) {
 function proxyEnv(c) {
   if (/** @type {any} */ (process.env)[KEY]) return;
   const target = process.env;
+  const hideCompileCache = c.mode === "main" && c._internalCompileCache;
+  /** @param {string | symbol} k */
+  const shouldHideInternalKey = (k) => {
+    if (!hideCompileCache || (k !== "NODE_COMPILE_CACHE" && k !== "VCI_INTERNAL_COMPILE_CACHE")) {
+      return false;
+    }
+    if (c.busy || !c.userLoaded) return false;
+    c.busy = true;
+    let isUser = false;
+    try {
+      isUser = c.hasUserFrame(true, false);
+    } finally {
+      c.busy = false;
+    }
+    if (isUser && k === "NODE_COMPILE_CACHE") {
+      c.emit({ kind: "env", key: k });
+    }
+    return isUser;
+  };
   const handler = {
     get(/** @type {any} */ t, /** @type {string | symbol} */ k) {
       if (k === KEY) return true;
+      if (shouldHideInternalKey(k)) return undefined;
       if (typeof k === "string") c.onEnv(k);
       return t[k];
     },
     has(/** @type {any} */ t, /** @type {string | symbol} */ k) {
+      if (shouldHideInternalKey(k)) return false;
       if (typeof k === "string") c.onEnv(k);
       return k in t;
     },
     getOwnPropertyDescriptor(/** @type {any} */ t, /** @type {string | symbol} */ k) {
+      if (shouldHideInternalKey(k)) return undefined;
       if (typeof k === "string") c.onEnv(k);
       return Reflect.getOwnPropertyDescriptor(t, k);
     },
@@ -2088,6 +2117,9 @@ function registerMainHooks(c) {
           const p = cachedFileURLToPath(url);
           if (p) {
             const sp = toSlash(p);
+            if (c._staticWrapperPaths && c._staticWrapperPaths.includes(sp)) {
+              return r;
+            }
             if (!isUnder(sp, PACKAGE_DIRS) && (!isInNodeModules(sp) || CONFIG_BUNDLE_RE.test(sp) || sp.includes("/.vci/"))) {
               c.userLoaded = true;
             }
@@ -2195,7 +2227,15 @@ export function install(opts = {}) {
   g[KEY] = c;
   c.busy = true;
   try {
+    if (process.env.VCI_INTERNAL_COMPILE_CACHE === "1") {
+      delete process.env.VCI_INTERNAL_COMPILE_CACHE;
+      delete process.env.NODE_COMPILE_CACHE;
+    }
+    if (process.env.VCI_STATIC_WRAPPER) {
+      delete process.env.VCI_STATIC_WRAPPER;
+    }
     const otherPreload = hasOtherPreload(cfg);
+    c.otherPreload = otherPreload;
     patchFs(c);
     patchNativeReaders(c);
     patchGlobalTaints(c);
@@ -2232,7 +2272,21 @@ export function installMain() {
   g[MAIN_KEY] = c;
   c.busy = true;
   try {
+    const rawStaticWrapper = process.env.VCI_STATIC_WRAPPER;
+    if (rawStaticWrapper) {
+      delete process.env.VCI_STATIC_WRAPPER;
+      const paths = [toSlash(rawStaticWrapper)];
+      try {
+        const real = toSlash(orig.realpathSync(rawStaticWrapper));
+        if (!paths.includes(real)) paths.push(real);
+      } catch {
+        // keep original spelling
+      }
+      c._staticWrapperPaths = paths;
+    }
+    c._internalCompileCache = process.env.VCI_INTERNAL_COMPILE_CACHE === "1";
     const otherPreload = hasOtherPreload();
+    c.otherPreload = otherPreload;
     patchFs(c);
     patchNativeReaders(c);
     patchGlobalTaints(c);

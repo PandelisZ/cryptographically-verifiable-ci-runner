@@ -106,7 +106,14 @@ export function isOwnPath(p) {
 export const WORKER_ENV = "VCI_WORKER";
 
 /** Env keys that belong to vci itself and are never reported as dependencies. */
-export const OWN_ENV_KEYS = new Set([WORKER_ENV, "VCI_OUT", "VCI_TEST_FILE", "VCI_ROOT"]);
+export const OWN_ENV_KEYS = new Set([
+  WORKER_ENV,
+  "VCI_OUT",
+  "VCI_TEST_FILE",
+  "VCI_ROOT",
+  "VCI_INTERNAL_COMPILE_CACHE",
+  "VCI_STATIC_WRAPPER",
+]);
 
 /**
  * @param {string} s
