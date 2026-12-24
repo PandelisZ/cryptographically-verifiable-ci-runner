@@ -112,6 +112,18 @@ fn pubkey(path: &Path) -> String {
     t.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
 }
 
+fn copy_tree(src: &Path, dst: &Path) {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            copy_tree(&entry.path(), &dst.join(entry.file_name()));
+        }
+    } else {
+        std::fs::copy(src, dst).unwrap();
+    }
+}
+
 fn go(dir: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new("go");
     cmd.args(args).current_dir(dir);
@@ -173,13 +185,7 @@ impl World {
         w.git(&w.base, &["init", "-q", w.work.to_str().unwrap()]);
         let fx = workspace_root().join("fixtures/go-abcd");
         for name in ["go.mod", "go.sum", "a", "b", "c", "d", "internal"] {
-            let st = Command::new("cp")
-                .arg("-R")
-                .arg(fx.join(name))
-                .arg(w.work.join(name))
-                .status()
-                .unwrap();
-            assert!(st.success());
+            copy_tree(&fx.join(name), &w.work.join(name));
         }
         w.put("envdump/envdump_test.go", &envdump_test(&w.dump));
         w.put(".gitignore", ".vci/out/\n");

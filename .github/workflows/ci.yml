@@ -374,6 +374,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
@@ -468,6 +469,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: |
             target/debug/build/vci-core
@@ -553,6 +555,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
@@ -621,6 +624,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: |
             target/debug/build/vci-core
@@ -705,6 +709,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
@@ -824,6 +829,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: |
             target/debug/build/vci-core
@@ -913,6 +919,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
@@ -1002,6 +1009,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: |
             target/debug/build/vci-core
@@ -1245,6 +1253,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: |
             target/debug/build/vci-*
@@ -1420,6 +1429,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: |
             target/debug/build/vci-*
@@ -1480,13 +1490,74 @@ jobs:
             target/debug/deps/vci_*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
+            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
-      - name: Unit tests of vci-adapter and vci-core
+      - name: Start compiling unit tests
+        env:
+          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+        run: |
+          scripts/ci-ws-cache.sh restore-mtimes
+          scripts/ci-bg.sh start unit-linux-compile -- bash -euo pipefail -c '
+            offline=$1
+            shift
+            if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+              err=$(mktemp)
+              rc=0
+              cargo "$@" --offline 2>"$err" || rc=$?
+              cat "$err" >&2
+              if [ "$rc" -ne 0 ]; then
+                if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
+                  rm -f "$err"
+                  echo "unit-linux: --offline compile missed local registry; retrying online" >&2
+                  cargo "$@"
+                else
+                  rm -f "$err"
+                  exit "$rc"
+                fi
+              else
+                rm -f "$err"
+              fi
+            else
+              cargo "$@"
+            fi
+          ' _ "${VCI_CARGO_OFFLINE:-0}" test --locked --no-run -p vci-adapter -p vci-core --lib
+      # Reuse store-cli's overlaid Go build cache so vci-adapter's
+      # golang::tests::go_deps_cache_* tests (which run `go test -overlay=...`
+      # inside temporary HOME/XDG_CACHE_HOME dirs and forward $GOCACHE) hit
+      # the precompiled stdlib instead of rebuilding it twice from scratch.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "^1.25.0"
+          cache: false
+      - name: Prepare Go overlay cache key
+        id: go-overlay-key
         run: |
           set -euo pipefail
-          scripts/ci-ws-cache.sh restore-mtimes
+          go_ver=$(go env GOVERSION)
+          gocache=$(go env GOCACHE)
+          gomodcache=$(go env GOMODCACHE)
+          echo "gocache=$gocache" >> "$GITHUB_OUTPUT"
+          echo "gomodcache=$gomodcache" >> "$GITHUB_OUTPUT"
+          echo "key=store-cli-go-overlay-v1-${RUNNER_OS}-${go_ver}-${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}" >> "$GITHUB_OUTPUT"
+          echo "restore_key=store-cli-go-overlay-v1-${RUNNER_OS}-${go_ver}-" >> "$GITHUB_OUTPUT"
+          echo "GOCACHE=$gocache" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@v4
+        id: go-overlay-cache
+        with:
+          path: |
+            ${{ steps.go-overlay-key.outputs.gocache }}
+            ${{ steps.go-overlay-key.outputs.gomodcache }}
+          key: ${{ steps.go-overlay-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.go-overlay-key.outputs.restore_key }}
+      - name: Unit tests of vci-adapter and vci-core
+        env:
+          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          scripts/ci-bg.sh wait unit-linux-compile
           scripts/ci-cargo-test.sh --locked -p vci-adapter -p vci-core --lib
           scripts/ci-ws-cache.sh save-manifest
       # Only save the workspace overlay when rust-cache was a hit so workspace
@@ -1495,6 +1566,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: |
             target/debug/build/vci-*
@@ -1502,6 +1574,7 @@ jobs:
             target/debug/deps/vci_*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
+            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
 
   # Optional OpenTelemetry feature graph (docs/OPENTELEMETRY.md): default
@@ -1712,6 +1785,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: success() && steps.otel-ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: |
             target/release/vci
@@ -1881,7 +1955,13 @@ jobs:
 
           jobs=$(nproc 2>/dev/null || echo 4)
           run_one() {
-            "$VCI_STORE_BACKENDS_BIN" --exact "$1" --test-threads=1
+            local out rc
+            out=$(mktemp)
+            rc=0
+            "$VCI_STORE_BACKENDS_BIN" --exact "$1" --test-threads=1 >"$out" 2>&1 || rc=$?
+            cat "$out"
+            rm -f "$out"
+            return "$rc"
           }
           export -f run_one
 
@@ -1952,6 +2032,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: |
             ${{ steps.go-overlay-key.outputs.gocache }}
@@ -1960,6 +2041,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: |
             target/debug/vci
@@ -2101,7 +2183,13 @@ jobs:
           p_timeout=$!
           jobs=$(nproc 2>/dev/null || echo 4)
           run_one() {
-            "$VCI_STORE_BACKENDS_BIN" --exact "$1" --test-threads=1
+            local out rc
+            out=$(mktemp)
+            rc=0
+            "$VCI_STORE_BACKENDS_BIN" --exact "$1" --test-threads=1 >"$out" 2>&1 || rc=$?
+            cat "$out"
+            rm -f "$out"
+            return "$rc"
           }
           export -f run_one
           python3 - "$bin" "$timeout_test" "$warm_skip" <<'PY' \
@@ -2113,12 +2201,20 @@ jobs:
           priority = {
               "libsql_replica_supersedes_and_prunes": 0,
               "libsql_remote_supersedes_and_prunes": 1,
-              "libsql_supersedes_and_prunes": 2,
-              "libsql_replica_runs_plans_and_explains": 3,
-              "libsql_runs_plans_and_explains": 4,
-              "libsql_remote_runs_plans_and_explains": 5,
-              "unreachable_libsql_fails_open_and_keeps_its_tokens": 6,
-              "libsql_remote_reads_newer_candidates_after_an_inputs_failure": 7,
+              "libsql_remote_reads_newer_candidates_after_an_inputs_failure": 2,
+              "libsql_supersedes_and_prunes": 3,
+              "unreachable_libsql_fails_open_and_keeps_its_tokens": 4,
+              "libsql_replica_runs_plans_and_explains": 5,
+              "a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code": 6,
+              "libsql_remote_runs_plans_and_explains": 7,
+              "libsql_runs_plans_and_explains": 8,
+              "libsql_remote_ci_stores_only_with_push": 9,
+              "a_libsql_error_page_the_client_cannot_read_fails_open": 10,
+              "libsql_replica_ci_stores_only_with_push": 11,
+              "a_libsql_token_anywhere_in_the_settings_is_never_printed": 12,
+              "libsql_remote_has_nothing_to_fetch_or_push": 13,
+              "libsql_has_nothing_to_fetch_or_push": 14,
+              "libsql_replica_has_nothing_to_fetch_or_push": 15,
               "a_2_8_binary_fails_open_on_a_format_3_libsql_namespace": 98,
               "a_2_8_binary_fails_open_on_a_format_3_libsql_replica": 99,
           }
@@ -2139,6 +2235,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: |
             ${{ steps.go-overlay-key.outputs.gocache }}
@@ -2267,6 +2364,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: |
             ${{ steps.go-overlay-key.outputs.gocache }}
@@ -2275,6 +2373,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
+        timeout-minutes: 2
         with:
           path: |
             target/debug/vci
