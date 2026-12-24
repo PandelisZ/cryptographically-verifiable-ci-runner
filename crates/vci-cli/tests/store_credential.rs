@@ -179,6 +179,18 @@ fn pubkey(path: &Path) -> String {
     t.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
 }
 
+fn copy_tree(src: &Path, dst: &Path) {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            copy_tree(&entry.path(), &dst.join(entry.file_name()));
+        }
+    } else {
+        std::fs::copy(src, dst).unwrap();
+    }
+}
+
 fn go(dir: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new("go");
     cmd.args(args).current_dir(dir);
@@ -244,13 +256,7 @@ impl World {
         w.git(&w.base, &["init", "-q", w.work.to_str().unwrap()]);
         let fx = workspace_root().join("fixtures/go-abcd");
         for name in ["go.mod", "go.sum", "a", "b", "c", "d", "internal"] {
-            let st = Command::new("cp")
-                .arg("-R")
-                .arg(fx.join(name))
-                .arg(w.work.join(name))
-                .status()
-                .unwrap();
-            assert!(st.success());
+            copy_tree(&fx.join(name), &w.work.join(name));
         }
         w.put("envdump/envdump_test.go", &envdump_test(&w.dump));
         w.put(".gitignore", ".vci/out/\n");
@@ -464,8 +470,8 @@ fn text(out: &Output) -> String {
 
 /// A store that cannot be used: the plan runs every unit (exit 0) and
 /// warns, saying `says`; fetch, push, prune and `store info` exit 2 saying
-/// it too. Returns every output.
-fn fails_open(w: &World, env: &[(&str, &str)], says: &str) -> Vec<Output> {
+/// it too. Returns the parsed plan and every output.
+fn fails_open_with_plan(w: &World, env: &[(&str, &str)], says: &str) -> (Plan, Vec<Output>) {
     let (plan, out) = w.plan(env);
     assert!(plan.skip.is_empty(), "{plan:?}");
     assert_eq!(plan.run, set(UNITS));
@@ -488,7 +494,11 @@ fn fails_open(w: &World, env: &[(&str, &str)], says: &str) -> Vec<Output> {
         assert!(text(&out).contains(says), "vci {args:?}: {}", text(&out));
         outs.push(out);
     }
-    outs
+    (plan, outs)
+}
+
+fn fails_open(w: &World, env: &[(&str, &str)], says: &str) -> Vec<Output> {
+    fails_open_with_plan(w, env, says).1
 }
 
 /// 1. vex's set-up on a developer's machine: nothing exported, the server
@@ -744,10 +754,10 @@ fn assert_failing_token_commands_fail_open(w: &World, cases: &[(TokenCommand, &s
         w.use_command(cmd);
         let says = format!("the token_command ({}) {kind}", cmd.display());
         let before = w.helper_runs();
-        outs.extend(fails_open(w, &[], &says));
+        let (plan, open_outs) = fails_open_with_plan(w, &[], &says);
+        outs.extend(open_outs);
         // The plan's JSON warnings, its text and GitHub forms, and the
         // GitHub output file.
-        let (plan, _) = w.plan(&[]);
         assert!(
             plan.warnings
                 .iter()
@@ -813,9 +823,9 @@ fn assert_failing_token_commands_fail_open(w: &World, cases: &[(TokenCommand, &s
             "{log}"
         );
         files.push_str(&log);
-        // Once per process: the plan, the five commands, the three plans,
-        // the run and vci ci.
-        assert_eq!(w.helper_runs(), before + 11 * per_run, "{cmd:?}");
+        // Once per process: the JSON plan, the five commands, the text and
+        // GitHub plans, the run and vci ci.
+        assert_eq!(w.helper_runs(), before + 10 * per_run, "{cmd:?}");
     }
     files.push_str(&std::fs::read_to_string(&w.metrics).unwrap_or_default());
     for out in &outs {
