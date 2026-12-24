@@ -4878,6 +4878,131 @@ class CollectorTest < Minitest::Test
     [verify_dir, repo_dir, out_dir].each { |d| FileUtils.rm_rf(d) if d }
   end
 
+  def test_prefork_ignore_rules_avoid_git_spawn_and_fail_closed
+    repo_dir = Dir.mktmpdir("vci-prefork-ign-repo-")
+    nongit_dir = Dir.mktmpdir("vci-prefork-ign-nongit-")
+    out_dir = Dir.mktmpdir("vci-prefork-ign-out-")
+
+    system("git", "init", "-q", repo_dir) || raise("git init failed")
+    FileUtils.mkdir_p(File.join(repo_dir, "lib"))
+    FileUtils.mkdir_p(File.join(repo_dir, "vendor"))
+    FileUtils.mkdir_p(File.join(repo_dir, "log"))
+    FileUtils.mkdir_p(File.join(repo_dir, "app", "services"))
+    FileUtils.mkdir_p(File.join(nongit_dir, "lib"))
+    File.write(
+      File.join(repo_dir, ".gitignore"),
+      "/vendor/bundle\n/log/*\n!/log/.keep\n*.pyc\n"
+    )
+
+    script = <<~RUBY
+      VciCollector::Lazy.load!(:output_core)
+      out_mod = VciCollector::Output
+      real_mod = VciCollector::Real
+
+      git_spawns = 0
+      orig_popen = real_mod.method(:popen)
+      real_mod.define_singleton_method(:popen) do |cmd, *args, **kw, &blk|
+        git_spawns += 1 if cmd.is_a?(Array) && cmd[0] == "git" && cmd.include?("check-ignore")
+        orig_popen.call(cmd, *args, **kw, &blk)
+      end
+
+      repo = File.realpath(#{repo_dir.inspect})
+      lib_dir = File.join(repo, "lib")
+      vendor_dir = File.join(repo, "vendor")
+      log_dir = File.join(repo, "log")
+      svc_dir = File.join(repo, "app", "services")
+
+      # 1. Pre-fork: 60 absent probes under lib/ fold with 0 git check-ignore spawns.
+      lines = (1..60).map { |i| { kind: "probe", path: File.join(lib_dir, "m_\#{i}.rb") } }
+      seen = Hash.new { |h, k| h[k] = {} }
+      listed = {}
+      folded = {}
+      prep = out_mod.prepare_fold_probes(lines, seen, {})
+      raise "expected prep" unless prep
+      handle = out_mod.start_fold_ignores(prep, written: {}, allow_build: true)
+      raise "expected :resolved handle, got \#{handle.inspect}" unless handle && handle[0] == :resolved
+      res = out_mod.apply_fold_probes(lines, prep, seen, listed, folded, ignore_handle: handle, written: {}, allow_build: true)
+      raise "expected 0 git spawns pre-fork, got \#{git_spawns}" unless git_spawns == 0
+      raise "expected folded readdir for lib/, got \#{res.inspect}" unless res == [{ kind: "readdir", path: lib_dir }]
+
+      # 2. Marshal round-trip pre-fork rules into a child (allow_build: false):
+      #    new absent probes under known dir lib/ still incur 0 git spawns.
+      rules_blob = Marshal.dump(out_mod.ignore_rules_for_children)
+      out_mod.instance_variable_set(:@ignore_memo, nil)
+      out_mod.learn_ignore_rules(Marshal.load(rules_blob))
+      child_lines = (1..5).map { |i| { kind: "probe", path: File.join(lib_dir, "child_\#{i}.rb") } }
+      c_seen = Hash.new { |h, k| h[k] = {} }
+      c_prep = out_mod.prepare_fold_probes(child_lines, c_seen, {}, into: { lib_dir => true })
+      c_handle = out_mod.start_fold_ignores(c_prep, written: {}, allow_build: false)
+      raise "expected child :resolved handle, got \#{c_handle.inspect}" unless c_handle && c_handle[0] == :resolved
+      c_res = out_mod.apply_fold_probes(child_lines, c_prep, c_seen, {}, nil, ignore_handle: c_handle, written: {}, allow_build: false)
+      raise "expected 0 git spawns in child on known dir, got \#{git_spawns}" unless git_spawns == 0
+      raise "expected child folded readdir, got \#{c_res.inspect}" unless c_res == [{ kind: "readdir", path: lib_dir }]
+
+      # 3. New directory appearing in child (not in known_dirs) MUST fail closed to git check-ignore.
+      svc_lines = (1..55).map { |i| { kind: "probe", path: File.join(svc_dir, "s_\#{i}.rb") } }
+      s_seen = Hash.new { |h, k| h[k] = {} }
+      s_prep = out_mod.prepare_fold_probes(svc_lines, s_seen, {})
+      s_handle = out_mod.start_fold_ignores(s_prep, written: {}, allow_build: false)
+      raise "expected git fallback for new dir in child" if s_handle && s_handle[0] == :resolved
+      out_mod.apply_fold_probes(svc_lines, s_prep, s_seen, {}, nil, ignore_handle: s_handle, written: {}, allow_build: false)
+      raise "expected 1 git spawn for new child dir, got \#{git_spawns}" unless git_spawns == 1
+
+      # 4. Ignored path (/vendor/bundle) & negated path (/log/.keep) fall back to git check-ignore with exact parity.
+      out_mod.instance_variable_set(:@ignore_memo, nil)
+      out_mod.learn_ignore_rules(nil)
+      mix_lines = [
+        { kind: "probe", path: File.join(vendor_dir, "bundle") },
+        { kind: "probe", path: File.join(log_dir, ".keep") },
+        { kind: "probe", path: File.join(log_dir, "test.log") }
+      ]
+      m_seen = Hash.new { |h, k| h[k] = {} }
+      m_prep = out_mod.prepare_fold_probes(mix_lines, m_seen, {}, into: { vendor_dir => true, log_dir => true })
+      m_handle = out_mod.start_fold_ignores(m_prep, written: {}, allow_build: true)
+      m_res = out_mod.apply_fold_probes(mix_lines, m_prep, m_seen, {}, nil, ignore_handle: m_handle, written: {}, allow_build: true)
+      raise "expected git fallback for ignored/negated paths, got spawns=\#{git_spawns}" unless git_spawns == 2
+      # vendor/bundle and log/test.log stay probes (ignored by git); log/.keep is negated (NOT ignored) -> folded into readdir log/.
+      raise "unexpected mix_res: \#{m_res.inspect}" unless m_res == [
+        { kind: "probe", path: File.join(vendor_dir, "bundle") },
+        { kind: "readdir", path: log_dir },
+        { kind: "probe", path: File.join(log_dir, "test.log") }
+      ]
+
+      # 5. Mid-run .gitignore modification invalidates pre-fork snapshot and fails closed.
+      out_mod.instance_variable_set(:@ignore_memo, nil)
+      out_mod.learn_ignore_rules(Marshal.load(rules_blob))
+      File.write(File.join(lib_dir, ".gitignore"), "child_1.rb\\n")
+      gi_lines = [{ kind: "probe", path: File.join(lib_dir, "child_1.rb") }]
+      g_seen = Hash.new { |h, k| h[k] = {} }
+      g_prep = out_mod.prepare_fold_probes(gi_lines, g_seen, {}, into: { lib_dir => true })
+      g_handle = out_mod.start_fold_ignores(g_prep, written: {}, allow_build: false)
+      raise "expected stat invalidation on new .gitignore" if g_handle && g_handle[0] == :resolved
+      g_res = out_mod.apply_fold_probes(gi_lines, g_prep, g_seen, {}, nil, ignore_handle: g_handle, written: {}, allow_build: false)
+      raise "expected child_1.rb ignored after new .gitignore, got \#{g_res.inspect}" unless g_res == gi_lines
+      raise "expected git spawn after .gitignore change, got \#{git_spawns}" unless git_spawns == 3
+
+      # 6. Unsupported gitignore syntax (**) and non-git dir fail closed (return nil from build_ignore_rules).
+      File.write(File.join(lib_dir, ".gitignore"), "**/*.rb\\n")
+      raise "expected nil for ** syntax" unless out_mod.build_ignore_rules(repo, [lib_dir]).nil?
+      nongit = File.realpath(#{nongit_dir.inspect})
+      raise "expected nil for non-git dir" unless out_mod.build_ignore_rules(nongit, [File.join(nongit, "lib")]).nil?
+
+      puts "PREFORK_IGNORE_OK"
+    RUBY
+
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => out_dir,
+      "VCI_ROOT" => repo_dir, "VCI_REPO" => repo_dir, "VCI_TEST_ID" => "ign_test.rb",
+      "GIT_CONFIG_GLOBAL" => "/dev/null", "GIT_CONFIG_NOSYSTEM" => "1",
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    o, e, s = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: repo_dir)
+    assert s.success?, "stdout:\n#{o}\nstderr:\n#{e}"
+    assert_includes o, "PREFORK_IGNORE_OK"
+  ensure
+    [repo_dir, nongit_dir, out_dir].each { |d| FileUtils.rm_rf(d) if d }
+  end
+
   # A batch file's output lines as vci reads them (rails.rs, read_batch):
   # when they name the lines the files of their boot share, those lines
   # (their content as named, but those dropped), then the file's own.
