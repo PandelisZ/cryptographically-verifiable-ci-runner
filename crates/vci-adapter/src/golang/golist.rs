@@ -307,7 +307,7 @@ pub(crate) fn platform_conditional(name: &str, content: &str) -> bool {
     false
 }
 
-fn platform_file_name(name: &str) -> bool {
+pub(crate) fn platform_file_name(name: &str) -> bool {
     let base = name.rsplit('/').next().unwrap_or(name);
     let stem = base.split('.').next().unwrap_or(base);
     let Some(i) = stem.find('_') else {
@@ -651,6 +651,819 @@ pub(crate) fn analyse(
     a
 }
 
+const GO_KEYWORDS: &[&str] = &[
+    "break",
+    "case",
+    "chan",
+    "const",
+    "continue",
+    "default",
+    "defer",
+    "else",
+    "fallthrough",
+    "for",
+    "func",
+    "go",
+    "goto",
+    "if",
+    "import",
+    "interface",
+    "map",
+    "package",
+    "range",
+    "return",
+    "select",
+    "struct",
+    "switch",
+    "type",
+    "var",
+];
+
+fn is_valid_go_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return false;
+    }
+    !GO_KEYWORDS.contains(&s)
+}
+
+fn is_native_or_non_go_build_file(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "c" | "cc"
+            | "cxx"
+            | "cpp"
+            | "h"
+            | "hh"
+            | "hpp"
+            | "hxx"
+            | "m"
+            | "mm"
+            | "s"
+            | "S"
+            | "sx"
+            | "f"
+            | "F"
+            | "for"
+            | "f90"
+            | "swig"
+            | "swigcxx"
+            | "syso"
+    )
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GoFileHeader {
+    package_name: String,
+    imports_embed: bool,
+    body_start: usize,
+}
+
+/// Skip ASCII whitespace and Go comments, reporting whether a newline was seen.
+/// When `check_build_tags` is true (before the `package` clause), any
+/// `//go:build` or `// +build` / `//+build` comment bails out fail-closed.
+fn skip_go_ws_and_comments(
+    text: &str,
+    mut pos: usize,
+    check_build_tags: bool,
+) -> Result<(usize, bool), &'static str> {
+    let bytes = text.as_bytes();
+    let mut saw_nl = false;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b' ' | b'\t' | b'\r' => {
+                pos += 1;
+            }
+            b'\n' => {
+                saw_nl = true;
+                pos += 1;
+            }
+            b'/' if pos + 1 < bytes.len() && bytes[pos + 1] == b'/' => {
+                let comment_start = pos + 2;
+                pos += 2;
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                if check_build_tags {
+                    let body = text[comment_start..pos].trim_end_matches('\r');
+                    let trimmed = body.trim_start_matches([' ', '\t']);
+                    if body.starts_with("go:build")
+                        || trimmed.starts_with("go:build")
+                        || trimmed.starts_with("+build")
+                    {
+                        return Err("build constraint");
+                    }
+                }
+                if pos < bytes.len() && bytes[pos] == b'\n' {
+                    saw_nl = true;
+                    pos += 1;
+                }
+            }
+            b'/' if pos + 1 < bytes.len() && bytes[pos + 1] == b'*' => {
+                pos += 2;
+                let mut closed = false;
+                while pos + 1 < bytes.len() {
+                    if bytes[pos] == b'\n' {
+                        saw_nl = true;
+                    }
+                    if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        pos += 2;
+                        closed = true;
+                        break;
+                    }
+                    pos += 1;
+                }
+                if !closed {
+                    return Err("unterminated block comment");
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok((pos, saw_nl))
+}
+
+fn read_go_ident(text: &str, pos: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    if pos >= bytes.len() || !(bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_') {
+        return None;
+    }
+    let mut end = pos + 1;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    Some((&text[pos..end], end))
+}
+
+fn read_go_import_path(text: &str, pos: usize) -> Result<(&str, usize), &'static str> {
+    let bytes = text.as_bytes();
+    if pos >= bytes.len() {
+        return Err("expected import path");
+    }
+    let quote = bytes[pos];
+    if quote != b'"' && quote != b'`' {
+        return Err("expected import path string");
+    }
+    let start = pos + 1;
+    let mut i = start;
+    while i < bytes.len() && bytes[i] != quote {
+        let b = bytes[i];
+        if !(0x20..0x7f).contains(&b) || (quote == b'"' && b == b'\\') {
+            return Err("non-trivial import path");
+        }
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return Err("unterminated import string");
+    }
+    let path = &text[start..i];
+    if path.is_empty() {
+        return Err("empty import path");
+    }
+    if path == "C" {
+        return Err("cgo import C");
+    }
+    if path.starts_with('/')
+        || path.starts_with('.')
+        || path.contains('\\')
+        || path.bytes().any(|b| b.is_ascii_whitespace())
+        || path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err("non-canonical import path");
+    }
+    Ok((path, i + 1))
+}
+
+fn parse_import_spec(
+    text: &str,
+    mut pos: usize,
+    imports_embed: &mut bool,
+) -> Result<usize, &'static str> {
+    let bytes = text.as_bytes();
+    if pos >= bytes.len() {
+        return Err("expected import spec");
+    }
+    if bytes[pos] == b'.' {
+        pos += 1;
+        let (next, saw_nl) = skip_go_ws_and_comments(text, pos, false)?;
+        if saw_nl {
+            return Err("newline after import alias");
+        }
+        pos = next;
+    } else if bytes[pos] != b'"' && bytes[pos] != b'`' {
+        let (alias, end) = read_go_ident(text, pos).ok_or("invalid import alias")?;
+        if !is_valid_go_ident(alias) {
+            return Err("keyword import alias");
+        }
+        let (next, saw_nl) = skip_go_ws_and_comments(text, end, false)?;
+        if saw_nl {
+            return Err("newline after import alias");
+        }
+        pos = next;
+    }
+    let (path, end) = read_go_import_path(text, pos)?;
+    if path == "embed" {
+        *imports_embed = true;
+    }
+    Ok(end)
+}
+
+/// Parse the Go file header (`package` clause + all `import` declarations)
+/// fail-closed. Bails out on build constraints (`//go:build`, `// +build`),
+/// `import "C"`, `package documentation`, non-ASCII identifiers, or any header
+/// syntax that could diverge from `go/build`.
+fn parse_go_file_header(text: &str) -> Result<GoFileHeader, &'static str> {
+    let bytes = text.as_bytes();
+    if bytes.contains(&0) {
+        return Err("nul byte in go source");
+    }
+    if text.starts_with('\u{FEFF}') {
+        return Err("utf8 bom in go source");
+    }
+
+    let (pos, _) = skip_go_ws_and_comments(text, 0, true)?;
+    let (kw, pos) = read_go_ident(text, pos).ok_or("missing package keyword")?;
+    if kw != "package" {
+        return Err("expected package keyword");
+    }
+    let (pos, saw_nl) = skip_go_ws_and_comments(text, pos, false)?;
+    if saw_nl {
+        return Err("newline before package name");
+    }
+    let (pkg, pkg_end) = read_go_ident(text, pos).ok_or("missing package name")?;
+    if !is_valid_go_ident(pkg) || pkg == "_" || pkg == "documentation" {
+        return Err("unsupported package name");
+    }
+
+    let mut header_end = pkg_end;
+    let (mut pos, saw_nl) = skip_go_ws_and_comments(text, pkg_end, false)?;
+    if pos == bytes.len() {
+        return Ok(GoFileHeader {
+            package_name: pkg.to_owned(),
+            imports_embed: false,
+            body_start: header_end,
+        });
+    }
+    if bytes[pos] == b';' {
+        pos += 1;
+        header_end = pos;
+    } else if !saw_nl {
+        return Err("expected terminator after package clause");
+    }
+
+    let mut imports_embed = false;
+    loop {
+        let (p, _) = skip_go_ws_and_comments(text, pos, false)?;
+        if p == bytes.len() {
+            return Ok(GoFileHeader {
+                package_name: pkg.to_owned(),
+                imports_embed,
+                body_start: header_end,
+            });
+        }
+        let (tok, after_tok) = read_go_ident(text, p).ok_or("unexpected top-level token")?;
+        if tok == "import" {
+            let (p_imp, _) = skip_go_ws_and_comments(text, after_tok, false)?;
+            if p_imp >= bytes.len() {
+                return Err("incomplete import declaration");
+            }
+            if bytes[p_imp] == b'(' {
+                let mut cur = p_imp + 1;
+                loop {
+                    let (q, _) = skip_go_ws_and_comments(text, cur, false)?;
+                    if q >= bytes.len() {
+                        return Err("unterminated import block");
+                    }
+                    if bytes[q] == b')' {
+                        cur = q + 1;
+                        break;
+                    }
+                    let spec_end = parse_import_spec(text, q, &mut imports_embed)?;
+                    let (after_spec, spec_nl) = skip_go_ws_and_comments(text, spec_end, false)?;
+                    if after_spec >= bytes.len() {
+                        return Err("unterminated import block");
+                    }
+                    if bytes[after_spec] == b')' {
+                        cur = after_spec;
+                    } else if bytes[after_spec] == b';' {
+                        cur = after_spec + 1;
+                    } else if spec_nl {
+                        cur = after_spec;
+                    } else {
+                        return Err("expected separator in import block");
+                    }
+                }
+                header_end = cur;
+                let (after_close, close_nl) = skip_go_ws_and_comments(text, cur, false)?;
+                if after_close == bytes.len() {
+                    pos = after_close;
+                } else if bytes[after_close] == b';' {
+                    pos = after_close + 1;
+                    header_end = pos;
+                } else if close_nl {
+                    pos = after_close;
+                } else {
+                    return Err("expected terminator after import block");
+                }
+            } else {
+                let spec_end = parse_import_spec(text, p_imp, &mut imports_embed)?;
+                header_end = spec_end;
+                let (after_spec, spec_nl) = skip_go_ws_and_comments(text, spec_end, false)?;
+                if after_spec == bytes.len() {
+                    pos = after_spec;
+                } else if bytes[after_spec] == b';' {
+                    pos = after_spec + 1;
+                    header_end = pos;
+                } else if spec_nl {
+                    pos = after_spec;
+                } else {
+                    return Err("expected terminator after import spec");
+                }
+            }
+        } else if matches!(tok, "func" | "var" | "type" | "const") {
+            return Ok(GoFileHeader {
+                package_name: pkg.to_owned(),
+                imports_embed,
+                body_start: header_end,
+            });
+        } else {
+            return Err("unexpected top-level declaration");
+        }
+    }
+}
+
+fn simple_star_match(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        None => name == pattern,
+        Some((prefix, suffix)) => {
+            name.len() >= prefix.len() + suffix.len()
+                && name.starts_with(prefix)
+                && name.ends_with(suffix)
+        }
+    }
+}
+
+/// Strictly fail-closed validation of `//go:embed` directives:
+/// accepts only simple, unambiguous, column-0 single-pattern regular-file
+/// globs (such as `//go:embed data/*.txt`) in non-test files that import
+/// `"embed"` and match at least one non-hidden, non-symlink regular file in
+/// a non-symlink directory with no nested `go.mod`. Every other `//go:embed`
+/// (broken patterns, `all:`, directory embeds, `_test.go` embeds, missing
+/// `import "embed"`, quotes, `?`, `[...]`, symlinks, etc.) bails out to live
+/// `go list`.
+fn validate_simple_go_embeds(
+    pkg_dir: &Utf8Path,
+    text: &str,
+    body_start: usize,
+    imports_embed: bool,
+    is_test: bool,
+) -> Result<(), &'static str> {
+    if !text.contains("//go:embed") {
+        return Ok(());
+    }
+    if is_test {
+        return Err("go:embed in test file");
+    }
+    if !imports_embed {
+        return Err("go:embed without embed import");
+    }
+    if text[..body_start].contains("//go:embed") {
+        return Err("go:embed in header");
+    }
+    for line in text[body_start..].lines() {
+        if !line.contains("//go:embed") {
+            continue;
+        }
+        let Some(after) = line.strip_prefix("//go:embed") else {
+            return Err("non-trivial go:embed");
+        };
+        if !after.starts_with([' ', '\t']) {
+            return Err("non-trivial go:embed");
+        }
+        let pat = after.trim_end_matches('\r').trim();
+        if pat.is_empty()
+            || pat.starts_with("all:")
+            || pat.contains("//")
+            || pat.bytes().any(|b| {
+                !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'*'))
+            })
+        {
+            return Err("non-trivial go:embed pattern");
+        }
+        let segs: Vec<&str> = pat.split('/').collect();
+        if segs.is_empty() || segs.iter().any(|s| s.is_empty()) {
+            return Err("invalid go:embed path");
+        }
+        let (dir_segs, file_pat) = (&segs[..segs.len() - 1], segs[segs.len() - 1]);
+        if file_pat == "."
+            || file_pat == ".."
+            || file_pat.starts_with('.')
+            || file_pat.starts_with('_')
+            || is_windows_reserved_name(file_pat)
+            || file_pat.bytes().filter(|&b| b == b'*').count() > 1
+        {
+            return Err("non-trivial go:embed file pattern");
+        }
+        let mut cur = pkg_dir.to_owned();
+        for seg in dir_segs {
+            if *seg == "."
+                || *seg == ".."
+                || seg.starts_with('.')
+                || seg.starts_with('_')
+                || seg.contains('*')
+                || is_windows_reserved_name(seg)
+            {
+                return Err("non-trivial go:embed dir segment");
+            }
+            cur.push(seg);
+            let meta = std::fs::symlink_metadata(&cur).map_err(|_| "go:embed dir missing")?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("go:embed dir not regular dir");
+            }
+            match std::fs::symlink_metadata(cur.join("go.mod")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err("go:embed dir crosses nested go.mod"),
+            }
+        }
+        let rd = std::fs::read_dir(&cur).map_err(|_| "go:embed read_dir failed")?;
+        let mut matched = 0usize;
+        for ent in rd {
+            let ent = ent.map_err(|_| "go:embed entry error")?;
+            let fname = ent.file_name();
+            let Some(name) = fname.to_str() else {
+                return Err("go:embed non-utf8 entry");
+            };
+            if name == "go.mod" && cur != pkg_dir {
+                return Err("go:embed target contains go.mod");
+            }
+            if !simple_star_match(file_pat, name) {
+                continue;
+            }
+            let ft = ent.file_type().map_err(|_| "go:embed file_type error")?;
+            if ft.is_symlink() || !ft.is_file() {
+                return Err("go:embed matched non-regular file");
+            }
+            if name.starts_with('.')
+                || name.starts_with('_')
+                || is_windows_reserved_name(name)
+                || name
+                    .bytes()
+                    .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+            {
+                return Err("go:embed matched special name");
+            }
+            matched += 1;
+        }
+        if matched == 0 {
+            return Err("go:embed pattern matched no files");
+        }
+    }
+    Ok(())
+}
+
+/// Strictly validate `go.mod` syntax for the fast-list scanner: requires
+/// exactly one clean `module <path>` directive and only known safe directives
+/// (`module`, `go`, `toolchain`, `require`, `exclude`, `replace`, `tool`,
+/// `retract`), explicitly bailing out on `ignore`, `godebug`, or any unknown
+/// or malformed directive.
+pub(crate) fn validate_gomod_for_fast_list(content: &str) -> Result<(), &'static str> {
+    let mut module_count = 0usize;
+    let mut go_count = 0usize;
+    let mut toolchain_count = 0usize;
+    let mut in_block: Option<&'static str> = None;
+
+    let validate_block_entry = |kind: &str, spec: &[String]| -> Result<(), &'static str> {
+        match kind {
+            "require" | "exclude" => {
+                if spec.len() != 2 {
+                    return Err("go.mod require/exclude entry");
+                }
+            }
+            "replace" => {
+                super::parse_replace_spec(spec).map_err(|_| "go.mod replace entry")?;
+            }
+            "tool" => {
+                if spec.len() != 1 {
+                    return Err("go.mod tool entry");
+                }
+            }
+            "retract" => {
+                if spec.is_empty() || spec.len() > 2 {
+                    return Err("go.mod retract entry");
+                }
+            }
+            _ => return Err("go.mod unknown block"),
+        }
+        Ok(())
+    };
+
+    for line in content.lines() {
+        let tokens = super::lex_gomod_line(line).map_err(|_| "go.mod lex error")?;
+        if tokens.is_empty() {
+            continue;
+        }
+        if let Some(kind) = in_block {
+            if tokens.first().map(String::as_str) == Some(")") {
+                if tokens.len() != 1 {
+                    return Err("go.mod trailing tokens after )");
+                }
+                in_block = None;
+                continue;
+            }
+            let (spec, closes) = if tokens.last().map(String::as_str) == Some(")") {
+                (&tokens[..tokens.len() - 1], true)
+            } else {
+                (&tokens[..], false)
+            };
+            if !spec.is_empty() {
+                validate_block_entry(kind, spec)?;
+            }
+            if closes {
+                in_block = None;
+            }
+            continue;
+        }
+
+        let dir = tokens[0].as_str();
+        match dir {
+            "module" => {
+                if tokens.len() != 2 {
+                    return Err("go.mod module directive");
+                }
+                let mp = &tokens[1];
+                if mp.is_empty()
+                    || mp.starts_with('/')
+                    || mp.starts_with('.')
+                    || mp.contains('\\')
+                    || mp.bytes().any(|b| !(0x21..0x7f).contains(&b))
+                    || mp.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+                {
+                    return Err("go.mod ambiguous module path");
+                }
+                module_count += 1;
+            }
+            "go" => {
+                if tokens.len() != 2
+                    || !tokens[1].as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    || tokens[1]
+                        .bytes()
+                        .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')))
+                {
+                    return Err("go.mod go version directive");
+                }
+                go_count += 1;
+            }
+            "toolchain" => {
+                if tokens.len() != 2 || tokens[1].is_empty() {
+                    return Err("go.mod toolchain directive");
+                }
+                toolchain_count += 1;
+            }
+            "require" | "exclude" | "replace" | "tool" | "retract" => {
+                let block_kind: &'static str = match dir {
+                    "require" => "require",
+                    "exclude" => "exclude",
+                    "replace" => "replace",
+                    "tool" => "tool",
+                    "retract" => "retract",
+                    _ => unreachable!(),
+                };
+                if tokens.get(1).map(String::as_str) == Some("(") {
+                    if tokens.last().map(String::as_str) == Some(")") && tokens.len() >= 3 {
+                        let inner = &tokens[2..tokens.len() - 1];
+                        if !inner.is_empty() {
+                            validate_block_entry(block_kind, inner)?;
+                        }
+                    } else if tokens.len() == 2 {
+                        in_block = Some(block_kind);
+                    } else {
+                        return Err("go.mod malformed block");
+                    }
+                } else {
+                    validate_block_entry(block_kind, &tokens[1..])?;
+                }
+            }
+            "ignore" => return Err("go.mod ignore directive"),
+            "godebug" => return Err("go.mod godebug directive"),
+            _ => return Err("go.mod unknown directive"),
+        }
+    }
+
+    if in_block.is_some() {
+        return Err("go.mod unclosed block");
+    }
+    if module_count != 1 || go_count > 1 || toolchain_count > 1 {
+        return Err("go.mod invalid top-level directives");
+    }
+    Ok(())
+}
+
+/// Fail-closed pure-Rust scanner for `go list -json=... ./...`: returns the
+/// sorted list of canonical package directories under `root` that contain
+/// `_test.go` files, or `Err(reason)` whenever any non-trivial condition holds
+/// so the caller falls back immediately to live `go list`.
+pub(crate) fn scan_module_test_dirs(
+    root: &Utf8Path,
+    max_dirs: usize,
+    max_go_files: usize,
+    max_go_bytes: u64,
+) -> Result<Vec<Utf8PathBuf>, &'static str> {
+    let go_mod_path = root.join("go.mod");
+    let go_mod_meta = std::fs::symlink_metadata(&go_mod_path).map_err(|_| "missing go.mod")?;
+    if go_mod_meta.file_type().is_symlink() || !go_mod_meta.is_file() {
+        return Err("go.mod is not regular file");
+    }
+    let go_mod_text = std::fs::read_to_string(&go_mod_path).map_err(|_| "unreadable go.mod")?;
+    validate_gomod_for_fast_list(&go_mod_text)?;
+
+    match std::fs::symlink_metadata(root.join("vendor")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err("vendor dir present"),
+    }
+
+    let mut test_dirs: Vec<Utf8PathBuf> = Vec::new();
+    let mut stack: Vec<Utf8PathBuf> = vec![root.to_owned()];
+    let mut dirs_seen = 0usize;
+    let mut go_files_seen = 0usize;
+    let mut go_bytes_seen = 0u64;
+
+    while let Some(dir) = stack.pop() {
+        dirs_seen += 1;
+        if dirs_seen > max_dirs {
+            return Err("too many directories");
+        }
+        let is_root = dir == root;
+        let rd = std::fs::read_dir(&dir).map_err(|_| "read_dir failed")?;
+        let mut subdirs: Vec<Utf8PathBuf> = Vec::new();
+        let mut go_entries: Vec<(String, Utf8PathBuf)> = Vec::new();
+        let mut has_native_file = false;
+
+        for ent in rd {
+            let ent = ent.map_err(|_| "dir entry error")?;
+            let fname = ent.file_name();
+            let Some(name) = fname.to_str() else {
+                return Err("non-utf8 entry name");
+            };
+            if name == ".git" {
+                continue;
+            }
+            let ft = ent.file_type().map_err(|_| "file_type error")?;
+            if ft.is_symlink() {
+                return Err("symlink in module tree");
+            }
+            if ft.is_dir() {
+                if name == "vendor" {
+                    return Err("vendor dir present");
+                }
+                if name.starts_with('.') || name.starts_with('_') || name == "testdata" {
+                    continue;
+                }
+                subdirs.push(dir.join(name));
+            } else if ft.is_file() {
+                if !is_root && name == "go.mod" {
+                    return Err("nested go.mod");
+                }
+                if name.starts_with('.') || name.starts_with('_') {
+                    continue;
+                }
+                if name.ends_with(".go") {
+                    if platform_file_name(name) {
+                        return Err("platform-suffixed go file");
+                    }
+                    go_entries.push((name.to_owned(), dir.join(name)));
+                } else if is_native_or_non_go_build_file(name) {
+                    has_native_file = true;
+                }
+            } else {
+                return Err("irregular file in module tree");
+            }
+        }
+
+        if !go_entries.is_empty() {
+            if has_native_file {
+                return Err("native source file in package");
+            }
+            go_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let mut non_test_pkg: Option<String> = None;
+            let mut test_pkgs: Vec<String> = Vec::new();
+
+            for (name, path) in go_entries {
+                go_files_seen += 1;
+                if go_files_seen > max_go_files {
+                    return Err("too many go files");
+                }
+                let bytes = std::fs::read(&path).map_err(|_| "read go file failed")?;
+                go_bytes_seen = go_bytes_seen.saturating_add(bytes.len() as u64);
+                if go_bytes_seen > max_go_bytes {
+                    return Err("too many go bytes");
+                }
+                let text = std::str::from_utf8(&bytes).map_err(|_| "non-utf8 go source")?;
+                let is_test = name.ends_with("_test.go");
+                let header = parse_go_file_header(text)?;
+                validate_simple_go_embeds(
+                    &dir,
+                    text,
+                    header.body_start,
+                    header.imports_embed,
+                    is_test,
+                )?;
+                if is_test {
+                    test_pkgs.push(header.package_name);
+                } else if let Some(prev) = &non_test_pkg {
+                    if prev != &header.package_name {
+                        return Err("multiple package names in directory");
+                    }
+                } else {
+                    non_test_pkg = Some(header.package_name);
+                }
+            }
+
+            if let Some(pkg) = non_test_pkg {
+                if pkg.ends_with("_test") {
+                    return Err("non-test file uses _test package");
+                }
+                let xtest = format!("{pkg}_test");
+                if test_pkgs.iter().any(|t| t != &pkg && t != &xtest) {
+                    return Err("mismatched test package name");
+                }
+            } else if !test_pkgs.is_empty() {
+                let mut base_pkg: Option<&str> = None;
+                for t in &test_pkgs {
+                    let base = t.strip_suffix("_test").unwrap_or(t.as_str());
+                    if base.is_empty() || base.ends_with("_test") {
+                        return Err("ambiguous test-only package name");
+                    }
+                    if let Some(prev) = base_pkg {
+                        if prev != base {
+                            return Err("mismatched test-only package names");
+                        }
+                    } else {
+                        base_pkg = Some(base);
+                    }
+                }
+            }
+
+            if !test_pkgs.is_empty() {
+                test_dirs.push(dir);
+            }
+        }
+
+        subdirs.sort();
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+
+    test_dirs.sort();
+    test_dirs.dedup();
+    Ok(test_dirs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,5 +1661,64 @@ mod tests {
             a.externals.iter().next().unwrap(),
             &("golang.org/x/sys".to_owned(), "v0.1.0".to_owned())
         );
+    }
+
+    #[test]
+    fn fast_list_go_header_and_gomod_validation() {
+        let h = parse_go_file_header(
+            "// Doc comment\n/* block */\npackage c\n\nimport (\n\t_ \"embed\"\n\t. `strings`\n\tsort \"sort\"\n)\n\nvar x = 1\n",
+        )
+        .unwrap();
+        assert_eq!(h.package_name, "c");
+        assert!(h.imports_embed);
+
+        let h_semi =
+            parse_go_file_header("package a; import \"testing\"; func TestX() {}").unwrap();
+        assert_eq!(h_semi.package_name, "a");
+        assert!(!h_semi.imports_embed);
+
+        for bad in [
+            "//go:build linux\n\npackage a\n",
+            "// +build !windows\n\npackage a\n",
+            "//+build custom\n\npackage a\n",
+            "package a\nimport \"C\"\n",
+            "package a\nimport (\n\t\"fmt\"\n\t\"C\"\n)\n",
+            "package documentation\n",
+            "package _\n",
+            "packge a\n",
+            "package a\nimport \"unterminated\n",
+            "package a\nimport (\n\t\"fmt\"\n",
+            "package a\nimport \"./rel\"\n",
+            "/* unterminated\npackage a\n",
+            "\u{FEFF}package a\n",
+            "package a\n\0",
+            "package a\nnot_a_decl\n",
+        ] {
+            assert!(
+                parse_go_file_header(bad).is_err(),
+                "must bail out on: {bad:?}"
+            );
+        }
+
+        assert!(
+            validate_gomod_for_fast_list(
+                "module example.com/app\n\ngo 1.25.0\n\nrequire (\n\tgolang.org/x/sync v0.20.0\n)\n"
+            )
+            .is_ok()
+        );
+        for bad_mod in [
+            "go 1.25.0\n",
+            "module example.com/a\nmodule example.com/b\n",
+            "module example.com/a\nignore ./foo\n",
+            "module example.com/a\ngodebug default=go1.21\n",
+            "module example.com/a\nnot a directive\n",
+            "module ../ambiguous\n",
+            "module example.com/a\nrequire (\n\tfoo v1.0.0\n",
+        ] {
+            assert!(
+                validate_gomod_for_fast_list(bad_mod).is_err(),
+                "must bail out on go.mod: {bad_mod:?}"
+            );
+        }
     }
 }
