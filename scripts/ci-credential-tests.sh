@@ -10,50 +10,76 @@ json=$(mktemp)
 err_log=$(mktemp)
 trap 'rm -f "$json" "$err_log"' EXIT
 
-cargo_args=(
-  --locked --no-run --message-format=json
-  -p vci-store-libsql --test libsql
-  -p vci-cli --test store_credential --test store_select
-)
-
-if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
-  rc=0
-  cargo test "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
-  cat "$err_log" >&2
-  if [ "$rc" -ne 0 ]; then
-    if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
-      echo "ci-credential-tests: --offline metadata missed local registry; retrying online" >&2
-      cargo test "${cargo_args[@]}" >"$json"
-    else
-      exit "$rc"
-    fi
-  fi
-else
-  cargo test "${cargo_args[@]}" >"$json"
-fi
-
-mapfile -t bins < <(
-  grep '"reason":"compiler-artifact"' "$json" | grep '"overflow_checks":true,"test":true' \
-    | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++'
-)
-
 target_dir=${CARGO_TARGET_DIR:-target}
-if [ -x "$target_dir/debug/vci" ]; then
-  CARGO_BIN_EXE_vci=$(cd "$target_dir/debug" && pwd)/vci
-  export CARGO_BIN_EXE_vci
-fi
+prebuilt_libsql="$target_dir/debug/.vci-ci-cred-libsql"
+prebuilt_cred="$target_dir/debug/.vci-ci-cred-credential"
+prebuilt_select="$target_dir/debug/.vci-ci-cred-select"
 
 libsql_bin=
 cred_bin=
 select_bin=
-for bin in "${bins[@]}"; do
-  name=$(basename "$bin")
-  case "$name" in
-    libsql-*) libsql_bin=$bin ;;
-    store_credential-*) cred_bin=$bin ;;
-    store_select-*) select_bin=$bin ;;
-  esac
-done
+
+if [ "${VCI_PREBUILT_BINS:-0}" = "1" ] \
+  && [ -x "$target_dir/debug/vci" ] \
+  && [ -x "$prebuilt_libsql" ] \
+  && [ -x "$prebuilt_cred" ] \
+  && [ -x "$prebuilt_select" ]; then
+  libsql_bin=$prebuilt_libsql
+  cred_bin=$prebuilt_cred
+  select_bin=$prebuilt_select
+  echo "ci-credential-tests: using prebuilt credential test binaries"
+else
+  cargo_args=(
+    --locked --no-run --message-format=json
+    -p vci-store-libsql --test libsql
+    -p vci-cli --test store_credential --test store_select
+  )
+
+  if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+    rc=0
+    cargo test "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
+    cat "$err_log" >&2
+    if [ "$rc" -ne 0 ]; then
+      if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
+        echo "ci-credential-tests: --offline metadata missed local registry; retrying online" >&2
+        cargo test "${cargo_args[@]}" >"$json"
+      else
+        exit "$rc"
+      fi
+    fi
+  else
+    cargo test "${cargo_args[@]}" >"$json"
+  fi
+
+  mapfile -t bins < <(
+    grep '"reason":"compiler-artifact"' "$json" | grep '"overflow_checks":true,"test":true' \
+      | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++'
+  )
+
+  for bin in "${bins[@]}"; do
+    name=$(basename "$bin")
+    case "$name" in
+      libsql-*) libsql_bin=$bin ;;
+      store_credential-*) cred_bin=$bin ;;
+      store_select-*) select_bin=$bin ;;
+    esac
+  done
+
+  if [ -n "$libsql_bin" ]; then
+    ln -f "$libsql_bin" "$prebuilt_libsql" 2>/dev/null || cp -f "$libsql_bin" "$prebuilt_libsql"
+  fi
+  if [ -n "$cred_bin" ]; then
+    ln -f "$cred_bin" "$prebuilt_cred" 2>/dev/null || cp -f "$cred_bin" "$prebuilt_cred"
+  fi
+  if [ -n "$select_bin" ]; then
+    ln -f "$select_bin" "$prebuilt_select" 2>/dev/null || cp -f "$select_bin" "$prebuilt_select"
+  fi
+fi
+
+if [ -x "$target_dir/debug/vci" ]; then
+  CARGO_BIN_EXE_vci=$(cd "$target_dir/debug" && pwd)/vci
+  export CARGO_BIN_EXE_vci
+fi
 
 if [ -z "$cred_bin" ]; then
   echo "ci-credential-tests: store_credential test binary missing" >&2

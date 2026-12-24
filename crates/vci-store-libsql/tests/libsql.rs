@@ -1162,11 +1162,11 @@ fn relay(client: std::net::TcpStream, upstream: &str, idle: Duration, close: Clo
                         std::thread::sleep(Duration::from_millis(delay as u64));
                     }
                     sh.throttle(n);
-                    if !send_all(&client, &buf[..n]) {
-                        return;
-                    }
                     if writing && let Some(last) = sh.write_times.lock().unwrap().last_mut() {
                         last.1 = Some(Instant::now());
+                    }
+                    if !send_all(&client, &buf[..n]) {
+                        return;
                     }
                     (moved, waiting, last) = (true, false, Instant::now());
                 }

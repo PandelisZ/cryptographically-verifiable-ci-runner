@@ -1817,22 +1817,12 @@ jobs:
       # golang::tests::go_deps_cache_* tests (which run `go test -overlay=...`
       # inside temporary HOME/XDG_CACHE_HOME dirs and forward $GOCACHE) hit
       # the precompiled stdlib instead of rebuilding it twice from scratch.
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "^1.25.0"
-          cache: false
-      - name: Prepare Go overlay cache key
+      - name: Setup Go and overlay cache key
         id: go-overlay-key
-        run: |
-          set -euo pipefail
-          go_ver=$(go env GOVERSION)
-          gocache=$(go env GOCACHE)
-          gomodcache=$(go env GOMODCACHE)
-          echo "gocache=$gocache" >> "$GITHUB_OUTPUT"
-          echo "gomodcache=$gomodcache" >> "$GITHUB_OUTPUT"
-          echo "key=store-cli-go-overlay-v1-${RUNNER_OS}-${go_ver}-${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}" >> "$GITHUB_OUTPUT"
-          echo "restore_key=store-cli-go-overlay-v1-${RUNNER_OS}-${go_ver}-" >> "$GITHUB_OUTPUT"
-          echo "GOCACHE=$gocache" >> "$GITHUB_ENV"
+        run: >-
+          scripts/ci-setup-go.sh
+          --export-gocache
+          --overlay-hash "${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}"
       - uses: actions/cache/restore@v4
         id: go-overlay-cache
         with:
@@ -2143,8 +2133,23 @@ jobs:
       - uses: actions/checkout@v4
       - name: Start PostgreSQL
         run: scripts/ci-bg.sh start store-cli-services -- scripts/ci-store-cli-services.sh --postgres-only
+      # Exact-hit prebuilt binary fast path: store_backends only executes
+      # target/debug/vci and go (never cargo/rustc), so when workspace sources
+      # and store_backends.rs are unchanged we restore the two binaries directly
+      # and skip rustup + rust-cache + ws-cache (~683 MB) + cargo compilation.
+      - name: Prepare prebuilt binary cache key
+        id: bins-key
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v1 >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bins-cache
+        with:
+          path: |
+            target/debug/vci
+            target/debug/.vci-ci-store-backends
+          key: ${{ steps.bins-key.outputs.key }}
       - name: Configure minimal rustup profile
         id: rustup-minimal
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           if command -v rustup >/dev/null 2>&1; then
@@ -2169,13 +2174,14 @@ jobs:
             fi
           fi
       - uses: actions/cache@v4
-        if: steps.rustup-minimal.outputs.cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
         with:
           path: |
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.bins-cache.outputs.cache-hit != 'true'
       # Keep third-party debug dependencies in Swatinem/rust-cache (immutable
       # per Cargo.lock) and cache the workspace crates plus the crypto crates
       # not kept in rust-cache in a lean source-keyed overlay below with
@@ -2183,11 +2189,13 @@ jobs:
       # commits and actions/checkout.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           key: store-cli-v3
           cache-on-failure: true
       - name: Prepare store-cli workspace cache key
         id: ws-key
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
           CARGO_INCREMENTAL: "1"
         run: |
@@ -2195,6 +2203,7 @@ jobs:
           scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v5 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/vci
@@ -2222,6 +2231,7 @@ jobs:
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling the store CLI tests
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
@@ -2251,23 +2261,15 @@ jobs:
               cargo "$@" >"$json_out"
             fi
           ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/store-cli-compile.json" test --locked --no-run --message-format=json-render-diagnostics -p vci-cli --test store_backends
-      # Use the runner's preinstalled Go (>=1.25.0) instead of downloading
-      # exact 1.25.0 from fixtures/go-abcd/go.mod (~18-24 s toolcache copy).
-      # Manage GOCACHE + GOMODCACHE explicitly below keyed on the Go overlay
-      # sources so warm runs skip the phase-1 serial overlay warmup without
-      # triggering a concurrent stdlib rebuild stampede.
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "^1.25.0"
-          cache: false
-      - name: Prepare Go overlay cache key
+      # Select the runner's preinstalled Go (>=1.25.0) directly instead of
+      # running actions/setup-go@v5, and manage GOCACHE + GOMODCACHE explicitly
+      # keyed on the Go overlay sources so warm runs skip the phase-1 serial
+      # overlay warmup without triggering a concurrent stdlib rebuild stampede.
+      - name: Setup Go and overlay cache key
         id: go-overlay-key
-        run: |
-          set -euo pipefail
-          go_ver=$(go env GOVERSION)
-          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "key=store-cli-go-overlay-v1-${RUNNER_OS}-${go_ver}-${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}" >> "$GITHUB_OUTPUT"
+        run: >-
+          scripts/ci-setup-go.sh
+          --overlay-hash "${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}"
       - uses: actions/cache/restore@v4
         id: go-overlay-cache
         with:
@@ -2279,9 +2281,17 @@ jobs:
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the store CLI test compile
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
           scripts/ci-bg.sh wait store-cli-compile
           scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
+          json="${RUNNER_TEMP:-/tmp}/store-cli-compile.json"
+          bin=$(grep '"reason":"compiler-artifact"' "$json" \
+            | grep '"overflow_checks":true,"test":true' \
+            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
+          test -x "$bin"
+          ln -f "$bin" target/debug/.vci-ci-store-backends 2>/dev/null || cp -f "$bin" target/debug/.vci-ci-store-backends
       - name: Warm the Go build cache
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: scripts/ci-warm-gocache.sh
@@ -2296,6 +2306,7 @@ jobs:
         # check are shared across tests while launching the slowest tests at
         # t=0 (and starting non-Postgres groups before postgres:16 is ready).
         env:
+          VCI_PREBUILT_BINS: ${{ steps.bins-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           GOMAXPROCS: "2"
         run: |
@@ -2307,12 +2318,16 @@ jobs:
           out_pg_slow=$(mktemp)
           out_pg_rest=$(mktemp)
           trap 'rm -f "$json" "$out_timeout" "$out_non_pg_heavy" "$out_non_pg_rest" "$out_pg_slow" "$out_pg_rest"' EXIT
-          if [ ! -s "$json" ]; then
-            cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
+          if [ "${VCI_PREBUILT_BINS:-0}" = "1" ] && [ -x target/debug/.vci-ci-store-backends ] && [ -x target/debug/vci ]; then
+            bin="target/debug/.vci-ci-store-backends"
+          else
+            if [ ! -s "$json" ]; then
+              cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
+            fi
+            bin=$(grep '"reason":"compiler-artifact"' "$json" \
+              | grep '"overflow_checks":true,"test":true' \
+              | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
           fi
-          bin=$(grep '"reason":"compiler-artifact"' "$json" \
-            | grep '"overflow_checks":true,"test":true' \
-            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
           fail=0
@@ -2422,7 +2437,7 @@ jobs:
             ${{ steps.go-overlay-key.outputs.gomodcache }}
           key: ${{ steps.go-overlay-key.outputs.key }}
       - uses: actions/cache/save@v4
-        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2449,6 +2464,15 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
+      - uses: actions/cache/save@v4
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            target/debug/vci
+            target/debug/.vci-ci-store-backends
+          key: ${{ steps.bins-key.outputs.key }}
 
   # The libSQL half of store_backends, on its own job beside store-cli so the
   # 42 end-to-end store tests split across two runners (22 + 20) using exact
@@ -2465,8 +2489,21 @@ jobs:
       - uses: actions/checkout@v4
       - name: Start installing sqld 0.24.32
         run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
+      # Share store-cli's exact-hit prebuilt binary cache so unchanged workspace
+      # sources skip rustup + rust-cache + ws-cache (~683 MB) + cargo compile.
+      - name: Prepare prebuilt binary cache key
+        id: bins-key
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v1 >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bins-cache
+        with:
+          path: |
+            target/debug/vci
+            target/debug/.vci-ci-store-backends
+          key: ${{ steps.bins-key.outputs.key }}
       - name: Configure minimal rustup profile
         id: rustup-minimal
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           if command -v rustup >/dev/null 2>&1; then
@@ -2491,23 +2528,26 @@ jobs:
             fi
           fi
       - uses: actions/cache@v4
-        if: steps.rustup-minimal.outputs.cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
         with:
           path: |
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.bins-cache.outputs.cache-hit != 'true'
       # Share store-cli's third-party dependency cache so its dependency
       # fingerprints match the store-cli-ws-v5 workspace overlay saved by
       # store-cli (both run the identical store_backends compile).
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           shared-key: store-cli-v3-store-cli
           cache-on-failure: true
       - name: Prepare store-cli workspace cache key
         id: ws-key
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
           CARGO_INCREMENTAL: "1"
         run: |
@@ -2515,6 +2555,7 @@ jobs:
           scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v5 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/vci
@@ -2542,6 +2583,7 @@ jobs:
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling the libSQL store CLI tests
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
@@ -2571,18 +2613,11 @@ jobs:
               cargo "$@" >"$json_out"
             fi
           ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/store-cli-compile.json" test --locked --no-run --message-format=json-render-diagnostics -p vci-cli --test store_backends
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "^1.25.0"
-          cache: false
-      - name: Prepare Go overlay cache key
+      - name: Setup Go and overlay cache key
         id: go-overlay-key
-        run: |
-          set -euo pipefail
-          go_ver=$(go env GOVERSION)
-          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "key=store-cli-go-overlay-v1-${RUNNER_OS}-${go_ver}-${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}" >> "$GITHUB_OUTPUT"
+        run: >-
+          scripts/ci-setup-go.sh
+          --overlay-hash "${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}"
       - uses: actions/cache/restore@v4
         id: go-overlay-cache
         with:
@@ -2594,6 +2629,7 @@ jobs:
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the libSQL store CLI test compile
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: scripts/ci-bg.sh wait store-cli-compile
       - name: Warm the Go build cache
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
@@ -2602,6 +2638,7 @@ jobs:
         run: scripts/ci-bg.sh wait libsql-sqld
       - name: libSQL store end to end
         env:
+          VCI_PREBUILT_BINS: ${{ steps.bins-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           GOMAXPROCS: "2"
         run: |
@@ -2610,21 +2647,27 @@ jobs:
           sqld_dir=$(mktemp -d)
           out_timeout=$(mktemp)
           out_heavy=$(mktemp)
-          out_rest=$(mktemp)
+          out_mid=$(mktemp)
+          out_fast=$(mktemp)
+          bucket_dir=$(mktemp -d)
           sqld_pid=""
           cleanup() {
             if [ -n "${sqld_pid:-}" ]; then
               kill -9 "$sqld_pid" 2>/dev/null || true
             fi
-            rm -rf "$sqld_dir" "$json" "$out_timeout" "$out_heavy" "$out_rest"
+            rm -rf "$sqld_dir" "$bucket_dir" "$json" "$out_timeout" "$out_heavy" "$out_mid" "$out_fast"
           }
           trap cleanup EXIT
-          if [ ! -s "$json" ]; then
-            cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
+          if [ "${VCI_PREBUILT_BINS:-0}" = "1" ] && [ -x target/debug/.vci-ci-store-backends ] && [ -x target/debug/vci ]; then
+            bin="target/debug/.vci-ci-store-backends"
+          else
+            if [ ! -s "$json" ]; then
+              cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
+            fi
+            bin=$(grep '"reason":"compiler-artifact"' "$json" \
+              | grep '"overflow_checks":true,"test":true' \
+              | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
           fi
-          bin=$(grep '"reason":"compiler-artifact"' "$json" \
-            | grep '"overflow_checks":true,"test":true' \
-            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
           test -x "$bin"
           export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
 
@@ -2664,19 +2707,30 @@ jobs:
             "$bin" --exact "$warm_skip" || fail=1
           fi
 
-          list_bucket() {
-            python3 - "$bin" "$1" "$timeout_test" "$warm_skip" <<'PY'
-          import subprocess, sys
+          # Partition the 20 libSQL tests in one --list pass into balanced LPT
+          # buckets so heavy tests (supersedes_and_prunes, runs_plans_and_explains,
+          # write-block admin sqld) start at t=0 rather than trailing alphabetically
+          # behind fast tests.
+          python3 - "$bin" "$bucket_dir" "$timeout_test" "$warm_skip" <<'PY'
+          import os, subprocess, sys
 
-          exe, bucket, timeout_test, warm_skip = sys.argv[1:5]
+          exe, bucket_dir, timeout_test, warm_skip = sys.argv[1:5]
           out = subprocess.check_output([exe, "--list"], text=True)
           libsql_extra = {"a_shared_input_manifest_the_store_refuses_is_not_relied_on"}
           heavy = {
               "libsql_remote_supersedes_and_prunes",
               "libsql_replica_supersedes_and_prunes",
               "libsql_remote_reads_newer_candidates_after_an_inputs_failure",
-              "unreachable_libsql_fails_open_and_keeps_its_tokens",
           }
+          mid = {
+              "a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code",
+              "unreachable_libsql_fails_open_and_keeps_its_tokens",
+              "libsql_supersedes_and_prunes",
+              "libsql_remote_runs_plans_and_explains",
+              "libsql_replica_runs_plans_and_explains",
+              "libsql_runs_plans_and_explains",
+          }
+          buckets = {"heavy": [], "mid": [], "fast": []}
           for line in out.splitlines():
               if not line.endswith(": test"):
                   continue
@@ -2685,27 +2739,38 @@ jobs:
                   continue
               if name == timeout_test or (warm_skip and name == warm_skip):
                   continue
-              if bucket == "heavy" and name in heavy:
-                  print(name)
-              elif bucket == "rest" and name not in heavy:
-                  print(name)
+              if name in heavy:
+                  buckets["heavy"].append(name)
+              elif name in mid:
+                  buckets["mid"].append(name)
+              else:
+                  buckets["fast"].append(name)
+          for key, items in buckets.items():
+              with open(os.path.join(bucket_dir, key), "w", encoding="utf-8") as f:
+                  for item in items:
+                      f.write(item + "\n")
           PY
-          }
 
-          mapfile -t heavy < <(list_bucket heavy)
-          mapfile -t rest < <(list_bucket rest)
+          mapfile -t heavy < "$bucket_dir/heavy"
+          mapfile -t mid < "$bucket_dir/mid"
+          mapfile -t fast < "$bucket_dir/fast"
 
           "$bin" --exact "$timeout_test" --test-threads=1 >"$out_timeout" 2>&1 &
           p_timeout=$!
           p_heavy=""
           if [ "${#heavy[@]}" -gt 0 ]; then
-            "$bin" --exact "${heavy[@]}" --test-threads=4 >"$out_heavy" 2>&1 &
+            "$bin" --exact "${heavy[@]}" --test-threads=3 >"$out_heavy" 2>&1 &
             p_heavy=$!
           fi
-          p_rest=""
-          if [ "${#rest[@]}" -gt 0 ]; then
-            "$bin" --exact "${rest[@]}" --test-threads=4 >"$out_rest" 2>&1 &
-            p_rest=$!
+          p_mid=""
+          if [ "${#mid[@]}" -gt 0 ]; then
+            "$bin" --exact "${mid[@]}" --test-threads=3 >"$out_mid" 2>&1 &
+            p_mid=$!
+          fi
+          p_fast=""
+          if [ "${#fast[@]}" -gt 0 ]; then
+            "$bin" --exact "${fast[@]}" --test-threads=2 >"$out_fast" 2>&1 &
+            p_fast=$!
           fi
 
           wait "$p_timeout" || fail=1
@@ -2714,9 +2779,13 @@ jobs:
             wait "$p_heavy" || fail=1
             cat "$out_heavy"
           fi
-          if [ -n "$p_rest" ]; then
-            wait "$p_rest" || fail=1
-            cat "$out_rest"
+          if [ -n "$p_mid" ]; then
+            wait "$p_mid" || fail=1
+            cat "$out_mid"
+          fi
+          if [ -n "$p_fast" ]; then
+            wait "$p_fast" || fail=1
+            cat "$out_fast"
           fi
           exit "$fail"
       - uses: actions/cache/save@v4
@@ -2744,8 +2813,23 @@ jobs:
       - uses: actions/checkout@v4
       - name: Start installing sqld 0.24.32
         run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
+      # Exact-hit prebuilt binary fast path: store_credential, store_select,
+      # and libsql token tests only execute target/debug/vci, sqld, and go.
+      - name: Prepare prebuilt credential binary cache key
+        id: bins-key
+        run: scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v1 --cred >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bins-cache
+        with:
+          path: |
+            target/debug/vci
+            target/debug/.vci-ci-cred-libsql
+            target/debug/.vci-ci-cred-credential
+            target/debug/.vci-ci-cred-select
+          key: ${{ steps.bins-key.outputs.key }}
       - name: Configure minimal rustup profile
         id: rustup-minimal
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           if command -v rustup >/dev/null 2>&1; then
@@ -2770,23 +2854,26 @@ jobs:
             fi
           fi
       - uses: actions/cache@v4
-        if: steps.rustup-minimal.outputs.cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
         with:
           path: |
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.bins-cache.outputs.cache-hit != 'true'
       # Share store-cli's third-party dependency cache (without workspace
       # crates) so restore stays ~350 MB, and restore the workspace + dev-dep
       # crypto overlay below so unchanged crates stay Fresh across commits.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           shared-key: store-cli-v3-store-cli
           cache-on-failure: true
       - name: Prepare credential workspace cache key
         id: ws-key
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
           CARGO_INCREMENTAL: "1"
         run: |
@@ -2794,6 +2881,7 @@ jobs:
           scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v4 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/vci
@@ -2823,6 +2911,7 @@ jobs:
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling the credential and store-selection tests
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
@@ -2851,18 +2940,11 @@ jobs:
               cargo "$@"
             fi
           ' _ "${VCI_CARGO_OFFLINE:-0}" test --locked --no-run -p vci-store-libsql --test libsql -p vci-cli --test store_credential --test store_select
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "^1.25.0"
-          cache: false
-      - name: Prepare Go overlay cache key
+      - name: Setup Go and overlay cache key
         id: go-overlay-key
-        run: |
-          set -euo pipefail
-          go_ver=$(go env GOVERSION)
-          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "key=store-cli-go-overlay-v1-${RUNNER_OS}-${go_ver}-${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}" >> "$GITHUB_OUTPUT"
+        run: >-
+          scripts/ci-setup-go.sh
+          --overlay-hash "${{ hashFiles('fixtures/go-abcd/go.sum', 'crates/vci-adapter/src/golang/**') }}"
       - uses: actions/cache/restore@v4
         id: go-overlay-cache
         with:
@@ -2874,6 +2956,7 @@ jobs:
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the credential test compile
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           scripts/ci-bg.sh wait credential-compile
           scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
@@ -2884,6 +2967,7 @@ jobs:
         run: scripts/ci-bg.sh wait libsql-sqld
       - name: Store selection and libSQL tokens against a server that checks them
         env:
+          VCI_PREBUILT_BINS: ${{ steps.bins-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           GOMAXPROCS: "2"
@@ -2898,7 +2982,7 @@ jobs:
             ${{ steps.go-overlay-key.outputs.gomodcache }}
           key: ${{ steps.go-overlay-key.outputs.key }}
       - uses: actions/cache/save@v4
-        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2927,6 +3011,17 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
+      - uses: actions/cache/save@v4
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            target/debug/vci
+            target/debug/.vci-ci-cred-libsql
+            target/debug/.vci-ci-cred-credential
+            target/debug/.vci-ci-cred-select
+          key: ${{ steps.bins-key.outputs.key }}
 
   # The temporary-PostgreSQL helper's own path: no server is given, so
   # vci_store_postgres::testkit starts a throwaway cluster with the runner's
