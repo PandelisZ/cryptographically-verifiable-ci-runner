@@ -35,6 +35,361 @@ import stat as _stat
 import sys
 
 
+def _norm_roots(paths):
+    sep = os.sep
+    out = []
+    seen = set()
+    for p in paths:
+        if not p:
+            continue
+        for q in (os.path.normpath(os.path.abspath(p)), os.path.realpath(p)):
+            if q and q not in seen:
+                seen.add(q)
+                out.append(q if q.endswith(sep) else q + sep)
+    return tuple(out)
+
+
+def _discover_venv_site_roots():
+    if sys.prefix == sys.base_prefix and sys.exec_prefix == sys.base_exec_prefix:
+        return (), ()
+    sep = os.sep
+    venv_roots = _norm_roots([sys.prefix, sys.exec_prefix])
+    site_cands = []
+    for sp in sys.path:
+        if not sp:
+            continue
+        asp = os.path.normpath(os.path.abspath(sp))
+        if (asp + sep).startswith(venv_roots) and os.path.basename(asp) in (
+            "site-packages",
+            "dist-packages",
+        ):
+            site_cands.append(asp)
+    site_mod = sys.modules.get("site")
+    get_site = getattr(site_mod, "getsitepackages", None) if site_mod is not None else None
+    if callable(get_site):
+        try:
+            for sp in get_site():
+                if not sp:
+                    continue
+                asp = os.path.normpath(os.path.abspath(sp))
+                if (asp + sep).startswith(venv_roots) and os.path.basename(asp) in (
+                    "site-packages",
+                    "dist-packages",
+                ):
+                    site_cands.append(asp)
+        except Exception:
+            pass
+    return venv_roots, _norm_roots(site_cands)
+
+
+_LAST_VENV_SITE_ROOTS = ()
+
+# Hot stdlib modules imported by pytest + vci_pytest during cold empty-XDG runs
+# that python-build-standalone does not ship precompiled `.pyc` files for.
+# Encoded as one string literal so compiling `_batch.py` on warm runs pays 1
+# AST constant node; missing paths on older Python versions skip on ENOENT.
+_COLD_STDLIB_SPEC = (
+    "typing.py pdb.py argparse.py subprocess.py difflib.py shutil.py ssl.py "
+    "threading.py locale.py bdb.py platform.py socket.py tempfile.py uuid.py "
+    "random.py pprint.py selectors.py base64.py gettext.py cmd.py heapq.py "
+    "lzma.py code.py shlex.py bz2.py numbers.py signal.py bisect.py decimal.py "
+    "datetime.py contextvars.py encodings/punycode.py "
+    "zipfile/__init__.py zipfile/_path/__init__.py zipfile/_path/glob.py "
+    "html/__init__.py html/entities.py logging/__init__.py "
+    "asyncio/__init__.py asyncio/base_events.py asyncio/base_futures.py "
+    "asyncio/base_subprocess.py asyncio/base_tasks.py asyncio/constants.py "
+    "asyncio/coroutines.py asyncio/events.py asyncio/exceptions.py "
+    "asyncio/format_helpers.py asyncio/futures.py asyncio/graph.py "
+    "asyncio/locks.py asyncio/log.py asyncio/mixins.py asyncio/protocols.py "
+    "asyncio/queues.py asyncio/runners.py asyncio/selector_events.py "
+    "asyncio/sslproto.py asyncio/staggered.py asyncio/streams.py "
+    "asyncio/subprocess.py asyncio/taskgroups.py asyncio/tasks.py "
+    "asyncio/threads.py asyncio/timeouts.py asyncio/transports.py "
+    "asyncio/trsock.py asyncio/unix_events.py "
+    "xml/__init__.py xml/etree/__init__.py xml/etree/ElementPath.py "
+    "xml/etree/ElementTree.py "
+    "unittest/__init__.py unittest/case.py unittest/loader.py unittest/main.py "
+    "unittest/result.py unittest/runner.py unittest/signals.py unittest/suite.py "
+    "unittest/util.py "
+    "importlib/_abc.py importlib/abc.py importlib/metadata/__init__.py "
+    "importlib/metadata/_collections.py importlib/metadata/_functools.py "
+    "importlib/metadata/_itertools.py importlib/metadata/_meta.py "
+    "importlib/resources/__init__.py importlib/resources/_common.py "
+    "importlib/resources/_functional.py importlib/resources/_itertools.py "
+    "importlib/resources/abc.py importlib/resources/readers.py "
+    "tomllib/__init__.py tomllib/_parser.py tomllib/_re.py "
+    "concurrent/__init__.py concurrent/futures/__init__.py "
+    "concurrent/futures/_base.py "
+    "_pyrepl/__init__.py _pyrepl/_colorize.py _pyrepl/trace.py "
+    "_pyrepl/types.py _pyrepl/utils.py "
+    "json/__init__.py json/decoder.py json/encoder.py json/scanner.py "
+    "compression/__init__.py compression/_common/__init__.py "
+    "compression/_common/_streams.py compression/zstd/__init__.py "
+    "compression/zstd/_zstdfile.py "
+    "string/__init__.py sqlite3/__init__.py sqlite3/dbapi2.py "
+    "re/__init__.py re/_casefix.py re/_compiler.py re/_constants.py re/_parser.py"
+)
+
+_COLD_VENV_PACKAGES = ("_pytest", "pytest", "pluggy", "iniconfig", "packaging")
+
+
+def _precompile_cold_pycache(plugin_dir: str = "") -> int:
+    """Parallel-precompile missing hot stdlib, plugin, and pytest-stack `.py`
+    files into ``PYTHONPYCACHEPREFIX`` on cold-cache Unix runs.
+
+    Fail-closed guarantees:
+    * Never imports any extra module into ``sys.modules`` (pure `compile()` +
+      `importlib._bootstrap_external._code_to_timestamp_pyc()`).
+    * Writes strictly inside ``sys.pycache_prefix`` via atomic ``O_EXCL`` temp
+      files + ``os.replace``; never touches the repo, ``.venv``, or stdlib.
+    * Skips files that already have a valid shipped ``__pycache__/*.pyc`` or a
+      cached ``PYTHONPYCACHEPREFIX`` ``.pyc``, and skips symlinks.
+    * Warm runs return after ~3 ``lstat`` sentinel checks (~0.03 ms).
+    """
+    if (
+        sys.dont_write_bytecode
+        or not getattr(sys, "pycache_prefix", None)
+        or not hasattr(os, "fork")
+        or os.environ.get("VCI_PYTEST_PRECOMPILE") == "0"
+    ):
+        return 0
+    ncpu = os.cpu_count() or 1
+    if ncpu < 2:
+        return 0
+
+    imp_ext = sys.modules.get("importlib._bootstrap_external") or sys.modules.get(
+        "_frozen_importlib_external"
+    )
+    if imp_ext is None:
+        return 0
+    cache_from_source = getattr(imp_ext, "cache_from_source", None)
+    code_to_ts_pyc = getattr(imp_ext, "_code_to_timestamp_pyc", None)
+    tag = getattr(sys.implementation, "cache_tag", None)
+    if not callable(cache_from_source) or not callable(code_to_ts_pyc) or not tag:
+        return 0
+
+    os_file = getattr(os, "__file__", None)
+    if not isinstance(os_file, str) or not os_file:
+        return 0
+    stdlib_dir = os.path.dirname(os.path.abspath(os_file))
+
+    sep = os.sep
+    pfx_norm = os.path.normpath(os.path.abspath(sys.pycache_prefix))
+    pfx_sep = pfx_norm if pfx_norm.endswith(sep) else pfx_norm + sep
+    opt = sys.flags.optimize
+    opt_sfx = f".opt-{opt}" if opt else ""
+    pyc_sfx = f".{tag}{opt_sfx}.pyc"
+    lstat = os.lstat
+    s_isreg = _stat.S_ISREG
+    s_isdir = _stat.S_ISDIR
+
+    def _has_shipped_pyc(src: str) -> bool:
+        head, _, tail = src.rpartition(sep)
+        if not head or not tail.endswith(".py"):
+            return False
+        try:
+            return s_isreg(lstat(f"{head}{sep}__pycache__{sep}{tail[:-3]}{pyc_sfx}").st_mode)
+        except OSError:
+            return False
+
+    def _has_cached_pyc(src: str) -> bool:
+        try:
+            return s_isreg(lstat(cache_from_source(src)).st_mode)
+        except OSError:
+            return False
+
+    def _needs_compile(src: str, allow_shipped: bool) -> bool:
+        return (not allow_shipped or not _has_shipped_pyc(src)) and not _has_cached_pyc(src)
+
+    # Fast warm-cache sentinel check (~3 lstats when cache is already warm).
+    need_stdlib = _needs_compile(
+        stdlib_dir + sep + "typing.py", True
+    ) or _needs_compile(stdlib_dir + sep + "pdb.py", True)
+
+    plugin_vci_dir = ""
+    need_plugin = False
+    if plugin_dir:
+        cand = os.path.join(os.path.normpath(os.path.abspath(plugin_dir)), "vci_pytest")
+        coll = cand + sep + "_collector.py"
+        try:
+            if s_isreg(lstat(coll).st_mode):
+                plugin_vci_dir = cand
+                need_plugin = not _has_cached_pyc(coll)
+        except OSError:
+            pass
+
+    venv_site_roots = _LAST_VENV_SITE_ROOTS or _discover_venv_site_roots()[1]
+    venv_site_dirs = []
+    need_venv = False
+    for sp_sep in venv_site_roots:
+        sp = sp_sep.rstrip(sep)
+        if not sp:
+            continue
+        sentinel = sp + sep + "_pytest" + sep + "config" + sep + "__init__.py"
+        try:
+            if s_isreg(lstat(sentinel).st_mode):
+                venv_site_dirs.append(sp)
+                if _needs_compile(sentinel, True):
+                    need_venv = True
+                break
+        except OSError:
+            continue
+
+    if not need_stdlib and not need_plugin and not need_venv:
+        return 0
+
+    todo = []
+    seen_src = set()
+
+    def _enqueue(src: str, allow_shipped: bool):
+        if src in seen_src:
+            return
+        try:
+            st = lstat(src)
+        except OSError:
+            return
+        if not s_isreg(st.st_mode) or (allow_shipped and _has_shipped_pyc(src)):
+            return
+        try:
+            cpath = os.path.normpath(cache_from_source(src))
+        except Exception:
+            return
+        if not cpath.startswith(pfx_sep):
+            return
+        try:
+            if s_isreg(lstat(cpath).st_mode):
+                return
+        except OSError:
+            pass
+        seen_src.add(src)
+        todo.append((st.st_size, src, cpath, st.st_mtime))
+
+    if need_stdlib:
+        for rel in _COLD_STDLIB_SPEC.split():
+            _enqueue(stdlib_dir + sep + rel, True)
+
+    if need_plugin and plugin_vci_dir:
+        for name in ("_collector.py", "__init__.py"):
+            _enqueue(plugin_vci_dir + sep + name, False)
+
+    if need_venv:
+        for sp in venv_site_dirs:
+            for pkg in _COLD_VENV_PACKAGES:
+                root = sp + sep + pkg
+                try:
+                    rst = lstat(root)
+                except OSError:
+                    continue
+                if s_isreg(rst.st_mode) and root.endswith(".py"):
+                    _enqueue(root, True)
+                    continue
+                if not s_isdir(rst.st_mode):
+                    continue
+                stack = [root]
+                while stack:
+                    cur = stack.pop()
+                    try:
+                        entries = os.listdir(cur)
+                    except OSError:
+                        continue
+                    for name in entries:
+                        if name == "__pycache__":
+                            continue
+                        full = cur + sep + name
+                        try:
+                            est = lstat(full)
+                        except OSError:
+                            continue
+                        mode = est.st_mode
+                        if s_isdir(mode):
+                            stack.append(full)
+                        elif s_isreg(mode) and name.endswith(".py"):
+                            _enqueue(full, True)
+
+    if len(todo) < 4:
+        return 0
+
+    # Longest-Processing-Time bin packing by source byte size across up to 8 cores.
+    nworkers = min(8, ncpu, len(todo))
+    todo.sort(key=lambda item: item[0], reverse=True)
+    buckets = [[] for _ in range(nworkers)]
+    loads = [0] * nworkers
+    for item in todo:
+        bi = min(range(nworkers), key=loads.__getitem__)
+        buckets[bi].append(item)
+        loads[bi] += item[0]
+
+    o_rdonly = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    o_wrexcl = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+
+    def _compile_bucket(items):
+        pid = os.getpid()
+        made_dirs = set()
+        for sz, src, cpath, mtime in items:
+            try:
+                fd = os.open(src, o_rdonly)
+                try:
+                    raw = os.read(fd, sz + 1) if sz > 0 else b""
+                    if sz > 0 and len(raw) != sz:
+                        chunks = [raw]
+                        while True:
+                            more = os.read(fd, 65536)
+                            if not more:
+                                break
+                            chunks.append(more)
+                        raw = b"".join(chunks)
+                finally:
+                    os.close(fd)
+                code = compile(raw, src, "exec", dont_inherit=True, optimize=opt)
+                data = code_to_ts_pyc(code, int(mtime), len(raw))
+                parent = os.path.dirname(cpath)
+                if parent not in made_dirs:
+                    os.makedirs(parent, exist_ok=True)
+                    made_dirs.add(parent)
+                tmp = f"{cpath}.vci.{pid}"
+                tfd = os.open(tmp, o_wrexcl, 0o600)
+                try:
+                    view = memoryview(data)
+                    off = 0
+                    total = len(data)
+                    while off < total:
+                        off += os.write(tfd, view[off:])
+                finally:
+                    os.close(tfd)
+                os.replace(tmp, cpath)
+            except Exception:
+                try:
+                    os.unlink(f"{cpath}.vci.{pid}")
+                except OSError:
+                    pass
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pids = []
+    for bi in range(1, nworkers):
+        if not buckets[bi]:
+            continue
+        try:
+            pid = os.fork()
+        except OSError:
+            _compile_bucket(buckets[bi])
+            continue
+        if pid == 0:
+            try:
+                _compile_bucket(buckets[bi])
+            finally:
+                os._exit(0)
+        pids.append(pid)
+
+    _compile_bucket(buckets[0])
+    for pid in pids:
+        try:
+            os.waitpid(pid, 0)
+        except OSError:
+            pass
+    return len(todo)
+
+
 def _install_readonly_shipped_pyc():
     """Let ``SourceFileLoader.get_code`` read valid precompiled ``__pycache__/*.pyc``
     files shipped alongside stdlib and ``.venv`` ``site-packages`` sources even
@@ -135,49 +490,10 @@ def _install_readonly_shipped_pyc():
         finally:
             orig_close(fd)
 
-    def _norm_roots(paths):
-        out = []
-        seen = set()
-        for p in paths:
-            if not p:
-                continue
-            for q in (os.path.normpath(os.path.abspath(p)), os.path.realpath(p)):
-                if q and q not in seen:
-                    seen.add(q)
-                    out.append(q if q.endswith(sep) else q + sep)
-        return tuple(out)
-
+    global _LAST_VENV_SITE_ROOTS
     base_roots = _norm_roots([sys.base_prefix, sys.base_exec_prefix])
-    venv_roots = ()
-    venv_site_roots = ()
-    if sys.prefix != sys.base_prefix or sys.exec_prefix != sys.base_exec_prefix:
-        venv_roots = _norm_roots([sys.prefix, sys.exec_prefix])
-        site_cands = []
-        for sp in sys.path:
-            if not sp:
-                continue
-            asp = os.path.normpath(os.path.abspath(sp))
-            if (asp + sep).startswith(venv_roots) and os.path.basename(asp) in (
-                "site-packages",
-                "dist-packages",
-            ):
-                site_cands.append(asp)
-        site_mod = sys.modules.get("site")
-        get_site = getattr(site_mod, "getsitepackages", None) if site_mod is not None else None
-        if callable(get_site):
-            try:
-                for sp in get_site():
-                    if not sp:
-                        continue
-                    asp = os.path.normpath(os.path.abspath(sp))
-                    if (asp + sep).startswith(venv_roots) and os.path.basename(asp) in (
-                        "site-packages",
-                        "dist-packages",
-                    ):
-                        site_cands.append(asp)
-            except Exception:
-                pass
-        venv_site_roots = _norm_roots(site_cands)
+    venv_roots, venv_site_roots = _discover_venv_site_roots()
+    _LAST_VENV_SITE_ROOTS = venv_site_roots
 
     pycache_dir_cache = {}
 
@@ -304,6 +620,11 @@ def _run_single(venv_bin: str, pytest_args: list) -> int:
     pytest_exe = os.path.join(venv_bin, "pytest.exe" if os.name == "nt" else "pytest")
     restore_pyc = _install_readonly_shipped_pyc()
     try:
+        plugin_dir = os.environ.get("PYTHONPATH", "") if "-p" in pytest_args else ""
+        if plugin_dir and os.pathsep in plugin_dir:
+            plugin_dir = plugin_dir.split(os.pathsep, 1)[0]
+        _precompile_cold_pycache(plugin_dir=plugin_dir)
+
         import _pytest.config as _pytest_config
 
         console_main = getattr(_pytest_config, "_console_main", None)
@@ -358,6 +679,11 @@ def _main() -> int:
     # Preload `.venv/bin/pytest` + `get_config()` (built-in plugins only,
     # before reading pyproject.toml, addopts, pythonpath, plugins, or tests).
     try:
+        plugin_dir = os.environ.get("PYTHONPATH", "") if out_dir else ""
+        if plugin_dir and os.pathsep in plugin_dir:
+            plugin_dir = plugin_dir.split(os.pathsep, 1)[0]
+        _precompile_cold_pycache(plugin_dir=plugin_dir)
+
         import _pytest.config as _pytest_config
 
         console_main = getattr(_pytest_config, "_console_main", None)

@@ -126,9 +126,13 @@ def _prewarm_batch(root: str | None = None) -> None:
                 if not is_mod:
                     spec = di._files[nf][2]
                     if spec is not None:
-                        st = _lstat_reg(nf)
-                        if st is not None:
-                            di._prewarm_verified[nf] = (spec[0], spec[1], _file_sig(st))
+                        vs = di._verified_stats.get(nf)
+                        if vs is not None:
+                            di._prewarm_verified[nf] = vs
+                        else:
+                            st = _lstat_reg(nf)
+                            if st is not None:
+                                di._prewarm_verified[nf] = (spec[0], spec[1], _file_sig(st))
     di.save()
     di._verified.clear()
     _PREWARM_DIST = di
@@ -1667,28 +1671,28 @@ class _DistIndex:
                 dpath = prefix + entry
                 meta_name = "METADATA"
                 meta = dpath + os.sep + meta_name
-                if not os.path.isfile(meta):
+                mst = _lstat_reg(meta)
+                if mst is None and not os.path.isfile(meta):
                     meta_name = "PKG-INFO"
                     meta = dpath + os.sep + meta_name
-                    if not os.path.isfile(meta):
+                    mst = _lstat_reg(meta)
+                    if mst is None and not os.path.isfile(meta):
                         need_fallback = True
                         dir_need_fallback = True
                         dir_cacheable = False
                         continue
                 rec = dpath + os.sep + "RECORD"
-                if not os.path.isfile(rec):
+                rst = _lstat_reg(rec)
+                if rst is None and not os.path.isfile(rec):
                     self._has_recordless = True
                     dir_has_recordless = True
                     if dir_cacheable:
-                        mst = _lstat_reg(meta)
                         if mst is None or not _stat_is_stable(mst, now_ns):
                             dir_cacheable = False
                         else:
                             dists_meta.append([entry, meta_name, _file_sig(mst), None])
                     continue
                 if dir_cacheable:
-                    mst = _lstat_reg(meta)
-                    rst = _lstat_reg(rec)
                     if (
                         mst is None
                         or rst is None
