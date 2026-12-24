@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use git_meta_lib::{Target, TargetType};
-use gix::objs::{Exists as _, Find as _, FindHeader as _};
+use gix::objs::{Exists as _, FindHeader as _};
 use vci_core::ObjectKind;
 use vci_store::key::object_key;
 use vci_store::select::Selection;
@@ -425,15 +425,19 @@ impl GitMetaStore {
             return Ok(None);
         };
         let has_blobs = rows.iter().any(|(_, v, _)| matches!(v, RawValue::Blob(_)));
-        let base_odb = if has_blobs { self.shared_odb() } else { None };
-        if has_blobs && base_odb.is_none() {
+        let local_odb = if has_blobs {
+            crate::gix_read::open_isolated_local_odb(self.repo.root().as_std_path())
+        } else {
+            None
+        };
+        if has_blobs && local_odb.is_none() {
             return Ok(None);
         }
         let mut hits: Vec<(StoredEnvelope, T)> = Vec::new();
         let mut misses: Vec<(StoredEnvelope, RawValue)> = Vec::with_capacity(rows.len());
         for (env, raw, cached) in rows {
             if let (RawValue::Blob(oid), Some(odb), Some(s)) =
-                (&raw, base_odb.as_ref(), cached.as_deref())
+                (&raw, local_odb.as_ref(), cached.as_deref())
                 && let Ok(id) = gix::ObjectId::from_hex(oid.as_bytes())
                 && odb.exists(&id)
                 && let Some(val) = decode_cache(s)
@@ -447,11 +451,13 @@ impl GitMetaStore {
             hits.sort_by(|(a, _), (b, _)| (&a.target, &a.key).cmp(&(&b.target, &b.key)));
             return Ok(Some(hits));
         }
-        let Some(decoded_with_oids) =
-            self.scan_rows_parallel_with_odb(misses, base_odb, true, init, &|state, env, bytes| {
-                f(state, env, bytes)
-            })
-        else {
+        let Some(decoded_with_oids) = self.scan_rows_with_local_or_parallel(
+            misses,
+            local_odb,
+            true,
+            init,
+            &|state, env, bytes| f(state, env, bytes),
+        ) else {
             return Ok(None);
         };
         let mut to_store: BTreeMap<String, String> = BTreeMap::new();
@@ -500,7 +506,7 @@ impl GitMetaStore {
         }
         let st = self.attest_store();
         let db_path = st.store_path()?;
-        let Some(opened) = open_sqlite_readonly(&db_path) else {
+        let Ok(opened) = crate::meta::borrow_shared_ro(&db_path) else {
             return Ok(None);
         };
         let Some(db) = opened else {
@@ -603,13 +609,98 @@ impl GitMetaStore {
         f: &(impl Fn(&mut S, &mut StoredEnvelope, &[u8]) -> T + Sync),
     ) -> Option<Vec<(StoredEnvelope, T)>> {
         let has_blobs = rows.iter().any(|(_, v)| matches!(v, RawValue::Blob(_)));
-        let base_odb = if has_blobs {
+        let local_odb = if has_blobs {
+            Some(crate::gix_read::open_isolated_local_odb(
+                self.repo.root().as_std_path(),
+            )?)
+        } else {
+            None
+        };
+        self.scan_rows_with_local_or_parallel(rows, local_odb, true, init, f)
+            .map(|done| done.into_iter().map(|(env, _, val)| (env, val)).collect())
+    }
+
+    fn scan_rows_with_local_or_parallel<S, T: Send>(
+        &self,
+        mut rows: Vec<(StoredEnvelope, RawValue)>,
+        mut local_odb: Option<gix::OdbHandle>,
+        sort_by_size: bool,
+        init: &(impl Fn() -> S + Sync),
+        f: &(impl Fn(&mut S, &mut StoredEnvelope, &[u8]) -> T + Sync),
+    ) -> Option<Vec<(StoredEnvelope, Option<String>, T)>> {
+        const SORT_BY_SIZE_MIN_ROWS: usize = 32;
+        if rows.is_empty() {
+            return Some(Vec::new());
+        }
+        let total = rows.len();
+        let avail_par = || -> usize {
+            static AVAIL_PAR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *AVAIL_PAR.get_or_init(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+            })
+        };
+        let mut workers = if total < 4 {
+            1
+        } else {
+            avail_par().min(total).min(8)
+        };
+        if sort_by_size
+            && workers > 1
+            && total >= SORT_BY_SIZE_MIN_ROWS
+            && let Some(odb) = local_odb.as_ref()
+        {
+            let mut total_bytes = 0u64;
+            let mut sized: Vec<(u64, StoredEnvelope, RawValue)> = rows
+                .into_iter()
+                .map(|(env, raw)| {
+                    let sz = match &raw {
+                        RawValue::Blob(oid) => gix::ObjectId::from_hex(oid.as_bytes())
+                            .ok()
+                            .and_then(|id| odb.try_header(&id).ok().flatten())
+                            .map(|h| h.size)
+                            .unwrap_or(0),
+                        RawValue::Inline(s) => s.len() as u64,
+                        RawValue::Promised => 0,
+                    };
+                    total_bytes = total_bytes.saturating_add(sz);
+                    (sz, env, raw)
+                })
+                .collect();
+            if total < 128 && total_bytes < 128 * 1024 {
+                workers = 1;
+            } else {
+                sized.sort_by_key(|a| std::cmp::Reverse(a.0));
+            }
+            rows = sized.into_iter().map(|(_, env, raw)| (env, raw)).collect();
+        }
+        if workers <= 1 {
+            let mut buf = Vec::new();
+            let mut str_scratch = String::new();
+            let mut state = init();
+            let mut out = Vec::with_capacity(total);
+            for (mut env, raw) in rows {
+                let (oid, val) = process_raw_row(
+                    &mut local_odb,
+                    &mut buf,
+                    &mut str_scratch,
+                    &mut state,
+                    &mut env,
+                    raw,
+                    f,
+                )?;
+                out.push((env, oid, val));
+            }
+            out.sort_by(|(a, _, _), (b, _, _)| (&a.target, &a.key).cmp(&(&b.target, &b.key)));
+            return Some(out);
+        }
+        let base_odb = if local_odb.is_some() {
             Some(self.shared_odb()?)
         } else {
             None
         };
-        self.scan_rows_parallel_with_odb(rows, base_odb, true, init, f)
-            .map(|done| done.into_iter().map(|(env, _, val)| (env, val)).collect())
+        self.scan_rows_parallel_with_odb(rows, base_odb, false, init, f)
     }
 
     fn scan_rows_parallel_with_odb<S, T: Send>(
@@ -770,52 +861,6 @@ enum RawValue {
     Inline(String),
 }
 
-fn open_sqlite_readonly(path: &camino::Utf8Path) -> Option<Option<rusqlite::Connection>> {
-    match std::fs::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
-        Err(_) => return None,
-        Ok(m) if m.len() == 0 => return Some(None),
-        Ok(_) => {}
-    }
-    use rusqlite::OpenFlags;
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_URI;
-    let has_table = |c: &rusqlite::Connection| -> rusqlite::Result<bool> {
-        c.query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'metadata'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .map(|n| n > 0)
-    };
-    let try_open = |spec: &str| -> rusqlite::Result<(rusqlite::Connection, bool)> {
-        let c = rusqlite::Connection::open_with_flags(spec, flags)?;
-        c.busy_timeout(Duration::from_secs(5))?;
-        let t = has_table(&c)?;
-        Ok((c, t))
-    };
-    let uri = |immutable: bool| {
-        let mut p = String::from("file:");
-        for ch in path.as_str().chars() {
-            match ch {
-                '%' => p.push_str("%25"),
-                '?' => p.push_str("%3f"),
-                '#' => p.push_str("%23"),
-                c => p.push(c),
-            }
-        }
-        if immutable {
-            p.push_str("?immutable=1");
-        }
-        p
-    };
-    let opened = try_open(&uri(false))
-        .or_else(|_| try_open(&uri(true)))
-        .ok()?;
-    Some(opened.1.then_some(opened.0))
-}
-
 fn open_odb(root: &camino::Utf8Path) -> Option<gix::OdbHandleArc> {
     crate::gix_read::open_isolated_odb(root.as_std_path())
 }
@@ -849,8 +894,8 @@ fn unwrap_stored_bytes<'a>(raw: &'a [u8], scratch: &'a mut String) -> &'a [u8] {
     }
 }
 
-fn process_raw_row<S, T>(
-    odb: &mut Option<gix::OdbHandleArc>,
+fn process_raw_row<O: gix::objs::Find, S, T>(
+    odb: &mut Option<O>,
     buf: &mut Vec<u8>,
     str_scratch: &mut String,
     state: &mut S,
@@ -1798,6 +1843,7 @@ impl Exchange for GitMetaStore {
     /// [`AttestStore::push_rewriting_history_longer_than`]; then the
     /// reader pool is emptied.
     fn push(&self, remote: Option<&str>, mode: PushMode) -> Result<PushOutcome, StoreError> {
+        self.refresh_readers();
         let st = self.attest_store();
         let out = match mode {
             PushMode::Merge => st.push(remote),

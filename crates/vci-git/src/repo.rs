@@ -13,20 +13,27 @@ use crate::validate;
 
 static NEXT_REPO_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Unique identity for a `Repo` instance's thread-local `gix` cache slot;
-/// evicts the slot when the last clone of the `Repo` is dropped.
+/// Unique identity for a `Repo` instance's thread-local `gix` and SQLite cache
+/// slots; evicts them when the last clone of the `Repo` is dropped.
 #[derive(Debug)]
-struct GixCacheToken(u64);
+struct GixCacheToken {
+    id: u64,
+    root: Utf8PathBuf,
+}
 
 impl GixCacheToken {
-    fn new() -> Arc<Self> {
-        Arc::new(Self(NEXT_REPO_CACHE_ID.fetch_add(1, Ordering::Relaxed)))
+    fn new(root: &Utf8Path) -> Arc<Self> {
+        Arc::new(Self {
+            id: NEXT_REPO_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            root: root.to_owned(),
+        })
     }
 }
 
 impl Drop for GixCacheToken {
     fn drop(&mut self) {
-        gix_read::evict_isolated_repo(self.0);
+        gix_read::evict_isolated_repo(self.id);
+        crate::meta::clear_thread_sqlite_caches_for_root(&self.root);
     }
 }
 
@@ -163,14 +170,16 @@ impl Repo {
         if root.is_empty() {
             return Err(not_repo("git reported no top-level directory".into()));
         }
+        let root = Utf8PathBuf::from(root);
+        let gix_cache = GixCacheToken::new(&root);
         Ok(Repo {
-            root: Utf8PathBuf::from(root),
+            root,
             git_dir: std::sync::OnceLock::new(),
             linked_common: std::sync::OnceLock::new(),
             bare: std::sync::OnceLock::from(bare),
             head_tree: std::sync::OnceLock::new(),
             commit_trees: std::sync::Mutex::new(BTreeMap::new()),
-            gix_cache: GixCacheToken::new(),
+            gix_cache,
             repo_id_cache: std::sync::Mutex::new(None),
         })
     }
@@ -183,8 +192,8 @@ impl Repo {
     fn discover_once(dir: &Utf8Path) -> Option<Self> {
         let _s = vci_core::span!(debug, "vci.git.discover");
         if let Some(found) = gix_read::discover(dir) {
-            let token = GixCacheToken::new();
-            gix_read::cache_isolated_repo(token.0, found.gix_repo);
+            let token = GixCacheToken::new(&found.root);
+            gix_read::cache_isolated_repo(token.id, &found.root, found.gix_repo);
             let repo = Repo {
                 root: found.root,
                 git_dir: std::sync::OnceLock::new(),
@@ -237,14 +246,16 @@ impl Repo {
                 .unwrap_or_else(|_| Utf8PathBuf::from(p))
         };
         let linked = (canon(git_dir) != canon(common)).then(|| canon(common));
+        let root = Utf8PathBuf::from(root);
+        let gix_cache = GixCacheToken::new(&root);
         let repo = Repo {
-            root: Utf8PathBuf::from(root),
+            root,
             git_dir: std::sync::OnceLock::new(),
             linked_common: std::sync::OnceLock::from(linked),
             bare: std::sync::OnceLock::from(bare),
             head_tree: std::sync::OnceLock::new(),
             commit_trees: std::sync::Mutex::new(BTreeMap::new()),
-            gix_cache: GixCacheToken::new(),
+            gix_cache,
             repo_id_cache: std::sync::Mutex::new(None),
         };
         let _ = repo.git_dir.set(Utf8PathBuf::from(abs_dir));
@@ -255,7 +266,7 @@ impl Repo {
     /// `ThreadSafeRepository`, bypassing `gix` when scrubbed `GIT_*` env vars
     /// are set.
     pub(crate) fn gix_repo(&self) -> Option<gix::Repository> {
-        gix_read::get_or_open_isolated(self.gix_cache.0, self.root.as_std_path())
+        gix_read::get_or_open_isolated(self.gix_cache.id, self.root.as_std_path())
     }
 
     /// The repository root.
