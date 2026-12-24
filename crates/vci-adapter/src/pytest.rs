@@ -3503,7 +3503,10 @@ impl PytestAdapter {
         {
             let base_dirs = external_roots.xdg_first_dirs(PYTEST_BASE_INTERP_CACHE_BUCKET);
             if !base_dirs.is_empty() {
-                let bkey = base_interp_cache_key(&pb.canonical_path, base_lib);
+                let canon_base_lib = base_lib
+                    .canonicalize_utf8()
+                    .unwrap_or_else(|_| base_lib.clone());
+                let bkey = base_interp_cache_key(&pb.canonical_path, &canon_base_lib);
                 write_base_interp_cache(&base_dirs, &bkey, &probe, &deps, pb, &venv.canon_venv);
             }
         }
@@ -3529,130 +3532,177 @@ impl PytestAdapter {
         PytestProbeDeps,
         Option<NativeBinaryIdentity>,
     )> {
-        let _s = vci_core::span!(info, "vci.adapter.tool", tool = "rust (direct venv probe)");
+        let _s = vci_core::span!(
+            info,
+            "vci.adapter.tool",
+            tool = "rust (direct venv probe)",
+            outcome = vci_core::trace::Empty
+        );
+        macro_rules! fallback {
+            ($reason:expr) => {{
+                vci_core::record!(_s, "outcome", $reason);
+                return None;
+            }};
+        }
         if !pure_rust_probe_env_vars_clean(env) {
-            return None;
+            fallback!("env_dirty");
         }
 
         // `.venv` and its directory hierarchy must be real directories (no
         // symlinks that could diverge `sys.prefix` or escape `.venv`).
         let venv_raw = self.project_dir.join(".venv");
         if venv_raw != venv.canon_venv || !is_real_non_symlink_dir(venv_raw.as_std_path()) {
-            return None;
+            fallback!("venv_symlink");
         }
         if !is_real_non_symlink_dir(venv.bin_dir.as_std_path())
             || !is_real_non_symlink_dir(venv.site_packages.as_std_path())
         {
-            return None;
+            fallback!("venv_bin_or_sp_symlink");
         }
         if !cfg!(windows) {
             let venv_lib = venv.canon_venv.join("lib");
-            let venv_py_dir = venv.site_packages.parent()?;
+            let Some(venv_py_dir) = venv.site_packages.parent() else {
+                fallback!("venv_py_dir_missing");
+            };
             if !is_real_non_symlink_dir(venv_lib.as_std_path())
                 || !is_real_non_symlink_dir(venv_py_dir.as_std_path())
             {
-                return None;
+                fallback!("venv_lib_symlink");
             }
         }
 
         // Strictly validate `.venv/pyvenv.cfg` (non-symlink regular file,
-        // unique known keys, CPython, `include-system-site-packages = false`,
-        // canonical `home` matching `base_prefix` and `py_bin`).
+        // unique known keys, CPython, `include-system-site-packages` absent or
+        // `false`, canonicalized `home` matching `base_prefix` and `py_bin`).
         let pyvenv_cfg_path = venv.canon_venv.join("pyvenv.cfg");
-        stat_non_symlink(pyvenv_cfg_path.as_std_path())?;
-        let pyvenv = parse_pyvenv_cfg_strict(pyvenv_cfg_path.as_std_path())?;
+        if stat_non_symlink(pyvenv_cfg_path.as_std_path()).is_none() {
+            fallback!("pyvenv_cfg_symlink");
+        }
+        let Some(pyvenv) = parse_pyvenv_cfg_strict(pyvenv_cfg_path.as_std_path()) else {
+            fallback!("pyvenv_cfg_strict");
+        };
         if pyvenv.get("uv").is_none_or(|v| v.is_empty()) {
-            return None;
+            fallback!("pyvenv_no_uv");
         }
         if pyvenv.get("implementation").map(String::as_str) != Some("CPython") {
-            return None;
+            fallback!("pyvenv_not_cpython");
         }
-        if !pyvenv
+        // Per PEP 405, omitting `include-system-site-packages` defaults to `false`.
+        if pyvenv
             .get("include-system-site-packages")
-            .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+            .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
         {
-            return None;
+            fallback!("pyvenv_system_site_packages");
         }
         if pyvenv
             .get("relocatable")
             .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
         {
-            return None;
+            fallback!("pyvenv_relocatable");
         }
-        let py_ver_str = pyvenv.get("version_info")?.as_str();
-        let py_ver = parse_py_version_3(py_ver_str)?;
+        let Some(py_ver_str) = pyvenv.get("version_info").map(String::as_str) else {
+            fallback!("pyvenv_no_version_info");
+        };
+        let Some(py_ver) = parse_py_version_3(py_ver_str) else {
+            fallback!("pyvenv_bad_version_info");
+        };
         if let Some(pv) = pyvenv.get("python-version") {
             let expected_short = format!("{}.{}", py_ver.0, py_ver.1);
             if pv != &expected_short && pv != py_ver_str {
-                return None;
+                fallback!("pyvenv_python_version_mismatch");
             }
         }
-        let home = pyvenv.get("home").filter(|v| !v.is_empty())?;
+        let Some(home) = pyvenv.get("home").filter(|v| !v.is_empty()) else {
+            fallback!("pyvenv_no_home");
+        };
         let home_path = Utf8Path::new(home);
-        if !home_path.is_absolute()
-            || home_path.canonicalize_utf8().ok().as_deref() != Some(home_path)
-        {
-            return None;
+        if !home_path.is_absolute() {
+            fallback!("pyvenv_home_relative");
         }
+        // CPython resolves `pyvenv.cfg` `home` via realpath for `sys.base_prefix`
+        // and `sys.path` (which matters when `uv` creates version-alias symlinks
+        // such as `cpython-3.14-linux-x86_64-gnu` -> `cpython-3.14.4-...`).
+        let Ok(canon_home) = home_path.canonicalize_utf8() else {
+            fallback!("pyvenv_home_canon");
+        };
         let base_prefix = if cfg!(windows) {
-            home_path.to_owned()
+            canon_home.clone()
         } else {
-            if home_path.file_name() != Some("bin") {
-                return None;
+            if canon_home.file_name() != Some("bin") {
+                fallback!("pyvenv_home_not_bin");
             }
-            home_path.parent()?.to_owned()
+            let Some(p) = canon_home.parent() else {
+                fallback!("pyvenv_home_no_parent");
+            };
+            p.to_owned()
         };
         if let Some(bp) = pyvenv.get("base-prefix")
-            && bp != base_prefix.as_str()
+            && Utf8Path::new(bp).canonicalize_utf8().ok().as_deref() != Some(base_prefix.as_path())
         {
-            return None;
+            fallback!("pyvenv_base_prefix_mismatch");
         }
         if let Some(bep) = pyvenv.get("base-exec-prefix")
-            && bep != base_prefix.as_str()
+            && Utf8Path::new(bep).canonicalize_utf8().ok().as_deref() != Some(base_prefix.as_path())
         {
-            return None;
+            fallback!("pyvenv_base_exec_prefix_mismatch");
         }
 
         let py_bin = match known_py_bin {
             Some(b) => b.clone(),
-            None => native_binary_identity_at(venv.py_exe.as_std_path())?,
+            None => match native_binary_identity_at(venv.py_exe.as_std_path()) {
+                Some(b) => b,
+                None => fallback!("py_bin_identity"),
+            },
         };
-        if Path::new(&py_bin.canonical_path).parent() != Some(home_path.as_std_path()) {
-            return None;
+        if Path::new(&py_bin.canonical_path).parent() != Some(canon_home.as_std_path()) {
+            fallback!("py_bin_outside_home");
         }
         if let Some(be) = pyvenv.get("base-executable") {
-            let canon_be = Utf8Path::new(be).canonicalize_utf8().ok()?;
+            let Ok(canon_be) = Utf8Path::new(be).canonicalize_utf8() else {
+                fallback!("pyvenv_base_exec_canon");
+            };
             if canon_be.as_str() != py_bin.canonical_path {
-                return None;
+                fallback!("pyvenv_base_exec_mismatch");
             }
         }
 
         // Verify base stdlib & project dir contain no sitecustomize/usercustomize
         // hooks, no stray dists/pth/eggs, and no pythonXY.zip.
-        let base_lib_dir = venv.base_lib_dir.as_ref()?;
+        let base_lib_dir = if cfg!(windows) {
+            base_prefix.join("Lib")
+        } else {
+            base_prefix
+                .join("lib")
+                .join(format!("python{}.{}", py_ver.0, py_ver.1))
+        };
         if !is_real_non_symlink_dir(base_lib_dir.as_std_path())
             || !dir_has_no_site_customize(&self.project_dir)
-            || !dir_has_no_site_customize(base_lib_dir)
+            || !dir_has_no_site_customize(&base_lib_dir)
         {
-            return None;
+            fallback!("base_lib_or_sitecustomize");
         }
         // Validate site-packages strictly when `verify_direct_venv_inner` hit
         // its stat cache (`known_py_bin.is_none()`). On a fresh verification
         // (`known_py_bin.is_some()`), `verify_direct_venv_inner` already ran
         // `read_exact_venv_site_packages` with all strict fail-closed checks.
         if known_py_bin.is_none() {
-            let (checked_sp, checked_dists) =
-                read_exact_venv_site_packages(&venv.canon_venv, py_ver)?;
+            let Some((checked_sp, checked_dists)) =
+                read_exact_venv_site_packages(&venv.canon_venv, py_ver)
+            else {
+                fallback!("site_packages_recheck");
+            };
             if checked_sp != venv.site_packages || checked_dists != venv.expected_dists {
-                return None;
+                fallback!("site_packages_mismatch");
             }
         }
         let checked_dists = &venv.expected_dists;
 
         // Require unambiguous pytest version (matching `pytest_vers[0]` in PROBE_SCRIPT).
-        let pytest_vers = checked_dists.get("pytest")?;
+        let Some(pytest_vers) = checked_dists.get("pytest") else {
+            fallback!("pytest_missing");
+        };
         if pytest_vers.len() != 1 || pytest_vers[0].is_empty() {
-            return None;
+            fallback!("pytest_ambiguous");
         }
         let pytest_ver = pytest_vers[0].as_str();
 
@@ -3661,20 +3711,24 @@ impl PytestAdapter {
         // Layer 2: fail-closed Linux ELF64 static-builtin inspector (0 spawns
         //          even on a completely empty XDG cache / fresh CI runner).
         let base_dirs = external_roots.xdg_first_dirs(PYTEST_BASE_INTERP_CACHE_BUCKET);
-        let bkey = base_interp_cache_key(&py_bin.canonical_path, base_lib_dir);
+        let bkey = base_interp_cache_key(&py_bin.canonical_path, &base_lib_dir);
         let (base_interp, from_cache) = if let Some(hit) =
             read_base_interp_cache(&base_dirs, &bkey, &py_bin, py_ver_str, base_prefix.as_str())
         {
+            vci_core::record!(_s, "outcome", "hit_cache");
             (hit, true)
         } else {
-            let elf_hit = inspect_linux_elf_base_interp(
+            let Some(elf_hit) = inspect_linux_elf_base_interp(
                 env,
                 &py_bin,
                 py_ver,
                 py_ver_str,
                 &base_prefix,
-                base_lib_dir,
-            )?;
+                &base_lib_dir,
+            ) else {
+                fallback!("elf_probe_miss");
+            };
+            vci_core::record!(_s, "outcome", "hit_elf");
             (elf_hit, false)
         };
 
@@ -11716,6 +11770,55 @@ mod tests {
         let pkg_info_json: Value = serde_json::from_str(&pkg_info_line).unwrap();
         assert_eq!(pkg_info_json, py_json);
         std::fs::rename(renamed_dist.join("PKG-INFO"), renamed_dist.join("METADATA")).unwrap();
+
+        // --- PEP 405 omitted `include-system-site-packages` & symlinked `home` parity ---
+        let omitted_cfg: String = orig_pyvenv
+            .lines()
+            .filter(|l| {
+                !l.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("include-system-site-packages")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&pyvenv_cfg, &omitted_cfg).unwrap();
+        let (_, omitted_line, omitted_deps) = adapter
+            .try_pure_rust_venv_probe(&base_env(&py_xdg, &[]))
+            .expect("omitted include-system-site-packages defaults to false per PEP 405");
+        assert_eq!(
+            serde_json::from_str::<Value>(&omitted_line).unwrap(),
+            py_json
+        );
+        assert_eq!(omitted_deps.sys_path, py_deps.sys_path);
+
+        #[cfg(unix)]
+        {
+            if let Some(orig_home) = orig_pyvenv
+                .lines()
+                .find_map(|l| {
+                    l.trim()
+                        .strip_prefix("home")
+                        .and_then(|r| r.trim().strip_prefix('='))
+                })
+                .map(str::trim)
+            {
+                let orig_home_p = Utf8Path::new(orig_home);
+                if let Some(orig_base) = orig_home_p.parent() {
+                    let sym_base = root.join("sym-py-home");
+                    std::os::unix::fs::symlink(orig_base, &sym_base).unwrap();
+                    let sym_cfg = orig_pyvenv.replace(orig_home, sym_base.join("bin").as_str());
+                    std::fs::write(&pyvenv_cfg, &sym_cfg).unwrap();
+                    let (_, sym_line, sym_deps) = adapter
+                        .try_pure_rust_venv_probe(&base_env(&py_xdg, &[]))
+                        .expect("symlinked pyvenv.cfg home must resolve to canonical base_prefix");
+                    assert_eq!(serde_json::from_str::<Value>(&sym_line).unwrap(), py_json);
+                    assert_eq!(sym_deps.sys_path, py_deps.sys_path);
+                    std::fs::remove_file(&sym_base).unwrap();
+                }
+            }
+        }
+        std::fs::write(&pyvenv_cfg, &orig_pyvenv).unwrap();
 
         // --- Fail-closed site-packages layout triggers ---
         // 1. Custom `.pth` hook.
