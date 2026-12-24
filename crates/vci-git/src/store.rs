@@ -635,20 +635,25 @@ impl GitMetaStore {
             return Some(Vec::new());
         }
         let total = rows.len();
-        let workers = if total < 4 {
+        let avail_par = || -> usize {
+            static AVAIL_PAR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *AVAIL_PAR.get_or_init(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+            })
+        };
+        let mut workers = if total < 4 {
             1
         } else {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(total)
-                .min(8)
+            avail_par().min(total).min(8)
         };
         if sort_by_size
             && workers > 1
             && total >= SORT_BY_SIZE_MIN_ROWS
             && let Some(odb) = base_odb.as_ref()
         {
+            let mut total_bytes = 0u64;
             let mut sized: Vec<(u64, StoredEnvelope, RawValue)> = rows
                 .into_iter()
                 .map(|(env, raw)| {
@@ -658,12 +663,21 @@ impl GitMetaStore {
                             .and_then(|id| odb.try_header(&id).ok().flatten())
                             .map(|h| h.size)
                             .unwrap_or(0),
-                        _ => 0,
+                        RawValue::Inline(s) => s.len() as u64,
+                        RawValue::Promised => 0,
                     };
+                    total_bytes = total_bytes.saturating_add(sz);
                     (sz, env, raw)
                 })
                 .collect();
-            sized.sort_by_key(|a| std::cmp::Reverse(a.0));
+            if total < 128 && total_bytes < 128 * 1024 {
+                // Tiny total payload (e.g. 41 small format-3 attestations):
+                // reading sequentially on the caller thread avoids OS thread
+                // spawn and mutex contention overhead.
+                workers = 1;
+            } else {
+                sized.sort_by_key(|a| std::cmp::Reverse(a.0));
+            }
             rows = sized.into_iter().map(|(_, env, raw)| (env, raw)).collect();
         }
         let mut results: Vec<(StoredEnvelope, Option<String>, T)> = if workers <= 1 {
@@ -803,13 +817,7 @@ fn open_sqlite_readonly(path: &camino::Utf8Path) -> Option<Option<rusqlite::Conn
 }
 
 fn open_odb(root: &camino::Utf8Path) -> Option<gix::OdbHandleArc> {
-    let repo = gix::open_opts(root.as_std_path(), gix::open::Options::isolated()).ok()?;
-    if repo.object_hash() != gix::hash::Kind::Sha1 {
-        return None;
-    }
-    let mut odb = repo.objects.into_arc().ok()?;
-    odb.refresh_never();
-    Some(odb)
+    crate::gix_read::open_isolated_odb(root.as_std_path())
 }
 
 fn unwrap_stored_bytes<'a>(raw: &'a [u8], scratch: &'a mut String) -> &'a [u8] {

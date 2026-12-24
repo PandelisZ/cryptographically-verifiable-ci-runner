@@ -43,9 +43,96 @@ pub(crate) struct DiscoveredRepo {
 
 const THREAD_REPO_CACHE_MAX: usize = 8;
 
+struct ScopedRepoEntry {
+    root: std::path::PathBuf,
+    depth: usize,
+    repo: Option<gix::ThreadSafeRepository>,
+    config_repo: Option<gix::ThreadSafeRepository>,
+}
+
+fn available_parallelism_cached() -> usize {
+    static AVAIL_PAR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *AVAIL_PAR.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+    })
+}
+
 thread_local! {
     static ISOLATED_REPO_CACHE: std::cell::RefCell<Vec<(u64, Option<gix::ThreadSafeRepository>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static REPO_SCOPE: std::cell::RefCell<Vec<ScopedRepoEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps a single isolated `gix::ThreadSafeRepository` (and its loaded pack
+/// `.idx` mmaps) alive on the current thread across a multi-step `vci-git`
+/// operation (`fetch`, `push`, `prune`, `serialize`).
+///
+/// Scopes nest cleanly and drop the cached handle when the outermost guard for
+/// `root` exits so tests or external `git` commands running between operations
+/// never observe stale ODB state. Any packfile write or external `git`
+/// mutation calls [`refresh_repo_scope`] to evict the cached handle immediately.
+pub(crate) struct RepoScopeGuard {
+    root: std::path::PathBuf,
+}
+
+impl Drop for RepoScopeGuard {
+    fn drop(&mut self) {
+        REPO_SCOPE.with(|cell| {
+            let mut scopes = cell.borrow_mut();
+            if let Some(pos) = scopes.iter().position(|e| e.root == self.root) {
+                if scopes[pos].depth > 1 {
+                    scopes[pos].depth -= 1;
+                } else {
+                    scopes.remove(pos);
+                }
+            }
+        });
+    }
+}
+
+pub(crate) fn repo_scope(root: &Utf8Path) -> RepoScopeGuard {
+    let root_buf = root.as_std_path().to_path_buf();
+    REPO_SCOPE.with(|cell| {
+        let mut scopes = cell.borrow_mut();
+        if let Some(entry) = scopes.iter_mut().find(|e| e.root == root_buf) {
+            entry.depth += 1;
+        } else {
+            scopes.push(ScopedRepoEntry {
+                root: root_buf.clone(),
+                depth: 1,
+                repo: None,
+                config_repo: None,
+            });
+        }
+    });
+    RepoScopeGuard { root: root_buf }
+}
+
+/// Evict any cached scoped `gix` repository handle for `root` so the next
+/// `gix_read` call picks up newly written packs or repository mutations.
+pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
+    let target = root.as_std_path();
+    REPO_SCOPE.with(|cell| {
+        let mut scopes = cell.borrow_mut();
+        if let Some(entry) = scopes.iter_mut().find(|e| e.root == target) {
+            entry.repo = None;
+        }
+    });
+}
+
+/// Evict any cached config-bearing `gix` repository handle for `root` after a
+/// `.git/config` mutation.
+pub(crate) fn refresh_config_scope(root: &Utf8Path) {
+    let target = root.as_std_path();
+    REPO_SCOPE.with(|cell| {
+        let mut scopes = cell.borrow_mut();
+        if let Some(entry) = scopes.iter_mut().find(|e| e.root == target) {
+            entry.config_repo = None;
+        }
+    });
 }
 
 /// Insert an already-opened isolated `ThreadSafeRepository` into the current
@@ -258,10 +345,28 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
     if has_scrubbed_git_env() {
         return None;
     }
+    let cached = REPO_SCOPE.with(|cell| {
+        let scopes = cell.borrow();
+        scopes.iter().find(|e| e.root == root).and_then(|e| {
+            e.repo
+                .as_ref()
+                .map(gix::ThreadSafeRepository::to_thread_local)
+        })
+    });
+    if let Some(repo) = cached {
+        return Some(repo);
+    }
     let repo = gix::open_opts(root, gix::open::Options::isolated()).ok()?;
     if repo.object_hash() != gix::hash::Kind::Sha1 {
         return None;
     }
+    REPO_SCOPE.with(|cell| {
+        let mut scopes = cell.borrow_mut();
+        if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
+            let sync_repo = repo.clone().into_sync();
+            entry.repo = Some(sync_repo);
+        }
+    });
     Some(repo)
 }
 
@@ -269,15 +374,39 @@ pub(crate) fn open_isolated_sync(root: &Path) -> Option<gix::ThreadSafeRepositor
     open_isolated(root).map(gix::Repository::into_sync)
 }
 
+pub(crate) fn open_isolated_odb(root: &Path) -> Option<gix::OdbHandleArc> {
+    let repo = open_isolated(root)?;
+    let mut odb = repo.objects.into_arc().ok()?;
+    odb.refresh_never();
+    Some(odb)
+}
+
 fn open_with_config(root: &Path) -> Option<gix::Repository> {
     if has_scrubbed_git_env() || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
         return None;
+    }
+    let cached = REPO_SCOPE.with(|cell| {
+        let scopes = cell.borrow();
+        scopes.iter().find(|e| e.root == root).and_then(|e| {
+            e.config_repo
+                .as_ref()
+                .map(gix::ThreadSafeRepository::to_thread_local)
+        })
+    });
+    if let Some(repo) = cached {
+        return Some(repo);
     }
     let opts = gix::open::Options::default().strict_config(true);
     let repo = gix::open_opts(root, opts).ok()?;
     if repo.object_hash() != gix::hash::Kind::Sha1 {
         return None;
     }
+    REPO_SCOPE.with(|cell| {
+        let mut scopes = cell.borrow_mut();
+        if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
+            entry.config_repo = Some(repo.clone().into_sync());
+        }
+    });
     Some(repo)
 }
 
@@ -792,6 +921,121 @@ pub(crate) fn read_blobs(
         }
     }
     Some(out)
+}
+
+/// Read and parse every requested blob OID present in the local ODB in a single
+/// pass without ever lazy fetching or copying blob bytes into an intermediate
+/// `BTreeMap`.
+///
+/// Returns `Some((parsed, missing))` where `missing` lists requested OIDs not
+/// present as blobs in the local ODB (valid hex only, mirroring [`read_blobs`]).
+/// Uses up to 4 worker threads over a shared `OdbHandleArc` when `oids.len() >= 64`.
+pub(crate) fn read_blobs_parallel_map<T: Send>(
+    root: &Utf8Path,
+    oids: &[&str],
+    map: &(impl Fn(&[u8]) -> Option<T> + Sync),
+) -> Option<(HashMap<String, T>, Vec<String>)> {
+    if oids.is_empty() {
+        return Some((HashMap::new(), Vec::new()));
+    }
+    let base_odb = open_isolated_odb(root.as_std_path())?;
+    read_blobs_map_with_odb(&base_odb, oids, map)
+}
+
+/// Like [`read_blobs_parallel_map`], reusing an already-opened `OdbHandleArc`
+/// (avoiding per-thread repository opens and pack `.idx` reloads). Fans out
+/// across up to 4 worker threads only when `oids.len() >= 1500`; smaller
+/// batches of tiny blobs (such as 549 ~70-byte tombstones) read sequentially
+/// with a single reused scratch buffer faster than spawning worker threads.
+pub(crate) fn read_blobs_map_with_odb<T: Send>(
+    base_odb: &gix::OdbHandleArc,
+    oids: &[&str],
+    map: &(impl Fn(&[u8]) -> Option<T> + Sync),
+) -> Option<(HashMap<String, T>, Vec<String>)> {
+    if oids.is_empty() {
+        return Some((HashMap::new(), Vec::new()));
+    }
+    let workers = if oids.len() >= 1500 {
+        available_parallelism_cached().clamp(1, 4)
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        let mut odb = base_odb.clone();
+        odb.refresh_never();
+        let mut buf = Vec::with_capacity(512);
+        let mut parsed = HashMap::with_capacity(oids.len());
+        let mut missing = Vec::new();
+        for &o in oids {
+            let Ok(id) = gix::ObjectId::from_hex(o.as_bytes()) else {
+                missing.push(o.to_owned());
+                continue;
+            };
+            buf.clear();
+            match odb.try_find(&id, &mut buf) {
+                Ok(Some(data)) if data.kind == Kind::Blob => {
+                    if let Some(v) = map(data.data) {
+                        parsed.insert(o.to_owned(), v);
+                    }
+                }
+                Ok(Some(_)) | Ok(None) => {
+                    missing.push(o.to_owned());
+                }
+                Err(_) => return None,
+            }
+        }
+        return Some((parsed, missing));
+    }
+
+    type ChunkOut<T> = (Vec<(String, T)>, Vec<String>);
+    let chunk_size = oids.len().div_ceil(workers);
+    let results: Vec<Option<ChunkOut<T>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = oids
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let mut odb = base_odb.clone();
+                odb.refresh_never();
+                s.spawn(move || {
+                    let mut buf = Vec::with_capacity(512);
+                    let mut local_parsed = Vec::with_capacity(chunk.len());
+                    let mut local_missing = Vec::new();
+                    for &o in chunk {
+                        let Ok(id) = gix::ObjectId::from_hex(o.as_bytes()) else {
+                            local_missing.push(o.to_owned());
+                            continue;
+                        };
+                        buf.clear();
+                        match odb.try_find(&id, &mut buf) {
+                            Ok(Some(data)) if data.kind == Kind::Blob => {
+                                if let Some(v) = map(data.data) {
+                                    local_parsed.push((o.to_owned(), v));
+                                }
+                            }
+                            Ok(Some(_)) | Ok(None) => {
+                                local_missing.push(o.to_owned());
+                            }
+                            Err(_) => return None,
+                        }
+                    }
+                    Some((local_parsed, local_missing))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    });
+
+    let mut parsed = HashMap::with_capacity(oids.len());
+    let mut missing = Vec::new();
+    for res in results {
+        let (lp, lm) = res?;
+        parsed.extend(lp);
+        missing.extend(lm);
+    }
+    Some((parsed, missing))
 }
 
 pub(crate) struct PresentAndSmall {
@@ -4572,6 +4816,7 @@ pub(crate) fn config_set_entries(
     cfg.write_to(&mut out).ok()?;
     lock.write_all(&out).ok()?;
     lock.commit().ok()?;
+    refresh_config_scope(root);
     Some(())
 }
 
@@ -5528,6 +5773,48 @@ fn write_pack_v2(objects_dir: &Path, objects: &[(Kind, gix::ObjectId, &[u8])]) -
 /// a `git index-pack` subprocess while preserving crash durability (`sync_data`
 /// on `.pack` when `sync` is true) and full stock-git compatibility.
 ///
+/// Persist an already-verified, pre-indexed v2 packfile alongside its `.idx`
+/// (and optional `.promisor` marker) directly into `objects/pack`, skipping a
+/// second decompression pass.
+pub(crate) fn persist_preindexed_pack(
+    root: &Utf8Path,
+    pack: &[u8],
+    idx_entries: &mut [(gix::ObjectId, u32, u32)],
+    pack_checksum: gix::ObjectId,
+    promisor: bool,
+    sync: bool,
+) -> Option<()> {
+    let repo = open_isolated(root.as_std_path())?;
+    let idx = build_pack_idx_v2(idx_entries, pack_checksum)?;
+    let pack_dir = repo.common_dir().join("objects").join("pack");
+    std::fs::create_dir_all(&pack_dir).ok()?;
+    let hex = pack_checksum.to_hex().to_string();
+    // Write `.pack` (durably synced when `sync`), then `.promisor`, then `.idx`
+    // so concurrent readers never observe an `.idx` without its `.pack`/`.promisor`.
+    persist_pack_file(
+        &pack_dir,
+        pack_dir.join(format!("pack-{hex}.pack")),
+        pack,
+        sync,
+    )?;
+    if promisor {
+        persist_pack_file(
+            &pack_dir,
+            pack_dir.join(format!("pack-{hex}.promisor")),
+            &[],
+            false,
+        )?;
+    }
+    persist_pack_file(
+        &pack_dir,
+        pack_dir.join(format!("pack-{hex}.idx")),
+        &idx,
+        false,
+    )?;
+    refresh_repo_scope(root);
+    Some(())
+}
+
 /// Returns `None` on thin packs (external delta bases), huge objects, >2 GiB
 /// pack offsets, duplicate OIDs, corrupt checksums, or scrubbed git env vars so
 /// the caller falls back cleanly to `git index-pack --stdin --fix-thin`.
@@ -5537,6 +5824,29 @@ pub(crate) fn index_self_contained_pack(
     promisor: bool,
     sync: bool,
 ) -> Option<()> {
+    index_self_contained_pack_inner(root, pack, promisor, sync, false).map(|_| ())
+}
+
+/// Like [`index_self_contained_pack`], additionally returning every decoded
+/// `Kind::Blob` payload (`oid_hex -> bytes`) captured during the single
+/// verification pass so callers can parse tombstone blobs without re-reading
+/// or re-decompressing the packfile from disk.
+pub(crate) fn index_self_contained_pack_returning_blobs(
+    root: &Utf8Path,
+    pack: &[u8],
+    promisor: bool,
+    sync: bool,
+) -> Option<HashMap<String, Vec<u8>>> {
+    index_self_contained_pack_inner(root, pack, promisor, sync, true)
+}
+
+fn index_self_contained_pack_inner(
+    root: &Utf8Path,
+    pack: &[u8],
+    promisor: bool,
+    sync: bool,
+    collect_blobs: bool,
+) -> Option<HashMap<String, Vec<u8>>> {
     const MAX_OBJ_BYTES: u64 = 16 * 1024 * 1024;
     if pack.len() < 32 || &pack[..4] != b"PACK" {
         return None;
@@ -5547,10 +5857,9 @@ pub(crate) fn index_self_contained_pack(
     }
     let count = u32::from_be_bytes([pack[8], pack[9], pack[10], pack[11]]) as usize;
     if count == 0 {
-        return Some(());
+        return Some(HashMap::new());
     }
     let body_end = pack.len().checked_sub(20)?;
-    let repo = open_isolated(root.as_std_path())?;
 
     // Verify trailing 20-byte SHA-1 checksum over the pack body.
     let mut pack_hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
@@ -5620,33 +5929,18 @@ pub(crate) fn index_self_contained_pack(
         return None;
     }
 
-    let idx = build_pack_idx_v2(&mut idx_entries, pack_checksum)?;
-    let pack_dir = repo.common_dir().join("objects").join("pack");
-    std::fs::create_dir_all(&pack_dir).ok()?;
-    let hex = pack_checksum.to_hex().to_string();
-    // Write `.pack` (durably synced when `sync`), then `.promisor`, then `.idx`
-    // so concurrent readers never observe an `.idx` without its `.pack`/`.promisor`.
-    persist_pack_file(
-        &pack_dir,
-        pack_dir.join(format!("pack-{hex}.pack")),
-        pack,
-        sync,
-    )?;
-    if promisor {
-        persist_pack_file(
-            &pack_dir,
-            pack_dir.join(format!("pack-{hex}.promisor")),
-            &[],
-            false,
-        )?;
-    }
-    persist_pack_file(
-        &pack_dir,
-        pack_dir.join(format!("pack-{hex}.idx")),
-        &idx,
-        false,
-    )?;
-    Some(())
+    persist_preindexed_pack(root, pack, &mut idx_entries, pack_checksum, promisor, sync)?;
+    let blobs = if collect_blobs {
+        by_oid
+            .into_iter()
+            .filter_map(|(oid, (kind, data))| {
+                (kind == Kind::Blob).then(|| (oid.to_hex().to_string(), data))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    Some(blobs)
 }
 
 fn write_loose_objects_fast(
@@ -5834,11 +6128,15 @@ pub(crate) fn write_tree_and_commit_with_parent(
     }
 
     let objects_dir = repo.common_dir().join("objects");
-    write_objects_auto(&objects_dir, &objects)?;
+    write_objects_auto(root, &objects_dir, &objects)?;
     Some(Some(commit_id.to_hex().to_string()))
 }
 
-fn write_objects_auto(objects_dir: &Path, objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option<()> {
+fn write_objects_auto(
+    root: &Utf8Path,
+    objects_dir: &Path,
+    objects: &[(Kind, gix::ObjectId, &[u8])],
+) -> Option<()> {
     if objects.is_empty() {
         return Some(());
     }
@@ -5854,7 +6152,9 @@ fn write_objects_auto(objects_dir: &Path, objects: &[(Kind, gix::ObjectId, &[u8]
     const MIN_OBJECTS_FOR_PACK: usize = 40;
     const MAX_PACKS_BEFORE_LOOSE: usize = 20;
     if objects.len() > MIN_OBJECTS_FOR_PACK && existing_packs < MAX_PACKS_BEFORE_LOOSE {
-        write_pack_v2(objects_dir, objects)
+        write_pack_v2(objects_dir, objects)?;
+        refresh_repo_scope(root);
+        Some(())
     } else {
         write_loose_objects_fast(objects_dir, objects)
     }
@@ -5985,7 +6285,7 @@ pub(crate) fn write_tree_entries(
         .map(|(oid, raw)| (Kind::Tree, *oid, raw.as_slice()))
         .collect();
     let objects_dir = repo.common_dir().join("objects");
-    write_objects_auto(&objects_dir, &objects)?;
+    write_objects_auto(root, &objects_dir, &objects)?;
     Some(new_tree_id.to_hex().to_string())
 }
 
@@ -6006,7 +6306,7 @@ pub(crate) fn write_blobs(root: &Utf8Path, payloads: &[&[u8]]) -> Option<Vec<Str
         out.push(id.to_hex().to_string());
     }
     let objects_dir = repo.common_dir().join("objects");
-    write_objects_auto(&objects_dir, &new_blobs)?;
+    write_objects_auto(root, &objects_dir, &new_blobs)?;
     Some(out)
 }
 
@@ -6045,12 +6345,58 @@ pub(crate) fn write_commit_with_tree(
 pub(crate) enum DisjointMergeResult {
     Merged {
         commit_oid: String,
+        tree_oid: String,
+        tree_eq_local: bool,
+        tree_listing: Option<Vec<u8>>,
         both_count: usize,
         differing_records: usize,
     },
     Conflict {
         differing: usize,
     },
+}
+
+fn ls_tree_walk_overlay(
+    odb: &gix::OdbHandle,
+    overlay: &HashMap<gix::ObjectId, &[u8]>,
+    tree_id: gix::ObjectId,
+    prefix: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    let mut buf = Vec::new();
+    let tree_bytes: &[u8] = if let Some(&raw) = overlay.get(&tree_id) {
+        raw
+    } else {
+        let data = match odb.try_find(&tree_id, &mut buf) {
+            Ok(Some(d)) if d.kind == Kind::Tree => d,
+            _ => return None,
+        };
+        data.data
+    };
+    let tree = gix::objs::TreeRef::from_bytes(tree_bytes, gix::hash::Kind::Sha1).ok()?;
+    let base_len = prefix.len();
+    for entry in tree.entries {
+        prefix.truncate(base_len);
+        if base_len > 0 {
+            prefix.push(b'/');
+        }
+        prefix.extend_from_slice(entry.filename.as_ref());
+        if entry.mode.is_tree() {
+            ls_tree_walk_overlay(odb, overlay, entry.oid.to_owned(), prefix, out)?;
+        } else {
+            let oid = entry.oid.to_owned();
+            out.extend_from_slice(format_mode(entry.mode));
+            out.push(b' ');
+            out.extend_from_slice(format_kind(entry.mode));
+            out.push(b' ');
+            out.extend_from_slice(oid.to_hex().to_string().as_bytes());
+            out.push(b'\t');
+            out.extend_from_slice(prefix);
+            out.push(0);
+        }
+    }
+    prefix.truncate(base_len);
+    Some(())
 }
 
 /// Perform `merge_disjoint` entirely in-process via `gix` without spawning
@@ -6201,10 +6547,30 @@ pub(crate) fn merge_disjoint_and_commit(
         objects.push((Kind::Commit, commit_id, commit_raw.as_slice()));
     }
     let objects_dir = repo.common_dir().join("objects");
-    write_objects_auto(&objects_dir, &objects)?;
+    write_objects_auto(root, &objects_dir, &objects)?;
+
+    let tree_eq_local = merged_tree_id == local_tree_id;
+    let tree_listing = {
+        let mut prefix = Vec::with_capacity(128);
+        let mut listing = Vec::new();
+        let ok = if new_trees.is_empty() {
+            ls_tree_walk(&odb, merged_tree_id, &mut prefix, &mut listing).is_some()
+        } else {
+            let overlay: HashMap<gix::ObjectId, &[u8]> = new_trees
+                .iter()
+                .map(|(oid, raw)| (*oid, raw.as_slice()))
+                .collect();
+            ls_tree_walk_overlay(&odb, &overlay, merged_tree_id, &mut prefix, &mut listing)
+                .is_some()
+        };
+        ok.then_some(listing)
+    };
 
     Some(DisjointMergeResult::Merged {
         commit_oid: commit_id.to_hex().to_string(),
+        tree_oid: merged_tree_id.to_hex().to_string(),
+        tree_eq_local,
+        tree_listing,
         both_count,
         differing_records: differing,
     })
@@ -8239,11 +8605,20 @@ mod tests {
         {
             DisjointMergeResult::Merged {
                 commit_oid,
+                tree_oid,
+                tree_eq_local,
+                tree_listing,
                 both_count,
                 differing_records,
             } => {
                 assert_eq!(both_count, 2);
                 assert_eq!(differing_records, 1);
+                assert!(!tree_eq_local);
+                assert_eq!(commit_tree(&u, &commit_oid).unwrap().unwrap(), tree_oid);
+                assert_eq!(
+                    tree_listing.as_deref(),
+                    ls_tree_recursive(&u, &tree_oid).as_deref()
+                );
                 commit_oid
             }
             DisjointMergeResult::Conflict { .. } => panic!("expected disjoint merge"),

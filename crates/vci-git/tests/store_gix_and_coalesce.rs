@@ -1884,3 +1884,254 @@ fn cold_fetch_publishes_atomic_wal_db_and_diverged_push_merges_in_process() {
     assert_eq!(store_b.list(Some("tests/u10.test.ts")).unwrap().len(), 1);
     assert_eq!(store_b.list(Some("tests/u11.test.ts")).unwrap().len(), 1);
 }
+
+#[test]
+fn materialize_lazy_zero_change_fast_path_preserves_wal_zero_and_bails_on_delta() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let bare = dir.path().join("bare.git");
+    let clone_a = dir.path().join("clone-a");
+    let clone_b = dir.path().join("clone-b");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&clone_a).unwrap();
+    std::fs::create_dir_all(&clone_b).unwrap();
+
+    git(&bare, &["init", "--bare"]);
+    git(&clone_a, &["clone", bare.to_str().unwrap(), "."]);
+    git(&clone_a, &["config", "user.email", "a@example.com"]);
+    git(&clone_a, &["config", "user.name", "Alice"]);
+    std::fs::write(clone_a.join("README.md"), "hello\n").unwrap();
+    git(&clone_a, &["add", "README.md"]);
+    git(&clone_a, &["commit", "-m", "init"]);
+    git(&clone_a, &["push", "origin", "HEAD"]);
+
+    let repo_a = open_repo(&clone_a);
+    let store_a = AttestStore::new(&repo_a);
+    {
+        let batch = store_a.batch().unwrap();
+        for i in 0..8usize {
+            store_a
+                .put(
+                    &format!("tests/z{i}.test.ts"),
+                    "0123456789abcdef",
+                    &format!("{i:064x}"),
+                    format!("val-{i}").as_bytes(),
+                )
+                .unwrap();
+        }
+        assert!(batch.finish().unwrap().is_empty());
+    }
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    git(&clone_b, &["clone", bare.to_str().unwrap(), "."]);
+    git(&clone_b, &["config", "user.email", "b@example.com"]);
+    git(&clone_b, &["config", "user.name", "Bob"]);
+    let repo_b = open_repo(&clone_b);
+    let store_b = AttestStore::new(&repo_b);
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+
+    // Clone B deletes z0..z3 and pushes; Clone A deletes the same z0..z3
+    // slightly later (ours wins every conflict, producing tree_eq_local == true
+    // and 0 changed SQLite entries inside `materialize_lazy`).
+    for i in 0..4usize {
+        for e in store_b.list(Some(&format!("tests/z{i}.test.ts"))).unwrap() {
+            assert!(store_b.remove(&e).unwrap());
+        }
+    }
+    assert_eq!(
+        store_b.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    {
+        let batch = store_a.batch().unwrap();
+        for i in 0..4usize {
+            for e in store_a.list(Some(&format!("tests/z{i}.test.ts"))).unwrap() {
+                assert!(store_a.remove(&e).unwrap());
+            }
+        }
+        assert!(batch.finish_without_checkpoint().unwrap().is_empty());
+    }
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    // WAL must be truncated to 0 B after push even though the preceding batch
+    // used `finish_without_checkpoint` and `materialize_lazy` took the
+    // zero-change fast path.
+    assert_eq!(
+        std::fs::metadata(clone_a.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len()),
+        0
+    );
+    let local_tip = git(&clone_a, &["rev-parse", "refs/meta/local/main"]);
+    {
+        let db = rusqlite::Connection::open(clone_a.join(".git/git-meta.sqlite")).unwrap();
+        let integrity: String = db
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let cached_commit: String = db
+            .query_row("SELECT commit_id FROM vci_tree_listing LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(cached_commit, local_tip);
+    }
+    git(&clone_a, &["fsck", "--full"]);
+    git(&bare, &["fsck", "--full"]);
+
+    // Now Clone B pushes a genuine new value + deletion; Clone A must bail out
+    // of the zero-change path and materialize both changes.
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+    store_b
+        .put(
+            "tests/z99.test.ts",
+            "0123456789abcdef",
+            &format!("{:064x}", 99),
+            b"val-99",
+        )
+        .unwrap();
+    for e in store_b.list(Some("tests/z4.test.ts")).unwrap() {
+        assert!(store_b.remove(&e).unwrap());
+    }
+    assert_eq!(
+        store_b.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    assert!(store_a.fetch(Some("origin")).unwrap().found);
+    assert_eq!(store_a.list(Some("tests/z99.test.ts")).unwrap().len(), 1);
+    assert!(store_a.list(Some("tests/z4.test.ts")).unwrap().is_empty());
+    assert_eq!(
+        std::fs::metadata(clone_a.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len()),
+        0
+    );
+}
+
+#[test]
+fn batch_drop_deletion_records_preserves_unpublished_and_wal_zero() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let bare = dir.path().join("bare.git");
+    let clone = dir.path().join("clone");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&clone).unwrap();
+
+    git(&bare, &["init", "--bare"]);
+    git(&clone, &["clone", bare.to_str().unwrap(), "."]);
+    git(&clone, &["config", "user.email", "p@example.com"]);
+    git(&clone, &["config", "user.name", "Pruner"]);
+    std::fs::write(clone.join("README.md"), "hello\n").unwrap();
+    git(&clone, &["add", "README.md"]);
+    git(&clone, &["commit", "-m", "init"]);
+    git(&clone, &["push", "origin", "HEAD"]);
+
+    let repo = open_repo(&clone);
+    let store = AttestStore::new(&repo);
+    // Publish 25 keys + 3 extra keys, then delete 25 and push (published
+    // tombstones). Keep 3 keys to delete locally without pushing (unpublished).
+    {
+        let batch = store.batch().unwrap();
+        for i in 0..28usize {
+            store
+                .put(
+                    &format!("tests/p{i}.test.ts"),
+                    "0123456789abcdef",
+                    &format!("{i:064x}"),
+                    format!("p-{i}").as_bytes(),
+                )
+                .unwrap();
+        }
+        assert!(batch.finish().unwrap().is_empty());
+    }
+    assert_eq!(
+        store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    {
+        let batch = store.batch().unwrap();
+        for i in 0..25usize {
+            for e in store.list(Some(&format!("tests/p{i}.test.ts"))).unwrap() {
+                assert!(store.remove(&e).unwrap());
+            }
+        }
+        assert!(batch.finish().unwrap().is_empty());
+    }
+    assert_eq!(
+        store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    // Delete 3 more locally (unpublished tombstones) and wait past a 0s keep
+    // window so both published (25) and unpublished (3) are older than cutoff,
+    // exercising the `NOT IN (VALUES ...)` fast-path where 0 < unpublished < published.
+    {
+        let batch = store.batch().unwrap();
+        for i in 25..28usize {
+            for e in store.list(Some(&format!("tests/p{i}.test.ts"))).unwrap() {
+                assert!(store.remove(&e).unwrap());
+            }
+        }
+        assert!(batch.finish().unwrap().is_empty());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    vci_git::meta::set_deletion_records_keep(std::time::Duration::ZERO);
+    let dropped_res = {
+        let batch = store.batch().unwrap();
+        let (stats, pending) = store
+            .drop_deletion_records_in_batch()
+            .unwrap()
+            .expect("in-batch drop should take fast path");
+        let _ = store.compact_log_in_batch().unwrap();
+        let (warnings, _outcome) = batch.finish_and_compact().unwrap();
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        if let Some(p) = pending {
+            p.commit(&store).unwrap();
+        }
+        stats
+    };
+    vci_git::meta::set_deletion_records_keep(std::time::Duration::from_secs(6 * 3600));
+
+    assert_eq!(dropped_res.dropped, 25);
+    assert_eq!(dropped_res.unpublished, 3);
+    assert_eq!(
+        std::fs::metadata(clone.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len()),
+        0
+    );
+    {
+        let db = rusqlite::Connection::open(clone.join(".git/git-meta.sqlite")).unwrap();
+        let rem: i64 = db
+            .query_row(
+                "SELECT count(*) FROM tombstones WHERE tombstone_type = 'metadata'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rem, 3, "exact 3 unpublished tombstones must remain");
+    }
+    git(&clone, &["fsck", "--full"]);
+    assert_eq!(
+        store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+    git(&bare, &["fsck", "--full"]);
+    let bare_tombs = git(
+        &bare,
+        &[
+            "ls-tree",
+            "-r",
+            "--name-only",
+            "--full-tree",
+            "refs/meta/main",
+        ],
+    )
+    .lines()
+    .filter(|p| p.contains("__tombstones"))
+    .count();
+    assert_eq!(bare_tombs, 3);
+}
