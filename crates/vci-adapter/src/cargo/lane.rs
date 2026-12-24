@@ -36,6 +36,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -1392,11 +1393,63 @@ impl CargoAdapter {
             units = files.len(),
             collect = collect
         );
+
+        // Zero-thread fast path for single-unit receipt-hit runs (e.g. warm 1u):
+        // avoids GraphCtx construction, worker thread spawn, mpsc channel, and
+        // a second analyse_all thread pool. If the unit has external crates,
+        // pre-verify them concurrently with test execution so verify_registry is
+        // hidden behind `execute`.
+        if files.len() == 1
+            && dirty_to_clean.is_empty()
+            && let Some(ref warmed) = pre_warmed
+            && let Some((pkg_rel, kind)) = parse_unit(&files[0])
+        {
+            let canon_dir = ctx.canon(&self.project_dir.join(&pkg_rel));
+            let fast_prepared = if kind == UnitKind::Doc {
+                warmed
+                    .docs_by_dir
+                    .contains_key(&canon_dir)
+                    .then(|| self.try_prepare_verified_doc(0, &files[0], env, ctx, collect, warmed))
+                    .flatten()
+            } else {
+                warmed
+                    .by_dir
+                    .get(&canon_dir)
+                    .filter(|e| e.from_receipt)
+                    .and_then(|_| self.try_prepare_warmed(0, &files[0], env, ctx, collect, warmed))
+            };
+            if let Some(p) = fast_prepared {
+                let has_external = collect
+                    && p.arts.iter().any(|a| {
+                        parse_pkgid(&a.package_id)
+                            .and_then(|id| id.source)
+                            .is_some()
+                    });
+                let (mut ran, block) = if has_external {
+                    let ext_arts = p.arts.clone();
+                    std::thread::scope(|sc| {
+                        let pre = sc.spawn(|| self.preverify_external_artifacts(&ext_arts, ctx));
+                        let out = Self::execute(p, env);
+                        let _ = pre.join();
+                        out
+                    })
+                } else {
+                    Self::execute(p, env)
+                };
+                let _ = std::io::stderr().write_all(&block);
+                if collect && ran.analyse {
+                    self.analyse(&mut ran.o, &ran.arts, &ran.runs, ctx);
+                }
+                return Ok(vec![(ran.code, ran.o)]);
+            }
+        }
+
         let results: Mutex<Vec<Option<Ran>>> = Mutex::new(files.iter().map(|_| None).collect());
         let workers = exec::pool_size().min(files.len()).max(1);
         let (tx, rx) = mpsc::channel::<Prepared>();
         let rx = Mutex::new(rx);
         let mut fresh_records: Vec<FreshBuildRecord> = Vec::new();
+        let builds_done = AtomicBool::new(false);
         let needs_proxy_env = ctx.cargo_exe.1
             && ctx.proxy_env.get().is_none()
             && (files
@@ -1405,10 +1458,50 @@ impl CargoAdapter {
                 || pre_warmed
                     .as_ref()
                     .is_some_and(|w| !w.docs_by_dir.is_empty()));
+        // Pre-collect unique external artifacts from receipt-verified builds so
+        // `verify_registry` runs concurrently with test execution on warm runs.
+        let preverify_arts: Vec<Artifact> = if collect
+            && dirty_to_clean.is_empty()
+            && let Some(ref warmed) = pre_warmed
+        {
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            for batch in &warmed.batches {
+                for art in &batch.arts {
+                    if parse_pkgid(&art.package_id)
+                        .and_then(|id| id.source)
+                        .is_some()
+                        && seen.insert(art.manifest_path.clone())
+                    {
+                        out.push(art.clone());
+                    }
+                }
+            }
+            for doc in warmed.docs_by_dir.values() {
+                for art in &doc.arts {
+                    if parse_pkgid(&art.package_id)
+                        .and_then(|id| id.source)
+                        .is_some()
+                        && seen.insert(art.manifest_path.clone())
+                    {
+                        out.push(art.clone());
+                    }
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
         let lane = std::thread::scope(|s| {
             if needs_proxy_env {
                 s.spawn(|| {
                     let _ = self.resolve_proxy_env(env, ctx);
+                });
+            }
+            if !preverify_arts.is_empty() {
+                let arts_ref = &preverify_arts;
+                s.spawn(move || {
+                    self.preverify_external_artifacts(arts_ref, ctx);
                 });
             }
             for _ in 0..workers {
@@ -1418,8 +1511,16 @@ impl CargoAdapter {
                         let next = lock(&rx).recv();
                         let Ok(p) = next else { break };
                         let idx = p.idx;
-                        let (ran, block) = Self::execute(p, env);
+                        let (mut ran, block) = Self::execute(p, env);
                         let _ = std::io::stderr().write_all(&block);
+                        // Once all cargo builds for this run have completed,
+                        // analyse immediately on the worker thread so fast
+                        // units overlap analysis with long-running `#doc` units
+                        // and avoid spawning a second `analyse_all` thread pool.
+                        if collect && ran.analyse && builds_done.load(Ordering::Acquire) {
+                            self.analyse(&mut ran.o, &ran.arts, &ran.runs, ctx);
+                            ran.analyse = false;
+                        }
                         lock(&results)[idx] = Some(ran);
                     }
                 });
@@ -1433,6 +1534,7 @@ impl CargoAdapter {
                 already_verified,
                 dirty_to_clean,
                 &mut fresh_records,
+                &builds_done,
                 &tx,
             );
             drop(tx);
@@ -1468,9 +1570,10 @@ impl CargoAdapter {
                 })
             })
             .collect();
-        if collect {
+        if collect && results.iter().any(|r| r.analyse) {
             let _span = vci_core::span!(info, "vci.cargo.analyse_all", units = results.len());
-            // Every test of the run has run: analyse the units, in parallel.
+            // Analyse any remaining units that finished before `builds_done`
+            // (e.g. Phase 1 units overlapped with Phase 2 builds).
             let queue = Mutex::new(results.iter_mut());
             std::thread::scope(|s| {
                 for _ in 0..workers {
@@ -1504,6 +1607,7 @@ impl CargoAdapter {
         already_verified: &BTreeSet<(String, String)>,
         dirty_to_clean: &BTreeSet<(String, String)>,
         fresh_records: &mut Vec<FreshBuildRecord>,
+        builds_done: &AtomicBool,
         tx: &mpsc::Sender<Prepared>,
     ) -> Result<(), AdapterError> {
         let mut member_pkg_by_lock: BTreeMap<usize, usize> = BTreeMap::new();
@@ -1559,6 +1663,9 @@ impl CargoAdapter {
             || !warm_up_items.is_empty()
             || !fallback_cargo.is_empty()
             || has_opaque_fallback;
+        if !has_build_work {
+            builds_done.store(true, Ordering::Release);
+        }
         let mut dispatched = vec![false; files.len()];
 
         // Phase 1: Dispatch verified `#doc` units (longest-job-first) and
@@ -1652,6 +1759,7 @@ impl CargoAdapter {
         let mut deferred: Vec<(usize, &str)> = Vec::new();
         let mut held_back_docs: Vec<Prepared> = Vec::new();
         let mut held_back_bins: Vec<Prepared> = Vec::new();
+        let mut phase3_ready: Vec<Prepared> = Vec::new();
         for (idx, unit) in files.iter().enumerate() {
             if dispatched[idx] {
                 continue;
@@ -1667,10 +1775,8 @@ impl CargoAdapter {
                 {
                     held_back_docs.push(p);
                 } else if let Some(done) = streamed_docs.remove(&canon_dir) {
-                    let p = self.prepare_streamed_doc(idx, unit, &pkg_rel, done, ctx, collect);
-                    if tx.send(p).is_err() {
-                        return Ok(());
-                    }
+                    phase3_ready
+                        .push(self.prepare_streamed_doc(idx, unit, &pkg_rel, done, ctx, collect));
                 } else {
                     deferred.push((idx, unit.as_str()));
                 }
@@ -1678,14 +1784,24 @@ impl CargoAdapter {
                 if let Some(p) = self.try_prepare_warmed(idx, unit, env, ctx, collect, &warmed) {
                     if entry.from_receipt {
                         held_back_bins.push(p);
-                    } else if tx.send(p).is_err() {
-                        return Ok(());
+                    } else {
+                        phase3_ready.push(p);
                     }
                 } else {
                     deferred.push((idx, unit.as_str()));
                 }
             } else {
                 deferred.push((idx, unit.as_str()));
+            }
+        }
+        if deferred.is_empty() {
+            // No more cargo builds remain: allow workers to analyse inline as
+            // soon as each unit finishes executing.
+            builds_done.store(true, Ordering::Release);
+        }
+        for p in phase3_ready {
+            if tx.send(p).is_err() {
+                return Ok(());
             }
         }
         for (idx, unit) in deferred {
@@ -1704,6 +1820,7 @@ impl CargoAdapter {
                 return Ok(());
             }
         }
+        builds_done.store(true, Ordering::Release);
         for p in held_back_docs.into_iter().chain(held_back_bins) {
             if tx.send(p).is_err() {
                 break;
@@ -2017,7 +2134,7 @@ impl CargoAdapter {
                     return Ok(false);
                 }
             };
-            let mut cmd = self.cargo_cmd(env);
+            let mut cmd = self.direct_cargo_cmd(env, ctx);
             cmd.args(["test", "--locked", "--no-run"]);
             if is_solo {
                 cmd.arg("--manifest-path")
@@ -2036,7 +2153,8 @@ impl CargoAdapter {
                 && pending_docs
                     .values()
                     .any(|p| group_may_compile_doc(group, p));
-            let (status, stderr_bytes, arts, runs, spec_docs) = if stream_docs {
+            let stream_json = stream_docs || (collect && !retried);
+            let (status, stderr_bytes, arts, runs, spec_docs) = if stream_json {
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
                 let mut child = cmd.spawn().map_err(|e| self.not_installed("cargo", e))?;
                 let mut child_stdout = child.stdout.take().expect("piped stdout");
@@ -2049,13 +2167,40 @@ impl CargoAdapter {
                         let _ = child_stderr.read_to_end(&mut buf);
                         buf
                     });
+                    // While `cargo test --no-run` compiles, pre-warm immutable
+                    // in-repo package manifests and directory digests (for
+                    // `receipt_write`) off the critical path.
+                    let prewarm_handle = collect.then(|| {
+                        let dirs: Vec<Utf8PathBuf> =
+                            group.items.iter().map(|i| i.canon_dir.clone()).collect();
+                        sc.spawn(move || {
+                            for dir in dirs {
+                                let _ = ctx.manifest_scan(&dir.join("Cargo.toml"));
+                                let _ = ctx.dir_digest_full(&dir);
+                            }
+                        })
+                    });
                     let mut doc_handles = Vec::new();
+                    let mut ext_handles = Vec::new();
+                    let mut seen_ext: BTreeSet<Utf8PathBuf> = BTreeSet::new();
                     let reader = BufReader::new(&mut child_stdout);
                     for line in reader.lines() {
                         let Ok(line) = line else { break };
                         match parse_message_line(&line) {
                             ParsedMessage::Artifact(art, meta) => {
-                                if !art.test_profile
+                                if collect
+                                    && parse_pkgid(&art.package_id)
+                                        .and_then(|id| id.source)
+                                        .is_some()
+                                    && seen_ext.insert(art.manifest_path.clone())
+                                {
+                                    let ext_art = art.clone();
+                                    ext_handles.push(sc.spawn(move || {
+                                        self.preverify_external_artifact(&ext_art, ctx);
+                                    }));
+                                }
+                                if stream_docs
+                                    && !art.test_profile
                                     && !art.fresh
                                     && art.kind.len() == 1
                                     && art.kind[0] == "lib"
@@ -2099,6 +2244,12 @@ impl CargoAdapter {
                     let stderr_bytes = stderr_handle
                         .join()
                         .unwrap_or_else(|e| std::panic::resume_unwind(e));
+                    if let Some(h) = prewarm_handle {
+                        h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+                    }
+                    for h in ext_handles {
+                        h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+                    }
                     let mut done = Vec::new();
                     for h in doc_handles {
                         if let Some(res) = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -2396,7 +2547,7 @@ impl CargoAdapter {
                     return Ok(p);
                 }
             };
-            let mut cmd = self.cargo_cmd(env);
+            let mut cmd = self.direct_cargo_cmd(env, ctx);
             cmd.args(["test", "--locked", "--manifest-path"])
                 .arg(manifest_arg(&pkg_rel))
                 .args(kind.selector());

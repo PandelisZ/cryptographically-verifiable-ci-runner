@@ -383,6 +383,30 @@ impl DirectToolchainSource {
     }
 }
 
+fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let broadcast = LO * u64::from(needle);
+    let mut i = 0;
+    let chunks = haystack.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        let x = word ^ broadcast;
+        let zero = x.wrapping_sub(LO) & !x & HI;
+        if zero != 0 {
+            let byte_idx = if cfg!(target_endian = "little") {
+                (zero.trailing_zeros() / 8) as usize
+            } else {
+                (zero.leading_zeros() / 8) as usize
+            };
+            return Some(i + byte_idx);
+        }
+        i += 8;
+    }
+    rem.iter().position(|&b| b == needle).map(|r| i + r)
+}
+
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -396,7 +420,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     let end = haystack.len() - nlen;
     let mut i = 0;
     while i <= end {
-        let Some(rel) = haystack[i..=end].iter().position(|&b| b == first) else {
+        let Some(rel) = find_byte(&haystack[i..=end], first) else {
             return false;
         };
         let pos = i + rel;
@@ -464,7 +488,7 @@ fn probe_elf_rustup_toolchain_source(path: &Path) -> Option<bool> {
                 return None;
             }
             f.seek(SeekFrom::Start(off)).ok()?;
-            const CHUNK: usize = 64 * 1024;
+            const CHUNK: usize = 256 * 1024;
             const OVERLAP: usize = 32;
             let mut buf = vec![0u8; CHUNK + OVERLAP];
             let mut carry = 0usize;
@@ -654,15 +678,17 @@ fn parse_proxy_env(text: &str) -> Vec<(String, String)> {
 }
 
 /// Fast path for [`cargo_exe`] when `SharedEnvCtx` already resolved and
-/// canonicalized the native `cargo` executable (`cargo_id`).
-pub(crate) fn cargo_exe_with_id(
+/// canonicalized the `cargo` executable path (without requiring an 8 KiB
+/// edge-SHA256 `NativeBinaryIdentity`).
+pub(crate) fn cargo_exe_with_canon(
     program: &OsString,
     sysroot: &Utf8Path,
-    cargo_id: Option<&NativeBinaryIdentity>,
+    cargo_canon: Option<&Path>,
     var: &dyn Fn(&str) -> Option<String>,
 ) -> (String, bool) {
-    if let Some(id) = cargo_id {
-        let real = Utf8Path::new(&id.canonical_path);
+    if let Some(canon) = cargo_canon
+        && let Some(real) = Utf8Path::from_path(canon)
+    {
         let rustup = real
             .file_stem()
             .is_some_and(|s| s == "rustup" || s == "rustup-init");
@@ -678,7 +704,7 @@ pub(crate) fn cargo_exe_with_id(
             return (in_sysroot.into_string(), true);
         }
         if cfg!(target_os = "linux") {
-            return (id.canonical_path.clone(), rustup);
+            return (real.as_str().to_owned(), rustup);
         }
     }
     cargo_exe(program, sysroot, var)
@@ -1116,5 +1142,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(direct_case, real_env_case, "env + recursion count parity");
+    }
+
+    #[test]
+    fn swar_find_byte_and_contains_bytes_cover_all_alignments() {
+        for offset in 0..24usize {
+            let mut buf = vec![b'x'; 48];
+            let needle = b"RUSTUP_TOOLCHAIN_SOURCE";
+            buf[offset..offset + needle.len()].copy_from_slice(needle);
+            assert!(contains_bytes(&buf, needle), "offset={offset}");
+            assert_eq!(find_byte(&buf, b'R'), Some(offset), "offset={offset}");
+            assert!(!contains_bytes(&buf, b"RUSTUP_TOOLCHAIN_SOURCX"));
+        }
+        assert!(contains_bytes(b"", b""));
+        assert!(!contains_bytes(b"short", b"longer_needle"));
+        assert_eq!(find_byte(b"0123456", b'6'), Some(6));
+        assert_eq!(find_byte(b"0123456", b'7'), None);
     }
 }
