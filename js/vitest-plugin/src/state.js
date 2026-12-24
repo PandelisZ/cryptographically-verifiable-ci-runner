@@ -18,10 +18,11 @@ const KEY = Symbol.for("vci.vitest.main-state");
  * @property {Set<string>} ignoreDirs
  * @property {Set<string>} snapshotWrites  test files whose snapshots were written this run
  * @property {boolean} snapshotWriteUnattributed
+ * @property {boolean} staticConfig  true when constructed solely by VCI's static native wrapper
  */
 
 /**
- * @param {{outDir?: string}} [options]
+ * @param {{outDir?: string, staticConfig?: boolean}} [options]
  * @returns {MainState}
  */
 export function getState(options = {}) {
@@ -40,8 +41,11 @@ export function getState(options = {}) {
       ignoreDirs: new Set(),
       snapshotWrites: new Set(),
       snapshotWriteUnattributed: false,
+      staticConfig: !!options.staticConfig,
     };
     g[KEY] = st;
+  } else if (!options.staticConfig) {
+    st.staticConfig = false;
   }
   const out = options.outDir || process.env.VCI_OUT || null;
   if (out && !st.outDir) {
