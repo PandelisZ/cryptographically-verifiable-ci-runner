@@ -267,6 +267,35 @@ fn pubkey(path: &Path) -> String {
     t.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
 }
 
+fn copy_tree(src: &Path, dst: &Path) {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            copy_tree(&entry.path(), &dst.join(entry.file_name()));
+        }
+    } else {
+        std::fs::copy(src, dst).unwrap();
+    }
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Wait until the whole-second Unix clock moves strictly past `prev`, so the
+/// next attestation receives a strictly newer second-resolution hint without
+/// unconditionally sleeping 1.1 s when intervening work already crossed a
+/// second boundary.
+fn wait_next_unix_second(prev: u64) {
+    while unix_secs() <= prev {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn go(dir: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new("go");
     cmd.args(args).current_dir(dir);
@@ -378,13 +407,7 @@ impl World {
         w.git(&w.base, &["init", "-q", w.work.to_str().unwrap()]);
         let fx = workspace_root().join("fixtures/go-abcd");
         for name in ["go.mod", "go.sum", "a", "b", "c", "d", "internal"] {
-            let st = Command::new("cp")
-                .arg("-R")
-                .arg(fx.join(name))
-                .arg(w.work.join(name))
-                .status()
-                .unwrap();
-            assert!(st.success());
+            copy_tree(&fx.join(name), &w.work.join(name));
         }
         w.put(".gitignore", ".vci/out/\n");
         w.put("vci.toml", &format!("{VCI_TOML}{}", w.backend.toml));
@@ -905,16 +928,18 @@ fn sqlite_reads_the_candidates_it_set_aside() {
     let src = w.read("d/d.go");
     let state = |n: usize| format!("{src}\n// state {n}\n");
     let mut keys = Vec::new();
+    let mut prev_end_sec = None;
     for n in 0..3 {
-        if n > 0 {
-            // A key's hint has whole seconds; the plan reads the newest by
-            // them, all of them on a tie.
-            std::thread::sleep(Duration::from_millis(1100));
-        }
         w.put("d/d.go", &state(n));
         w.commit(&format!("S{n}"));
         w.git(&w.work, &["tag", &format!("s{n}")]);
+        if let Some(prev) = prev_end_sec {
+            // A key's hint has whole seconds; the plan reads the newest by
+            // them, all of them on a tie.
+            wait_next_unix_second(prev);
+        }
         let out = w.run(&["d"]);
+        prev_end_sec = Some(unix_secs());
         keys.push(attested_keys(&out, "sqlite")["d"].clone());
     }
     assert_eq!(w.info()["count"], 3, "the tags keep every state");
@@ -972,12 +997,16 @@ fn libsql_remote_reads_newer_candidates_after_an_inputs_failure() {
     let state = |s: &str| format!("{src}\n// {s}\n");
     w.git(&w.work, &["checkout", "-q", "main"]);
     let mut keys = Vec::new();
+    let mut prev_end_sec = None;
     for s in ["old", "base"] {
         w.put("d/d.go", &state(s));
         w.commit(s);
+        if let Some(prev) = prev_end_sec {
+            // A key's hint has whole seconds.
+            wait_next_unix_second(prev);
+        }
         keys.push(attested_keys(&w.run(&["d"]), "libsql")["d"].clone());
-        // A key's hint has whole seconds.
-        std::thread::sleep(Duration::from_millis(1100));
+        prev_end_sec = Some(unix_secs());
     }
     // A plan of main remembers what passed on its tree.
     let (plan, _) = w.plan(&[]);
@@ -986,6 +1015,9 @@ fn libsql_remote_reads_newer_candidates_after_an_inputs_failure() {
     w.git(&w.work, &["checkout", "-q", "-b", "pr"]);
     w.put("d/d.go", &state("pr"));
     w.commit("pr: d edited");
+    if let Some(prev) = prev_end_sec {
+        wait_next_unix_second(prev);
+    }
     keys.push(attested_keys(&w.run(&["d"]), "libsql")["d"].clone());
     w.touch("a/a.go", "unrelated");
     w.commit("pr: a edited");
@@ -1333,23 +1365,35 @@ fn a_postgres_server_that_never_answers_fails_open_in_time() {
     }
     assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
     outs.push(out);
-    for args in [
-        &["store", "info"][..],
+    let fail_cmds: &[&[&str]] = &[
+        &["store", "info"],
         &["store", "info", "--format", "json"],
         &["fetch"],
         &["push"],
         &["prune"],
-    ] {
-        let t = Instant::now();
-        let out = w.vci(args, &env);
-        assert!(
-            t.elapsed() < Duration::from_secs(5),
-            "{args:?}: {:?}",
-            t.elapsed()
-        );
-        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
-        outs.push(out);
-    }
+    ];
+    let cmd_outs: Vec<Output> = std::thread::scope(|scope| {
+        let handles: Vec<_> = fail_cmds
+            .iter()
+            .map(|&args| {
+                let w = &w;
+                let env = &env;
+                scope.spawn(move || {
+                    let t = Instant::now();
+                    let out = w.vci(args, env);
+                    assert!(
+                        t.elapsed() < Duration::from_secs(5),
+                        "{args:?}: {:?}",
+                        t.elapsed()
+                    );
+                    assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
+                    out
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    outs.extend(cmd_outs);
     for out in &outs {
         assert!(!text(out).contains(SECRET), "{}", text(out));
     }
@@ -1517,24 +1561,41 @@ fn a_libsql_server_that_never_answers_fails_open_in_time() {
                     }
                     assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
                     outs.push(out);
-                    for args in [
-                        &["store", "info"][..],
+                    let fail_cmds: &[&[&str]] = &[
+                        &["store", "info"],
                         &["store", "info", "--format", "json"],
                         &["fetch"],
                         &["push"],
                         &["prune"],
                         &["prune", "--dry-run"],
-                    ] {
-                        let t = Instant::now();
-                        let out = w.vci(args, &env);
-                        assert!(
-                            t.elapsed() < Duration::from_secs(10),
-                            "{args:?}: {:?}",
-                            t.elapsed()
-                        );
-                        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
-                        outs.push(out);
-                    }
+                    ];
+                    let cmd_outs: Vec<Output> = std::thread::scope(|inner| {
+                        let handles: Vec<_> = fail_cmds
+                            .iter()
+                            .map(|&args| {
+                                let w = &w;
+                                let env = &env;
+                                inner.spawn(move || {
+                                    let t = Instant::now();
+                                    let out = w.vci(args, env);
+                                    assert!(
+                                        t.elapsed() < Duration::from_secs(10),
+                                        "{args:?}: {:?}",
+                                        t.elapsed()
+                                    );
+                                    assert_eq!(
+                                        out.status.code(),
+                                        Some(2),
+                                        "{args:?}: {}",
+                                        text(&out)
+                                    );
+                                    out
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+                    outs.extend(cmd_outs);
                     for out in &outs {
                         assert!(!text(out).contains(TOKEN), "{}", text(out));
                     }

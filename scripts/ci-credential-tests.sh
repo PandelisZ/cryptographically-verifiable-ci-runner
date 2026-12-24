@@ -95,9 +95,14 @@ fi
 # first across a 4-worker pool to eliminate oversubscription and idle tails.
 run_one() {
   local item=$1
-  local bin name
+  local bin name out rc
   IFS=$'\t' read -r bin name <<<"$item"
-  "$bin" --exact "$name" --test-threads=1
+  out=$(mktemp)
+  rc=0
+  "$bin" --exact "$name" --test-threads=1 >"$out" 2>&1 || rc=$?
+  cat "$out"
+  rm -f "$out"
+  return "$rc"
 }
 export -f run_one
 
@@ -117,20 +122,20 @@ def list_tests(exe):
     return tests
 
 priority = {
-    "a_token_command_that_fails_fails_open_multiline_output": 0,
-    "a_token_command_that_fails_fails_open_exit_empty_and_missing": 1,
+    "a_token_command_that_fails_fails_open_exit_empty_and_missing": 0,
+    "a_token_command_that_fails_fails_open_multiline_output": 1,
     "the_token_command_supplies_the_token_and_nothing_else_sees_it": 2,
-    "a_token_command_that_fails_fails_open_pipeline_and_wrapper": 3,
-    "a_token_command_that_fails_fails_open_query_and_passphrase": 4,
-    "postgres_without_a_url_fails_open": 5,
-    "nothing_configured_is_git_meta": 6,
-    "an_unknown_store_fails_open": 7,
-    "an_environment_token_is_never_sent_to_a_url_from_vci_toml": 8,
+    "a_token_command_that_fails_fails_open_query_and_passphrase": 3,
+    "a_local_file_url_with_a_query_is_refused_and_never_printed": 4,
+    "a_token_command_that_fails_fails_open_pipeline_and_wrapper": 5,
+    "an_environment_token_is_never_sent_to_a_url_from_vci_toml": 6,
+    "a_password_in_vci_toml_is_refused_and_never_printed": 7,
+    "the_environment_overrides_vci_toml_with_a_warning": 8,
     "the_store_url_reaches_no_test_and_no_output": 9,
-    "the_environment_overrides_vci_toml_with_a_warning": 10,
-    "a_local_file_url_with_a_query_is_refused_and_never_printed": 11,
-    "a_url_in_vci_store_is_refused_and_never_printed": 12,
-    "a_password_in_vci_toml_is_refused_and_never_printed": 13,
+    "a_url_in_vci_store_is_refused_and_never_printed": 10,
+    "an_unknown_store_fails_open": 11,
+    "postgres_without_a_url_fails_open": 12,
+    "nothing_configured_is_git_meta": 13,
     "a_plan_that_runs_everything_never_runs_the_token_command": 99,
 }
 

@@ -12,13 +12,322 @@
 //! `VCI_METRICS=0` writes nothing. It keeps about the last 4 MB.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::ffi::{OsStr, OsString};
+use std::io::{Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
 use serde_json::{Value, json};
 
 const MAX_BYTES: u64 = 4 << 20;
+const MAX_GITFILE_BYTES: u64 = 1 << 20;
+
+/// Environment variables that affect Git repository discovery.
+#[derive(Default, Debug)]
+struct GitEnv {
+    git_dir: Option<OsString>,
+    git_common_dir: Option<OsString>,
+    git_object_directory: Option<OsString>,
+    git_ceiling_directories: Option<OsString>,
+    discovery_across_filesystem: bool,
+}
+
+impl GitEnv {
+    fn from_process() -> Self {
+        Self {
+            git_dir: std::env::var_os("GIT_DIR"),
+            git_common_dir: std::env::var_os("GIT_COMMON_DIR"),
+            git_object_directory: std::env::var_os("GIT_OBJECT_DIRECTORY"),
+            git_ceiling_directories: std::env::var_os("GIT_CEILING_DIRECTORIES"),
+            discovery_across_filesystem: std::env::var_os("GIT_DISCOVERY_ACROSS_FILESYSTEM")
+                .is_some_and(|v| parse_git_bool(&v)),
+        }
+    }
+}
+
+fn parse_git_bool(raw: &OsStr) -> bool {
+    let Some(s) = raw.to_str() else {
+        return false;
+    };
+    let s = s.trim();
+    if s.is_empty()
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("no")
+        || s.eq_ignore_ascii_case("off")
+    {
+        return false;
+    }
+    if s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("yes")
+        || s.eq_ignore_ascii_case("on")
+    {
+        return true;
+    }
+    s.parse::<i64>().is_ok_and(|n| n != 0)
+}
+
+fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+    let canon = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(s) = canon.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        return Ok(PathBuf::from(s));
+    }
+    Ok(canon)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn split_ceiling_entries(raw: &OsStr) -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        raw.as_bytes()
+            .split(|&b| b == b':')
+            .map(|s| PathBuf::from(OsStr::from_bytes(s)))
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        raw.to_string_lossy()
+            .split(';')
+            .map(PathBuf::from)
+            .collect()
+    }
+}
+
+/// Longest strict ancestor of canonical `cwd` named in `GIT_CEILING_DIRECTORIES`,
+/// matching Git's `longest_ancestor_length` (including the empty-entry sentinel
+/// that disables symlink resolution for subsequent entries).
+fn longest_ceiling(cwd: &Path, raw: Option<&OsStr>) -> Option<PathBuf> {
+    let raw = raw?;
+    let mut resolve_symlinks = true;
+    let mut best: Option<PathBuf> = None;
+    for entry in split_ceiling_entries(raw) {
+        if entry.as_os_str().is_empty() {
+            resolve_symlinks = false;
+            continue;
+        }
+        if !entry.is_absolute() {
+            continue;
+        }
+        let cand = if resolve_symlinks {
+            canonicalize_clean(&entry).unwrap_or_else(|_| normalize_lexical(&entry))
+        } else {
+            normalize_lexical(&entry)
+        };
+        if cwd.starts_with(&cand)
+            && cwd != cand
+            && best
+                .as_ref()
+                .is_none_or(|b| cand.as_os_str().len() > b.as_os_str().len())
+        {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+fn validate_headref(path: &Path) -> bool {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+        && let Ok(target) = std::fs::read_link(path)
+        && target.to_str().is_some_and(|s| s.starts_with("refs/"))
+    {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 256];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    let bytes = &buf[..n];
+    if let Some(rest) = bytes.strip_prefix(b"ref:") {
+        let line = rest
+            .split(|&b| b == b'\n' || b == b'\r')
+            .next()
+            .unwrap_or(b"");
+        return line.iter().any(|&b| b != b' ' && b != b'\t');
+    }
+    let hex_len = bytes.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    (hex_len == 40 || hex_len == 64)
+        && bytes
+            .get(hex_len)
+            .is_none_or(|&b| matches!(b, b'\n' | b'\r' | b' ' | b'\t'))
+}
+
+fn read_gitfile(path: &Path, meta: &std::fs::Metadata) -> Option<PathBuf> {
+    if meta.len() > MAX_GITFILE_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let rest = text.strip_prefix("gitdir: ")?;
+    let target = rest.trim_end_matches(['\r', '\n']);
+    if target.is_empty() {
+        return None;
+    }
+    let p = Path::new(target);
+    Some(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        path.parent()?.join(p)
+    })
+}
+
+fn read_commondir_file(git_dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(git_dir.join("commondir")).ok()?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    Some(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        git_dir.join(p)
+    })
+}
+
+fn resolve_common_dir(git_dir: &Path, env_common: Option<&Path>, env_base: &Path) -> PathBuf {
+    if let Some(override_dir) = env_common {
+        if override_dir.as_os_str().is_empty() {
+            return PathBuf::new();
+        }
+        return if override_dir.is_absolute() {
+            override_dir.to_path_buf()
+        } else {
+            env_base.join(override_dir)
+        };
+    }
+    read_commondir_file(git_dir).unwrap_or_else(|| git_dir.to_path_buf())
+}
+
+fn is_git_directory(
+    git_dir: &Path,
+    common_dir: &Path,
+    env_obj_dir: Option<&Path>,
+    env_base: &Path,
+) -> bool {
+    if !git_dir.is_dir() || !validate_headref(&git_dir.join("HEAD")) {
+        return false;
+    }
+    let has_objects = match env_obj_dir {
+        Some(p) if !p.as_os_str().is_empty() => {
+            if p.is_absolute() {
+                p.is_dir()
+            } else {
+                env_base.join(p).is_dir()
+            }
+        }
+        _ => common_dir.join("objects").is_dir(),
+    };
+    has_objects && common_dir.join("refs").is_dir()
+}
+
+fn finalize_common_dir(common_dir: &Path) -> Option<Utf8PathBuf> {
+    let canon = canonicalize_clean(common_dir).ok()?;
+    Utf8PathBuf::from_path_buf(canon).ok()
+}
+
+#[cfg(unix)]
+fn device_id(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| m.dev())
+}
+
+#[cfg(not(unix))]
+fn device_id(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Pure-Rust equivalent of `git rev-parse --path-format=absolute --git-common-dir`,
+/// avoiding a `git` subprocess spawn at the exit of every `vci` command.
+fn find_git_common_dir(cwd: &Path, env: &GitEnv) -> Option<Utf8PathBuf> {
+    let cwd = canonicalize_clean(cwd).ok()?;
+    let env_common = env.git_common_dir.as_deref().map(Path::new);
+    let env_obj = env.git_object_directory.as_deref().map(Path::new);
+
+    if let Some(raw_git_dir) = env.git_dir.as_deref() {
+        if raw_git_dir.is_empty() {
+            return None;
+        }
+        let raw_path = Path::new(raw_git_dir);
+        let candidate = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            cwd.join(raw_path)
+        };
+        let meta = std::fs::metadata(&candidate).ok()?;
+        let git_dir = if meta.is_file() {
+            read_gitfile(&candidate, &meta)?
+        } else if meta.is_dir() {
+            candidate
+        } else {
+            return None;
+        };
+        let common_dir = resolve_common_dir(&git_dir, env_common, &cwd);
+        if is_git_directory(&git_dir, &common_dir, env_obj, &cwd) {
+            return finalize_common_dir(&common_dir);
+        }
+        return None;
+    }
+
+    let ceiling = longest_ceiling(&cwd, env.git_ceiling_directories.as_deref());
+    let start_dev = (!env.discovery_across_filesystem)
+        .then(|| device_id(&cwd))
+        .flatten();
+
+    let mut cur = cwd.as_path();
+    loop {
+        let dot_git = cur.join(".git");
+        if let Ok(meta) = std::fs::metadata(&dot_git) {
+            if meta.is_file() {
+                // Corrupt or broken `.git` file is fatal (do not walk to parent).
+                let git_dir = read_gitfile(&dot_git, &meta)?;
+                let common_dir = resolve_common_dir(&git_dir, env_common, cur);
+                return is_git_directory(&git_dir, &common_dir, env_obj, cur)
+                    .then(|| finalize_common_dir(&common_dir))
+                    .flatten();
+            }
+            if meta.is_dir() {
+                let common_dir = resolve_common_dir(&dot_git, env_common, cur);
+                if is_git_directory(&dot_git, &common_dir, env_obj, cur) {
+                    return finalize_common_dir(&common_dir);
+                }
+            }
+        }
+
+        let common_dir = resolve_common_dir(cur, env_common, cur);
+        if is_git_directory(cur, &common_dir, env_obj, cur) {
+            return finalize_common_dir(&common_dir);
+        }
+
+        let parent = cur.parent()?;
+        if ceiling.as_deref() == Some(parent) {
+            return None;
+        }
+        if let Some(sd) = start_dev
+            && device_id(parent).is_some_and(|d| d != sd)
+        {
+            return None;
+        }
+        cur = parent;
+    }
+}
 
 /// Where the log is, or `None` when it is off or there is no repository.
 pub fn log_path() -> Option<Utf8PathBuf> {
@@ -27,27 +336,20 @@ pub fn log_path() -> Option<Utf8PathBuf> {
         Ok(p) if !p.is_empty() && p != "1" && p != "on" => return Some(Utf8PathBuf::from(p)),
         _ => {}
     }
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let dir = String::from_utf8(out.stdout).ok()?;
-    Some(Utf8PathBuf::from(dir.trim()).join("vci-metrics.jsonl"))
+    let cwd = std::env::current_dir().ok()?;
+    let dir = find_git_common_dir(&cwd, &GitEnv::from_process())?;
+    Some(dir.join("vci-metrics.jsonl"))
 }
 
 /// Append this command's line (best effort: the log never fails a command).
 /// `store`: the kind of the attestation store it used, if it used one.
 pub fn write(args: &[String], exit: i32, secs: f64, store: Option<&str>) {
     let lines = vci_core::metrics::take();
-    let Some(path) = log_path() else { return };
     let cmd = args.get(1).cloned().unwrap_or_default();
     if cmd == "metrics" {
         return;
     }
+    let Some(path) = log_path() else { return };
     let flags: Vec<&str> = args
         .iter()
         .skip(2)
@@ -236,4 +538,459 @@ pub fn report(last: usize, command: Option<&str>, json_out: bool) -> Result<i32>
         );
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git_run(cwd: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_CEILING_DIRECTORIES")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn real_git_common_dir(cwd: &Path, env: &GitEnv) -> Option<Utf8PathBuf> {
+        let mut cmd = Command::new("git");
+        cmd.args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_CEILING_DIRECTORIES")
+            .env_remove("GIT_DISCOVERY_ACROSS_FILESYSTEM")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        if let Some(v) = &env.git_dir {
+            cmd.env("GIT_DIR", v);
+        }
+        if let Some(v) = &env.git_common_dir {
+            cmd.env("GIT_COMMON_DIR", v);
+        }
+        if let Some(v) = &env.git_object_directory {
+            cmd.env("GIT_OBJECT_DIRECTORY", v);
+        }
+        if let Some(v) = &env.git_ceiling_directories {
+            cmd.env("GIT_CEILING_DIRECTORIES", v);
+        }
+        if env.discovery_across_filesystem {
+            cmd.env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1");
+        }
+        let out = cmd.output().expect("spawn git rev-parse");
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8(out.stdout).expect("utf-8 git output");
+        Some(Utf8PathBuf::from(s.trim()))
+    }
+
+    fn assert_matches_git(label: &str, cwd: &Path, env: &GitEnv) {
+        let expected = real_git_common_dir(cwd, env);
+        let actual = find_git_common_dir(cwd, env);
+        assert_eq!(
+            actual,
+            expected,
+            "mismatch for {label} (cwd={}, env={env:?})",
+            cwd.display()
+        );
+    }
+
+    fn init_commit_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        git_run(dir, &["init", "-q"]);
+        git_run(dir, &["config", "user.email", "test@example.com"]);
+        git_run(dir, &["config", "user.name", "Test"]);
+        std::fs::write(dir.join("file.txt"), "hello\n").unwrap();
+        git_run(dir, &["add", "file.txt"]);
+        git_run(dir, &["commit", "-q", "-m", "init"]);
+    }
+
+    #[test]
+    fn matches_git_across_repo_layouts_and_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let env = GitEnv::default();
+
+        // 1. Normal repo + nested subdir + inside .git
+        let repo = root.join("repo");
+        init_commit_repo(&repo);
+        let sub = repo.join("a").join("b").join("c");
+        std::fs::create_dir_all(&sub).unwrap();
+        let expected_common =
+            Utf8PathBuf::from_path_buf(canonicalize_clean(&repo.join(".git")).unwrap()).unwrap();
+
+        assert_matches_git("normal root", &repo, &env);
+        assert_eq!(
+            find_git_common_dir(&repo, &env),
+            Some(expected_common.clone())
+        );
+        assert_matches_git("normal subdir", &sub, &env);
+        assert_matches_git("inside .git", &repo.join(".git"), &env);
+        assert_matches_git(
+            "inside .git/objects",
+            &repo.join(".git").join("objects"),
+            &env,
+        );
+
+        // 2. Linked worktree + nested subdir + inside worktree gitdir
+        let wt = root.join("worktree");
+        git_run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                wt.to_str().unwrap(),
+            ],
+        );
+        let wt_sub = wt.join("nested").join("dir");
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        let wt_gitdir_line = std::fs::read_to_string(wt.join(".git")).unwrap();
+        let wt_gitdir = PathBuf::from(wt_gitdir_line.trim().strip_prefix("gitdir: ").unwrap());
+
+        assert_matches_git("worktree root", &wt, &env);
+        assert_eq!(
+            find_git_common_dir(&wt, &env),
+            Some(expected_common.clone())
+        );
+        assert_matches_git("worktree subdir", &wt_sub, &env);
+        assert_matches_git("inside worktree gitdir", &wt_gitdir, &env);
+
+        // 3. Submodule-style .git file (relative and absolute gitdir:, no commondir)
+        let submod_git = root.join("modules").join("submod");
+        std::fs::create_dir_all(&submod_git).unwrap();
+        git_run(&submod_git, &["init", "-q", "--bare"]);
+
+        let submod_rel = root.join("submod-rel");
+        let submod_rel_sub = submod_rel.join("src");
+        std::fs::create_dir_all(&submod_rel_sub).unwrap();
+        std::fs::write(submod_rel.join(".git"), "gitdir: ../modules/submod\n").unwrap();
+        assert_matches_git("submodule relative gitdir", &submod_rel, &env);
+        assert_matches_git("submodule relative gitdir subdir", &submod_rel_sub, &env);
+
+        let submod_abs = root.join("submod-abs");
+        std::fs::create_dir_all(&submod_abs).unwrap();
+        std::fs::write(
+            submod_abs.join(".git"),
+            format!("gitdir: {}\n", submod_git.display()),
+        )
+        .unwrap();
+        assert_matches_git("submodule absolute gitdir", &submod_abs, &env);
+
+        // 4. Relative gitdir + CRLF commondir file
+        let custom_wt_git = root.join("custom-wt-git");
+        std::fs::create_dir_all(&custom_wt_git).unwrap();
+        std::fs::write(custom_wt_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(custom_wt_git.join("commondir"), "../repo/.git\r\n").unwrap();
+        let custom_wt = root.join("custom-wt");
+        std::fs::create_dir_all(&custom_wt).unwrap();
+        std::fs::write(custom_wt.join(".git"), "gitdir: ../custom-wt-git\r\n").unwrap();
+        assert_matches_git("custom rel gitdir + CRLF commondir", &custom_wt, &env);
+
+        // 5. Bare repo + subdirs + detached HEAD + invalid HEAD
+        let bare = root.join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git_run(&bare, &["init", "-q", "--bare"]);
+        assert_matches_git("bare root", &bare, &env);
+        assert_matches_git("bare refs subdir", &bare.join("refs"), &env);
+
+        let detached = root.join("detached.git");
+        std::fs::create_dir_all(detached.join("objects")).unwrap();
+        std::fs::create_dir_all(detached.join("refs")).unwrap();
+        std::fs::write(
+            detached.join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_matches_git("bare detached HEAD", &detached, &env);
+
+        let bad_head = root.join("bad-head.git");
+        std::fs::create_dir_all(bad_head.join("objects")).unwrap();
+        std::fs::create_dir_all(bad_head.join("refs")).unwrap();
+        std::fs::write(bad_head.join("HEAD"), "not-a-valid-head\n").unwrap();
+        assert_matches_git("bare invalid HEAD", &bad_head, &env);
+
+        // 6. Empty .git dir inside valid repo walks up; corrupt/broken .git file stops
+        let empty_dotgit_sub = repo.join("empty-dotgit");
+        std::fs::create_dir_all(empty_dotgit_sub.join(".git")).unwrap();
+        assert_matches_git("empty .git dir inside repo", &empty_dotgit_sub, &env);
+
+        let corrupt_gitfile_sub = repo.join("corrupt-gitfile");
+        std::fs::create_dir_all(&corrupt_gitfile_sub).unwrap();
+        std::fs::write(corrupt_gitfile_sub.join(".git"), "not a gitfile\n").unwrap();
+        assert_matches_git("corrupt .git file inside repo", &corrupt_gitfile_sub, &env);
+
+        let broken_gitfile_sub = repo.join("broken-gitfile");
+        std::fs::create_dir_all(&broken_gitfile_sub).unwrap();
+        std::fs::write(
+            broken_gitfile_sub.join(".git"),
+            "gitdir: ./does-not-exist\n",
+        )
+        .unwrap();
+        assert_matches_git("broken .git file inside repo", &broken_gitfile_sub, &env);
+
+        // 7. Non-git directory
+        let non_git = root.join("not-a-repo");
+        std::fs::create_dir_all(&non_git).unwrap();
+        assert_matches_git("non-git temp dir", &non_git, &env);
+        assert_eq!(find_git_common_dir(&non_git, &env), None);
+    }
+
+    #[test]
+    fn matches_git_with_env_overrides_and_ceilings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let repo = root.join("repo");
+        init_commit_repo(&repo);
+        let sub = repo.join("a").join("b");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let wt = root.join("wt");
+        git_run(
+            &repo,
+            &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+        );
+        let wt_gitdir_line = std::fs::read_to_string(wt.join(".git")).unwrap();
+        let wt_gitdir = PathBuf::from(wt_gitdir_line.trim().strip_prefix("gitdir: ").unwrap());
+
+        let bare = root.join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git_run(&bare, &["init", "-q", "--bare"]);
+
+        // GIT_DIR relative, absolute, empty, invalid, and pointing to a .git file
+        assert_matches_git(
+            "GIT_DIR relative",
+            root,
+            &GitEnv {
+                git_dir: Some(OsString::from("repo/.git")),
+                ..Default::default()
+            },
+        );
+        assert_matches_git(
+            "GIT_DIR absolute",
+            root,
+            &GitEnv {
+                git_dir: Some(repo.join(".git").into_os_string()),
+                ..Default::default()
+            },
+        );
+        assert_matches_git(
+            "GIT_DIR empty",
+            &repo,
+            &GitEnv {
+                git_dir: Some(OsString::new()),
+                ..Default::default()
+            },
+        );
+        assert_matches_git(
+            "GIT_DIR nonexistent",
+            &repo,
+            &GitEnv {
+                git_dir: Some(root.join("missing").into_os_string()),
+                ..Default::default()
+            },
+        );
+        assert_matches_git(
+            "GIT_DIR pointing to .git file",
+            root,
+            &GitEnv {
+                git_dir: Some(wt.join(".git").into_os_string()),
+                ..Default::default()
+            },
+        );
+
+        // GIT_DIR + GIT_COMMON_DIR (relative override, thin GIT_DIR, missing common dir)
+        assert_matches_git(
+            "GIT_DIR + GIT_COMMON_DIR relative",
+            root,
+            &GitEnv {
+                git_dir: Some(wt_gitdir.clone().into_os_string()),
+                git_common_dir: Some(OsString::from("bare.git")),
+                ..Default::default()
+            },
+        );
+        let thin = root.join("thin");
+        std::fs::create_dir_all(&thin).unwrap();
+        std::fs::write(thin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_matches_git(
+            "thin GIT_DIR + GIT_COMMON_DIR",
+            root,
+            &GitEnv {
+                git_dir: Some(thin.clone().into_os_string()),
+                git_common_dir: Some(bare.clone().into_os_string()),
+                ..Default::default()
+            },
+        );
+        assert_matches_git(
+            "thin GIT_DIR alone",
+            root,
+            &GitEnv {
+                git_dir: Some(thin.into_os_string()),
+                ..Default::default()
+            },
+        );
+        assert_matches_git(
+            "valid GIT_DIR + missing GIT_COMMON_DIR",
+            root,
+            &GitEnv {
+                git_dir: Some(repo.join(".git").into_os_string()),
+                git_common_dir: Some(root.join("missing").into_os_string()),
+                ..Default::default()
+            },
+        );
+        assert_matches_git(
+            "GIT_COMMON_DIR alone in repo",
+            &repo,
+            &GitEnv {
+                git_common_dir: Some(bare.clone().into_os_string()),
+                ..Default::default()
+            },
+        );
+        assert_matches_git(
+            "GIT_COMMON_DIR empty in repo",
+            &repo,
+            &GitEnv {
+                git_common_dir: Some(OsString::new()),
+                ..Default::default()
+            },
+        );
+
+        // GIT_CEILING_DIRECTORIES
+        assert_matches_git(
+            "ceiling == repo from subdir",
+            &sub,
+            &GitEnv {
+                git_ceiling_directories: Some(repo.clone().into_os_string()),
+                ..Default::default()
+            },
+        );
+        assert_matches_git(
+            "ceiling == repo/ (trailing slash) from subdir",
+            &sub,
+            &GitEnv {
+                git_ceiling_directories: Some(OsString::from(format!("{}/", repo.display()))),
+                ..Default::default()
+            },
+        );
+        assert_matches_git(
+            "ceiling == cwd (not strict ancestor)",
+            &sub,
+            &GitEnv {
+                git_ceiling_directories: Some(sub.clone().into_os_string()),
+                ..Default::default()
+            },
+        );
+        assert_matches_git(
+            "ceiling == parent of repo from repo root",
+            &repo,
+            &GitEnv {
+                git_ceiling_directories: Some(root.as_os_str().to_os_string()),
+                ..Default::default()
+            },
+        );
+        assert_matches_git(
+            "ceiling == intermediate dir from subdir",
+            &sub,
+            &GitEnv {
+                git_ceiling_directories: Some(repo.join("a").into_os_string()),
+                ..Default::default()
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn matches_git_with_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let env = GitEnv::default();
+
+        let repo = root.join("repo");
+        init_commit_repo(&repo);
+        let sub = repo.join("a").join("b");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let wt = root.join("wt");
+        git_run(
+            &repo,
+            &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+        );
+        let wt_gitdir_line = std::fs::read_to_string(wt.join(".git")).unwrap();
+        let wt_gitdir = PathBuf::from(wt_gitdir_line.trim().strip_prefix("gitdir: ").unwrap());
+
+        // Symlinked repo cwd
+        let sym_repo = root.join("sym-repo");
+        symlink(&repo, &sym_repo).unwrap();
+        assert_matches_git("symlinked repo cwd", &sym_repo, &env);
+
+        // Symlinked .git dir
+        let sym_dotgit_parent = root.join("sym-dotgit-parent");
+        std::fs::create_dir_all(&sym_dotgit_parent).unwrap();
+        symlink(repo.join(".git"), sym_dotgit_parent.join(".git")).unwrap();
+        assert_matches_git("symlinked .git dir", &sym_dotgit_parent, &env);
+
+        // Worktree .git file pointing through a symlinked gitdir
+        let sym_wt_git = root.join("sym-wt-git");
+        symlink(&wt_gitdir, &sym_wt_git).unwrap();
+        let wt_via_sym = root.join("wt-via-sym");
+        std::fs::create_dir_all(&wt_via_sym).unwrap();
+        std::fs::write(
+            wt_via_sym.join(".git"),
+            format!("gitdir: {}\n", sym_wt_git.display()),
+        )
+        .unwrap();
+        assert_matches_git("worktree via symlinked gitdir", &wt_via_sym, &env);
+
+        // Symlinked GIT_DIR
+        let sym_git = root.join("sym-git");
+        symlink(repo.join(".git"), &sym_git).unwrap();
+        assert_matches_git(
+            "symlinked GIT_DIR",
+            root,
+            &GitEnv {
+                git_dir: Some(sym_git.into_os_string()),
+                ..Default::default()
+            },
+        );
+
+        // Symlinked ceiling resolved before empty entry, not resolved after empty entry
+        assert_matches_git(
+            "symlinked ceiling resolved",
+            &sub,
+            &GitEnv {
+                git_ceiling_directories: Some(sym_repo.clone().into_os_string()),
+                ..Default::default()
+            },
+        );
+        assert_matches_git(
+            "symlinked ceiling after empty sentinel not resolved",
+            &sub,
+            &GitEnv {
+                git_ceiling_directories: Some(OsString::from(format!(":{}", sym_repo.display()))),
+                ..Default::default()
+            },
+        );
+    }
 }
