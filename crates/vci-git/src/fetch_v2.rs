@@ -114,6 +114,12 @@ impl Capabilities {
     }
 }
 
+/// Returns `true` when `remote_url` resolves to a local filesystem repository
+/// path (bare path or `file://` URL) rather than a network transport.
+pub(crate) fn is_local_remote_url(root: &Utf8Path, remote_url: &str) -> bool {
+    resolve_local_remote(root, remote_url).is_some()
+}
+
 /// Try to perform a cold metadata fetch in a single protocol v2 session.
 ///
 /// Returns `None` when the transport, configuration, or remote server is not
@@ -392,7 +398,13 @@ fn fetch_request_with_haves(
         out.extend(pkt(b"object-format=sha1\n"));
     }
     out.extend_from_slice(b"0001");
-    out.extend(pkt(b"thin-pack\n"));
+    // Omit `thin-pack` on incremental negotiation (`!haves.is_empty()`): the
+    // resulting self-contained pack avoids `index-pack --fix-thin`'s extra
+    // delta-base append + second `fsync(tmp_pack)` and can be merged in memory
+    // with any newly added tombstone blobs before a single `git index-pack`.
+    if haves.is_empty() {
+        out.extend(pkt(b"thin-pack\n"));
+    }
     out.extend(pkt(b"ofs-delta\n"));
     out.extend(pkt(b"no-progress\n"));
     for oid in wants {
@@ -468,6 +480,12 @@ struct TipPackInfo {
     oid_to_offset: HashMap<gix::ObjectId, u64>,
 }
 
+struct IncPackInfo {
+    has_blobs: bool,
+    tombstones: BTreeSet<String>,
+    oid_to_offset: HashMap<gix::ObjectId, u64>,
+}
+
 fn missing_tombstone_oids_from_set(
     root: &Utf8Path,
     tombstones: &BTreeSet<String>,
@@ -515,14 +533,13 @@ fn extract_tombstones_from_pack(pack: &[u8], tip: &str) -> Option<BTreeSet<Strin
     inspect_tip_pack(pack, tip).map(|info| info.tombstones)
 }
 
-/// Decode a self-contained packfile (such as the `deepen 1 + blob:none` tip
-/// pack) in memory and return `tip`'s parent presence, root tree OID, full
-/// `ls-tree -r -z` listing, and every blob OID under any `__tombstones`
-/// subtree, without touching `.git/objects/pack` or repo config.
-///
-/// Returns `None` on any unexpected pack format or external delta base so the
-/// caller falls back cleanly to inspecting the indexed ODB.
-fn inspect_tip_pack(pack: &[u8], tip: &str) -> Option<TipPackInfo> {
+type DecodedPack = (
+    HashMap<gix::ObjectId, (gix::objs::Kind, Vec<u8>)>,
+    HashMap<gix::ObjectId, u64>,
+    bool,
+);
+
+fn decode_self_contained_pack(pack: &[u8]) -> Option<DecodedPack> {
     if pack.len() < 32 || &pack[..4] != b"PACK" {
         return None;
     }
@@ -533,7 +550,6 @@ fn inspect_tip_pack(pack: &[u8], tip: &str) -> Option<TipPackInfo> {
     let count = u32::from_be_bytes([pack[8], pack[9], pack[10], pack[11]]) as usize;
     let body_end = pack.len().checked_sub(20)?;
 
-    let tip_id = gix::ObjectId::from_hex(tip.as_bytes()).ok()?;
     let mut by_offset: HashMap<u64, gix::ObjectId> = HashMap::with_capacity(count);
     let mut by_oid: HashMap<gix::ObjectId, (gix::objs::Kind, Vec<u8>)> =
         HashMap::with_capacity(count);
@@ -590,6 +606,20 @@ fn inspect_tip_pack(pack: &[u8], tip: &str) -> Option<TipPackInfo> {
         oid_to_offset.entry(oid).or_insert(pack_offset);
     }
 
+    Some((by_oid, oid_to_offset, has_blobs))
+}
+
+/// Decode a self-contained packfile (such as the `deepen 1 + blob:none` tip
+/// pack) in memory and return `tip`'s parent presence, root tree OID, full
+/// `ls-tree -r -z` listing, and every blob OID under any `__tombstones`
+/// subtree, without touching `.git/objects/pack` or repo config.
+///
+/// Returns `None` on any unexpected pack format or external delta base so the
+/// caller falls back cleanly to inspecting the indexed ODB.
+fn inspect_tip_pack(pack: &[u8], tip: &str) -> Option<TipPackInfo> {
+    let tip_id = gix::ObjectId::from_hex(tip.as_bytes()).ok()?;
+    let (by_oid, oid_to_offset, has_blobs) = decode_self_contained_pack(pack)?;
+
     let (commit_kind, commit_data) = by_oid.get(&tip_id)?;
     if *commit_kind != gix::objs::Kind::Commit {
         return None;
@@ -617,6 +647,50 @@ fn inspect_tip_pack(pack: &[u8], tip: &str) -> Option<TipPackInfo> {
         tombstones,
         oid_to_offset,
     })
+}
+
+/// Decode a self-contained non-thin incremental pack in memory and collect all
+/// tombstone blob OIDs referenced by changed subtrees reachable from `tip`.
+/// Any new or modified tombstone blob in `tip` is guaranteed to lie under a
+/// changed tree in `inc_pack`, so fetching those missing blobs before indexing
+/// lets `inc_pack` and `tomb_pack` merge into a single `git index-pack`.
+fn inspect_inc_pack(pack: &[u8], tip: &str) -> Option<IncPackInfo> {
+    let tip_id = gix::ObjectId::from_hex(tip.as_bytes()).ok()?;
+    let (by_oid, oid_to_offset, has_blobs) = decode_self_contained_pack(pack)?;
+
+    let (commit_kind, commit_data) = by_oid.get(&tip_id)?;
+    if *commit_kind != gix::objs::Kind::Commit {
+        return None;
+    }
+    let commit = gix::objs::CommitRef::from_bytes(commit_data, gix::hash::Kind::Sha1).ok()?;
+    let root_tree = commit.tree();
+
+    let mut tombstones = BTreeSet::new();
+    walk_in_memory_inc_tombstones(&by_oid, root_tree, false, &mut tombstones)?;
+    Some(IncPackInfo {
+        has_blobs,
+        tombstones,
+        oid_to_offset,
+    })
+}
+
+fn merge_inc_and_tomb_pack(
+    inc_pack: &[u8],
+    info: &IncPackInfo,
+    tomb_pack: &[u8],
+) -> Option<Vec<u8>> {
+    let mut m = ColdPackMerger::from_tip_pack(
+        inc_pack,
+        &info.oid_to_offset,
+        info.has_blobs,
+        tomb_pack.len(),
+    )?;
+    if !m.has_blobs {
+        m.append_disjoint_verbatim(tomb_pack)?;
+    } else {
+        m.append_dedup(tomb_pack)?;
+    }
+    m.finalize()
 }
 
 fn encode_pack_ofs_delta_header(mut size: u64, mut distance: u64, out: &mut Vec<u8>) {
@@ -1025,6 +1099,31 @@ fn walk_in_memory_tree(
     Some(())
 }
 
+fn walk_in_memory_inc_tombstones(
+    objects: &HashMap<gix::ObjectId, (gix::objs::Kind, Vec<u8>)>,
+    tree_id: gix::ObjectId,
+    under_tombstones: bool,
+    tombstones: &mut BTreeSet<String>,
+) -> Option<()> {
+    let Some((kind, data)) = objects.get(&tree_id) else {
+        // Subtree unchanged from `have_commits` (already present locally).
+        return Some(());
+    };
+    if *kind != gix::objs::Kind::Tree {
+        return None;
+    }
+    let tree = gix::objs::TreeRef::from_bytes(data, gix::hash::Kind::Sha1).ok()?;
+    for entry in tree.entries {
+        if entry.mode.is_tree() {
+            let next_tomb = under_tombstones || entry.filename.as_bytes() == b"__tombstones";
+            walk_in_memory_inc_tombstones(objects, entry.oid.to_owned(), next_tomb, tombstones)?;
+        } else if under_tombstones && !entry.mode.is_commit() {
+            tombstones.insert(entry.oid.to_hex().to_string());
+        }
+    }
+    Some(())
+}
+
 // ---- Local / file:// transport (single `git upload-pack` session) --------
 
 enum PktLine {
@@ -1286,8 +1385,31 @@ fn local_cold_fetch(
                 NegotiateResponse::Err => return None,
             };
             if let Some(pack) = inc_pack {
+                // Inspect the self-contained incremental pack in memory so any
+                // newly added tombstone blobs are fetched on this open
+                // `upload-pack` session and merged into a single pack before
+                // running `git index-pack` once (1 execve, 1 pack fsync).
+                let merged_pack = if fetch_tombstones
+                    && let Some(info) = inspect_inc_pack(&pack, &tip)
+                    && let Some(missing) = missing_tombstone_oids_from_set(root, &info.tombstones)
+                    && !missing.is_empty()
+                    && missing.len() <= TOMBSTONE_CHUNK
+                {
+                    let wants: Vec<&str> = missing.iter().map(String::as_str).collect();
+                    let tomb_req = fetch_request(&caps, &wants, None, Some("blob:none"));
+                    if stdin.write_all(&tomb_req).is_ok()
+                        && stdin.flush().is_ok()
+                        && let Some(tomb_pack) = read_fetch_pack_stream(&mut reader)
+                    {
+                        merge_inc_and_tomb_pack(&pack, &info, &tomb_pack)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 ensure_promisor().ok()?;
-                index_non_empty_pack(&pack, true, index_pack)?;
+                index_non_empty_pack(merged_pack.as_deref().unwrap_or(&pack), true, index_pack)?;
                 let tree_listing = gix_read::commit_ls_tree_recursive(root, &tip);
                 if fetch_tombstones && let Some((_, listing)) = &tree_listing {
                     let tombstones = tombstone_oids_from_listing(listing);
@@ -1990,6 +2112,35 @@ fn https_cold_fetch(
                         }
                     };
                     if let Some(pack) = inc_pack {
+                        let pack = if fetch_tombstones
+                            && let Some(info) = inspect_inc_pack(&pack, &tip)
+                            && let Some(missing) =
+                                missing_tombstone_oids_from_set(&root_owned, &info.tombstones)
+                            && !missing.is_empty()
+                            && missing.len() <= TOMBSTONE_CHUNK
+                        {
+                            let wants: Vec<&str> = missing.iter().map(String::as_str).collect();
+                            let tomb_req =
+                                Bytes::from(fetch_request(&caps, &wants, None, Some("blob:none")));
+                            match session
+                                .exchange(
+                                    &target_owned,
+                                    "POST",
+                                    &upload_path,
+                                    Some("application/x-git-upload-pack-request"),
+                                    tomb_req,
+                                )
+                                .await
+                            {
+                                Ok(body) => crate::fetch_blob::pack_from_fetch_response(&body)
+                                    .ok()
+                                    .and_then(|tp| merge_inc_and_tomb_pack(&pack, &info, &tp))
+                                    .unwrap_or(pack),
+                                Err(_) => pack,
+                            }
+                        } else {
+                            pack
+                        };
                         if phase_tx
                             .send(Some(NetPhase::Incremental { tip, pack }))
                             .is_err()
