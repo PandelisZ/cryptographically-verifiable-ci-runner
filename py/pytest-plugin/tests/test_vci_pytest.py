@@ -1794,6 +1794,136 @@ def test_dist_index_clone_for_child_cow_preserves_parent_state(tmp_path, monkeyp
     assert child._dir_caches[str(site_dir)]["verified"] is not parent._dir_caches[str(site_dir)]["verified"]
 
 
+def test_batch_single_skips_vci_rewrite_and_matches_plain_pytest_parity(tmp_path):
+    """`_batch.py --single` with `-p vci_pytest` skips pytest's AST assertion
+    rewriter for `vci_pytest` (loading from `PYTHONPYCACHEPREFIX` instead of
+    generating `-pytest-*.pyc`), preserves assertion rewriting for user tests,
+    and produces byte-identical attestation records to plain `pytest -p vci_pytest`."""
+    proj = tmp_path / "proj"
+    (proj / "tests").mkdir(parents=True)
+    (proj / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+    (proj / "tests" / "test_rewrite.py").write_text(
+        "def test_ok():\n"
+        "    assert 1 + 1 == 2\n"
+        "def test_user_assertion_rewritten():\n"
+        "    x = [1, 2, 3]\n"
+        "    assert len(x) == 3\n"
+    )
+    (proj / "tests" / "test_fail_msg.py").write_text(
+        "def test_detailed_assert():\n"
+        "    a = 10\n"
+        "    b = 20\n"
+        "    assert a == b\n"
+    )
+
+    venv_bin = str(Path(sys.executable).parent)
+    batch_script = PLUGIN_DIR / "vci_pytest" / "_batch.py"
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("VCI_OUT", "PYTEST_ADDOPTS", "PYTHONPATH")
+    }
+    base_env["PYTHONPATH"] = str(PLUGIN_DIR)
+
+    # 1. Run via `_batch.py --single` with cold PYTHONPYCACHEPREFIX.
+    pyc_batch = tmp_path / "pyc-batch"
+    out_batch = tmp_path / "out-batch"
+    pyc_batch.mkdir()
+    out_batch.mkdir()
+    r_b = subprocess.run(
+        [
+            sys.executable,
+            str(batch_script),
+            "--single",
+            venv_bin,
+            "-p",
+            "vci_pytest",
+            "tests/test_rewrite.py",
+        ],
+        cwd=str(proj),
+        env=dict(base_env, VCI_OUT=str(out_batch), PYTHONPYCACHEPREFIX=str(pyc_batch)),
+        capture_output=True,
+        text=True,
+    )
+    assert r_b.returncode == 0, r_b.stderr
+
+    # `_collector.py` must NOT have a pytest-rewritten `-pytest-*.pyc` file.
+    rewritten_vci = list(pyc_batch.rglob("_collector.*-pytest-*.pyc"))
+    assert rewritten_vci == [], f"unexpected pytest-rewritten collector pyc: {rewritten_vci}"
+
+    # 2. Run plain `pytest -p vci_pytest` and verify exact record parity.
+    pyc_plain = tmp_path / "pyc-plain"
+    out_plain = tmp_path / "out-plain"
+    pyc_plain.mkdir()
+    out_plain.mkdir()
+    r_p = subprocess.run(
+        [sys.executable, os.path.join(venv_bin, "pytest"), "-p", "vci_pytest", "tests/test_rewrite.py"],
+        cwd=str(proj),
+        env=dict(base_env, VCI_OUT=str(out_plain), PYTHONPYCACHEPREFIX=str(pyc_plain)),
+        capture_output=True,
+        text=True,
+    )
+    assert r_p.returncode == 0, r_p.stderr
+
+    def load_recs(d: Path):
+        files = sorted(d.glob("*.jsonl"))
+        assert len(files) == 1, files
+        out = []
+        for line in files[0].read_text().splitlines():
+            rec = json.loads(line)
+            if rec.get("kind") == "result":
+                rec.pop("durationMs", None)
+            out.append(rec)
+        return out
+
+    assert load_recs(out_batch) == load_recs(out_plain)
+
+    # 3. User test files still get full pytest assertion rewriting introspection.
+    out_fail = tmp_path / "out-fail"
+    out_fail.mkdir()
+    r_f = subprocess.run(
+        [
+            sys.executable,
+            str(batch_script),
+            "--single",
+            venv_bin,
+            "-p",
+            "vci_pytest",
+            "tests/test_fail_msg.py",
+        ],
+        cwd=str(proj),
+        env=dict(base_env, VCI_OUT=str(out_fail), PYTHONPYCACHEPREFIX=str(pyc_batch)),
+        capture_output=True,
+        text=True,
+    )
+    assert r_f.returncode == 1
+    assert "assert 10 == 20" in r_f.stdout
+
+
+def test_prewarm_batch_sqlite_idempotent_and_prefix_cache(tmp_path):
+    """`_prewarm_batch` pre-installs the sqlite3 authorizer once (idempotently)
+    and populates `_PREWARM_PREFIXES` matching `_compute_static_prefixes`."""
+    import sqlite3
+    import vci_pytest._collector as col
+
+    col._prewarm_batch(root=str(tmp_path))
+    assert col._SQLITE_CONN is not None
+    assert col._SQLITE_WRAPPED is not None
+    assert sqlite3.connect is col._SQLITE_WRAPPED
+    first_conn = col._SQLITE_CONN
+    first_wrapped = col._SQLITE_WRAPPED
+
+    # Calling `_instrument_sqlite()` again is a no-op returning the same wrapper.
+    col._instrument_sqlite()
+    assert col._SQLITE_CONN is first_conn
+    assert col._SQLITE_WRAPPED is first_wrapped
+
+    # Static prefix cache matches fresh computation.
+    assert col._PREWARM_PREFIX_KEY == col._prefix_cache_key()
+    assert col._PREWARM_PREFIXES == col._compute_static_prefixes({})
+
+
+
 
 
 

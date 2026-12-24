@@ -64,6 +64,8 @@ _IS_POSIX_SEP = os.sep == "/"
 # Pre-fork batch warmup state populated once in `_batch.py` before `os.fork()`.
 _PREWARM_OWN: frozenset = frozenset()
 _PREWARM_REAL_CACHE: dict = {}
+_PREWARM_PREFIX_KEY = None
+_PREWARM_PREFIXES = None
 _PREWARM_DIST = None
 _PREWARM_SYS_PATH: tuple = ()
 _PREWARM_DIST_DIRS: tuple = ()
@@ -77,40 +79,102 @@ def _set_prewarm_own(names: frozenset) -> None:
     _PREWARM_OWN = frozenset(names)
 
 
+def _prefix_cache_key():
+    return (
+        os.path.dirname(os.__file__),
+        tuple(e for e in sys.path if isinstance(e, str)),
+        sys.prefix,
+        sys.base_prefix,
+        sys.exec_prefix,
+        sys.base_exec_prefix,
+        getattr(site, "ENABLE_USER_SITE", None),
+        getattr(sys, "pycache_prefix", None),
+    )
+
+
+def _compute_static_prefixes(rc: dict):
+    stdlib = _prefixes([os.path.dirname(os.__file__)], rc)
+    stdlib_exact, stdlib_seps = _prep_under(stdlib)
+    sites_raw = []
+    try:
+        sites_raw.extend(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        if site.ENABLE_USER_SITE:
+            sites_raw.append(site.getusersitepackages())
+    except Exception:
+        pass
+    for e in sys.path:
+        if e and os.path.basename(_fast_normpath(e)) in ("site-packages", "dist-packages"):
+            sites_raw.append(e)
+    sites = _prefixes(sites_raw, rc)
+    sites_seps = tuple(pre if pre.endswith(os.sep) else pre + os.sep for pre in sites)
+    venv_raw = []
+    if sys.prefix != sys.base_prefix:
+        venv_raw.append(sys.prefix)
+    if sys.exec_prefix != sys.base_exec_prefix:
+        venv_raw.append(sys.exec_prefix)
+    venv = _prefixes(venv_raw, rc)
+    venv_exact, venv_seps = _prep_under(venv)
+    base = _prefixes({sys.base_prefix, sys.base_exec_prefix, sys.prefix, sys.exec_prefix}, rc)
+    scripts_raw = []
+    for pre in {sys.prefix, sys.exec_prefix}:
+        scripts_raw.append(os.path.join(pre, "bin"))
+        scripts_raw.append(os.path.join(pre, "Scripts"))
+    scripts = _prefixes(scripts_raw, rc)
+    scripts_exact, scripts_seps = _prep_under(scripts)
+    pkg = _prefixes([PKG_DIR], rc)
+    pkg_exact, pkg_seps = _prep_under(pkg)
+    plugin_entry = _prefixes([PLUGIN_ENTRY], rc)
+    py_pfx = getattr(sys, "pycache_prefix", None)
+    pycache = _prefixes([py_pfx], rc) if py_pfx else ()
+    return (
+        stdlib,
+        stdlib_exact,
+        stdlib_seps,
+        sites,
+        sites_seps,
+        venv,
+        venv_exact,
+        venv_seps,
+        base,
+        scripts,
+        scripts_exact,
+        scripts_seps,
+        pkg,
+        pkg_exact,
+        pkg_seps,
+        plugin_entry,
+        pycache,
+    )
+
+
 def _prewarm_batch(root: str | None = None) -> None:
-    """Pre-populate realpath cache and `_DistIndex` once in the batch parent
-    before `os.fork()` so forked children share read-only dist metadata via
-    copy-on-write and avoid duplicate RECORD/SHA-256 work."""
+    """Pre-populate realpath cache, static prefix tuples, sqlite3 authorizer,
+    and `_DistIndex` once in the batch parent before `os.fork()` so forked
+    children share read-only metadata via copy-on-write and avoid duplicate
+    import, prefix, and RECORD/SHA-256 work."""
+    global _PREWARM_OWN, _PREWARM_PREFIX_KEY, _PREWARM_PREFIXES
     global _PREWARM_DIST, _PREWARM_SYS_PATH, _PREWARM_DIST_DIRS, _PY_VER_CACHE, _PY_ARCH_CACHE
     if _PY_VER_CACHE is None:
         _PY_VER_CACHE = platform.python_version()
     if _PY_ARCH_CACHE is None:
         _PY_ARCH_CACHE = platform.machine()
+    # Pre-warm sqlite3 instrumentation once before fork while recording any
+    # newly imported modules in `_PREWARM_OWN` so children's `own_modules` and
+    # manifest probes remain byte-identical to a fresh `-p vci_pytest` run.
+    before_sq = frozenset(sys.modules)
+    _instrument_sqlite()
+    added_sq = frozenset(n for n in set(sys.modules) - before_sq if isinstance(n, str))
+    if added_sq:
+        _PREWARM_OWN = _PREWARM_OWN | added_sq
     rc: dict = {}
-    seed = [os.path.dirname(os.__file__), PKG_DIR, PLUGIN_ENTRY]
-    try:
-        seed.extend(site.getsitepackages())
-    except Exception:
-        pass
-    try:
-        if site.ENABLE_USER_SITE:
-            seed.append(site.getusersitepackages())
-    except Exception:
-        pass
-    for e in sys.path:
-        if e and os.path.basename(_fast_normpath(e)) in ("site-packages", "dist-packages"):
-            seed.append(e)
-    for pre in {sys.base_prefix, sys.base_exec_prefix, sys.prefix, sys.exec_prefix}:
-        if pre:
-            seed.append(pre)
-            seed.append(os.path.join(pre, "bin"))
-            seed.append(os.path.join(pre, "Scripts"))
-    py_pfx = getattr(sys, "pycache_prefix", None)
-    if py_pfx:
-        seed.append(py_pfx)
     if root:
-        seed.append(root)
-    _prefixes(seed, rc)
+        _prefixes([root], rc)
+    pfx_key = _prefix_cache_key()
+    _PREWARM_PREFIXES = _compute_static_prefixes(rc)
+    _PREWARM_PREFIX_KEY = pfx_key
     _PREWARM_REAL_CACHE.clear()
     _PREWARM_REAL_CACHE.update(rc)
 
@@ -445,7 +509,13 @@ class Collector:
         self.preload_path = tuple(os.path.normpath(os.path.join(cwd, e)) for e in sys.path if isinstance(e, str))
         self.preload = []  # (top-level name, directory it was found in or None if unknown)
         for n, m in list(sys.modules.items()):
-            if not isinstance(n, str) or "." in n or n == "__main__" or n in sys.builtin_module_names:
+            if (
+                not isinstance(n, str)
+                or "." in n
+                or n == "__main__"
+                or n in sys.builtin_module_names
+                or n in _PREWARM_OWN
+            ):
                 continue
             spec = getattr(m, "__spec__", None)
             origin = getattr(spec, "origin", None)
@@ -456,7 +526,7 @@ class Collector:
                 loc = os.path.dirname(origin)
                 if os.path.basename(origin).startswith("__init__."):
                     loc = os.path.dirname(loc)
-                loc = os.path.normpath(loc)
+                loc = _fast_normpath(loc)
             self.preload.append((n, loc))
 
     # ----- classification helpers -------------------------------------------------
@@ -466,49 +536,51 @@ class Collector:
         # is not used: plain pytest does not import it (see the module docstring).
         rc = dict(_PREWARM_REAL_CACHE)
         self._real_cache = rc
-        stdlib = [os.path.dirname(os.__file__)]
-        self.stdlib = _prefixes(stdlib, rc)
-        self._stdlib_exact, self._stdlib_seps = _prep_under(self.stdlib)
-        sites = []
-        try:
-            sites.extend(site.getsitepackages())
-        except Exception:
-            pass
-        try:
-            if site.ENABLE_USER_SITE:
-                sites.append(site.getusersitepackages())
-        except Exception:
-            pass
-        for e in sys.path:
-            if e and os.path.basename(os.path.normpath(e)) in ("site-packages", "dist-packages"):
-                sites.append(e)
-        self.sites = _prefixes(sites, rc)
-        self._sites_seps = tuple(pre if pre.endswith(os.sep) else pre + os.sep for pre in self.sites)
-        venv = []
-        if sys.prefix != sys.base_prefix:
-            venv.append(sys.prefix)
-        if sys.exec_prefix != sys.base_exec_prefix:
-            venv.append(sys.exec_prefix)
-        self.venv = _prefixes(venv, rc)
-        self._venv_exact, self._venv_seps = _prep_under(self.venv)
-        self.base = _prefixes({sys.base_prefix, sys.base_exec_prefix, sys.prefix, sys.exec_prefix}, rc)
-        # Console-script shims (.venv/bin/pytest) sit at the bottom of every stack.
-        scripts = []
-        for pre in {sys.prefix, sys.exec_prefix}:
-            scripts.append(os.path.join(pre, "bin"))
-            scripts.append(os.path.join(pre, "Scripts"))
-        self.scripts = _prefixes(scripts, rc)
-        self._scripts_exact, self._scripts_seps = _prep_under(self.scripts)
+        if _PREWARM_PREFIXES is not None and _prefix_cache_key() == _PREWARM_PREFIX_KEY:
+            (
+                self.stdlib,
+                self._stdlib_exact,
+                self._stdlib_seps,
+                self.sites,
+                self._sites_seps,
+                self.venv,
+                self._venv_exact,
+                self._venv_seps,
+                self.base,
+                self.scripts,
+                self._scripts_exact,
+                self._scripts_seps,
+                self.pkg,
+                self._pkg_exact,
+                self._pkg_seps,
+                self.plugin_entry,
+                pycache,
+            ) = _PREWARM_PREFIXES
+        else:
+            (
+                self.stdlib,
+                self._stdlib_exact,
+                self._stdlib_seps,
+                self.sites,
+                self._sites_seps,
+                self.venv,
+                self._venv_exact,
+                self._venv_seps,
+                self.base,
+                self.scripts,
+                self._scripts_exact,
+                self._scripts_seps,
+                self.pkg,
+                self._pkg_exact,
+                self._pkg_seps,
+                self.plugin_entry,
+                pycache,
+            ) = _compute_static_prefixes(rc)
         argv0 = sys.argv[0] if sys.argv else ""
         self.entry_script = None
         if os.path.basename(argv0).split(".")[0] in ("pytest", "py"):
-            self.entry_script = os.path.normpath(os.path.abspath(argv0))
-        self.pkg = _prefixes([PKG_DIR], rc)
-        self._pkg_exact, self._pkg_seps = _prep_under(self.pkg)
-        self.plugin_entry = _prefixes([PLUGIN_ENTRY], rc)
+            self.entry_script = _fast_normpath(os.path.abspath(argv0))
         self.out = _prefixes([self.out_dir], rc)
-        py_pfx = getattr(sys, "pycache_prefix", None)
-        pycache = _prefixes([py_pfx], rc) if py_pfx else ()
         self._ignore_seps = tuple(
             pre if pre.endswith(os.sep) else pre + os.sep
             for pre in (self.pkg + self.out + pycache)
@@ -578,30 +650,47 @@ class Collector:
         f = _getframe(1)
         first = None
         code_kind = self._code_kind
+        ck_get = code_kind.get
         ctx = self.user_ctx_codes
         safe_bottom = self._safe_bottom_frames
-        while f is not None:
-            if safe_bottom and f in safe_bottom:
-                return first, False
-            code = f.f_code
-            try:
-                kind = code_kind[code]
-            except KeyError:
-                fn = code.co_filename
-                if fn.startswith(_pkg_dir):
-                    kind = 1
-                elif code in ctx or not self.frame_is_tool(fn):
-                    kind = 2
-                else:
-                    kind = 0
-                code_kind[code] = kind
-            if kind == 2:
-                if first is None:
+        if safe_bottom:
+            while f is not None:
+                if f in safe_bottom:
+                    return first, False
+                code = f.f_code
+                kind = ck_get(code)
+                if kind is None:
+                    fn = code.co_filename
+                    if fn.startswith(_pkg_dir):
+                        kind = 1
+                    elif code in ctx or not self.frame_is_tool(fn):
+                        kind = 2
+                    else:
+                        kind = 0
+                    code_kind[code] = kind
+                if kind == 2:
+                    return (f if first is None else first), True
+                if kind == 0 and first is None:
                     first = f
-                return first, True
-            if kind == 0 and first is None:
-                first = f
-            f = f.f_back
+                f = f.f_back
+        else:
+            while f is not None:
+                code = f.f_code
+                kind = ck_get(code)
+                if kind is None:
+                    fn = code.co_filename
+                    if fn.startswith(_pkg_dir):
+                        kind = 1
+                    elif code in ctx or not self.frame_is_tool(fn):
+                        kind = 2
+                    else:
+                        kind = 0
+                    code_kind[code] = kind
+                if kind == 2:
+                    return (f if first is None else first), True
+                if kind == 0 and first is None:
+                    first = f
+                f = f.f_back
         return first, False
 
     def abspath(self, p, dir_fd=None):
@@ -886,6 +975,7 @@ class Collector:
 
 _COLLECTOR: Collector | None = None
 _SQLITE_CONN = None  # sqlite3.Connection subclass that installs the ATTACH authorizer
+_SQLITE_WRAPPED = None
 
 
 def _sqlite_authorizer(action, *_rest):
@@ -909,7 +999,17 @@ def _instrument_sqlite():
     sqlite3 is imported here, before any test module: the lookups a plain run
     would make for it are added at the end like for every module this plugin
     imports."""
-    global _SQLITE_CONN
+    global _SQLITE_CONN, _SQLITE_WRAPPED
+    if _SQLITE_CONN is not None and _SQLITE_WRAPPED is not None:
+        s3 = sys.modules.get("sqlite3")
+        db2 = sys.modules.get("sqlite3.dbapi2")
+        if (
+            s3 is not None
+            and db2 is not None
+            and getattr(s3, "connect", None) is _SQLITE_WRAPPED
+            and getattr(db2, "connect", None) is _SQLITE_WRAPPED
+        ):
+            return
     try:
         import functools
         import sqlite3
@@ -929,6 +1029,7 @@ def _instrument_sqlite():
     Connection.__qualname__ = base.__qualname__
     _SQLITE_CONN = Connection
     wrapped = functools.partial(dbapi2.connect, factory=Connection)
+    _SQLITE_WRAPPED = wrapped
     sqlite3.connect = wrapped
     dbapi2.connect = wrapped
 
@@ -1970,42 +2071,74 @@ class _DistIndex:
         return self._is_modified(p, hit[2])
 
     def _is_modified(self, p: str, hash_spec) -> bool:
-        if p in self._verified:
-            return self._verified[p]
+        hit = self._verified.get(p)
+        if hit is not None:
+            return hit
         mode, want = hash_spec
+        st = _lstat_reg(p)
         cached = self._verified_stats.get(p)
         if cached is None and self._prewarm_verified:
             cached = self._prewarm_verified.get(p)
-        if cached is not None and cached[0] == mode and cached[1] == want:
-            st = _lstat_reg(p)
-            if st is not None and _file_sig_eq(st, cached[2]):
-                self._verified[p] = False
-                return False
+        if (
+            st is not None
+            and cached is not None
+            and cached[0] == mode
+            and cached[1] == want
+            and _file_sig_eq(st, cached[2])
+        ):
+            self._verified[p] = False
+            return False
         try:
             if mode == "sha256":
                 h = _sha256()
-                with open(p, "rb") as f:
-                    for chunk in iter(lambda: f.read(1 << 16), b""):
-                        h.update(chunk)
-                got = _b64url_nopad(h.digest())
             else:
-                import base64
                 import hashlib  # imported only now: see the module docstring
 
                 h = hashlib.new(mode)
+            if st is not None:
+                fd = _o_open(p, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                try:
+                    sz = st.st_size
+                    if sz <= (1 << 20):
+                        rem = sz
+                        while rem > 0:
+                            chunk = os.read(fd, rem)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                            rem -= len(chunk)
+                        # Drain any trailing bytes if the file grew concurrently.
+                        tail = os.read(fd, 1 << 16)
+                        while tail:
+                            h.update(tail)
+                            tail = os.read(fd, 1 << 16)
+                    else:
+                        chunk = os.read(fd, 1 << 16)
+                        while chunk:
+                            h.update(chunk)
+                            chunk = os.read(fd, 1 << 16)
+                finally:
+                    os.close(fd)
+            else:
                 with open(p, "rb") as f:
-                    for chunk in iter(lambda: f.read(1 << 16), b""):
+                    chunk = f.read(1 << 16)
+                    while chunk:
                         h.update(chunk)
+                        chunk = f.read(1 << 16)
+            if mode == "sha256":
+                got = _b64url_nopad(h.digest())
+            else:
+                import base64
+
                 got = base64.urlsafe_b64encode(h.digest()).rstrip(b"=").decode("ascii")
             bad = got != want
         except (OSError, ValueError):
             bad = True
         self._verified[p] = bad
-        if not bad and self._dir_caches:
+        if not bad and self._dir_caches and st is not None:
             for ap, dc in self._dir_caches.items():
                 if p in dc["files"]:
-                    st = _lstat_reg(p)
-                    if st is not None and _stat_is_stable(st, time.time_ns()):
+                    if _stat_is_stable(st, time.time_ns()):
                         sig = _file_sig(st)
                         v_entry = (mode, want, sig)
                         if dc.get("shared_verified"):
