@@ -162,6 +162,38 @@
   })();
 
   // Copy buttons.
+  var copyText = function (text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      return navigator.clipboard.writeText(text).catch(function () {
+        return copyTextFallback(text);
+      });
+    }
+    return copyTextFallback(text);
+  };
+  var copyTextFallback = function (text) {
+    return new Promise(function (resolve, reject) {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.left = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try {
+        var ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) resolve();
+        else reject(new Error("execCommand copy failed"));
+      } catch (err) {
+        document.body.removeChild(ta);
+        reject(err);
+      }
+    });
+  };
+
   [].forEach.call(document.querySelectorAll("pre"), function (pre) {
     if (pre.dataset.nocopy !== undefined) return;
     var b = document.createElement("button");
@@ -169,12 +201,109 @@
     b.textContent = "Copy";
     b.onclick = function () {
       var text = pre.querySelector("code") ? pre.querySelector("code").innerText : pre.innerText;
-      navigator.clipboard.writeText(text.replace(/\n$/, "")).then(function () {
+      copyText(text.replace(/\n$/, "")).then(function () {
         b.textContent = "Copied";
         setTimeout(function () { b.textContent = "Copy"; }, 1400);
       });
     };
     pre.appendChild(b);
+  });
+
+  // Self-contained agent setup prompt & "Copy setup for agents" buttons.
+  var AGENT_SETUP_PROMPT = [
+    "# Set up vci (cryptographically verifiable CI) in this repository",
+    "",
+    "Configure `vci` for this repository step by step. Report what you find at each step, and ask before modifying shell profiles, creating keys, changing an existing `.vci/allowed_signers` or `[policy]`, or opening pull requests.",
+    "",
+    "## 1. Install or verify the `vci` CLI",
+    "- Run `vci --version`.",
+    "- If missing or outdated:",
+    "  - **Homebrew (macOS & Linux, recommended — includes all collectors):**",
+    "    ```sh",
+    "    brew install pandelisz/tap/vci",
+    "    ```",
+    "  - **Without Homebrew (install script / Cargo, needs Rust 1.85+):**",
+    "    ```sh",
+    "    curl -fsSL https://raw.githubusercontent.com/PandelisZ/cryptographically-verifiable-ci-runner/main/scripts/install.sh | sh",
+    "    ```",
+    "    Then ensure `VCI_PY_PLUGIN`, `VCI_JS_PLUGIN`, and `VCI_RUBY_COLLECTOR` point at `~/.local/share/vci/{py/pytest-plugin,js/vitest-plugin,ruby/vci-collector}` (ask before editing shell profiles).",
+    "  - **Prebuilt binaries:** https://github.com/PandelisZ/cryptographically-verifiable-ci-runner/releases",
+    "- Requirements: `git`, `ssh-keygen` (OpenSSH 8.1+), and an Ed25519 SSH key.",
+    "",
+    "## 2. Inspect the repository",
+    "- Find the repository root (`git rev-parse --show-toplevel`) and default branch (`git symbolic-ref --short refs/remotes/origin/HEAD`, e.g. `origin/main`).",
+    "- Check whether `vci.toml`, `.vci/allowed_signers`, `.vci/identities.toml`, `.git-meta`, and `.github/workflows/` already exist.",
+    "- Detect the test runner(s) and project directory/directories:",
+    "  - `vitest` (Vitest 3.2–5, Node 22.15+; or `node-test` for `node --test`)",
+    "  - `pytest` (uv project with `.python-version`, `uv.lock`, pytest 9, `UV_PYTHON_PREFERENCE=only-managed`)",
+    "  - `go` (Go modules; exact Go version pinned)",
+    "  - `cargo` (Rust via `rustup` and `rust-toolchain.toml`)",
+    "  - `rails` (Rails 8 Minitest or RSpec; exact `.ruby-version`, `Gemfile.lock` with `x86_64-linux` platform, `gem \"tzinfo-data\"`)",
+    "- Safety check on existing repositories: before running any store-reading command (`vci store info`, `plan`, `run`, `explain`, `fetch`, `push`), check `git diff origin/<default-branch> -- :/vci.toml`. If this checkout is unreviewed or modifies `[store] url` / `token_command`, prefix every `vci` command with `VCI_STORE=git-meta`.",
+    "",
+    "## 3. Initialize `vci.toml` and trust signers",
+    "- If `vci.toml` does not exist yet, initialize it with the detected adapter(s) and the user's public SSH key (never generate a key silently):",
+    "  ```sh",
+    "  vci init --adapter <vitest|pytest|go|cargo|rails> --key ~/.ssh/id_ed25519.pub --principal <email-or-login>",
+    "  # Add --project DIR if the project is not at repo root, and --no-install for Vitest.",
+    "  ```",
+    "- Review the generated files (`vci.toml`, `.vci/allowed_signers`, `.git-meta`):",
+    "  - **SSH signers (`.vci/allowed_signers`):** one line per trusted developer or agent (`<principal> namespaces=\"vci-attest\" ssh-ed25519 <pubkey>`). Give coding agents their own key with an expiry (`valid-before=\"YYYYMMDD\"`).",
+    "  - **Keyless GitHub Actions OIDC (optional):** run `vci init --oidc` (or create `.vci/identities.toml` + `gh attestation trusted-root > .vci/sigstore-trusted-root.json`) and list its principal in `policy.no_skip_refs_except = [\"github-actions\"]`.",
+    "  - **Environment & policy (`vci.toml`):** keep `refs/heads/main` in `policy.no_skip_refs`, pin toolchains identically locally and in CI, and keep deterministic variables like `TZ = \"UTC\"` (and `CGO_ENABLED = \"0\"` for Go) in `[env] set`.",
+    "",
+    "## 4. Wire up GitHub Actions and attestation store",
+    "- In `.github/workflows/*.yml`, after `actions/checkout@v4` with `fetch-depth: 0` and your pinned toolchain setup (on a hosted runner directly, not a `container:` job), add:",
+    "  ```yaml",
+    "  - uses: PandelisZ/cryptographically-verifiable-ci-runner@v2",
+    "  ```",
+    "- **Attestation store:** default is `git-meta` on `refs/meta/main` (no server or secrets required). Optional stores (`sqlite`, `postgres`, `libsql` / Turso) are configured via `VCI_STORE_URL`/`VCI_STORE_TOKEN` in CI and `[store]` + `token_command` locally. Never commit or print store credentials.",
+    "- Remind the user that `vci.toml`, `.vci/allowed_signers` (and `.vci/identities.toml` if OIDC), and `.git-meta` must be merged to the default branch before CI skips anything.",
+    "",
+    "## 5. Verify and explain the daily loop",
+    "- Run `vci env` and `vci store info` to verify configuration and store readiness.",
+    "- On a feature branch, test the full local loop:",
+    "  ```sh",
+    "  vci run <unit> --key ~/.ssh/id_ed25519        # run tests, record observed inputs, sign attestation",
+    "  vci plan --base-ref origin/<default-branch>  # inspect SKIP vs RUN decisions",
+    "  vci push                                     # publish refs/meta/main (no-op on shared stores)",
+    "  ```",
+    "- If any attested unit still shows `RUN`, run `vci explain <unit> --base-ref origin/<default-branch>` and report the exact failing check.",
+    "- Optional: install the official `vci` and `vci-setup` agent skills via `npx skills add PandelisZ/cryptographically-verifiable-ci-runner`.",
+    "",
+    "Docs: https://pandelisz.github.io/cryptographically-verifiable-ci-runner/"
+  ].join("\n");
+
+  var COPY_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+  var CHECK_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
+
+  [].forEach.call(document.querySelectorAll("[data-agent-setup-preview]"), function (el) {
+    el.textContent = AGENT_SETUP_PROMPT;
+  });
+
+  [].forEach.call(document.querySelectorAll("[data-copy-agent-setup]"), function (btn) {
+    var defaultLabel = btn.dataset.defaultLabel || btn.textContent.trim() || "Copy setup for agents";
+    var timer = null;
+    var render = function (copied) {
+      btn.innerHTML = (copied ? CHECK_ICON : COPY_ICON) + '<span class="agent-copy-label">' + (copied ? "Copied!" : defaultLabel) + "</span>";
+      btn.classList.toggle("is-copied", copied);
+    };
+    render(false);
+    btn.addEventListener("click", function () {
+      var container = btn.closest(".setup-actions") || btn.parentNode;
+      var status = container ? container.querySelector("[data-copy-status]") : null;
+      copyText(AGENT_SETUP_PROMPT).then(function () {
+        if (timer) clearTimeout(timer);
+        render(true);
+        if (status) status.textContent = "Agent setup instructions copied to clipboard.";
+        timer = setTimeout(function () {
+          render(false);
+          if (status) status.textContent = "";
+        }, 2000);
+      }).catch(function () {
+        if (status) status.textContent = "Could not copy automatically. Open the prompt preview below to copy manually.";
+      });
+    });
   });
 
   // Tabs. Groups sharing data-sync switch together and remember the choice.

@@ -12,8 +12,22 @@
 <div class="layout">
 <aside class="toc"><h2>On this page</h2></aside>
 <main>
-<h1>Get started</h1>
-<p class="lede">Install <code>vci</code>, enable it in one repository, sign your first test run and see the plan skip it.</p>
+<div class="page-header-row">
+  <div class="setup-header-text">
+    <h1>Get started</h1>
+    <p class="lede">Install <code>vci</code>, enable it in one repository, sign your first test run and see the plan skip it.</p>
+  </div>
+  <div class="setup-actions">
+    <button type="button" class="btn primary agent-copy-btn" data-copy-agent-setup data-default-label="Copy setup for agents">Copy setup for agents</button>
+    <span class="sr-only" role="status" aria-live="polite" data-copy-status></span>
+  </div>
+</div>
+
+<details class="agent-prompt-details">
+  <summary>Preview the setup instructions copied for coding agents (Cursor, Claude Code, Codex)</summary>
+  <p class="agent-prompt-note">Paste directly into a coding agent to install <code>vci</code>, inspect your repository, configure <code>vci.toml</code>, <code>.vci/allowed_signers</code>, and GitHub Actions, and verify with <code>vci plan</code>.</p>
+  <pre data-nocopy><code data-agent-setup-preview></code></pre>
+</details>
 
 <p>vci lets CI skip a test that a trusted person or agent already ran against exactly the same inputs. You will:</p>
 <ol>
@@ -68,6 +82,7 @@ cargo install --locked --path ~/.local/share/vci/crates/vci-cli</code></pre>
 <pre><code>export VCI_PY_PLUGIN="$HOME/.local/share/vci/py/pytest-plugin"
 export VCI_JS_PLUGIN="$HOME/.local/share/vci/js/vitest-plugin"
 export VCI_RUBY_COLLECTOR="$HOME/.local/share/vci/ruby/vci-collector"</code></pre>
+<p>Prebuilt release binaries for Linux and macOS (<code>x86_64</code> and <code>arm64</code>) are also published on the <a href="https://github.com/PandelisZ/cryptographically-verifiable-ci-runner/releases">GitHub Releases page</a>.</p>
 
 <h3>Check the install</h3>
 <pre><code>vci --version</code></pre>
@@ -106,7 +121,7 @@ vci init --adapter rails --key ~/.ssh/id_ed25519.pub</code></pre></div>
   <p>One line each in <code>.vci/allowed_signers</code>:</p>
   <pre><code>alice@example.com namespaces="vci-attest" ssh-ed25519 AAAAC3Nza...
 build-agent namespaces="vci-attest",valid-before="20270101" ssh-ed25519 AAAAC3Nza...</code></pre>
-  <p>Give agents their own key, not a person's key, and an expiry (<code>valid-before</code>).</p>
+  <p>Give agents their own key, not a person's key, and an expiry (<code>valid-before</code>). To also trust GitHub Actions workflows signing keylessly via OIDC without a secret key, run <code>vci init --oidc</code> to write <code>.vci/identities.toml</code> and <code>.vci/sigstore-trusted-root.json</code> (<a href="github-actions.html#keyless-attestation-oidc">keyless attestation</a>).</p>
 </li>
 <li>
   <h3>Merge the files to your default branch</h3>
@@ -166,6 +181,8 @@ candidate 1: git-meta path:src/b.test.ts vci:attestation:3b9f…:b6c35e2a042def4
 <p><code>expected</code> is what the attestation recorded. <code>actual</code> is what this checkout has now. Here a fixture changed after the test was attested, so the test must run again.</p>
 
 <h2 id="setting-up-an-agent">For agents</h2>
+<p>Click <strong>Copy setup for agents</strong> at the top of this page to paste a self-contained setup prompt into Cursor, Claude Code, Codex, or another coding agent, or install the official <code>vci</code> and <code>vci-setup</code> agent skills:</p>
+<pre><code>npx skills add PandelisZ/cryptographically-verifiable-ci-runner</code></pre>
 <p>An agent uses the same commands as a person. Give it:</p>
 <ul>
 <li>its own Ed25519 key, listed in <code>.vci/allowed_signers</code> on the default branch;</li>
