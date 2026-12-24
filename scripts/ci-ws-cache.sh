@@ -61,6 +61,7 @@ prepare_cache() {
       target/debug/deps/store_select-* \
       target/debug/deps/libsql-* \
       target/debug/.fingerprint/vci-* \
+      target/debug/incremental \
       "$MANIFEST"
   fi
 
