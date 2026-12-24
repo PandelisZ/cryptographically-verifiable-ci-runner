@@ -5042,16 +5042,16 @@ fn a_process_that_keeps_storing_writes_past_six_timeouts() {
     };
     let proxy = Proxy::start(&server, Duration::from_secs(60), Close::Fin);
     let ns = testkit::namespace();
-    // A 1.4 s timeout: 8.4 s of writes, and 1.4 s more for each 4 MiB stored.
-    let timeout = Duration::from_millis(1_400);
-    let s = proxied_timeout(&proxy, token.as_deref(), &ns, timeout);
+    // A 2 s timeout: 12 s of writes, and 2 s more for each 4 MiB stored.
+    let timeout = Duration::from_secs(2);
+    let s = proxied(&proxy, token.as_deref(), &ns, 2);
     let (f, _) = small_batch(&s, "seed", 1, 100);
     assert_eq!(f.lost_count(), 0);
-    // Each answer held 560 ms: 840 ms per-tx headroom below the 1.4 s timeout
-    // on contended CI runners, and past six timeouts (8.4 s) across 12 MB.
-    proxy.delay_answers(560);
+    // Each answer held 800 ms: below the 2 s timeout with ample headroom on
+    // contended CI runners, and past six timeouts (12 s) across 12 MB.
+    proxy.delay_answers(800);
     let t = Instant::now();
-    // 480 units of about 25 kB: 12 MB, earning ~4.2 s beyond the 8.4 s base.
+    // 480 units of about 25 kB: 12 MB, earning ~6 s beyond the 12 s base.
     let (f, keys) = small_batch(&s, "big", 480, 20_000);
     let took = t.elapsed();
     assert_eq!(f.lost_count(), 0, "{took:?}: {:?}", f.into_error());

@@ -1612,11 +1612,11 @@ jobs:
           p_timer_long=$!
           "$libsql_bin" --exact "${timer_mid[@]}" --test-threads=7 >"$out_timer_mid" 2>&1 &
           p_timer_mid=$!
-          "$libsql_bin" "${skip_args[@]}" --test-threads=3 >"$out_libsql" 2>&1 &
+          "$libsql_bin" "${skip_args[@]}" --test-threads=4 >"$out_libsql" 2>&1 &
           p_libsql=$!
           p_conf=""
           if [ -n "$conf_bin" ]; then
-            "$conf_bin" --test-threads=4 >"$out_conf" 2>&1 &
+            "$conf_bin" --test-threads=5 >"$out_conf" 2>&1 &
             p_conf=$!
           fi
           (
@@ -2297,7 +2297,7 @@ jobs:
         # t=0 (and starting non-Postgres groups before postgres:16 is ready).
         env:
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          GOMAXPROCS: "2"
+          GOMAXPROCS: "1"
         run: |
           set -euo pipefail
           json="${RUNNER_TEMP:-/tmp}/store-cli-compile.json"
@@ -2369,7 +2369,7 @@ jobs:
           p_timeout=$!
           p_non_pg_heavy=""
           if [ "${#non_pg_heavy[@]}" -gt 0 ]; then
-            "$bin" --exact "${non_pg_heavy[@]}" --test-threads=4 >"$out_non_pg_heavy" 2>&1 &
+            "$bin" --exact "${non_pg_heavy[@]}" --test-threads=3 >"$out_non_pg_heavy" 2>&1 &
             p_non_pg_heavy=$!
           fi
           p_non_pg_rest=""
@@ -2603,7 +2603,7 @@ jobs:
       - name: libSQL store end to end
         env:
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          GOMAXPROCS: "2"
+          GOMAXPROCS: "1"
         run: |
           set -euo pipefail
           json="${RUNNER_TEMP:-/tmp}/store-cli-compile.json"
@@ -2886,7 +2886,7 @@ jobs:
         env:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          GOMAXPROCS: "2"
+          GOMAXPROCS: "1"
         run: scripts/ci-credential-tests.sh
       - uses: actions/cache/save@v4
         if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
