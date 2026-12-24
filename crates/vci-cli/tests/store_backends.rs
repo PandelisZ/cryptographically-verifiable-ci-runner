@@ -766,8 +766,8 @@ fn parse_plan(out: &Output) -> Plan {
 }
 
 /// Every unit attested and stored in the world's store, and a plan that
-/// skips every one of them; returns the run's output.
-fn attest_all(w: &World) -> Output {
+/// skips every one of them; returns both the run's output and the plan.
+fn attest_all_plan(w: &World) -> (Output, Plan) {
     let out = w.run(&[]);
     assert_eq!(
         attested_keys(&out, w.backend.kind).len(),
@@ -777,7 +777,13 @@ fn attest_all(w: &World) -> Output {
     );
     let (plan, _) = w.plan(&[]);
     assert_eq!(plan.skip, set(UNITS), "{plan:?}");
-    out
+    (out, plan)
+}
+
+/// Every unit attested and stored in the world's store, and a plan that
+/// skips every one of them; returns the run's output.
+fn attest_all(w: &World) -> Output {
+    attest_all_plan(w).0
 }
 
 /// A port on 127.0.0.1 that nothing listens on.
@@ -796,9 +802,8 @@ fn closed_port() -> u16 {
 fn run_plan_explain(backend: Backend) {
     let kind = backend.kind;
     let Some(w) = World::new(backend) else { return };
-    let run = attest_all(&w);
+    let (run, plan) = attest_all_plan(&w);
     let keys = attested_keys(&run, kind);
-    let (plan, _) = w.plan(&[]);
     for u in UNITS {
         let (key, target) = &plan.by[*u];
         assert!(key_has_vci_shape(key), "{u}: {key}");
@@ -998,13 +1003,13 @@ fn edit_supersede_prune(backend: Backend) {
         );
         let (listed, _) = prune_dry_run(&w);
         assert!(listed.is_empty(), "{listed:?}");
+        let (plan, _) = w.plan(&[]);
+        assert_eq!(plan.skip, set(UNITS), "pruning removed nothing in use");
     }
     assert!(
         summary.contains("unreferenced input manifest(s) (dry run)"),
         "{summary}"
     );
-    let (plan, _) = w.plan(&[]);
-    assert_eq!(plan.skip, set(UNITS), "pruning removed nothing in use");
 }
 
 #[test]

@@ -378,6 +378,38 @@ jobs:
         with:
           path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
+      - name: Configure minimal rustup profile
+        id: rustup-minimal
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup set profile minimal
+            out=$(rustup check --no-self-update 2>/dev/null || true)
+            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+            if printf '%s\n' "$line" | grep -qi 'update available'; then
+              triple=${line%% *}
+              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+              if [ -n "$triple" ] && [ -n "$target" ]; then
+                rhome=$(rustup show home)
+                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
+                echo "triple=$triple" >> "$GITHUB_OUTPUT"
+                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
+                rustup toolchain uninstall stable >/dev/null 2>&1 || true
+                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+              else
+                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+              fi
+            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
+              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+            fi
+          fi
+      - uses: actions/cache@v4
+        if: steps.rustup-minimal.outputs.cache_key != ''
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       # Keep third-party dependencies in Swatinem/rust-cache (immutable per
       # Cargo.lock) and cache vci-core/vci-store/vci-git + test binaries in a
@@ -559,6 +591,38 @@ jobs:
         with:
           path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
+      - name: Configure minimal rustup profile
+        id: rustup-minimal
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup set profile minimal
+            out=$(rustup check --no-self-update 2>/dev/null || true)
+            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+            if printf '%s\n' "$line" | grep -qi 'update available'; then
+              triple=${line%% *}
+              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+              if [ -n "$triple" ] && [ -n "$target" ]; then
+                rhome=$(rustup show home)
+                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
+                echo "triple=$triple" >> "$GITHUB_OUTPUT"
+                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
+                rustup toolchain uninstall stable >/dev/null 2>&1 || true
+                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+              else
+                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+              fi
+            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
+              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+            fi
+          fi
+      - uses: actions/cache@v4
+        if: steps.rustup-minimal.outputs.cache_key != ''
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
@@ -713,6 +777,38 @@ jobs:
         with:
           path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
+      - name: Configure minimal rustup profile
+        id: rustup-minimal
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup set profile minimal
+            out=$(rustup check --no-self-update 2>/dev/null || true)
+            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+            if printf '%s\n' "$line" | grep -qi 'update available'; then
+              triple=${line%% *}
+              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+              if [ -n "$triple" ] && [ -n "$target" ]; then
+                rhome=$(rustup show home)
+                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
+                echo "triple=$triple" >> "$GITHUB_OUTPUT"
+                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
+                rustup toolchain uninstall stable >/dev/null 2>&1 || true
+                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+              else
+                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+              fi
+            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
+              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+            fi
+          fi
+      - uses: actions/cache@v4
+        if: steps.rustup-minimal.outputs.cache_key != ''
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
@@ -923,6 +1019,38 @@ jobs:
         with:
           path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
+      - name: Configure minimal rustup profile
+        id: rustup-minimal
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup set profile minimal
+            out=$(rustup check --no-self-update 2>/dev/null || true)
+            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+            if printf '%s\n' "$line" | grep -qi 'update available'; then
+              triple=${line%% *}
+              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+              if [ -n "$triple" ] && [ -n "$target" ]; then
+                rhome=$(rustup show home)
+                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
+                echo "triple=$triple" >> "$GITHUB_OUTPUT"
+                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
+                rustup toolchain uninstall stable >/dev/null 2>&1 || true
+                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+              else
+                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+              fi
+            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
+              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+            fi
+          fi
+      - uses: actions/cache@v4
+        if: steps.rustup-minimal.outputs.cache_key != ''
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
@@ -997,7 +1125,7 @@ jobs:
           test -x "$drop_bin"
           "$lazy_bin" --exact many_values_are_fetched_in_parallel &
           p_many=$!
-          nice -n 10 "$drop_bin" &
+          "$drop_bin" &
           p_drop=$!
           nice -n 10 "$lazy_bin" --skip many_values_are_fetched_in_parallel --test-threads=2 &
           p_rest=$!
@@ -1036,7 +1164,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres
+      VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres?sslmode=disable
       VCI_TEST_POSTGRES: require
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
@@ -1062,6 +1190,38 @@ jobs:
             docker logs vci-store-postgres >&2 || true
             exit 1
           '
+      - name: Configure minimal rustup profile
+        id: rustup-minimal
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup set profile minimal
+            out=$(rustup check --no-self-update 2>/dev/null || true)
+            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+            if printf '%s\n' "$line" | grep -qi 'update available'; then
+              triple=${line%% *}
+              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+              if [ -n "$triple" ] && [ -n "$target" ]; then
+                rhome=$(rustup show home)
+                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
+                echo "triple=$triple" >> "$GITHUB_OUTPUT"
+                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
+                rustup toolchain uninstall stable >/dev/null 2>&1 || true
+                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+              else
+                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+              fi
+            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
+              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+            fi
+          fi
+      - uses: actions/cache@v4
+        if: steps.rustup-minimal.outputs.cache_key != ''
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       # Keep third-party debug dependencies in Swatinem/rust-cache (immutable
       # per Cargo.lock) and cache the workspace crates + test binaries in a
@@ -1294,6 +1454,38 @@ jobs:
       - uses: actions/checkout@v4
       - name: Start installing sqld 0.24.32
         run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
+      - name: Configure minimal rustup profile
+        id: rustup-minimal
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup set profile minimal
+            out=$(rustup check --no-self-update 2>/dev/null || true)
+            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+            if printf '%s\n' "$line" | grep -qi 'update available'; then
+              triple=${line%% *}
+              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+              if [ -n "$triple" ] && [ -n "$target" ]; then
+                rhome=$(rustup show home)
+                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
+                echo "triple=$triple" >> "$GITHUB_OUTPUT"
+                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
+                rustup toolchain uninstall stable >/dev/null 2>&1 || true
+                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+              else
+                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+              fi
+            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
+              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+            fi
+          fi
+      - uses: actions/cache@v4
+        if: steps.rustup-minimal.outputs.cache_key != ''
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       # Keep third-party debug dependencies in Swatinem/rust-cache (immutable
       # per Cargo.lock) and cache the 6 workspace crates + 4 test binaries in
@@ -1470,6 +1662,38 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Configure minimal rustup profile
+        id: rustup-minimal
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup set profile minimal
+            out=$(rustup check --no-self-update 2>/dev/null || true)
+            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+            if printf '%s\n' "$line" | grep -qi 'update available'; then
+              triple=${line%% *}
+              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+              if [ -n "$triple" ] && [ -n "$target" ]; then
+                rhome=$(rustup show home)
+                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
+                echo "triple=$triple" >> "$GITHUB_OUTPUT"
+                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
+                rustup toolchain uninstall stable >/dev/null 2>&1 || true
+                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+              else
+                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+              fi
+            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
+              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+            fi
+          fi
+      - uses: actions/cache@v4
+        if: steps.rustup-minimal.outputs.cache_key != ''
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
@@ -1492,6 +1716,38 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
+      - name: Configure minimal rustup profile
+        id: rustup-minimal
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup set profile minimal
+            out=$(rustup check --no-self-update 2>/dev/null || true)
+            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+            if printf '%s\n' "$line" | grep -qi 'update available'; then
+              triple=${line%% *}
+              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+              if [ -n "$triple" ] && [ -n "$target" ]; then
+                rhome=$(rustup show home)
+                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
+                echo "triple=$triple" >> "$GITHUB_OUTPUT"
+                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
+                rustup toolchain uninstall stable >/dev/null 2>&1 || true
+                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+              else
+                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+              fi
+            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
+              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+            fi
+          fi
+      - uses: actions/cache@v4
+        if: steps.rustup-minimal.outputs.cache_key != ''
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
@@ -1614,6 +1870,38 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # the OTLP smoke step below plans against HEAD^1
+      - name: Configure minimal rustup profile
+        id: rustup-minimal
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup set profile minimal
+            out=$(rustup check --no-self-update 2>/dev/null || true)
+            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+            if printf '%s\n' "$line" | grep -qi 'update available'; then
+              triple=${line%% *}
+              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+              if [ -n "$triple" ] && [ -n "$target" ]; then
+                rhome=$(rustup show home)
+                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
+                echo "triple=$triple" >> "$GITHUB_OUTPUT"
+                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
+                rustup toolchain uninstall stable >/dev/null 2>&1 || true
+                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+              else
+                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+              fi
+            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
+              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+            fi
+          fi
+      - uses: actions/cache@v4
+        if: steps.rustup-minimal.outputs.cache_key != ''
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       # The smoke plan below probes demo/cargo-app, whose rust-toolchain.toml
       # pins a toolchain other than stable: without this, rustup installs it
@@ -1834,13 +2122,45 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres
+      VCI_TEST_POSTGRES_URL: postgres://postgres:vci@localhost:5432/postgres?sslmode=disable
       VCI_TEST_POSTGRES: require
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - name: Start PostgreSQL
         run: scripts/ci-bg.sh start store-cli-services -- scripts/ci-store-cli-services.sh --postgres-only
+      - name: Configure minimal rustup profile
+        id: rustup-minimal
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup set profile minimal
+            out=$(rustup check --no-self-update 2>/dev/null || true)
+            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+            if printf '%s\n' "$line" | grep -qi 'update available'; then
+              triple=${line%% *}
+              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+              if [ -n "$triple" ] && [ -n "$target" ]; then
+                rhome=$(rustup show home)
+                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
+                echo "triple=$triple" >> "$GITHUB_OUTPUT"
+                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
+                rustup toolchain uninstall stable >/dev/null 2>&1 || true
+                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+              else
+                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+              fi
+            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
+              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+            fi
+          fi
+      - uses: actions/cache@v4
+        if: steps.rustup-minimal.outputs.cache_key != ''
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       # Keep third-party debug dependencies in Swatinem/rust-cache (immutable
       # per Cargo.lock) and cache the workspace crates plus the crypto crates
@@ -1890,17 +2210,18 @@ jobs:
           scripts/ci-ws-cache.sh restore-mtimes
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
             offline=$1
-            shift
+            json_out=$2
+            shift 2
             if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
               err=$(mktemp)
               rc=0
-              cargo "$@" --offline 2>"$err" || rc=$?
+              cargo "$@" --offline >"$json_out" 2>"$err" || rc=$?
               cat "$err" >&2
               if [ "$rc" -ne 0 ]; then
                 if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
                   rm -f "$err"
                   echo "store-cli: --offline compile missed local registry; retrying online" >&2
-                  cargo "$@"
+                  cargo "$@" >"$json_out"
                 else
                   rm -f "$err"
                   exit "$rc"
@@ -1909,9 +2230,9 @@ jobs:
                 rm -f "$err"
               fi
             else
-              cargo "$@"
+              cargo "$@" >"$json_out"
             fi
-          ' _ "${VCI_CARGO_OFFLINE:-0}" test --locked --no-run -p vci-cli --test store_backends
+          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/store-cli-compile.json" test --locked --no-run --message-format=json-render-diagnostics -p vci-cli --test store_backends
       # Use the runner's preinstalled Go (>=1.25.0) instead of downloading
       # exact 1.25.0 from fixtures/go-abcd/go.mod (~18-24 s toolcache copy).
       # Manage GOCACHE + GOMODCACHE explicitly below keyed on the Go overlay
@@ -1960,14 +2281,16 @@ jobs:
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
-          json=$(mktemp)
+          json="${RUNNER_TEMP:-/tmp}/store-cli-compile.json"
           out_timeout=$(mktemp)
           out_non_pg_heavy=$(mktemp)
           out_non_pg_rest=$(mktemp)
           out_pg_slow=$(mktemp)
           out_pg_rest=$(mktemp)
           trap 'rm -f "$json" "$out_timeout" "$out_non_pg_heavy" "$out_non_pg_rest" "$out_pg_slow" "$out_pg_rest"' EXIT
-          cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
+          if [ ! -s "$json" ]; then
+            cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
+          fi
           bin=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
@@ -1995,6 +2318,7 @@ jobs:
               "a_connection_string_in_vci_store_reaches_no_test_and_no_output",
               "a_password_git_meta_ignores_is_never_printed",
               "sqlite_reads_the_candidates_it_set_aside",
+              "sqlite_runs_plans_and_explains",
               "sqlite_supersedes_and_prunes",
               "unreachable_postgres_fails_open_and_keeps_its_secret",
           }
@@ -2028,12 +2352,12 @@ jobs:
           p_timeout=$!
           p_non_pg_heavy=""
           if [ "${#non_pg_heavy[@]}" -gt 0 ]; then
-            "$bin" --exact "${non_pg_heavy[@]}" --test-threads=2 >"$out_non_pg_heavy" 2>&1 &
+            "$bin" --exact "${non_pg_heavy[@]}" --test-threads=3 >"$out_non_pg_heavy" 2>&1 &
             p_non_pg_heavy=$!
           fi
           p_non_pg_rest=""
           if [ "${#non_pg_rest[@]}" -gt 0 ]; then
-            "$bin" --exact "${non_pg_rest[@]}" --test-threads=2 >"$out_non_pg_rest" 2>&1 &
+            "$bin" --exact "${non_pg_rest[@]}" --test-threads=3 >"$out_non_pg_rest" 2>&1 &
             p_non_pg_rest=$!
           fi
 
@@ -2123,6 +2447,38 @@ jobs:
       - uses: actions/checkout@v4
       - name: Start installing sqld 0.24.32
         run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
+      - name: Configure minimal rustup profile
+        id: rustup-minimal
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup set profile minimal
+            out=$(rustup check --no-self-update 2>/dev/null || true)
+            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+            if printf '%s\n' "$line" | grep -qi 'update available'; then
+              triple=${line%% *}
+              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+              if [ -n "$triple" ] && [ -n "$target" ]; then
+                rhome=$(rustup show home)
+                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
+                echo "triple=$triple" >> "$GITHUB_OUTPUT"
+                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
+                rustup toolchain uninstall stable >/dev/null 2>&1 || true
+                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+              else
+                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+              fi
+            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
+              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+            fi
+          fi
+      - uses: actions/cache@v4
+        if: steps.rustup-minimal.outputs.cache_key != ''
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       # Share store-cli's third-party dependency cache so its dependency
       # fingerprints match the store-cli-ws-v4 workspace overlay saved by
@@ -2170,17 +2526,18 @@ jobs:
           scripts/ci-ws-cache.sh restore-mtimes
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
             offline=$1
-            shift
+            json_out=$2
+            shift 2
             if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
               err=$(mktemp)
               rc=0
-              cargo "$@" --offline 2>"$err" || rc=$?
+              cargo "$@" --offline >"$json_out" 2>"$err" || rc=$?
               cat "$err" >&2
               if [ "$rc" -ne 0 ]; then
                 if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
                   rm -f "$err"
                   echo "store-cli-libsql: --offline compile missed local registry; retrying online" >&2
-                  cargo "$@"
+                  cargo "$@" >"$json_out"
                 else
                   rm -f "$err"
                   exit "$rc"
@@ -2189,9 +2546,9 @@ jobs:
                 rm -f "$err"
               fi
             else
-              cargo "$@"
+              cargo "$@" >"$json_out"
             fi
-          ' _ "${VCI_CARGO_OFFLINE:-0}" test --locked --no-run -p vci-cli --test store_backends
+          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/store-cli-compile.json" test --locked --no-run --message-format=json-render-diagnostics -p vci-cli --test store_backends
       - uses: actions/setup-go@v5
         with:
           go-version: "^1.25.0"
@@ -2226,7 +2583,7 @@ jobs:
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
-          json=$(mktemp)
+          json="${RUNNER_TEMP:-/tmp}/store-cli-compile.json"
           sqld_dir=$(mktemp -d)
           out_timeout=$(mktemp)
           out_heavy=$(mktemp)
@@ -2239,7 +2596,9 @@ jobs:
             rm -rf "$sqld_dir" "$json" "$out_timeout" "$out_heavy" "$out_rest"
           }
           trap cleanup EXIT
-          cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
+          if [ ! -s "$json" ]; then
+            cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
+          fi
           bin=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
@@ -2364,6 +2723,38 @@ jobs:
       - uses: actions/checkout@v4
       - name: Start installing sqld 0.24.32
         run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
+      - name: Configure minimal rustup profile
+        id: rustup-minimal
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup set profile minimal
+            out=$(rustup check --no-self-update 2>/dev/null || true)
+            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+            if printf '%s\n' "$line" | grep -qi 'update available'; then
+              triple=${line%% *}
+              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+              if [ -n "$triple" ] && [ -n "$target" ]; then
+                rhome=$(rustup show home)
+                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
+                echo "triple=$triple" >> "$GITHUB_OUTPUT"
+                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
+                rustup toolchain uninstall stable >/dev/null 2>&1 || true
+                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+              else
+                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+              fi
+            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
+              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+            fi
+          fi
+      - uses: actions/cache@v4
+        if: steps.rustup-minimal.outputs.cache_key != ''
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       # Share store-cli's third-party dependency cache (without workspace
       # crates) so restore stays ~350 MB, and restore the workspace + dev-dep
@@ -2454,12 +2845,14 @@ jobs:
             ${{ steps.go-overlay-key.outputs.gomodcache }}
           key: ${{ steps.go-overlay-key.outputs.key }}
       - name: The fixture's Go modules
+        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: cd fixtures/go-abcd && go mod download
       - name: Wait for the credential test compile
         run: |
           scripts/ci-bg.sh wait credential-compile
           scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
       - name: Warm the Go build cache
+        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: scripts/ci-warm-gocache.sh
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
@@ -2520,6 +2913,38 @@ jobs:
       VCI_TEST_POSTGRES: require
     steps:
       - uses: actions/checkout@v4
+      - name: Configure minimal rustup profile
+        id: rustup-minimal
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null 2>&1; then
+            rustup set profile minimal
+            out=$(rustup check --no-self-update 2>/dev/null || true)
+            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+            if printf '%s\n' "$line" | grep -qi 'update available'; then
+              triple=${line%% *}
+              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+              if [ -n "$triple" ] && [ -n "$target" ]; then
+                rhome=$(rustup show home)
+                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
+                echo "triple=$triple" >> "$GITHUB_OUTPUT"
+                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
+                rustup toolchain uninstall stable >/dev/null 2>&1 || true
+                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+              else
+                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+              fi
+            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
+              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+            fi
+          fi
+      - uses: actions/cache@v4
+        if: steps.rustup-minimal.outputs.cache_key != ''
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
