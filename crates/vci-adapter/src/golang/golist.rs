@@ -432,29 +432,108 @@ fn embed_dirs(pkg_dir: &Utf8Path, pattern: &str, out: &mut BTreeSet<Utf8PathBuf>
     }
 }
 
-/// Scan one non-standard Go file: refusals (taints), and what its code
-/// refers to.
-fn scan_source(path: &Utf8Path, taints: &mut Vec<String>) -> Option<scan::GoTokens> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
-            for (tok, why) in SOURCE_TEXT {
-                if text.contains(tok) {
-                    taints.push(format!("go:source: {path} {why}"));
+/// Merge a cached `GoPackage` set with live `go list -e -deps -test` output.
+/// Live errors always win; target records (`!match_.is_empty()`, which carry
+/// resolved `TestEmbedFiles`/`XTestEmbedFiles`) are preserved over
+/// dependency-only records (`match_.is_empty()`), with `match_` unioned.
+pub(crate) fn merge_packages(existing: Vec<GoPackage>, live: Vec<GoPackage>) -> Vec<GoPackage> {
+    let mut by_path: BTreeMap<String, GoPackage> = existing
+        .into_iter()
+        .map(|p| (p.import_path.clone(), p))
+        .collect();
+    for mut p in live {
+        if let Some(prev) = by_path.remove(&p.import_path) {
+            if p.error.is_some() || !p.deps_errors.is_empty() {
+                by_path.insert(p.import_path.clone(), p);
+            } else if !p.match_.is_empty() {
+                for m in prev.match_ {
+                    if !p.match_.contains(&m) {
+                        p.match_.push(m);
+                    }
                 }
+                p.match_.sort();
+                by_path.insert(p.import_path.clone(), p);
+            } else if !prev.match_.is_empty() {
+                by_path.insert(prev.import_path.clone(), prev);
+            } else {
+                by_path.insert(p.import_path.clone(), p);
             }
-            let t = scan::go_tokens(&text);
-            for (id, why) in SOURCE_IDENTS {
-                if t.idents.contains(*id) {
-                    taints.push(format!("go:source: {path} {why}"));
-                }
-            }
-            Some(t)
-        }
-        Err(e) => {
-            taints.push(format!("go:source: cannot read {path}: {e}"));
-            None
+        } else {
+            by_path.insert(p.import_path.clone(), p);
         }
     }
+    by_path.into_values().collect()
+}
+
+/// Reachable closure of `pattern` (the unit package, its `for_test` variants,
+/// and transitive `imports`), returning `None` if `pattern` has no matched
+/// unit, any import is unlisted, or any package in the closure has `Error` /
+/// `DepsErrors`.
+pub(crate) fn reachable_for_pattern<'a>(
+    pkgs: &'a [GoPackage],
+    by_path: &BTreeMap<&'a str, &'a GoPackage>,
+    pattern: &str,
+) -> Option<Vec<&'a GoPackage>> {
+    let unit = pkgs
+        .iter()
+        .find(|p| p.for_test.is_empty() && p.match_.iter().any(|m| m == pattern))?;
+    let ip = unit.import_path.as_str();
+    let mut stack: Vec<&GoPackage> = pkgs.iter().filter(|p| p.for_test == ip).collect();
+    stack.push(unit);
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut reachable: Vec<&GoPackage> = Vec::new();
+    while let Some(p) = stack.pop() {
+        if !seen.insert(p.import_path.as_str()) {
+            continue;
+        }
+        if p.error.is_some() || !p.deps_errors.is_empty() {
+            return None;
+        }
+        reachable.push(p);
+        for imp in &p.imports {
+            if imp == "C" {
+                continue;
+            }
+            let dep = *by_path.get(imp.as_str())?;
+            stack.push(dep);
+        }
+    }
+    Some(reachable)
+}
+
+/// Scan one non-standard Go file: refusals (taints), and what its code
+/// refers to.
+fn scan_source(
+    path: &Utf8Path,
+    file_texts: &mut HashMap<Utf8PathBuf, String>,
+    taints: &mut Vec<String>,
+) -> Option<scan::GoTokens> {
+    let text = if let Some(cached) = file_texts.get(path) {
+        cached.as_str()
+    } else {
+        match std::fs::read_to_string(path) {
+            Ok(s) => {
+                file_texts.insert(path.to_owned(), s);
+                file_texts.get(path).map(String::as_str).unwrap_or("")
+            }
+            Err(e) => {
+                taints.push(format!("go:source: cannot read {path}: {e}"));
+                return None;
+            }
+        }
+    };
+    for (tok, why) in SOURCE_TEXT {
+        if text.contains(tok) {
+            taints.push(format!("go:source: {path} {why}"));
+        }
+    }
+    let t = scan::go_tokens(text);
+    for (id, why) in SOURCE_IDENTS {
+        if t.idents.contains(*id) {
+            taints.push(format!("go:source: {path} {why}"));
+        }
+    }
+    Some(t)
 }
 
 /// The closure of the test of the package matched by `pattern` (as given to
@@ -483,12 +562,15 @@ pub(crate) fn analyse(
     let ip = unit.import_path.as_str();
     let xtest = format!("{ip}_test");
     let unit_dir = Utf8PathBuf::from(&unit.dir);
+    let mut file_texts: HashMap<Utf8PathBuf, String> = HashMap::new();
     for f in unit.test_go_files.iter().chain(&unit.x_test_go_files) {
-        match std::fs::read_to_string(unit_dir.join(f)) {
-            Ok(text) => a.declared_tests.extend(scan::declared_tests(&text)),
-            Err(e) => a
-                .taints
-                .push(format!("go:source: cannot read {}: {e}", unit_dir.join(f))),
+        let path = unit_dir.join(f);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                a.declared_tests.extend(scan::declared_tests(&text));
+                file_texts.insert(path, text);
+            }
+            Err(e) => a.taints.push(format!("go:source: cannot read {path}: {e}")),
         }
     }
     let mut stack: Vec<&GoPackage> = pkgs.iter().filter(|p| p.for_test == ip).collect();
@@ -587,7 +669,7 @@ pub(crate) fn analyse(
         };
         for f in [&p.go_files, &p.cgo_files].into_iter().flatten() {
             let path = dir.join(f);
-            let Some(t) = scan_source(&path, &mut a.taints) else {
+            let Some(t) = scan_source(&path, &mut file_texts, &mut a.taints) else {
                 continue;
             };
             if t.uses_floating_point() {
@@ -617,8 +699,21 @@ pub(crate) fn analyse(
                 }
                 for f in p.constrained_sources(is_unit) {
                     let path = dir.join(f);
-                    let text = std::fs::read_to_string(&path).unwrap_or_default();
-                    if platform_conditional(f, &text) {
+                    if platform_file_name(f) {
+                        a.platform_files.insert(path);
+                        continue;
+                    }
+                    let text = match file_texts.get(&path) {
+                        Some(cached) => cached.as_str(),
+                        None => match std::fs::read_to_string(&path) {
+                            Ok(s) => {
+                                file_texts.insert(path.clone(), s);
+                                file_texts.get(&path).map(String::as_str).unwrap_or("")
+                            }
+                            Err(_) => "",
+                        },
+                    };
+                    if platform_conditional(f, text) {
                         a.platform_files.insert(path);
                     }
                 }
@@ -1720,5 +1815,78 @@ mod tests {
                 "must bail out on go.mod: {bad_mod:?}"
             );
         }
+    }
+
+    #[test]
+    fn merge_packages_preserves_target_embeds_and_live_errors() {
+        let mut a_target = pkg("m/a", "/r/a", &[]);
+        a_target.match_ = vec!["./a".into()];
+        a_target.test_embed_files = vec!["data/t.txt".into()];
+
+        let a_dep = pkg("m/a", "/r/a", &[]);
+        let mut b_target = pkg("m/b", "/r/b", &["m/a"]);
+        b_target.match_ = vec!["./b".into()];
+
+        // Existing target ./a merged with live ./b (where m/a is only a dep):
+        // preserves m/a's Match and TestEmbedFiles.
+        let merged = merge_packages(
+            vec![a_target.clone()],
+            vec![a_dep.clone(), b_target.clone()],
+        );
+        let ma = merged.iter().find(|p| p.import_path == "m/a").unwrap();
+        assert_eq!(ma.match_, ["./a"]);
+        assert_eq!(ma.test_embed_files, ["data/t.txt"]);
+        assert!(merged.iter().any(|p| p.import_path == "m/b"));
+
+        // Reverse order: existing dep-only m/a upgraded when ./a is a live target.
+        let merged_rev = merge_packages(vec![a_dep, b_target], vec![a_target.clone()]);
+        let ma_rev = merged_rev.iter().find(|p| p.import_path == "m/a").unwrap();
+        assert_eq!(ma_rev.match_, ["./a"]);
+        assert_eq!(ma_rev.test_embed_files, ["data/t.txt"]);
+
+        // Live error always wins over cached clean package.
+        let mut a_err = pkg("m/a", "/r/a", &[]);
+        a_err.error = Some(GoError {
+            err: "broken".into(),
+        });
+        let merged_err = merge_packages(vec![a_target], vec![a_err]);
+        let ma_err = merged_err.iter().find(|p| p.import_path == "m/a").unwrap();
+        assert_eq!(ma_err.error.as_ref().unwrap().err, "broken");
+    }
+
+    #[test]
+    fn reachable_for_pattern_validates_complete_closure_and_rejects_errors() {
+        let mut a = pkg("m/a", "/r/a", &["m/lib"]);
+        a.match_ = vec!["./a".into()];
+        let mut at = pkg("m/a [m/a.test]", "/r/a", &["m/lib", "testing"]);
+        at.for_test = "m/a".into();
+        let lib = pkg("m/lib", "/r/lib", &[]);
+        let mut testing = pkg("testing", "/g/testing", &[]);
+        testing.standard = true;
+
+        let pkgs = vec![a.clone(), at.clone(), lib.clone(), testing.clone()];
+        let by_path: BTreeMap<&str, &GoPackage> =
+            pkgs.iter().map(|p| (p.import_path.as_str(), p)).collect();
+        let reach = reachable_for_pattern(&pkgs, &by_path, "./a").unwrap();
+        assert_eq!(reach.len(), 4);
+        assert!(reachable_for_pattern(&pkgs, &by_path, "./missing").is_none());
+
+        // Missing transitive dep -> fails closed.
+        let incomplete = vec![a.clone(), at.clone(), testing.clone()];
+        let by_inc: BTreeMap<&str, &GoPackage> = incomplete
+            .iter()
+            .map(|p| (p.import_path.as_str(), p))
+            .collect();
+        assert!(reachable_for_pattern(&incomplete, &by_inc, "./a").is_none());
+
+        // Error in dependency -> fails closed.
+        let mut bad_lib = lib;
+        bad_lib.error = Some(GoError { err: "bad".into() });
+        let with_err = vec![a, at, bad_lib, testing];
+        let by_err: BTreeMap<&str, &GoPackage> = with_err
+            .iter()
+            .map(|p| (p.import_path.as_str(), p))
+            .collect();
+        assert!(reachable_for_pattern(&with_err, &by_err, "./a").is_none());
     }
 }
