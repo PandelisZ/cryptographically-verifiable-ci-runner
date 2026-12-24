@@ -3465,6 +3465,8 @@ struct Materialized {
     up_to_date: bool,
     /// Commit OID `local_ref` was moved to.
     to_commit: String,
+    /// Whether `to_commit` already has `tip` as its sole parent (linearized for push).
+    parent_is_tip: bool,
 }
 
 struct PublishedDeletions {
@@ -5296,10 +5298,16 @@ impl<'a> AttestStore<'a> {
     /// `NORMAL` (1 pack fsync total) while preserving full stock-git
     /// compatibility and promisor markers.
     fn index_pack_bytes(&self, pack: &[u8], promisor: bool) -> Result<(), GitError> {
-        let fsync_cfg = if store_sync_mode() == "OFF" {
-            "core.fsync=none"
-        } else {
+        let sync = store_sync_mode() != "OFF";
+        if crate::gix_read::index_self_contained_pack(self.repo.root(), pack, promisor, sync)
+            .is_some()
+        {
+            return Ok(());
+        }
+        let fsync_cfg = if sync {
             "core.fsync=-derived-metadata"
+        } else {
+            "core.fsync=none"
         };
         let mut cmd = self.repo.git().args([
             "-c",
@@ -6472,10 +6480,66 @@ impl<'a> AttestStore<'a> {
     ///
     /// Caller must hold `SESSION_LOCK`. Returns `Ok(true)` if the schema was
     /// created here, `Ok(false)` if an existing store was already present.
+    /// Atomically publish a cold-initialized SQLite database built in a sibling
+    /// temp file (`journal_mode = OFF; locking_mode = EXCLUSIVE`): switch its
+    /// header to WAL mode, close the sole connection (leaving 0 B WAL with no
+    /// `-wal`/`-shm` sidecars), `fdatasync` the file (under `NORMAL`), rename it
+    /// into `dest`, and `fsync` the parent directory (`2` fsyncs total, zero WAL
+    /// double-write, 100% crash-atomic).
+    fn publish_staged_wal_db(
+        db: rusqlite::Connection,
+        tmp: tempfile::NamedTempFile,
+        dest: &Utf8Path,
+        sync: bool,
+    ) -> Result<(), GitError> {
+        db.execute_batch("PRAGMA locking_mode = NORMAL; PRAGMA journal_mode = WAL;")
+            .map_err(|e| sql_err(dest, e))?;
+        drop(db);
+        if sync {
+            tmp.as_file().sync_data().map_err(GitError::Io)?;
+        }
+        tmp.persist(dest).map_err(|e| GitError::Io(e.error))?;
+        if sync
+            && let Some(dir) = dest.parent()
+            && let Ok(f) = std::fs::File::open(dir)
+        {
+            let _ = f.sync_all();
+        }
+        Ok(())
+    }
+
     fn init_fresh_store_wal(path: &Utf8Path) -> Result<bool, GitError> {
         // An initialized v6 schema is > 64 KiB; skip opening on warm stores.
         if std::fs::metadata(path).is_ok_and(|m| m.len() > 8192) {
             return Ok(false);
+        }
+        let restore_sync = store_sync_mode() == "NORMAL";
+        if !path.exists()
+            && let Some(parent) = path.parent()
+            && let Ok(tmp) = tempfile::Builder::new()
+                .prefix(".git-meta.sqlite.init.")
+                .tempfile_in(parent)
+        {
+            let db = rusqlite::Connection::open(tmp.path()).map_err(|e| sql_err(path, e))?;
+            db.execute_batch(
+                "PRAGMA synchronous = OFF;
+                 PRAGMA journal_mode = OFF;
+                 PRAGMA locking_mode = EXCLUSIVE;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -65536;
+                 PRAGMA foreign_keys = ON;",
+            )
+            .map_err(|e| sql_err(path, e))?;
+            let tx =
+                rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| sql_err(path, e))?;
+            tx.execute_batch(GIT_META_SCHEMA_V6_TABLES_SQL)
+                .map_err(|e| sql_err(path, e))?;
+            tx.execute_batch(GIT_META_SCHEMA_V6_INDEXES_SQL)
+                .map_err(|e| sql_err(path, e))?;
+            tx.commit().map_err(|e| sql_err(path, e))?;
+            Self::publish_staged_wal_db(db, tmp, path, restore_sync)?;
+            return Ok(true);
         }
         let db = rusqlite::Connection::open(path).map_err(|e| sql_err(path, e))?;
         db.busy_timeout(Duration::from_secs(5))
@@ -6489,7 +6553,6 @@ impl<'a> AttestStore<'a> {
         if version != 0 || objects != 0 {
             return Ok(false);
         }
-        let restore_sync = store_sync_mode() == "NORMAL";
         db.execute_batch(
             "PRAGMA synchronous = OFF;
              PRAGMA journal_mode = WAL;
@@ -6511,15 +6574,7 @@ impl<'a> AttestStore<'a> {
         Ok(true)
     }
 
-    /// Open `git-meta.sqlite` for a bulk write transaction (`mark_values_gated`).
-    ///
-    /// On a ready store (`user_version >= 6`), returns `(path, db, false, None)`
-    /// without taking `SESSION_LOCK`. On a brand-new empty store, takes
-    /// `SESSION_LOCK`, switches directly to WAL mode with `synchronous = OFF`
-    /// and `wal_autocheckpoint = 0`, and returns `(path, db, true, Some(lock))`
-    /// so the caller creates the v6 schema and writes all bulk rows inside ONE
-    /// single `BEGIN IMMEDIATE` transaction + ONE `wal_checkpoint(TRUNCATE)`.
-    /// Legacy (`0 < user_version < 6`) stores are upgraded via `self.session()`.
+    /// Open `git-meta.sqlite` for a bulk write transaction (`BatchGuard`).
     fn open_db_rw_for_bulk(
         &self,
     ) -> Result<
@@ -6527,6 +6582,35 @@ impl<'a> AttestStore<'a> {
             Utf8PathBuf,
             rusqlite::Connection,
             bool,
+            Option<std::fs::File>,
+        ),
+        GitError,
+    > {
+        let (path, db, needs_schema_init, _staged, lock) =
+            self.open_db_rw_for_bulk_with_staging(false)?;
+        Ok((path, db, needs_schema_init, lock))
+    }
+
+    /// Open `git-meta.sqlite` for a bulk write transaction (`mark_values_gated`).
+    ///
+    /// On a ready store (`user_version >= 6`), returns `(path, db, false, None, None)`
+    /// without taking `SESSION_LOCK`. On a brand-new absent store when
+    /// `allow_staged_tmp` is true, takes `SESSION_LOCK` and opens a sibling temp
+    /// file (`journal_mode = OFF; locking_mode = EXCLUSIVE`) so the caller writes
+    /// schema + bulk rows once and atomically publishes a clean WAL-mode DB via
+    /// [`AttestStore::publish_staged_wal_db`] (`2` fsyncs, `0 B` WAL, zero WAL
+    /// double-write). Legacy (`0 < user_version < 6`) stores are upgraded via
+    /// `self.session()`.
+    #[allow(clippy::type_complexity)]
+    fn open_db_rw_for_bulk_with_staging(
+        &self,
+        allow_staged_tmp: bool,
+    ) -> Result<
+        (
+            Utf8PathBuf,
+            rusqlite::Connection,
+            bool,
+            Option<tempfile::NamedTempFile>,
             Option<std::fs::File>,
         ),
         GitError,
@@ -6549,12 +6633,31 @@ impl<'a> AttestStore<'a> {
                     )
                     .map_err(|e| sql_err(&path, e))?;
                 if tables >= 4 {
-                    return Ok((path, db, false, None));
+                    return Ok((path, db, false, None, None));
                 }
             }
         }
 
         let lock = self.lock_file(self.store_dir()?.join(SESSION_LOCK))?;
+        if allow_staged_tmp
+            && !path.exists()
+            && let Some(parent) = path.parent()
+            && let Ok(tmp) = tempfile::Builder::new()
+                .prefix(".git-meta.sqlite.init.")
+                .tempfile_in(parent)
+        {
+            let db = rusqlite::Connection::open(tmp.path()).map_err(|e| sql_err(&path, e))?;
+            db.execute_batch(
+                "PRAGMA synchronous = OFF;
+                 PRAGMA journal_mode = OFF;
+                 PRAGMA locking_mode = EXCLUSIVE;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -65536;
+                 PRAGMA foreign_keys = ON;",
+            )
+            .map_err(|e| sql_err(&path, e))?;
+            return Ok((path, db, true, Some(tmp), Some(lock)));
+        }
         let db = rusqlite::Connection::open(&path).map_err(|e| sql_err(&path, e))?;
         db.busy_timeout(Duration::from_secs(5))
             .map_err(|e| sql_err(&path, e))?;
@@ -6574,7 +6677,7 @@ impl<'a> AttestStore<'a> {
                  PRAGMA foreign_keys = ON;",
             )
             .map_err(|e| sql_err(&path, e))?;
-            return Ok((path, db, true, Some(lock)));
+            return Ok((path, db, true, None, Some(lock)));
         }
         if version >= GIT_META_SCHEMA_VERSION {
             let sync = store_sync_mode();
@@ -6589,7 +6692,7 @@ impl<'a> AttestStore<'a> {
                 .map_err(|e| sql_err(&path, e))?;
             if tables >= 4 {
                 drop(lock);
-                return Ok((path, db, false, None));
+                return Ok((path, db, false, None, None));
             }
         }
         // Legacy or partially initialized store: delegate migration to git-meta-lib.
@@ -6599,7 +6702,7 @@ impl<'a> AttestStore<'a> {
         let (path, db) = self
             .db_rw()?
             .ok_or_else(|| GitError::Store("the git-meta store does not exist".to_owned()))?;
-        Ok((path, db, false, None))
+        Ok((path, db, false, None, None))
     }
 
     /// A read-write connection to the store, `None` when there is none yet.
@@ -8172,7 +8275,8 @@ impl<'a> AttestStore<'a> {
                 }
             }
         };
-        let (path, db, needs_schema_init, _session_lock) = self.open_db_rw_for_bulk()?;
+        let (path, db, needs_schema_init, staged_tmp, _session_lock) =
+            self.open_db_rw_for_bulk_with_staging(true)?;
         // Defer WAL header sync from `COMMIT` to the single immediately
         // following `PRAGMA wal_checkpoint(TRUNCATE)` (with `synchronous =
         // NORMAL` restored) and disable autocheckpoint while `synchronous =
@@ -8399,9 +8503,11 @@ impl<'a> AttestStore<'a> {
             needs_schema_init,
         )))? {
             drop(tx);
-            if defer_sync {
+            if staged_tmp.is_none() && defer_sync {
                 let _ = db.pragma_update(None, "synchronous", "NORMAL");
             }
+            drop(db);
+            drop(staged_tmp);
             return Ok(None);
         }
         if needs_schema_init {
@@ -8409,7 +8515,9 @@ impl<'a> AttestStore<'a> {
                 .map_err(|e| sql_err(&path, e))?;
         }
         tx.commit().map_err(|e| sql_err(&path, e))?;
-        if checkpoint {
+        if let Some(tmp) = staged_tmp {
+            Self::publish_staged_wal_db(db, tmp, &path, defer_sync)?;
+        } else if checkpoint {
             Self::checkpoint_wal_durable(&path, &db, defer_sync);
         } else {
             if defer_sync {
@@ -9978,26 +10086,40 @@ impl<'a> AttestStore<'a> {
     /// target it cannot serialize fails every later serialization).
     /// The keys `commit`'s tree holds, from its paths (see [`KeySnapshot`]).
     fn snapshot_keys(&self, commit: &str) -> Result<KeySnapshot, GitError> {
-        self.snapshot_keys_with_preloaded(commit, None, true)
+        Ok(self.snapshot_keys_with_preloaded(commit, None, true)?.0)
     }
 
+    /// Snapshot `commit`'s keys without writing `vci_tree_listing` to SQLite,
+    /// returning `(snap, Some((commit, tree, listing)))` when the listing was
+    /// freshly computed so the caller can persist it inside an existing write
+    /// transaction.
+    #[allow(clippy::type_complexity)]
+    fn snapshot_keys_deferred(
+        &self,
+        commit: &str,
+    ) -> Result<(KeySnapshot, Option<(String, String, Vec<u8>)>), GitError> {
+        self.snapshot_keys_with_preloaded(commit, None, false)
+    }
+
+    #[allow(clippy::type_complexity)]
     fn snapshot_keys_with_preloaded(
         &self,
         commit: &str,
         preloaded: Option<(&str, &[u8])>,
         persist_listing: bool,
-    ) -> Result<KeySnapshot, GitError> {
+    ) -> Result<(KeySnapshot, Option<(String, String, Vec<u8>)>), GitError> {
         if preloaded.is_none()
             && let Some(snap) = cached_snapshot(self.repo.root(), commit)
         {
-            return Ok(snap);
+            return Ok((snap, None));
         }
-        let owned_listing: Vec<u8>;
+        let owned_listing: Option<Vec<u8>>;
         let (tree, listing): (String, &[u8]) = match preloaded {
             Some((tree, listing)) => {
                 if persist_listing {
                     self.store_tree_listing(commit, tree, listing);
                 }
+                owned_listing = None;
                 (tree.to_owned(), listing)
             }
             None => {
@@ -10006,7 +10128,7 @@ impl<'a> AttestStore<'a> {
                 // the difference between the two (2.7.31: `ls-tree -r` of vex's
                 // 50,000 entries took about a second on every fetch; the entries
                 // that change between two fetches are a few hundred).
-                owned_listing = match self.cached_tree_listing(commit, &tree, persist_listing) {
+                let l = match self.cached_tree_listing(commit, &tree, persist_listing) {
                     Some(l) => l,
                     None => {
                         let l = match crate::gix_read::ls_tree_recursive(self.repo.root(), &tree) {
@@ -10023,7 +10145,8 @@ impl<'a> AttestStore<'a> {
                         l
                     }
                 };
-                (tree, owned_listing.as_slice())
+                owned_listing = Some(l);
+                (tree, owned_listing.as_deref().unwrap_or(&[]))
             }
         };
         let records = split_ls_tree(listing);
@@ -10201,32 +10324,50 @@ impl<'a> AttestStore<'a> {
         let clean_tree = if bad.is_empty() {
             None
         } else {
-            let mut keep: Vec<u8> = Vec::new();
-            for ((mode, kind, oid, path), _) in records.iter().zip(&kept).filter(|(_, k)| **k) {
-                keep.extend_from_slice(mode);
-                keep.push(b' ');
-                keep.extend_from_slice(kind);
-                keep.push(b' ');
-                keep.extend_from_slice(oid);
-                keep.push(b'\t');
-                keep.extend_from_slice(path);
-                keep.push(0);
+            let inproc = (|| -> Option<String> {
+                let mut upserts: Vec<(&[u8], &str, &str)> = Vec::new();
+                for ((mode, _kind, oid, path), _) in records.iter().zip(&kept).filter(|(_, k)| **k)
+                {
+                    let mode_s = std::str::from_utf8(mode).ok()?;
+                    let oid_s = std::str::from_utf8(oid).ok()?;
+                    upserts.push((*path, mode_s, oid_s));
+                }
+                crate::gix_read::write_tree_entries(self.repo.root(), None, &upserts, &[])
+            })();
+            match inproc {
+                Some(t) => Some(t),
+                None => {
+                    let mut keep: Vec<u8> = Vec::new();
+                    for ((mode, kind, oid, path), _) in
+                        records.iter().zip(&kept).filter(|(_, k)| **k)
+                    {
+                        keep.extend_from_slice(mode);
+                        keep.push(b' ');
+                        keep.extend_from_slice(kind);
+                        keep.push(b' ');
+                        keep.extend_from_slice(oid);
+                        keep.push(b'\t');
+                        keep.extend_from_slice(path);
+                        keep.push(0);
+                    }
+                    let dir = tempfile::tempdir()?;
+                    let index = dir.path().join("index");
+                    self.repo
+                        .git()
+                        .args(["update-index", "-z", "--index-info"])
+                        .env("GIT_INDEX_FILE", &index)
+                        .run_with_stdin(&keep)?;
+                    let t = self
+                        .repo
+                        .git()
+                        .args(["write-tree", "--missing-ok"])
+                        .env("GIT_INDEX_FILE", &index)
+                        .run()?;
+                    Some(parse_oid(&t)?)
+                }
             }
-            let dir = tempfile::tempdir()?;
-            let index = dir.path().join("index");
-            self.repo
-                .git()
-                .args(["update-index", "-z", "--index-info"])
-                .env("GIT_INDEX_FILE", &index)
-                .run_with_stdin(&keep)?;
-            let t = self
-                .repo
-                .git()
-                .args(["write-tree", "--missing-ok"])
-                .env("GIT_INDEX_FILE", &index)
-                .run()?;
-            Some(parse_oid(&t)?)
         };
+        let tree_for_defer = tree.clone();
         let snap = KeySnapshot {
             tree,
             values,
@@ -10241,7 +10382,12 @@ impl<'a> AttestStore<'a> {
             clean_tree,
         };
         remember_snapshot(self.repo.root(), commit, &snap);
-        Ok(snap)
+        let deferred = if !persist_listing {
+            owned_listing.map(|l| (commit.to_owned(), tree_for_defer, l))
+        } else {
+            None
+        };
+        Ok((snap, deferred))
     }
 
     /// The `ls-tree -r -z` listing of `tree` (`commit`'s), from the one the
@@ -10526,7 +10672,7 @@ impl<'a> AttestStore<'a> {
         // record), so nothing is restored and no value needs reading. A
         // deletion record for a key the store still holds needs its
         // timestamp, read below.
-        let keys = self.snapshot_keys_with_preloaded(&local, None, false)?;
+        let (keys, _) = self.snapshot_keys_with_preloaded(&local, None, false)?;
         if keys
             .tombstones
             .iter()
@@ -11894,6 +12040,9 @@ impl<'a> AttestStore<'a> {
             paths.push((p, oid.as_str()));
         }
         let tree = self.tree_with(Some(&format!("{commit}^{{tree}}")), &paths, &[])?;
+        if let Some(c) = crate::gix_read::write_commit_with_tree(self.repo.root(), commit, &tree) {
+            return Ok(c);
+        }
         let raw = self.repo.git().args(["cat-file", "commit", commit]).run()?;
         let mut lines = raw.splitn(2, |b| *b == b'\n');
         let (Some(first), Some(rest)) = (lines.next(), lines.next()) else {
@@ -11923,6 +12072,20 @@ impl<'a> AttestStore<'a> {
         entries: &[(String, &str)],
         removed: &[String],
     ) -> Result<String, GitError> {
+        let base_oid = base.map(|b| b.strip_suffix("^{tree}").unwrap_or(b));
+        let upserts: Vec<(&[u8], &str, &str)> = entries
+            .iter()
+            .map(|(p, oid)| (p.as_bytes(), "100644", *oid))
+            .collect();
+        let removed_bytes: Vec<&[u8]> = removed.iter().map(String::as_bytes).collect();
+        if let Some(t) = crate::gix_read::write_tree_entries(
+            self.repo.root(),
+            base_oid,
+            &upserts,
+            &removed_bytes,
+        ) {
+            return Ok(t);
+        }
         let dir = tempfile::tempdir()?;
         let index = dir.path().join("index");
         if let Some(b) = base {
@@ -12111,22 +12274,34 @@ impl<'a> AttestStore<'a> {
             })?);
         }
         let tree = self.tree_with(Some(&format!("{local}^{{tree}}")), &paths, &records)?;
-        let mut git = self.repo.git().args([
-            "commit-tree",
-            "--no-gpg-sign",
+        let msg = format!(
+            "vci: restore {} value(s) of {remote}'s {remote_ref} lost without a deletion record",
+            entries.len()
+        );
+        let commit = match crate::gix_read::write_commit(
+            self.repo.root(),
             &tree,
-            "-p",
-            local,
-            "-m",
-            &format!(
-                "vci: restore {} value(s) of {remote}'s {remote_ref} lost without a deletion record",
-                entries.len()
-            ),
-        ]);
-        for (k, v) in IDENTITY {
-            git = git.env(k, v);
-        }
-        let commit = parse_oid(&git.run()?)?;
+            &[local],
+            &format!("{msg}\n"),
+            now_ms() / 1000,
+        ) {
+            Some(c) => c,
+            None => {
+                let mut git = self.repo.git().args([
+                    "commit-tree",
+                    "--no-gpg-sign",
+                    &tree,
+                    "-p",
+                    local,
+                    "-m",
+                    &msg,
+                ]);
+                for (k, v) in IDENTITY {
+                    git = git.env(k, v);
+                }
+                parse_oid(&git.run()?)?
+            }
+        };
         let was_covered = self.covered_commit().as_deref() == Some(local);
         self.cas_ref(
             local_ref,
@@ -12616,7 +12791,7 @@ impl<'a> AttestStore<'a> {
                 if !side && let Some((tree, listing)) = pre {
                     // Defer `vci_tree_listing` persistence so `materialize_lazy`
                     // writes it inside `mark_values_gated`'s single SQLite txn.
-                    let snap = self.snapshot_keys_with_preloaded(
+                    let (snap, _) = self.snapshot_keys_with_preloaded(
                         &tip,
                         Some((tree.as_str(), listing.as_slice())),
                         false,
@@ -12629,6 +12804,7 @@ impl<'a> AttestStore<'a> {
                         pre.as_ref().map(|(t, l)| (t.as_str(), l.as_slice())),
                         true,
                     )?
+                    .0
                 }
             };
             step("list the tip's keys", t);
@@ -12637,30 +12813,47 @@ impl<'a> AttestStore<'a> {
                 // a commit on top of it, so a push stays a fast-forward. It is
                 // made the same way every time (same tree, parent, identity
                 // and date), so later fetches merge the same commit.
-                let date = match crate::gix_read::commit_info(self.repo.root(), &tip) {
-                    Some(Some(info)) => format!("@{} +0000", info.committer_time),
-                    _ => self
-                        .repo
-                        .git()
-                        .args(["log", "-1", "--format=@%ct +0000", &tip])
-                        .run_str()?,
+                let commit_time = match crate::gix_read::commit_info(self.repo.root(), &tip) {
+                    Some(Some(info)) => Some(info.committer_time),
+                    _ => None,
                 };
-                let mut git = self.repo.git().args([
-                    "commit-tree",
-                    "--no-gpg-sign",
-                    clean,
-                    "-p",
-                    &tip,
-                    "-m",
-                    "vci: leave out entries git-meta cannot read",
-                ]);
-                for (k, v) in IDENTITY {
-                    git = git.env(k, v);
-                }
-                let git = git
-                    .env("GIT_AUTHOR_DATE", &date)
-                    .env("GIT_COMMITTER_DATE", &date);
-                let commit = parse_oid(&git.run()?)?;
+                let commit = match commit_time.and_then(|ts| {
+                    crate::gix_read::write_commit(
+                        self.repo.root(),
+                        clean,
+                        &[tip.as_str()],
+                        "vci: leave out entries git-meta cannot read\n",
+                        ts,
+                    )
+                }) {
+                    Some(c) => c,
+                    None => {
+                        let date = match commit_time {
+                            Some(ts) => format!("@{ts} +0000"),
+                            None => self
+                                .repo
+                                .git()
+                                .args(["log", "-1", "--format=@%ct +0000", &tip])
+                                .run_str()?,
+                        };
+                        let mut git = self.repo.git().args([
+                            "commit-tree",
+                            "--no-gpg-sign",
+                            clean,
+                            "-p",
+                            &tip,
+                            "-m",
+                            "vci: leave out entries git-meta cannot read",
+                        ]);
+                        for (k, v) in IDENTITY {
+                            git = git.env(k, v);
+                        }
+                        let git = git
+                            .env("GIT_AUTHOR_DATE", &date)
+                            .env("GIT_COMMITTER_DATE", &date);
+                        parse_oid(&git.run()?)?
+                    }
+                };
                 self.cas_ref(
                     &tracking,
                     Some(&commit),
@@ -12911,6 +13104,7 @@ impl<'a> AttestStore<'a> {
                         cold_ff.as_ref().map(|(l, _, _)| l.as_str()),
                         listing_ref,
                         &last_fetched,
+                        for_push && !side,
                         report,
                     ) {
                         Ok(m) => m,
@@ -12989,6 +13183,7 @@ impl<'a> AttestStore<'a> {
                             None,
                             listing_ref,
                             &last_fetched,
+                            for_push && !side,
                             report,
                         )
                         .unwrap_or(None);
@@ -13161,8 +13356,8 @@ impl<'a> AttestStore<'a> {
                     false
                 };
             let t = std::time::Instant::now();
-            if !skip_post_serialize
-                && self
+            let post_serialize_moved = if !skip_post_serialize {
+                let moved = self
                     .serialize_checked(
                         &mut session,
                         &local_ref,
@@ -13170,18 +13365,24 @@ impl<'a> AttestStore<'a> {
                         deferred_local_complete.as_deref(),
                         None,
                     )?
-                    .0
-            {
-                deferred_local_complete = None;
-            }
+                    .0;
+                if moved {
+                    deferred_local_complete = None;
+                }
+                moved
+            } else {
+                false
+            };
             step("serialize after the merge", t);
             let t = std::time::Instant::now();
-            if lazy.as_ref().is_none_or(|m| m.merged)
+            let adopted_tip = if lazy.as_ref().is_none_or(|m| m.merged)
                 && !side
                 && let Some(tip) = &tip_now
             {
-                self.adopt_equal_tip(&local_ref, tip)?;
-            }
+                self.adopt_equal_tip(&local_ref, tip)?
+            } else {
+                false
+            };
             step("adopt an equal tip", t);
             let t = std::time::Instant::now();
             let implicit = match (&lazy, &before) {
@@ -13210,7 +13411,16 @@ impl<'a> AttestStore<'a> {
             }
             if let Some(m) = lazy {
                 cold_lazy_done = (store_empty || cold_ff_active) && !m.merged && restored_refs == 0;
-                lazy_to_commit = Some(m.to_commit);
+                if !post_serialize_moved && !adopted_tip && m.parent_is_tip {
+                    local_parent_is_tip = true;
+                }
+                lazy_to_commit = if post_serialize_moved {
+                    None
+                } else if adopted_tip {
+                    tip_now.clone()
+                } else {
+                    Some(m.to_commit)
+                };
                 deferred_local_complete = None;
             }
         } else {
@@ -13288,9 +13498,12 @@ impl<'a> AttestStore<'a> {
             (None, None)
         };
         // Exact post-round `local_ref` OID when no merge/post-serialize/restore
-        // moved it after `local_now` was observed.
+        // moved it after `local_now` was observed, or when `materialize_lazy`
+        // left `local_ref` at `lazy_to_commit` without post-serialization.
         let round_local_now = if for_push && (!found || materialized) {
             local_now
+        } else if for_push && local_parent_is_tip {
+            lazy_to_commit
         } else {
             None
         };
@@ -14640,6 +14853,7 @@ impl<'a> AttestStore<'a> {
         cold_ancestor_ff: Option<&str>,
         deferred_listing: Option<(&str, &str, &[u8])>,
         last_fetched: &[String],
+        linear_parent_tip: bool,
         report: &mut Report,
     ) -> Result<Option<Materialized>, GitError> {
         let cold_from_empty = store_empty_hint || cold_ancestor_ff.is_some();
@@ -14768,7 +14982,14 @@ impl<'a> AttestStore<'a> {
                 }
                 None => (None, tip.to_owned(), false),
                 Some(l) if self.is_ancestor(l, tip)? => (Some(l.clone()), tip.to_owned(), false),
-                Some(l) => match self.merge_from_paths(remote, l, tip, tip_snap, last_fetched) {
+                Some(l) => match self.merge_from_paths(
+                    remote,
+                    l,
+                    tip,
+                    tip_snap,
+                    last_fetched,
+                    linear_parent_tip,
+                ) {
                     Err(e) => {
                         if timed {
                             vci_core::timing_line!("materialize: merging from paths failed: {e}");
@@ -14785,22 +15006,30 @@ impl<'a> AttestStore<'a> {
         };
         part(if merged { "merge commit" } else { "base" });
         let merged_snap;
+        let mut merged_deferred_listing: Option<(String, String, Vec<u8>)> = None;
         // How many values the merge left out for their deletion records.
         let mut settled = 0;
         let to_snap = if merged {
-            let mut snap = self.snapshot_keys(&to_commit)?;
+            let (mut snap, mut deferred) = self.snapshot_keys_deferred(&to_commit)?;
             if let Some((commit, n)) =
                 self.settle_value_and_record(remote, &to_commit, &snap, tip_snap)?
             {
                 settled = n;
                 to_commit = commit;
-                snap = self.snapshot_keys(&to_commit)?;
+                let (s2, d2) = self.snapshot_keys_deferred(&to_commit)?;
+                snap = s2;
+                deferred = d2;
             }
+            merged_deferred_listing = deferred;
             merged_snap = snap;
             &merged_snap
         } else {
             tip_snap
         };
+        let effective_listing: Option<(&str, &str, &[u8])> = merged_deferred_listing
+            .as_ref()
+            .map(|(c, t, l)| (c.as_str(), t.as_str(), l.as_slice()))
+            .or(deferred_listing);
         part("list the merged tree's keys");
         let mut values: std::borrow::Cow<'_, BTreeMap<Key, String>> =
             std::borrow::Cow::Owned(BTreeMap::new());
@@ -15118,7 +15347,7 @@ impl<'a> AttestStore<'a> {
                             Self::delete_deletion_records_in_tx(tx, db_path, &dropped_records)?;
                         }
                         dropped_applied_in_tx = true;
-                        if let Some((c, tree, listing)) = deferred_listing
+                        if let Some((c, tree, listing)) = effective_listing
                             && (schema_init || Self::tree_cache_schema(tx).is_ok())
                         {
                             if !schema_init {
@@ -15280,7 +15509,7 @@ impl<'a> AttestStore<'a> {
         if !dropped_applied_in_tx && !dropped_records.is_empty() {
             self.delete_deletion_records(&dropped_records)?;
         }
-        if !listing_written_in_tx && let Some((c, tree, listing)) = deferred_listing {
+        if !listing_written_in_tx && let Some((c, tree, listing)) = effective_listing {
             self.store_tree_listing(c, tree, listing);
         }
         part(&format!(
@@ -15334,6 +15563,7 @@ impl<'a> AttestStore<'a> {
             without_record,
             up_to_date,
             to_commit,
+            parent_is_tip: merged && linear_parent_tip,
         }))
     }
 
@@ -15352,6 +15582,7 @@ impl<'a> AttestStore<'a> {
         tip: &str,
         tip_snap: &KeySnapshot,
         last_fetched: &[String],
+        linear_parent_tip: bool,
     ) -> Result<Result<(String, Option<String>), String>, GitError> {
         use git_meta_lib::tree::merge::{
             merge_tombstones, three_way_merge, two_way_merge_no_common_ancestor,
@@ -15370,7 +15601,7 @@ impl<'a> AttestStore<'a> {
         // 18 s a round reading every key of three trees for a few thousand
         // changes. Any path both sides changed takes git-meta's merge below.
         if let Some(b) = &base
-            && let Some(commit) = self.merge_disjoint(b, local, tip)?
+            && let Some(commit) = self.merge_disjoint(b, local, tip, linear_parent_tip)?
         {
             return Ok(Ok((commit, rebased)));
         }
@@ -15541,21 +15772,35 @@ impl<'a> AttestStore<'a> {
             entries.push((p, &t.email));
         }
         let tree = self.tree_with(None, &entries, &[])?;
-        let mut git = self.repo.git().args([
-            "commit-tree",
-            "--no-gpg-sign",
+        let parents: &[&str] = if linear_parent_tip {
+            &[tip]
+        } else {
+            &[local, tip]
+        };
+        let commit = match crate::gix_read::write_commit(
+            self.repo.root(),
             &tree,
-            "-p",
-            local,
-            "-p",
-            tip,
-            "-m",
-            "materialize",
-        ]);
-        for (k, v) in IDENTITY {
-            git = git.env(k, v);
-        }
-        Ok(Ok((parse_oid(&git.run()?)?, rebased)))
+            parents,
+            "materialize\n",
+            now_ms() / 1000,
+        ) {
+            Some(c) => c,
+            None => {
+                let mut git = self
+                    .repo
+                    .git()
+                    .args(["commit-tree", "--no-gpg-sign", &tree]);
+                for p in parents {
+                    git = git.args(["-p", p]);
+                }
+                git = git.args(["-m", "materialize"]);
+                for (k, v) in IDENTITY {
+                    git = git.env(k, v);
+                }
+                parse_oid(&git.run()?)?
+            }
+        };
+        Ok(Ok((commit, rebased)))
     }
 
     /// The merge commit `merged` (whose tree `snap` lists; `tip_snap`, the
@@ -15843,7 +16088,46 @@ impl<'a> AttestStore<'a> {
         base: &str,
         local: &str,
         tip: &str,
+        linear_parent_tip: bool,
     ) -> Result<Option<String>, GitError> {
+        let parents: &[&str] = if linear_parent_tip {
+            &[tip]
+        } else {
+            &[local, tip]
+        };
+        if let Some(res) = crate::gix_read::merge_disjoint_and_commit(
+            self.repo.root(),
+            base,
+            local,
+            tip,
+            parents,
+            "materialize\n",
+            now_ms() / 1000,
+        ) {
+            match res {
+                crate::gix_read::DisjointMergeResult::Conflict { differing } => {
+                    if vci_core::metrics::on() {
+                        vci_core::timing_line!(
+                            "materialize: {differing} path(s) changed differently on both sides; git-meta merges"
+                        );
+                    }
+                    return Ok(None);
+                }
+                crate::gix_read::DisjointMergeResult::Merged {
+                    commit_oid,
+                    both_count,
+                    differing_records,
+                } => {
+                    if both_count > 0 && vci_core::metrics::on() {
+                        vci_core::timing_line!(
+                            "materialize: {both_count} path(s) both sides changed take ours ({differing_records} deletion record(s) they wrote differently)"
+                        );
+                    }
+                    LAST_MERGE.with(|m| m.set(Some("git")));
+                    return Ok(Some(commit_oid));
+                }
+            }
+        }
         // path -> the blob id it had before the change and has after it
         // (all zeros: absent).
         let changed = |to: &str| -> Result<Option<BTreeMap<Vec<u8>, PathChange>>, GitError> {
@@ -16037,17 +16321,14 @@ impl<'a> AttestStore<'a> {
             return Ok(None);
         };
         LAST_MERGE.with(|m| m.set(Some("git")));
-        let mut git = self.repo.git().args([
-            "commit-tree",
-            "--no-gpg-sign",
-            &tree,
-            "-p",
-            local,
-            "-p",
-            tip,
-            "-m",
-            "materialize",
-        ]);
+        let mut git = self
+            .repo
+            .git()
+            .args(["commit-tree", "--no-gpg-sign", &tree]);
+        for p in parents {
+            git = git.args(["-p", p]);
+        }
+        git = git.args(["-m", "materialize"]);
         for (k, v) in IDENTITY {
             git = git.env(k, v);
         }
@@ -16532,22 +16813,23 @@ impl<'a> AttestStore<'a> {
     /// local ref at the tip itself. The next fetch is then a fast-forward
     /// (merged incrementally) instead of another merge, and a push has
     /// nothing to send rather than the old history merged back in.
-    fn adopt_equal_tip(&self, local_ref: &str, tip: &str) -> Result<(), GitError> {
+    fn adopt_equal_tip(&self, local_ref: &str, tip: &str) -> Result<bool, GitError> {
         let Some(local) = self.read_ref(local_ref)? else {
-            return Ok(());
+            return Ok(false);
         };
         if local == tip {
-            return Ok(());
+            return Ok(false);
         }
         if self.commit_tree_oid(&local)? != self.commit_tree_oid(tip)? {
-            return Ok(());
+            return Ok(false);
         }
         self.cas_ref(
             local_ref,
             Some(tip),
             &local,
             "vci: the merge holds exactly the fetched tip",
-        )
+        )?;
+        Ok(true)
     }
 
     /// The records of `git diff-tree -r -z` raw output: `[status, old mode,
@@ -17600,38 +17882,21 @@ impl<'a> AttestStore<'a> {
             email: "unknown".to_owned(),
         };
         let bytes = serde_json::to_vec(&t).map_err(|e| GitError::Parse(e.to_string()))?;
-        let blob = parse_oid(
-            &self
-                .repo
-                .git()
-                .args(["hash-object", "-w", "--stdin"])
-                .run_with_stdin(&bytes)?,
-        )?;
-        let dir = tempfile::tempdir()?;
-        let index = dir.path().join("index");
-        self.repo
-            .git()
-            .args(["read-tree", pushed])
-            .env("GIT_INDEX_FILE", &index)
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .run()?;
-        for p in &paths {
-            self.repo
-                .git()
-                .args(["update-index", "--add", "--cacheinfo"])
-                .arg(format!("100644,{blob},{p}"))
-                .env("GIT_INDEX_FILE", &index)
-                .run()?;
-        }
-        let tree = parse_oid(
-            &self
-                .repo
-                .git()
-                .args(["write-tree", "--missing-ok"])
-                .env("GIT_INDEX_FILE", &index)
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .run()?,
-        )?;
+        let blob = match crate::gix_read::write_blobs(self.repo.root(), &[bytes.as_slice()])
+            .and_then(|mut v| v.pop())
+        {
+            Some(oid) => oid,
+            None => parse_oid(
+                &self
+                    .repo
+                    .git()
+                    .args(["hash-object", "-w", "--stdin"])
+                    .run_with_stdin(&bytes)?,
+            )?,
+        };
+        let entries: Vec<(String, &str)> =
+            paths.iter().map(|p| (p.clone(), blob.as_str())).collect();
+        let tree = self.tree_with(Some(pushed), &entries, &[])?;
         let commit = if let Some(Some(info)) =
             crate::gix_read::commit_info(self.repo.root(), pushed)
             && let Some(c) = crate::gix_read::write_commit(
@@ -17689,6 +17954,8 @@ impl<'a> AttestStore<'a> {
         let session = self.session()?;
         let records = guarded("reading the store", || session.store().get_all_tombstones())?;
         drop(session);
+        let mut to_write: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         for r in records {
             let t = Tombstone {
                 timestamp: r.timestamp,
@@ -17697,12 +17964,27 @@ impl<'a> AttestStore<'a> {
             let Some(id) = tombstone_blob_id(&t, like) else {
                 continue;
             };
-            if !wanted.contains(&id) || written.contains(&id) {
+            if !wanted.contains(&id) || !seen.insert(id.clone()) {
                 continue;
             }
             let Ok(bytes) = serde_json::to_vec(&t) else {
                 continue;
             };
+            to_write.push((id, bytes));
+        }
+        if to_write.is_empty() {
+            return Ok(written);
+        }
+        let payloads: Vec<&[u8]> = to_write.iter().map(|(_, b)| b.as_slice()).collect();
+        if let Some(oids) = crate::gix_read::write_blobs(self.repo.root(), &payloads) {
+            for ((expected, _), actual) in to_write.iter().zip(oids) {
+                if actual == *expected {
+                    written.insert(actual);
+                }
+            }
+            return Ok(written);
+        }
+        for (id, bytes) in to_write {
             let out = self
                 .repo
                 .git()

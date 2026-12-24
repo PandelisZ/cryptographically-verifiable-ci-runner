@@ -1743,3 +1743,144 @@ fn push_after_prune_bulk_deletes_expired_tombstones_with_unpublished_and_pushes_
         .unwrap();
     assert_eq!(remaining_tombs, 2);
 }
+
+#[test]
+fn cold_fetch_publishes_atomic_wal_db_and_diverged_push_merges_in_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let bare = dir.path().join("origin.git");
+    let seed = dir.path().join("seed");
+    let clone_a = dir.path().join("clone_a");
+    let clone_b = dir.path().join("clone_b");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&seed).unwrap();
+    std::fs::create_dir_all(&clone_a).unwrap();
+    std::fs::create_dir_all(&clone_b).unwrap();
+
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    git(&seed, &["init", "-b", "main"]);
+    git(&seed, &["config", "user.email", "t@e"]);
+    git(&seed, &["config", "user.name", "T"]);
+    std::fs::write(seed.join("f.txt"), "hello\n").unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "init"]);
+    git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&seed, &["push", "-u", "origin", "main"]);
+
+    let seed_repo = open_repo(&seed);
+    let seed_store = AttestStore::new(&seed_repo);
+    {
+        let g = seed_store.batch().unwrap();
+        for i in 0..8u8 {
+            seed_store
+                .put(
+                    &format!("tests/u{i}.test.ts"),
+                    "0123456789abcdef",
+                    &format!("{:064x}", i + 1),
+                    b"att",
+                )
+                .unwrap();
+        }
+        g.finish().unwrap();
+    }
+    assert_eq!(
+        seed_store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    // Cold clone A fetches via in-process pack indexing + atomic temp-file SQLite publish.
+    git(&clone_a, &["clone", bare.to_str().unwrap(), "."]);
+    let repo_a = open_repo(&clone_a);
+    let store_a = AttestStore::new(&repo_a);
+    assert!(store_a.fetch(Some("origin")).unwrap().found);
+
+    // Verify WAL == 0 B, no lingering `-wal`/`-shm`, WAL journal_mode, user_version == 6, integrity_check == ok.
+    let db_path = clone_a.join(".git/git-meta.sqlite");
+    assert!(db_path.exists());
+    assert_eq!(
+        std::fs::metadata(clone_a.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len()),
+        0
+    );
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let mode: String = db
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        let ver: i32 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let integrity: String = db
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+        assert_eq!(ver, 6);
+        assert_eq!(integrity, "ok");
+    }
+    git(&clone_a, &["fsck", "--full"]);
+
+    // Clone B fetches the same base, then both clones concurrently delete u0/u1
+    // (differing deletion record timestamps) plus disjoint additions u10 vs u11.
+    git(&clone_b, &["clone", bare.to_str().unwrap(), "."]);
+    let repo_b = open_repo(&clone_b);
+    let store_b = AttestStore::new(&repo_b);
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+
+    for e in store_b.list(Some("tests/u0.test.ts")).unwrap() {
+        assert!(store_b.remove(&e).unwrap());
+    }
+    store_b
+        .put(
+            "tests/u11.test.ts",
+            "0123456789abcdef",
+            &format!("{:064x}", 111),
+            b"b11",
+        )
+        .unwrap();
+    assert_eq!(
+        store_b.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+    let remote_tip_before = git(&bare, &["rev-parse", "refs/meta/main"]);
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    for e in store_a.list(Some("tests/u0.test.ts")).unwrap() {
+        assert!(store_a.remove(&e).unwrap());
+    }
+    store_a
+        .put(
+            "tests/u10.test.ts",
+            "0123456789abcdef",
+            &format!("{:064x}", 110),
+            b"a10",
+        )
+        .unwrap();
+    assert_eq!(
+        store_a.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+    assert_eq!(vci_git::meta::last_merge_kind(), Some("git"));
+
+    // Verify pushed commit is a 1-parent linear fast-forward on `remote_tip_before`
+    // and passes `git fsck --full` on both clone and bare remote.
+    let pushed_parents = git(
+        &bare,
+        &["rev-list", "--parents", "-n", "1", "refs/meta/main"],
+    );
+    let parts: Vec<&str> = pushed_parents.split_whitespace().collect();
+    assert_eq!(
+        parts.len(),
+        2,
+        "expected 1-parent linear push commit: {pushed_parents}"
+    );
+    assert_eq!(parts[1], remote_tip_before);
+    git(&clone_a, &["fsck", "--full"]);
+    git(&bare, &["fsck", "--full"]);
+
+    // Verify clone B sees u10, u11, and u0 deleted after fetching.
+    assert!(store_b.fetch(Some("origin")).unwrap().found);
+    assert!(store_b.list(Some("tests/u0.test.ts")).unwrap().is_empty());
+    assert_eq!(store_b.list(Some("tests/u10.test.ts")).unwrap().len(), 1);
+    assert_eq!(store_b.list(Some("tests/u11.test.ts")).unwrap().len(), 1);
+}
