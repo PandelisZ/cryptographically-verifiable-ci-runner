@@ -9,7 +9,10 @@
 set -euo pipefail
 
 gocache=$(go env GOCACHE)
-count=$(find "$gocache" -mindepth 2 -maxdepth 2 -type f 2>/dev/null | wc -l)
+count=0
+if [ -n "$gocache" ] && [ -d "$gocache" ]; then
+  count=$(( $( (find "$gocache" -mindepth 2 -maxdepth 2 -type f 2>/dev/null || true) | wc -l ) ))
+fi
 if [ "$count" -lt 500 ]; then
   echo "ci-warm-gocache: GOCACHE has $count entries (< 500); warming Go stdlib"
   (cd fixtures/go-abcd && go test -run='^$' ./...)
