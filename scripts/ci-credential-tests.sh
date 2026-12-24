@@ -70,90 +70,44 @@ fi
 
 fail=0
 
-hang_test="a_token_command_that_hangs_is_stopped_and_fails_open"
-"$libsql_bin" tokens_are_sent_and_never_shown a_token_command_supplies_the_token --nocapture &
-pid_libsql=$!
-"$cred_bin" "$hang_test" --exact &
-pid_hang=$!
-
 # When CI restored a GOCACHE that already holds the vci-overlaid Go stdlib for
 # this checkout (VCI_GO_OVERLAY_WARM=1), skip the phase-1 serial gate and
-# launch the full LPT worker pool at t=0. On a cold or unverified GOCACHE, run
+# launch all three test binaries at t=0. On a cold or unverified GOCACHE, run
 # one short Go-backed test alone first so the overlaid stdlib (internal/testlog
 # + os/time hooks) is compiled once instead of concurrently.
-warm_skip=""
+select_args=(--test-threads=3)
 if [ "${VCI_GO_OVERLAY_WARM:-0}" != "1" ]; then
   echo "ci-credential-tests: Go overlay cache cold; running phase-1 overlay warmup"
   warm_skip="nothing_configured_is_git_meta"
   "$select_bin" "$warm_skip" --exact || fail=1
+  select_args+=(--skip "$warm_skip")
 else
-  echo "ci-credential-tests: Go overlay cache hit; launching LPT worker pool at t=0"
+  echo "ci-credential-tests: Go overlay cache hit; launching credential binaries at t=0"
 fi
 
-# Dynamically discover every test in store_credential and store_select so new
-# tests are picked up automatically, then schedule longest-processing-time
-# first across a 4-worker pool to eliminate oversubscription and idle tails.
-run_one() {
-  local item=$1
-  local bin name out rc
-  IFS=$'\t' read -r bin name <<<"$item"
-  out=$(mktemp)
-  rc=0
-  "$bin" --exact "$name" --test-threads=1 >"$out" 2>&1 || rc=$?
-  cat "$out"
-  rm -f "$out"
-  return "$rc"
-}
-export -f run_one
+# Run store_credential in one process so all 14 tests share a single JWT-checking
+# sqld instance via OnceLock instead of starting 14 servers, and give it enough
+# threads to overlap the 10 fail-open tests' write-retry backoff sleeps and the
+# hang/warm-up sleeps concurrently alongside store_select and libsql.
+out_libsql=$(mktemp)
+out_cred=$(mktemp)
+out_select=$(mktemp)
+trap 'rm -f "$json" "$err_log" "$out_libsql" "$out_cred" "$out_select"' EXIT
 
-jobs=${CARGO_TEST_JOBS:-$(nproc 2>/dev/null || echo 4)}
-python3 - "$cred_bin" "$select_bin" "$hang_test" "$warm_skip" <<'PY' \
-  | xargs -0 -n1 -P "$jobs" bash -c 'run_one "$1"' _ || fail=1
-import subprocess, sys
+"$libsql_bin" tokens_are_sent_and_never_shown a_token_command_supplies_the_token --nocapture >"$out_libsql" 2>&1 &
+pid_libsql=$!
 
-cred_bin, select_bin, hang_test, warm_skip = sys.argv[1:5]
+cred_threads=${CARGO_TEST_CRED_THREADS:-10}
+"$cred_bin" --test-threads="$cred_threads" >"$out_cred" 2>&1 &
+pid_cred=$!
 
-def list_tests(exe):
-    out = subprocess.check_output([exe, "--list"], text=True)
-    tests = []
-    for line in out.splitlines():
-        if line.endswith(": test"):
-            tests.append(line[:-6])
-    return tests
-
-priority = {
-    "a_token_command_that_fails_fails_open_exit_empty_and_missing": 0,
-    "a_token_command_that_fails_fails_open_multiline_output": 1,
-    "the_token_command_supplies_the_token_and_nothing_else_sees_it": 2,
-    "a_token_command_that_fails_fails_open_query_and_passphrase": 3,
-    "a_local_file_url_with_a_query_is_refused_and_never_printed": 4,
-    "a_token_command_that_fails_fails_open_pipeline_and_wrapper": 5,
-    "an_environment_token_is_never_sent_to_a_url_from_vci_toml": 6,
-    "a_password_in_vci_toml_is_refused_and_never_printed": 7,
-    "the_environment_overrides_vci_toml_with_a_warning": 8,
-    "the_store_url_reaches_no_test_and_no_output": 9,
-    "a_url_in_vci_store_is_refused_and_never_printed": 10,
-    "an_unknown_store_fails_open": 11,
-    "postgres_without_a_url_fails_open": 12,
-    "nothing_configured_is_git_meta": 13,
-    "a_plan_that_runs_everything_never_runs_the_token_command": 99,
-}
-
-items = []
-for name in list_tests(cred_bin):
-    if name == hang_test:
-        continue
-    items.append((priority.get(name, 20), cred_bin, name))
-for name in list_tests(select_bin):
-    if warm_skip and name == warm_skip:
-        continue
-    items.append((priority.get(name, 25), select_bin, name))
-
-items.sort(key=lambda x: (x[0], x[2]))
-for _, exe, name in items:
-    sys.stdout.write(f"{exe}\t{name}\0")
-PY
+"$select_bin" "${select_args[@]}" >"$out_select" 2>&1 &
+pid_select=$!
 
 wait "$pid_libsql" || fail=1
-wait "$pid_hang" || fail=1
+cat "$out_libsql"
+wait "$pid_select" || fail=1
+cat "$out_select"
+wait "$pid_cred" || fail=1
+cat "$out_cred"
 exit "$fail"

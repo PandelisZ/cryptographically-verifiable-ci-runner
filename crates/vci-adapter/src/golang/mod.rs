@@ -2957,71 +2957,90 @@ fn decode_cached_package(
     })
 }
 
-impl Adapter for GoAdapter {
-    fn name(&self) -> &'static str {
-        "go"
+fn fast_list_env_ok(
+    go_bin: &OsString,
+    project_dir: &Utf8Path,
+    env: &ChildEnv,
+) -> Result<(), &'static str> {
+    if !project_dir.is_absolute()
+        || project_dir.canonicalize_utf8().ok().as_deref() != Some(project_dir)
+    {
+        return Err("non-canonical project_dir");
     }
-
-    fn project_dir(&self) -> &Utf8Path {
-        &self.project_dir
+    if resolve_native_executable(go_bin, env).is_none() {
+        return Err("go binary unavailable");
     }
-
-    /// Packages under the project dir with test files (`go list -json ./...`,
-    /// only the fields listing needs: [`LIST_FIELDS`]). Any error (a broken
-    /// package, no module) is an error, so `vci plan` runs everything.
-    fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
-        let cache_parts = self.go_cache_key_parts(env);
-        let list_key = cache_parts
-            .as_ref()
-            .map(|p| p.finish_tagged(self, GO_LIST_CACHE_TAG));
-        if let Some(key) = &list_key
-            && let Some(cached) = self.read_list_cache(key, env)
-        {
-            return Ok(cached);
-        }
-
-        let probe_key = cache_parts
-            .as_ref()
-            .map(|p| p.finish_tagged(self, GO_PROBE_CACHE_TAG));
-        let mod_key = cache_parts
-            .as_ref()
-            .map(|p| p.finish_tagged(self, GO_MODULES_CACHE_TAG));
-        let need_mod_prefetch = mod_key
-            .as_ref()
-            .is_some_and(|mk| self.read_modules_cache(mk, env).is_none());
-
-        let tctx = vci_core::trace::capture();
-        let (out, probed) = std::thread::scope(|sc| {
-            let probe_handle = probe_key.as_ref().map(|pk| {
-                let pk = pk.clone();
-                let tctx = &tctx;
-                sc.spawn(move || {
-                    let _e = tctx.enter();
-                    self.probe_with_key(env, Some(pk)).ok()
-                })
-            });
-            let mod_handle = need_mod_prefetch.then(|| {
-                let mk = mod_key.clone();
-                let pk = probe_key.clone();
-                let tctx = &tctx;
-                sc.spawn(move || {
-                    let _e = tctx.enter();
-                    let _ = self.installed_externals_with_key(mk, env, pk);
-                })
-            });
-
-            let mut cmd = self.go_cmd(env);
-            cmd.args(["list", &format!("-json={}", LIST_FIELDS.join(",")), "./..."]);
-            let out = self.output(&mut cmd);
-
-            let probed = probe_handle
-                .and_then(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
-            if let Some(h) = mod_handle {
-                h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    if let Some(gf) = env_var_pub(env, "GOFLAGS")
+        && !gf.to_string_lossy().trim().is_empty()
+    {
+        return Err("non-empty GOFLAGS");
+    }
+    if let Some(ge) = env_var_pub(env, "GOEXPERIMENT")
+        && !ge.to_string_lossy().trim().is_empty()
+    {
+        return Err("non-empty GOEXPERIMENT");
+    }
+    let gowork_off = match env_var_pub(env, "GOWORK") {
+        None => false,
+        Some(v) => {
+            let s = v.to_string_lossy();
+            if s.is_empty() {
+                false
+            } else if s == "off" {
+                true
+            } else {
+                return Err("non-empty GOWORK");
             }
-            (out, probed)
-        });
-        let out = out?;
+        }
+    };
+    if !gowork_off {
+        for ancestor in project_dir.ancestors() {
+            match std::fs::symlink_metadata(ancestor.join("go.work")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return Err("ancestor go.work present"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fast_list_probed_ok(go: &GoEnv) -> Result<(), &'static str> {
+    let get = |k: &str| go.vars.get(k).map(String::as_str).unwrap_or("");
+    let gowork = get("GOWORK");
+    if !gowork.is_empty() && gowork != "off" {
+        return Err("probed GOWORK active");
+    }
+    if !get("GOFLAGS").trim().is_empty() {
+        return Err("probed GOFLAGS non-empty");
+    }
+    if !get("GOEXPERIMENT").trim().is_empty() {
+        return Err("probed GOEXPERIMENT non-empty");
+    }
+    if get("GOOS") != get("GOHOSTOS") || get("GOARCH") != get("GOHOSTARCH") {
+        return Err("cross-compiled GOOS/GOARCH");
+    }
+    if get("GOROOT").is_empty() {
+        return Err("empty GOROOT");
+    }
+    Ok(())
+}
+
+impl GoAdapter {
+    #[cfg(test)]
+    fn try_fast_list_scan(&self, env: &ChildEnv) -> Result<Vec<Utf8PathBuf>, &'static str> {
+        fast_list_env_ok(&self.go, &self.project_dir, env)?;
+        golist::scan_module_test_dirs(
+            &self.project_dir,
+            GO_LIST_MAX_DIRS,
+            GO_LIST_MAX_GO_FILES,
+            GO_LIST_MAX_GO_BYTES,
+        )
+    }
+
+    fn run_live_go_list(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
+        let mut cmd = self.go_cmd(env);
+        cmd.args(["list", &format!("-json={}", LIST_FIELDS.join(",")), "./..."]);
+        let out = self.output(&mut cmd)?;
         let pkgs = golist::parse_packages(&String::from_utf8_lossy(&out.stdout)).map_err(|e| {
             AdapterError::Parse {
                 what: "go list -json ./...".into(),
@@ -3062,6 +3081,113 @@ impl Adapter for GoAdapter {
         }
         files.sort_by(|a, b| a.abs.cmp(&b.abs));
         files.dedup();
+        Ok(files)
+    }
+}
+
+impl Adapter for GoAdapter {
+    fn name(&self) -> &'static str {
+        "go"
+    }
+
+    fn project_dir(&self) -> &Utf8Path {
+        &self.project_dir
+    }
+
+    /// Packages under the project dir with test files. Uses a strictly
+    /// fail-closed pure-Rust scanner on clean modules (validated against live
+    /// `go env` and `go list -m`) and falls back immediately to
+    /// `go list -json=... ./...` ([`LIST_FIELDS`]) on any non-trivial
+    /// condition. Any error (a broken package, no module) is an error, so
+    /// `vci plan` runs everything.
+    fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
+        let cache_parts = self.go_cache_key_parts(env);
+        let list_key = cache_parts
+            .as_ref()
+            .map(|p| p.finish_tagged(self, GO_LIST_CACHE_TAG));
+        if let Some(key) = &list_key
+            && let Some(cached) = self.read_list_cache(key, env)
+        {
+            return Ok(cached);
+        }
+
+        let probe_key = cache_parts
+            .as_ref()
+            .map(|p| p.finish_tagged(self, GO_PROBE_CACHE_TAG));
+        let mod_key = cache_parts
+            .as_ref()
+            .map(|p| p.finish_tagged(self, GO_MODULES_CACHE_TAG));
+        let need_mod_prefetch = mod_key
+            .as_ref()
+            .is_some_and(|mk| self.read_modules_cache(mk, env).is_none());
+        let env_fast_ok = fast_list_env_ok(&self.go, &self.project_dir, env).is_ok();
+
+        let tctx = vci_core::trace::capture();
+        let (files_res, probed) = std::thread::scope(|sc| {
+            let probe_handle = (env_fast_ok || probe_key.is_some()).then(|| {
+                let pk = probe_key.clone();
+                let tctx = &tctx;
+                sc.spawn(move || {
+                    let _e = tctx.enter();
+                    self.probe_with_key(env, pk).ok()
+                })
+            });
+            let mod_handle = need_mod_prefetch.then(|| {
+                let mk = mod_key.clone();
+                let pk = probe_key.clone();
+                let tctx = &tctx;
+                sc.spawn(move || {
+                    let _e = tctx.enter();
+                    self.installed_externals_with_key(mk, env, pk).is_ok()
+                })
+            });
+
+            let fast_dirs = if env_fast_ok {
+                let _s = vci_core::span!(info, "vci.adapter.go_fast_list");
+                golist::scan_module_test_dirs(
+                    &self.project_dir,
+                    GO_LIST_MAX_DIRS,
+                    GO_LIST_MAX_GO_FILES,
+                    GO_LIST_MAX_GO_BYTES,
+                )
+                .ok()
+            } else {
+                None
+            };
+
+            if let Some(dirs) = fast_dirs {
+                let probed = probe_handle
+                    .and_then(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+                let mod_ok = mod_handle
+                    .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                    .unwrap_or(true);
+                if mod_ok
+                    && probed
+                        .as_ref()
+                        .is_some_and(|go| fast_list_probed_ok(go).is_ok())
+                {
+                    let files = dirs
+                        .into_iter()
+                        .map(|abs| ListedFile {
+                            abs,
+                            project: String::new(),
+                        })
+                        .collect();
+                    (Ok(files), probed)
+                } else {
+                    (self.run_live_go_list(env), probed)
+                }
+            } else {
+                let res = self.run_live_go_list(env);
+                let probed = probe_handle
+                    .and_then(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+                if let Some(h) = mod_handle {
+                    let _ = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+                }
+                (res, probed)
+            }
+        });
+        let files = files_res?;
         if let Some(key) = &list_key
             && let Some(go) = probed
             && let Some(goroot) = go.vars.get("GOROOT")
@@ -3831,7 +3957,7 @@ replace ( example.com/inline => ./inline )
         let tv_a = a.tool_versions_with_env(&env).unwrap();
         let ext_a = a.installed_externals(&env).unwrap();
         let list_a = a.list_test_files(&env).unwrap();
-        assert_eq!(a.spawns.load(Ordering::Relaxed), 3);
+        assert_eq!(a.spawns.load(Ordering::Relaxed), 2);
         assert_eq!(list_a.len(), 2);
 
         // Verify portable XDG cache entries exist and contain zero clone_a paths.
@@ -4786,12 +4912,15 @@ replace ( example.com/inline => ./inline )
         let files = a1.list_test_files(&env1).unwrap();
         assert_eq!(files.len(), 1);
         let spawns_after_list = a1.spawns.load(Ordering::Relaxed);
-        assert_eq!(spawns_after_list, 3);
+        assert_eq!(
+            spawns_after_list, 2,
+            "clean module uses fast-path list (0 go list ./... spawns) while prefetching probe + modules"
+        );
         let _tv = a1.tool_versions_with_env(&env1).unwrap();
         let _ext = a1.installed_externals(&env1).unwrap();
         assert_eq!(
             a1.spawns.load(Ordering::Relaxed),
-            3,
+            2,
             "tool_versions and installed_externals must hit prefetched probe/modules with 0 extra spawns"
         );
 
@@ -4809,8 +4938,493 @@ replace ( example.com/inline => ./inline )
         });
         assert_eq!(
             a2.spawns.load(Ordering::Relaxed),
-            3,
-            "concurrent list_test_files + resolve must single-flight to strictly 3 go spawns"
+            2,
+            "concurrent list_test_files + resolve must single-flight to strictly 2 go spawns on fast-path"
         );
+    }
+
+    #[test]
+    fn go_fast_list_matches_live_go_list_on_normal_and_demo_modules() {
+        if Command::new("go").arg("version").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_tmp(&tmp).unwrap();
+        let proj = root.join("proj");
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::create_dir_all(proj.join("a/testdata")).unwrap();
+        std::fs::create_dir_all(proj.join("b")).unwrap();
+        std::fs::create_dir_all(proj.join("c/data")).unwrap();
+        std::fs::create_dir_all(proj.join("d")).unwrap();
+        std::fs::create_dir_all(proj.join("e")).unwrap();
+        std::fs::create_dir_all(proj.join("internal/text")).unwrap();
+        std::fs::create_dir_all(proj.join("testdata")).unwrap();
+        std::fs::create_dir_all(proj.join(".hidden")).unwrap();
+        std::fs::create_dir_all(proj.join("_ignored")).unwrap();
+        std::fs::create_dir_all(proj.join("docs")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        std::fs::write(
+            proj.join("go.mod"),
+            "module example.com/fastparity\n\ngo 1.22\n",
+        )
+        .unwrap();
+        // Root package with tests.
+        std::fs::write(proj.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        std::fs::write(
+            proj.join("main_test.go"),
+            "package main\n\nimport \"testing\"\n\nfunc TestMainPkg(t *testing.T) {}\n",
+        )
+        .unwrap();
+        // Standard package + internal test + ignored dot/underscore files + testdata.
+        std::fs::write(
+            proj.join("a/a.go"),
+            "package a\n\nfunc A() int { return 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("a/a_test.go"),
+            "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("a/_skip_test.go"), "not valid go\n").unwrap();
+        std::fs::write(proj.join("a/.dot_test.go"), "not valid go\n").unwrap();
+        std::fs::write(proj.join("a/testdata/t_test.go"), "package t\n").unwrap();
+        // External test package (package b_test).
+        std::fs::write(
+            proj.join("b/b.go"),
+            "package b\n\nfunc B() int { return 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("b/b_test.go"),
+            "package b_test\n\nimport \"testing\"\n\nfunc TestB(t *testing.T) {}\n",
+        )
+        .unwrap();
+        // Clean simple //go:embed regular file glob with import "embed".
+        std::fs::write(
+            proj.join("c/c.go"),
+            "package c\n\nimport (\n\t\"embed\"\n)\n\n//go:embed data/*.txt\nvar fs embed.FS\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("c/data/x.txt"), "hello\n").unwrap();
+        std::fs::write(
+            proj.join("c/c_test.go"),
+            "package c\n\nimport \"testing\"\n\nfunc TestC(t *testing.T) {}\n",
+        )
+        .unwrap();
+        // Test-only package with external package name.
+        std::fs::write(
+            proj.join("d/d_test.go"),
+            "package d_test\n\nimport \"testing\"\n\nfunc TestD(t *testing.T) {}\n",
+        )
+        .unwrap();
+        // Test-only package mixing package e and package e_test.
+        std::fs::write(
+            proj.join("e/e_test.go"),
+            "package e\n\nimport \"testing\"\n\nfunc TestE(t *testing.T) {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("e/e_ext_test.go"),
+            "package e_test\n\nimport \"testing\"\n\nfunc TestEExt(t *testing.T) {}\n",
+        )
+        .unwrap();
+        // Non-test helper package + ignored dirs.
+        std::fs::write(
+            proj.join("internal/text/text.go"),
+            "package text\n\nfunc Hi() string { return \"hi\" }\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("testdata/t_test.go"), "package t\n").unwrap();
+        std::fs::write(proj.join(".hidden/h_test.go"), "package h\n").unwrap();
+        std::fs::write(proj.join("_ignored/i_test.go"), "package i\n").unwrap();
+        std::fs::write(proj.join("docs/README.md"), "# docs\n").unwrap();
+
+        let mut vars: Vec<(OsString, OsString)> = vec![
+            ("HOME".into(), home.as_str().into()),
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+        ];
+        for k in [
+            "PATH",
+            "GOPATH",
+            "GOMODCACHE",
+            "GOCACHE",
+            "GOROOT",
+            "GOTOOLCHAIN",
+        ] {
+            if let Some(v) = std::env::var_os(k) {
+                vars.push((k.into(), v));
+            }
+        }
+        let env: ChildEnv = Some(vars.clone());
+
+        let adapter = GoAdapter::new(&proj);
+        assert!(
+            adapter.try_fast_list_scan(&env).is_ok(),
+            "normal module must hit fast-path: {:?}",
+            adapter.try_fast_list_scan(&env)
+        );
+        let fast = adapter.list_test_files(&env).unwrap();
+        assert_eq!(
+            adapter.spawns.load(Ordering::Relaxed),
+            2,
+            "cold fast-path list must spawn only go env + go list -m (0 go list ./...)"
+        );
+        let live = adapter.run_live_go_list(&env).unwrap();
+        assert_eq!(fast, live, "fast-path must match live go list exactly");
+        assert_eq!(fast.len(), 6);
+
+        // Editing a .go file invalidates go-list-v2 cache, yet fast-path re-lists with 0 spawns!
+        std::fs::write(
+            proj.join("a/a.go"),
+            "package a\n\nfunc A() int { return 99 }\n",
+        )
+        .unwrap();
+        let adapter_warm = GoAdapter::new(&proj);
+        let fast_after_edit = adapter_warm.list_test_files(&env).unwrap();
+        assert_eq!(fast_after_edit, live);
+        assert_eq!(
+            adapter_warm.spawns.load(Ordering::Relaxed),
+            0,
+            "warm probe+modules + fast-path scan must re-list edited module with 0 spawns"
+        );
+
+        // GOWORK=off still uses fast-path cleanly.
+        let mut gowork_off_vars = vars.clone();
+        gowork_off_vars.push(("GOWORK".into(), "off".into()));
+        let gowork_off_env: ChildEnv = Some(gowork_off_vars);
+        assert!(adapter.try_fast_list_scan(&gowork_off_env).is_ok());
+
+        // Verify fast-path hit and exact parity on demo/go-app.
+        let demo = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("demo/go-app");
+        if demo.join("go.mod").is_file() {
+            let demo_xdg = root.join("demo-xdg");
+            std::fs::create_dir_all(&demo_xdg).unwrap();
+            let mut dvars: Vec<(OsString, OsString)> = vars
+                .into_iter()
+                .filter(|(k, _)| k != "XDG_CACHE_HOME")
+                .collect();
+            dvars.push(("XDG_CACHE_HOME".into(), demo_xdg.as_str().into()));
+            let denv: ChildEnv = Some(dvars);
+            let da = GoAdapter::new(&demo);
+            assert!(
+                da.try_fast_list_scan(&denv).is_ok(),
+                "demo/go-app must hit fast-path: {:?}",
+                da.try_fast_list_scan(&denv)
+            );
+            let dfast = da.list_test_files(&denv).unwrap();
+            assert_eq!(da.spawns.load(Ordering::Relaxed), 2);
+            let dlive = da.run_live_go_list(&denv).unwrap();
+            assert_eq!(
+                dfast, dlive,
+                "demo/go-app fast-path must match live go list"
+            );
+            assert_eq!(dfast.len(), 4);
+        }
+    }
+
+    #[test]
+    fn go_fast_list_bails_out_fail_closed_on_every_nontrivial_condition() {
+        if Command::new("go").arg("version").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_tmp(&tmp).unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let make_base_vars = |xdg: &Utf8Path| -> Vec<(OsString, OsString)> {
+            let mut vars: Vec<(OsString, OsString)> = vec![
+                ("HOME".into(), home.as_str().into()),
+                ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+            ];
+            for k in [
+                "PATH",
+                "GOPATH",
+                "GOMODCACHE",
+                "GOCACHE",
+                "GOROOT",
+                "GOTOOLCHAIN",
+            ] {
+                if let Some(v) = std::env::var_os(k) {
+                    vars.push((k.into(), v));
+                }
+            }
+            vars
+        };
+
+        let make_clean_mod = |name: &str| -> (Utf8PathBuf, Utf8PathBuf) {
+            let proj = root.join(name).join("proj");
+            let xdg = root.join(name).join("xdg");
+            std::fs::create_dir_all(proj.join("a")).unwrap();
+            std::fs::create_dir_all(&xdg).unwrap();
+            std::fs::write(proj.join("go.mod"), "module example.com/bail\n\ngo 1.22\n").unwrap();
+            std::fs::write(
+                proj.join("a/a.go"),
+                "package a\n\nfunc A() int { return 1 }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                proj.join("a/a_test.go"),
+                "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+            )
+            .unwrap();
+            (proj, xdg)
+        };
+
+        // Helper: verify scan bails out, list_test_files falls back to live go list (3 spawns
+        // when valid), and result matches live go list (Ok or Err).
+        let assert_fallback_parity =
+            |label: &str, proj: &Utf8Path, xdg: &Utf8Path, extra_env: &[(&str, &str)]| {
+                let mut vars = make_base_vars(xdg);
+                for (k, v) in extra_env {
+                    vars.retain(|(ek, _)| ek != *k);
+                    vars.push(((*k).into(), (*v).into()));
+                }
+                let env: ChildEnv = Some(vars);
+                let adapter = GoAdapter::new(proj);
+                assert!(
+                    adapter.try_fast_list_scan(&env).is_err(),
+                    "{label}: fast-path scanner must bail out"
+                );
+                let actual = adapter.list_test_files(&env);
+                let spawns = adapter.spawns.load(Ordering::Relaxed);
+                let live = adapter.run_live_go_list(&env);
+                match (actual, live) {
+                    (Ok(a), Ok(b)) => {
+                        assert_eq!(a, b, "{label}: fallback result must match live go list");
+                        assert!(
+                            spawns >= 3,
+                            "{label}: expected fallback to spawn live go list (got {spawns} spawns)"
+                        );
+                    }
+                    (Err(_), Err(_)) => {
+                        assert!(
+                            spawns >= 1,
+                            "{label}: error fallback must have invoked live go list"
+                        );
+                    }
+                    (a, b) => panic!("{label}: fallback/live Ok-Err mismatch: {a:?} vs {b:?}"),
+                }
+            };
+
+        // 1. //go:build directive (excludes file -> different test set).
+        {
+            let (proj, xdg) = make_clean_mod("go-build");
+            std::fs::write(
+                proj.join("a/a_test.go"),
+                "//go:build never_set_tag\n\npackage a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+            )
+            .unwrap();
+            assert_fallback_parity("//go:build", &proj, &xdg, &[]);
+        }
+
+        // 2. // +build legacy directive.
+        {
+            let (proj, xdg) = make_clean_mod("plus-build");
+            std::fs::write(
+                proj.join("a/a_test.go"),
+                "// +build never_set_tag\n\npackage a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+            )
+            .unwrap();
+            assert_fallback_parity("// +build", &proj, &xdg, &[]);
+        }
+
+        // 3a. //go:embed broken pattern (must return Err matching go list!).
+        {
+            let (proj, xdg) = make_clean_mod("embed-broken");
+            std::fs::write(
+                proj.join("a/a.go"),
+                "package a\n\nimport \"embed\"\n\n//go:embed missing/*.txt\nvar f embed.FS\n",
+            )
+            .unwrap();
+            assert_fallback_parity("//go:embed broken", &proj, &xdg, &[]);
+        }
+
+        // 3b. //go:embed non-trivial all: directory embed.
+        {
+            let (proj, xdg) = make_clean_mod("embed-all");
+            std::fs::create_dir_all(proj.join("a/data")).unwrap();
+            std::fs::write(proj.join("a/data/x.txt"), "hi\n").unwrap();
+            std::fs::write(
+                proj.join("a/a.go"),
+                "package a\n\nimport \"embed\"\n\n//go:embed all:data\nvar f embed.FS\n",
+            )
+            .unwrap();
+            assert_fallback_parity("//go:embed all:", &proj, &xdg, &[]);
+        }
+
+        // 3c. //go:embed in _test.go.
+        {
+            let (proj, xdg) = make_clean_mod("embed-test");
+            std::fs::create_dir_all(proj.join("a/data")).unwrap();
+            std::fs::write(proj.join("a/data/x.txt"), "hi\n").unwrap();
+            std::fs::write(
+                proj.join("a/a_test.go"),
+                "package a\n\nimport (\n\t\"embed\"\n\t\"testing\"\n)\n\n//go:embed data/*.txt\nvar f embed.FS\n\nfunc TestA(t *testing.T) { _ = f }\n",
+            )
+            .unwrap();
+            assert_fallback_parity("//go:embed in _test.go", &proj, &xdg, &[]);
+        }
+
+        // 4. import "C" (cgo).
+        {
+            let (proj, xdg) = make_clean_mod("cgo");
+            std::fs::write(proj.join("a/a.go"), "package a\n\nimport \"C\"\n").unwrap();
+            assert_fallback_parity("import C", &proj, &xdg, &[]);
+        }
+
+        // 5. GOFLAGS=-tags=... and GOFLAGS=-mod=vendor and GOFLAGS=-overlay=...
+        {
+            let (proj, xdg) = make_clean_mod("goflags-tags");
+            assert_fallback_parity("GOFLAGS=-tags", &proj, &xdg, &[("GOFLAGS", "-tags=extra")]);
+        }
+        {
+            let (proj, xdg) = make_clean_mod("goflags-mod-vendor");
+            assert_fallback_parity(
+                "GOFLAGS=-mod=vendor",
+                &proj,
+                &xdg,
+                &[("GOFLAGS", "-mod=vendor")],
+            );
+        }
+        {
+            let (proj, xdg) = make_clean_mod("goflags-overlay");
+            let ov = root.join("goflags-overlay/overlay.json");
+            std::fs::write(&ov, r#"{"Replace":{}}"#).unwrap();
+            assert_fallback_parity(
+                "GOFLAGS=-overlay",
+                &proj,
+                &xdg,
+                &[("GOFLAGS", &format!("-overlay={ov}"))],
+            );
+        }
+
+        // 6a. Explicit GOWORK=/path/to/go.work.
+        {
+            let (proj, xdg) = make_clean_mod("gowork-env");
+            let gw = root.join("gowork-env/custom.work");
+            std::fs::write(&gw, "go 1.22\n\nuse ./proj\n").unwrap();
+            assert_fallback_parity("GOWORK env", &proj, &xdg, &[("GOWORK", gw.as_str())]);
+        }
+
+        // 6b. Ancestor go.work file.
+        {
+            let (proj, xdg) = make_clean_mod("gowork-ancestor");
+            std::fs::write(
+                root.join("gowork-ancestor/go.work"),
+                "go 1.22\n\nuse ./proj\n",
+            )
+            .unwrap();
+            assert_fallback_parity("ancestor go.work", &proj, &xdg, &[]);
+        }
+
+        // 7. vendor/ directory present.
+        {
+            let (proj, xdg) = make_clean_mod("vendor-dir");
+            std::fs::create_dir_all(proj.join("vendor")).unwrap();
+            assert_fallback_parity("vendor/", &proj, &xdg, &[]);
+        }
+
+        // 8. Symlinks in module tree.
+        #[cfg(unix)]
+        {
+            let (proj, xdg) = make_clean_mod("symlink");
+            std::os::unix::fs::symlink(proj.join("go.mod"), proj.join("a/link.txt")).unwrap();
+            assert_fallback_parity("symlink", &proj, &xdg, &[]);
+        }
+
+        // 9. OS/arch filename suffixes (*_linux.go, *_windows_test.go, *_amd64.go).
+        for (tag, fname) in [
+            ("suffix-windows-test", "a_windows_test.go"),
+            ("suffix-linux", "a_linux.go"),
+            ("suffix-amd64", "a_amd64.go"),
+        ] {
+            let (proj, xdg) = make_clean_mod(tag);
+            std::fs::write(proj.join("a").join(fname), "package a\n").unwrap();
+            assert_fallback_parity(tag, &proj, &xdg, &[]);
+        }
+
+        // 10. Nested go.mod submodule.
+        {
+            let (proj, xdg) = make_clean_mod("nested-gomod");
+            std::fs::create_dir_all(proj.join("sub/p")).unwrap();
+            std::fs::write(
+                proj.join("sub/go.mod"),
+                "module example.com/sub\n\ngo 1.22\n",
+            )
+            .unwrap();
+            std::fs::write(proj.join("sub/p/p_test.go"), "package p\n").unwrap();
+            assert_fallback_parity("nested go.mod", &proj, &xdg, &[]);
+        }
+
+        // 11. Syntax errors, mismatched package names, malformed go.mod, native C files.
+        {
+            let (proj, xdg) = make_clean_mod("syntax-pkg");
+            std::fs::write(proj.join("a/a_test.go"), "packge a\n").unwrap();
+            assert_fallback_parity("unparseable package header", &proj, &xdg, &[]);
+        }
+        {
+            let (proj, xdg) = make_clean_mod("syntax-import");
+            std::fs::write(
+                proj.join("a/a_test.go"),
+                "package a\n\nimport \"unterminated\n",
+            )
+            .unwrap();
+            assert_fallback_parity("unterminated import", &proj, &xdg, &[]);
+        }
+        {
+            let (proj, xdg) = make_clean_mod("mismatch-pkg");
+            std::fs::write(proj.join("a/other.go"), "package b\n").unwrap();
+            assert_fallback_parity("mismatched package names", &proj, &xdg, &[]);
+        }
+        {
+            let (proj, xdg) = make_clean_mod("mismatch-xtest");
+            std::fs::write(proj.join("a/a_test.go"), "package b_test\n").unwrap();
+            assert_fallback_parity("mismatched xtest package", &proj, &xdg, &[]);
+        }
+        {
+            let (proj, xdg) = make_clean_mod("broken-gomod");
+            std::fs::write(
+                proj.join("go.mod"),
+                "module example.com/bail\n\ngo 1.22\nnot a directive\n",
+            )
+            .unwrap();
+            assert_fallback_parity("broken go.mod", &proj, &xdg, &[]);
+        }
+        {
+            let (proj, xdg) = make_clean_mod("native-c-file");
+            std::fs::write(proj.join("a/helper.c"), "int x = 1;\n").unwrap();
+            assert_fallback_parity("native .c file", &proj, &xdg, &[]);
+        }
+
+        // 12. Post-probe bailout when GOFLAGS is set via GOENV file (not process env).
+        {
+            let (proj, xdg) = make_clean_mod("goenv-goflags");
+            let goenv_file = root.join("goenv-goflags/go.env");
+            std::fs::write(&goenv_file, "GOFLAGS=-tags=fromfile\n").unwrap();
+            let mut vars = make_base_vars(&xdg);
+            vars.push(("GOENV".into(), goenv_file.as_str().into()));
+            let env: ChildEnv = Some(vars);
+            let adapter = GoAdapter::new(&proj);
+            // Pre-flight cannot see GOENV file contents, so post-probe must catch it and fall back.
+            assert!(adapter.try_fast_list_scan(&env).is_ok());
+            let files = adapter.list_test_files(&env).unwrap();
+            assert_eq!(
+                adapter.spawns.load(Ordering::Relaxed),
+                3,
+                "GOFLAGS inside GOENV file must trigger post-probe fallback to live go list"
+            );
+            assert_eq!(files, adapter.run_live_go_list(&env).unwrap());
+        }
     }
 }

@@ -622,6 +622,34 @@ pub(crate) fn read_ref_commit(root: &Utf8Path, refname: &str) -> Option<Option<S
     }
 }
 
+/// Resolve multiple refs to commit OIDs in a single isolated `gix` open.
+pub(crate) fn read_refs_commits(root: &Utf8Path, refnames: &[&str]) -> Option<Vec<Option<String>>> {
+    let repo = open_isolated(root.as_std_path())?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    let mut buf = Vec::new();
+    let mut out = Vec::with_capacity(refnames.len());
+    for &refname in refnames {
+        let r = match repo.try_find_reference(refname) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                out.push(None);
+                continue;
+            }
+            Err(_) => return None,
+        };
+        let Some(target) = resolve_ref_target(&repo, r).ok()? else {
+            out.push(None);
+            continue;
+        };
+        match peel_to_commit_in_odb(&odb, target, &mut buf)? {
+            Some(commit_id) => out.push(Some(commit_id.to_hex().to_string())),
+            None => out.push(None),
+        }
+    }
+    Some(out)
+}
+
 /// Inspect `refnames` in one pass and return `(refname, named_oid)` for every
 /// ref that exists and points to an OID that is missing or not peelable to a
 /// commit (matching `AttestStore::drop_unreadable_refs`).
