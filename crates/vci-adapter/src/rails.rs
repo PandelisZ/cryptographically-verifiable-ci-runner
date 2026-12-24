@@ -53,10 +53,10 @@ use crate::pytest::{
     resolve_native_executable, stat_fingerprint, write_checked_cache,
 };
 use crate::rails_probe::{
-    RelocatablePath, RelocatableTrackedFile, collect_relocatable_tracked_file_at,
-    collect_relocatable_tracked_files_parallel, current_unix_secs, hash_dir_immediate_entries,
-    inode_sha256_cache_dirs, is_stat_racy, rails_xdg_cache_dirs,
-    verify_relocatable_tracked_files_parallel,
+    PreparedDirectInputs, RelocatablePath, RelocatableRoots, RelocatableTrackedFile,
+    collect_relocatable_tracked_file_at, collect_relocatable_tracked_files_parallel_with_roots,
+    current_unix_secs, hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy,
+    rails_xdg_cache_dirs, verify_relocatable_tracked_files_parallel,
 };
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -1132,7 +1132,9 @@ impl RailsAdapter {
         let loaded = self.light_probe_file()?;
         let repo_root = self.repo_root();
         let gemfile = self.gemfile();
-        let cache_key = self.light_probe_cache_key(env, rails_app, &loaded);
+        let prepared = self.light_probe_cache_key_with_inputs(env, rails_app, &loaded);
+        let cache_key = prepared.as_ref().map(|(k, _)| k.as_str());
+        let preloaded_inputs = prepared.as_ref().map(|(_, p)| p);
         let cache_dirs = if cache_key.is_some() {
             rails_xdg_cache_dirs(
                 &self.project_dir,
@@ -1143,7 +1145,7 @@ impl RailsAdapter {
         } else {
             Vec::new()
         };
-        if let Some(key) = cache_key.as_deref()
+        if let Some(key) = cache_key
             && let Some(p) = read_rails_light_cache(
                 &cache_dirs,
                 key,
@@ -1157,16 +1159,19 @@ impl RailsAdapter {
         }
 
         let (mut p, raw_line, direct_deps, raw_deps) = if let Some(direct) =
-            crate::rails_probe::try_direct_ruby_light_probe(&crate::rails_probe::DirectProbeInput {
-                ruby: &self.ruby,
-                project_dir: &self.project_dir,
-                raw_project_dir: &self.raw_project_dir,
-                repo_root: &repo_root,
-                gemfile: &gemfile,
-                loaded: &loaded,
-                rails_app,
-                env,
-            })
+            crate::rails_probe::try_direct_ruby_light_probe_with_preloaded(
+                &crate::rails_probe::DirectProbeInput {
+                    ruby: &self.ruby,
+                    project_dir: &self.project_dir,
+                    raw_project_dir: &self.raw_project_dir,
+                    repo_root: &repo_root,
+                    gemfile: &gemfile,
+                    loaded: &loaded,
+                    rails_app,
+                    env,
+                },
+                preloaded_inputs,
+            )
             && let Ok(probe) = parse_probe(&direct.probe_line, &gemfile, rails_app)
         {
             (probe, direct.probe_line, Some(direct.deps), None)
@@ -1177,7 +1182,7 @@ impl RailsAdapter {
         };
         if p.db_error.is_none()
             && p.natives.is_empty()
-            && let Some(key) = cache_key.as_deref()
+            && let Some(key) = cache_key
             && !cache_dirs.is_empty()
         {
             if let Some(deps) = direct_deps.as_ref() {
@@ -1222,7 +1227,7 @@ impl RailsAdapter {
         rails_app: bool,
         loaded: &Utf8Path,
         portable: bool,
-    ) -> Option<()> {
+    ) -> Option<PreparedDirectInputs> {
         if probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE") {
             return None;
         }
@@ -1287,7 +1292,11 @@ impl RailsAdapter {
         }
         ruby_bin.hash_into(h);
 
-        hash_required_file(h, "vci_probe.rb", loaded.as_std_path()).ok()?;
+        let loaded_bytes = std::fs::read(loaded.as_std_path()).ok()?;
+        h.update(b"vci_probe.rb\0F");
+        h.update((loaded_bytes.len() as u64).to_le_bytes());
+        h.update(&loaded_bytes);
+        h.update(b"\0");
         let lockfile_bytes = std::fs::read(&lockfile).ok()?;
         h.update(b"gemfile\0F");
         h.update((gemfile_bytes.len() as u64).to_le_bytes());
@@ -1299,11 +1308,11 @@ impl RailsAdapter {
         h.update(b"\0");
 
         h.update(b"config/database.yml\0");
-        match db_yml_bytes {
+        match db_yml_bytes.as_deref() {
             Some(bytes) => {
                 h.update(b"F");
                 h.update((bytes.len() as u64).to_le_bytes());
-                h.update(&bytes);
+                h.update(bytes);
                 h.update(b"\0");
             }
             None => h.update(b"A\0"),
@@ -1405,18 +1414,35 @@ impl RailsAdapter {
                 || k.starts_with("CHRUBY_")
         });
 
-        Some(())
+        Some(PreparedDirectInputs {
+            ruby_bin,
+            gemfile_bytes,
+            lockfile_bytes,
+            db_yml_bytes,
+            loaded_bytes,
+        })
     }
 
+    fn light_probe_cache_key_with_inputs(
+        &self,
+        env: &ChildEnv,
+        rails_app: bool,
+        loaded: &Utf8Path,
+    ) -> Option<(String, PreparedDirectInputs)> {
+        let mut h = Sha256::new();
+        let inputs = self.hash_light_probe_inputs(&mut h, env, rails_app, loaded, true)?;
+        Some((hex::encode(h.finalize()), inputs))
+    }
+
+    #[cfg(test)]
     fn light_probe_cache_key(
         &self,
         env: &ChildEnv,
         rails_app: bool,
         loaded: &Utf8Path,
     ) -> Option<String> {
-        let mut h = Sha256::new();
-        self.hash_light_probe_inputs(&mut h, env, rails_app, loaded, true)?;
-        Some(hex::encode(h.finalize()))
+        self.light_probe_cache_key_with_inputs(env, rails_app, loaded)
+            .map(|(k, _)| k)
     }
 
     /// Boot the application (test environment) once with the collector in
@@ -3274,6 +3300,8 @@ pub(crate) struct RailsLightDeps {
     pub(crate) spec_file_stats: BTreeMap<String, StatFingerprint>,
     #[serde(skip)]
     pub(crate) precomputed_sha256s: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(crate) precomputed_stats: BTreeMap<String, StatFingerprint>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -3499,8 +3527,8 @@ fn write_rails_light_cache(
     if deps.has_path_gem {
         return;
     }
-    let Some(gemfile_rel) =
-        RelocatablePath::from_path(gemfile.as_std_path(), project_dir, repo_root)
+    let roots = RelocatableRoots::new(project_dir, repo_root);
+    let Some(gemfile_rel) = RelocatablePath::from_path_with_roots(gemfile.as_std_path(), &roots)
     else {
         return;
     };
@@ -3510,7 +3538,7 @@ fn write_rails_light_cache(
      -> Option<Vec<(RelocatablePath, StatFingerprint)>> {
         let mut out = Vec::with_capacity(paths.len());
         for p in paths {
-            let rp = RelocatablePath::from_path(Path::new(p), project_dir, repo_root)?;
+            let rp = RelocatablePath::from_path_with_roots(Path::new(p), &roots)?;
             let st = match cached.get(p) {
                 Some(s) => s.clone(),
                 None => stat_fingerprint(Path::new(p))?,
@@ -3526,6 +3554,7 @@ fn write_rails_light_cache(
         return;
     };
     let digest_dirs = inode_sha256_cache_dirs(dirs);
+    let precomputed_stats = (!deps.precomputed_stats.is_empty()).then_some(&deps.precomputed_stats);
     let ext_items: Vec<(&Path, bool, Option<&str>)> = deps
         .ext_files
         .iter()
@@ -3537,12 +3566,12 @@ fn write_rails_light_cache(
             )
         })
         .collect();
-    let Some(ext_files) = collect_relocatable_tracked_files_parallel(
+    let Some(ext_files) = collect_relocatable_tracked_files_parallel_with_roots(
         &ext_items,
-        project_dir,
-        repo_root,
+        &roots,
         written_at_sec,
         &digest_dirs,
+        precomputed_stats,
     ) else {
         return;
     };
@@ -3557,12 +3586,12 @@ fn write_rails_light_cache(
             )
         })
         .collect();
-    let Some(extra_verified_files) = collect_relocatable_tracked_files_parallel(
+    let Some(extra_verified_files) = collect_relocatable_tracked_files_parallel_with_roots(
         &extra_items,
-        project_dir,
-        repo_root,
+        &roots,
         written_at_sec,
         &digest_dirs,
+        precomputed_stats,
     ) else {
         return;
     };
@@ -4077,27 +4106,28 @@ fn write_boot_check_cache(
         }
         file_paths.insert(pb);
     }
+    let roots = RelocatableRoots::new(project_dir, repo_root);
     let digest_dirs = inode_sha256_cache_dirs(dirs);
     let mut tracked_items: Vec<(&Path, bool, Option<&str>)> = Vec::with_capacity(file_paths.len());
     for p in &file_paths {
-        let Some(rpath) = RelocatablePath::from_path(p, project_dir, repo_root) else {
+        let Some(rpath) = RelocatablePath::from_path_with_roots(p, &roots) else {
             return;
         };
         tracked_items.push((p.as_path(), rpath.is_in_repo(), None));
     }
-    let Some(tracked_files) = collect_relocatable_tracked_files_parallel(
+    let Some(tracked_files) = collect_relocatable_tracked_files_parallel_with_roots(
         &tracked_items,
-        project_dir,
-        repo_root,
+        &roots,
         written_at_sec,
         &digest_dirs,
+        None,
     ) else {
         return;
     };
 
     let collect_gem_dir = |p: &String| -> Option<RelocatableGemDir> {
         let path = Path::new(p);
-        let rpath = RelocatablePath::from_path(path, project_dir, repo_root)?;
+        let rpath = RelocatablePath::from_path_with_roots(path, &roots)?;
         let st = stat_fingerprint(path)?;
         let dir_digest = if rpath.is_in_repo() {
             Some(hash_dir_immediate_entries(path)?)
@@ -4177,12 +4207,12 @@ fn write_boot_check_cache(
         .iter()
         .map(|p| (Path::new(p.as_str()), false, None))
         .collect();
-    let Some(spec_and_ext_files) = collect_relocatable_tracked_files_parallel(
+    let Some(spec_and_ext_files) = collect_relocatable_tracked_files_parallel_with_roots(
         &spec_ext_items,
-        project_dir,
-        repo_root,
+        &roots,
         written_at_sec,
         &digest_dirs,
+        None,
     ) else {
         return;
     };
@@ -4190,7 +4220,7 @@ fn write_boot_check_cache(
     let mut zoneinfo_files = Vec::with_capacity(deps.zoneinfo_files.len());
     for p in &deps.zoneinfo_files {
         let path = Path::new(p);
-        let Some(rpath) = RelocatablePath::from_path(path, project_dir, repo_root) else {
+        let Some(rpath) = RelocatablePath::from_path_with_roots(path, &roots) else {
             return;
         };
         match std::fs::metadata(path) {
@@ -6636,6 +6666,7 @@ end
             gem_path_stats: BTreeMap::new(),
             spec_file_stats: BTreeMap::new(),
             precomputed_sha256s: BTreeMap::new(),
+            precomputed_stats: BTreeMap::new(),
         };
         let key = "parallel-so-test-key";
         write_rails_light_cache(

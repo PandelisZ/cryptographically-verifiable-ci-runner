@@ -4908,6 +4908,11 @@ module VciCollector
         return :major if n_files >= 6
         return nil if n_files < 2
         st = ::GC.stat
+        oldmalloc_limit = st[:oldmalloc_increase_bytes_limit].to_i
+        over_oldmalloc = oldmalloc_limit.positive? && st[:oldmalloc_increase_bytes].to_i >= oldmalloc_limit
+        old_limit = st[:old_objects_limit].to_i
+        near_old = old_limit.positive? && st[:old_objects].to_i * 4 >= old_limit * 3
+        return :major if near_old && over_oldmalloc
         malloc_limit = st[:malloc_increase_bytes_limit].to_i
         near_malloc = malloc_limit.positive? && st[:malloc_increase_bytes].to_i * 2 >= malloc_limit
         low_free = st[:heap_free_slots].to_i < 8_000
@@ -4990,7 +4995,7 @@ module VciCollector
               "RSpec's load_spec_files)"
         BATCH_IDS.uniq.each { |f| status(id: f, why: why) }
         status(done: true)
-        Probe.write_boot_probe! if Probe.boot_captured?
+        Probe.write_boot_probe! if BOOT_PROBE_FILE && !BOOT_PROBE_FILE.empty? && Probe.boot_captured?
       end
 
       # --- the boot -----------------------------------------------------------
@@ -5273,24 +5278,28 @@ module VciCollector
         else
           dl = nil
         end
-        go_r, go_w = VciCollector.quiet { IO.pipe }
+        need_boot_probe = check_boot_probe && BOOT_PROBE_FILE && !BOOT_PROBE_FILE.empty? &&
+                          !VciCollector.quiet { Real.file?(BOOT_PROBE_FILE) } && Probe.boot_captured?
+        # When no fail-fast boot-probe parity check is pending, snapshot the
+        # repo probe filesystem once in the parent before forking so `share_pid`
+        # inherits `pre_fs` via CoW and the parent forks File #1 immediately
+        # without a synchronous pipe round-trip.
+        pre_fs = need_boot_probe ? nil : VciCollector.quiet { snapshot_probe_fs(VciCollector.repo) }
+        go_r, go_w = need_boot_probe ? VciCollector.quiet { IO.pipe } : [nil, nil]
         p_done_r, p_done_w = VciCollector.quiet { IO.pipe }
         f_done_r, f_done_w = VciCollector.quiet { IO.pipe }
         disconnect
         pid = fork_own
         if pid.nil?
           code = 1
-          signaled = false
           deferred_boot_probe = false
           begin
             ::GC.disable
-            go_r.close
+            go_r&.close
             p_done_r.close
             f_done_r.close
-            if check_boot_probe && Probe.boot_captured? && BOOT_PROBE_FILE && !BOOT_PROBE_FILE.empty? &&
-               !VciCollector.quiet { Real.file?(BOOT_PROBE_FILE) }
+            if need_boot_probe
               unless VciCollector.quiet { Probe.check_boot_probe_fast! }
-                signaled = true
                 go_w.write("F")
                 go_w.close
                 code = 0
@@ -5300,13 +5309,12 @@ module VciCollector
               # when no native FFI libs were opened during boot, write_boot_probe!
               # cannot fail parity and can run after unblocking File #1 & Parent.
               deferred_boot_probe = Probe.boot_probe_natives_empty?
+              pre_fs = VciCollector.quiet { snapshot_probe_fs(VciCollector.repo) }
+              go_w.write("K")
+              go_w.close
             end
-            pre_fs = VciCollector.quiet { snapshot_probe_fs(VciCollector.repo) }
-            signaled = true
-            go_w.write("K")
-            go_w.close
             data = VciCollector.quiet do
-              shared_output(name, pre_fs: pre_fs, write_boot_probe: check_boot_probe && !deferred_boot_probe)
+              shared_output(name, pre_fs: pre_fs, write_boot_probe: need_boot_probe && !deferred_boot_probe)
             end
             if data[:boot_probe_failed]
               code = 1
@@ -5325,28 +5333,31 @@ module VciCollector
           rescue Exception => e # rubocop:disable Lint/RescueException
             $stderr.puts "vci_collector: batch: the files' shared output: #{e.class}: #{e.message}"
           ensure
-            go_w.close unless go_w.closed?
+            go_w.close if go_w && !go_w.closed?
             p_done_w.close unless p_done_w.closed?
             f_done_w.close unless f_done_w.closed?
             Process.exit!(code)
           end
         end
-        go_w.close
+        pre_fs = nil
         p_done_w.close
         f_done_w.close
-        sig = VciCollector.quiet { go_r.read(1) }
-        go_r.close
-        if sig == "F"
-          p_done_r.close
-          f_done_r.close
-          Process.wait2(pid)
-          return :boot_probe_failed
-        end
-        unless sig == "K"
-          p_done_r.close
-          f_done_r.close
-          _, st = Process.wait2(pid)
-          raise "its process ended (#{st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"})"
+        if go_r
+          go_w.close
+          sig = VciCollector.quiet { go_r.read(1) }
+          go_r.close
+          if sig == "F"
+            p_done_r.close
+            f_done_r.close
+            Process.wait2(pid)
+            return :boot_probe_failed
+          end
+          unless sig == "K"
+            p_done_r.close
+            f_done_r.close
+            _, st = Process.wait2(pid)
+            raise "its process ended (#{st.signaled? ? "signal #{st.termsig}" : "exit #{st.exitstatus}"})"
+          end
         end
         FastBundle.clear_pending_write!
         { pid: pid, p_done_r: p_done_r, f_done_r: f_done_r, data_path: data_path,
@@ -5461,7 +5472,8 @@ module VciCollector
         (@loader_checks || {}).each_key { |k| vc.delete_record(k) }
         sf = DB.schema_files_if_loaded
         (sf || []).each { |f| vc.schema_input(f) }
-        if write_boot_probe && Probe.boot_captured? && !Probe.write_boot_probe!
+        if write_boot_probe && BOOT_PROBE_FILE && !BOOT_PROBE_FILE.empty? &&
+           Probe.boot_captured? && !Probe.write_boot_probe!
           return { boot_probe_failed: true }
         end
         lines = Output.lines_of(0, shared: true, on_ready: on_ready, pre_fs: pre_fs)
@@ -9428,7 +9440,7 @@ module VciCollector
         ::GC.enable if regc
       end
       FastBundle.flush_pending_write! if FastBundle.pending_write?
-      Probe.write_boot_probe! if Probe.boot_captured?
+      Probe.write_boot_probe! if VciCollector::BOOT_PROBE_FILE && !VciCollector::BOOT_PROBE_FILE.empty? && Probe.boot_captured?
     end
 
     # A record under a gem root (classify: :outside_bundle) that is not an
