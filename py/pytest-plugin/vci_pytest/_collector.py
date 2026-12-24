@@ -1219,6 +1219,18 @@ def _file_sig(st) -> list:
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
 
 
+def _file_sig_eq(st, sig) -> bool:
+    return (
+        isinstance(sig, (list, tuple))
+        and len(sig) == 5
+        and st.st_dev == sig[0]
+        and st.st_ino == sig[1]
+        and st.st_size == sig[2]
+        and st.st_mtime_ns == sig[3]
+        and st.st_ctime_ns == sig[4]
+    )
+
+
 def _dir_sig(st) -> list:
     return [st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns]
 
@@ -1557,7 +1569,7 @@ class _DistIndex:
             entry_name, meta_name, want_meta_sig, want_rec_sig = item
             dpath = prefix + entry_name
             mst = _lstat_reg(dpath + os.sep + meta_name)
-            if mst is None or _file_sig(mst) != want_meta_sig:
+            if mst is None or not _file_sig_eq(mst, want_meta_sig):
                 return None
             if want_rec_sig is None:
                 # Was recordless; ensure RECORD still does not exist.
@@ -1565,7 +1577,7 @@ class _DistIndex:
                     return None
             else:
                 rst = _lstat_reg(dpath + os.sep + "RECORD")
-                if rst is None or _file_sig(rst) != want_rec_sig:
+                if rst is None or not _file_sig_eq(rst, want_rec_sig):
                     return None
         dir_files = doc.get("files")
         if not isinstance(dir_files, dict):
@@ -1606,7 +1618,7 @@ class _DistIndex:
         for sp in sys.path:
             if not sp:
                 continue
-            ap = os.path.normpath(os.path.abspath(sp))
+            ap = _fast_normpath(os.path.abspath(sp))
             if ap in seen_dirs:
                 continue
             seen_dirs.add(ap)
@@ -1846,7 +1858,7 @@ class _DistIndex:
             cached = self._prewarm_verified.get(p)
         if cached is not None and cached[0] == mode and cached[1] == want:
             st = _lstat_reg(p)
-            if st is not None and _file_sig(st) == cached[2]:
+            if st is not None and _file_sig_eq(st, cached[2]):
                 self._verified[p] = False
                 return False
         try:

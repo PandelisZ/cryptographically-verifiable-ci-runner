@@ -154,7 +154,132 @@ pub const UV_RUN_ARGS: &[&str] = &["run", "--locked", "--exact", "--no-env-file"
 /// `sqlite3` / `ssl`), and the output JSON is encoded inline, so the probe
 /// does not compile `email`, `platform`, `re`, `json`, or `ssl`'s pure-Python
 /// wrapper on a cold interpreter.
-const PROBE_SCRIPT: &str = r#"import os, sys
+const PROBE_SCRIPT: &str = r#"import sys
+
+try:
+    import posix as _px
+    _POSIX = True
+except ImportError:
+    import os as _os
+    _POSIX = False
+
+if _POSIX:
+    _S_IFMT = 0o170000
+    _S_IFDIR = 0o040000
+    _S_IFREG = 0o100000
+    _S_IFLNK = 0o120000
+    _listdir = _px.listdir
+    _getcwd = _px.getcwd
+
+    def _join(a, *p):
+        path = a
+        for b in p:
+            if b.startswith("/"):
+                path = b
+            elif not path or path.endswith("/"):
+                path += b
+            else:
+                path += "/" + b
+        return path
+
+    def _isdir(p):
+        try:
+            return (_px.stat(p).st_mode & _S_IFMT) == _S_IFDIR
+        except OSError:
+            return False
+
+    def _isfile(p):
+        try:
+            return (_px.stat(p).st_mode & _S_IFMT) == _S_IFREG
+        except OSError:
+            return False
+
+    def _normpath(path):
+        if not path:
+            return "."
+        initial_slashes = 1 if path.startswith("/") else 0
+        if initial_slashes and path.startswith("//") and not path.startswith("///"):
+            initial_slashes = 2
+        comps = path.split("/")
+        new_comps = []
+        for comp in comps:
+            if not comp or comp == ".":
+                continue
+            if comp != ".." or (not initial_slashes and not new_comps) or (new_comps and new_comps[-1] == ".."):
+                new_comps.append(comp)
+            elif new_comps:
+                new_comps.pop()
+        out = ("/" * initial_slashes) + "/".join(new_comps)
+        return out or "."
+
+    def _abspath(path):
+        if not path.startswith("/"):
+            path = _join(_getcwd(), path)
+        return _normpath(path)
+
+    def _dirname(path):
+        i = path.rfind("/") + 1
+        head = path[:i]
+        if head and head != "/" * len(head):
+            head = head.rstrip("/")
+        return head
+
+    def _joinrealpath(path, rest, seen):
+        if rest.startswith("/"):
+            rest = rest[1:]
+            path = "/"
+        while rest:
+            name, sep, rest = rest.partition("/")
+            if not name or name == ".":
+                continue
+            if name == "..":
+                if path:
+                    path, _, name = path.rpartition("/")
+                    if not name:
+                        path = "/"
+                    elif name == "..":
+                        path = _join(path, name, "..")
+                else:
+                    path = ".."
+                continue
+            newpath = _join(path, name)
+            try:
+                st = _px.lstat(newpath)
+            except OSError:
+                path = newpath
+                continue
+            if (st.st_mode & _S_IFMT) != _S_IFLNK:
+                path = newpath
+                continue
+            if newpath in seen:
+                path = seen[newpath]
+                if path is not None:
+                    continue
+                return _join(newpath, rest), False
+            seen[newpath] = None
+            try:
+                target = _px.readlink(newpath)
+            except OSError:
+                path = newpath
+                continue
+            path, ok = _joinrealpath(path, target, seen)
+            if not ok:
+                return _join(path, rest), False
+            seen[newpath] = path
+        return path, True
+
+    def _realpath(filename):
+        path, _ = _joinrealpath(filename[:0], filename, {})
+        return _abspath(path)
+else:
+    _listdir = _os.listdir
+    _getcwd = _os.getcwd
+    _join = _os.path.join
+    _isdir = _os.path.isdir
+    _isfile = _os.path.isfile
+    _abspath = _os.path.abspath
+    _dirname = _os.path.dirname
+    _realpath = _os.path.realpath
 
 def _norm(name):
     out = []
@@ -197,24 +322,24 @@ def _read_meta(fp):
 
 def _from_dir(dists, path, name):
     low = name.lower()
-    full = os.path.join(path, name)
+    full = _join(path, name)
     meta = None
     if low.endswith((".dist-info", ".egg-info")):
-        if os.path.isdir(full):
+        if _isdir(full):
             for leaf in ("METADATA", "PKG-INFO"):
-                cand = os.path.join(full, leaf)
-                if os.path.isfile(cand):
+                cand = _join(full, leaf)
+                if _isfile(cand):
                     meta = cand
                     break
-        elif os.path.isfile(full) and low.endswith(".egg-info"):
+        elif _isfile(full) and low.endswith(".egg-info"):
             meta = full
-    elif low.endswith(".egg") and os.path.isdir(full):
-        cand = os.path.join(full, "EGG-INFO", "PKG-INFO")
-        if os.path.isfile(cand):
+    elif low.endswith(".egg") and _isdir(full):
+        cand = _join(full, "EGG-INFO", "PKG-INFO")
+        if _isfile(cand):
             meta = cand
         else:
-            cand = os.path.join(full, "EGG-INFO")
-            if os.path.isfile(cand):
+            cand = _join(full, "EGG-INFO")
+            if _isfile(cand):
                 meta = cand
     if not meta:
         return
@@ -306,8 +431,8 @@ def _jdumps(v):
         return "{" + ", ".join(_jstr(k) + ": " + _jdumps(x) for k, x in v.items()) + "}"
     raise TypeError(type(v))
 
-_script_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else ""
-_script_real = os.path.realpath(_script_dir) if _script_dir else ""
+_script_dir = _dirname(_abspath(__file__)) if "__file__" in globals() else ""
+_script_real = _realpath(_script_dir) if _script_dir else ""
 if len(sys.argv) > 1 and sys.argv[1] and sys.argv[1] not in sys.path:
     sys.path.append(sys.argv[1])
 dists = {}
@@ -318,11 +443,11 @@ for p in sys.path:
     if p in seen:
         continue
     seen.add(p)
-    path = p if p else os.getcwd()
-    ap = os.path.abspath(path)
-    is_script_dir = bool(_script_dir) and (ap == _script_dir or os.path.realpath(path) == _script_real)
+    path = p if p else _getcwd()
+    ap = _abspath(path)
+    is_script_dir = bool(_script_dir) and (ap == _script_dir or _realpath(path) == _script_real)
     try:
-        children = os.listdir(path)
+        children = _listdir(path)
     except OSError:
         children = None
     if children is not None:
@@ -330,7 +455,7 @@ for p in sys.path:
             sys_path_deps.append({"path": ap, "kind": "dir"})
         for name in children:
             _from_dir(dists, path, name)
-    elif os.path.isfile(path):
+    elif _isfile(path):
         if not is_script_dir:
             has_zip_path = True
             sys_path_deps.append({"path": ap, "kind": "file"})
@@ -341,15 +466,31 @@ for p in sys.path:
 libs = []
 ext_files = []
 try:
+    _ft_stub = None
+    if "functools" not in sys.modules:
+        class _FT:
+            @staticmethod
+            def lru_cache(*a, **kw):
+                if len(a) == 1 and callable(a[0]) and not kw:
+                    return a[0]
+                return lambda fn: fn
+        _ft_stub = _FT
+        sys.modules["functools"] = _ft_stub
     try:
         import _sqlite3 as _sql_mod
         libs.append("sqlite=" + _sql_mod.sqlite_version)
     except Exception:
+        if _ft_stub is not None and sys.modules.get("functools") is _ft_stub:
+            del sys.modules["functools"]
+            _ft_stub = None
         import sqlite3 as _sql_mod
         libs.append("sqlite=" + _sql_mod.sqlite_version)
+    finally:
+        if _ft_stub is not None and sys.modules.get("functools") is _ft_stub:
+            del sys.modules["functools"]
     _f = getattr(_sql_mod, "__file__", None)
-    if _f and os.path.isfile(_f):
-        ext_files.append(os.path.abspath(_f))
+    if _f and _isfile(_f):
+        ext_files.append(_abspath(_f))
 except Exception:
     libs.append("sqlite=none")
 try:
@@ -360,8 +501,8 @@ try:
         import ssl as _ssl_mod
         libs.append("openssl=" + _ssl_mod.OPENSSL_VERSION)
     _f = getattr(_ssl_mod, "__file__", None)
-    if _f and os.path.isfile(_f):
-        ext_files.append(os.path.abspath(_f))
+    if _f and _isfile(_f):
+        ext_files.append(_abspath(_f))
 except Exception:
     libs.append("openssl=none")
 try:
@@ -373,17 +514,17 @@ try:
                 _mp = _parts[5]
                 if _mp not in _seen_maps and _mp.startswith("/") and (".so" in _mp or _mp.endswith((".bundle", ".dylib"))):
                     _seen_maps.add(_mp)
-                    if os.path.isfile(_mp):
+                    if _isfile(_mp):
                         ext_files.append(_mp)
 except Exception:
     pass
 pytest_vers = dists.get("pytest")
 if not pytest_vers:
     raise SystemExit("pytest is not installed")
-_pyvenv_cfg = os.path.join(sys.prefix, "pyvenv.cfg") if sys.prefix else ""
-if _pyvenv_cfg and not os.path.isfile(_pyvenv_cfg):
+_pyvenv_cfg = _join(sys.prefix, "pyvenv.cfg") if sys.prefix else ""
+if _pyvenv_cfg and not _isfile(_pyvenv_cfg):
     _pyvenv_cfg = ""
-_real_exe = os.path.realpath(sys.executable) if sys.executable else ""
+_real_exe = _realpath(sys.executable) if sys.executable else ""
 print("VCI-PROBE-DEPS " + _jdumps({
     "sysPath": sys_path_deps,
     "hasZipPath": has_zip_path,
@@ -404,6 +545,13 @@ print("VCI-PROBE " + _jdumps({
     "executable": _real_exe,
     "cacheTag": sys.implementation.cache_tag or "",
 }))
+sys.stdout.flush()
+sys.stderr.flush()
+if not sys.flags.interactive:
+    if _POSIX:
+        _px._exit(0)
+    elif hasattr(_os, "_exit"):
+        _os._exit(0)
 "#;
 
 /// Outcome of one collecting pytest process: exit code, parsed collector
@@ -447,6 +595,11 @@ pub struct PytestAdapter {
     /// by `verified_direct_venv_for_run` in the same process once the pytest
     /// console script check passes.
     probe_verified_venv: Mutex<Option<(String, VerifiedDirectVenv)>>,
+    /// Memoized proof from `run_probe` (keyed by `(env_uv_config_key, stop_root)`)
+    /// that `XDG_CONFIG_HOME/uv/uv.toml`, `HOME/.config/uv/uv.toml`, and every
+    /// `uv.toml`/`pyproject.toml` from `project_dir` through `stop_root` contain
+    /// no `uv` config or `python-install-dir` override.
+    uv_config_clean_to_stop: Mutex<Option<(String, Utf8PathBuf)>>,
 }
 
 fn utf8_tmp(t: &tempfile::TempDir) -> Result<Utf8PathBuf, AdapterError> {
@@ -557,7 +710,34 @@ impl PytestAdapter {
             native_uv_path_memo: Mutex::new(None),
             uv_python_dir_memo: Mutex::new(None),
             probe_verified_venv: Mutex::new(None),
+            uv_config_clean_to_stop: Mutex::new(None),
         }
+    }
+
+    fn uv_config_env_key(env: &ChildEnv) -> String {
+        let mut h = Sha256::new();
+        for var in ["UV_CONFIG_FILE", "XDG_CONFIG_HOME", "HOME"] {
+            h.update(var.as_bytes());
+            h.update(b"=");
+            if let Some(v) = env_var(env, var) {
+                h.update(os_bytes(&v));
+            }
+            h.update(b"\0");
+        }
+        hex::encode(h.finalize())
+    }
+
+    fn record_uv_config_clean(&self, env: &ChildEnv, stop_root: Utf8PathBuf) {
+        if let Ok(mut guard) = self.uv_config_clean_to_stop.lock() {
+            *guard = Some((Self::uv_config_env_key(env), stop_root));
+        }
+    }
+
+    fn lookup_uv_config_clean_stop_root(&self, env: &ChildEnv) -> Option<Utf8PathBuf> {
+        let want = Self::uv_config_env_key(env);
+        let guard = self.uv_config_clean_to_stop.lock().ok()?;
+        let (ref key, ref stop_root) = *guard.as_ref()?;
+        (key == &want).then(|| stop_root.clone())
     }
 
     fn git_repo(&self) -> Option<&GitRepo> {
@@ -680,7 +860,7 @@ impl PytestAdapter {
         };
         if let Some(skey) = stat_key.as_deref()
             && !stat_dirs.is_empty()
-            && let Some(probe) = read_pytest_probe_stat_cache_with_git(
+            && let Some((probe, uv_config_clean)) = read_pytest_probe_stat_cache_with_git(
                 &stat_dirs,
                 skey,
                 &self.project_dir,
@@ -690,12 +870,21 @@ impl PytestAdapter {
             )
         {
             self.record_verified_native_uv(env);
+            if uv_config_clean {
+                let stop = git_repo
+                    .map(|g| g.root.clone())
+                    .unwrap_or_else(|| self.project_dir.clone());
+                self.record_uv_config_clean(env, stop);
+            }
             return Ok(probe);
         }
 
         let cache_keys = self.probe_cache_keys_with_git(env, git_repo, raw_git_repo);
-        if cache_keys.is_some() {
+        if let Some(ref keys) = cache_keys {
             self.record_verified_native_uv(env);
+            if keys.uv_config_clean {
+                self.record_uv_config_clean(env, keys.stop_root.clone());
+            }
         }
         let (portable_dirs, local_dirs) = if cache_keys.is_some() {
             (
@@ -732,6 +921,8 @@ impl PytestAdapter {
                         &resolved,
                         Some(&keys.uv_bin),
                         git_repo,
+                        keys.input_stats.as_ref(),
+                        keys.uv_config_clean,
                     );
                 }
                 return Ok(probe);
@@ -823,6 +1014,8 @@ impl PytestAdapter {
                 &resolved,
                 Some(&keys.uv_bin),
                 git_repo,
+                keys.input_stats.as_ref(),
+                keys.uv_config_clean,
             );
         }
         Ok(probe)
@@ -1214,23 +1407,32 @@ impl PytestAdapter {
                 }
             }
         }
-        if let Some(xdg_cfg) = env_var(env, "XDG_CONFIG_HOME").filter(|v| !v.is_empty())
-            && !is_absent(&PathBuf::from(xdg_cfg).join("uv").join("uv.toml"))
-        {
-            return None;
-        }
-        if let Some(home) = env_var(env, "HOME").filter(|v| !v.is_empty())
-            && !is_absent(
-                &PathBuf::from(home)
-                    .join(".config")
-                    .join("uv")
-                    .join("uv.toml"),
-            )
-        {
-            return None;
+        let clean_stop = self.lookup_uv_config_clean_stop_root(env);
+        if clean_stop.is_none() {
+            if let Some(xdg_cfg) = env_var(env, "XDG_CONFIG_HOME").filter(|v| !v.is_empty())
+                && !is_absent(&PathBuf::from(xdg_cfg).join("uv").join("uv.toml"))
+            {
+                return None;
+            }
+            if let Some(home) = env_var(env, "HOME").filter(|v| !v.is_empty())
+                && !is_absent(
+                    &PathBuf::from(home)
+                        .join(".config")
+                        .join("uv")
+                        .join("uv.toml"),
+                )
+            {
+                return None;
+            }
         }
 
         for dir in self.project_dir.ancestors() {
+            if clean_stop
+                .as_deref()
+                .is_some_and(|stop| dir.starts_with(stop))
+            {
+                continue;
+            }
             if !is_absent(dir.join("uv.toml").as_std_path()) {
                 return None;
             }
@@ -2526,6 +2728,8 @@ impl PytestAdapter {
         entry: &ResolvedPytestCacheEntry,
         uv_bin: Option<&NativeBinaryIdentity>,
         git_repo: Option<&GitRepo>,
+        known_input_stats: Option<&(String, OptionalPathStats)>,
+        uv_config_clean: bool,
     ) {
         if !cfg!(unix) {
             return;
@@ -2541,9 +2745,14 @@ impl PytestAdapter {
                 &owned_uv_bin
             }
         };
-        let Some((stop_root, input_stats)) = self.collect_probe_input_stats_with_git(env, git_repo)
-        else {
-            return;
+        let (stop_root, input_stats) = match known_input_stats {
+            Some((sr, stats)) => (sr.clone(), stats.clone()),
+            None => {
+                let Some(pair) = self.collect_probe_input_stats_with_git(env, git_repo) else {
+                    return;
+                };
+                pair
+            }
         };
         let Some(content_cache_stat) = stat_fingerprint(content_cache_path.as_std_path()) else {
             return;
@@ -2623,6 +2832,7 @@ impl PytestAdapter {
             ext_files: entry.ext_files.clone(),
             sys_path_stats,
             probe_line: entry.probe_line.clone(),
+            uv_config_clean,
         };
         write_checked_cache(stat_dirs, stat_key, &stat_entry);
     }
@@ -2638,11 +2848,25 @@ impl PytestAdapter {
         }
         let uv_bin = resolve_native_executable(&self.uv, env)?;
 
+        let mut stats_ok = cfg!(unix);
+        let mut input_stats: OptionalPathStats = Vec::with_capacity(20);
+        let mut uv_config_clean = true;
+
         let pyproject = self.project_dir.join("pyproject.toml");
-        if !pyproject.is_file() {
-            return None;
-        }
         let pyproject_bytes = std::fs::read(&pyproject).ok()?;
+        if stats_ok {
+            if let Some(st) = stat_non_symlink(pyproject.as_std_path()) {
+                input_stats.push((pyproject.to_string(), Some(st)));
+            } else {
+                stats_ok = false;
+            }
+        }
+        if pyproject_bytes
+            .windows("python-install-dir".len())
+            .any(|w| w == b"python-install-dir")
+        {
+            uv_config_clean = false;
+        }
         let pyproject_str = std::str::from_utf8(&pyproject_bytes).ok()?;
         let doc: toml::Value = toml::from_str(pyproject_str).ok()?;
         if pyproject_has_uv_workspace_or_sources(&doc) {
@@ -2651,17 +2875,37 @@ impl PytestAdapter {
 
         let (stop_root, repo_roots) = self.repo_stop_and_roots_with_git(git_repo, raw_git_repo);
 
-        let mut uv_lock: Option<(usize, Utf8PathBuf)> = None;
+        let mut uv_lock: Option<(usize, Utf8PathBuf, Vec<u8>)> = None;
         for (depth, dir) in self.project_dir.ancestors().enumerate() {
-            if dir.join("uv.lock").is_file() {
-                uv_lock = Some((depth, dir.to_owned()));
-                break;
+            let lock_p = dir.join("uv.lock");
+            match std::fs::read(lock_p.as_std_path()) {
+                Ok(bytes) => {
+                    if stats_ok {
+                        if let Some(st) = stat_non_symlink(lock_p.as_std_path()) {
+                            input_stats.push((lock_p.to_string(), Some(st)));
+                        } else {
+                            stats_ok = false;
+                        }
+                    }
+                    uv_lock = Some((depth, dir.to_owned(), bytes));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if stats_ok {
+                        input_stats.push((lock_p.to_string(), None));
+                    }
+                }
+                Err(_) => {
+                    if stats_ok {
+                        stats_ok = false;
+                    }
+                }
             }
             if dir == stop_root.as_path() {
                 break;
             }
         }
-        let (uv_lock_depth, uv_lock_dir) = uv_lock?;
+        let (uv_lock_depth, uv_lock_dir, uv_lock_bytes) = uv_lock?;
 
         let mut h = Sha256::new();
         h.update(b"vci-pytest-probe-v3\0");
@@ -2681,7 +2925,44 @@ impl PytestAdapter {
         h.update(b"uv_lock_depth\0");
         h.update((uv_lock_depth as u64).to_le_bytes());
         h.update(b"\0");
-        hash_required_file(&mut h, "uv.lock", uv_lock_dir.join("uv.lock").as_std_path()).ok()?;
+        h.update(b"uv.lock\0F");
+        h.update((uv_lock_bytes.len() as u64).to_le_bytes());
+        h.update(&uv_lock_bytes);
+        h.update(b"\0");
+
+        let hash_opt_and_record = |h: &mut Sha256,
+                                   label: &str,
+                                   path: &Path,
+                                   stats_ok: &mut bool,
+                                   input_stats: &mut OptionalPathStats|
+         -> Option<bool> {
+            h.update(label.as_bytes());
+            h.update(b"\0");
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    h.update(b"F");
+                    h.update((bytes.len() as u64).to_le_bytes());
+                    h.update(&bytes);
+                    h.update(b"\0");
+                    if *stats_ok {
+                        if let Some(st) = stat_non_symlink(path) {
+                            input_stats.push((path.to_string_lossy().into_owned(), Some(st)));
+                        } else {
+                            *stats_ok = false;
+                        }
+                    }
+                    Some(true)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    h.update(b"A\0");
+                    if *stats_ok {
+                        input_stats.push((path.to_string_lossy().into_owned(), None));
+                    }
+                    Some(false)
+                }
+                Err(_) => None,
+            }
+        };
 
         for (depth, dir) in self.project_dir.ancestors().enumerate() {
             for name in [
@@ -2692,13 +2973,28 @@ impl PytestAdapter {
             ] {
                 let p = dir.join(name);
                 let tag = format!("ancestor:{depth}:{name}");
-                hash_optional_file(&mut h, &tag, p.as_std_path()).ok()?;
+                let present = hash_opt_and_record(
+                    &mut h,
+                    &tag,
+                    p.as_std_path(),
+                    &mut stats_ok,
+                    &mut input_stats,
+                )?;
+                if name == "uv.toml" && present {
+                    uv_config_clean = false;
+                }
             }
             if depth > 0 {
                 let p = dir.join("pyproject.toml");
                 let tag = format!("ancestor:{depth}:pyproject.toml");
                 match std::fs::read(p.as_std_path()) {
                     Ok(bytes) => {
+                        if bytes
+                            .windows("python-install-dir".len())
+                            .any(|w| w == b"python-install-dir")
+                        {
+                            uv_config_clean = false;
+                        }
                         if let Ok(s) = std::str::from_utf8(&bytes)
                             && let Ok(anc_doc) = toml::from_str::<toml::Value>(s)
                             && pyproject_has_uv_workspace_or_sources(&anc_doc)
@@ -2710,10 +3006,20 @@ impl PytestAdapter {
                         h.update((bytes.len() as u64).to_le_bytes());
                         h.update(&bytes);
                         h.update(b"\0");
+                        if stats_ok {
+                            if let Some(st) = stat_non_symlink(p.as_std_path()) {
+                                input_stats.push((p.to_string(), Some(st)));
+                            } else {
+                                stats_ok = false;
+                            }
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         h.update(tag.as_bytes());
                         h.update(b"\0A\0");
+                        if stats_ok {
+                            input_stats.push((p.to_string(), None));
+                        }
                     }
                     Err(_) => return None,
                 }
@@ -2726,13 +3032,26 @@ impl PytestAdapter {
         if let Some(cfg) = env_var(env, "UV_CONFIG_FILE")
             && !cfg.is_empty()
         {
-            hash_required_file(&mut h, "UV_CONFIG_FILE", Path::new(&cfg)).ok()?;
+            uv_config_clean = false;
+            let p = Path::new(&cfg);
+            hash_required_file(&mut h, "UV_CONFIG_FILE", p).ok()?;
+            if stats_ok {
+                if let Some(st) = stat_non_symlink(p) {
+                    input_stats.push((cfg.to_string_lossy().into_owned(), Some(st)));
+                } else {
+                    stats_ok = false;
+                }
+            }
         }
         if let Some(xdg_cfg) = env_var(env, "XDG_CONFIG_HOME")
             && !xdg_cfg.is_empty()
         {
             let p = PathBuf::from(xdg_cfg).join("uv").join("uv.toml");
-            hash_optional_file(&mut h, "xdg/uv.toml", &p).ok()?;
+            let present =
+                hash_opt_and_record(&mut h, "xdg/uv.toml", &p, &mut stats_ok, &mut input_stats)?;
+            if present {
+                uv_config_clean = false;
+            }
         }
         if let Some(home) = env_var(env, "HOME")
             && !home.is_empty()
@@ -2741,7 +3060,11 @@ impl PytestAdapter {
                 .join(".config")
                 .join("uv")
                 .join("uv.toml");
-            hash_optional_file(&mut h, "home/uv.toml", &p).ok()?;
+            let present =
+                hash_opt_and_record(&mut h, "home/uv.toml", &p, &mut stats_ok, &mut input_stats)?;
+            if present {
+                uv_config_clean = false;
+            }
         }
 
         hash_pytest_probe_env(&mut h, env);
@@ -2754,15 +3077,20 @@ impl PytestAdapter {
         local_h.update(b"\0");
 
         let uv_outside_repo =
-            !path_inside_any_roots(Path::new(&uv_bin.canonical_path), &repo_roots);
+            !canon_path_inside_roots(Path::new(&uv_bin.canonical_path), &repo_roots);
+
+        let recorded_input_stats = stats_ok.then(|| (stop_root.to_string(), input_stats));
 
         Some(PytestProbeCacheKeys {
             portable_key: hex::encode(h.finalize()),
             local_key: hex::encode(local_h.finalize()),
             venv_root: uv_lock_dir.join(".venv"),
+            stop_root,
             repo_roots,
             allow_portable: uv_outside_repo,
             uv_bin,
+            input_stats: recorded_input_stats,
+            uv_config_clean,
         })
     }
 
@@ -5008,9 +5336,12 @@ struct PytestProbeCacheKeys {
     portable_key: String,
     local_key: String,
     venv_root: Utf8PathBuf,
+    stop_root: Utf8PathBuf,
     repo_roots: Vec<Utf8PathBuf>,
     allow_portable: bool,
     uv_bin: NativeBinaryIdentity,
+    input_stats: Option<(String, OptionalPathStats)>,
+    uv_config_clean: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5077,6 +5408,17 @@ fn path_to_forward_rel(rel: &Path) -> Option<String> {
         }
     }
     Some(parts.join("/"))
+}
+
+fn canon_path_inside_roots(canon_path: &Path, roots: &[Utf8PathBuf]) -> bool {
+    if let Some(u) = Utf8Path::from_path(canon_path)
+        && is_inside_any(u, roots)
+    {
+        return true;
+    }
+    roots
+        .iter()
+        .any(|r| canon_path.starts_with(r.as_std_path()))
 }
 
 fn path_inside_any_roots(path: &Path, roots: &[Utf8PathBuf]) -> bool {
@@ -5287,96 +5629,59 @@ fn stat_is_racy_at(st: &StatFingerprint, written_at_sec: i64) -> bool {
         || (st.ctime_nsec == 0 && st.ctime_sec.saturating_add(1) >= written_at_sec)
 }
 
-/// Verify a `sys.path` directory inside `.venv` contains no editable/local
-/// hooks or path references that would make the probe cache non-portable
-/// across clones.
-fn sys_path_dir_is_portable(dir: &Path, venv_root: &Utf8Path, repo_roots: &[Utf8PathBuf]) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn pth_bytes_are_portable(
+    dir: &Path,
+    low: &str,
+    bytes: &[u8],
+    venv_root: &Utf8Path,
+    repo_roots: &[Utf8PathBuf],
+) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
-    for ent in entries {
-        let Ok(ent) = ent else {
-            return false;
-        };
-        let name = ent.file_name();
-        let low = name.to_string_lossy().to_ascii_lowercase();
-        let full = dir.join(&name);
-
-        if low == "sitecustomize.py" || low == "usercustomize.py" || low.ends_with(".egg-link") {
+    if low == "_virtualenv.pth" && text.trim() == "import _virtualenv" {
+        return true;
+    }
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("import ") || line.starts_with("import\t") {
             return false;
         }
-        if low.ends_with(".pth") {
-            let Ok(text) = std::fs::read_to_string(&full) else {
+        if str_embeds_any_root(line, repo_roots) {
+            return false;
+        }
+        let p = Path::new(line);
+        if p.is_absolute() {
+            if path_inside_any_roots(p, repo_roots) {
+                return false;
+            }
+        } else {
+            let joined = dir.join(p);
+            let Some(u) = Utf8Path::from_path(&joined) else {
                 return false;
             };
-            if low == "_virtualenv.pth" && text.trim() == "import _virtualenv" {
-                continue;
-            }
-            for raw_line in text.lines() {
-                let line = raw_line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if line.starts_with("import ") || line.starts_with("import\t") {
-                    return false;
-                }
-                if str_embeds_any_root(line, repo_roots) {
-                    return false;
-                }
-                let p = Path::new(line);
-                if p.is_absolute() {
-                    if path_inside_any_roots(p, repo_roots) {
-                        return false;
-                    }
-                } else {
-                    let joined = dir.join(p);
-                    let Some(u) = Utf8Path::from_path(&joined) else {
-                        return false;
-                    };
-                    let Some(resolved) = resolve_for_containment(u) else {
-                        return false;
-                    };
-                    if !resolved.starts_with(venv_root) {
-                        return false;
-                    }
-                }
-            }
-        } else if low.ends_with(".dist-info") || low.ends_with(".egg-info") {
-            let Ok(lmeta) = std::fs::symlink_metadata(&full) else {
+            let Some(resolved) = resolve_for_containment(u) else {
                 return false;
             };
-            if lmeta.file_type().is_symlink() {
-                return false;
-            }
-            if lmeta.file_type().is_dir() {
-                let direct_url = full.join("direct_url.json");
-                match std::fs::symlink_metadata(&direct_url) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Ok(_) => {
-                        let Ok(text) = std::fs::read_to_string(&direct_url) else {
-                            return false;
-                        };
-                        let low_txt = text.to_ascii_lowercase();
-                        if low_txt.contains("file:")
-                            || low_txt.contains("editable")
-                            || str_embeds_any_root(&text, repo_roots)
-                        {
-                            return false;
-                        }
-                    }
-                    Err(_) => return false,
-                }
-            }
-        } else if low.ends_with(".egg") {
-            let Ok(lmeta) = std::fs::symlink_metadata(&full) else {
-                return false;
-            };
-            if lmeta.file_type().is_symlink() {
+            if !resolved.starts_with(venv_root) {
                 return false;
             }
         }
     }
     true
+}
+
+fn direct_url_bytes_are_portable(bytes: &[u8], repo_roots: &[Utf8PathBuf]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let low_txt = text.to_ascii_lowercase();
+    !low_txt.contains("file:")
+        && !low_txt.contains("editable")
+        && !str_embeds_any_root(text, repo_roots)
 }
 
 #[derive(Debug, Deserialize)]
@@ -5460,6 +5765,18 @@ fn is_real_pycache_dir(dir: &Path, name: &OsStr) -> bool {
 }
 
 fn dir_dist_fingerprint_and_stats(dir: &Path) -> Option<(String, Option<PytestSysPathStatCheck>)> {
+    dir_dist_fingerprint_and_stats_checked(dir, None)
+}
+
+/// Hash a `sys.path` directory's distributions/hooks and capture its stat
+/// snapshot in a single `read_dir` pass. When `portable_ctx` is `Some((venv_root,
+/// repo_roots))`, also verifies in the same pass that the directory contains no
+/// editable/local hooks, symlinks, or clone-specific paths that would make a
+/// portable cache entry unsafe across clones (returning `None` fail-closed).
+fn dir_dist_fingerprint_and_stats_checked(
+    dir: &Path,
+    portable_ctx: Option<(&Utf8Path, &[Utf8PathBuf])>,
+) -> Option<(String, Option<PytestSysPathStatCheck>)> {
     let dir_stat = stat_fingerprint(dir);
     let entries = std::fs::read_dir(dir).ok()?;
     let mut names: Vec<OsString> = Vec::new();
@@ -5524,70 +5841,120 @@ fn dir_dist_fingerprint_and_stats(dir: &Path) -> Option<(String, Option<PytestSy
             || low == "usercustomize.py"
             || low.ends_with(".egg-link")
         {
+            if portable_ctx.is_some()
+                && (low == "sitecustomize.py"
+                    || low == "usercustomize.py"
+                    || low.ends_with(".egg-link"))
+            {
+                return None;
+            }
             let full = dir.join(&name);
             if let Ok(lm) = std::fs::symlink_metadata(&full) {
                 if lm.file_type().is_file() {
-                    hash_required_file(&mut h, "hook", &full).ok()?;
+                    let bytes = std::fs::read(&full).ok()?;
+                    if let Some((venv_root, repo_roots)) = portable_ctx
+                        && low.ends_with(".pth")
+                        && !pth_bytes_are_portable(dir, &low, &bytes, venv_root, repo_roots)
+                    {
+                        return None;
+                    }
+                    h.update(b"hook\0F");
+                    h.update((bytes.len() as u64).to_le_bytes());
+                    h.update(&bytes);
+                    h.update(b"\0");
                     push_meta_stat(&mut stats_ok, &mut child_stats, &full, &lm);
                 } else if lm.file_type().is_symlink() && full.is_file() {
-                    hash_required_file(&mut h, "hook", &full).ok()?;
+                    let bytes = std::fs::read(&full).ok()?;
+                    if let Some((venv_root, repo_roots)) = portable_ctx
+                        && low.ends_with(".pth")
+                        && !pth_bytes_are_portable(dir, &low, &bytes, venv_root, repo_roots)
+                    {
+                        return None;
+                    }
+                    h.update(b"hook\0F");
+                    h.update((bytes.len() as u64).to_le_bytes());
+                    h.update(&bytes);
+                    h.update(b"\0");
                     stats_ok = false;
+                } else if portable_ctx.is_some() && low.ends_with(".pth") {
+                    return None;
                 }
+            } else if portable_ctx.is_some() && low.ends_with(".pth") {
+                return None;
             }
         } else if low.ends_with(".dist-info") || low.ends_with(".egg-info") {
             let full = dir.join(&name);
-            if let Ok(lm) = std::fs::symlink_metadata(&full) {
-                let is_dir =
-                    lm.file_type().is_dir() || (lm.file_type().is_symlink() && full.is_dir());
-                if is_dir {
-                    push_meta_stat(&mut stats_ok, &mut child_stats, &full, &lm);
-                    let mut found: Option<(PathBuf, Option<std::fs::Metadata>)> = None;
-                    for leaf in ["METADATA", "PKG-INFO"] {
-                        let cand = full.join(leaf);
-                        if let Ok(cm) = std::fs::symlink_metadata(&cand) {
-                            if cm.file_type().is_file() {
-                                found = Some((cand, Some(cm)));
-                                break;
-                            } else if cm.file_type().is_symlink() && cand.is_file() {
-                                found = Some((cand, None));
-                                break;
-                            }
-                        }
-                    }
-                    if let Some((meta, maybe_cm)) = found {
-                        hash_required_file(&mut h, "meta", &meta).ok()?;
-                        match maybe_cm {
-                            Some(cm) => {
-                                push_meta_stat(&mut stats_ok, &mut child_stats, &meta, &cm);
-                            }
-                            None => stats_ok = false,
-                        }
-                    } else {
-                        h.update(b"nometa\0");
-                    }
-                    let direct_url = full.join("direct_url.json");
-                    match std::fs::read(&direct_url) {
-                        Ok(bytes) => {
-                            h.update(b"direct_url\0F");
-                            h.update((bytes.len() as u64).to_le_bytes());
-                            h.update(&bytes);
-                            h.update(b"\0");
-                            push_stat(&mut stats_ok, &mut child_stats, &direct_url);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            h.update(b"direct_url\0A\0");
-                        }
-                        Err(_) => return None,
-                    }
-                } else if low.ends_with(".egg-info")
-                    && (lm.file_type().is_file() || (lm.file_type().is_symlink() && full.is_file()))
-                {
-                    hash_required_file(&mut h, "eggfile", &full).ok()?;
-                    push_meta_stat(&mut stats_ok, &mut child_stats, &full, &lm);
+            let Ok(lm) = std::fs::symlink_metadata(&full) else {
+                if portable_ctx.is_some() {
+                    return None;
                 }
+                continue;
+            };
+            if portable_ctx.is_some() && lm.file_type().is_symlink() {
+                return None;
+            }
+            let is_dir = lm.file_type().is_dir() || (lm.file_type().is_symlink() && full.is_dir());
+            if is_dir {
+                push_meta_stat(&mut stats_ok, &mut child_stats, &full, &lm);
+                let mut found: Option<(PathBuf, Option<std::fs::Metadata>)> = None;
+                for leaf in ["METADATA", "PKG-INFO"] {
+                    let cand = full.join(leaf);
+                    if let Ok(cm) = std::fs::symlink_metadata(&cand) {
+                        if cm.file_type().is_file() {
+                            found = Some((cand, Some(cm)));
+                            break;
+                        } else if cm.file_type().is_symlink() && cand.is_file() {
+                            found = Some((cand, None));
+                            break;
+                        }
+                    }
+                }
+                if let Some((meta, maybe_cm)) = found {
+                    hash_required_file(&mut h, "meta", &meta).ok()?;
+                    match maybe_cm {
+                        Some(cm) => {
+                            push_meta_stat(&mut stats_ok, &mut child_stats, &meta, &cm);
+                        }
+                        None => stats_ok = false,
+                    }
+                } else {
+                    h.update(b"nometa\0");
+                }
+                let direct_url = full.join("direct_url.json");
+                match std::fs::read(&direct_url) {
+                    Ok(bytes) => {
+                        if let Some((_, repo_roots)) = portable_ctx
+                            && !direct_url_bytes_are_portable(&bytes, repo_roots)
+                        {
+                            return None;
+                        }
+                        h.update(b"direct_url\0F");
+                        h.update((bytes.len() as u64).to_le_bytes());
+                        h.update(&bytes);
+                        h.update(b"\0");
+                        push_stat(&mut stats_ok, &mut child_stats, &direct_url);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        h.update(b"direct_url\0A\0");
+                    }
+                    Err(_) => return None,
+                }
+            } else if low.ends_with(".egg-info")
+                && (lm.file_type().is_file() || (lm.file_type().is_symlink() && full.is_file()))
+            {
+                hash_required_file(&mut h, "eggfile", &full).ok()?;
+                push_meta_stat(&mut stats_ok, &mut child_stats, &full, &lm);
             }
         } else if low.ends_with(".egg") {
             let full = dir.join(&name);
+            if portable_ctx.is_some() {
+                let Ok(lm) = std::fs::symlink_metadata(&full) else {
+                    return None;
+                };
+                if lm.file_type().is_symlink() {
+                    return None;
+                }
+            }
             if full.is_dir() {
                 push_stat(&mut stats_ok, &mut child_stats, &full);
                 let egg_info = full.join("EGG-INFO");
@@ -5747,6 +6114,8 @@ struct PytestStatCacheEntry {
     ext_files: Vec<(String, StatFingerprint)>,
     sys_path_stats: Vec<PytestSysPathStatCheck>,
     probe_line: String,
+    #[serde(default)]
+    uv_config_clean: bool,
 }
 
 fn current_unix_time() -> Option<(i64, u32)> {
@@ -5915,6 +6284,7 @@ fn read_pytest_probe_stat_cache(
 ) -> Option<EnvProbe> {
     let git_repo = find_git_repo(project_dir);
     read_pytest_probe_stat_cache_with_git(dirs, key, project_dir, git_repo.as_ref(), uv, env)
+        .map(|(probe, _)| probe)
 }
 
 fn read_pytest_probe_stat_cache_with_git(
@@ -5924,7 +6294,7 @@ fn read_pytest_probe_stat_cache_with_git(
     git_repo: Option<&GitRepo>,
     uv: &OsStr,
     env: &ChildEnv,
-) -> Option<EnvProbe> {
+) -> Option<(EnvProbe, bool)> {
     if !cfg!(unix) {
         return None;
     }
@@ -6024,7 +6394,9 @@ fn read_pytest_probe_stat_cache_with_git(
         }
     }
 
-    parse_probe(&entry.probe_line).ok()
+    parse_probe(&entry.probe_line)
+        .ok()
+        .map(|probe| (probe, entry.uv_config_clean))
 }
 
 /// Canonical content digest for a virtualenv's `pyvenv.cfg`.
@@ -6476,13 +6848,9 @@ fn write_pytest_probe_cache_with_py_bin(
             }
             "dir" => {
                 let p = Path::new(&item.path);
-                if portable
-                    && matches!(pp, PortablePath::VenvRel(_))
-                    && !sys_path_dir_is_portable(p, venv_root, repo_roots)
-                {
-                    return None;
-                }
-                let (digest, maybe_sc) = dir_dist_fingerprint_and_stats(p)?;
+                let portable_ctx = (portable && matches!(pp, PortablePath::VenvRel(_)))
+                    .then_some((venv_root, repo_roots));
+                let (digest, maybe_sc) = dir_dist_fingerprint_and_stats_checked(p, portable_ctx)?;
                 let cached_sc = maybe_sc.as_ref().and_then(|sc| {
                     now.filter(|&n| sys_path_stat_check_is_stable(sc, n))
                         .map(|_| sc.clone())
@@ -7708,6 +8076,8 @@ mod tests {
                 &resolved,
                 None,
                 find_git_repo(&proj).as_ref(),
+                None,
+                false,
             );
             cpath
         };
@@ -9571,5 +9941,161 @@ mod tests {
         std::os::unix::fs::symlink(&file, &link).unwrap();
         assert_eq!(stat_non_symlink(&file), stat_fingerprint(&file));
         assert!(stat_non_symlink(&link).is_none());
+    }
+
+    #[test]
+    fn probe_script_uses_pure_posix_and_stubs_functools_around_sqlite3() {
+        assert!(
+            !PROBE_SCRIPT.contains("import os, sys"),
+            "PROBE_SCRIPT must not eagerly import stdlib os on POSIX"
+        );
+        assert!(
+            PROBE_SCRIPT.contains("import posix as _px"),
+            "PROBE_SCRIPT must use built-in posix directly on POSIX"
+        );
+        assert!(
+            PROBE_SCRIPT.contains("sys.modules[\"functools\"] = _ft_stub"),
+            "PROBE_SCRIPT must stub functools around _sqlite3 to avoid compiling functools/collections"
+        );
+        assert!(
+            PROBE_SCRIPT.contains("_px._exit(0)"),
+            "PROBE_SCRIPT must fast-exit after flushing stdio on POSIX"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_cache_keys_captures_input_stats_and_uv_config_clean_fail_closed() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        let proj = repo.join("app");
+        let home = root.join("home");
+        let xdg_cfg = root.join("xdg-cfg");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&xdg_cfg).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_uv = bin_dir.join("uv");
+        std::fs::copy(std::env::current_exe().unwrap(), fake_uv.as_std_path()).unwrap();
+        std::fs::write(proj.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        std::fs::write(proj.join("uv.lock"), "version = 1\n").unwrap();
+
+        let mut a = PytestAdapter::new(&proj);
+        a.uv = OsString::from(fake_uv.as_str());
+        let env: ChildEnv = Some(vec![
+            ("PATH".into(), OsString::from(bin_dir.as_str())),
+            ("HOME".into(), OsString::from(home.as_str())),
+            ("XDG_CONFIG_HOME".into(), OsString::from(xdg_cfg.as_str())),
+        ]);
+
+        // 1. Clean project: captured input_stats match collect_probe_input_stats_with_git
+        //    and uv_config_clean is true.
+        let keys = a.probe_cache_keys(&env).expect("clean keys");
+        assert!(
+            keys.uv_config_clean,
+            "clean project must mark uv_config_clean"
+        );
+        let expected_stats = a
+            .collect_probe_input_stats_with_git(&env, a.git_repo())
+            .expect("expected stats");
+        assert_eq!(
+            keys.input_stats.as_ref(),
+            Some(&expected_stats),
+            "single-pass input_stats must match collect_probe_input_stats_with_git exactly"
+        );
+
+        // 2. `pyproject.toml` containing `python-install-dir` flips uv_config_clean=false.
+        std::fs::write(
+            proj.join("pyproject.toml"),
+            "[project]\nname = \"app\"\n[tool.uv]\npython-install-dir = \"/opt/py\"\n",
+        )
+        .unwrap();
+        let keys_pydir = a
+            .probe_cache_keys(&env)
+            .expect("keys with python-install-dir");
+        assert!(!keys_pydir.uv_config_clean);
+        std::fs::write(proj.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+
+        // 3. Ancestor `uv.toml` flips uv_config_clean=false.
+        std::fs::write(repo.join("uv.toml"), "").unwrap();
+        let keys_uvtoml = a
+            .probe_cache_keys(&env)
+            .expect("keys with ancestor uv.toml");
+        assert!(!keys_uvtoml.uv_config_clean);
+        std::fs::remove_file(repo.join("uv.toml")).unwrap();
+
+        // 4. $XDG_CONFIG_HOME/uv/uv.toml flips uv_config_clean=false.
+        std::fs::create_dir_all(xdg_cfg.join("uv")).unwrap();
+        std::fs::write(xdg_cfg.join("uv/uv.toml"), "").unwrap();
+        let keys_xdg = a.probe_cache_keys(&env).expect("keys with xdg uv.toml");
+        assert!(!keys_xdg.uv_config_clean);
+        std::fs::remove_file(xdg_cfg.join("uv/uv.toml")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_dist_fingerprint_and_stats_checked_rejects_non_portable_single_pass() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        let venv = repo.join(".venv");
+        let site = venv.join("lib/python3.14/site-packages");
+        let dist = site.join("pytest-9.1.1.dist-info");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(dist.join("METADATA"), "Name: pytest\nVersion: 9.1.1\n").unwrap();
+        let repo_roots = vec![repo.clone()];
+
+        // Clean site-packages succeeds and matches unchecked digest identically.
+        let unchecked = dir_dist_fingerprint_and_stats(site.as_std_path()).expect("unchecked");
+        let checked =
+            dir_dist_fingerprint_and_stats_checked(site.as_std_path(), Some((&venv, &repo_roots)))
+                .expect("clean portable");
+        assert_eq!(unchecked.0, checked.0);
+
+        // Editable direct_url.json fails closed in the same single pass.
+        std::fs::write(
+            dist.join("direct_url.json"),
+            r#"{"url":"file:///repo","dir_info":{"editable":true}}"#,
+        )
+        .unwrap();
+        assert!(
+            dir_dist_fingerprint_and_stats_checked(site.as_std_path(), Some((&venv, &repo_roots)))
+                .is_none(),
+            "editable direct_url.json must fail closed"
+        );
+        std::fs::remove_file(dist.join("direct_url.json")).unwrap();
+
+        // sitecustomize.py fails closed.
+        std::fs::write(site.join("sitecustomize.py"), "x = 1\n").unwrap();
+        assert!(
+            dir_dist_fingerprint_and_stats_checked(site.as_std_path(), Some((&venv, &repo_roots)))
+                .is_none(),
+            "sitecustomize.py must fail closed"
+        );
+        std::fs::remove_file(site.join("sitecustomize.py")).unwrap();
+
+        // .pth embedding repo root fails closed.
+        std::fs::write(site.join("local.pth"), format!("{repo}\n")).unwrap();
+        assert!(
+            dir_dist_fingerprint_and_stats_checked(site.as_std_path(), Some((&venv, &repo_roots)))
+                .is_none(),
+            "repo-referencing .pth must fail closed"
+        );
+        std::fs::remove_file(site.join("local.pth")).unwrap();
+
+        // Symlinked .dist-info fails closed.
+        let ext_dist = root.join("ext.dist-info");
+        std::fs::create_dir_all(&ext_dist).unwrap();
+        std::fs::write(ext_dist.join("METADATA"), "Name: ext\nVersion: 1.0\n").unwrap();
+        std::os::unix::fs::symlink(&ext_dist, site.join("ext-1.0.dist-info")).unwrap();
+        assert!(
+            dir_dist_fingerprint_and_stats_checked(site.as_std_path(), Some((&venv, &repo_roots)))
+                .is_none(),
+            "symlinked .dist-info must fail closed"
+        );
     }
 }
