@@ -4503,6 +4503,7 @@ class CollectorTest < Minitest::Test
   end
 
   def test_cross_clone_bvfy_seeds_non_boot_gems_and_fails_closed_on_post_fork_tamper
+    require "rubygems/package"
     verify_dir = Dir.mktmpdir("vci-bvfy-nb-cache-")
     clone1 = Dir.mktmpdir("vci-bvfy-nb-c1-")
     clone2 = Dir.mktmpdir("vci-bvfy-nb-c2-")
@@ -5001,6 +5002,224 @@ class CollectorTest < Minitest::Test
     assert_includes o, "PREFORK_IGNORE_OK"
   ensure
     [repo_dir, nongit_dir, out_dir].each { |d| FileUtils.rm_rf(d) if d }
+  end
+
+  def test_lazy_sections_ignore_rules_and_gem_verify_cold_isolated
+    out_dir = Dir.mktmpdir("vci-lazy-iso-")
+    script = <<~RUBY
+      lazy = VciCollector::Lazy
+      raise "output_core loaded eagerly" if lazy.loaded?(:output_core)
+      raise "ignore_rules loaded eagerly" if lazy.loaded?(:ignore_rules)
+      raise "gem_verify loaded eagerly" if lazy.loaded?(:gem_verify)
+      raise "gem_verify_cold loaded eagerly" if lazy.loaded?(:gem_verify_cold)
+      raise "probe loaded eagerly" if lazy.loaded?(:probe)
+
+      # Eager Probe.capture_boot! must not load :probe or :output_core.
+      VciCollector::Probe.capture_boot!
+      raise "boot_captured? should be true" unless VciCollector::Probe.boot_captured?
+      raise "capture_boot! loaded :probe" if lazy.loaded?(:probe)
+      raise "capture_boot! loaded :output_core" if lazy.loaded?(:output_core)
+
+      # Loading :output_core must keep :ignore_rules unloaded until invoked.
+      lazy.load!(:output_core)
+      raise "loading :output_core also loaded :ignore_rules" if lazy.loaded?(:ignore_rules)
+
+      # Checks.run_from_boot matches Checks.run on the captured snapshot.
+      boot = VciCollector::Probe.instance_variable_get(:@boot_probe)
+      from_boot = VciCollector::Checks.run_from_boot(boot)
+      direct = VciCollector::Checks.run
+      raise "Checks.run_from_boot mismatch: \#{from_boot.inspect} vs \#{direct.inspect}" unless from_boot == direct
+
+      # Loading :gem_verify (warm path) must keep :gem_verify_cold unloaded.
+      lazy.load!(:gem_verify)
+      raise "loading :gem_verify also loaded :gem_verify_cold" if lazy.loaded?(:gem_verify_cold)
+
+      # Calling a cold helper loads :gem_verify_cold on demand.
+      VciCollector::GemVerify.encode_bundle_verify("0" * 64, {})
+      raise "expected :gem_verify_cold to load on demand" unless lazy.loaded?(:gem_verify_cold)
+
+      puts "LAZY_ISO_OK"
+    RUBY
+
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => out_dir,
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo, "VCI_TEST_ID" => "lazy_iso_test.rb",
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    o, e, s = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: @repo)
+    assert s.success?, "stdout:\n#{o}\nstderr:\n#{e}"
+    assert_includes o, "LAZY_ISO_OK"
+  ensure
+    FileUtils.rm_rf(out_dir) if out_dir
+  end
+
+  def test_bundle_verify_only_gems_selective_decode_and_fail_closed
+    out_dir = Dir.mktmpdir("vci-bvfy-sel-")
+    script = <<~RUBY
+      VciCollector::Lazy.load!(:gem_verify)
+      VciCollector::Lazy.load!(:gem_verify_cold)
+      gv = VciCollector::GemVerify
+      key = "a" * 64
+      stat = ("S" * gv::STAT_BYTES).b
+      sha1 = ("1" * 32).b
+      sha2 = ("2" * 32).b
+      entries = {
+        "alpha-1.0.0" => {
+          rel_root: "P:gems/alpha-1.0.0",
+          rel_archive: "P:cache/alpha-1.0.0.gem",
+          origin_root: "/tmp/gems/alpha-1.0.0",
+          archive_sha_hex: "b" * 64,
+          archive_stat: stat,
+          files: { "lib/alpha.rb" => [stat, sha1], "lib/alpha/util.rb" => [stat, sha2] }
+        },
+        "beta-2.0.0" => {
+          rel_root: "P:gems/beta-2.0.0",
+          rel_archive: "P:cache/beta-2.0.0.gem",
+          origin_root: "/tmp/gems/beta-2.0.0",
+          archive_sha_hex: "c" * 64,
+          archive_stat: stat,
+          files: { "lib/beta.rb" => [stat, sha2] }
+        },
+        "gamma-3.0.0" => {
+          rel_root: "P:gems/gamma-3.0.0",
+          rel_archive: "P:cache/gamma-3.0.0.gem",
+          origin_root: "/tmp/gems/gamma-3.0.0",
+          archive_sha_hex: "d" * 64,
+          archive_stat: stat,
+          files: { "lib/gamma.rb" => [stat, sha1] }
+        }
+      }
+      raw = gv.encode_bundle_verify(key, entries)
+      full = gv.decode_bundle_verify(raw, key)
+      raise "full decode failed" unless full && full.keys.sort == %w[alpha-1.0.0 beta-2.0.0 gamma-3.0.0]
+
+      subset = gv.decode_bundle_verify(raw, key, only_gems: { "beta-2.0.0" => true })
+      raise "subset keys mismatch: \#{subset.inspect}" unless subset && subset.keys == ["beta-2.0.0"]
+      raise "subset entry mismatch" unless subset["beta-2.0.0"] == full["beta-2.0.0"]
+
+      empty_sub = gv.decode_bundle_verify(raw, key, only_gems: { "missing-0.1" => true })
+      raise "empty subset mismatch" unless empty_sub == {}
+
+      # Fail closed on tampered byte inside a skipped gem (body SHA-256 still covers entire payload).
+      tampered = raw.dup
+      idx = tampered.index("alpha/util.rb")
+      raise "missing marker" unless idx
+      tampered.setbyte(idx, tampered.getbyte(idx) ^ 1)
+      raise "tampered payload must fail closed" unless gv.decode_bundle_verify(tampered, key, only_gems: { "beta-2.0.0" => true }).nil?
+
+      puts "BVFY_ONLY_GEMS_OK"
+    RUBY
+
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => out_dir,
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo, "VCI_TEST_ID" => "bvfy_sel_test.rb",
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    o, e, s = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: @repo)
+    assert s.success?, "stdout:\n#{o}\nstderr:\n#{e}"
+    assert_includes o, "BVFY_ONLY_GEMS_OK"
+  ensure
+    FileUtils.rm_rf(out_dir) if out_dir
+  end
+
+  def test_ignore_rules_regexp_union_and_written_clean_fail_closed
+    repo_dir = Dir.mktmpdir("vci-ign-union-")
+    out_dir = Dir.mktmpdir("vci-ign-union-out-")
+    _, e, s = Open3.capture3({ "GIT_CONFIG_GLOBAL" => "/dev/null", "GIT_CONFIG_NOSYSTEM" => "1" },
+                             "git", "init", "-q", chdir: repo_dir)
+    assert s.success?, e
+    FileUtils.mkdir_p(File.join(repo_dir, "app", "models"))
+    FileUtils.mkdir_p(File.join(repo_dir, "tmp", "cache"))
+    FileUtils.mkdir_p(File.join(repo_dir, "build"))
+    File.write(
+      File.join(repo_dir, ".gitignore"),
+      "*.tmp\n*.log\n*.bak\n/build/\n/tmp/cache/\napp/models/gen_*.rb\n"
+    )
+
+    script = <<~RUBY
+      VciCollector::Lazy.load!(:output_core)
+      out_mod = VciCollector::Output
+      repo = File.realpath(#{repo_dir.inspect})
+      models = File.join(repo, "app", "models")
+      cache = File.join(repo, "tmp", "cache")
+      build = File.join(repo, "build")
+
+      rules = out_mod.build_ignore_rules(repo, [models, cache, build])
+      raise "expected rules" unless rules
+      raise "expected :ignore_rules loaded" unless VciCollector::Lazy.loaded?(:ignore_rules)
+
+      # Unmatched paths under non-ignored dirs return true (definitely not ignored).
+      repo_prefix = "\#{repo}/"
+      ok_paths = [
+        File.join(models, "user.rb"),
+        File.join(models, "post.rb"),
+        File.join(repo, "app", "helper.rb")
+      ]
+      ok_paths.each do |p|
+        unless out_mod.ignore_rules_definitely_not_ignored?(rules, p, repo_prefix)
+          raise "expected definitely not ignored for \#{p}"
+        end
+      end
+
+      # Each pattern class (unanchored ext, anchored dir, path-anchored glob) fails closed (returns false).
+      [
+        File.join(models, "scratch.tmp"),
+        File.join(models, "debug.log"),
+        File.join(models, "gen_foo.rb"),
+        File.join(build, "out.rb"),
+        File.join(cache, "entry.bin")
+      ].each do |p|
+        if out_mod.ignore_rules_definitely_not_ignored?(rules, p, repo_prefix)
+          raise "expected fail-closed false for \#{p}"
+        end
+      end
+
+      # Writing .gitignore or a nested .git must fail closed via ignore_rules_written_clean?.
+      raise "clean written should pass" unless out_mod.ignore_rules_written_clean?(rules, { File.join(models, "ok.rb") => true })
+      raise "writing .gitignore must fail closed" if out_mod.ignore_rules_written_clean?(rules, { File.join(repo, ".gitignore") => true })
+      raise "writing nested .git must fail closed" if out_mod.ignore_rules_written_clean?(rules, { File.join(models, ".git") => true })
+      raise "writing .git/info/exclude must fail closed" if out_mod.ignore_rules_written_clean?(rules, { File.join(repo, ".git", "info", "exclude") => true })
+
+      puts "IGN_UNION_OK"
+    RUBY
+
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => out_dir,
+      "VCI_ROOT" => repo_dir, "VCI_REPO" => repo_dir, "VCI_TEST_ID" => "ign_union_test.rb",
+      "GIT_CONFIG_GLOBAL" => "/dev/null", "GIT_CONFIG_NOSYSTEM" => "1",
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    o, e, s = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: repo_dir)
+    assert s.success?, "stdout:\n#{o}\nstderr:\n#{e}"
+    assert_includes o, "IGN_UNION_OK"
+  ensure
+    [repo_dir, out_dir].each { |d| FileUtils.rm_rf(d) if d }
+  end
+
+  def test_batch_gc_mode_for_fork_thresholds
+    out_dir = Dir.mktmpdir("vci-gc-mode-")
+    script = <<~RUBY
+      VciCollector::Lazy.load!(:batch_core)
+      b = VciCollector::Batch
+      raise "n=0 should be nil" unless b.gc_mode_for_fork(0).nil?
+      raise "n=1 should be nil" unless b.gc_mode_for_fork(1).nil?
+      raise "n=6 should be :major" unless b.gc_mode_for_fork(6) == :major
+      raise "n=20 should be :major" unless b.gc_mode_for_fork(20) == :major
+      mid = b.gc_mode_for_fork(3)
+      raise "n=3 should be :minor or nil, got \#{mid.inspect}" unless mid.nil? || mid == :minor
+      puts "GC_MODE_OK"
+    RUBY
+
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => out_dir,
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo, "VCI_TEST_ID" => "gc_mode_test.rb",
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    o, e, s = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: @repo)
+    assert s.success?, "stdout:\n#{o}\nstderr:\n#{e}"
+    assert_includes o, "GC_MODE_OK"
+  ensure
+    FileUtils.rm_rf(out_dir) if out_dir
   end
 
   # A batch file's output lines as vci reads them (rails.rs, read_batch):

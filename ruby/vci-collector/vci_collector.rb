@@ -711,7 +711,7 @@ module VciCollector
       end
     end
 
-    Lazy.stub(self, :output_core)
+    Lazy.stub(self, :output_core, :ignore_rules)
   end
 
   module GemVerify
@@ -885,7 +885,7 @@ module VciCollector
       check(specs, files_by_gem)
     end
 
-    Lazy.stub(self, :gem_verify)
+    Lazy.stub(self, :gem_verify, :gem_verify_cold)
   end
 
   module Checks
@@ -894,6 +894,31 @@ module VciCollector
 
   module Probe
     module_function
+
+    # Snapshot boot-time state right after Rails.application.initialize! with
+    # zero extra requires and without lazy-loading :output_core or :probe.
+    def capture_boot!
+      return if @boot_probe
+      VciCollector.quiet do
+        has_bundler = !!(defined?(::Bundler) && ::Bundler.respond_to?(:default_gemfile))
+        @boot_probe = {
+          rails: defined?(::Rails::VERSION::STRING) ? ::Rails::VERSION::STRING : :resolve,
+          sqlite: defined?(::SQLite3::SQLITE_LOADED_VERSION) ? ::SQLite3::SQLITE_LOADED_VERSION.to_s : nil,
+          yaml: defined?(::Psych::LIBYAML_VERSION) ? ::Psych::LIBYAML_VERSION.to_s : nil,
+          tz_loaded: !!defined?(::TZInfo::DataSource),
+          encoding: "#{Encoding.default_external}/#{Encoding.default_internal || "none"}",
+          load_path: $LOAD_PATH.dup,
+          has_bundler: has_bundler,
+          gemfile: has_bundler ? (::Bundler.default_gemfile.to_s rescue "") : nil,
+          iseq_load: RubyVM::InstructionSequence.respond_to?(:load_iseq),
+          bootsnap_lpc: !!(defined?(::Bootsnap::LoadPathCache) &&
+                           ::Bootsnap::LoadPathCache.respond_to?(:enabled?) &&
+                           ::Bootsnap::LoadPathCache.enabled?),
+          spring: !!(defined?(::Spring::Client) || defined?(::Spring::Application)),
+          natives: Native.libs.dup
+        }
+      end
+    end
 
     def boot_captured?
       !@boot_probe.nil?
@@ -982,6 +1007,11 @@ module VciCollector
       @records.delete(key)
       m = @rec_true[key[0]]
       m.delete(key[1]) if m
+    end
+
+    def cached_lp_children(dir)
+      hit = @lp_children[dir]
+      hit.is_a?(Array) ? hit : nil
     end
 
     # Replay records, resolved realpaths, env keys, and collapsed probes
@@ -1545,15 +1575,18 @@ module VciCollector
       !(f.start_with?("/") || f.start_with?("./") || f.start_with?("../") || f.start_with?("~"))
     end
 
+    ASCII_UPPER_RE = /[A-Z]/
+
     # The suffixes Ruby tries for `feature` in one load path entry, in order.
     def candidate_suffixes(feature)
+      return ["#{feature}.rb", "#{feature}.so", "#{feature}.bundle"] unless feature.include?(".")
       ext = Real.extname(feature)
       case ext
       when ".rb" then [feature]
       when ".so", ".bundle", ".o", ".dll"
         stem = feature.delete_suffix(ext)
         ([feature] + DLEXTS.map { |x| "#{stem}#{x}" }).uniq
-      else RBEXTS.map { |x| "#{feature}#{x}" }
+      else ["#{feature}.rb", "#{feature}.so", "#{feature}.bundle"]
       end
     end
 
@@ -1563,8 +1596,8 @@ module VciCollector
       candidate_suffixes(feature).map { |s| "#{base_slash}#{s}" }
     end
 
-    def expanded_load_path
-      $LOAD_PATH.map do |e|
+    def expanded_load_path(raw = $LOAD_PATH)
+      raw.map do |e|
         s = e.respond_to?(:to_path) ? e.to_path : e.to_s
         @lp_memo[s] ||= quiet { Real.expand_path(s) }
       end
@@ -1573,17 +1606,17 @@ module VciCollector
     end
 
     # Compiled view of `lp_raw` up to and including the last repository load
-    # path entry: `[mine_entries, eslash_to_idx]`, where `mine_entries` holds
-    # `[idx, expanded, slash_prefix]` for repository entries only and
-    # `eslash_to_idx` maps `slash_prefix => first_idx` for entries `0..last_mine`.
-    # Cached while `lp_raw`, `Gem.path`, and (when any entry is non-absolute)
-    # `Dir.pwd` are unchanged.
-    EMPTY_LP_COMPILED = [[].freeze, {}.freeze].freeze
+    # path entry: `[mine_entries, eslash_to_idx, all_prefix_in_repo, repo_slash]`,
+    # where `mine_entries` holds `[idx, expanded, slash_prefix]` for repository
+    # entries only and `eslash_to_idx` maps `slash_prefix => first_idx` for
+    # entries `0..last_mine`. Cached while `lp_raw`, `Gem.path`, and (when any
+    # entry is non-absolute) `Dir.pwd` are unchanged.
+    EMPTY_LP_COMPILED = [[].freeze, {}.freeze, false, nil].freeze
 
     def compiled_load_path(lp_raw)
       gp = defined?(::Gem) && ::Gem.respond_to?(:path) ? ::Gem.path : nil
       gp_same = @lp_gem_path.equal?(gp) && @lp_gem_path_n == gp&.size
-      if gp_same && @lp_prev_raw == lp_raw
+      if gp_same && (@lp_prev_raw.equal?(lp_raw) || (@lp_prev_size == lp_raw.size && @lp_prev_raw == lp_raw))
         return @lp_compiled if @lp_all_abs || Real.dir_pwd == @lp_prev_pwd
       end
       all_abs = true
@@ -1611,11 +1644,14 @@ module VciCollector
       end
       compiled = if last_mine >= 0
                    eslash_to_idx.delete_if { |_, idx| idx > last_mine }
-                   [mine_entries, eslash_to_idx]
+                   r = repo
+                   repo_slash = r.end_with?("/") ? r : "#{r}/"
+                   [mine_entries, eslash_to_idx, mine_entries.size == last_mine + 1, repo_slash]
                  else
                    EMPTY_LP_COMPILED
                  end
       @lp_prev_raw = lp_raw
+      @lp_prev_size = lp_raw.size
       @lp_all_abs = all_abs
       @lp_prev_pwd = pwd
       @lp_gem_path = gp
@@ -1726,15 +1762,16 @@ module VciCollector
     def lookup(feature, hit, lp_raw)
       return unless collect?
       quiet do
-        mine_entries, eslash_to_idx = compiled_load_path(lp_raw)
+        mine_entries, eslash_to_idx, all_prefix_in_repo, repo_slash = compiled_load_path(lp_raw)
         return if mine_entries.empty?
         suffixes = nil
         hit_idx = nil
-        if hit
+        if hit && (!all_prefix_in_repo || hit.start_with?(repo_slash))
           hlen = hit.bytesize
           flen = feature.bytesize
           if hit.end_with?(".rb") && !feature.end_with?(".rb", ".so", ".bundle", ".o", ".dll")
-            if hlen > flen + 3 && hit.byteslice(hlen - flen - 3, flen) == feature
+            if hlen > flen + 3 && hit.getbyte(hlen - flen - 4) == 47 &&
+               hit.byteslice(hlen - flen - 3, flen) == feature
               hit_idx = eslash_to_idx[hit.byteslice(0, hlen - flen - 3)]
             end
           elsif feature.end_with?(".rb") && flen > 3 && !feature.end_with?("/.rb")
@@ -1753,13 +1790,23 @@ module VciCollector
         end
         return if hit_idx && mine_entries[0][0] > hit_idx
 
+        rt_probe = (@rec_true[:probe] ||= {})
+        recs = @records
+        delta = @delta
         parent_rel = nil
         parent_rel_computed = false
         first_slash = feature.index("/")
-        safe_ascii = feature.ascii_only? && !feature.include?("\\") && !feature.include?("//") && !feature.include?("/.")
-        first_seg = first_slash && first_slash.positive? && safe_ascii ? feature[0, first_slash] : nil
-        first_seg = nil if first_seg == "." || first_seg == ".."
+        if first_slash
+          safe_ascii = feature.ascii_only? && !feature.include?("\\") && !feature.include?("//") && !feature.include?("/.")
+          first_seg = first_slash.positive? && safe_ascii ? feature.byteslice(0, first_slash) : nil
+          first_seg = nil if first_seg == "." || first_seg == ".."
+        else
+          safe_ascii = feature.ascii_only? && !feature.include?("\\")
+          first_seg = nil
+        end
         first_seg_down = nil
+        top_safe = !first_slash && safe_ascii && feature != "." && feature != ".."
+        suffixes_down = nil
         mine_entries.each do |idx, e, e_slash|
           if hit_idx
             return if idx > hit_idx
@@ -1768,7 +1815,12 @@ module VciCollector
               suffixes.each do |s|
                 c = "#{e_slash}#{s}"
                 break if c == hit
-                record_true!(:probe, c)
+                unless rt_probe[c]
+                  rt_probe[c] = true
+                  key = [:probe, c]
+                  delta[key] = true if delta && recs[key] != true
+                  recs[key] = true
+                end
               end
               return
             end
@@ -1782,31 +1834,48 @@ module VciCollector
           end
           children = lp_children(e)
           if children
-            exact, down = children
-            if first_seg && !exact.key?(first_seg) && !down.key?(first_seg_down ||= first_seg.downcase)
-              # `e` and all ancestors up to `repo` are real non-symlink
-              # directories and `e/first_seg` is absent: no nested path
-              # `e/first_seg/...` can exist without creating `e/first_seg`
-              # first, so probing `e/first_seg` once is sound and avoids
-              # thousands of redundant deep probes under spec/ / lib/.
-              child = "#{e_slash}#{first_seg}"
-              entry = @collapsed_probes[child]
-              if entry
-                feats = entry[1]
-                feats[feature] = true
-              else
-                feats = { feature => true }
-                @collapsed_probes[child] = [e_slash, feats]
-                record_true!(:probe, child)
+            down = children[1]
+            if first_seg
+              first_seg_down ||= (ASCII_UPPER_RE.match?(first_seg) ? first_seg.downcase : first_seg)
+              unless down.key?(first_seg_down)
+                # `e` and all ancestors up to `repo` are real non-symlink
+                # directories and `e/first_seg` is absent: no nested path
+                # `e/first_seg/...` can exist without creating `e/first_seg`
+                # first, so probing `e/first_seg` once is sound and avoids
+                # thousands of redundant deep probes under spec/ / lib/.
+                child = "#{e_slash}#{first_seg}"
+                entry = @collapsed_probes[child]
+                if entry
+                  feats = entry[1]
+                  feats[feature] = true
+                else
+                  feats = { feature => true }
+                  @collapsed_probes[child] = [e_slash, feats]
+                  unless rt_probe[child]
+                    rt_probe[child] = true
+                    key = [:probe, child]
+                    delta[key] = true if delta && recs[key] != true
+                    recs[key] = true
+                  end
+                end
+                (@collapsed_by_e[e] ||= {})[first_seg] = feats
+                next
               end
-              (@collapsed_by_e[e] ||= {})[first_seg] = feats
-              next
             end
             suffixes ||= candidate_suffixes(feature)
-            if !first_slash && safe_ascii && feature != "." && feature != ".." &&
-               suffixes.none? { |s| exact.key?(s) || down.key?(s.downcase) }
-              suffixes.each { |s| record_true!(:probe, "#{e_slash}#{s}") }
-              next
+            if top_safe
+              suffixes_down ||= (ASCII_UPPER_RE.match?(feature) ? suffixes.map(&:downcase) : suffixes)
+              if suffixes_down.none? { |sd| down.key?(sd) }
+                suffixes.each do |s|
+                  c = "#{e_slash}#{s}"
+                  next if rt_probe[c]
+                  rt_probe[c] = true
+                  key = [:probe, c]
+                  delta[key] = true if delta && recs[key] != true
+                  recs[key] = true
+                end
+                next
+              end
             end
           else
             suffixes ||= candidate_suffixes(feature)
@@ -1817,7 +1886,14 @@ module VciCollector
             parent_rel = slash_idx ? feature[0, slash_idx] : nil
           end
           if parent_rel && suffixes.size > 1 && !Real.directory?("#{e_slash}#{parent_rel}")
-            suffixes.each { |s| record_true!(:probe, "#{e_slash}#{s}") }
+            suffixes.each do |s|
+              c = "#{e_slash}#{s}"
+              next if rt_probe[c]
+              rt_probe[c] = true
+              key = [:probe, c]
+              delta[key] = true if delta && recs[key] != true
+              recs[key] = true
+            end
           else
             suffixes.each do |s|
               c = "#{e_slash}#{s}"
@@ -1894,13 +1970,16 @@ module VciCollector
       return if GLOB_NOT_INPUT.match?(where)
       quiet do
         start_base = base ? literal_path(pathify(base) || base.to_s) : Real.dir_pwd
+        fl = flags.is_a?(Integer) ? flags : 0
         Array(patterns).each do |raw|
           pat = pathify(raw)
           next unless pat
           expand_braces(pat).each do |p|
             start = p.start_with?("/") ? "/" : start_base
-            comps = p.split("/").reject(&:empty?).drop_while { |c| c == "." }
-            glob_walk(start, comps, flags.is_a?(Integer) ? flags : 0, 0, where)
+            comps = p.split("/")
+            comps.reject!(&:empty?)
+            comps.shift while comps[0] == "."
+            glob_walk(start, comps, fl, 0, where, 0) unless comps.empty?
           end
         end
       end
@@ -1908,20 +1987,26 @@ module VciCollector
       taint("ruby:glob:#{e.class}: #{e.message}")
     end
 
-    def glob_walk(dir, comps, flags, depth, where = nil)
-      return if comps.empty? || depth > 64
-      c = comps[0]
-      rest = comps[1..]
+    def glob_walk(dir, comps, flags, depth, where = nil, idx = 0)
+      return if idx >= comps.size || depth > 64
+      c = comps[idx]
+      next_idx = idx + 1
       dotmatch = (flags & File::FNM_DOTMATCH) != 0
+      dir_slash = dir == "/" ? "/" : "#{dir}/"
       if c == "**"
         return unless Real.directory?(dir)
         add(:readdir, dir, where: where)
-        glob_walk(dir, rest, flags, depth + 1, where)
+        glob_walk(dir, comps, flags, depth + 1, where, next_idx) if next_idx < comps.size
         children(dir).each do |n|
-          next if n.start_with?(".") && !dotmatch
-          p = Real.join(dir, n)
-          next if Real.symlink?(p) || !Real.directory?(p)
-          glob_walk(p, comps, flags, depth + 1, where)
+          next if !dotmatch && n.getbyte(0) == 46
+          p = "#{dir_slash}#{n}"
+          st = begin
+            Real.lstat(p)
+          rescue SystemCallError
+            nil
+          end
+          next unless st && !st.symlink? && st.directory?
+          glob_walk(p, comps, flags, depth + 1, where, idx)
         end
       elsif wild?(c)
         unless Real.directory?(dir)
@@ -1929,19 +2014,26 @@ module VciCollector
           return
         end
         add(:readdir, dir, where: where)
-        return if rest.empty?
+        return if next_idx >= comps.size
         fl = File::FNM_PATHNAME | File::FNM_EXTGLOB | (dotmatch ? File::FNM_DOTMATCH : 0)
         children(dir).each do |n|
           next unless Real.fnmatch(c, n, fl)
-          p = Real.join(dir, n)
-          glob_walk(p, rest, flags, depth + 1, where) if Real.directory?(p)
+          p = "#{dir_slash}#{n}"
+          glob_walk(p, comps, flags, depth + 1, where, next_idx) if Real.directory?(p)
         end
       else
-        p = Real.join(dir, c.gsub(/\\(.)/, '\1'))
-        if rest.empty?
-          add(Real.exist?(p) || Real.symlink?(p) ? :stat : :probe, p, where: where)
+        seg = c.include?("\\") ? c.gsub(/\\(.)/, '\1') : c
+        p = "#{dir_slash}#{seg}"
+        if next_idx >= comps.size
+          present = begin
+            Real.lstat(p)
+            true
+          rescue SystemCallError
+            false
+          end
+          add(present ? :stat : :probe, p, where: where)
         elsif Real.directory?(p)
-          glob_walk(p, rest, flags, depth + 1, where)
+          glob_walk(p, comps, flags, depth + 1, where, next_idx)
         else
           add(:probe, p, where: where) unless Real.exist?(p)
         end
@@ -4813,8 +4905,14 @@ module VciCollector
       end
 
       def gc_mode_for_fork(n_files)
-        return :major if n_files >= 3
-        return :minor if n_files == 2
+        return :major if n_files >= 6
+        return nil if n_files < 2
+        st = ::GC.stat
+        malloc_limit = st[:malloc_increase_bytes_limit].to_i
+        near_malloc = malloc_limit.positive? && st[:malloc_increase_bytes].to_i * 2 >= malloc_limit
+        low_free = st[:heap_free_slots].to_i < 8_000
+        (near_malloc || low_free) ? :minor : nil
+      rescue StandardError
         nil
       end
 
@@ -5083,6 +5181,7 @@ module VciCollector
             end
           end
         end
+        can_reuse_lp = vc.written.empty?
         snap_dir = lambda do |d|
           return if dir_children.key?(d)
           cur = d
@@ -5100,6 +5199,10 @@ module VciCollector
             if !st&.directory?
               dir_children[dir] = :not_dir
               break
+            end
+            if can_reuse_lp && !st.symlink? && (cached = vc.cached_lp_children(dir))
+              dir_children[dir] = cached
+              next
             end
             dir_children[dir] = begin
               exact = {}
@@ -5132,12 +5235,15 @@ module VciCollector
           end
           slash = abs.rindex("/")
           next unless slash
-          dir = slash.zero? ? "/" : abs[0, slash]
+          dir = slash.zero? ? "/" : abs.byteslice(0, slash)
           snap_dir.call(dir)
           ent = dir_children[dir]
           if ent.is_a?(Array)
-            base = abs[(slash + 1)..]
-            lstat_of.call(abs) if !ent[0].key?(base) && ent[1].key?(base.downcase)
+            base = abs.byteslice(slash + 1, abs.bytesize - slash - 1)
+            unless ent[0].key?(base)
+              base_down = VciCollector::ASCII_UPPER_RE.match?(base) ? base.downcase : base
+              lstat_of.call(abs) if ent[1].key?(base_down)
+            end
           end
         end
         [lstats, dir_children]
@@ -8732,15 +8838,22 @@ module VciCollector
     # is the longest directory of dirs that holds it (2.11.0: on vex-api,
     # with about 200 gems, comparing each path with every directory was a
     # tenth of a batch file's process).
+    def spec_for_dir_cache
+      dir_index
+      @spec_for_dir ||= {}
+    end
+
     def spec_for(abs)
       return nil unless abs.is_a?(String) && !abs.empty?
-      idx = dir_index
+      spec_for_fast(abs, dir_index, (@spec_for_dir ||= {}))
+    end
+
+    def spec_for_fast(abs, idx, cache)
       s = idx[abs]
       return s if s
       i = abs.rindex("/")
       return nil if i.nil?
-      dir = i.zero? ? "/" : abs[0, i]
-      cache = (@spec_for_dir ||= {})
+      dir = i.zero? ? "/" : abs.byteslice(0, i)
       hit = cache[dir]
       return hit || nil unless hit.nil?
       p = dir
@@ -8753,7 +8866,7 @@ module VciCollector
         end
         j = p.rindex("/")
         break if j.nil? || j.zero?
-        p = p[0, j]
+        p = p.byteslice(0, j)
       end
       found ||= idx["/"] if dir.start_with?("/")
       cache[dir] = found || false
@@ -9501,19 +9614,27 @@ module VciCollector
       listed = {}
       drop = base ? base_drops(base, lines, seen, listed, written, dbx) : nil
       repo = vc.repo
+      repo_slash = repo.end_with?("/") ? repo : "#{repo}/"
       log_dir = File.join(vc.root, "log")
       is_rspec = RUNNER == "rspec"
       app_cfg = bundler_app_config
       repo_gem_roots = Gems.repo_gem_roots
       single_gem_root = repo_gem_roots.size == 1 ? repo_gem_roots[0] : nil
+      single_gem_slash = single_gem_root ? (single_gem_root.end_with?("/") ? single_gem_root : "#{single_gem_root}/") : nil
       repo_ext_dirs = Gems.repo_ext_dirs
       gems_in_repo = !repo_gem_roots.empty?
       ext_dirs_in_repo = !repo_ext_dirs.empty?
       fast_repo = !any_ignored_in_repo? && !any_tz_in_repo?
+      gem_idx = (gems_in_repo || ext_dirs_in_repo) ? Gems.dir_index : nil
+      gem_dir_cache = gem_idx ? Gems.spec_for_dir_cache : nil
+      path_spec_cache = {}.compare_by_identity
       defer_ext = !on_ready.nil?
       deferred = defer_ext ? [] : nil
 
       classify_batch = lambda do |items, allow_defer|
+        last_gem_dir = nil
+        last_gem_slash = -1
+        last_gem_spec = nil
         items.each do |(kind, abs), by|
           next if kind == :write
           next if kind == :stat && is_rspec && temp_ancestor?(abs)
@@ -9522,9 +9643,9 @@ module VciCollector
             st = dbx[abs]
             next if st == :all || (st == :meta && kind != :read)
           end
-          in_repo = vc.inside?(abs, repo)
+          in_repo = abs.start_with?(repo_slash) || abs == repo
           in_repo_gem_root = in_repo && gems_in_repo &&
-                             (single_gem_root ? vc.inside?(abs, single_gem_root) : repo_gem_roots.any? { |r| vc.inside?(abs, r) })
+                             (single_gem_slash ? (abs.start_with?(single_gem_slash) || abs == single_gem_root) : repo_gem_roots.any? { |r| vc.inside?(abs, r) })
           if allow_defer && (kind == :module || kind == :read || kind == :stat || kind == :probe || kind == :readdir) &&
              (!in_repo || in_repo_gem_root)
             deferred << [[kind, abs], by]
@@ -9535,14 +9656,33 @@ module VciCollector
              !(abs.include?("/.bundle/") && (abs.end_with?("/.bundle/config") || abs.include?("/.bundle/plugin/"))) &&
              !(app_cfg && vc.inside?(abs, app_cfg))
             if in_repo_gem_root || (ext_dirs_in_repo && repo_ext_dirs.any? { |d| vc.inside?(abs, d) })
-              s = Gems.spec_for(abs)
-              if s && !Gems.path_spec?(s)
-                if kind == :module || kind == :read || kind == :readdir
-                  ext_specs[s] = true
-                  (gem_files_by_spec[s] ||= []) << abs if kind != :readdir
+              s = gem_idx[abs]
+              if s.nil?
+                slash = abs.rindex("/")
+                if slash && slash == last_gem_slash && abs.start_with?(last_gem_dir)
+                  s = last_gem_spec
+                elsif slash
+                  dir = slash.zero? ? "/" : abs.byteslice(0, slash)
+                  hit = gem_dir_cache[dir]
+                  s = hit.nil? ? Gems.spec_for_fast(abs, gem_idx, gem_dir_cache) : (hit || nil)
+                  last_gem_dir = dir
+                  last_gem_slash = slash
+                  last_gem_spec = s
                 end
-                next
-              elsif s.nil? && in_repo_gem_root
+              end
+              if s
+                is_path = path_spec_cache[s]
+                if is_path.nil?
+                  is_path = path_spec_cache[s] = Gems.path_spec?(s)
+                end
+                unless is_path
+                  if kind == :module || kind == :read || kind == :readdir
+                    ext_specs[s] = true
+                    (gem_files_by_spec[s] ||= []) << abs if kind != :readdir
+                  end
+                  next
+                end
+              elsif in_repo_gem_root
                 if kind == :module
                   taints << "ruby:gem-outside-bundle:#{abs}"
                 elsif !bundle_bookkeeping?(kind, by, abs)
@@ -10323,6 +10463,256 @@ module VciCollector
       @ignore_rules_compiled = nil
     end
 
+    # The `paths` (absolute, in the repository) git ignores, as a Hash of
+    # path => true; nil unless git answered (exit 0: some, 1: none).
+    def git_check_ignore(repo, paths)
+      out = nil
+      payload = paths.map { |p| "#{p}\0" }.join
+      Real.popen(["git", "-C", repo, "check-ignore", "--stdin", "-z"], "r+", err: File::NULL) do |io|
+        if payload.bytesize < 32_768
+          io.write(payload)
+          io.close_write
+          out = io.read
+        else
+          writer = Thread.new do
+            VciCollector.quiet do
+              io.write(payload)
+              io.close_write
+            end
+          end
+          out = io.read
+          writer.join
+        end
+      end
+      return nil unless [0, 1].include?($?&.exitstatus)
+      out.to_s.split("\0").to_h { |p| [p, true] }
+    rescue StandardError, NotImplementedError
+      nil
+    end
+
+    def meta
+      {
+        v: 1, kind: "meta", testId: VciCollector.test_id, adapter: "rails",
+        ruby: Probe.ruby_version, engine: Probe.engine,
+        rails: Probe.rails_version, bundler: Probe.bundler_version, runner: Probe.runner_version,
+        root: VciCollector.root, platform: RUBY_PLATFORM, collector: "vci_collector@#{VERSION}",
+        db: DB.adapters, tz: Tz.source
+      }.tap { |m| m[:shard] = Batch.shard if Batch.shard }
+    end
+
+    # The test framework reported results and no failure or error among
+    # them (what a non-zero exit then came from is something else).
+    def framework_clean?
+      if RUNNER == "rspec"
+        c = RSpecSupport.counts
+        c[:started].positive? && (c[:failed] + c[:errors]).zero?
+      else
+        mt = VciCollector.instance_variable_get(:@minitest)
+        !mt.nil? && (mt.failures + mt.errors).zero?
+      end
+    end
+
+    def result(status)
+      return RSpecSupport.result(status) if RUNNER == "rspec"
+      mt = VciCollector.instance_variable_get(:@minitest)
+      unless mt
+        return { kind: "result", state: "failed", tests: 0, failed: 1, skipped: 0, durationMs: 0,
+                 exitStatus: status, why: "no Minitest results (not a Minitest file, or it never ran)" }
+      end
+      failed = mt.failures + mt.errors
+      state = if failed.positive? || status != 0 then "failed"
+              elsif mt.count.zero? then "no-tests"
+              elsif mt.skips.positive? then "passed"
+              elsif mt.no_assertions.positive? || mt.assertions.zero? then "no-assertions"
+              else "passed"
+              end
+      { kind: "result", state: state, tests: mt.count, failed: failed.positive? || status.zero? ? failed : 1,
+        skipped: mt.skips, assertions: mt.assertions, noAssertions: mt.no_assertions,
+        durationMs: mt.duration_ms, exitStatus: status }
+    end
+  end
+
+  # Gems are identified by name and version; this checks that what was
+  # loaded is what that version is. For every gem a test used: the gem's
+  # archive in the RubyGems cache must have the sha256 Gemfile.lock records
+  # (CHECKSUMS), and every file of the gem the test loaded or read must be
+  # the archive's copy (a hot-patched installed gem taints). Files a gem
+  # compiles at install time (extensions built from source) are not in the
+  # archive and are covered by the version only.
+  module Checks
+    module_function
+
+    def run
+      out = []
+      if RubyVM::InstructionSequence.respond_to?(:load_iseq) && !IseqCache.own?
+        out << "ruby:iseq-cache (RubyVM::InstructionSequence.load_iseq is defined, e.g. by Bootsnap's compile cache: code may not be compiled from the hashed source; set DISABLE_BOOTSNAP=1)"
+      end
+      if defined?(::Bootsnap::LoadPathCache) && ::Bootsnap::LoadPathCache.respond_to?(:enabled?) && ::Bootsnap::LoadPathCache.enabled?
+        out << "ruby:bootsnap-load-path-cache (requires are answered from a cache; set DISABLE_BOOTSNAP=1)"
+      end
+      bs = bootsnap_patched
+      unless bs.empty?
+        out << "ruby:bootsnap-compile-cache (#{bs.join(", ")}: YAML, JSON or compiled code is served from Bootsnap's cache, read in C, not from the file vci hashes; do not call Bootsnap.setup with a compile cache in the test environment)"
+      end
+      out << "rails:spring (Spring preloads the application in another process)" if defined?(::Spring::Client) || defined?(::Spring::Application)
+      VciCollector.expanded_load_path.each do |e|
+        next if VciCollector.inside?(e, VciCollector.repo)
+        next if Output.ruby_load_dirs.any? { |d| VciCollector.inside?(e, d) }
+        next if Gems.spec_for(e) || Gems.under_root?(e)
+        next if Output.ignored_prefixes.any? { |p| VciCollector.inside?(e, p) }
+        out << "ruby:load-path-outside-repository:#{e}"
+      end
+      if defined?(::Bundler) && ::Bundler.respond_to?(:default_gemfile)
+        gf = (::Bundler.default_gemfile.to_s rescue "")
+        unless [File.join(VciCollector.root, "Gemfile"), File.join(VciCollector.root, "gems.rb")].include?(gf)
+          out << "ruby:gemfile:#{gf} (the bundle must be the project's Gemfile)"
+        end
+      else
+        out << "ruby:no-bundler (the test did not run under Bundler)"
+      end
+      Gems.specs.each do |s|
+        src = Gems.source_of(s)
+        next unless src.start_with?("path ")
+        dir = File.expand_path(s.full_gem_path)
+        out << "ruby:path-gem-outside-repository:#{s.name} (#{dir})" unless VciCollector.inside?(dir, VciCollector.repo)
+      end
+      out
+    rescue StandardError => e
+      ["vci:checks:#{e.class}: #{e.message}"]
+    end
+
+    # Finish evaluating boot-time checks from the lightweight snapshot taken by
+    # eager `Probe.capture_boot!` without having loaded `:output_core` during
+    # `Rails.application.initialize!`.
+    def run_from_boot(snap)
+      out = []
+      if snap[:iseq_load] && !IseqCache.own?
+        out << "ruby:iseq-cache (RubyVM::InstructionSequence.load_iseq is defined, e.g. by Bootsnap's compile cache: code may not be compiled from the hashed source; set DISABLE_BOOTSNAP=1)"
+      end
+      if snap[:bootsnap_lpc]
+        out << "ruby:bootsnap-load-path-cache (requires are answered from a cache; set DISABLE_BOOTSNAP=1)"
+      end
+      bs = bootsnap_patched
+      unless bs.empty?
+        out << "ruby:bootsnap-compile-cache (#{bs.join(", ")}: YAML, JSON or compiled code is served from Bootsnap's cache, read in C, not from the file vci hashes; do not call Bootsnap.setup with a compile cache in the test environment)"
+      end
+      out << "rails:spring (Spring preloads the application in another process)" if snap[:spring]
+      VciCollector.expanded_load_path(snap[:load_path] || $LOAD_PATH).each do |e|
+        next if VciCollector.inside?(e, VciCollector.repo)
+        next if Output.ruby_load_dirs.any? { |d| VciCollector.inside?(e, d) }
+        next if Gems.spec_for(e) || Gems.under_root?(e)
+        next if Output.ignored_prefixes.any? { |p| VciCollector.inside?(e, p) }
+        out << "ruby:load-path-outside-repository:#{e}"
+      end
+      if snap[:has_bundler]
+        gf = snap[:gemfile].to_s
+        unless [File.join(VciCollector.root, "Gemfile"), File.join(VciCollector.root, "gems.rb")].include?(gf)
+          out << "ruby:gemfile:#{gf} (the bundle must be the project's Gemfile)"
+        end
+      else
+        out << "ruby:no-bundler (the test did not run under Bundler)"
+      end
+      Gems.specs.each do |s|
+        src = Gems.source_of(s)
+        next unless src.start_with?("path ")
+        dir = File.expand_path(s.full_gem_path)
+        out << "ruby:path-gem-outside-repository:#{s.name} (#{dir})" unless VciCollector.inside?(dir, VciCollector.repo)
+      end
+      out
+    rescue StandardError => e
+      ["vci:checks:#{e.class}: #{e.message}"]
+    end
+
+    # Bootsnap's compile caches prepend modules to YAML/Psych, JSON and
+    # RubyVM::InstructionSequence (Bootsnap.setup installs them whatever
+    # DISABLE_BOOTSNAP says).
+    def bootsnap_patched
+      targets = []
+      targets << ["YAML", ::YAML] if defined?(::YAML)
+      targets << ["Psych", ::Psych] if defined?(::Psych)
+      targets << ["JSON", ::JSON] if defined?(::JSON)
+      targets << ["RubyVM::InstructionSequence", ::RubyVM::InstructionSequence]
+      out = targets.filter_map do |name, mod|
+        name if mod.singleton_class.ancestors.any? { |a| a.name.to_s.start_with?("Bootsnap") }
+      end
+      if defined?(::Bootsnap::CompileCache)
+        %i[ISeq YAML JSON].each do |k|
+          next unless ::Bootsnap::CompileCache.const_defined?(k, false)
+          c = ::Bootsnap::CompileCache.const_get(k, false)
+          out << "Bootsnap::CompileCache::#{k}" if c.respond_to?(:cache_dir) && c.cache_dir
+        end
+      end
+      out.uniq
+    rescue StandardError => e
+      ["bootsnap check failed: #{e.class}"]
+    end
+  end
+
+  module Probe
+    module_function
+
+    def ruby_version
+      "#{RUBY_VERSION}p#{RUBY_PATCHLEVEL}"
+    end
+
+    def engine
+      "#{RUBY_ENGINE} #{RUBY_ENGINE_VERSION}"
+    end
+
+    # The Rails version: Rails::VERSION once Rails is loaded, else the
+    # bundle's railties (whose version Rails::VERSION is). A file that never
+    # loads Rails (a spec loading only spec_helper, a Minitest file under
+    # test/lib requiring only minitest and plain Ruby) reports the same
+    # version as the probe, which boots the application; with neither
+    # (a project without Rails) it is "", on both sides.
+    def rails_version
+      return ::Rails::VERSION::STRING if defined?(::Rails::VERSION::STRING)
+      spec_version("railties") || ""
+    end
+
+    def bundler_version
+      defined?(::Bundler::VERSION) ? ::Bundler::VERSION : ""
+    end
+
+    RSPEC_GEMS = %w[rspec-core rspec-expectations rspec-mocks rspec-rails rspec-support].freeze
+
+    def spec_version(name)
+      s = ::Gem.loaded_specs[name]
+      return s.version.to_s if s
+      if defined?(::Bundler) && ::Bundler.respond_to?(:load)
+        specs = (::Bundler.load.specs[name] rescue nil)
+        return specs.first.version.to_s if specs && specs.first
+      end
+      nil
+    rescue StandardError
+      nil
+    end
+
+    # The test frameworks of the bundle: "minitest 6.0.6", and when the
+    # bundle has RSpec, "; rspec-core 3.13.6, rspec-expectations ..., ...".
+    # The same in every process of a project (probe, Minitest and RSpec
+    # files): taken from the bundle's specs, not from what a file loaded.
+    def runner_version
+      parts = []
+      mt = defined?(::Minitest::VERSION) ? ::Minitest::VERSION : spec_version("minitest")
+      parts << "minitest #{mt}" if mt
+      rs = RSPEC_GEMS.filter_map { |n| (v = spec_version(n)) && "#{n} #{v}" }
+      rs << "rspec-core #{::RSpec::Core::Version::STRING}" if rs.empty? && defined?(::RSpec::Core::Version::STRING)
+      parts << rs.join(", ") unless rs.empty?
+      parts.join("; ")
+    end
+
+    # Libraries whose version the gem versions do not fix. Not OpenSSL: Ruby
+    # links the platform's (Homebrew's 3.6 on a Mac, Ubuntu's 3.0 or a 3.5 on a
+    # runner), so comparing it would rule out every cross-platform skip; its
+    # algorithms compute the same results (see README, "Rails limitations").
+  end
+end
+# === VCI_LAZY: ignore_rules ===
+module VciCollector
+  module Output
+    module_function
+
     GIT_OVERRIDE_ENVS = %w[
       GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_CONFIG_PARAMETERS GIT_CONFIG
     ].freeze
@@ -10642,18 +11032,24 @@ module VciCollector
       nil
     end
 
+    def ignore_rules_written_clean?(snap, written)
+      return true unless written && !written.empty?
+      written.each_key do |w|
+        return false if w.end_with?("/.gitignore", "/.git", "/info/exclude", "/.gitconfig", "/git/config", "/git/ignore")
+      end
+      snap[:stats].each do |path, _, _|
+        return false if written.key?(path)
+      end
+      true
+    end
+
     def ignore_rules_valid?(snap, repo, dirs, written)
       return false unless snap.is_a?(Hash) && snap[:repo] == repo
       return false unless safe_git_env_for_ignore?
       kdirs = snap[:known_dirs]
       return false unless kdirs.is_a?(Hash) && dirs.all? { |d| kdirs.key?(d) }
-      if written && !written.empty?
-        written.each_key do |w|
-          return false if w.end_with?("/.gitignore", "/.git", "/info/exclude", "/.gitconfig", "/git/config", "/git/ignore")
-        end
-      end
+      return false unless ignore_rules_written_clean?(snap, written)
       snap[:stats].each do |path, is_file, want_tok|
-        return false if written && written.key?(path)
         got = is_file ? ignore_file_stat_token(path) : ignore_path_stat_token(path)
         return false unless got == want_tok
       end
@@ -10666,49 +11062,102 @@ module VciCollector
       if @ignore_rules_compiled && @ignore_rules_compiled[0].equal?(snap)
         return @ignore_rules_compiled[1]
       end
-      compiled = snap[:rules].map do |base, anchored, re_src|
-        [base, base.empty? ? nil : "#{base}/", anchored, Regexp.new(re_src)]
+      root_unanchored = []
+      root_anchored = []
+      scoped = {}
+      snap[:rules].each do |base, anchored, re_src|
+        re = Regexp.new(re_src)
+        if base.empty?
+          (anchored ? root_anchored : root_unanchored) << re
+        else
+          pair = (scoped[base] ||= [[], []])
+          (anchored ? pair[0] : pair[1]) << re
+        end
       end
+      root_u_re = root_unanchored.empty? ? nil : (root_unanchored.size == 1 ? root_unanchored[0] : Regexp.union(root_unanchored))
+      root_a_re = root_anchored.empty? ? nil : (root_anchored.size == 1 ? root_anchored[0] : Regexp.union(root_anchored))
+      scoped_list = scoped.map do |base, (anc, unanc)|
+        [
+          "#{base}/",
+          anc.empty? ? nil : (anc.size == 1 ? anc[0] : Regexp.union(anc)),
+          unanc.empty? ? nil : (unanc.size == 1 ? unanc[0] : Regexp.union(unanc))
+        ]
+      end
+      compiled = [root_u_re, root_a_re, scoped_list, {}]
       @ignore_rules_compiled = [snap, compiled]
       compiled
     end
 
-    def ignore_rules_definitely_not_ignored?(snap, child, repo_prefix)
+    def ignore_rules_definitely_not_ignored?(snap, child, repo_prefix, compiled = nil)
       return false unless child.is_a?(String) && child.ascii_only? && child.start_with?(repo_prefix)
       return false if child.end_with?("/") || child.include?("//") ||
                       (child.include?("/.") && (child.include?("/./") || child.include?("/../") || child.end_with?("/.", "/..")))
       rel = child.byteslice(repo_prefix.bytesize, child.bytesize - repo_prefix.bytesize)
       return false if rel.empty?
-      compiled = compiled_ignore_rules(snap)
-      return true if compiled.empty?
-      segs = rel.split("/")
-      prefixes = nil
-      compiled.each do |base, base_prefix, anchored, re|
-        if base.empty?
-          if anchored
-            prefixes ||= begin
-              acc = +""
-              segs.map { |seg| acc = acc.empty? ? seg.dup : "#{acc}/#{seg}" }
-            end
-            return false if prefixes.any? { |pr| re.match?(pr) }
-          else
-            return false if segs.any? { |seg| re.match?(seg) }
-          end
-        else
-          next unless rel.start_with?(base_prefix)
-          sub_rel = rel.byteslice(base_prefix.bytesize, rel.bytesize - base_prefix.bytesize)
-          next if sub_rel.empty?
-          sub_segs = sub_rel.split("/")
-          if anchored
+      compiled ||= compiled_ignore_rules(snap)
+      root_u_re, root_a_re, scoped_list, dir_cache = compiled
+      return true if root_u_re.nil? && root_a_re.nil? && scoped_list.empty?
+
+      slash = rel.rindex("/")
+      if slash
+        dir_rel = rel.byteslice(0, slash)
+        base_name = rel.byteslice(slash + 1, rel.bytesize - slash - 1)
+        dir_ok = dir_cache[dir_rel]
+        if dir_ok.nil?
+          dir_segs = dir_rel.split("/")
+          dir_ok = true
+          if root_u_re && dir_segs.any? { |seg| root_u_re.match?(seg) }
+            dir_ok = false
+          elsif root_a_re
             acc = +""
-            sub_segs.each do |seg|
+            dir_segs.each do |seg|
               acc = acc.empty? ? seg.dup : "#{acc}/#{seg}"
-              return false if re.match?(acc)
+              if root_a_re.match?(acc)
+                dir_ok = false
+                break
+              end
             end
-          else
-            return false if sub_segs.any? { |seg| re.match?(seg) }
+          end
+          if dir_ok && !scoped_list.empty?
+            scoped_list.each do |base_prefix, anc_re, unanc_re|
+              next unless dir_rel.start_with?(base_prefix)
+              sub_rel = dir_rel.byteslice(base_prefix.bytesize, dir_rel.bytesize - base_prefix.bytesize)
+              next if sub_rel.empty?
+              sub_segs = sub_rel.split("/")
+              if unanc_re && sub_segs.any? { |seg| unanc_re.match?(seg) }
+                dir_ok = false
+                break
+              end
+              if anc_re
+                acc = +""
+                sub_segs.each do |seg|
+                  acc = acc.empty? ? seg.dup : "#{acc}/#{seg}"
+                  if anc_re.match?(acc)
+                    dir_ok = false
+                    break
+                  end
+                end
+                break unless dir_ok
+              end
+            end
+          end
+          dir_cache[dir_rel] = dir_ok
+        end
+        return false unless dir_ok
+        return false if root_u_re && root_u_re.match?(base_name)
+        return false if root_a_re && root_a_re.match?(rel)
+        unless scoped_list.empty?
+          scoped_list.each do |base_prefix, anc_re, unanc_re|
+            next unless rel.start_with?(base_prefix)
+            sub_rel = rel.byteslice(base_prefix.bytesize, rel.bytesize - base_prefix.bytesize)
+            next if sub_rel.empty?
+            return false if unanc_re && unanc_re.match?(base_name)
+            return false if anc_re && anc_re.match?(sub_rel)
           end
         end
+      else
+        return false if root_u_re && root_u_re.match?(rel)
+        return false if root_a_re && root_a_re.match?(rel)
       end
       true
     end
@@ -10722,221 +11171,20 @@ module VciCollector
       if !valid
         return nil unless allow_build
         snap = build_ignore_rules(repo, dirs)
-        return nil unless snap && ignore_rules_valid?(snap, repo, dirs, written)
+        return nil unless snap && ignore_rules_written_clean?(snap, written)
         @ignore_rules = snap
         @ignore_rules_compiled = nil
       end
+      compiled = compiled_ignore_rules(snap)
       repo_prefix = repo.end_with?("/") ? repo : "#{repo}/"
       resolved = {}
       children.each do |c|
-        resolved[c] = false if ignore_rules_definitely_not_ignored?(snap, c, repo_prefix)
+        resolved[c] = false if ignore_rules_definitely_not_ignored?(snap, c, repo_prefix, compiled)
       end
       resolved
     rescue StandardError
       nil
     end
-
-    # The `paths` (absolute, in the repository) git ignores, as a Hash of
-    # path => true; nil unless git answered (exit 0: some, 1: none).
-    def git_check_ignore(repo, paths)
-      out = nil
-      payload = paths.map { |p| "#{p}\0" }.join
-      Real.popen(["git", "-C", repo, "check-ignore", "--stdin", "-z"], "r+", err: File::NULL) do |io|
-        if payload.bytesize < 32_768
-          io.write(payload)
-          io.close_write
-          out = io.read
-        else
-          writer = Thread.new do
-            VciCollector.quiet do
-              io.write(payload)
-              io.close_write
-            end
-          end
-          out = io.read
-          writer.join
-        end
-      end
-      return nil unless [0, 1].include?($?&.exitstatus)
-      out.to_s.split("\0").to_h { |p| [p, true] }
-    rescue StandardError, NotImplementedError
-      nil
-    end
-
-    def meta
-      {
-        v: 1, kind: "meta", testId: VciCollector.test_id, adapter: "rails",
-        ruby: Probe.ruby_version, engine: Probe.engine,
-        rails: Probe.rails_version, bundler: Probe.bundler_version, runner: Probe.runner_version,
-        root: VciCollector.root, platform: RUBY_PLATFORM, collector: "vci_collector@#{VERSION}",
-        db: DB.adapters, tz: Tz.source
-      }.tap { |m| m[:shard] = Batch.shard if Batch.shard }
-    end
-
-    # The test framework reported results and no failure or error among
-    # them (what a non-zero exit then came from is something else).
-    def framework_clean?
-      if RUNNER == "rspec"
-        c = RSpecSupport.counts
-        c[:started].positive? && (c[:failed] + c[:errors]).zero?
-      else
-        mt = VciCollector.instance_variable_get(:@minitest)
-        !mt.nil? && (mt.failures + mt.errors).zero?
-      end
-    end
-
-    def result(status)
-      return RSpecSupport.result(status) if RUNNER == "rspec"
-      mt = VciCollector.instance_variable_get(:@minitest)
-      unless mt
-        return { kind: "result", state: "failed", tests: 0, failed: 1, skipped: 0, durationMs: 0,
-                 exitStatus: status, why: "no Minitest results (not a Minitest file, or it never ran)" }
-      end
-      failed = mt.failures + mt.errors
-      state = if failed.positive? || status != 0 then "failed"
-              elsif mt.count.zero? then "no-tests"
-              elsif mt.skips.positive? then "passed"
-              elsif mt.no_assertions.positive? || mt.assertions.zero? then "no-assertions"
-              else "passed"
-              end
-      { kind: "result", state: state, tests: mt.count, failed: failed.positive? || status.zero? ? failed : 1,
-        skipped: mt.skips, assertions: mt.assertions, noAssertions: mt.no_assertions,
-        durationMs: mt.duration_ms, exitStatus: status }
-    end
-  end
-
-  # Gems are identified by name and version; this checks that what was
-  # loaded is what that version is. For every gem a test used: the gem's
-  # archive in the RubyGems cache must have the sha256 Gemfile.lock records
-  # (CHECKSUMS), and every file of the gem the test loaded or read must be
-  # the archive's copy (a hot-patched installed gem taints). Files a gem
-  # compiles at install time (extensions built from source) are not in the
-  # archive and are covered by the version only.
-  module Checks
-    module_function
-
-    def run
-      out = []
-      if RubyVM::InstructionSequence.respond_to?(:load_iseq) && !IseqCache.own?
-        out << "ruby:iseq-cache (RubyVM::InstructionSequence.load_iseq is defined, e.g. by Bootsnap's compile cache: code may not be compiled from the hashed source; set DISABLE_BOOTSNAP=1)"
-      end
-      if defined?(::Bootsnap::LoadPathCache) && ::Bootsnap::LoadPathCache.respond_to?(:enabled?) && ::Bootsnap::LoadPathCache.enabled?
-        out << "ruby:bootsnap-load-path-cache (requires are answered from a cache; set DISABLE_BOOTSNAP=1)"
-      end
-      bs = bootsnap_patched
-      unless bs.empty?
-        out << "ruby:bootsnap-compile-cache (#{bs.join(", ")}: YAML, JSON or compiled code is served from Bootsnap's cache, read in C, not from the file vci hashes; do not call Bootsnap.setup with a compile cache in the test environment)"
-      end
-      out << "rails:spring (Spring preloads the application in another process)" if defined?(::Spring::Client) || defined?(::Spring::Application)
-      VciCollector.expanded_load_path.each do |e|
-        next if VciCollector.inside?(e, VciCollector.repo)
-        next if Output.ruby_load_dirs.any? { |d| VciCollector.inside?(e, d) }
-        next if Gems.spec_for(e) || Gems.under_root?(e)
-        next if Output.ignored_prefixes.any? { |p| VciCollector.inside?(e, p) }
-        out << "ruby:load-path-outside-repository:#{e}"
-      end
-      if defined?(::Bundler) && ::Bundler.respond_to?(:default_gemfile)
-        gf = (::Bundler.default_gemfile.to_s rescue "")
-        unless [File.join(VciCollector.root, "Gemfile"), File.join(VciCollector.root, "gems.rb")].include?(gf)
-          out << "ruby:gemfile:#{gf} (the bundle must be the project's Gemfile)"
-        end
-      else
-        out << "ruby:no-bundler (the test did not run under Bundler)"
-      end
-      Gems.specs.each do |s|
-        src = Gems.source_of(s)
-        next unless src.start_with?("path ")
-        dir = File.expand_path(s.full_gem_path)
-        out << "ruby:path-gem-outside-repository:#{s.name} (#{dir})" unless VciCollector.inside?(dir, VciCollector.repo)
-      end
-      out
-    rescue StandardError => e
-      ["vci:checks:#{e.class}: #{e.message}"]
-    end
-
-    # Bootsnap's compile caches prepend modules to YAML/Psych, JSON and
-    # RubyVM::InstructionSequence (Bootsnap.setup installs them whatever
-    # DISABLE_BOOTSNAP says).
-    def bootsnap_patched
-      targets = []
-      targets << ["YAML", ::YAML] if defined?(::YAML)
-      targets << ["Psych", ::Psych] if defined?(::Psych)
-      targets << ["JSON", ::JSON] if defined?(::JSON)
-      targets << ["RubyVM::InstructionSequence", ::RubyVM::InstructionSequence]
-      out = targets.filter_map do |name, mod|
-        name if mod.singleton_class.ancestors.any? { |a| a.name.to_s.start_with?("Bootsnap") }
-      end
-      if defined?(::Bootsnap::CompileCache)
-        %i[ISeq YAML JSON].each do |k|
-          next unless ::Bootsnap::CompileCache.const_defined?(k, false)
-          c = ::Bootsnap::CompileCache.const_get(k, false)
-          out << "Bootsnap::CompileCache::#{k}" if c.respond_to?(:cache_dir) && c.cache_dir
-        end
-      end
-      out.uniq
-    rescue StandardError => e
-      ["bootsnap check failed: #{e.class}"]
-    end
-  end
-
-  module Probe
-    module_function
-
-    def ruby_version
-      "#{RUBY_VERSION}p#{RUBY_PATCHLEVEL}"
-    end
-
-    def engine
-      "#{RUBY_ENGINE} #{RUBY_ENGINE_VERSION}"
-    end
-
-    # The Rails version: Rails::VERSION once Rails is loaded, else the
-    # bundle's railties (whose version Rails::VERSION is). A file that never
-    # loads Rails (a spec loading only spec_helper, a Minitest file under
-    # test/lib requiring only minitest and plain Ruby) reports the same
-    # version as the probe, which boots the application; with neither
-    # (a project without Rails) it is "", on both sides.
-    def rails_version
-      return ::Rails::VERSION::STRING if defined?(::Rails::VERSION::STRING)
-      spec_version("railties") || ""
-    end
-
-    def bundler_version
-      defined?(::Bundler::VERSION) ? ::Bundler::VERSION : ""
-    end
-
-    RSPEC_GEMS = %w[rspec-core rspec-expectations rspec-mocks rspec-rails rspec-support].freeze
-
-    def spec_version(name)
-      s = ::Gem.loaded_specs[name]
-      return s.version.to_s if s
-      if defined?(::Bundler) && ::Bundler.respond_to?(:load)
-        specs = (::Bundler.load.specs[name] rescue nil)
-        return specs.first.version.to_s if specs && specs.first
-      end
-      nil
-    rescue StandardError
-      nil
-    end
-
-    # The test frameworks of the bundle: "minitest 6.0.6", and when the
-    # bundle has RSpec, "; rspec-core 3.13.6, rspec-expectations ..., ...".
-    # The same in every process of a project (probe, Minitest and RSpec
-    # files): taken from the bundle's specs, not from what a file loaded.
-    def runner_version
-      parts = []
-      mt = defined?(::Minitest::VERSION) ? ::Minitest::VERSION : spec_version("minitest")
-      parts << "minitest #{mt}" if mt
-      rs = RSPEC_GEMS.filter_map { |n| (v = spec_version(n)) && "#{n} #{v}" }
-      rs << "rspec-core #{::RSpec::Core::Version::STRING}" if rs.empty? && defined?(::RSpec::Core::Version::STRING)
-      parts << rs.join(", ") unless rs.empty?
-      parts.join("; ")
-    end
-
-    # Libraries whose version the gem versions do not fix. Not OpenSSL: Ruby
-    # links the platform's (Homebrew's 3.6 on a Mac, Ubuntu's 3.0 or a 3.5 on a
-    # runner), so comparing it would rule out every cross-platform skip; its
-    # algorithms compute the same results (see README, "Rails limitations").
   end
 end
 # === VCI_LAZY: gem_verify ===
@@ -11065,6 +11313,14 @@ module VciCollector
     PARALLEL_ARCHIVE_BYTES_MIN = 32 * 1024 * 1024
     PARALLEL_COLD_ARCHIVES_MIN = 2
 
+    BUNDLE_VERIFY_MAGIC = "VCI-GEM-BUNDLE-VERIFY-V2\n"
+    BUNDLE_VERIFY_MAGIC_BIN = BUNDLE_VERIFY_MAGIC.b.freeze
+    STAT_PACK = "q>q>Q>q>L>q>L>L>"
+    STAT_BYTES = 52
+    STAT_SHA_BYTES = STAT_BYTES + 32
+    ZERO_STAT = ("\0" * STAT_BYTES).b.freeze
+    ZERO_SHA = ("\0" * 32).b.freeze
+
     def preverified_for_children(exclude_known: false)
       raw = @preverified_raw
       return @preverified if raw.nil? || raw.empty?
@@ -11077,19 +11333,20 @@ module VciCollector
         prefix = known_any ? "#{root}/" : nil
         smap = {}
         cfiles.each do |rel, val|
+          next if cset && cset.key?(rel)
+          if known_any
+            r = known[[fn, "#{prefix}#{rel}"]]
+            next if r && r[0].nil?
+          end
           if val.is_a?(String) && val.bytesize == STAT_SHA_BYTES
             next if val.start_with?(ZERO_STAT)
-            next if val.end_with?(ZERO_SHA) && !(rel.end_with?(*DLEXTS) || rel.end_with?("gem.build_complete"))
+            next if val.getbyte(STAT_BYTES) == 0 && val.end_with?(ZERO_SHA) &&
+                    !(rel.end_with?(*DLEXTS) || rel.end_with?("gem.build_complete"))
             st_bin = val.byteslice(0, STAT_BYTES)
           else
             st_bin = val.is_a?(Array) ? val[0] : val
             next unless st_bin && st_bin != ZERO_STAT
             next if val.is_a?(Array) && val[1] == ZERO_SHA && !(rel.end_with?(*DLEXTS) || rel.end_with?("gem.build_complete"))
-          end
-          next if cset && cset.key?(rel)
-          if known_any
-            r = known[[fn, "#{prefix}#{rel}"]]
-            next if r && r[0].nil?
           end
           smap[rel] = st_bin
         end
@@ -11106,34 +11363,294 @@ module VciCollector
     def relocatable_path(abs)
       return "A:#{abs}" unless abs.is_a?(String) && !abs.empty?
       root = VciCollector.root
-      if root && !root.empty? && VciCollector.inside?(abs, root)
-        rel = abs == root ? "" : abs.delete_prefix("#{root}/")
-        return "P:#{rel}"
+      if root && !root.empty?
+        if @reloc_root != root
+          @reloc_root = root
+          @reloc_root_slash = root.end_with?("/") ? root : "#{root}/"
+        end
+        if abs.start_with?(@reloc_root_slash)
+          return "P:#{abs.byteslice(@reloc_root_slash.bytesize, abs.bytesize - @reloc_root_slash.bytesize)}"
+        elsif abs == root
+          return "P:"
+        end
       end
       repo = VciCollector.repo
-      if repo && !repo.empty? && VciCollector.inside?(abs, repo)
-        rel = abs == repo ? "" : abs.delete_prefix("#{repo}/")
-        return "R:#{rel}"
+      if repo && !repo.empty?
+        if @reloc_repo != repo
+          @reloc_repo = repo
+          @reloc_repo_slash = repo.end_with?("/") ? repo : "#{repo}/"
+        end
+        if abs.start_with?(@reloc_repo_slash)
+          return "R:#{abs.byteslice(@reloc_repo_slash.bytesize, abs.bytesize - @reloc_repo_slash.bytesize)}"
+        elsif abs == repo
+          return "R:"
+        end
       end
       "A:#{abs}"
     end
 
+    # Fast SHA-256 without loading `openssl` (~30-50 ms when not already loaded):
+    # uses `OpenSSL::Digest` if already in-process, otherwise built-in `Digest::SHA256`.
+    def fast_sha256
+      if defined?(::OpenSSL::Digest)
+        ::OpenSSL::Digest.new("SHA256")
+      else
+        require "digest/sha2" unless defined?(::Digest::SHA256)
+        ::Digest::SHA256.new
+      end
+    end
+
+    def sha256_bytes_hex(bytes, sha = fast_sha256)
+      sha.reset
+      sha.hexdigest(bytes)
+    end
+
+    def now_wall_ns
+      t = Time.now
+      t.tv_sec * 1_000_000_000 + t.tv_nsec
+    end
+
+    # Combined racy-clean check + stat packing with a single `mtime`/`ctime`
+    # allocation pair instead of calling both twice.
+    def racy_clean_stat_bytes(st, now_ns)
+      mt = st.mtime
+      ct = st.ctime
+      mt_sec = mt.tv_sec
+      mt_nsec = mt.tv_nsec
+      ct_sec = ct.tv_sec
+      ct_nsec = ct.tv_nsec
+      margin = (ct_nsec == 0 && mt_nsec == 0) ? 2_000_000_000 : 50_000_000
+      return nil if (now_ns - (ct_sec * 1_000_000_000 + ct_nsec)) < margin
+      return nil if (now_ns - (mt_sec * 1_000_000_000 + mt_nsec)) < margin
+      [st.dev, st.ino, st.size, mt_sec, mt_nsec, ct_sec, ct_nsec, st.mode].pack(STAT_PACK)
+    end
+
+    def racy_clean_stat_bytes_into(st, now_ns, arr, buf)
+      mt = st.mtime
+      ct = st.ctime
+      mt_sec = mt.tv_sec
+      mt_nsec = mt.tv_nsec
+      ct_sec = ct.tv_sec
+      ct_nsec = ct.tv_nsec
+      margin = (ct_nsec == 0 && mt_nsec == 0) ? 2_000_000_000 : 50_000_000
+      return false if (now_ns - (ct_sec * 1_000_000_000 + ct_nsec)) < margin
+      return false if (now_ns - (mt_sec * 1_000_000_000 + mt_nsec)) < margin
+      arr[0] = st.dev
+      arr[1] = st.ino
+      arr[2] = st.size
+      arr[3] = mt_sec
+      arr[4] = mt_nsec
+      arr[5] = ct_sec
+      arr[6] = ct_nsec
+      arr[7] = st.mode
+      buf.clear
+      arr.pack(STAT_PACK, buffer: buf)
+      true
+    end
+
+    def canonical_path(path)
+      VciCollector.quiet do
+        abs = Real.expand_path(path)
+        tail = []
+        cur = abs
+        until Real.exist?(cur)
+          parent = Real.dirname(cur)
+          break if parent == cur
+          tail.unshift(Real.basename(cur))
+          cur = parent
+        end
+        base = Real.exist?(cur) ? (Real.realpath(cur) rescue cur) : cur
+        tail.empty? ? base : Real.join(base, *tail)
+      end
+    rescue StandardError
+      VciCollector.quiet { Real.expand_path(path) }
+    end
+
+    def bundle_verify_key(lock_sha, digest = fast_sha256)
+      spec_cache = ::Gem.respond_to?(:spec_cache_dir) ? File.expand_path(::Gem.spec_cache_dir.to_s) : nil
+      roots = Gems.roots.reject { |r| spec_cache && r == spec_cache }.map { |r| relocatable_path(r) }.sort.join("\0")
+      sha256_bytes_hex("vci-gem-bundle-verify-v2\0#{lock_sha}\0#{roots}", digest)
+    end
+
+    def verify_cache_disabled?
+      VciCollector.quiet do
+        ENV["VCI_RAILS_GEM_VERIFY_CACHE"] == "0" || ENV["VCI_RAILS_GEM_INDEX_CACHE"] == "0"
+      end
+    end
+
+    def verify_cache_dirs
+      return [] if verify_cache_disabled?
+      [persistent_verify_cache_dir, batch_verify_cache_dir].compact.uniq
+    end
+
+    def persistent_verify_cache_dir
+      return @persistent_verify_cache_dir if defined?(@persistent_verify_cache_dir) && @persistent_verify_cache_dir != :unset
+      @persistent_verify_cache_dir = resolve_persistent_verify_cache_dir
+    end
+
+    def resolve_persistent_verify_cache_dir
+      return nil if verify_cache_disabled?
+      raw = VciCollector.quiet do
+        explicit = ENV["VCI_RAILS_GEM_VERIFY_CACHE_DIR"].to_s
+        if !explicit.empty? && explicit.start_with?("/")
+          explicit
+        else
+          xdg = ENV["XDG_CACHE_HOME"].to_s
+          if !xdg.empty? && xdg.start_with?("/")
+            Real.join(xdg, "vci", "gem-verify")
+          else
+            home = ENV["HOME"].to_s
+            !home.empty? && home.start_with?("/") ? Real.join(home, ".cache", "vci", "gem-verify") : nil
+          end
+        end
+      end
+      return nil unless raw
+      dir = canonical_path(raw)
+      return nil if VciCollector.inside?(dir, VciCollector.repo)
+      return nil if TMP_ROOT && !TMP_ROOT.empty? && VciCollector.inside?(dir, canonical_path(TMP_ROOT))
+      return nil if OUT && !OUT.empty? && VciCollector.inside?(dir, canonical_path(OUT))
+      dir
+    rescue StandardError
+      nil
+    end
+
+    def batch_verify_cache_dir
+      return nil unless Batch.on? && OUT && !OUT.empty?
+      Real.join(OUT, "batch", "gem-verify")
+    end
+
+    def decode_bundle_verify(raw, expected_key, digest: fast_sha256, only_gems: nil)
+      return nil unless raw.is_a?(String)
+      bin = raw.encoding == Encoding::BINARY ? raw : raw.b
+      magic_len = BUNDLE_VERIFY_MAGIC.bytesize
+      header_len = magic_len + 65 + 65
+      return nil if bin.bytesize < header_len + 4
+      return nil unless bin.start_with?(BUNDLE_VERIFY_MAGIC_BIN)
+      return nil unless bin.byteslice(magic_len, 64) == expected_key && bin.getbyte(magic_len + 64) == 10
+      body_sha_off = magic_len + 65
+      return nil unless bin.getbyte(body_sha_off + 64) == 10
+      body = bin.byteslice(header_len, bin.bytesize - header_len)
+      return nil unless sha256_bytes_hex(body, digest) == bin.byteslice(body_sha_off, 64)
+
+      gem_count = body.unpack1("N", offset: 0)
+      pos = 4
+      len = body.bytesize
+      out = {}
+      gem_count.times do
+        return nil if pos + 4 > len
+        fn_len = body.unpack1("N", offset: pos)
+        pos += 4
+        return nil if pos + fn_len + 4 > len
+        fn = body.byteslice(pos, fn_len).force_encoding(Encoding::UTF_8)
+        pos += fn_len
+        if only_gems && !only_gems.key?(fn)
+          rroot_len = body.unpack1("N", offset: pos)
+          pos += 4
+          return nil if pos + rroot_len + 4 > len
+          pos += rroot_len
+          rarch_len = body.unpack1("N", offset: pos)
+          pos += 4
+          return nil if pos + rarch_len + 4 > len
+          pos += rarch_len
+          oroot_len = body.unpack1("N", offset: pos)
+          pos += 4
+          return nil if pos + oroot_len + 32 + STAT_BYTES + 4 > len
+          pos += oroot_len + 32 + STAT_BYTES
+          fcount = body.unpack1("N", offset: pos)
+          pos += 4
+          fcount.times do
+            return nil if pos + 4 > len
+            rel_len = body.unpack1("N", offset: pos)
+            pos += 4
+            return nil if pos + rel_len + STAT_SHA_BYTES > len
+            pos += rel_len + STAT_SHA_BYTES
+          end
+          next
+        end
+        rroot_len = body.unpack1("N", offset: pos)
+        pos += 4
+        return nil if pos + rroot_len + 4 > len
+        rel_root = body.byteslice(pos, rroot_len).force_encoding(Encoding::UTF_8)
+        pos += rroot_len
+        rarch_len = body.unpack1("N", offset: pos)
+        pos += 4
+        return nil if pos + rarch_len + 4 > len
+        rel_archive = body.byteslice(pos, rarch_len).force_encoding(Encoding::UTF_8)
+        pos += rarch_len
+        oroot_len = body.unpack1("N", offset: pos)
+        pos += 4
+        return nil if pos + oroot_len + 32 + STAT_BYTES + 4 > len
+        origin_root = body.byteslice(pos, oroot_len).force_encoding(Encoding::UTF_8)
+        pos += oroot_len
+        sha_hex = body.byteslice(pos, 32).unpack1("H*")
+        pos += 32
+        ast = body.byteslice(pos, STAT_BYTES)
+        pos += STAT_BYTES
+        fcount = body.unpack1("N", offset: pos)
+        pos += 4
+        files = {}
+        fcount.times do
+          return nil if pos + 4 > len
+          rel_len = body.unpack1("N", offset: pos)
+          pos += 4
+          return nil if pos + rel_len + STAT_SHA_BYTES > len
+          rel = body.byteslice(pos, rel_len).force_encoding(Encoding::UTF_8)
+          rel.force_encoding(Encoding::BINARY) unless rel.valid_encoding?
+          pos += rel_len
+          files[rel] = body.byteslice(pos, STAT_SHA_BYTES)
+          pos += STAT_SHA_BYTES
+        end
+        out[fn] = {
+          rel_root: rel_root,
+          rel_archive: rel_archive,
+          origin_root: origin_root,
+          archive_sha_hex: sha_hex,
+          archive_stat: ast,
+          files: files
+        }
+      end
+      return nil unless pos == len
+      out
+    rescue StandardError
+      nil
+    end
+
+    def load_bundle_verify(key_hex, digest: fast_sha256, only_gems: nil)
+      verify_cache_dirs.each do |dir|
+        path = "#{dir}/bundle-#{key_hex}.bvfy"
+        raw = begin
+          VciCollector.quiet { Real.binread(path) }
+        rescue SystemCallError
+          next
+        end
+        entries = decode_bundle_verify(raw, key_hex, digest: digest, only_gems: only_gems)
+        return entries unless entries.nil?
+      end
+      nil
+    rescue StandardError
+      nil
+    end
+
     def check(specs, files_by_gem)
       return [] if specs.empty?
-      require "digest/sha2"
+      require "digest/sha2" unless defined?(::Digest::SHA256)
       out = []
       eligible = []
+      gem_count = 0
+      has_git = false
       specs.each do |s|
         next if s.respond_to?(:default_gem?) && s.default_gem?
         src = Gems.source_of(s)
         next if src.start_with?("path ")
         if src.start_with?("git ")
           eligible << [:git, s, nil]
+          has_git = true
           next # a git checkout is compared to its locked revision by vci (see README)
         end
-        files = (files_by_gem[s.full_name] || []).uniq
-        next if files.empty?
+        files = files_by_gem[s.full_name]
+        next if files.nil? || files.empty?
         eligible << [:gem, s, files]
+        gem_count += 1
       end
 
       # Consult the fail-closed bundle-level and per-gem on-disk verification
@@ -11145,13 +11662,13 @@ module VciCollector
       gem_roots = (@gem_roots ||= {})
       all_clean_gems = {}
       use_verify_cache = !verify_cache_dirs.empty?
-      use_bundle_verify = use_verify_cache && (eligible.count { |k, _| k == :gem } >= 2 || Batch.on?)
+      for_children = Batch.on? && Batch.target.nil?
+      use_bundle_verify = use_verify_cache && (gem_count >= 2 || Batch.on?)
       verify_meta = {}
       cached_verify = {}
       portable_candidates = []
       bundle_key = nil
       bundle_entries = nil
-      bundle_dirty = false
       now_ns = use_verify_cache ? now_wall_ns : 0
       stat_arr = use_verify_cache ? Array.new(8) : nil
       stat_buf = use_verify_cache ? String.new(capacity: STAT_BYTES, encoding: Encoding::BINARY) : nil
@@ -11161,7 +11678,14 @@ module VciCollector
         lcks = lock_checksums
         if use_bundle_verify
           bundle_key = bundle_verify_key(lock_sha, digest)
-          bundle_entries = load_bundle_verify(bundle_key, digest: digest) || {}
+          only_gems = if for_children
+                        nil
+                      else
+                        h = {}
+                        eligible.each { |k, s, _| h[s.full_name] = true if k == :gem }
+                        h
+                      end
+          bundle_entries = load_bundle_verify(bundle_key, digest: digest, only_gems: only_gems) || {}
         end
         VciCollector.quiet do
           eligible.each do |kind, s, files|
@@ -11248,8 +11772,8 @@ module VciCollector
                 next
               end
               if val.is_a?(String) && val.bytesize == STAT_SHA_BYTES
-                if val.start_with?(ZERO_STAT) ||
-                   (val.end_with?(ZERO_SHA) && !(rel.end_with?(*DLEXTS) || rel.end_with?("gem.build_complete")))
+                if val.getbyte(STAT_BYTES) == 0 && val.end_with?(ZERO_SHA) &&
+                   !(rel.end_with?(*DLEXTS) || rel.end_with?("gem.build_complete"))
                   clean_all = false
                   next
                 end
@@ -11307,10 +11831,9 @@ module VciCollector
           # Also pre-verify any additional bundle gems already recorded in
           # `bundle_entries` (e.g. gems lazily loaded by a test file after
           # boot) so forked children can verify their files via the eager stub
-          # without lazy-loading `:gem_verify`. Same-clone entries verify via a
-          # single archive lstat; cross-clone entries join `portable_candidates`
-          # for batched SHA-256 verification.
-          if bundle_entries && !bundle_entries.empty? && Batch.on?
+          # without lazy-loading `:gem_verify`. Only needed in pre-fork shared
+          # processes (`for_children`).
+          if for_children && bundle_entries && !bundle_entries.empty?
             Gems.bundle.each do |s|
               fn = s.full_name
               next if done[:gems].key?(fn)
@@ -11344,6 +11867,44 @@ module VciCollector
           end
         end
 
+        if !has_git && portable_candidates.empty? && all_clean_gems.size == gem_count
+          if for_children
+            eligible.each do |kind, s, _|
+              next unless kind == :gem
+              fn = s.full_name
+              if (meta = verify_meta[fn]) && (ce = cached_verify[fn])
+                root = meta[1]
+                if !ce.key?(:origin_root) || ce[:origin_root] == root
+                  (@preverified_raw ||= {})[fn] = [root, ce[:files]] unless ce[:files].empty?
+                end
+              end
+            end
+          end
+          return out
+        end
+      end
+
+      eligible.each do |entry|
+        entry[2] = entry[2].uniq if entry[0] == :gem && entry[2].size > 1
+      end
+      check_cold(
+        eligible, out, known, clean_rels, all_clean_gems, use_verify_cache, use_bundle_verify,
+        verify_meta, cached_verify, portable_candidates, bundle_key, bundle_entries, now_ns
+      )
+    rescue StandardError, LoadError => e
+      ["ruby:gem-verify:#{e.class}: #{e.message}"]
+    end
+  end
+end
+# === VCI_LAZY: gem_verify_cold ===
+module VciCollector
+  module GemVerify
+    module_function
+
+    def check_cold(eligible, out, known, clean_rels, all_clean_gems, use_verify_cache, use_bundle_verify,
+                   verify_meta, cached_verify, portable_candidates, bundle_key, bundle_entries, now_ns)
+      bundle_dirty = false
+      if use_verify_cache
         # Cross-clone portable `.bvfy` V2 path: when `rel_root` and `rel_archive`
         # match an entry from another clone (different `origin_root` or stat),
         # batch-verify archive and file SHA-256 directly without unpacking or
@@ -11642,17 +12203,6 @@ module VciCollector
       end
     end
 
-    # Fast SHA-256 without loading `openssl` (~30-50 ms when not already loaded):
-    # uses `OpenSSL::Digest` if already in-process, otherwise built-in `Digest::SHA256`.
-    def fast_sha256
-      if defined?(::OpenSSL::Digest)
-        ::OpenSSL::Digest.new("SHA256")
-      else
-        require "digest/sha2" unless defined?(::Digest::SHA256)
-        ::Digest::SHA256.new
-      end
-    end
-
     def new_sha256
       openssl_digest? ? ::OpenSSL::Digest.new("SHA256") : ::Digest::SHA256.new
     end
@@ -11661,11 +12211,6 @@ module VciCollector
       sha.reset
       Real.open(path, "rb") { |io| sha.update(buf) while io.read(READ_BUF_BYTES, buf) }
       sha
-    end
-
-    def sha256_bytes_hex(bytes, sha = new_sha256)
-      sha.reset
-      sha.hexdigest(bytes)
     end
 
     def sha256_bytes_digest(bytes, sha = new_sha256)
@@ -11997,24 +12542,6 @@ module VciCollector
       Real.join(OUT, "batch", "gem-index")
     end
 
-    def canonical_path(path)
-      VciCollector.quiet do
-        abs = Real.expand_path(path)
-        tail = []
-        cur = abs
-        until Real.exist?(cur)
-          parent = Real.dirname(cur)
-          break if parent == cur
-          tail.unshift(Real.basename(cur))
-          cur = parent
-        end
-        base = Real.exist?(cur) ? Real.realpath(cur) : cur
-        tail.empty? ? base : Real.join(base, *tail)
-      end
-    rescue StandardError
-      VciCollector.quiet { Real.expand_path(path) }
-    end
-
     def mkdir_p(dir)
       return if Real.directory?(dir)
       parent = Real.dirname(dir)
@@ -12119,13 +12646,6 @@ module VciCollector
 
     VERIFY_MAGIC = "VCI-GEM-VERIFY-V1\n"
     VERIFY_MAGIC_BIN = VERIFY_MAGIC.b.freeze
-    BUNDLE_VERIFY_MAGIC = "VCI-GEM-BUNDLE-VERIFY-V2\n"
-    BUNDLE_VERIFY_MAGIC_BIN = BUNDLE_VERIFY_MAGIC.b.freeze
-    STAT_PACK = "q>q>Q>q>L>q>L>L>"
-    STAT_BYTES = 52
-    STAT_SHA_BYTES = STAT_BYTES + 32
-    ZERO_STAT = ("\0" * STAT_BYTES).b.freeze
-    ZERO_SHA = ("\0" * 32).b.freeze
 
     def bvfy_stat_bin(val)
       if val.is_a?(String) && val.bytesize == STAT_SHA_BYTES
@@ -12155,53 +12675,10 @@ module VciCollector
       end
     end
 
-    def now_wall_ns
-      t = Time.now
-      t.tv_sec * 1_000_000_000 + t.tv_nsec
-    end
-
     def stat_bytes(st)
       mt = st.mtime
       ct = st.ctime
       [st.dev, st.ino, st.size, mt.tv_sec, mt.tv_nsec, ct.tv_sec, ct.tv_nsec, st.mode].pack(STAT_PACK)
-    end
-
-    # Combined racy-clean check + stat packing with a single `mtime`/`ctime`
-    # allocation pair instead of calling both twice.
-    def racy_clean_stat_bytes(st, now_ns)
-      mt = st.mtime
-      ct = st.ctime
-      mt_sec = mt.tv_sec
-      mt_nsec = mt.tv_nsec
-      ct_sec = ct.tv_sec
-      ct_nsec = ct.tv_nsec
-      margin = (ct_nsec == 0 && mt_nsec == 0) ? 2_000_000_000 : 50_000_000
-      return nil if (now_ns - (ct_sec * 1_000_000_000 + ct_nsec)) < margin
-      return nil if (now_ns - (mt_sec * 1_000_000_000 + mt_nsec)) < margin
-      [st.dev, st.ino, st.size, mt_sec, mt_nsec, ct_sec, ct_nsec, st.mode].pack(STAT_PACK)
-    end
-
-    def racy_clean_stat_bytes_into(st, now_ns, arr, buf)
-      mt = st.mtime
-      ct = st.ctime
-      mt_sec = mt.tv_sec
-      mt_nsec = mt.tv_nsec
-      ct_sec = ct.tv_sec
-      ct_nsec = ct.tv_nsec
-      margin = (ct_nsec == 0 && mt_nsec == 0) ? 2_000_000_000 : 50_000_000
-      return false if (now_ns - (ct_sec * 1_000_000_000 + ct_nsec)) < margin
-      return false if (now_ns - (mt_sec * 1_000_000_000 + mt_nsec)) < margin
-      arr[0] = st.dev
-      arr[1] = st.ino
-      arr[2] = st.size
-      arr[3] = mt_sec
-      arr[4] = mt_nsec
-      arr[5] = ct_sec
-      arr[6] = ct_nsec
-      arr[7] = st.mode
-      buf.clear
-      arr.pack(STAT_PACK, buffer: buf)
-      true
     end
 
     # Racy-clean guard (same principle as racy-git): refuse to cache or trust
@@ -12218,59 +12695,6 @@ module VciCollector
 
     def verify_key(lock_sha, full_name, root, archive, digest = fast_sha256)
       sha256_bytes_hex("vci-gem-verify-v1\0#{lock_sha}\0#{full_name}\0#{root}\0#{archive}", digest)
-    end
-
-    def bundle_verify_key(lock_sha, digest = fast_sha256)
-      spec_cache = ::Gem.respond_to?(:spec_cache_dir) ? File.expand_path(::Gem.spec_cache_dir.to_s) : nil
-      roots = Gems.roots.reject { |r| spec_cache && r == spec_cache }.map { |r| relocatable_path(r) }.sort.join("\0")
-      sha256_bytes_hex("vci-gem-bundle-verify-v2\0#{lock_sha}\0#{roots}", digest)
-    end
-
-    def verify_cache_disabled?
-      VciCollector.quiet do
-        ENV["VCI_RAILS_GEM_VERIFY_CACHE"] == "0" || ENV["VCI_RAILS_GEM_INDEX_CACHE"] == "0"
-      end
-    end
-
-    def verify_cache_dirs
-      return [] if verify_cache_disabled?
-      [persistent_verify_cache_dir, batch_verify_cache_dir].compact.uniq
-    end
-
-    def persistent_verify_cache_dir
-      return @persistent_verify_cache_dir if defined?(@persistent_verify_cache_dir) && @persistent_verify_cache_dir != :unset
-      @persistent_verify_cache_dir = resolve_persistent_verify_cache_dir
-    end
-
-    def resolve_persistent_verify_cache_dir
-      return nil if verify_cache_disabled?
-      raw = VciCollector.quiet do
-        explicit = ENV["VCI_RAILS_GEM_VERIFY_CACHE_DIR"].to_s
-        if !explicit.empty? && explicit.start_with?("/")
-          explicit
-        else
-          xdg = ENV["XDG_CACHE_HOME"].to_s
-          if !xdg.empty? && xdg.start_with?("/")
-            Real.join(xdg, "vci", "gem-verify")
-          else
-            home = ENV["HOME"].to_s
-            !home.empty? && home.start_with?("/") ? Real.join(home, ".cache", "vci", "gem-verify") : nil
-          end
-        end
-      end
-      return nil unless raw
-      dir = canonical_path(raw)
-      return nil if VciCollector.inside?(dir, VciCollector.repo)
-      return nil if TMP_ROOT && !TMP_ROOT.empty? && VciCollector.inside?(dir, canonical_path(TMP_ROOT))
-      return nil if OUT && !OUT.empty? && VciCollector.inside?(dir, canonical_path(OUT))
-      dir
-    rescue StandardError
-      nil
-    end
-
-    def batch_verify_cache_dir
-      return nil unless Batch.on? && OUT && !OUT.empty?
-      Real.join(OUT, "batch", "gem-verify")
     end
 
     def encode_verify(key_hex, archive_sha_hex, archive_stat_bytes, files_map)
@@ -12398,94 +12822,6 @@ module VciCollector
       end
       body_sha = sha256_bytes_hex(body, fast_sha256)
       "#{BUNDLE_VERIFY_MAGIC}#{key_hex}\n#{body_sha}\n".b << body
-    rescue StandardError
-      nil
-    end
-
-    def decode_bundle_verify(raw, expected_key, digest: fast_sha256)
-      return nil unless raw.is_a?(String)
-      bin = raw.encoding == Encoding::BINARY ? raw : raw.b
-      magic_len = BUNDLE_VERIFY_MAGIC.bytesize
-      header_len = magic_len + 65 + 65
-      return nil if bin.bytesize < header_len + 4
-      return nil unless bin.start_with?(BUNDLE_VERIFY_MAGIC_BIN)
-      return nil unless bin.byteslice(magic_len, 64) == expected_key && bin.getbyte(magic_len + 64) == 10
-      body_sha_off = magic_len + 65
-      return nil unless bin.getbyte(body_sha_off + 64) == 10
-      body = bin.byteslice(header_len, bin.bytesize - header_len)
-      return nil unless sha256_bytes_hex(body, digest) == bin.byteslice(body_sha_off, 64)
-
-      gem_count = body.unpack1("N", offset: 0)
-      pos = 4
-      len = body.bytesize
-      out = {}
-      gem_count.times do
-        return nil if pos + 4 > len
-        fn_len = body.unpack1("N", offset: pos)
-        pos += 4
-        return nil if pos + fn_len + 4 > len
-        fn = body.byteslice(pos, fn_len).force_encoding(Encoding::UTF_8)
-        pos += fn_len
-        rroot_len = body.unpack1("N", offset: pos)
-        pos += 4
-        return nil if pos + rroot_len + 4 > len
-        rel_root = body.byteslice(pos, rroot_len).force_encoding(Encoding::UTF_8)
-        pos += rroot_len
-        rarch_len = body.unpack1("N", offset: pos)
-        pos += 4
-        return nil if pos + rarch_len + 4 > len
-        rel_archive = body.byteslice(pos, rarch_len).force_encoding(Encoding::UTF_8)
-        pos += rarch_len
-        oroot_len = body.unpack1("N", offset: pos)
-        pos += 4
-        return nil if pos + oroot_len + 32 + STAT_BYTES + 4 > len
-        origin_root = body.byteslice(pos, oroot_len).force_encoding(Encoding::UTF_8)
-        pos += oroot_len
-        sha_hex = body.byteslice(pos, 32).unpack1("H*")
-        pos += 32
-        ast = body.byteslice(pos, STAT_BYTES)
-        pos += STAT_BYTES
-        fcount = body.unpack1("N", offset: pos)
-        pos += 4
-        files = {}
-        fcount.times do
-          return nil if pos + 4 > len
-          rel_len = body.unpack1("N", offset: pos)
-          pos += 4
-          return nil if pos + rel_len + STAT_SHA_BYTES > len
-          rel = body.byteslice(pos, rel_len).force_encoding(Encoding::UTF_8)
-          rel.force_encoding(Encoding::BINARY) unless rel.valid_encoding?
-          pos += rel_len
-          files[rel] = body.byteslice(pos, STAT_SHA_BYTES)
-          pos += STAT_SHA_BYTES
-        end
-        out[fn] = {
-          rel_root: rel_root,
-          rel_archive: rel_archive,
-          origin_root: origin_root,
-          archive_sha_hex: sha_hex,
-          archive_stat: ast,
-          files: files
-        }
-      end
-      return nil unless pos == len
-      out
-    rescue StandardError
-      nil
-    end
-
-    def load_bundle_verify(key_hex, digest: fast_sha256)
-      verify_cache_dirs.each do |dir|
-        path = "#{dir}/bundle-#{key_hex}.bvfy"
-        raw = begin
-          VciCollector.quiet { Real.binread(path) }
-        rescue SystemCallError
-          next
-        end
-        entries = decode_bundle_verify(raw, key_hex, digest: digest)
-        return entries unless entries.nil?
-      end
-      nil
     rescue StandardError
       nil
     end
@@ -13007,27 +13343,6 @@ module VciCollector
       end
     end
 
-    # Snapshot boot-time state right after Rails.application.initialize! with
-    # zero extra requires so no test's $LOADED_FEATURES or records change.
-    def capture_boot!
-      return if @boot_probe
-      VciCollector.quiet do
-        @boot_probe = {
-          rails: rails_version,
-          sqlite: defined?(::SQLite3::SQLITE_LOADED_VERSION) ? ::SQLite3::SQLITE_LOADED_VERSION.to_s : nil,
-          yaml: defined?(::Psych::LIBYAML_VERSION) ? ::Psych::LIBYAML_VERSION.to_s : nil,
-          tz_loaded: !!defined?(::TZInfo::DataSource),
-          encoding: "#{Encoding.default_external}/#{Encoding.default_internal || "none"}",
-          taints: Checks.run,
-          natives: Native.libs.dup
-        }
-      end
-    end
-
-    def boot_captured?
-      !@boot_probe.nil?
-    end
-
     # Fast Phase 1 boot-probe parity check for `Batch.share_async!`: compares
     # against `VCI_LIGHT_PROBE_FILE` without computing `boot_deps` or hashing
     # native `.so` binaries so File #1 can fork immediately when parity holds.
@@ -13049,6 +13364,8 @@ module VciCollector
         gems = Gems.bundle.map do |s|
           { name: s.name, version: Gems.version_of(s), platform: s.platform.to_s, source: Gems.source_of(s) }
         end
+        rails_v = snap[:rails] == :resolve ? rails_version : snap[:rails]
+        taints = (snap[:taints] ||= Checks.run_from_boot(snap))
         l = []
         l << "sqlite=#{snap[:sqlite]}" if snap[:sqlite]
         l << "yaml=#{snap[:yaml]}" if snap[:yaml]
@@ -13056,10 +13373,10 @@ module VciCollector
         l << "encoding=#{snap[:encoding]}"
         l << "collector=#{VERSION}"
         out = {
-          ruby: ruby_version, engine: engine, rails: snap[:rails], bundler: bundler_version,
+          ruby: ruby_version, engine: engine, rails: rails_v, bundler: bundler_version,
           runner: runner_version, platform: RUBY_PLATFORM, libs: l.join(";"),
           db: DB.adapters(load: true),
-          gems: gems, gemfile: (::Bundler.default_gemfile.to_s rescue ""), taints: snap[:taints]
+          gems: gems, gemfile: (::Bundler.default_gemfile.to_s rescue ""), taints: taints
         }
         @boot_probe_base = out
         return true if matches_light_probe?(out)
@@ -13095,6 +13412,8 @@ module VciCollector
                 gems = Gems.bundle.map do |s|
                   { name: s.name, version: Gems.version_of(s), platform: s.platform.to_s, source: Gems.source_of(s) }
                 end
+                rails_v = snap[:rails] == :resolve ? rails_version : snap[:rails]
+                taints = (snap[:taints] ||= Checks.run_from_boot(snap))
                 l = []
                 l << "sqlite=#{snap[:sqlite]}" if snap[:sqlite]
                 l << "yaml=#{snap[:yaml]}" if snap[:yaml]
@@ -13102,10 +13421,10 @@ module VciCollector
                 l << "encoding=#{snap[:encoding]}"
                 l << "collector=#{VERSION}"
                 {
-                  ruby: ruby_version, engine: engine, rails: snap[:rails], bundler: bundler_version,
+                  ruby: ruby_version, engine: engine, rails: rails_v, bundler: bundler_version,
                   runner: runner_version, platform: RUBY_PLATFORM, libs: l.join(";"),
                   db: DB.adapters(load: true),
-                  gems: gems, gemfile: (::Bundler.default_gemfile.to_s rescue ""), taints: snap[:taints]
+                  gems: gems, gemfile: (::Bundler.default_gemfile.to_s rescue ""), taints: taints
                 }
               end
         out[:natives] = snap[:natives].map do |name, real|
