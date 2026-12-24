@@ -1355,3 +1355,391 @@ fn incremental_fetch_cold_db_ancestor_ff_noop_and_rewritten_nak_parity() {
         std::fs::metadata(peer_trk.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len());
     assert_eq!(wal_after_nak, 0);
 }
+
+#[test]
+fn empty_repo_batch_lazy_init_zero_write_noop_and_v6_schema_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let root = tmp.path().join("empty");
+    let peer = tmp.path().join("peer");
+    let zero_root = tmp.path().join("zero");
+    for d in [&bare, &root, &peer, &zero_root] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    seed_code_repo(&bare, &root);
+
+    let db_path = root.join(".git/git-meta.sqlite");
+    let wal_path = root.join(".git/git-meta.sqlite-wal");
+
+    let repo = open_repo(&root);
+    let store = AttestStore::new(&repo);
+
+    // Zero-write batch on an empty repo must not create `git-meta.sqlite`.
+    let guard = store.batch().unwrap();
+    assert!(guard.finish().unwrap().is_empty());
+    assert!(
+        !db_path.exists(),
+        "empty batch with no writes must not create git-meta.sqlite"
+    );
+
+    // First write batch initializes v6 WAL schema + writes rows in ONE txn
+    // and leaves WAL at 0 B.
+    let key2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    {
+        let guard = store.batch().unwrap();
+        store
+            .put("tests/a.test.ts", SIGNER, KEY1, br#"{"v":1,"a":1}"#)
+            .unwrap();
+        store
+            .put("tests/b.test.ts", SIGNER, key2, br#"{"v":1,"b":2}"#)
+            .unwrap();
+        assert!(guard.finish().unwrap().is_empty());
+    }
+    assert!(db_path.exists());
+    assert_eq!(
+        std::fs::metadata(&wal_path).map_or(0, |m| m.len()),
+        0,
+        "first empty-repo batch must leave WAL 0 B"
+    );
+
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    let version: i32 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 6);
+    let index_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(index_count, 11, "all v6 + vci secondary indexes must exist");
+    let trigger_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(trigger_count, 3, "all 3 vci_cover triggers must exist");
+    drop(db);
+
+    // Push + fresh clone fetch verifies full git-meta wire compatibility.
+    assert_eq!(
+        store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+    git(&peer, &["clone", bare.to_str().unwrap(), "."]);
+    let peer_repo = open_repo(&peer);
+    let peer_store = AttestStore::new(&peer_repo);
+    assert!(peer_store.fetch(Some("origin")).unwrap().found);
+    let reader = peer_store.reader().unwrap();
+    assert_eq!(reader.candidates("tests/a.test.ts").unwrap().len(), 1);
+    assert_eq!(reader.candidates("tests/b.test.ts").unwrap().len(), 1);
+
+    // Pre-existing 0-byte `git-meta.sqlite` also initializes cleanly via batch.
+    git(&zero_root, &["clone", bare.to_str().unwrap(), "."]);
+    std::fs::File::create(zero_root.join(".git/git-meta.sqlite")).unwrap();
+    let zero_repo = open_repo(&zero_root);
+    let zero_store = AttestStore::new(&zero_repo);
+    {
+        let guard = zero_store.batch().unwrap();
+        zero_store
+            .put("tests/z.test.ts", SIGNER, KEY1, br#"{"v":1,"z":1}"#)
+            .unwrap();
+        assert!(guard.finish().unwrap().is_empty());
+    }
+    assert_eq!(
+        std::fs::metadata(zero_root.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len()),
+        0
+    );
+    assert_eq!(
+        zero_store
+            .reader()
+            .unwrap()
+            .candidates("tests/z.test.ts")
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn incremental_cold_db_fetch_merges_tombstone_pack_and_passes_stock_git_fsck() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    let peer_trk = tmp.path().join("peer-trk");
+    let peer_notrk = tmp.path().join("peer-notrk");
+    for d in [&bare, &seed, &peer_trk, &peer_notrk] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    seed_code_repo(&bare, &seed);
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    let seed_repo = open_repo(&seed);
+    let seed_store = AttestStore::new(&seed_repo);
+    let key2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    let mut stored = Vec::new();
+    {
+        let g = seed_store.batch().unwrap();
+        for i in 0..8 {
+            let env = seed_store
+                .put(
+                    &format!("tests/u{i}.test.ts"),
+                    SIGNER,
+                    KEY1,
+                    format!(r#"{{"v":1,"u":{i}}}"#).as_bytes(),
+                )
+                .unwrap();
+            stored.push(env);
+        }
+        g.finish().unwrap();
+    }
+    seed_store.push(Some("origin")).unwrap();
+    let tip1 = git(&bare, &["rev-parse", "refs/meta/main"]);
+
+    for peer in [&peer_trk, &peer_notrk] {
+        git(peer, &["clone", "--no-local", bare.to_str().unwrap(), "."]);
+        let r = open_repo(peer);
+        let s = AttestStore::new(&r);
+        assert!(s.fetch(Some("origin")).unwrap().found);
+        assert_eq!(git(peer, &["rev-parse", "refs/meta/local/main"]), tip1);
+    }
+
+    // Advance remote: delete 4 existing units (producing 4 brand-new tombstone
+    // blobs absent from `peer_*`) and add 2 new units.
+    {
+        let g = seed_store.batch().unwrap();
+        for env in &stored[..4] {
+            assert!(seed_store.remove(env).unwrap());
+        }
+        seed_store
+            .put("tests/u8.test.ts", SIGNER, key2, br#"{"v":1,"u":8}"#)
+            .unwrap();
+        seed_store
+            .put("tests/u9.test.ts", SIGNER, key2, br#"{"v":1,"u":9}"#)
+            .unwrap();
+        g.finish().unwrap();
+    }
+    seed_store.push(Some("origin")).unwrap();
+    let tip2 = git(&bare, &["rev-parse", "refs/meta/main"]);
+    let expected_tree = git(&bare, &["rev-parse", &format!("{tip2}^{{tree}}")]);
+
+    let count_packs_and_revs = |dir: &std::path::Path| -> (usize, usize) {
+        let pack_dir = dir.join(".git/objects/pack");
+        let mut packs = 0;
+        let mut revs = 0;
+        if let Ok(rd) = std::fs::read_dir(&pack_dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".pack") {
+                    packs += 1;
+                } else if name.ends_with(".rev") {
+                    revs += 1;
+                }
+            }
+        }
+        (packs, revs)
+    };
+
+    for (peer, drop_tracking) in [(&peer_trk, false), (&peer_notrk, true)] {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(peer.join(format!(".git/git-meta.sqlite{suffix}")));
+        }
+        if drop_tracking {
+            git(peer, &["update-ref", "-d", "refs/meta/remotes/main"]);
+        }
+        let (packs_before, revs_before) = count_packs_and_revs(peer);
+        let r = open_repo(peer);
+        let s = AttestStore::new(&r);
+        assert!(s.fetch(Some("origin")).unwrap().found);
+
+        let (packs_after, revs_after) = count_packs_and_revs(peer);
+        assert_eq!(
+            packs_after - packs_before,
+            1,
+            "incremental fetch with new tombstones must merge into 1 packfile (drop_tracking={drop_tracking})"
+        );
+        assert_eq!(
+            revs_after, revs_before,
+            "index-pack must disable .rev generation (pack.writeReverseIndex=false)"
+        );
+        assert_eq!(
+            git(peer, &["rev-parse", "refs/meta/local/main^{tree}"]),
+            expected_tree
+        );
+        assert_eq!(
+            std::fs::metadata(peer.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len()),
+            0
+        );
+
+        // Verify all 11 secondary indexes were built in the bulk transaction.
+        let db = rusqlite::Connection::open(peer.join(".git/git-meta.sqlite")).unwrap();
+        let idx_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 11);
+        let tombs: i64 = db
+            .query_row(
+                "SELECT count(*) FROM tombstones WHERE tombstone_type = 'metadata'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tombs, 4);
+        let complete_row: i64 = db
+            .query_row(
+                "SELECT count(*) FROM vci_complete WHERE commit_id = ?1",
+                [&tip2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(complete_row, 1, "cold_ff must record tip2 in vci_complete");
+
+        // Stock `git fsck --full` must accept the partial-clone promisor packs.
+        git(peer, &["fsck", "--full"]);
+    }
+}
+
+#[test]
+fn push_after_prune_bulk_deletes_expired_tombstones_with_unpublished_and_pushes_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    let verify = tmp.path().join("verify");
+    for d in [&bare, &seed, &verify] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    seed_code_repo(&bare, &seed);
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    let seed_repo = open_repo(&seed);
+    let seed_store = AttestStore::new(&seed_repo);
+    let key2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    let mut stored = Vec::new();
+    {
+        let g = seed_store.batch().unwrap();
+        for i in 0..24 {
+            let env = seed_store
+                .put(
+                    &format!("tests/u{i}.test.ts"),
+                    SIGNER,
+                    KEY1,
+                    format!(r#"{{"v":1,"u":{i}}}"#).as_bytes(),
+                )
+                .unwrap();
+            stored.push(env);
+        }
+        g.finish().unwrap();
+    }
+    seed_store.push(Some("origin")).unwrap();
+
+    // Remove 20 units and push so those 20 tombstones are published on remote.
+    {
+        let g = seed_store.batch().unwrap();
+        for env in &stored[..20] {
+            assert!(seed_store.remove(env).unwrap());
+        }
+        g.finish().unwrap();
+    }
+    seed_store.push(Some("origin")).unwrap();
+
+    // Backdate those 20 published tombstones well past the retention window,
+    // plus remove 2 more units locally (unpublished deletions) and backdate
+    // them too so `unpublished > 0 && old.len() >= 16` exercises the chunked
+    // bulk `DELETE FROM tombstones ... IN (VALUES ...)` path.
+    {
+        let g = seed_store.batch().unwrap();
+        for env in &stored[20..22] {
+            assert!(seed_store.remove(env).unwrap());
+        }
+        seed_store
+            .put("tests/u24.test.ts", SIGNER, key2, br#"{"v":1,"u":24}"#)
+            .unwrap();
+        g.finish().unwrap();
+    }
+    {
+        let db = rusqlite::Connection::open(seed.join(".git/git-meta.sqlite")).unwrap();
+        db.execute("UPDATE tombstones SET timestamp = 1000", [])
+            .unwrap();
+        let _: (i64, i64, i64) = db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+    }
+
+    // Drop old published tombstones inside a batch; the 2 unpublished ones must
+    // be retained until pushed, and the 20 published ones must be dropped.
+    let pending = {
+        let g = seed_store.batch().unwrap();
+        let (dropped, pending) = seed_store
+            .drop_deletion_records_in_batch()
+            .unwrap()
+            .expect("batch drop path must run");
+        assert_eq!(dropped.dropped, 20);
+        assert_eq!(dropped.unpublished, 2);
+        let (warnings, _) = g.finish_and_compact().unwrap();
+        assert!(warnings.is_empty());
+        pending
+    };
+    if let Some(p) = pending {
+        p.commit(&seed_store).unwrap();
+    }
+    assert_eq!(
+        std::fs::metadata(seed.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len()),
+        0
+    );
+
+    // Push incrementally to local bare remote (`receive.autogc=false` + Round
+    // fast-path + scoped tombstone lookup in `serialize_changed`).
+    assert_eq!(
+        seed_store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+    git(&seed, &["fsck", "--full"]);
+    git(&bare, &["fsck", "--full"]);
+
+    // Fresh clone sees the exact surviving units (u22, u23, u24) and the 2
+    // newly published tombstones (u20, u21), with the 20 old tombstones gone.
+    git(&verify, &["clone", bare.to_str().unwrap(), "."]);
+    let vr = open_repo(&verify);
+    let vs = AttestStore::new(&vr);
+    assert!(vs.fetch(Some("origin")).unwrap().found);
+    let reader = vs.reader().unwrap();
+    for i in 0..22 {
+        assert_eq!(
+            reader
+                .candidates(&format!("tests/u{i}.test.ts"))
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+    for i in [22, 23, 24] {
+        assert_eq!(
+            reader
+                .candidates(&format!("tests/u{i}.test.ts"))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    let db = rusqlite::Connection::open(verify.join(".git/git-meta.sqlite")).unwrap();
+    let remaining_tombs: i64 = db
+        .query_row(
+            "SELECT count(*) FROM tombstones WHERE tombstone_type = 'metadata'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_tombs, 2);
+}
