@@ -1620,4 +1620,128 @@ assert n2 == 0, f"expected warm no-op (0), got {{n2}}"
     )
 
 
+def test_batch_entrypoint_caches_impl_pyc_without_sys_modules_pollution(tmp_path):
+    """Running `_batch.py --single` populates and reuses `_batch_impl.*.pyc`
+    under `PYTHONPYCACHEPREFIX` without polluting `sys.modules` or writing into
+    the plugin source directory."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+    tests_dir = proj / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_ok.py").write_text(
+        "import sys\n"
+        "def test_ok():\n"
+        "    assert '_batch_impl' not in sys.modules\n"
+        "    assert 'vci_pytest._batch_impl' not in sys.modules\n"
+    )
+
+    ext_pyc = tmp_path / "ext-pyc"
+    ext_pyc.mkdir()
+    batch_script = PLUGIN_DIR / "vci_pytest" / "_batch.py"
+    env_sub = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTHONPATH", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE", "VCI_OUT")
+    }
+    env_sub["PYTHONPYCACHEPREFIX"] = str(ext_pyc)
+
+    # First run compiles `_batch_impl.py` into `PYTHONPYCACHEPREFIX`.
+    r1 = subprocess.run(
+        [sys.executable, str(batch_script), "--single", "", "tests/test_ok.py"],
+        cwd=str(proj),
+        env=env_sub,
+        capture_output=True,
+        text=True,
+    )
+    assert r1.returncode == 0, r1.stderr
+    impl_pycs = [p for p in ext_pyc.rglob("_batch_impl.*.pyc")]
+    assert len(impl_pycs) == 1, f"expected cached _batch_impl.pyc, got {impl_pycs}"
+    mtime_1 = impl_pycs[0].stat().st_mtime_ns
+
+    # Second run reuses the exact cached `_batch_impl.*.pyc` without rewriting it.
+    r2 = subprocess.run(
+        [sys.executable, str(batch_script), "--single", "", "tests/test_ok.py"],
+        cwd=str(proj),
+        env=env_sub,
+        capture_output=True,
+        text=True,
+    )
+    assert r2.returncode == 0, r2.stderr
+    assert impl_pycs[0].stat().st_mtime_ns == mtime_1
+
+
+def test_batch_fast_exit_runs_atexit_joins_nondaemon_threads_and_respects_optout(tmp_path):
+    """`_batch.py --single` fast-exit must run `atexit` hooks, fall back to
+    normal shutdown when non-daemon threads are alive, and honor
+    `VCI_PYTEST_FAST_EXIT=0`."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+    tests_dir = proj / "tests"
+    tests_dir.mkdir()
+    atexit_marker = tmp_path / "atexit.done"
+    thread_marker = tmp_path / "thread.done"
+    (tests_dir / "test_atexit.py").write_text(
+        f"import atexit, pathlib\n"
+        f"def test_atexit():\n"
+        f"    atexit.register(lambda: pathlib.Path({str(atexit_marker)!r}).write_text('ok'))\n"
+    )
+    (tests_dir / "test_thread.py").write_text(
+        f"import pathlib, threading, time\n"
+        f"def test_nondaemon_thread():\n"
+        f"    def work():\n"
+        f"        time.sleep(0.08)\n"
+        f"        pathlib.Path({str(thread_marker)!r}).write_text('joined')\n"
+        f"    t = threading.Thread(target=work, daemon=False)\n"
+        f"    t.start()\n"
+    )
+
+    ext_pyc = tmp_path / "ext-pyc"
+    ext_pyc.mkdir()
+    batch_script = PLUGIN_DIR / "vci_pytest" / "_batch.py"
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTHONPATH", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE", "VCI_OUT", "VCI_PYTEST_FAST_EXIT")
+    }
+    base_env["PYTHONPYCACHEPREFIX"] = str(ext_pyc)
+
+    # 1. atexit handler executes under fast-exit.
+    r1 = subprocess.run(
+        [sys.executable, str(batch_script), "--single", "", "tests/test_atexit.py"],
+        cwd=str(proj),
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert r1.returncode == 0, r1.stderr
+    assert atexit_marker.read_text() == "ok"
+
+    # 2. Live non-daemon thread triggers fallback to normal shutdown so thread completes.
+    r2 = subprocess.run(
+        [sys.executable, str(batch_script), "--single", "", "tests/test_thread.py"],
+        cwd=str(proj),
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert r2.returncode == 0, r2.stderr
+    assert thread_marker.read_text() == "joined"
+
+    # 3. Opt-out VCI_PYTEST_FAST_EXIT=0 exits cleanly via normal sys.exit.
+    atexit_marker.unlink()
+    env_off = dict(base_env, VCI_PYTEST_FAST_EXIT="0")
+    r3 = subprocess.run(
+        [sys.executable, str(batch_script), "--single", "", "tests/test_atexit.py"],
+        cwd=str(proj),
+        env=env_off,
+        capture_output=True,
+        text=True,
+    )
+    assert r3.returncode == 0, r3.stderr
+    assert atexit_marker.read_text() == "ok"
+
+
+
 
