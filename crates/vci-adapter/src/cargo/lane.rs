@@ -2814,6 +2814,7 @@ mod tests {
             probe: std::sync::OnceLock::new(),
             workspace: std::sync::OnceLock::new(),
             warmed: std::sync::OnceLock::new(),
+            shared_ctx: super::super::Memo::default(),
         };
         let mut env_vars: Vec<(OsString, OsString)> =
             vec![("CARGO_NET_OFFLINE".into(), "true".into())];
@@ -2970,6 +2971,7 @@ mod tests {
             probe: std::sync::OnceLock::new(),
             workspace: std::sync::OnceLock::new(),
             warmed: std::sync::OnceLock::new(),
+            shared_ctx: super::super::Memo::default(),
         };
         let mut env_vars: Vec<(OsString, OsString)> =
             vec![("CARGO_NET_OFFLINE".into(), "true".into())];
@@ -3093,6 +3095,7 @@ mod tests {
             probe: std::sync::OnceLock::new(),
             workspace: std::sync::OnceLock::new(),
             warmed: std::sync::OnceLock::new(),
+            shared_ctx: super::super::Memo::default(),
         };
         let mut env_vars: Vec<(OsString, OsString)> =
             vec![("CARGO_NET_OFFLINE".into(), "true".into())];
