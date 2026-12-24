@@ -839,55 +839,66 @@ fn build_script_output(out_dir: &Utf8Path) -> Option<Utf8PathBuf> {
     Some(classic)
 }
 
-/// Split cargo's stdout into JSON messages and everything else (the test
-/// harness's output).
-fn split_messages(stdout: &str) -> (Vec<Artifact>, Vec<BuildRun>, String) {
-    let mut arts = Vec::new();
-    let mut runs = Vec::new();
-    let mut text = String::new();
-    for line in stdout.lines() {
-        let msg = line
-            .starts_with('{')
-            .then(|| serde_json::from_str::<Value>(line).ok())
-            .flatten()
-            .filter(|v| v.get("reason").is_some());
-        let Some(v) = msg else {
-            text.push_str(line);
-            text.push('\n');
-            continue;
-        };
-        let strs = |k: &str| -> Vec<String> {
-            v.get(k)
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let pid = v
-            .get("package_id")
-            .and_then(Value::as_str)
+/// Extra `target` metadata from a `compiler-artifact` JSON message used to
+/// verify eligibility for overlapping cold `#doc` execution during warm-up.
+struct ArtifactDocMeta {
+    src_path: Option<Utf8PathBuf>,
+    edition: Option<String>,
+    doctest: bool,
+    crate_types: Vec<String>,
+}
+
+enum ParsedMessage {
+    Artifact(Artifact, ArtifactDocMeta),
+    BuildRun(BuildRun),
+    OtherJson,
+    Text,
+}
+
+fn parse_message_line(line: &str) -> ParsedMessage {
+    let msg = line
+        .starts_with('{')
+        .then(|| serde_json::from_str::<Value>(line).ok())
+        .flatten()
+        .filter(|v| v.get("reason").is_some());
+    let Some(v) = msg else {
+        return ParsedMessage::Text;
+    };
+    let strs = |k: &str| -> Vec<String> {
+        v.get(k)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
             .unwrap_or_default()
-            .to_owned();
-        match v.get("reason").and_then(Value::as_str) {
-            Some("compiler-artifact") => arts.push(Artifact {
+    };
+    let pointer_strs = |ptr: &str| -> Vec<String> {
+        v.pointer(ptr)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let pid = v
+        .get("package_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    match v.get("reason").and_then(Value::as_str) {
+        Some("compiler-artifact") => {
+            let art = Artifact {
                 package_id: pid,
                 manifest_path: Utf8PathBuf::from(
                     v.get("manifest_path")
                         .and_then(Value::as_str)
                         .unwrap_or_default(),
                 ),
-                kind: v
-                    .pointer("/target/kind")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                kind: pointer_strs("/target/kind"),
                 filenames: strs("filenames")
                     .into_iter()
                     .map(Utf8PathBuf::from)
@@ -907,31 +918,68 @@ fn split_messages(stdout: &str) -> (Vec<Artifact>, Vec<BuildRun>, String) {
                     .get("executable")
                     .and_then(Value::as_str)
                     .map(Utf8PathBuf::from),
-            }),
-            Some("build-script-executed") => runs.push(BuildRun {
-                package_id: pid,
-                linked_libs: strs("linked_libs"),
-                linked_paths: strs("linked_paths"),
-                out_dir: Utf8PathBuf::from(
-                    v.get("out_dir").and_then(Value::as_str).unwrap_or_default(),
-                ),
-                env: v
-                    .get("env")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|kv| {
-                                let kv = kv.as_array()?;
-                                Some((
-                                    kv.first()?.as_str()?.to_owned(),
-                                    kv.get(1)?.as_str()?.to_owned(),
-                                ))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            }),
-            _ => {}
+            };
+            let meta = ArtifactDocMeta {
+                src_path: v
+                    .pointer("/target/src_path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(Utf8PathBuf::from),
+                edition: v
+                    .pointer("/target/edition")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                doctest: v
+                    .pointer("/target/doctest")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                crate_types: pointer_strs("/target/crate_types"),
+            };
+            ParsedMessage::Artifact(art, meta)
+        }
+        Some("build-script-executed") => ParsedMessage::BuildRun(BuildRun {
+            package_id: pid,
+            linked_libs: strs("linked_libs"),
+            linked_paths: strs("linked_paths"),
+            out_dir: Utf8PathBuf::from(
+                v.get("out_dir").and_then(Value::as_str).unwrap_or_default(),
+            ),
+            env: v
+                .get("env")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|kv| {
+                            let kv = kv.as_array()?;
+                            Some((
+                                kv.first()?.as_str()?.to_owned(),
+                                kv.get(1)?.as_str()?.to_owned(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }),
+        _ => ParsedMessage::OtherJson,
+    }
+}
+
+/// Split cargo's stdout into JSON messages and everything else (the test
+/// harness's output).
+fn split_messages(stdout: &str) -> (Vec<Artifact>, Vec<BuildRun>, String) {
+    let mut arts = Vec::new();
+    let mut runs = Vec::new();
+    let mut text = String::new();
+    for line in stdout.lines() {
+        match parse_message_line(line) {
+            ParsedMessage::Artifact(a, _) => arts.push(a),
+            ParsedMessage::BuildRun(r) => runs.push(r),
+            ParsedMessage::OtherJson => {}
+            ParsedMessage::Text => {
+                text.push_str(line);
+                text.push('\n');
+            }
         }
     }
     (arts, runs, text)
@@ -1233,14 +1281,52 @@ impl CargoAdapter {
         self.warmed
             .get_or_init(|| {
                 let _s = vci_core::span!(info, "vci.adapter.cargo_warm");
-                let mut c = self.cargo_cmd(env);
-                c.arg("-vV").stdin(Stdio::null());
-                let out = c.output().ok()?;
-                out.status
-                    .success()
-                    .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+                let native = self
+                    .shared_ctx(env)
+                    .cargo_id
+                    .as_ref()
+                    .filter(|id| !is_rustup_proxy(id))
+                    .map(|id| OsString::from(&id.canonical_path));
+                self.cargo_vv(&self.cargo, native.as_deref(), env).ok()
             })
             .as_deref()
+    }
+
+    /// Run `cargo -vV` to read `release` and `commit-hash`.
+    ///
+    /// On Unix, when `direct_native_bin` names a verified absolute non-rustup
+    /// native `cargo` executable, set `PATH=/dev/null` so Cargo's
+    /// `os_info::get()` cannot spawn `lsb_release` / `getconf` child
+    /// processes (`PATH` unset still falls back to `/bin:/usr/bin` in glibc,
+    /// while `/dev/null` is a character device on every POSIX system). Falls
+    /// back fail-closed to `cargo_bin` with the full `env` if the stripped
+    /// invocation fails or omits `release` / `commit-hash`.
+    fn cargo_vv(
+        &self,
+        cargo_bin: &OsStr,
+        direct_native_bin: Option<&OsStr>,
+        env: &ChildEnv,
+    ) -> Result<String, AdapterError> {
+        #[cfg(unix)]
+        if let Some(abs_bin) = direct_native_bin
+            && Path::new(abs_bin).is_absolute()
+        {
+            let mut c = self.cmd(abs_bin, env);
+            c.arg("-vV").env("PATH", "/dev/null");
+            if let Ok(out) = self.output(&mut c, "cargo") {
+                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                if cargo_vv_has_identity(&text) {
+                    return Ok(text);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = direct_native_bin;
+
+        let mut c = self.cmd(cargo_bin, env);
+        c.arg("-vV");
+        self.output(&mut c, "cargo")
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
     }
 
     fn cmd(&self, program: &OsStr, env: &ChildEnv) -> Command {
@@ -1430,12 +1516,6 @@ impl CargoAdapter {
                 (&self.cargo, &ctx.rustc)
             }
         };
-        let kv = |text: &str| -> BTreeMap<String, String> {
-            text.lines()
-                .filter_map(|l| l.split_once(": "))
-                .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
-                .collect()
-        };
         let print_cfg = |flags: &[String]| -> Result<Vec<String>, AdapterError> {
             let mut c = self.cmd(rustc_bin, env);
             c.args(["--print", "cfg"]).args(flags);
@@ -1485,14 +1565,18 @@ impl CargoAdapter {
         } else {
             None
         };
+        let cargo_native_bin: Option<OsString> = match direct {
+            Some(d) => Some(d.cargo_bin.clone()),
+            None => ctx
+                .cargo_id
+                .as_ref()
+                .filter(|id| !is_rustup_proxy(id))
+                .map(|id| OsString::from(&id.canonical_path)),
+        };
         let (cargo_text, rustc_out, (sysroot, plain)) = std::thread::scope(|sc| {
             let cargo_spawn = warm_cargo.is_none().then(|| {
-                sc.spawn(|| {
-                    let mut c = self.cmd(cargo_bin, env);
-                    c.arg("-vV");
-                    self.output(&mut c, "cargo")
-                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                })
+                let native_ref = cargo_native_bin.as_deref();
+                sc.spawn(move || self.cargo_vv(cargo_bin, native_ref, env))
             });
             let vv = sc.spawn(|| {
                 let mut c = self.cmd(rustc_bin, env);
@@ -1509,8 +1593,8 @@ impl CargoAdapter {
             let vv = vv.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
             Ok::<_, AdapterError>((cargo_text, vv, sys_cfg?))
         })?;
-        let cargo_v = kv(&cargo_text);
-        let rustc_v = kv(&rustc_out);
+        let cargo_v = parse_vv_kv(&cargo_text);
+        let rustc_v = parse_vv_kv(&rustc_out);
         let runner = rustc_id(&rustc_out);
         let get = |m: &BTreeMap<String, String>, k: &str| m.get(k).cloned().unwrap_or_default();
         if get(&rustc_v, "release").is_empty() || get(&rustc_v, "host").is_empty() {
@@ -1606,12 +1690,17 @@ impl CargoAdapter {
         pkgs: &BTreeSet<(String, String)>,
         env: &ChildEnv,
         ctx: &RunCtx,
+        force: bool,
     ) -> Result<Vec<u8>, AdapterError> {
         if pkgs.is_empty() {
             return Ok(vec![]);
         }
+        if !force && !target_dir_needs_clean(&ctx.target_dir, ctx.has_build_dir) {
+            lock(&ctx.cleaned).extend(pkgs.iter().cloned());
+            return Ok(vec![]);
+        }
         let _s = vci_core::span!(info, "vci.cargo.clean", packages = pkgs.len());
-        let mut cmd = self.cargo_cmd(env);
+        let mut cmd = self.cmd(&self.cargo, env);
         cmd.args(["clean", "--locked", "--target-dir"])
             .arg(ctx.target_dir.as_str());
         // By name: cargo ignores a version qualifier here and cleans every
@@ -1633,8 +1722,16 @@ impl CargoAdapter {
     fn run_ctx(&self, env: &ChildEnv) -> Result<RunCtx, AdapterError> {
         let _s = vci_core::span!(info, "vci.cargo.run_ctx");
         let shared = self.shared_ctx(env);
-        let probe = self.probe(env)?;
-        let ws = self.workspace(env)?;
+        let (probe, ws) = if self.probe.get().is_none() && self.workspace.get().is_none() {
+            std::thread::scope(|sc| {
+                let p = sc.spawn(|| self.probe(env));
+                let w = self.workspace(env);
+                let p = p.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+                Ok::<_, AdapterError>((p?, w?))
+            })?
+        } else {
+            (self.probe(env)?, self.workspace(env)?)
+        };
         let lock = self.lock().map_err(|e| AdapterError::Parse {
             what: "Cargo.lock".into(),
             detail: e,
@@ -1677,11 +1774,12 @@ impl CargoAdapter {
             .collect();
         let raw = |k: &str| Self::child_var_raw(env, k);
         let cargo_exe = exec::cargo_exe(&self.cargo, &probe.sysroot, &raw);
-        let proxy_env = if cargo_exe.1 {
-            self.proxy_env_cached_with_ctx(env, &probe.sysroot, &shared)
-        } else {
-            vec![]
-        };
+        let proxy_env = OnceLock::new();
+        if !cargo_exe.1 {
+            let _ = proxy_env.set(vec![]);
+        } else if let Some(cached) = self.read_proxy_env_cache(env, &probe.sysroot, &shared) {
+            let _ = proxy_env.set(cached);
+        }
         let cargo_home = cargo_home_inside(&repo_root, &raw);
         let mut excluded = vec![
             ws.target_dir.clone(),
@@ -1710,6 +1808,7 @@ impl CargoAdapter {
             config_env: exec::config_env(cfg_files),
             cargo_exe,
             proxy_env,
+            shared_ctx: shared,
             members,
             cleaned: Mutex::new(BTreeSet::new()),
             caches: Caches::default(),
@@ -2297,8 +2396,11 @@ struct RunCtx {
     /// `CARGO` for test processes, and whether cargo is rustup's proxy.
     cargo_exe: (String, bool),
     /// What rustup's proxy sets for cargo (see [`exec::proxy_env`]), for
-    /// test processes; empty when cargo is not the proxy.
-    proxy_env: Vec<(String, String)>,
+    /// test processes; empty when cargo is not the proxy. Populated eagerly
+    /// on XDG cache hit, or lazily / concurrently with `warm_up_group` on
+    /// cold XDG cache miss.
+    proxy_env: OnceLock<Vec<(String, String)>>,
+    shared_ctx: Arc<SharedEnvCtx>,
     /// Workspace members by canonical package directory (index into
     /// `ws.meta.packages`).
     members: BTreeMap<Utf8PathBuf, usize>,
@@ -2480,6 +2582,125 @@ struct CargoWorkspaceCacheEntry {
     meta: Metadata,
     target_dir: TargetDirSpec,
     member_checks: Vec<CargoMemberCheck>,
+}
+
+fn parse_vv_kv(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|l| l.split_once(": "))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect()
+}
+
+fn cargo_vv_has_identity(text: &str) -> bool {
+    let kv = parse_vv_kv(text);
+    kv.get("release").is_some_and(|s| !s.is_empty())
+        && kv.get("commit-hash").is_some_and(|s| !s.is_empty())
+}
+
+/// Whether `target_dir` may contain compiled artifacts that need `cargo clean -p`.
+///
+/// Returns `false` only when `has_build_dir` is `false` and `target_dir` either
+/// does not exist or contains solely Cargo/vci root metadata entries
+/// (`.cargo-lock`, `.rustc_info.json`, `CACHEDIR.TAG`, `.vci-receipts`) with no
+/// profile or target subdirectories. Fails closed (`true`) on any other entry
+/// or I/O error.
+fn target_dir_needs_clean(target_dir: &Utf8Path, has_build_dir: bool) -> bool {
+    if has_build_dir {
+        return true;
+    }
+    if !target_dir.exists() {
+        return false;
+    }
+    if target_dir.join("debug").exists() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(target_dir.as_std_path()) else {
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let name = entry.file_name();
+        let known_meta = matches!(
+            name.to_str(),
+            Some(".cargo-lock" | ".rustc_info.json" | "CACHEDIR.TAG" | ".vci-receipts")
+        );
+        if !known_meta {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the environment or Cargo config customizes `rustdoc`, `rustc`,
+/// `rustdocflags`, `rustflags`, wrappers, runners, or linkers in a way that
+/// could alter `rustdoc --test` arguments.
+fn has_custom_rustdoc_config(env: &ChildEnv, cfg_files: &[config::ConfigFile]) -> bool {
+    for k in [
+        "RUSTDOC",
+        "RUSTDOCFLAGS",
+        "CARGO_ENCODED_RUSTDOCFLAGS",
+        "CARGO_BUILD_RUSTDOC",
+        "CARGO_BUILD_RUSTDOCFLAGS",
+        "RUSTC",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+    ] {
+        if CargoAdapter::child_var(env, k).is_some() {
+            return true;
+        }
+    }
+    for (k, v) in child_vars(env) {
+        if v.is_empty() {
+            continue;
+        }
+        if k.starts_with("CARGO_TARGET_")
+            && (k.ends_with("_RUSTDOCFLAGS")
+                || k.ends_with("_RUSTFLAGS")
+                || k.ends_with("_RUNNER")
+                || k.ends_with("_LINKER"))
+        {
+            return true;
+        }
+    }
+    for c in cfg_files {
+        let Ok(table) = &c.table else {
+            return true;
+        };
+        if let Some(b) = table.get("build").and_then(toml::Value::as_table) {
+            for k in [
+                "rustdoc",
+                "rustdocflags",
+                "rustc",
+                "rustc-wrapper",
+                "rustc-workspace-wrapper",
+                "rustflags",
+            ] {
+                if b.contains_key(k) {
+                    return true;
+                }
+            }
+        }
+        if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
+            for (_, tv) in targets {
+                if let Some(tt) = tv.as_table() {
+                    for k in ["rustdocflags", "rustflags", "runner", "linker"] {
+                        if tt.contains_key(k) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn has_build_dir(env: &ChildEnv, cfg_files: &[config::ConfigFile]) -> bool {
@@ -4400,6 +4621,36 @@ impl CargoAdapter {
         self.proxy_env_cached_with_ctx(env, sysroot, &ctx)
     }
 
+    fn read_proxy_env_cache(
+        &self,
+        env: &ChildEnv,
+        sysroot: &Utf8Path,
+        ctx: &SharedEnvCtx,
+    ) -> Option<Vec<(String, String)>> {
+        let key = self.proxy_env_cache_key_with_ctx(env, sysroot, ctx)?;
+        let dirs = self.cache_dirs_for(env, CARGO_PROXY_ENV_CACHE_BUCKET, key.portable);
+        let entry = read_checked_cache::<CargoProxyEnvCacheEntry>(&dirs, &key.key)?;
+        if entry.sysroot == sysroot.as_str()
+            && stat_fingerprint(Path::new(&entry.sysroot)).as_ref() == Some(&entry.sysroot_stat)
+        {
+            Some(entry.proxy_env)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_proxy_env<'a>(&self, env: &ChildEnv, ctx: &'a RunCtx) -> &'a [(String, String)] {
+        ctx.proxy_env
+            .get_or_init(|| {
+                if ctx.cargo_exe.1 {
+                    self.proxy_env_cached_with_ctx(env, &ctx.probe.sysroot, &ctx.shared_ctx)
+                } else {
+                    vec![]
+                }
+            })
+            .as_slice()
+    }
+
     fn proxy_env_cached_with_ctx(
         &self,
         env: &ChildEnv,
@@ -4768,7 +5019,7 @@ impl Adapter for CargoAdapter {
         let mut pre_warmed = None;
         let mut verified_pkgs = BTreeSet::new();
         let mut dirty_to_clean = BTreeSet::new();
-        if !ctx.target_dir.exists() && !ctx.has_build_dir {
+        if !target_dir_needs_clean(&ctx.target_dir, ctx.has_build_dir) {
             lock(&ctx.cleaned).extend(pkgs.iter().cloned());
         } else if let Some(plan) = receipt::plan_receipts(self, files, env, &ctx, &pkgs) {
             for key in &plan.stale_keys {
@@ -6265,5 +6516,125 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         }
         // Verify SharedEnvCtx memoization deduplicates across load_workspace and run_probe.
         assert!(Arc::ptr_eq(&ctx, &a_direct.shared_ctx(&direct_env)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_vv_strips_path_on_unix_and_falls_back_fail_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let ws = root.join("ws");
+        let trap_bin = root.join("trap-bin");
+        let trap_marker = root.join("lsb_release_was_called");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&trap_bin).unwrap();
+
+        // Put a decoy `lsb_release` at the front of PATH.
+        let decoy = trap_bin.join("lsb_release");
+        std::fs::write(
+            &decoy,
+            format!("#!/bin/sh\ntouch {trap_marker}\necho 'Distributor ID: Decoy'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let trap_path = format!("{trap_bin}:{orig_path}");
+        let mut vars: Vec<(OsString, OsString)> = vec![("PATH".into(), trap_path.into())];
+        for k in ["HOME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"] {
+            if let Some(v) = std::env::var_os(k) {
+                vars.push((k.into(), v));
+            }
+        }
+        let env: ChildEnv = Some(vars);
+
+        // 1. Direct native cargo binary must NOT spawn `lsb_release` and must
+        //    match full-PATH `release` and `commit-hash` byte-for-byte.
+        let adapter = CargoAdapter::new(&ws);
+        let ctx = adapter.shared_ctx(&env);
+        let native_bin: Option<OsString> = ctx
+            .direct_toolchain(&env)
+            .map(|d| d.cargo_bin.clone())
+            .or_else(|| {
+                ctx.cargo_id
+                    .as_ref()
+                    .filter(|id| !is_rustup_proxy(id))
+                    .map(|id| OsString::from(&id.canonical_path))
+            });
+        if let Some(ref bin) = native_bin {
+            let stripped = adapter.cargo_vv(bin, Some(bin), &env).unwrap();
+            assert!(
+                !trap_marker.exists(),
+                "PATH-stripped cargo -vV must never execute lsb_release from PATH"
+            );
+            let full = adapter.cargo_vv(bin, None, &env).unwrap();
+            let s_kv = parse_vv_kv(&stripped);
+            let f_kv = parse_vv_kv(&full);
+            assert_eq!(s_kv.get("release"), f_kv.get("release"));
+            assert_eq!(s_kv.get("commit-hash"), f_kv.get("commit-hash"));
+            assert!(cargo_vv_has_identity(&stripped));
+        }
+
+        // 2. Fail-closed fallback: if the stripped invocation fails (or omits
+        //    release/commit-hash when PATH=/dev/null), `cargo_vv` falls back
+        //    to `cargo_bin` with full PATH.
+        let fake_cargo = root.join("fake-cargo");
+        std::fs::write(
+            &fake_cargo,
+            "#!/bin/sh\nif [ \"$PATH\" = \"/dev/null\" ]; then exit 1; fi\necho 'release: 1.99.0'\necho 'commit-hash: deadbeef'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fallback_out = adapter
+            .cargo_vv(
+                fake_cargo.as_str().as_ref(),
+                Some(fake_cargo.as_str().as_ref()),
+                &env,
+            )
+            .unwrap();
+        let fb_kv = parse_vv_kv(&fallback_out);
+        assert_eq!(fb_kv.get("release").map(String::as_str), Some("1.99.0"));
+        assert_eq!(
+            fb_kv.get("commit-hash").map(String::as_str),
+            Some("deadbeef")
+        );
+    }
+
+    #[test]
+    fn target_dir_needs_clean_skips_absent_and_metadata_only_dirs_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+        let td = root.join("target/vci");
+
+        // Absent target dir: no clean needed unless build-dir is configured.
+        assert!(!target_dir_needs_clean(&td, false));
+        assert!(target_dir_needs_clean(&td, true));
+
+        // Empty target dir: no clean needed.
+        std::fs::create_dir_all(&td).unwrap();
+        assert!(!target_dir_needs_clean(&td, false));
+
+        // Metadata-only target dir: no clean needed.
+        std::fs::write(td.join(".cargo-lock"), "").unwrap();
+        std::fs::write(td.join(".rustc_info.json"), "{}").unwrap();
+        std::fs::write(
+            td.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(td.join(".vci-receipts/v1")).unwrap();
+        assert!(!target_dir_needs_clean(&td, false));
+
+        // Unknown file/dir: fail-closed (needs clean).
+        std::fs::create_dir_all(td.join("custom-profile")).unwrap();
+        assert!(target_dir_needs_clean(&td, false));
+        std::fs::remove_dir(td.join("custom-profile")).unwrap();
+        assert!(!target_dir_needs_clean(&td, false));
+
+        // Standard debug/ dir: needs clean.
+        std::fs::create_dir_all(td.join("debug")).unwrap();
+        assert!(target_dir_needs_clean(&td, false));
     }
 }
