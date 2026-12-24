@@ -127,6 +127,7 @@ pub(crate) fn try_cold_fetch(
     remote_name: &str,
     remote_url: &str,
     remote_ref: &str,
+    have_commits: &[&str],
     fetch_tombstones: bool,
     ensure_promisor: &mut dyn FnMut() -> Result<(), GitError>,
     index_pack: PackIndexer<'_>,
@@ -151,6 +152,7 @@ pub(crate) fn try_cold_fetch(
             root,
             &local_path,
             remote_ref,
+            have_commits,
             fetch_tombstones,
             ensure_promisor,
             index_pack,
@@ -167,6 +169,7 @@ pub(crate) fn try_cold_fetch(
             root,
             &target,
             remote_ref,
+            have_commits,
             fetch_tombstones,
             ensure_promisor,
             index_pack,
@@ -361,6 +364,27 @@ fn fetch_request_raw(
     deepen: Option<u32>,
     filter: Option<&str>,
 ) -> Vec<u8> {
+    fetch_request_with_haves(send_object_format_sha1, wants, &[], deepen, filter, true)
+}
+
+fn fetch_request_negotiate(
+    caps: &Capabilities,
+    wants: &[&str],
+    haves: &[&str],
+    filter: Option<&str>,
+    done: bool,
+) -> Vec<u8> {
+    fetch_request_with_haves(caps.object_format_sha1, wants, haves, None, filter, done)
+}
+
+fn fetch_request_with_haves(
+    send_object_format_sha1: bool,
+    wants: &[&str],
+    haves: &[&str],
+    deepen: Option<u32>,
+    filter: Option<&str>,
+    done: bool,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend(pkt(b"command=fetch\n"));
     out.extend(pkt(format!("agent={AGENT}\n").as_bytes()));
@@ -370,8 +394,12 @@ fn fetch_request_raw(
     out.extend_from_slice(b"0001");
     out.extend(pkt(b"thin-pack\n"));
     out.extend(pkt(b"ofs-delta\n"));
+    out.extend(pkt(b"no-progress\n"));
     for oid in wants {
         out.extend(pkt(format!("want {oid}\n").as_bytes()));
+    }
+    for oid in haves {
+        out.extend(pkt(format!("have {oid}\n").as_bytes()));
     }
     if let Some(d) = deepen {
         out.extend(pkt(format!("deepen {d}\n").as_bytes()));
@@ -379,7 +407,9 @@ fn fetch_request_raw(
     if let Some(f) = filter {
         out.extend(pkt(format!("filter {f}\n").as_bytes()));
     }
-    out.extend(pkt(b"done\n"));
+    if done {
+        out.extend(pkt(b"done\n"));
+    }
     out.extend_from_slice(b"0000");
     out
 }
@@ -448,6 +478,36 @@ fn missing_tombstone_oids_from_set(
     let present = gix_read::present_objects(root, tombstones.iter().map(String::as_str))?;
     let missing: Vec<String> = tombstones.difference(&present).cloned().collect();
     Some(missing)
+}
+
+fn tombstone_oids_from_listing(listing: &[u8]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for entry in listing.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let path = &entry[tab + 1..];
+        let is_tomb =
+            path.starts_with(b"__tombstones/") || path.windows(14).any(|w| w == b"/__tombstones/");
+        if !is_tomb {
+            continue;
+        }
+        let header = &entry[..tab];
+        let mut parts = header.split(|&b| b == b' ');
+        let (_mode, Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if kind == b"blob"
+            && let Ok(s) = std::str::from_utf8(oid)
+            && is_hex_oid(s)
+        {
+            out.insert(s.to_owned());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1034,10 +1094,109 @@ fn read_fetch_pack_stream(reader: &mut impl Read) -> Option<Vec<u8>> {
     (saw_pack && pack_object_count(&pack).is_some()).then_some(pack)
 }
 
+enum NegotiateResponse {
+    /// Server had a common `have` commit and sent the incremental pack immediately.
+    Pack(Vec<u8>),
+    /// Server acknowledged at least one `have` commit and awaits `done`.
+    Acked(Vec<String>),
+    /// Server knew none of our `have` commits (e.g. rewritten history or local-only commit).
+    Nak,
+    /// Protocol error or `ERR` from server.
+    Err,
+}
+
+fn feed_negotiate_pkt(
+    pkt: PktLine,
+    saw_pack: &mut bool,
+    saw_nak: &mut bool,
+    acked: &mut Vec<String>,
+    pack: &mut Vec<u8>,
+) -> Option<bool> {
+    match pkt {
+        PktLine::Flush => Some(true),
+        PktLine::Delim | PktLine::ResponseEnd => Some(false),
+        PktLine::Data(payload) => {
+            if !*saw_pack {
+                if payload.starts_with(b"packfile") {
+                    *saw_pack = true;
+                } else if payload.starts_with(b"ERR ") {
+                    return None;
+                } else if let Ok(s) = std::str::from_utf8(&payload) {
+                    let line = s.trim_end_matches(['\r', '\n']);
+                    if line == "NAK" {
+                        *saw_nak = true;
+                    } else if let Some(rest) = line.strip_prefix("ACK ")
+                        && let Some(oid) = rest.split_whitespace().next()
+                        && is_hex_oid(oid)
+                        && !acked.iter().any(|a| a == oid)
+                    {
+                        acked.push(oid.to_owned());
+                    }
+                }
+                return Some(false);
+            }
+            if payload.is_empty() {
+                return Some(false);
+            }
+            match payload[0] {
+                1 => pack.extend_from_slice(&payload[1..]),
+                2 => {}
+                _ => return None,
+            }
+            Some(false)
+        }
+    }
+}
+
+fn finish_negotiate_response(
+    saw_pack: bool,
+    saw_nak: bool,
+    acked: Vec<String>,
+    pack: Vec<u8>,
+) -> NegotiateResponse {
+    if saw_pack {
+        if pack_object_count(&pack).is_some() {
+            NegotiateResponse::Pack(pack)
+        } else {
+            NegotiateResponse::Err
+        }
+    } else if !acked.is_empty() {
+        NegotiateResponse::Acked(acked)
+    } else if saw_nak {
+        NegotiateResponse::Nak
+    } else {
+        NegotiateResponse::Err
+    }
+}
+
+fn read_negotiate_response(reader: &mut impl Read) -> NegotiateResponse {
+    let mut pack = Vec::new();
+    let mut acked = Vec::new();
+    let mut saw_pack = false;
+    let mut saw_nak = false;
+    loop {
+        let Some(pkt) = read_pkt_line(reader) else {
+            return NegotiateResponse::Err;
+        };
+        match feed_negotiate_pkt(pkt, &mut saw_pack, &mut saw_nak, &mut acked, &mut pack) {
+            Some(true) => break,
+            Some(false) => {}
+            None => return NegotiateResponse::Err,
+        }
+    }
+    finish_negotiate_response(saw_pack, saw_nak, acked, pack)
+}
+
+fn parse_negotiate_response_buf(buf: &[u8]) -> NegotiateResponse {
+    let mut cursor = Cursor::new(buf);
+    read_negotiate_response(&mut cursor)
+}
+
 fn local_cold_fetch(
     root: &Utf8Path,
     remote_path: &Path,
     remote_ref: &str,
+    have_commits: &[&str],
     fetch_tombstones: bool,
     ensure_promisor: &mut dyn FnMut() -> Result<(), GitError>,
     index_pack: PackIndexer<'_>,
@@ -1081,6 +1240,81 @@ fn local_cold_fetch(
         let Some(tip) = parse_ls_refs_tip(&refs_raw, remote_ref) else {
             return Some(ColdFetchOutcome::MissingRef);
         };
+
+        // Fast no-op when the remote tip is already a verified local commit.
+        if have_commits.iter().any(|&h| h == tip) {
+            return Some(ColdFetchOutcome::Fetched {
+                tip,
+                tree_listing: None,
+            });
+        }
+
+        // Incremental negotiation when we have local metadata commit(s): ask
+        // without `done` first so a recognized `have` returns one tiny
+        // incremental pack in one round trip, while a `NAK` (rewritten remote
+        // history or unpushed local commit) falls straight through to the
+        // 2-pack cold fetch on this same open `upload-pack` session without
+        // downloading trees for old commits.
+        if !have_commits.is_empty() && caps.filter {
+            stdin
+                .write_all(&fetch_request_negotiate(
+                    &caps,
+                    &[tip.as_str()],
+                    have_commits,
+                    Some("blob:none"),
+                    false,
+                ))
+                .ok()?;
+            stdin.flush().ok()?;
+            let inc_pack = match read_negotiate_response(&mut reader) {
+                NegotiateResponse::Pack(p) => Some(p),
+                NegotiateResponse::Acked(acked) => {
+                    let ack_refs: Vec<&str> = acked.iter().map(String::as_str).collect();
+                    stdin
+                        .write_all(&fetch_request_negotiate(
+                            &caps,
+                            &[tip.as_str()],
+                            &ack_refs,
+                            Some("blob:none"),
+                            true,
+                        ))
+                        .ok()?;
+                    stdin.flush().ok()?;
+                    Some(read_fetch_pack_stream(&mut reader)?)
+                }
+                NegotiateResponse::Nak => None,
+                NegotiateResponse::Err => return None,
+            };
+            if let Some(pack) = inc_pack {
+                ensure_promisor().ok()?;
+                index_non_empty_pack(&pack, true, index_pack)?;
+                let tree_listing = gix_read::commit_ls_tree_recursive(root, &tip);
+                if fetch_tombstones && let Some((_, listing)) = &tree_listing {
+                    let tombstones = tombstone_oids_from_listing(listing);
+                    if let Some(missing) = missing_tombstone_oids_from_set(root, &tombstones)
+                        && !missing.is_empty()
+                    {
+                        for chunk in missing.chunks(TOMBSTONE_CHUNK) {
+                            let wants: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                            if stdin
+                                .write_all(&fetch_request(&caps, &wants, None, Some("blob:none")))
+                                .is_err()
+                                || stdin.flush().is_err()
+                            {
+                                break;
+                            }
+                            let Some(tomb_pack) = read_fetch_pack_stream(&mut reader) else {
+                                break;
+                            };
+                            if index_non_empty_pack(&tomb_pack, true, index_pack).is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                return Some(ColdFetchOutcome::Fetched { tip, tree_listing });
+            }
+        }
 
         if caps.filter && caps.shallow {
             // 2 & 3. Pipeline tip+tree (`deepen 1, blob:none`) and ancestor
@@ -1543,12 +1777,20 @@ fn https_cold_fetch(
     root: &Utf8Path,
     target: &HttpsTarget,
     remote_ref: &str,
+    have_commits: &[&str],
     fetch_tombstones: bool,
     ensure_promisor: &mut dyn FnMut() -> Result<(), GitError>,
     index_pack: PackIndexer<'_>,
 ) -> Option<ColdFetchOutcome> {
     enum NetPhase {
         MissingRef,
+        AlreadyHave {
+            tip: String,
+        },
+        Incremental {
+            tip: String,
+            pack: Vec<u8>,
+        },
         Full {
             tip: String,
             full_pack: Vec<u8>,
@@ -1576,6 +1818,7 @@ fn https_cold_fetch(
     let root_owned = root.to_owned();
     let target_owned = target.clone();
     let remote_ref_owned = remote_ref.to_owned();
+    let have_owned: Vec<String> = have_commits.iter().map(|s| (*s).to_owned()).collect();
 
     std::thread::scope(|scope| {
         // Drive the HTTP/2 connection on a scoped worker thread so in-flight
@@ -1678,6 +1921,113 @@ fn https_cold_fetch(
                     let _ = phase_tx.send(Some(NetPhase::MissingRef));
                     return;
                 };
+
+                if have_owned.iter().any(|h| h == &tip) {
+                    let _ = phase_tx.send(Some(NetPhase::AlreadyHave { tip }));
+                    return;
+                }
+
+                if !have_owned.is_empty() && caps.filter {
+                    let have_refs: Vec<&str> = have_owned.iter().map(String::as_str).collect();
+                    let neg_req = Bytes::from(fetch_request_negotiate(
+                        &caps,
+                        &[tip.as_str()],
+                        &have_refs,
+                        Some("blob:none"),
+                        false,
+                    ));
+                    let neg_body = {
+                        let _s = vci_core::span!(debug, "vci.fetch_v2", phase = "negotiate");
+                        session
+                            .exchange(
+                                &target_owned,
+                                "POST",
+                                &upload_path,
+                                Some("application/x-git-upload-pack-request"),
+                                neg_req,
+                            )
+                            .await
+                    };
+                    let inc_pack = match neg_body {
+                        Ok(body) => match parse_negotiate_response_buf(&body) {
+                            NegotiateResponse::Pack(p) => Some(p),
+                            NegotiateResponse::Acked(acked) => {
+                                let ack_refs: Vec<&str> =
+                                    acked.iter().map(String::as_str).collect();
+                                let done_req = Bytes::from(fetch_request_negotiate(
+                                    &caps,
+                                    &[tip.as_str()],
+                                    &ack_refs,
+                                    Some("blob:none"),
+                                    true,
+                                ));
+                                match session
+                                    .exchange(
+                                        &target_owned,
+                                        "POST",
+                                        &upload_path,
+                                        Some("application/x-git-upload-pack-request"),
+                                        done_req,
+                                    )
+                                    .await
+                                {
+                                    Ok(b) => crate::fetch_blob::pack_from_fetch_response(&b).ok(),
+                                    Err(_) => {
+                                        let _ = phase_tx.send(None);
+                                        return;
+                                    }
+                                }
+                            }
+                            NegotiateResponse::Nak => None,
+                            NegotiateResponse::Err => {
+                                let _ = phase_tx.send(None);
+                                return;
+                            }
+                        },
+                        Err(_) => {
+                            let _ = phase_tx.send(None);
+                            return;
+                        }
+                    };
+                    if let Some(pack) = inc_pack {
+                        if phase_tx
+                            .send(Some(NetPhase::Incremental { tip, pack }))
+                            .is_err()
+                        {
+                            return;
+                        }
+                        if fetch_tombstones
+                            && let Ok(missing) = fallback_rx.recv()
+                            && !missing.is_empty()
+                        {
+                            let _s = vci_core::span!(
+                                debug,
+                                "vci.fetch_v2",
+                                phase = "await_tombstones_incremental"
+                            );
+                            let mut set = spawn_chunked_blob_fetches(
+                                &session.client,
+                                &target_owned,
+                                &upload_path,
+                                &caps,
+                                &missing,
+                                TOMBSTONE_CHUNK,
+                            );
+                            while let Some(res) = set.join_next().await {
+                                let Ok(Some(pack)) = res else {
+                                    set.abort_all();
+                                    break;
+                                };
+                                if tomb_tx.send(pack).is_err() {
+                                    set.abort_all();
+                                    break;
+                                }
+                            }
+                        }
+                        drop(tomb_tx);
+                        return;
+                    }
+                }
 
                 if !(caps.filter && caps.shallow) {
                     let Ok(body) = session
@@ -1899,6 +2249,31 @@ fn https_cold_fetch(
             let phase = phase_rx.recv().ok()??;
             match phase {
                 NetPhase::MissingRef => Some(ColdFetchOutcome::MissingRef),
+                NetPhase::AlreadyHave { tip } => Some(ColdFetchOutcome::Fetched {
+                    tip,
+                    tree_listing: None,
+                }),
+                NetPhase::Incremental { tip, pack } => {
+                    ensure_promisor().ok()?;
+                    index_non_empty_pack(&pack, true, index_pack)?;
+                    let tree_listing = gix_read::commit_ls_tree_recursive(root, &tip);
+                    if fetch_tombstones {
+                        let missing = tree_listing
+                            .as_ref()
+                            .and_then(|(_, listing)| {
+                                let tombstones = tombstone_oids_from_listing(listing);
+                                missing_tombstone_oids_from_set(root, &tombstones)
+                            })
+                            .unwrap_or_default();
+                        let _ = fallback_tx.send(missing);
+                        for tomb_pack in tomb_rx.iter() {
+                            if index_non_empty_pack(&tomb_pack, true, index_pack).is_none() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(ColdFetchOutcome::Fetched { tip, tree_listing })
+                }
                 NetPhase::Full { tip, full_pack } => {
                     ensure_promisor().ok()?;
                     index_non_empty_pack(&full_pack, false, index_pack)?;
@@ -2510,5 +2885,80 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn parse_negotiate_response_handles_ack_ready_acked_nak_and_err() {
+        let oid = "a".repeat(40);
+        // Empty valid pack (12-byte header + 20-byte trailer).
+        let mut empty_pack = Vec::new();
+        empty_pack.extend_from_slice(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00");
+        empty_pack.extend_from_slice(&[0u8; 20]);
+
+        // 1. ACK + ready + delim + packfile -> Pack
+        let mut buf = Vec::new();
+        buf.extend(pkt(b"acknowledgments\n"));
+        buf.extend(pkt(format!("ACK {oid}\n").as_bytes()));
+        buf.extend(pkt(b"ready\n"));
+        buf.extend_from_slice(b"0001");
+        buf.extend(pkt(b"packfile\n"));
+        let mut sideband = vec![1u8];
+        sideband.extend_from_slice(&empty_pack);
+        buf.extend(pkt(&sideband));
+        buf.extend_from_slice(b"0000");
+        match parse_negotiate_response_buf(&buf) {
+            NegotiateResponse::Pack(p) => assert_eq!(p, empty_pack),
+            _ => panic!("expected Pack"),
+        }
+
+        // 2. ACK without ready -> Acked
+        let mut buf = Vec::new();
+        buf.extend(pkt(b"acknowledgments\n"));
+        buf.extend(pkt(format!("ACK {oid} common\n").as_bytes()));
+        buf.extend_from_slice(b"0000");
+        match parse_negotiate_response_buf(&buf) {
+            NegotiateResponse::Acked(v) => assert_eq!(v, vec![oid.clone()]),
+            _ => panic!("expected Acked"),
+        }
+
+        // 3. NAK -> Nak
+        let mut buf = Vec::new();
+        buf.extend(pkt(b"acknowledgments\n"));
+        buf.extend(pkt(b"NAK\n"));
+        buf.extend_from_slice(b"0000");
+        assert!(matches!(
+            parse_negotiate_response_buf(&buf),
+            NegotiateResponse::Nak
+        ));
+
+        // 4. ERR -> Err
+        let mut buf = Vec::new();
+        buf.extend(pkt(b"ERR unknown object\n"));
+        buf.extend_from_slice(b"0000");
+        assert!(matches!(
+            parse_negotiate_response_buf(&buf),
+            NegotiateResponse::Err
+        ));
+    }
+
+    #[test]
+    fn tombstone_oids_from_listing_extracts_only_tombstone_blobs() {
+        let b1 = "1".repeat(40);
+        let b2 = "2".repeat(40);
+        let b3 = "3".repeat(40);
+        let b4 = "4".repeat(40);
+        let mut listing = Vec::new();
+        listing.extend_from_slice(format!("100644 blob {b1}\taa/bb/key\0").as_bytes());
+        listing.extend_from_slice(
+            format!("100644 blob {b2}\taa/bb/__tombstones/key/__deleted\0").as_bytes(),
+        );
+        listing.extend_from_slice(
+            format!("100644 blob {b3}\t__tombstones/key/__deleted\0").as_bytes(),
+        );
+        listing.extend_from_slice(
+            format!("160000 commit {b4}\taa/bb/__tombstones/key/__deleted\0").as_bytes(),
+        );
+        let oids = tombstone_oids_from_listing(&listing);
+        assert_eq!(oids, BTreeSet::from([b2, b3]));
     }
 }

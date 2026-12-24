@@ -928,3 +928,430 @@ fn batch_finish_without_checkpoint_is_durable_and_defers_wal_checkpoint() {
     assert_eq!(reader.candidates("tests/b.test.ts").unwrap().len(), 1);
     assert_eq!(reader.candidates("tests/c.test.ts").unwrap().len(), 1);
 }
+
+#[test]
+fn drop_deletion_records_in_batch_early_out_index_subtree_collapse_and_out_of_band_tip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    seed_code_repo(&bare, &work);
+
+    let repo = open_repo(&work);
+    let store = AttestStore::new(&repo);
+    let db_path = work.join(".git/git-meta.sqlite");
+
+    // 1a. Missing DB: `drop_deletion_records` early-outs with zeros without
+    // creating `git-meta.sqlite`, and `drop_deletion_records_in_batch` returns
+    // `None` when called outside a batch.
+    assert!(store.drop_deletion_records_in_batch().unwrap().is_none());
+    let missing_res = store.drop_deletion_records().unwrap();
+    assert_eq!(missing_res.total, 0);
+    assert_eq!(missing_res.dropped, 0);
+    assert!(
+        !db_path.exists(),
+        "empty drop_deletion_records must not create git-meta.sqlite"
+    );
+
+    // Populate 22 attestations across 3 units (so we exercise >= 16 bulk
+    // trigger-bypass AND full vs partial `__tombstones` directory collapse):
+    // - unit a: 10 attestations (all 10 will be deleted & aged -> full dir collapse)
+    // - unit b: 10 attestations (9 aged + 1 fresh -> partial dir, must NOT collapse)
+    // - unit c: 2 attestations (1 deleted & aged, 1 stays live)
+    let unit_a = "tests/a.test.ts";
+    let unit_b = "tests/b.test.ts";
+    let unit_c = "tests/c.test.ts";
+    let mut keys_a = Vec::new();
+    let mut keys_b = Vec::new();
+    {
+        let batch = store.batch().unwrap();
+        for i in 0u8..10 {
+            let k = format!("{i:064x}");
+            store
+                .put(unit_a, SIGNER, &k, br#"{"v":1,"u":"a"}"#)
+                .unwrap();
+            keys_a.push(k);
+        }
+        for i in 10u8..20 {
+            let k = format!("{i:064x}");
+            store
+                .put(unit_b, SIGNER, &k, br#"{"v":1,"u":"b"}"#)
+                .unwrap();
+            keys_b.push(k);
+        }
+        let kc_del = format!("{:064x}", 20u8);
+        let kc_keep = format!("{:064x}", 21u8);
+        store
+            .put(unit_c, SIGNER, &kc_del, br#"{"v":1,"u":"c"}"#)
+            .unwrap();
+        store
+            .put(unit_c, SIGNER, &kc_keep, br#"{"v":1,"u":"c2"}"#)
+            .unwrap();
+        batch.finish().unwrap();
+    }
+    store.push(Some("origin")).unwrap();
+
+    // 1b. Initialized DB with 0 tombstones: `drop_deletion_records_in_batch`
+    // hits the DB-only early-out (`total == 0`) without mutating mtime or refs.
+    {
+        let mtime_zero = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let batch = store.batch().unwrap();
+        let (res, pending) = store
+            .drop_deletion_records_in_batch()
+            .unwrap()
+            .expect("batch is open on initialized DB");
+        assert_eq!(res.total, 0);
+        assert_eq!(res.old, 0);
+        assert_eq!(res.dropped, 0);
+        assert!(pending.is_none());
+        batch.finish().unwrap();
+        assert_eq!(
+            std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+            mtime_zero,
+            "zero-tombstone early-out must not write git-meta.sqlite"
+        );
+    }
+
+    // Remove all 10 of unit_a, all 10 of unit_b, and kc_del of unit_c, then push
+    // so every deletion is published in both local and remote metadata trees.
+    let kc_del = format!("{:064x}", 20u8);
+    let mut to_remove = store.reader().unwrap().candidates(unit_a).unwrap();
+    to_remove.extend(store.reader().unwrap().candidates(unit_b).unwrap());
+    to_remove.extend(
+        store
+            .reader()
+            .unwrap()
+            .candidates(unit_c)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.key.contains(&kc_del)),
+    );
+    assert_eq!(to_remove.len(), 21);
+    {
+        let batch = store.batch().unwrap();
+        for env in &to_remove {
+            assert!(store.remove(env).unwrap());
+        }
+        batch.finish().unwrap();
+    }
+    store.push(Some("origin")).unwrap();
+
+    // Verify `vci_tombstones_ts` exists and covers the pre-check query.
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let plan: Vec<String> = db
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT count(*), min(timestamp) \
+                 FROM tombstones WHERE tombstone_type = 'metadata'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("vci_tombstones_ts"),
+            "expected covering index vci_tombstones_ts in query plan, got: {joined}"
+        );
+    }
+
+    // 2. None-expired early-out: all 21 tombstones are fresh (< 6h old).
+    // Even if `refs/meta/local/main` is not touched and DB has tombstones,
+    // `drop_deletion_records_in_batch` must short-circuit before `exchange_lock`
+    // and without modifying DB mtime or `refs/meta/local/main`.
+    let local_before_noop = git(&work, &["rev-parse", "refs/meta/local/main"]);
+    let mtime_before_noop = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    {
+        let batch = store.batch().unwrap();
+        let (res, pending) = store
+            .drop_deletion_records_in_batch()
+            .unwrap()
+            .expect("batch is open");
+        assert_eq!(res.total, 21);
+        assert_eq!(res.old, 0);
+        assert_eq!(res.dropped, 0);
+        assert!(pending.is_none());
+        batch.finish().unwrap();
+    }
+    assert_eq!(
+        git(&work, &["rev-parse", "refs/meta/local/main"]),
+        local_before_noop
+    );
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+        mtime_before_noop,
+        "none-expired early-out must not write git-meta.sqlite"
+    );
+
+    // 3. Out-of-band tip safety: simulate `refs/meta/local/main` pointing to the
+    // earlier commit where all values were still live, age 1 tombstone past 6h,
+    // and confirm `drop_deletion_records_in_batch` sees the out-of-band tip and
+    // refuses to drop the unpublished deletion record!
+    let prev_tip = git(&work, &["rev-parse", "refs/meta/local/main~1"]);
+    git(&work, &["update-ref", "refs/meta/local/main", &prev_tip]);
+    let old_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        - 24 * 60 * 60 * 1000;
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "UPDATE tombstones SET timestamp = ?1 \
+             WHERE tombstone_type = 'metadata' AND target_value = ?2",
+            rusqlite::params![old_ts, unit_c],
+        )
+        .unwrap();
+    }
+    {
+        let batch = store.batch().unwrap();
+        let (res, pending) = store
+            .drop_deletion_records_in_batch()
+            .unwrap()
+            .expect("batch is open");
+        assert_eq!(res.total, 21);
+        assert_eq!(res.old, 1);
+        assert_eq!(
+            res.unpublished, 1,
+            "out-of-band tip still holds unit_c value"
+        );
+        assert_eq!(res.dropped, 0);
+        assert!(pending.is_none());
+        batch.finish().unwrap();
+    }
+    // Restore `refs/meta/local/main` back to the published tip.
+    git(
+        &work,
+        &["update-ref", "refs/meta/local/main", &local_before_noop],
+    );
+
+    // 4. Actually-expired bulk drop (>= 16 tombstones):
+    // Age all 10 of unit_a (full dir collapse), 9 of 10 of unit_b (partial dir:
+    // 1 fresh tombstone MUST remain!), and 1 of unit_c (full dir collapse) = 20
+    // expired tombstones out of 21 total.
+    let kept_b_key_suffix = &keys_b[9];
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "UPDATE tombstones SET timestamp = ?1 \
+             WHERE tombstone_type = 'metadata' AND key NOT LIKE ?2",
+            rusqlite::params![old_ts, format!("%{kept_b_key_suffix}%")],
+        )
+        .unwrap();
+    }
+    let pending = {
+        let batch = store.batch().unwrap();
+        let (res, pending) = store
+            .drop_deletion_records_in_batch()
+            .unwrap()
+            .expect("batch is open");
+        assert_eq!(res.total, 21);
+        assert_eq!(res.old, 20);
+        assert_eq!(res.unpublished, 0);
+        assert_eq!(res.dropped, 20);
+        batch.finish().unwrap();
+        pending
+    };
+    let pending = pending.expect("local_ref commit must be pending");
+    pending.commit(&store).unwrap();
+
+    let local_after = git(&work, &["rev-parse", "refs/meta/local/main"]);
+    assert_ne!(local_after, local_before_noop);
+    let wal_len = std::fs::metadata(work.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len());
+    assert_eq!(wal_len, 0, "WAL must stay 0 B after drop");
+
+    // Verify tree contents: unit_a and unit_c `__tombstones` completely gone,
+    // unit_b retains ONLY the 1 unexpired tombstone, and unit_c's live attestation
+    // remains intact.
+    let tree_list = git(&work, &["ls-tree", "-r", "--name-only", &local_after]);
+    let tomb_lines: Vec<&str> = tree_list
+        .lines()
+        .filter(|l| l.contains("__tombstones"))
+        .collect();
+    assert_eq!(
+        tomb_lines.len(),
+        1,
+        "only the 1 fresh tombstone in partial dir unit_b must remain: {tomb_lines:?}"
+    );
+    assert!(
+        tomb_lines[0].contains("tests/b.test.ts") && tomb_lines[0].contains(kept_b_key_suffix),
+        "wrong tombstone survived: {}",
+        tomb_lines[0]
+    );
+
+    // Verify `vci_cover_gone_records` trigger was restored after bulk trigger bypass
+    // and `vci_cover` tracks `local_after` with 0 `vci_cover_gone` rows.
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let remaining: i64 = db
+            .query_row(
+                "SELECT count(*) FROM tombstones WHERE tombstone_type = 'metadata'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1);
+        let trig: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master \
+                 WHERE type = 'trigger' AND name = 'vci_cover_gone_records'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(trig, 1, "vci_cover_gone_records trigger must be restored");
+        let covered: String = db
+            .query_row("SELECT local FROM vci_cover LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(covered, local_after);
+        let gone: i64 = db
+            .query_row("SELECT count(*) FROM vci_cover_gone", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(gone, 0);
+    }
+
+    // Live attestation on unit_c still reads cleanly and push succeeds.
+    assert_eq!(store.reader().unwrap().candidates(unit_c).unwrap().len(), 1);
+    store.push(Some("origin")).unwrap();
+}
+
+#[test]
+fn incremental_fetch_cold_db_ancestor_ff_noop_and_rewritten_nak_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let seed = tmp.path().join("seed");
+    let peer_trk = tmp.path().join("peer-trk");
+    let peer_notrk = tmp.path().join("peer-notrk");
+    let peer_ref = tmp.path().join("peer-ref");
+    for d in [&bare, &seed, &peer_trk, &peer_notrk, &peer_ref] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    seed_code_repo(&bare, &seed);
+
+    let seed_repo = open_repo(&seed);
+    let seed_store = AttestStore::new(&seed_repo);
+    seed_store
+        .put("tests/a.test.ts", SIGNER, KEY1, br#"{"v":1,"a":1}"#)
+        .unwrap();
+    seed_store
+        .put("tests/b.test.ts", SIGNER, KEY1, br#"{"v":1,"b":1}"#)
+        .unwrap();
+    seed_store.push(Some("origin")).unwrap();
+
+    // Clone all three peers at tip1 and fetch tip1 so each has `refs/meta/local/main = tip1`.
+    for peer in [&peer_trk, &peer_notrk, &peer_ref] {
+        git(peer, &["clone", bare.to_str().unwrap(), "."]);
+        let r = open_repo(peer);
+        let s = AttestStore::new(&r);
+        assert!(s.fetch(Some("origin")).unwrap().found);
+    }
+
+    // Advance origin to tip2: remove tests/b (creating a tombstone) and add tests/c.
+    let key2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    let b_envs = seed_store
+        .reader()
+        .unwrap()
+        .candidates("tests/b.test.ts")
+        .unwrap();
+    assert_eq!(b_envs.len(), 1);
+    assert!(seed_store.remove(&b_envs[0]).unwrap());
+    seed_store
+        .put("tests/c.test.ts", SIGNER, key2, br#"{"v":1,"c":2}"#)
+        .unwrap();
+    seed_store.push(Some("origin")).unwrap();
+    let tip2 = git(&bare, &["rev-parse", "refs/meta/main"]);
+
+    // Wipe SQLite + materialized marker on `peer_trk` and `peer_notrk` (cold DB
+    // with local=tip1), while `peer_ref` stays warm for parity comparison.
+    for peer in [&peer_trk, &peer_notrk] {
+        for fn_ in [
+            "git-meta.sqlite",
+            "git-meta.sqlite-wal",
+            "git-meta.sqlite-shm",
+        ] {
+            let p = peer.join(".git").join(fn_);
+            if p.exists() {
+                std::fs::remove_file(p).unwrap();
+            }
+        }
+        for e in std::fs::read_dir(peer.join(".git")).unwrap().flatten() {
+            if e.file_name()
+                .to_string_lossy()
+                .starts_with("vci-materialized-")
+            {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    // Delete tracking ref on `peer_notrk` to exercise Case B (`first = true`, local=tip1).
+    git(&peer_notrk, &["update-ref", "-d", "refs/meta/remotes/main"]);
+
+    // Warm reference fetch on `peer_ref`.
+    {
+        let r_ref = open_repo(&peer_ref);
+        let s_ref = AttestStore::new(&r_ref);
+        assert!(s_ref.fetch(Some("origin")).unwrap().found);
+        assert_eq!(git(&peer_ref, &["rev-parse", "refs/meta/local/main"]), tip2);
+    }
+
+    // Fetch with cold-DB ancestor fast-forward on both `peer_trk` and `peer_notrk`.
+    for peer in [&peer_trk, &peer_notrk] {
+        let r = open_repo(peer);
+        let s = AttestStore::new(&r);
+        assert!(s.fetch(Some("origin")).unwrap().found);
+        assert_eq!(git(peer, &["rev-parse", "refs/meta/local/main"]), tip2);
+        assert_eq!(git(peer, &["rev-parse", "refs/meta/remotes/main"]), tip2);
+        let wal_len =
+            std::fs::metadata(peer.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len());
+        assert_eq!(wal_len, 0, "cold-DB ancestor ff must leave WAL 0 B");
+        let db = rusqlite::Connection::open(peer.join(".git/git-meta.sqlite")).unwrap();
+        let covered: String = db
+            .query_row("SELECT local FROM vci_cover LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(covered, tip2);
+        let reader = s.reader().unwrap();
+        assert_eq!(reader.candidates("tests/a.test.ts").unwrap().len(), 1);
+        assert_eq!(reader.candidates("tests/b.test.ts").unwrap().len(), 0);
+        assert_eq!(reader.candidates("tests/c.test.ts").unwrap().len(), 1);
+        let tombs: i64 = db
+            .query_row(
+                "SELECT count(*) FROM tombstones WHERE tombstone_type = 'metadata'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tombs, 1);
+
+        // Warm no-op fetch (AlreadyHave fast-path) stays at tip2 with WAL 0 B.
+        assert!(s.fetch(Some("origin")).unwrap().found);
+        assert_eq!(git(peer, &["rev-parse", "refs/meta/local/main"]), tip2);
+        let wal_noop =
+            std::fs::metadata(peer.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len());
+        assert_eq!(wal_noop, 0);
+    }
+
+    // Rewritten remote history (orphan tip3 -> `upload-pack` replies `NAK` to
+    // `have tip2`, falling through on the same session to the 2-pack cold fetch).
+    seed_store
+        .put("tests/d.test.ts", SIGNER, key2, br#"{"v":1,"d":3}"#)
+        .unwrap();
+    seed_store.push_rewriting_history(Some("origin")).unwrap();
+    let tip3 = git(&bare, &["rev-parse", "refs/meta/main"]);
+    assert_ne!(tip3, tip2);
+
+    let r_trk = open_repo(&peer_trk);
+    let s_trk = AttestStore::new(&r_trk);
+    assert!(s_trk.fetch(Some("origin")).unwrap().found);
+    let reader = s_trk.reader().unwrap();
+    assert_eq!(reader.candidates("tests/a.test.ts").unwrap().len(), 1);
+    assert_eq!(reader.candidates("tests/b.test.ts").unwrap().len(), 0);
+    assert_eq!(reader.candidates("tests/c.test.ts").unwrap().len(), 1);
+    assert_eq!(reader.candidates("tests/d.test.ts").unwrap().len(), 1);
+    let wal_after_nak =
+        std::fs::metadata(peer_trk.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len());
+    assert_eq!(wal_after_nak, 0);
+}
