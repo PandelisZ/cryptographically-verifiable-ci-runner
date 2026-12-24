@@ -360,6 +360,27 @@ fn fetch_request(
     fetch_request_raw(caps.object_format_sha1, wants, deepen, filter)
 }
 
+/// Request explicitly named blob OIDs with neither `thin-pack` nor `filter
+/// blob:none` (no `have`s and no trees to traverse), producing a clean
+/// self-contained pack that indexes directly in-process.
+fn fetch_request_blobs(caps: &Capabilities, wants: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend(pkt(b"command=fetch\n"));
+    out.extend(pkt(format!("agent={AGENT}\n").as_bytes()));
+    if caps.object_format_sha1 {
+        out.extend(pkt(b"object-format=sha1\n"));
+    }
+    out.extend_from_slice(b"0001");
+    out.extend(pkt(b"ofs-delta\n"));
+    out.extend(pkt(b"no-progress\n"));
+    for oid in wants {
+        out.extend(pkt(format!("want {oid}\n").as_bytes()));
+    }
+    out.extend(pkt(b"done\n"));
+    out.extend_from_slice(b"0000");
+    out
+}
+
 fn fetch_request_speculative(wants: &[&str], deepen: Option<u32>, filter: Option<&str>) -> Vec<u8> {
     fetch_request_raw(false, wants, deepen, filter)
 }
@@ -498,6 +519,7 @@ fn missing_tombstone_oids_from_set(
     Some(missing)
 }
 
+#[cfg(test)]
 fn tombstone_oids_from_listing(listing: &[u8]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for entry in listing.split(|&b| b == 0) {
@@ -911,7 +933,7 @@ fn merge_cold_fetch_packs(
     merger.finalize()
 }
 
-fn decompress_pack_entry(
+pub(crate) fn decompress_pack_entry(
     decompressor: &mut gix::zlib::Decompress,
     input: &[u8],
     expected: usize,
@@ -968,7 +990,7 @@ fn decode_delta_varint(data: &[u8], pos: &mut usize) -> Option<usize> {
     }
 }
 
-fn apply_pack_delta(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn apply_pack_delta(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
     let mut pos = 0;
     let base_len = decode_delta_varint(delta, &mut pos)?;
     if base_len != base.len() {
@@ -1396,7 +1418,7 @@ fn local_cold_fetch(
                     && missing.len() <= TOMBSTONE_CHUNK
                 {
                     let wants: Vec<&str> = missing.iter().map(String::as_str).collect();
-                    let tomb_req = fetch_request(&caps, &wants, None, Some("blob:none"));
+                    let tomb_req = fetch_request_blobs(&caps, &wants);
                     if stdin.write_all(&tomb_req).is_ok()
                         && stdin.flush().is_ok()
                         && let Some(tomb_pack) = read_fetch_pack_stream(&mut reader)
@@ -1410,27 +1432,33 @@ fn local_cold_fetch(
                 };
                 ensure_promisor().ok()?;
                 index_non_empty_pack(merged_pack.as_deref().unwrap_or(&pack), true, index_pack)?;
-                let tree_listing = gix_read::commit_ls_tree_recursive(root, &tip);
-                if fetch_tombstones && let Some((_, listing)) = &tree_listing {
-                    let tombstones = tombstone_oids_from_listing(listing);
-                    if let Some(missing) = missing_tombstone_oids_from_set(root, &tombstones)
-                        && !missing.is_empty()
-                    {
-                        for chunk in missing.chunks(TOMBSTONE_CHUNK) {
-                            let wants: Vec<&str> = chunk.iter().map(String::as_str).collect();
-                            if stdin
-                                .write_all(&fetch_request(&caps, &wants, None, Some("blob:none")))
-                                .is_err()
-                                || stdin.flush().is_err()
-                            {
-                                break;
-                            }
-                            let Some(tomb_pack) = read_fetch_pack_stream(&mut reader) else {
-                                break;
-                            };
-                            if index_non_empty_pack(&tomb_pack, true, index_pack).is_none() {
-                                break;
-                            }
+                let (tree_listing, missing_tomb) =
+                    match gix_read::commit_ls_tree_and_missing_tombstones(
+                        root,
+                        &tip,
+                        fetch_tombstones,
+                    ) {
+                        Some((tree, listing, missing)) => (Some((tree, listing)), Some(missing)),
+                        None => (None, None),
+                    };
+                if fetch_tombstones
+                    && let Some(missing) = missing_tomb
+                    && !missing.is_empty()
+                {
+                    for chunk in missing.chunks(TOMBSTONE_CHUNK) {
+                        let wants: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                        if stdin
+                            .write_all(&fetch_request_blobs(&caps, &wants))
+                            .is_err()
+                            || stdin.flush().is_err()
+                        {
+                            break;
+                        }
+                        let Some(tomb_pack) = read_fetch_pack_stream(&mut reader) else {
+                            break;
+                        };
+                        if index_non_empty_pack(&tomb_pack, true, index_pack).is_none() {
+                            break;
                         }
                     }
                 }
@@ -1471,7 +1499,7 @@ fn local_cold_fetch(
                     tombstones_already_known = true;
                 } else if missing.len() <= TOMBSTONE_CHUNK {
                     let wants: Vec<&str> = missing.iter().map(String::as_str).collect();
-                    let tomb_req = fetch_request(&caps, &wants, None, Some("blob:none"));
+                    let tomb_req = fetch_request_blobs(&caps, &wants);
                     if tomb_req.len() <= LOCAL_PIPELINE_REQ_MAX
                         && stdin.write_all(&tomb_req).is_ok()
                         && stdin.flush().is_ok()
@@ -1570,7 +1598,7 @@ fn local_cold_fetch(
                 for chunk in missing.chunks(TOMBSTONE_CHUNK) {
                     let wants: Vec<&str> = chunk.iter().map(String::as_str).collect();
                     if stdin
-                        .write_all(&fetch_request(&caps, &wants, None, Some("blob:none")))
+                        .write_all(&fetch_request_blobs(&caps, &wants))
                         .is_err()
                         || stdin.flush().is_err()
                     {
@@ -1874,7 +1902,7 @@ fn spawn_chunked_blob_fetches(
     let mut set = tokio::task::JoinSet::new();
     for chunk in oids.chunks(chunk_size) {
         let wants: Vec<&str> = chunk.iter().map(String::as_str).collect();
-        let req = Bytes::from(fetch_request(caps, &wants, None, Some("blob:none")));
+        let req = Bytes::from(fetch_request_blobs(caps, &wants));
         let client = client.clone();
         let target = target.clone();
         let upload_path = upload_path.to_owned();
@@ -2120,8 +2148,7 @@ fn https_cold_fetch(
                             && missing.len() <= TOMBSTONE_CHUNK
                         {
                             let wants: Vec<&str> = missing.iter().map(String::as_str).collect();
-                            let tomb_req =
-                                Bytes::from(fetch_request(&caps, &wants, None, Some("blob:none")));
+                            let tomb_req = Bytes::from(fetch_request_blobs(&caps, &wants));
                             match session
                                 .exchange(
                                     &target_owned,
@@ -2407,15 +2434,19 @@ fn https_cold_fetch(
                 NetPhase::Incremental { tip, pack } => {
                     ensure_promisor().ok()?;
                     index_non_empty_pack(&pack, true, index_pack)?;
-                    let tree_listing = gix_read::commit_ls_tree_recursive(root, &tip);
+                    let (tree_listing, missing_tomb) =
+                        match gix_read::commit_ls_tree_and_missing_tombstones(
+                            root,
+                            &tip,
+                            fetch_tombstones,
+                        ) {
+                            Some((tree, listing, missing)) => {
+                                (Some((tree, listing)), Some(missing))
+                            }
+                            None => (None, None),
+                        };
                     if fetch_tombstones {
-                        let missing = tree_listing
-                            .as_ref()
-                            .and_then(|(_, listing)| {
-                                let tombstones = tombstone_oids_from_listing(listing);
-                                missing_tombstone_oids_from_set(root, &tombstones)
-                            })
-                            .unwrap_or_default();
+                        let missing = missing_tomb.unwrap_or_default();
                         let _ = fallback_tx.send(missing);
                         for tomb_pack in tomb_rx.iter() {
                             if index_non_empty_pack(&tomb_pack, true, index_pack).is_none() {
