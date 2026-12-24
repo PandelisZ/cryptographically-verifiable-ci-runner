@@ -1375,29 +1375,43 @@ jobs:
           )
           longest_test="a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds"
           slow_tests=(
+            a_process_that_keeps_storing_writes_past_six_timeouts
+            a_read_of_values_on_a_slow_link_is_bounded_and_not_sent_at_once
             a_write_out_of_time_is_sent_again_past_the_time_bound
             writes_out_of_time_are_sent_again_within_a_bounded_time
             removing_manifests_keeps_to_the_time_for_writes
             a_write_out_of_time_is_sent_again_only_when_the_server_lacks_it
             a_write_whose_question_goes_unanswered_is_sent_again
+            a_server_that_never_answers_costs_the_connect_timeout
+            a_write_committed_after_the_question_is_applied_once
+            a_stalled_server_latches_a_handle_written_by_six_threads_with_its_reason
+            a_process_writes_for_a_bounded_time_in_all
           )
           skip_args=(--skip "$longest_test")
           for t in "${quiet_tests[@]}" "${slow_tests[@]}"; do
             skip_args+=(--skip "$t")
           done
-          # Run the single longest timer test, the 5 other slow timer tests,
+          # Run the long-wait timer test, the 11 other timer-bound slow tests,
           # the remaining libsql tests, the 132-test conformance binary, the
-          # smaller binaries, and doctests concurrently from t=0 so doctests
-          # and conformance never trail behind the parallel wave.
-          "$libsql_bin" --exact "$longest_test" --test-threads=1 &
+          # smaller binaries, and doctests concurrently from t=0 so nothing
+          # queues mid-batch behind fast tests, buffering each suite for clean
+          # per-suite timing output.
+          out_longest=$(mktemp)
+          out_slow=$(mktemp)
+          out_libsql=$(mktemp)
+          out_conf=$(mktemp)
+          out_other=$(mktemp)
+          out_doc=$(mktemp)
+          trap 'rm -f "$json" "$err_log" "$out_longest" "$out_slow" "$out_libsql" "$out_conf" "$out_other" "$out_doc"' EXIT
+          "$libsql_bin" --exact "$longest_test" --test-threads=1 >"$out_longest" 2>&1 &
           p_longest=$!
-          "$libsql_bin" --exact "${slow_tests[@]}" --test-threads=5 &
+          "$libsql_bin" --exact "${slow_tests[@]}" --test-threads=11 >"$out_slow" 2>&1 &
           p_slow=$!
-          "$libsql_bin" "${skip_args[@]}" --test-threads=8 &
+          "$libsql_bin" "${skip_args[@]}" --test-threads=6 >"$out_libsql" 2>&1 &
           p_libsql=$!
           p_conf=""
           if [ -n "$conf_bin" ]; then
-            "$conf_bin" --test-threads=3 &
+            "$conf_bin" --test-threads=4 >"$out_conf" 2>&1 &
             p_conf=$!
           fi
           (
@@ -1406,19 +1420,25 @@ jobs:
               "$b" --test-threads=2 || rc=1
             done
             exit "$rc"
-          ) &
+          ) >"$out_other" 2>&1 &
           p_other=$!
-          cargo test --doc "${cargo_args[@]}" "${offline_args[@]}" &
+          cargo test --doc "${cargo_args[@]}" "${offline_args[@]}" >"$out_doc" 2>&1 &
           p_doc=$!
           fail=0
           wait "$p_longest" || fail=1
+          cat "$out_longest"
           wait "$p_slow" || fail=1
+          cat "$out_slow"
           wait "$p_libsql" || fail=1
+          cat "$out_libsql"
           if [ -n "$p_conf" ]; then
             wait "$p_conf" || fail=1
+            cat "$out_conf"
           fi
           wait "$p_other" || fail=1
+          cat "$out_other"
           wait "$p_doc" || fail=1
+          cat "$out_doc"
           for t in "${quiet_tests[@]}"; do
             "$libsql_bin" --exact "$t" --test-threads=1 || fail=1
           done
@@ -1973,18 +1993,23 @@ jobs:
           out = subprocess.check_output([exe, "--list"], text=True)
           priority = {
               "postgres_supersedes_and_prunes": 0,
-              "sqlite_prunes_format_3_records_by_columns_confirmed_by_the_statement": 1,
-              "sqlite_store_upgrade_begins_and_finishes": 2,
-              "sqlite_prune_reads_a_format_1_value_under_a_frames_columns_before_counting_manifests": 3,
-              "sqlite_supersedes_and_prunes": 4,
-              "sqlite_runs_plans_and_explains": 5,
-              "sqlite_reads_the_candidates_it_set_aside": 6,
-              "postgres_store_upgrade_begins_and_finishes": 7,
-              "postgres_runs_plans_and_explains": 8,
-              "sqlite_prune_keep_orders_a_unit_by_the_signed_issue_time_not_by_the_key_hint": 9,
-              "postgres_ci_stores_only_with_push": 10,
-              "unreachable_postgres_fails_open_and_keeps_its_secret": 11,
-              "postgres_has_nothing_to_fetch_or_push": 12,
+              "a_connection_string_in_vci_store_reaches_no_test_and_no_output": 1,
+              "a_password_git_meta_ignores_is_never_printed": 2,
+              "sqlite_reads_the_candidates_it_set_aside": 3,
+              "postgres_ci_stores_only_with_push": 4,
+              "postgres_runs_plans_and_explains": 5,
+              "sqlite_prunes_format_3_records_by_columns_confirmed_by_the_statement": 6,
+              "sqlite_supersedes_and_prunes": 7,
+              "unreachable_postgres_fails_open_and_keeps_its_secret": 8,
+              "postgres_has_nothing_to_fetch_or_push": 9,
+              "postgres_store_upgrade_begins_and_finishes": 10,
+              "sqlite_prune_reads_a_format_1_value_under_a_frames_columns_before_counting_manifests": 11,
+              "sqlite_runs_plans_and_explains": 12,
+              "nothing_configured_is_git_meta_and_pushes": 13,
+              "a_shared_input_manifest_the_store_refuses_is_not_relied_on": 14,
+              "sqlite_store_upgrade_begins_and_finishes": 15,
+              "sqlite_has_nothing_to_fetch_or_push": 16,
+              "sqlite_prune_keep_orders_a_unit_by_the_signed_issue_time_not_by_the_key_hint": 17,
               "a_2_8_binary_fails_open_on_a_format_3_git_meta_store": 98,
               "a_2_8_binary_fails_open_on_a_format_3_sqlite_file": 99,
           }
@@ -2199,18 +2224,18 @@ jobs:
           exe, timeout_test, warm_skip = sys.argv[1:4]
           out = subprocess.check_output([exe, "--list"], text=True)
           priority = {
-              "libsql_replica_supersedes_and_prunes": 0,
-              "libsql_remote_supersedes_and_prunes": 1,
+              "libsql_remote_supersedes_and_prunes": 0,
+              "libsql_replica_supersedes_and_prunes": 1,
               "libsql_remote_reads_newer_candidates_after_an_inputs_failure": 2,
               "libsql_supersedes_and_prunes": 3,
-              "unreachable_libsql_fails_open_and_keeps_its_tokens": 4,
-              "libsql_replica_runs_plans_and_explains": 5,
-              "a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code": 6,
-              "libsql_remote_runs_plans_and_explains": 7,
-              "libsql_runs_plans_and_explains": 8,
+              "a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code": 4,
+              "unreachable_libsql_fails_open_and_keeps_its_tokens": 5,
+              "libsql_remote_runs_plans_and_explains": 6,
+              "libsql_replica_runs_plans_and_explains": 7,
+              "libsql_replica_ci_stores_only_with_push": 8,
               "libsql_remote_ci_stores_only_with_push": 9,
-              "a_libsql_error_page_the_client_cannot_read_fails_open": 10,
-              "libsql_replica_ci_stores_only_with_push": 11,
+              "libsql_runs_plans_and_explains": 10,
+              "a_libsql_error_page_the_client_cannot_read_fails_open": 11,
               "a_libsql_token_anywhere_in_the_settings_is_never_printed": 12,
               "libsql_remote_has_nothing_to_fetch_or_push": 13,
               "libsql_has_nothing_to_fetch_or_push": 14,

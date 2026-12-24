@@ -1411,101 +1411,112 @@ fn a_postgres_server_that_never_answers_fails_open_in_time() {
 fn unreachable_libsql_fails_open_and_keeps_its_tokens() {
     const IN_URL: &str = "s3cretUrlTok";
     const IN_ENV: &str = "s3cretEnvTok";
-    let Some(w) = World::new(Backend::git_meta()) else {
-        return;
-    };
-    let dump = w.base.join("env-dump.txt");
-    w.put("envdump/envdump_test.go", &envdump_test(&dump));
-    w.commit("envdump");
-    let all = set(&["a", "b", "c", "d", "envdump"]);
-    let url = format!(
-        "libsql://127.0.0.1:{}/?tls=0&authToken={IN_URL}",
-        closed_port()
-    );
-    let key = w.key.to_str().unwrap().to_owned();
-    for (i, replica) in [false, true].into_iter().enumerate() {
-        let mut env = vec![
-            ("VCI_STORE_URL", url.as_str()),
-            ("VCI_STORE_TOKEN", IN_ENV),
-            ("VCI_STORE_NAMESPACE", "ns"),
-        ];
-        if replica {
-            env.push(("VCI_STORE_SYNC", "replica"));
-        }
-        let mut outs = Vec::new();
-        let t = Instant::now();
-        let (plan, out) = w.plan(&env);
-        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
-        assert_eq!(plan.run, all, "{plan:?}");
-        assert!(stderr(&out).contains("libsql"), "{}", text(&out));
-        outs.push(out);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = [false, true]
+            .into_iter()
+            .enumerate()
+            .map(|(i, replica)| {
+                scope.spawn(move || {
+                    let Some(w) = World::new(Backend::git_meta()) else {
+                        return;
+                    };
+                    let dump = w.base.join("env-dump.txt");
+                    w.put("envdump/envdump_test.go", &envdump_test(&dump));
+                    w.commit("envdump");
+                    let all = set(&["a", "b", "c", "d", "envdump"]);
+                    let url = format!(
+                        "libsql://127.0.0.1:{}/?tls=0&authToken={IN_URL}",
+                        closed_port()
+                    );
+                    let key = w.key.to_str().unwrap().to_owned();
+                    let mut env = vec![
+                        ("VCI_STORE_URL", url.as_str()),
+                        ("VCI_STORE_TOKEN", IN_ENV),
+                        ("VCI_STORE_NAMESPACE", "ns"),
+                    ];
+                    if replica {
+                        env.push(("VCI_STORE_SYNC", "replica"));
+                    }
+                    let mut outs = Vec::new();
+                    let t = Instant::now();
+                    let (plan, out) = w.plan(&env);
+                    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+                    assert_eq!(plan.run, all, "{plan:?}");
+                    assert!(stderr(&out).contains("libsql"), "{}", text(&out));
+                    outs.push(out);
 
-        let _ = std::fs::remove_file(&dump);
-        let out = w.vci(&["run", "--key", &key], &env);
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "the tests' exit code: {}",
-            text(&out)
-        );
-        for u in UNITS {
-            assert!(
-                stderr(&out).contains(&format!(
-                    "vci: not attesting {u}: signing or storing failed: "
-                )),
-                "{u}: {}",
-                text(&out)
-            );
-        }
-        assert!(!stderr(&out).contains("vci: attested "), "{}", text(&out));
-        outs.push(out);
-        let dumped = std::fs::read_to_string(&dump).expect("the envdump test ran");
-        assert!(dumped.starts_with("getenv:\n"), "{dumped}");
-        for name in ["VCI_STORE_URL=", "VCI_STORE_TOKEN=", "VCI_STORE="] {
-            assert!(!dumped.lines().any(|l| l.starts_with(name)), "{dumped}");
-        }
-        assert!(!dumped.contains("s3cret"), "{dumped}");
-
-        let (out, audit) = w.ci(&[], &env, &format!("audit-libsql-{i}.json"));
-        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-        assert_eq!(audit["exitCode"], 0);
-        let audit_text = serde_json::to_string(&audit).unwrap();
-        assert!(!audit_text.contains("s3cret"), "{audit_text}");
-        outs.push(out);
-        for args in [
-            &["env"][..],
-            &["store", "info"],
-            &["store", "info", "--format", "json"],
-            &["fetch"],
-            &["push"],
-            &["prune"],
-            &["prune", "--dry-run"],
-        ] {
-            let t = Instant::now();
-            let out = w.vci(args, &env);
-            assert!(t.elapsed() < Duration::from_secs(10), "{args:?}");
-            if args[0] != "env" {
-                assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
-                if replica {
-                    assert!(
-                        text(&out).contains("cannot sync the replica "),
-                        "{args:?}: {}",
+                    let _ = std::fs::remove_file(&dump);
+                    let out = w.vci(&["run", "--key", &key], &env);
+                    assert_eq!(
+                        out.status.code(),
+                        Some(0),
+                        "the tests' exit code: {}",
                         text(&out)
                     );
-                }
-            }
-            outs.push(out);
+                    for u in UNITS {
+                        assert!(
+                            stderr(&out).contains(&format!(
+                                "vci: not attesting {u}: signing or storing failed: "
+                            )),
+                            "{u}: {}",
+                            text(&out)
+                        );
+                    }
+                    assert!(!stderr(&out).contains("vci: attested "), "{}", text(&out));
+                    outs.push(out);
+                    let dumped = std::fs::read_to_string(&dump).expect("the envdump test ran");
+                    assert!(dumped.starts_with("getenv:\n"), "{dumped}");
+                    for name in ["VCI_STORE_URL=", "VCI_STORE_TOKEN=", "VCI_STORE="] {
+                        assert!(!dumped.lines().any(|l| l.starts_with(name)), "{dumped}");
+                    }
+                    assert!(!dumped.contains("s3cret"), "{dumped}");
+
+                    let (out, audit) = w.ci(&[], &env, &format!("audit-libsql-{i}.json"));
+                    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+                    assert_eq!(audit["exitCode"], 0);
+                    let audit_text = serde_json::to_string(&audit).unwrap();
+                    assert!(!audit_text.contains("s3cret"), "{audit_text}");
+                    outs.push(out);
+                    for args in [
+                        &["env"][..],
+                        &["store", "info"],
+                        &["store", "info", "--format", "json"],
+                        &["fetch"],
+                        &["push"],
+                        &["prune"],
+                        &["prune", "--dry-run"],
+                    ] {
+                        let t = Instant::now();
+                        let out = w.vci(args, &env);
+                        assert!(t.elapsed() < Duration::from_secs(10), "{args:?}");
+                        if args[0] != "env" {
+                            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
+                            if replica {
+                                assert!(
+                                    text(&out).contains("cannot sync the replica "),
+                                    "{args:?}: {}",
+                                    text(&out)
+                                );
+                            }
+                        }
+                        outs.push(out);
+                    }
+                    for out in &outs {
+                        assert!(!text(out).contains("s3cret"), "{}", text(out));
+                    }
+                    assert!(!w.work.join(".git/vci-store.libsql").exists());
+                    assert!(!w.work.join(".git/vci-store.libsql.sync").exists());
+                    let log = std::fs::read_to_string(&w.metrics).unwrap();
+                    assert!(!log.contains("s3cret"), "{log}");
+                    assert!(log.contains("\"store\":\"libsql\""), "{log}");
+                    assert!(!w.remote_has_meta());
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        for out in &outs {
-            assert!(!text(out).contains("s3cret"), "{}", text(out));
-        }
-        assert!(!w.work.join(".git/vci-store.libsql").exists());
-        assert!(!w.work.join(".git/vci-store.libsql.sync").exists());
-    }
-    let log = std::fs::read_to_string(&w.metrics).unwrap();
-    assert!(!log.contains("s3cret"), "{log}");
-    assert!(log.contains("\"store\":\"libsql\""), "{log}");
-    assert!(!w.remote_has_meta());
+    });
 }
 
 /// A libSQL server that accepts and never answers (a frozen server, a
