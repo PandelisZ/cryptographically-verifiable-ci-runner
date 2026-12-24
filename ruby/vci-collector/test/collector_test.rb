@@ -5207,6 +5207,24 @@ class CollectorTest < Minitest::Test
       raise "n=20 should be :major" unless b.gc_mode_for_fork(20) == :major
       mid = b.gc_mode_for_fork(3)
       raise "n=3 should be :minor or nil, got \#{mid.inspect}" unless mid.nil? || mid == :minor
+
+      # Verify near_old && over_oldmalloc triggers :major, while over_oldmalloc alone does not.
+      orig_stat = ::GC.method(:stat)
+      fake_both = {
+        oldmalloc_increase_bytes: 25_000_000,
+        oldmalloc_increase_bytes_limit: 20_000_000,
+        old_objects: 120_000,
+        old_objects_limit: 150_000,
+        malloc_increase_bytes: 0,
+        malloc_increase_bytes_limit: 20_000_000,
+        heap_free_slots: 50_000
+      }
+      fake_only_oldmalloc = fake_both.merge(old_objects: 90_000)
+      ::GC.define_singleton_method(:stat) { fake_both }
+      raise "expected :major for near_old && over_oldmalloc" unless b.gc_mode_for_fork(4) == :major
+      ::GC.define_singleton_method(:stat) { fake_only_oldmalloc }
+      raise "expected nil when old_objects < 75%" unless b.gc_mode_for_fork(4).nil?
+      ::GC.define_singleton_method(:stat) { |*a| orig_stat.call(*a) }
       puts "GC_MODE_OK"
     RUBY
 
@@ -5220,6 +5238,78 @@ class CollectorTest < Minitest::Test
     assert_includes o, "GC_MODE_OK"
   ensure
     FileUtils.rm_rf(out_dir) if out_dir
+  end
+
+  def test_batch_share_async_skips_probe_section_when_no_boot_probe_file
+    out_dir = Dir.mktmpdir("vci-async-nopr-")
+    FileUtils.mkdir_p(File.join(out_dir, "batch"))
+    script = <<~RUBY
+      require "digest"
+      VciCollector::Lazy.load!(:batch_core)
+      raise "probe should not be loaded before share_async!" if VciCollector::Lazy.loaded?(:probe)
+      pending = VciCollector::Batch.share_async!
+      raise "expected pending share hash, got \#{pending.inspect}" unless pending.is_a?(Hash) && pending[:pid].is_a?(Integer)
+      raise "probe must remain unloaded without BOOT_PROBE_FILE" if VciCollector::Lazy.loaded?(:probe)
+      _, status = Process.waitpid2(pending[:pid])
+      raise "share helper failed: \#{status}" unless status.success?
+      pending[:p_done_r].close unless pending[:p_done_r].closed?
+      pending[:f_done_r].close unless pending[:f_done_r].closed?
+      shared_files = Dir.glob(File.join(#{out_dir.inspect}, "batch", "shared-*.jsonl"))
+      raise "expected shared-*.jsonl" if shared_files.empty?
+      puts "ASYNC_NOPROBE_OK"
+    RUBY
+
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_RAILS_BATCH" => "1",
+      "VCI_OUT" => out_dir, "VCI_ROOT" => @repo, "VCI_REPO" => @repo,
+      "VCI_RAILS_BOOT_PROBE_FILE" => nil, "TMPDIR" => @tmpdir,
+      "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    o, e, s = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: @repo)
+    assert s.success?, "stdout:\n#{o}\nstderr:\n#{e}"
+    assert_includes o, "ASYNC_NOPROBE_OK"
+  ensure
+    FileUtils.rm_rf(out_dir) if out_dir
+  end
+
+  def test_require_lookup_miss_then_load_path_update
+    repo_dir = Dir.mktmpdir("vci-lp-coll-")
+    out_dir = Dir.mktmpdir("vci-lp-coll-out-")
+    FileUtils.mkdir_p(File.join(repo_dir, "lib"))
+    FileUtils.mkdir_p(File.join(repo_dir, "extra"))
+    File.write(File.join(repo_dir, "lib", "exists_mod.rb"), "EXISTS_MOD = 1\n")
+
+    script = <<~RUBY
+      $LOAD_PATH.unshift(File.join(#{repo_dir.inspect}, "lib"))
+      15.times do |i|
+        begin
+          require "ghost_ns/missing_\#{i}"
+        rescue LoadError
+        end
+      end
+      Dir.mkdir(File.join(#{repo_dir.inspect}, "extra", "ghost_ns"))
+      File.write(File.join(#{repo_dir.inspect}, "extra", "ghost_ns", "late.rb"), "GHOST_LATE = 42\n")
+      $LOAD_PATH.unshift(File.join(#{repo_dir.inspect}, "extra"))
+      require "ghost_ns/late"
+      raise "expected GHOST_LATE" unless GHOST_LATE == 42
+      puts "LP_COLL_OK"
+    RUBY
+
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => out_dir,
+      "VCI_ROOT" => repo_dir, "VCI_REPO" => repo_dir, "VCI_TEST_ID" => "lp_coll_test.rb",
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    o, e, s = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: repo_dir)
+    assert s.success?, "stdout:\n#{o}\nstderr:\n#{e}"
+    assert_includes o, "LP_COLL_OK"
+    jsonl = Dir.glob(File.join(out_dir, "*.jsonl")).first
+    assert jsonl, "expected collector output jsonl in #{out_dir}"
+    recs = File.readlines(jsonl).map { |l| JSON.parse(l) }
+    mods = recs.select { |r| r["kind"] == "module" || r["kind"] == "read" }.map { |r| r["path"] }
+    assert(mods.any? { |p| p.end_with?("extra/ghost_ns/late.rb") }, "expected late.rb in #{mods.inspect}")
+  ensure
+    [repo_dir, out_dir].each { |d| FileUtils.rm_rf(d) if d }
   end
 
   # A batch file's output lines as vci reads them (rails.rs, read_batch):
