@@ -5,19 +5,19 @@
 //!
 //! * Scenarios branch only on [`Caps`](crate::Caps) and on whether
 //!   [`AttestationStore::exchange`] is present. A store with an exchange
-//!   shows its writes to another peer after [`World::sync`]; any other
-//!   store at once.
+//!   shows its writes to another peer after [`World::sync`](super::World::sync);
+//!   any other store at once.
 //! * A store with lazy values ([`Caps::lazy_values`](crate::Caps)) is
 //!   prefetched before its values are read, as the command line does.
-//! * A [`World`] hook that returns `None` or `false` skips the part of a
-//!   scenario that needs it, which says so on stderr.
+//! * A [`World`](super::World) hook that returns `None` or `false` skips the
+//!   part of a scenario that needs it, which says so on stderr.
 //! * Time bounds: an unreachable store fails its first call within
 //!   `FIRST_FAILURE` (worlds configure a connect timeout of 3 s or less),
 //!   and 40 more calls take under `LATER_CALLS` together.
 //!
-//! The fixtures are [`fixtures`] plus `hex64` storage keys, DSSE-shaped
-//! `envelope`s whose payload names a manifest, and input manifests built
-//! from paths (`manifest_of`).
+//! The fixtures are [`fixtures`](super::fixtures) plus `hex64` storage keys,
+//! DSSE-shaped `envelope`s whose payload names a manifest, and input manifests
+//! built from paths (`manifest_of`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
