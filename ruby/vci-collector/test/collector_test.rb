@@ -4685,6 +4685,199 @@ class CollectorTest < Minitest::Test
     [verify_dir, clone1, clone2, out1, out2].each { |d| FileUtils.rm_rf(d) if d }
   end
 
+  def test_write_shared_jsonl_streaming_matches_dump_and_build_base_index
+    out_dir = Dir.mktmpdir("vci-stream-out")
+    script = <<~RUBY
+      require "digest/sha2"
+      VciCollector::Lazy.load!(:output_core)
+      lines = [
+        { kind: "read", path: "/repo/app/models/user.rb" },
+        { kind: "stat", path: "/repo/app/models/post.rb" },
+        { kind: "probe", path: "/repo/app/missing.rb" },
+        { kind: "readdir", path: "/repo/app/models" },
+        { kind: "module", path: "/repo/lib/foo\\"bar\\\\baz\\n.rb" },
+        { kind: "autoload_dir", path: "/repo/app/jobs", ns: "Object" },
+        { kind: "exclude", path: "/repo/storage/test.sqlite3-wal" },
+        { kind: "write", path: "/repo/tmp/cache.txt" },
+        { kind: "env", key: "RAILS_ENV", where: "ruby" },
+        { kind: "autoload_miss", name: "Object::Missing" },
+        { kind: "autoload_listed", ns: "Object" },
+        { kind: "external", name: "rails", version: "8.1.3", platform: "ruby", source: "rubygems https://rubygems.org/" }
+      ]
+      # Push total serialized size well past the 64 KiB streaming flush threshold.
+      1500.times { |i| lines << { kind: "read", path: "/repo/app/generated/file_\#{i}_\#{"x" * 40}.rb" } }
+
+      expected_text = lines.map { |l| "\#{VciCollector::Json.dump(l)}\\n" }.join
+      expected_sha = Digest::SHA256.hexdigest(expected_text)
+      expected_idx = VciCollector::Output.build_base_index(lines)
+
+      path = File.join(#{out_dir.inspect}, "shared-stream.jsonl")
+      got_sha, got_idx = VciCollector::Output.write_shared_jsonl(path, lines, build_index: true)
+      got_text = File.binread(path)
+
+      raise "text mismatch" unless got_text == expected_text.b
+      raise "sha mismatch: \#{got_sha} != \#{expected_sha}" unless got_sha == expected_sha
+      raise "index mismatch" unless got_idx == expected_idx
+
+      # build_index: false must still produce identical file bytes and SHA-256.
+      path2 = File.join(#{out_dir.inspect}, "shared-noindex.jsonl")
+      got_sha2, got_idx2 = VciCollector::Output.write_shared_jsonl(path2, lines, build_index: false)
+      raise "noindex text mismatch" unless File.binread(path2) == expected_text.b
+      raise "noindex sha mismatch" unless got_sha2 == expected_sha
+      raise "expected nil index" unless got_idx2.nil?
+      puts "STREAM_OK:\#{got_text.bytesize}"
+    RUBY
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => out_dir,
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo, "VCI_TEST_ID" => "stream_test.rb", "TMPDIR" => @tmpdir
+    }
+    o, e, s = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: @repo)
+    assert s.success?, e
+    assert_match(/STREAM_OK:\d+/, o)
+    assert_operator o[/STREAM_OK:(\d+)/, 1].to_i, :>, 65_536
+  ensure
+    FileUtils.rm_rf(out_dir) if out_dir
+  end
+
+  def test_compact_ipc_ignore_memo_and_single_slot_avoids_batch_slots
+    out_dir = Dir.mktmpdir("vci-ipc-out")
+    script = <<~RUBY
+      # 1. Single-slot slots_for must NOT lazy-load :batch_slots.
+      VciCollector::Lazy.load!(:batch_core)
+      raise "slots != 1" unless VciCollector::Batch.slots_for(["a_test.rb", "b_test.rb"], "test_helper.rb") == 1
+      raise ":batch_slots unexpectedly loaded" if VciCollector::Lazy.loaded?(:batch_slots)
+
+      # 2. Packed Output.ignore_memo_for_children round-trips lazily via learn_ignored.
+      VciCollector::Lazy.load!(:output_core)
+      VciCollector::Output.ignore_memo["/repo/tmp/a"] = true
+      VciCollector::Output.ignore_memo["/repo/app/b"] = false
+      VciCollector::Output.ignore_memo["/repo/log/test.log"] = true
+      packed = VciCollector::Output.ignore_memo_for_children
+      raise "expected 2-element packed array" unless packed.is_a?(Array) && packed.size == 2 && packed.all?(String)
+
+      VciCollector::Output.instance_variable_set(:@ignore_memo, nil)
+      VciCollector::Output.instance_variable_set(:@ignore_memo_packed, nil)
+      VciCollector::Output.learn_ignored(packed)
+      # Must stay lazy until ignore_memo is actually queried.
+      raise "expected lazy unpack" unless VciCollector::Output.instance_variable_get(:@ignore_memo).nil?
+      got = VciCollector::Output.ignore_memo
+      raise "ignore_memo mismatch: \#{got.inspect}" unless got == {
+        "/repo/tmp/a" => true, "/repo/app/b" => false, "/repo/log/test.log" => true
+      }
+      puts "IPC_OK"
+    RUBY
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => out_dir,
+      "VCI_ROOT" => @repo, "VCI_REPO" => @repo, "VCI_TEST_ID" => "ipc_test.rb",
+      "VCI_RAILS_SLOTS" => "1", "TMPDIR" => @tmpdir
+    }
+    o, e, s = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: @repo)
+    assert s.success?, e
+    assert_includes o, "IPC_OK"
+  ensure
+    FileUtils.rm_rf(out_dir) if out_dir
+  end
+
+  def test_bvfy_compiled_extension_zero_sha_warm_hit_and_tamper_fail_closed
+    require "rubygems/package"
+    verify_dir = Dir.mktmpdir("vci-bvfy-ext-cache")
+    repo_dir = Dir.mktmpdir("vci-bvfy-ext-repo")
+    out_dir = Dir.mktmpdir("vci-bvfy-ext-out")
+    old_t = Time.now - 10
+
+    FileUtils.mkdir_p(File.join(repo_dir, "vendor", "bundle", "cache"))
+    FileUtils.mkdir_p(File.join(repo_dir, "vendor", "bundle", "gems", "vci_ext-1.0.0", "lib", "vci_ext"))
+    FileUtils.mkdir_p(File.join(repo_dir, "vendor", "bundle", "gems", "vci_pure-1.0.0", "lib"))
+    File.write(File.join(repo_dir, "Gemfile"), "source 'https://rubygems.org'\ngem 'vci_ext'\ngem 'vci_pure'\n")
+    File.write(File.join(repo_dir, "Gemfile.lock"), "GEM\n  specs:\n    vci_ext (1.0.0)\n    vci_pure (1.0.0)\n")
+
+    # Build two real .gem archives containing ONLY .rb files (no .so in archive).
+    [["vci_ext", "lib/vci_ext.rb"], ["vci_pure", "lib/vci_pure.rb"]].each do |gname, rel|
+      src = Dir.mktmpdir("vci-ext-src")
+      FileUtils.mkdir_p(File.join(src, File.dirname(rel)))
+      File.write(File.join(src, rel), "CONST_\#{gname.upcase} = 1\n")
+      spec = Gem::Specification.new do |s|
+        s.name = gname
+        s.version = "1.0.0"
+        s.summary = "test"
+        s.authors = ["vci"]
+        s.files = [rel]
+      end
+      gem_file = nil
+      Dir.chdir(src) do
+        gem_file = if defined?(Gem::Package)
+                     Gem::Package.build(spec)
+                   else
+                     raise "Gem::Package unavailable"
+                   end
+      end
+      FileUtils.cp(File.join(src, gem_file), File.join(repo_dir, "vendor", "bundle", "cache", "#{gname}-1.0.0.gem"))
+      FileUtils.cp(File.join(src, rel), File.join(repo_dir, "vendor", "bundle", "gems", "#{gname}-1.0.0", rel))
+      FileUtils.rm_rf(src)
+    end
+
+    # Add a source-compiled .so inside gems/vci_ext-1.0.0/lib/vci_ext/native.so (absent from archive).
+    ext_so = File.join(repo_dir, "vendor", "bundle", "gems", "vci_ext-1.0.0", "lib", "vci_ext", "native.so")
+    File.binwrite(ext_so, "\x7fELFcompiled-native-extension")
+    Dir.glob(File.join(repo_dir, "**", "*")).each { |p| File.utime(old_t, old_t, p) if File.file?(p) }
+
+    make_script = lambda do |check_packed: false|
+      <<~RUBY
+        VciCollector::Lazy.load!(:output_core)
+        vb = File.join(#{repo_dir.inspect}, "vendor", "bundle")
+        mk = lambda do |name|
+          Struct.new(:name, :full_name, :full_gem_path).new(name, "\#{name}-1.0.0", File.join(vb, "gems", "\#{name}-1.0.0"))
+        end
+        specs = [mk.call("vci_ext"), mk.call("vci_pure")]
+        VciCollector::Gems.define_singleton_method(:source_of) { |_| "rubygems https://rubygems.org/" }
+        VciCollector::Gems.define_singleton_method(:cache_file_of) { |s| File.join(vb, "cache", "\#{s.full_name}.gem") }
+        f_ext_rb = File.join(vb, "gems", "vci_ext-1.0.0", "lib", "vci_ext.rb")
+        f_ext_so = File.join(vb, "gems", "vci_ext-1.0.0", "lib", "vci_ext", "native.so")
+        f_pure_rb = File.join(vb, "gems", "vci_pure-1.0.0", "lib", "vci_pure.rb")
+        taints = VciCollector::GemVerify.check(specs, {
+          "vci_ext-1.0.0" => [f_ext_rb, f_ext_so],
+          "vci_pure-1.0.0" => [f_pure_rb]
+        })
+        puts "IDX_USED:\#{(VciCollector::GemVerify.instance_variable_get(:@indexes) || {}).size}"
+        puts "TAINTS:\#{taints.inspect}"
+        if #{check_packed.inspect}
+          done = VciCollector::GemVerify.done_for_children
+          cbg = done[:clean_by_gem]
+          puts "PACKED_STR:\#{cbg.values.all? { |pair| pair[1].is_a?(String) }}"
+        end
+      RUBY
+    end
+
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => out_dir,
+      "VCI_ROOT" => repo_dir, "VCI_REPO" => repo_dir, "VCI_TEST_ID" => "bvfy_ext.rb",
+      "VCI_RAILS_GEM_VERIFY_CACHE_DIR" => verify_dir, "TMPDIR" => @tmpdir,
+      "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil, "GEM_HOME" => File.join(repo_dir, "vendor", "bundle"),
+      "GEM_PATH" => File.join(repo_dir, "vendor", "bundle")
+    }
+
+    # 1. Cold run populates .bvfy including ZERO_SHA entry for source-compiled native.so.
+    o1, e1, s1 = Open3.capture3(env, RbConfig.ruby, "-e", make_script.call(check_packed: true), chdir: repo_dir)
+    assert s1.success?, e1
+    assert_includes o1, "TAINTS:[]"
+    assert_includes o1, "PACKED_STR:true"
+
+    # 2. Warm run hits .bvfy for BOTH vci_ext (with native.so) and vci_pure with ZERO .idx reads!
+    o2, e2, s2 = Open3.capture3(env, RbConfig.ruby, "-e", make_script.call, chdir: repo_dir)
+    assert s2.success?, e2
+    assert_includes o2, "TAINTS:[]"
+    assert_includes o2, "IDX_USED:0", "expected warm .bvfy hit for compiled .so extension to avoid .idx reads, got: #{o2}"
+
+    # 3. Tampering vci_ext.rb fails closed even when native.so is cached in .bvfy.
+    File.write(File.join(repo_dir, "vendor/bundle/gems/vci_ext-1.0.0/lib/vci_ext.rb"), "TAMPERED = 1\n")
+    o3, e3, s3 = Open3.capture3(env, RbConfig.ruby, "-e", make_script.call, chdir: repo_dir)
+    assert s3.success?, e3
+    refute_includes o3, "TAINTS:[]"
+    assert_includes o3, "ruby:gem-modified:vci_ext-1.0.0:lib/vci_ext.rb"
+  ensure
+    [verify_dir, repo_dir, out_dir].each { |d| FileUtils.rm_rf(d) if d }
+  end
+
   # A batch file's output lines as vci reads them (rails.rs, read_batch):
   # when they name the lines the files of their boot share, those lines
   # (their content as named, but those dropped), then the file's own.
