@@ -2135,3 +2135,124 @@ fn batch_drop_deletion_records_preserves_unpublished_and_wal_zero() {
     .count();
     assert_eq!(bare_tombs, 3);
 }
+
+#[test]
+fn push_truncates_wal_to_zero_with_and_without_deferred_checkpoint() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let bare = dir.path().join("origin.git");
+    let clone = dir.path().join("clone");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&clone).unwrap();
+
+    git(&bare, &["init", "--bare"]);
+    git(&clone, &["clone", bare.to_str().unwrap(), "."]);
+    git(&clone, &["config", "user.email", "w@example.com"]);
+    git(&clone, &["config", "user.name", "WalTest"]);
+    std::fs::write(clone.join("README.md"), "hello\n").unwrap();
+    git(&clone, &["add", "README.md"]);
+    git(&clone, &["commit", "-m", "init"]);
+    git(&clone, &["push", "origin", "HEAD"]);
+
+    let repo = open_repo(&clone);
+    let store = AttestStore::new(&repo);
+    let wal_path = clone.join(".git/git-meta.sqlite-wal");
+    let wal_len = || std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+
+    // Case 1: push after a normal checkpointed batch leaves WAL == 0 B.
+    {
+        let batch = store.batch().unwrap();
+        for i in 0..8usize {
+            store
+                .put(
+                    &format!("tests/w{i}.test.ts"),
+                    "0123456789abcdef",
+                    &format!("{i:064x}"),
+                    format!("v-{i}").as_bytes(),
+                )
+                .unwrap();
+        }
+        assert!(batch.finish().unwrap().is_empty());
+    }
+    assert_eq!(wal_len(), 0, "batch.finish() must leave WAL == 0 B");
+    assert_eq!(
+        store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+    assert_eq!(
+        wal_len(),
+        0,
+        "push after normal batch.finish() must leave WAL == 0 B"
+    );
+
+    // No-op push (UpToDate) keeps WAL == 0 B.
+    assert_eq!(
+        store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::UpToDate
+    );
+    assert_eq!(wal_len(), 0, "no-op push must leave WAL == 0 B");
+
+    // Case 2: push after finish_without_checkpoint() (as used by auto-prune
+    // / drop_superseded before push) must truncate the deferred WAL to 0 B.
+    {
+        let batch = store.batch().unwrap();
+        for i in 0..4usize {
+            for e in store.list(Some(&format!("tests/w{i}.test.ts"))).unwrap() {
+                assert!(store.remove(&e).unwrap());
+            }
+        }
+        for i in 8..12usize {
+            store
+                .put(
+                    &format!("tests/w{i}.test.ts"),
+                    "0123456789abcdef",
+                    &format!("{i:064x}"),
+                    format!("v-{i}").as_bytes(),
+                )
+                .unwrap();
+        }
+        assert!(batch.finish_without_checkpoint().unwrap().is_empty());
+    }
+    assert!(
+        wal_len() > 0,
+        "finish_without_checkpoint() should defer checkpointing into -wal"
+    );
+    assert_eq!(
+        store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+    assert_eq!(
+        wal_len(),
+        0,
+        "push after finish_without_checkpoint() must truncate WAL to 0 B"
+    );
+
+    // Case 3: push after a write via finish_without_checkpoint() that leaves
+    // WAL non-empty and resolves to UpToDate or Pushed still leaves WAL == 0 B.
+    {
+        let batch = store.batch().unwrap();
+        store
+            .put(
+                "tests/w8.test.ts",
+                "0123456789abcdef",
+                &format!("{:064x}", 8usize),
+                b"v-8",
+            )
+            .unwrap();
+        assert!(batch.finish_without_checkpoint().unwrap().is_empty());
+    }
+    assert!(
+        matches!(
+            store.push(Some("origin")).unwrap().status,
+            vci_git::PushStatus::UpToDate | vci_git::PushStatus::Pushed
+        ),
+        "push should succeed cleanly"
+    );
+    assert_eq!(
+        wal_len(),
+        0,
+        "push must leave WAL == 0 B on every Ok exit path"
+    );
+
+    git(&clone, &["fsck", "--full"]);
+    git(&bare, &["fsck", "--full"]);
+}

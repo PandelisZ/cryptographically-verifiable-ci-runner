@@ -43,11 +43,77 @@ pub(crate) struct DiscoveredRepo {
 
 const THREAD_REPO_CACHE_MAX: usize = 8;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(FileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileStamp {
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+        })
+    }
+}
+
+type ConfigEnvKey = (
+    Option<std::ffi::OsString>,
+    Option<std::ffi::OsString>,
+    Option<std::ffi::OsString>,
+);
+
+struct CachedConfigRepo {
+    stamp: Option<FileStamp>,
+    env: ConfigEnvKey,
+    repo: gix::Repository,
+}
+
+fn config_env_key() -> ConfigEnvKey {
+    (
+        std::env::var_os("GIT_CONFIG_GLOBAL"),
+        std::env::var_os("GIT_CONFIG_NOSYSTEM"),
+        std::env::var_os("GIT_CONFIG_COUNT"),
+    )
+}
+
+struct IsolatedCacheEntry {
+    cache_id: u64,
+    root: std::path::PathBuf,
+    pack_dir: std::path::PathBuf,
+    pack_stamp: Option<FileStamp>,
+    config_path: std::path::PathBuf,
+    repo: Option<gix::Repository>,
+    odb: Option<gix::OdbHandleArc>,
+    config_repo: Option<CachedConfigRepo>,
+}
+
 struct ScopedRepoEntry {
     root: std::path::PathBuf,
     depth: usize,
-    repo: Option<gix::ThreadSafeRepository>,
-    config_repo: Option<gix::ThreadSafeRepository>,
+    repo: Option<gix::Repository>,
+    odb: Option<gix::OdbHandleArc>,
+    config_repo: Option<gix::Repository>,
 }
 
 fn available_parallelism_cached() -> usize {
@@ -60,7 +126,7 @@ fn available_parallelism_cached() -> usize {
 }
 
 thread_local! {
-    static ISOLATED_REPO_CACHE: std::cell::RefCell<Vec<(u64, Option<gix::ThreadSafeRepository>)>> =
+    static ISOLATED_REPO_CACHE: std::cell::RefCell<Vec<IsolatedCacheEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static REPO_SCOPE: std::cell::RefCell<Vec<ScopedRepoEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -104,6 +170,7 @@ pub(crate) fn repo_scope(root: &Utf8Path) -> RepoScopeGuard {
                 root: root_buf.clone(),
                 depth: 1,
                 repo: None,
+                odb: None,
                 config_repo: None,
             });
         }
@@ -119,6 +186,15 @@ pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
         let mut scopes = cell.borrow_mut();
         if let Some(entry) = scopes.iter_mut().find(|e| e.root == target) {
             entry.repo = None;
+            entry.odb = None;
+        }
+    });
+    ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for entry in cache.iter_mut().filter(|e| e.root == target) {
+            entry.repo = None;
+            entry.odb = None;
+            entry.pack_stamp = None;
         }
     });
 }
@@ -133,19 +209,51 @@ pub(crate) fn refresh_config_scope(root: &Utf8Path) {
             entry.config_repo = None;
         }
     });
+    ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for entry in cache.iter_mut().filter(|e| e.root == target) {
+            entry.config_repo = None;
+        }
+    });
+    crate::meta::clear_config_stamp_cache();
+}
+
+fn sync_common_dir(repo: &gix::ThreadSafeRepository) -> &Path {
+    repo.common_dir.as_deref().unwrap_or_else(|| repo.git_dir())
+}
+
+pub(crate) fn open_isolated_local_odb(root: &Path) -> Option<gix::OdbHandle> {
+    let repo = open_isolated(root)?;
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    Some(odb)
 }
 
 /// Insert an already-opened isolated `ThreadSafeRepository` into the current
 /// thread's cache for `cache_id` (populated by `Repo::discover`).
-pub(crate) fn cache_isolated_repo(cache_id: u64, repo: gix::ThreadSafeRepository) {
+pub(crate) fn cache_isolated_repo(cache_id: u64, root: &Utf8Path, repo: gix::ThreadSafeRepository) {
+    let common_dir = sync_common_dir(&repo);
+    let pack_dir = common_dir.join("objects").join("pack");
+    let pack_stamp = file_stamp(&pack_dir);
+    let config_path = common_dir.join("config");
+    let local_repo = repo.to_thread_local();
     ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some(pos) = cache.iter().position(|(id, _)| *id == cache_id) {
+        if let Some(pos) = cache.iter().position(|e| e.cache_id == cache_id) {
             cache.remove(pos);
         } else if cache.len() >= THREAD_REPO_CACHE_MAX {
             cache.remove(0);
         }
-        cache.push((cache_id, Some(repo)));
+        cache.push(IsolatedCacheEntry {
+            cache_id,
+            root: root.as_std_path().to_path_buf(),
+            pack_dir,
+            pack_stamp,
+            config_path,
+            repo: Some(local_repo),
+            odb: None,
+            config_repo: None,
+        });
     });
 }
 
@@ -154,41 +262,69 @@ pub(crate) fn cache_isolated_repo(cache_id: u64, repo: gix::ThreadSafeRepository
 pub(crate) fn evict_isolated_repo(cache_id: u64) {
     ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some(pos) = cache.iter().position(|(id, _)| *id == cache_id) {
+        if let Some(pos) = cache.iter().position(|e| e.cache_id == cache_id) {
             cache.remove(pos);
         }
     });
 }
 
 /// Return a thread-local `gix::Repository` for `(cache_id, root)`, reusing the
-/// thread's cached `ThreadSafeRepository` when available.
+/// thread's cached `gix::Repository` when available.
 pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Repository> {
     if has_scrubbed_git_env() {
         return None;
     }
+    let cached = ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let pos = cache.iter().position(|e| e.cache_id == cache_id)?;
+        let last = cache.len() - 1;
+        if pos != last {
+            let entry = cache.remove(pos);
+            cache.push(entry);
+        }
+        let entry = cache.last_mut()?;
+        let repo = entry.repo.as_ref()?;
+        if file_stamp(&entry.pack_dir) == entry.pack_stamp {
+            Some(repo.clone())
+        } else {
+            entry.repo = None;
+            entry.pack_stamp = None;
+            None
+        }
+    });
+    if let Some(repo) = cached {
+        return Some(repo);
+    }
+    let opened = open_isolated(root)?;
+    let common_dir = opened.common_dir();
+    let pack_dir = common_dir.join("objects").join("pack");
+    let pack_stamp = file_stamp(&pack_dir);
+    let config_path = common_dir.join("config");
     ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some(pos) = cache.iter().position(|(id, _)| *id == cache_id) {
-            let last = cache.len() - 1;
-            if pos != last {
-                let entry = cache.remove(pos);
-                cache.push(entry);
+        if let Some(entry) = cache.iter_mut().find(|e| e.cache_id == cache_id) {
+            entry.pack_dir = pack_dir;
+            entry.pack_stamp = pack_stamp;
+            entry.config_path = config_path;
+            entry.repo = Some(opened.clone());
+            entry.odb = None;
+        } else {
+            if cache.len() >= THREAD_REPO_CACHE_MAX {
+                cache.remove(0);
             }
-            return cache.last().and_then(|(_, repo)| {
-                repo.as_ref()
-                    .map(gix::ThreadSafeRepository::to_thread_local)
+            cache.push(IsolatedCacheEntry {
+                cache_id,
+                root: root.to_path_buf(),
+                pack_dir,
+                pack_stamp,
+                config_path,
+                repo: Some(opened.clone()),
+                odb: None,
+                config_repo: None,
             });
         }
-        let opened = open_isolated_sync(root);
-        let out = opened
-            .as_ref()
-            .map(gix::ThreadSafeRepository::to_thread_local);
-        if cache.len() >= THREAD_REPO_CACHE_MAX {
-            cache.remove(0);
-        }
-        cache.push((cache_id, opened));
-        out
-    })
+    });
+    Some(opened)
 }
 
 /// Parsed commit metadata read directly from the object database.
@@ -209,9 +345,7 @@ pub(crate) struct BlobReader {
 
 impl BlobReader {
     pub(crate) fn open(root: &Utf8Path) -> Option<Self> {
-        let repo = open_isolated(root.as_std_path())?;
-        let mut odb = repo.objects.into_arc().ok()?;
-        odb.refresh_never();
+        let odb = open_isolated_odb(root.as_std_path())?;
         Some(Self {
             odb,
             buf: Vec::new(),
@@ -345,66 +479,221 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
     if has_scrubbed_git_env() {
         return None;
     }
+    let mut in_scope = false;
     let cached = REPO_SCOPE.with(|cell| {
         let scopes = cell.borrow();
-        scopes.iter().find(|e| e.root == root).and_then(|e| {
-            e.repo
-                .as_ref()
-                .map(gix::ThreadSafeRepository::to_thread_local)
-        })
+        if let Some(entry) = scopes.iter().find(|e| e.root == root) {
+            in_scope = true;
+            entry.repo.clone()
+        } else {
+            None
+        }
     });
     if let Some(repo) = cached {
+        return Some(repo);
+    }
+    let from_repo_cache = ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let entry = cache.iter_mut().rev().find(|e| e.root == root)?;
+        let repo = entry.repo.as_ref()?;
+        if file_stamp(&entry.pack_dir) == entry.pack_stamp {
+            Some(repo.clone())
+        } else {
+            entry.repo = None;
+            entry.odb = None;
+            entry.pack_stamp = None;
+            None
+        }
+    });
+    if let Some(repo) = from_repo_cache {
+        if in_scope {
+            REPO_SCOPE.with(|cell| {
+                let mut scopes = cell.borrow_mut();
+                if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
+                    entry.repo = Some(repo.clone());
+                }
+            });
+        }
         return Some(repo);
     }
     let repo = gix::open_opts(root, gix::open::Options::isolated()).ok()?;
     if repo.object_hash() != gix::hash::Kind::Sha1 {
         return None;
     }
-    REPO_SCOPE.with(|cell| {
-        let mut scopes = cell.borrow_mut();
-        if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
-            let sync_repo = repo.clone().into_sync();
-            entry.repo = Some(sync_repo);
+    if in_scope {
+        REPO_SCOPE.with(|cell| {
+            let mut scopes = cell.borrow_mut();
+            if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
+                entry.repo = Some(repo.clone());
+            }
+        });
+    }
+    ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(entry) = cache.iter_mut().rev().find(|e| e.root == root) {
+            let pack_dir = repo.common_dir().join("objects").join("pack");
+            entry.pack_stamp = file_stamp(&pack_dir);
+            entry.pack_dir = pack_dir;
+            entry.repo = Some(repo.clone());
+            entry.odb = None;
         }
     });
     Some(repo)
 }
 
+#[allow(dead_code)]
 pub(crate) fn open_isolated_sync(root: &Path) -> Option<gix::ThreadSafeRepository> {
     open_isolated(root).map(gix::Repository::into_sync)
 }
 
 pub(crate) fn open_isolated_odb(root: &Path) -> Option<gix::OdbHandleArc> {
+    if has_scrubbed_git_env() {
+        return None;
+    }
+    let mut in_scope = false;
+    let cached = REPO_SCOPE.with(|cell| {
+        let scopes = cell.borrow();
+        if let Some(entry) = scopes.iter().find(|e| e.root == root) {
+            in_scope = true;
+            entry.odb.clone()
+        } else {
+            None
+        }
+    });
+    if let Some(odb) = cached {
+        return Some(odb);
+    }
+    let from_repo_cache = ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let entry = cache.iter_mut().rev().find(|e| e.root == root)?;
+        let odb = entry.odb.as_ref()?;
+        if file_stamp(&entry.pack_dir) == entry.pack_stamp {
+            Some(odb.clone())
+        } else {
+            entry.repo = None;
+            entry.odb = None;
+            entry.pack_stamp = None;
+            None
+        }
+    });
+    if let Some(odb) = from_repo_cache {
+        if in_scope {
+            REPO_SCOPE.with(|cell| {
+                let mut scopes = cell.borrow_mut();
+                if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
+                    entry.odb = Some(odb.clone());
+                }
+            });
+        }
+        return Some(odb);
+    }
     let repo = open_isolated(root)?;
     let mut odb = repo.objects.into_arc().ok()?;
     odb.refresh_never();
+    if in_scope {
+        REPO_SCOPE.with(|cell| {
+            let mut scopes = cell.borrow_mut();
+            if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
+                entry.odb = Some(odb.clone());
+            }
+        });
+    }
+    ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(entry) = cache.iter_mut().rev().find(|e| e.root == root) {
+            entry.odb = Some(odb.clone());
+        }
+    });
     Some(odb)
+}
+
+/// Sizes of every OID in `oids` that exists locally as a blob, using the
+/// thread's shared isolated `gix` ODB handle without ever lazy fetching.
+pub(crate) fn present_blob_sizes(
+    root: &Utf8Path,
+    oids: &BTreeSet<String>,
+) -> Option<BTreeMap<String, u64>> {
+    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let mut out = BTreeMap::new();
+    for o in oids {
+        let id = gix::ObjectId::from_hex(o.as_bytes()).ok()?;
+        match odb.try_header(&id) {
+            Ok(Some(h)) => {
+                if h.kind == Kind::Blob {
+                    out.insert(o.clone(), h.size);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(out)
 }
 
 fn open_with_config(root: &Path) -> Option<gix::Repository> {
     if has_scrubbed_git_env() || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
         return None;
     }
+    let mut in_scope = false;
     let cached = REPO_SCOPE.with(|cell| {
         let scopes = cell.borrow();
-        scopes.iter().find(|e| e.root == root).and_then(|e| {
-            e.config_repo
-                .as_ref()
-                .map(gix::ThreadSafeRepository::to_thread_local)
-        })
+        if let Some(entry) = scopes.iter().find(|e| e.root == root) {
+            in_scope = true;
+            entry.config_repo.clone()
+        } else {
+            None
+        }
     });
     if let Some(repo) = cached {
         return Some(repo);
     }
-    let opts = gix::open::Options::default().strict_config(true);
+    let env_key = config_env_key();
+    let from_repo_cache = ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let entry = cache.iter_mut().rev().find(|e| e.root == root)?;
+        let cached = entry.config_repo.as_ref()?;
+        if cached.env == env_key && file_stamp(&entry.config_path) == cached.stamp {
+            Some(cached.repo.clone())
+        } else {
+            entry.config_repo = None;
+            None
+        }
+    });
+    if let Some(repo) = from_repo_cache {
+        if in_scope {
+            REPO_SCOPE.with(|cell| {
+                let mut scopes = cell.borrow_mut();
+                if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
+                    entry.config_repo = Some(repo.clone());
+                }
+            });
+        }
+        return Some(repo);
+    }
+    let opts = gix::open::Options::default()
+        .strict_config(true)
+        .object_store_slots(gix::odb::store::init::Slots::Given(1));
     let repo = gix::open_opts(root, opts).ok()?;
     if repo.object_hash() != gix::hash::Kind::Sha1 {
         return None;
     }
-    REPO_SCOPE.with(|cell| {
-        let mut scopes = cell.borrow_mut();
-        if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
-            entry.config_repo = Some(repo.clone().into_sync());
+    if in_scope {
+        REPO_SCOPE.with(|cell| {
+            let mut scopes = cell.borrow_mut();
+            if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
+                entry.config_repo = Some(repo.clone());
+            }
+        });
+    }
+    ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(entry) = cache.iter_mut().rev().find(|e| e.root == root) {
+            let stamp = file_stamp(&entry.config_path);
+            entry.config_repo = Some(CachedConfigRepo {
+                stamp,
+                env: env_key,
+                repo: repo.clone(),
+            });
         }
     });
     Some(repo)
@@ -464,7 +753,10 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
     let canon_dir = std::fs::canonicalize(dir.as_std_path()).ok()?;
     let (git_path, _trust) = gix::discover::upwards(&canon_dir).ok()?;
     let inside_git_dir = matches!(git_path, gix::discover::repository::Path::Repository(_));
-    let repo = gix::open_opts(git_path.as_ref(), gix::open::Options::isolated()).ok()?;
+    let sync_repo =
+        gix::ThreadSafeRepository::open_opts(git_path.as_ref(), gix::open::Options::isolated())
+            .ok()?;
+    let repo = sync_repo.to_thread_local();
     if repo.object_hash() != gix::hash::Kind::Sha1 {
         return None;
     }
@@ -488,7 +780,7 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         git_dir,
         linked_common,
         bare,
-        gix_repo: repo.into_sync(),
+        gix_repo: sync_repo,
     })
 }
 
@@ -702,8 +994,8 @@ fn resolve_ref_target<'a>(
 
 /// Peel `id` (following annotated tags if any) to a commit OID verified to
 /// exist in `odb` (with `refresh_never`).
-fn peel_to_commit_in_odb(
-    odb: &gix::OdbHandle,
+fn peel_to_commit_in_odb<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     mut id: gix::ObjectId,
     buf: &mut Vec<u8>,
 ) -> Option<Option<gix::ObjectId>> {
@@ -734,8 +1026,7 @@ fn peel_to_commit_in_odb(
 /// Equivalent of `git rev-parse --verify --quiet <refname>^{commit}`.
 pub(crate) fn read_ref_commit(root: &Utf8Path, refname: &str) -> Option<Option<String>> {
     let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let r = match repo.try_find_reference(refname) {
         Ok(Some(r)) => r,
         Ok(None) => return Some(None),
@@ -754,8 +1045,7 @@ pub(crate) fn read_ref_commit(root: &Utf8Path, refname: &str) -> Option<Option<S
 /// Resolve multiple refs to commit OIDs in a single isolated `gix` open.
 pub(crate) fn read_refs_commits(root: &Utf8Path, refnames: &[&str]) -> Option<Vec<Option<String>>> {
     let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let mut out = Vec::with_capacity(refnames.len());
     for &refname in refnames {
@@ -784,8 +1074,7 @@ pub(crate) fn read_refs_commits(root: &Utf8Path, refnames: &[&str]) -> Option<Ve
 /// commit (matching `AttestStore::drop_unreadable_refs`).
 pub(crate) fn unreadable_refs(root: &Utf8Path, refnames: &[&str]) -> Option<Vec<(String, String)>> {
     let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let mut bad = Vec::new();
     for &refname in refnames {
@@ -841,9 +1130,7 @@ pub(crate) fn refs_under(root: &Utf8Path, prefix: &str) -> Option<BTreeMap<Strin
 /// lazy fetching.
 pub(crate) fn commit_info(root: &Utf8Path, oid_hex: &str) -> Option<Option<CommitInfo>> {
     let id = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let data = match odb.try_find(&id, &mut buf) {
         Ok(Some(d)) if d.kind == Kind::Commit => d,
@@ -877,9 +1164,7 @@ pub(crate) fn present_objects<'a>(
     if std::env::var_os("VCI_PRESENT_WITH_GIT").is_some() {
         return None;
     }
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut out = BTreeSet::new();
     for o in oids {
         let Ok(id) = gix::ObjectId::from_hex(o.as_bytes()) else {
@@ -902,9 +1187,7 @@ pub(crate) fn read_blobs(
     root: &Utf8Path,
     oids: &BTreeSet<String>,
 ) -> Option<BTreeMap<String, Vec<u8>>> {
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let mut out = BTreeMap::new();
     for o in oids {
@@ -938,8 +1221,39 @@ pub(crate) fn read_blobs_parallel_map<T: Send>(
     if oids.is_empty() {
         return Some((HashMap::new(), Vec::new()));
     }
+    if oids.len() < 1500 {
+        let odb = open_isolated_local_odb(root.as_std_path())?;
+        return read_blobs_map_single_thread(&odb, oids, map);
+    }
     let base_odb = open_isolated_odb(root.as_std_path())?;
     read_blobs_map_with_odb(&base_odb, oids, map)
+}
+
+fn read_blobs_map_single_thread<O, T>(
+    odb: &O,
+    oids: &[&str],
+    map: &(impl Fn(&[u8]) -> Option<T> + Sync),
+) -> Option<(HashMap<String, T>, Vec<String>)>
+where
+    O: gix::objs::Find,
+{
+    let mut buf = Vec::with_capacity(512);
+    let mut out = HashMap::with_capacity(oids.len());
+    let mut missing = Vec::new();
+    for &hex in oids {
+        let id = gix::ObjectId::from_hex(hex.as_bytes()).ok()?;
+        buf.clear();
+        match odb.try_find(&id, &mut buf) {
+            Ok(Some(d)) if d.kind == Kind::Blob => {
+                if let Some(v) = map(d.data) {
+                    out.insert(hex.to_owned(), v);
+                }
+            }
+            Ok(Some(_)) | Ok(None) => missing.push(hex.to_owned()),
+            Err(_) => return None,
+        }
+    }
+    Some((out, missing))
 }
 
 /// Like [`read_blobs_parallel_map`], reusing an already-opened `OdbHandleArc`
@@ -1051,9 +1365,7 @@ pub(crate) fn present_sizes_and_read_small(
     oids: &BTreeSet<String>,
     inline_max: usize,
 ) -> Option<PresentAndSmall> {
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut sizes = BTreeMap::new();
     let mut small = BTreeMap::new();
     let mut buf = Vec::new();
@@ -1084,9 +1396,7 @@ pub(crate) fn present_sizes_and_read_small(
 /// are missing from the local object database. Blobs are never read.
 pub(crate) fn missing_trees(root: &Utf8Path, tree_oid: &str) -> Option<BTreeSet<String>> {
     let root_id = gix::ObjectId::from_hex(tree_oid.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut visited: HashSet<gix::ObjectId> = HashSet::new();
     let mut stack = vec![root_id];
     let mut missing = BTreeSet::new();
@@ -1139,9 +1449,7 @@ fn format_kind(mode: gix::objs::tree::EntryMode) -> &'static [u8] {
 /// Returns `None` if any reachable subtree is missing or unreadable.
 pub(crate) fn ls_tree_recursive(root: &Utf8Path, tree_oid: &str) -> Option<Vec<u8>> {
     let root_id = gix::ObjectId::from_hex(tree_oid.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut out = Vec::new();
     let mut prefix = Vec::new();
     ls_tree_walk(&odb, root_id, &mut prefix, &mut out)?;
@@ -1167,9 +1475,7 @@ pub(crate) fn commit_ls_tree_and_missing_tombstones(
     check_tombstones: bool,
 ) -> Option<(String, Vec<u8>, Vec<String>)> {
     let cid = gix::ObjectId::from_hex(commit_oid.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let tree_id = match odb.try_find(&cid, &mut buf) {
         Ok(Some(d)) if d.kind == Kind::Commit => {
@@ -1259,13 +1565,11 @@ pub(crate) fn all_objects_in_packs(root: &Utf8Path, oids: &BTreeSet<String>) -> 
     if oids.is_empty() {
         return Some(true);
     }
-    let repo = open_isolated(root.as_std_path())?;
-    let objects_dir = repo.common_dir().join("objects");
+    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let objects_dir = odb.store_ref().path();
     if objects_dir.join("info").join("alternates").exists() {
         return Some(false);
     }
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
     for hex in oids {
         if hex.len() != 40 {
             return Some(false);
@@ -1283,8 +1587,8 @@ pub(crate) fn all_objects_in_packs(root: &Utf8Path, oids: &BTreeSet<String>) -> 
     Some(true)
 }
 
-fn ls_tree_walk(
-    odb: &gix::OdbHandle,
+fn ls_tree_walk<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     tree_id: gix::ObjectId,
     prefix: &mut Vec<u8>,
     out: &mut Vec<u8>,
@@ -1304,8 +1608,8 @@ fn ls_tree_walk(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ls_tree_walk_with_tombstones(
-    odb: &gix::OdbHandle,
+fn ls_tree_walk_with_tombstones<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     tree_id: gix::ObjectId,
     under_tombstones: bool,
     check_tombstones: bool,
@@ -1374,16 +1678,14 @@ fn ls_tree_walk_with_tombstones(
 /// without allocating a full `ls-tree` buffer.
 pub(crate) fn tombstone_blobs_in_tree(root: &Utf8Path, tree_oid: &str) -> Option<BTreeSet<String>> {
     let root_id = gix::ObjectId::from_hex(tree_oid.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut out = BTreeSet::new();
     tombstone_walk(&odb, root_id, false, &mut out)?;
     Some(out)
 }
 
-fn tombstone_walk(
-    odb: &gix::OdbHandle,
+fn tombstone_walk<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     tree_id: gix::ObjectId,
     under_tombstones: bool,
     out: &mut BTreeSet<String>,
@@ -1436,7 +1738,10 @@ struct OwnedEntry {
     oid: gix::ObjectId,
 }
 
-fn read_tree_entries(odb: &gix::OdbHandle, tree_id: gix::ObjectId) -> Option<Vec<OwnedEntry>> {
+fn read_tree_entries<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
+    tree_id: gix::ObjectId,
+) -> Option<Vec<OwnedEntry>> {
     let mut buf = Vec::new();
     let data = match odb.try_find(&tree_id, &mut buf) {
         Ok(Some(d)) if d.kind == Kind::Tree => d,
@@ -1479,8 +1784,8 @@ fn push_diff_record(
     out.push(0);
 }
 
-fn emit_all_in_tree(
-    odb: &gix::OdbHandle,
+fn emit_all_in_tree<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     tree_id: gix::ObjectId,
     added: bool,
     prefix: &mut Vec<u8>,
@@ -1510,8 +1815,8 @@ fn emit_all_in_tree(
     Some(())
 }
 
-fn diff_tree_pair(
-    odb: &gix::OdbHandle,
+fn diff_tree_pair<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     old_id: gix::ObjectId,
     new_id: gix::ObjectId,
     prefix: &mut Vec<u8>,
@@ -1672,9 +1977,7 @@ pub(crate) fn diff_trees_raw(
         Some(t) => Some(gix::ObjectId::from_hex(t.as_bytes()).ok()?),
         None => None,
     };
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut out = Vec::new();
     let mut prefix = Vec::new();
     match old_id {
@@ -1685,7 +1988,10 @@ pub(crate) fn diff_trees_raw(
 }
 
 /// Resolve a commit-or-tree OID to its tree OID using `odb` (`refresh_never`).
-fn resolve_to_tree(odb: &gix::OdbHandle, oid_hex: &str) -> Option<String> {
+fn resolve_to_tree<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
+    oid_hex: &str,
+) -> Option<String> {
     let id = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
     let mut buf = Vec::new();
     match odb.try_find(&id, &mut buf) {
@@ -1704,9 +2010,7 @@ pub(crate) fn diff_commits_raw(
     old_commit: Option<&str>,
     new_commit: &str,
 ) -> Option<Vec<u8>> {
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let new_tree = resolve_to_tree(&odb, new_commit)?;
     let old_tree = match old_commit {
         Some(c) => Some(resolve_to_tree(&odb, c)?),
@@ -1846,9 +2150,7 @@ pub(crate) fn merge_base(root: &Utf8Path, a: &str, b: &str) -> Option<Option<Str
 /// missing or unreadable so the caller falls back to `git rev-list`.
 pub(crate) fn rev_list_count(root: &Utf8Path, commit_oid: &str) -> Option<u64> {
     let start = gix::ObjectId::from_hex(commit_oid.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut seen: HashSet<gix::ObjectId> = HashSet::new();
     let mut stack = vec![start];
     let mut buf = Vec::new();
@@ -1882,9 +2184,7 @@ pub(crate) fn rev_list_count_range(
 ) -> Option<u64> {
     let exc_id = gix::ObjectId::from_hex(exclude.as_bytes()).ok()?;
     let inc_id = gix::ObjectId::from_hex(include.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     match (odb.try_header(&exc_id), odb.try_header(&inc_id)) {
         (Ok(Some(h1)), Ok(Some(h2))) if h1.kind == Kind::Commit && h2.kind == Kind::Commit => {}
         _ => return None,
@@ -1892,6 +2192,40 @@ pub(crate) fn rev_list_count_range(
     if exc_id == inc_id {
         return Some(0);
     }
+    // Fast path for the common linear single-parent chain `exc_id -> ... -> inc_id`.
+    {
+        let mut buf = Vec::new();
+        let mut cur = inc_id;
+        let mut steps = 0u64;
+        loop {
+            buf.clear();
+            let Ok(Some(d)) = odb.try_find(&cur, &mut buf) else {
+                break;
+            };
+            if d.kind != Kind::Commit {
+                return None;
+            }
+            let Ok(commit) = gix::objs::CommitRef::from_bytes(d.data, gix::hash::Kind::Sha1) else {
+                return None;
+            };
+            steps += 1;
+            let mut parents = commit.parents();
+            let Some(p1) = parents.next() else {
+                break;
+            };
+            if parents.next().is_some() {
+                break;
+            }
+            if p1 == exc_id {
+                return Some(steps);
+            }
+            if steps > limit {
+                break;
+            }
+            cur = p1;
+        }
+    }
+    let repo = open_isolated(root.as_std_path())?;
     let walk = repo.rev_walk([inc_id]).with_hidden([exc_id]).all().ok()?;
     let mut count = 0u64;
     for item in walk {
@@ -1918,9 +2252,7 @@ pub(crate) fn missing_objects_direct_child(
 ) -> Option<Vec<String>> {
     let tip_id = gix::ObjectId::from_hex(tip.as_bytes()).ok()?;
     let pushed_id = gix::ObjectId::from_hex(pushed.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let pushed_tree = {
         let pushed_data = match odb.try_find(&pushed_id, &mut buf) {
@@ -1958,8 +2290,8 @@ pub(crate) fn missing_objects_direct_child(
     Some(missing.into_iter().collect())
 }
 
-fn collect_missing_subtree_objects(
-    odb: &gix::OdbHandle,
+fn collect_missing_subtree_objects<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     tree_id: gix::ObjectId,
     visited_trees: &mut HashSet<gix::ObjectId>,
     missing: &mut BTreeSet<String>,
@@ -1992,8 +2324,8 @@ fn collect_missing_subtree_objects(
     Some(())
 }
 
-fn collect_missing_diff_objects(
-    odb: &gix::OdbHandle,
+fn collect_missing_diff_objects<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     old_tree: Option<gix::ObjectId>,
     new_tree: gix::ObjectId,
     visited_trees: &mut HashSet<gix::ObjectId>,
@@ -4965,9 +5297,7 @@ pub(crate) fn missing_objects_for_push(
         Some(t) => Some(gix::ObjectId::from_hex(t.as_bytes()).ok()?),
         None => None,
     };
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
 
     let mut buf = Vec::new();
     let mut missing = BTreeSet::new();
@@ -5068,9 +5398,7 @@ pub(crate) fn push_missing_objects(
         Some(t) => Some(gix::ObjectId::from_hex(t.as_bytes()).ok()?),
         None => None,
     };
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
 
     let mut buf = Vec::new();
     let mut missing = BTreeSet::new();
@@ -5240,9 +5568,7 @@ pub(crate) fn incremental_push_diff_and_missing(
     if local_id == stop_id {
         return Some((Vec::new(), true, BTreeSet::new()));
     }
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
 
     let mut buf = Vec::new();
     let mut chain_trees: Vec<gix::ObjectId> = Vec::new();
@@ -5382,8 +5708,8 @@ pub(crate) fn incremental_push_diff_and_missing(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_missing_target_tombstones(
-    odb: &gix::OdbHandle,
+fn collect_missing_target_tombstones<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     tree_id: gix::ObjectId,
     dirs: &[&[u8]],
     in_matched_dir: bool,
@@ -5448,8 +5774,8 @@ enum MemTreeChild {
     Tree(MemTreeNode),
 }
 
-fn load_mem_dir<'a>(
-    odb: &gix::OdbHandle,
+fn load_mem_dir<'a, O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     node: &'a mut MemTreeNode,
 ) -> Option<&'a mut BTreeMap<Vec<u8>, MemTreeChild>> {
     if let MemTreeNode::Unloaded(oid) = *node {
@@ -5486,8 +5812,8 @@ fn split_tree_path(path: &str) -> Option<Vec<&[u8]>> {
     Some(parts)
 }
 
-fn mem_tree_upsert(
-    odb: &gix::OdbHandle,
+fn mem_tree_upsert<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     node: &mut MemTreeNode,
     parts: &[&[u8]],
     mode: gix::objs::tree::EntryMode,
@@ -5511,7 +5837,11 @@ fn mem_tree_upsert(
     mem_tree_upsert(odb, child, &parts[1..], mode, oid)
 }
 
-fn mem_tree_remove(odb: &gix::OdbHandle, node: &mut MemTreeNode, parts: &[&[u8]]) -> Option<bool> {
+fn mem_tree_remove<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
+    node: &mut MemTreeNode,
+    parts: &[&[u8]],
+) -> Option<bool> {
     let map = load_mem_dir(odb, node)?;
     if parts.len() == 1 {
         map.remove(parts[0]);
@@ -5535,8 +5865,8 @@ fn hash_git_object(kind: Kind, data: &[u8]) -> Option<gix::ObjectId> {
     hasher.try_finalize().ok()
 }
 
-fn serialize_mem_tree(
-    odb: &gix::OdbHandle,
+fn serialize_mem_tree<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     node: MemTreeNode,
     is_root: bool,
     seen: &mut HashSet<gix::ObjectId>,
@@ -6037,9 +6367,7 @@ pub(crate) fn write_tree_and_commit_with_parent(
     when_secs: i64,
 ) -> Option<Option<String>> {
     use gix::objs::WriteTo as _;
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let (prev_commit_id, base_tree_id) = match prev {
         Some(p) => {
             let cid = gix::ObjectId::from_hex(p.as_bytes()).ok()?;
@@ -6127,8 +6455,8 @@ pub(crate) fn write_tree_and_commit_with_parent(
         objects.push((Kind::Commit, commit_id, commit_raw.as_slice()));
     }
 
-    let objects_dir = repo.common_dir().join("objects");
-    write_objects_auto(root, &objects_dir, &objects)?;
+    let objects_dir = odb.store_ref().path();
+    write_objects_auto(root, objects_dir, &objects)?;
     Some(Some(commit_id.to_hex().to_string()))
 }
 
@@ -6140,24 +6468,24 @@ fn write_objects_auto(
     if objects.is_empty() {
         return Some(());
     }
-    let existing_packs = std::fs::read_dir(objects_dir.join("pack"))
-        .ok()
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".idx")))
-                .count()
-        })
-        .unwrap_or(0);
-
     const MIN_OBJECTS_FOR_PACK: usize = 40;
     const MAX_PACKS_BEFORE_LOOSE: usize = 20;
-    if objects.len() > MIN_OBJECTS_FOR_PACK && existing_packs < MAX_PACKS_BEFORE_LOOSE {
-        write_pack_v2(objects_dir, objects)?;
-        refresh_repo_scope(root);
-        Some(())
-    } else {
-        write_loose_objects_fast(objects_dir, objects)
+    if objects.len() > MIN_OBJECTS_FOR_PACK {
+        let existing_packs = std::fs::read_dir(objects_dir.join("pack"))
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".idx")))
+                    .count()
+            })
+            .unwrap_or(0);
+        if existing_packs < MAX_PACKS_BEFORE_LOOSE {
+            write_pack_v2(objects_dir, objects)?;
+            refresh_repo_scope(root);
+            return Some(());
+        }
     }
+    write_loose_objects_fast(objects_dir, objects)
 }
 
 fn parse_tree_mode(mode: &str) -> Option<gix::objs::tree::EntryMode> {
@@ -6188,8 +6516,8 @@ enum StrictTreeErr {
     Conflict,
 }
 
-fn mem_tree_upsert_strict(
-    odb: &gix::OdbHandle,
+fn mem_tree_upsert_strict<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     node: &mut MemTreeNode,
     parts: &[&[u8]],
     mode: gix::objs::tree::EntryMode,
@@ -6216,8 +6544,8 @@ fn mem_tree_upsert_strict(
     mem_tree_upsert_strict(odb, child_node, &parts[1..], mode, oid)
 }
 
-fn mem_tree_remove_strict(
-    odb: &gix::OdbHandle,
+fn mem_tree_remove_strict<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     node: &mut MemTreeNode,
     parts: &[&[u8]],
 ) -> Result<bool, StrictTreeErr> {
@@ -6256,9 +6584,7 @@ pub(crate) fn write_tree_entries(
     upserts: &[(&[u8], &str, &str)],
     removed: &[&[u8]],
 ) -> Option<String> {
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut root_node = match base_commit_or_tree {
         Some(spec) => {
             let tree_hex = resolve_to_tree(&odb, spec)?;
@@ -6284,17 +6610,15 @@ pub(crate) fn write_tree_entries(
         .iter()
         .map(|(oid, raw)| (Kind::Tree, *oid, raw.as_slice()))
         .collect();
-    let objects_dir = repo.common_dir().join("objects");
-    write_objects_auto(root, &objects_dir, &objects)?;
+    let objects_dir = odb.store_ref().path();
+    write_objects_auto(root, objects_dir, &objects)?;
     Some(new_tree_id.to_hex().to_string())
 }
 
 /// Write one or more blobs directly into the local ODB (loose or packed) and
 /// return their SHA-1 hex OIDs in input order.
 pub(crate) fn write_blobs(root: &Utf8Path, payloads: &[&[u8]]) -> Option<Vec<String>> {
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut seen: HashSet<gix::ObjectId> = HashSet::new();
     let mut new_blobs: Vec<(Kind, gix::ObjectId, &[u8])> = Vec::new();
     let mut out = Vec::with_capacity(payloads.len());
@@ -6305,8 +6629,8 @@ pub(crate) fn write_blobs(root: &Utf8Path, payloads: &[&[u8]]) -> Option<Vec<Str
         }
         out.push(id.to_hex().to_string());
     }
-    let objects_dir = repo.common_dir().join("objects");
-    write_objects_auto(root, &objects_dir, &new_blobs)?;
+    let objects_dir = odb.store_ref().path();
+    write_objects_auto(root, objects_dir, &new_blobs)?;
     Some(out)
 }
 
@@ -6320,9 +6644,7 @@ pub(crate) fn write_commit_with_tree(
 ) -> Option<String> {
     let cid = gix::ObjectId::from_hex(commit_oid.as_bytes()).ok()?;
     let new_tree = gix::ObjectId::from_hex(new_tree_oid.as_bytes()).ok()?;
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let data = match odb.try_find(&cid, &mut buf) {
         Ok(Some(d)) if d.kind == Kind::Commit => d,
@@ -6336,8 +6658,8 @@ pub(crate) fn write_commit_with_tree(
     rewritten.extend_from_slice(&rest[nl..]);
     let new_id = hash_git_object(Kind::Commit, &rewritten)?;
     if !matches!(odb.try_header(&new_id), Ok(Some(_))) {
-        let objects_dir = repo.common_dir().join("objects");
-        write_loose_objects_fast(&objects_dir, &[(Kind::Commit, new_id, &rewritten)])?;
+        let objects_dir = odb.store_ref().path();
+        write_loose_objects_fast(objects_dir, &[(Kind::Commit, new_id, &rewritten)])?;
     }
     Some(new_id.to_hex().to_string())
 }
@@ -6356,8 +6678,8 @@ pub(crate) enum DisjointMergeResult {
     },
 }
 
-fn ls_tree_walk_overlay(
-    odb: &gix::OdbHandle,
+fn ls_tree_walk_overlay<O: gix::objs::Find + gix::objs::FindHeader>(
+    odb: &O,
     overlay: &HashMap<gix::ObjectId, &[u8]>,
     tree_id: gix::ObjectId,
     prefix: &mut Vec<u8>,
@@ -6413,9 +6735,7 @@ pub(crate) fn merge_disjoint_and_commit(
     message: &str,
     when_secs: i64,
 ) -> Option<DisjointMergeResult> {
-    let repo = open_isolated(root.as_std_path())?;
-    let mut odb = repo.objects.clone();
-    odb.refresh_never();
+    let odb = open_isolated_local_odb(root.as_std_path())?;
 
     let base_tree_hex = resolve_to_tree(&odb, base)?;
     let local_tree_hex = resolve_to_tree(&odb, local)?;
@@ -6546,8 +6866,8 @@ pub(crate) fn merge_disjoint_and_commit(
     if seen_objects.insert(commit_id) && !matches!(odb.try_header(&commit_id), Ok(Some(_))) {
         objects.push((Kind::Commit, commit_id, commit_raw.as_slice()));
     }
-    let objects_dir = repo.common_dir().join("objects");
-    write_objects_auto(root, &objects_dir, &objects)?;
+    let objects_dir = odb.store_ref().path();
+    write_objects_auto(root, objects_dir, &objects)?;
 
     let tree_eq_local = merged_tree_id == local_tree_id;
     let tree_listing = {

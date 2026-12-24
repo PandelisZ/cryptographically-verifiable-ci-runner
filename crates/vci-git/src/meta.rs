@@ -170,6 +170,65 @@ fn meta_cache() -> &'static MetaCache {
     })
 }
 
+#[cfg(unix)]
+type ConfigFileId = (u64, u64, u64, Option<std::time::SystemTime>, (i64, i64));
+#[cfg(not(unix))]
+type ConfigFileId = (u64, Option<std::time::SystemTime>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigFileMeta {
+    path: Utf8PathBuf,
+    id: Option<ConfigFileId>,
+}
+
+struct CachedConfigStamp {
+    git_dir: Utf8PathBuf,
+    common: Utf8PathBuf,
+    files: Vec<ConfigFileMeta>,
+    env_suffix: Vec<u8>,
+    stamp: Option<Vec<u8>>,
+}
+
+thread_local! {
+    static CONFIG_STAMP_CACHE: std::cell::RefCell<Option<CachedConfigStamp>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn clear_config_stamp_cache() {
+    CONFIG_STAMP_CACHE.with(|c| {
+        *c.borrow_mut() = None;
+    });
+}
+
+fn config_file_meta(path: &Utf8Path) -> Option<ConfigFileMeta> {
+    match std::fs::metadata(path.as_std_path()) {
+        Ok(m) => {
+            #[cfg(unix)]
+            let id = {
+                use std::os::unix::fs::MetadataExt as _;
+                Some((
+                    m.dev(),
+                    m.ino(),
+                    m.len(),
+                    m.modified().ok(),
+                    (m.ctime(), m.ctime_nsec()),
+                ))
+            };
+            #[cfg(not(unix))]
+            let id = Some((m.len(), m.modified().ok()));
+            Some(ConfigFileMeta {
+                path: path.to_owned(),
+                id,
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(ConfigFileMeta {
+            path: path.to_owned(),
+            id: None,
+        }),
+        Err(_) => None,
+    }
+}
+
 /// Bytes of the config files `git config` reads for this repository.
 /// `None` when a file exists and cannot be read, or the git directory is
 /// unknown: the caller then asks git instead of trusting a cache.
@@ -204,28 +263,72 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
             );
         }
     }
+    let mut env_suffix = Vec::new();
+    push_config_env_overrides(&mut env_suffix, |name| std::env::var_os(name))?;
+    let mut files = Vec::with_capacity(paths.len());
+    for path in &paths {
+        files.push(config_file_meta(path)?);
+    }
+    let hit = CONFIG_STAMP_CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        let cached = borrow.as_ref()?;
+        if cached.git_dir == git_dir
+            && cached.common == common
+            && cached.env_suffix == env_suffix
+            && cached.files == files
+        {
+            Some(cached.stamp.clone())
+        } else {
+            None
+        }
+    });
+    if let Some(stamp) = hit {
+        return stamp;
+    }
     let mut stamp = Vec::new();
-    for path in paths {
+    for (path, fm) in paths.iter().zip(&files) {
         stamp.extend_from_slice(path.as_str().as_bytes());
         stamp.push(0);
-        match std::fs::read(path.as_std_path()) {
-            Ok(bytes) => {
-                // An include can point at a file this stamp does not read.
-                if config_has_include(&bytes) {
-                    return None;
+        if fm.id.is_none() {
+            stamp.push(0);
+        } else {
+            match std::fs::read(path.as_std_path()) {
+                Ok(bytes) => {
+                    // An include can point at a file this stamp does not read.
+                    if config_has_include(&bytes) {
+                        CONFIG_STAMP_CACHE.with(|cell| {
+                            *cell.borrow_mut() = Some(CachedConfigStamp {
+                                git_dir,
+                                common,
+                                files,
+                                env_suffix,
+                                stamp: None,
+                            });
+                        });
+                        return None;
+                    }
+                    stamp.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                    stamp.extend_from_slice(&bytes);
                 }
-                stamp.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                stamp.extend_from_slice(&bytes);
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => stamp.push(0),
+                Err(_) => return None,
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => stamp.push(0),
-            Err(_) => return None,
         }
         stamp.push(0xff);
     }
     // Include environment-supplied config overrides in the stamp so common
     // shell defaults (e.g. `GIT_CONFIG_COUNT=1` for `core.quotePath=false`)
     // still hit the cache while any override change invalidates it.
-    push_config_env_overrides(&mut stamp, |name| std::env::var_os(name))?;
+    stamp.extend_from_slice(&env_suffix);
+    CONFIG_STAMP_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some(CachedConfigStamp {
+            git_dir,
+            common,
+            files,
+            env_suffix,
+            stamp: Some(stamp.clone()),
+        });
+    });
     Some(stamp)
 }
 
@@ -891,8 +994,34 @@ fn store_sync_mode() -> &'static str {
     }
 }
 
+#[cfg(unix)]
+fn sqlite_file_id_from_meta(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn sqlite_file_id_from_meta(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+struct CachedRoConn {
+    path: Utf8PathBuf,
+    file_id: Option<(u64, u64)>,
+    has_all_four: bool,
+    conn: rusqlite::Connection,
+}
+
+struct CachedRwConn {
+    path: Utf8PathBuf,
+    file_id: Option<(u64, u64)>,
+    conn: rusqlite::Connection,
+}
+
 struct RoScopeState {
     path: Utf8PathBuf,
+    file_id: Option<(u64, u64)>,
+    has_all_four: bool,
     conn: Option<rusqlite::Connection>,
     depth: usize,
 }
@@ -906,21 +1035,46 @@ impl Drop for RoScopeGuard {
         if !self.active {
             return;
         }
-        RO_SCOPE.with(|s| {
+        let leftover = RO_SCOPE.with(|s| {
             let mut s = s.borrow_mut();
             if let Some(state) = s.as_mut() {
                 if state.depth > 1 {
                     state.depth -= 1;
+                    None
                 } else {
-                    *s = None;
+                    s.take()
                 }
+            } else {
+                None
             }
         });
+        if let Some(RoScopeState {
+            path,
+            file_id,
+            has_all_four,
+            conn: Some(conn),
+            ..
+        }) = leftover
+        {
+            SHARED_RO.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(CachedRoConn {
+                        path,
+                        file_id,
+                        has_all_four,
+                        conn,
+                    });
+                }
+            });
+        }
     }
 }
 
-struct PooledRo {
+pub(crate) struct PooledRo {
     path: Utf8PathBuf,
+    file_id: Option<(u64, u64)>,
+    has_all_four: bool,
     conn: Option<rusqlite::Connection>,
 }
 
@@ -934,15 +1088,32 @@ impl std::ops::Deref for PooledRo {
 
 impl Drop for PooledRo {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            RO_SCOPE.with(|s| {
-                let mut s = s.borrow_mut();
-                if let Some(state) = s.as_mut()
-                    && state.path == self.path
-                    && state.conn.is_none()
-                {
-                    state.conn = Some(conn);
-                }
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        let returned_to_scope = RO_SCOPE.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(state) = s.as_mut()
+                && state.path == self.path
+                && state.conn.is_none()
+            {
+                state.file_id = self.file_id;
+                state.has_all_four = self.has_all_four;
+                state.conn = Some(conn);
+                None
+            } else {
+                Some(conn)
+            }
+        });
+        if let Some(conn) = returned_to_scope {
+            SHARED_RO.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                *slot = Some(CachedRoConn {
+                    path: self.path.clone(),
+                    file_id: self.file_id,
+                    has_all_four: self.has_all_four,
+                    conn,
+                });
             });
         }
     }
@@ -951,6 +1122,154 @@ impl Drop for PooledRo {
 thread_local! {
     static BATCH: std::cell::RefCell<Option<BatchConns>> = const { std::cell::RefCell::new(None) };
     static RO_SCOPE: std::cell::RefCell<Option<RoScopeState>> = const { std::cell::RefCell::new(None) };
+    static SHARED_RO: std::cell::RefCell<Option<CachedRoConn>> = const { std::cell::RefCell::new(None) };
+    static SHARED_RW: std::cell::RefCell<Option<CachedRwConn>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Evict this thread's idle cached SQLite connections (called when a `Repo`
+/// drops so no fd outlives the repository handle, and before destructive store
+/// operations such as `VACUUM` or `Session::open`).
+pub(crate) fn clear_thread_sqlite_caches_for_root(_root: &Utf8Path) {
+    SHARED_RO.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    SHARED_RW.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    clear_config_stamp_cache();
+}
+
+fn sqlite_ro_tables(c: &rusqlite::Connection) -> rusqlite::Result<(bool, bool)> {
+    c.query_row(
+        "SELECT COALESCE(SUM(CASE WHEN name = 'metadata' THEN 1 ELSE 0 END), 0), COUNT(*) \
+         FROM sqlite_master WHERE type = 'table' \
+         AND name IN ('metadata', 'tombstones', 'metadata_log', 'sync_state')",
+        [],
+        |r| Ok((r.get::<_, i64>(0)? > 0, r.get::<_, i64>(1)? >= 4)),
+    )
+}
+
+fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<PooledRo>, GitError> {
+    let from_scope = RO_SCOPE.with(|s| {
+        let mut s = s.borrow_mut();
+        let state = s.as_mut().filter(|st| st.path == path)?;
+        let conn = state.conn.take()?;
+        Some((state.file_id, state.has_all_four, conn))
+    });
+    if let Some((file_id, mut has_all_four, conn)) = from_scope {
+        if require_all_four && !has_all_four {
+            let (_, all_four) = sqlite_ro_tables(&conn).map_err(|e| sql_err(path, e))?;
+            has_all_four = all_four;
+            if !has_all_four {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(PooledRo {
+            path: path.to_owned(),
+            file_id,
+            has_all_four,
+            conn: Some(conn),
+        }));
+    }
+    let meta = match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            SHARED_RO.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.as_ref().is_some_and(|c| c.path == path) {
+                    *slot = None;
+                }
+            });
+            return Ok(None);
+        }
+        Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
+        Ok(m) if m.len() == 0 => {
+            SHARED_RO.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.as_ref().is_some_and(|c| c.path == path) {
+                    *slot = None;
+                }
+            });
+            return Ok(None);
+        }
+        Ok(m) => m,
+    };
+    let file_id = sqlite_file_id_from_meta(&meta);
+    let from_shared = SHARED_RO.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let matches = slot
+            .as_ref()
+            .is_some_and(|c| c.path == path && c.file_id == file_id);
+        if matches { slot.take() } else { None }
+    });
+    if let Some(CachedRoConn {
+        path,
+        file_id,
+        mut has_all_four,
+        conn,
+    }) = from_shared
+    {
+        if require_all_four && !has_all_four {
+            let (_, all_four) = sqlite_ro_tables(&conn).map_err(|e| sql_err(&path, e))?;
+            has_all_four = all_four;
+            if !has_all_four {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(PooledRo {
+            path,
+            file_id,
+            has_all_four,
+            conn: Some(conn),
+        }));
+    }
+    use rusqlite::OpenFlags;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let try_open = |spec: &str| -> rusqlite::Result<(rusqlite::Connection, bool, bool)> {
+        let c = rusqlite::Connection::open_with_flags(spec, flags)?;
+        c.busy_timeout(Duration::from_secs(5))?;
+        let (has_meta, has_all_four) = sqlite_ro_tables(&c)?;
+        Ok((c, has_meta, has_all_four))
+    };
+    let uri = |immutable: bool| {
+        let mut p = String::from("file:");
+        for ch in path.as_str().chars() {
+            match ch {
+                '%' => p.push_str("%25"),
+                '?' => p.push_str("%3f"),
+                '#' => p.push_str("%23"),
+                c => p.push(c),
+            }
+        }
+        if immutable {
+            p.push_str("?immutable=1");
+        }
+        p
+    };
+    let (conn, has_meta, has_all_four) = match try_open(&uri(false)) {
+        Ok(o) => o,
+        Err(first) => try_open(&uri(true)).map_err(|second| {
+            GitError::Store(format!(
+                "cannot open {path} read-only: {first} (and as an immutable file: {second})"
+            ))
+        })?,
+    };
+    if !has_meta || (require_all_four && !has_all_four) {
+        return Ok(None);
+    }
+    Ok(Some(PooledRo {
+        path: path.to_owned(),
+        file_id,
+        has_all_four,
+        conn: Some(conn),
+    }))
+}
+
+/// Borrow this thread's shared read-only SQLite connection for `path` (opening
+/// it once when absent or when the file's inode changed).
+pub(crate) fn borrow_shared_ro(path: &Utf8Path) -> Result<Option<PooledRo>, GitError> {
+    open_shared_ro(path, false)
 }
 
 /// While alive, [`AttestStore`]'s writes on this thread share one git-meta
@@ -977,6 +1296,7 @@ impl PendingLocalRef {
     /// Apply the compare-and-swap update after the batch transaction has
     /// committed, while still holding the exchange lock.
     pub fn commit(self, store: &AttestStore<'_>) -> Result<(), GitError> {
+        let _gix_scope = crate::gix_read::repo_scope(store.repo.root());
         store.cas_ref(
             &self.local_ref,
             Some(&self.new),
@@ -1077,6 +1397,7 @@ impl BatchGuard {
         if sync_deferred {
             let _ = db.pragma_update(None, "synchronous", "NORMAL");
         }
+        AttestStore::clear_ro_scope();
         let _ = db.busy_timeout(Duration::from_millis(100));
         let outcome = match sqlite_vacuum_plan(&db) {
             Ok(Some((before, true))) => {
@@ -1209,6 +1530,7 @@ impl BatchGuard {
             // units), and a read-only connection still open (the trait store's
             // pooled reader) cannot checkpoint when it closes last, so the log
             // stayed, and the next vci to open the store read all of it first.
+            AttestStore::clear_ro_scope();
             AttestStore::checkpoint_wal_durable(&path, &db, sync_deferred);
         } else {
             if sync_deferred {
@@ -1846,7 +2168,7 @@ fn guarded<T>(what: &str, f: impl FnOnce() -> git_meta_lib::Result<T>) -> Result
 /// `vci plan`. Values git-meta keeps as blob references are read through one
 /// `git cat-file --batch` process.
 pub struct Reader {
-    db: Option<(Utf8PathBuf, rusqlite::Connection)>,
+    db_path: Option<Utf8PathBuf>,
     root: Utf8PathBuf,
     gix_blobs: RefCell<Option<Option<crate::gix_read::BlobReader>>>,
     /// Root tree OID of `refs/{ns}/local/main`, resolved lazily for single-key
@@ -1869,7 +2191,7 @@ pub struct Reader {
 impl std::fmt::Debug for Reader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Reader")
-            .field("open", &self.db.is_some())
+            .field("open", &self.db_path.is_some())
             .finish()
     }
 }
@@ -2008,85 +2330,29 @@ struct KeyStringRow {
 
 impl Reader {
     fn open(root: &Utf8Path, db_path: Utf8PathBuf) -> Result<Self, GitError> {
-        let empty = |root: &Utf8Path| Reader {
-            db: None,
+        let has_store = open_shared_ro(&db_path, false)?.is_some();
+        Ok(Reader {
+            db_path: has_store.then_some(db_path),
             root: root.to_owned(),
             gix_blobs: RefCell::new(None),
             local_tree: RefCell::new(None),
             blobs: RefCell::new(None),
             present: RefCell::new(None),
             promised_present: RefCell::new(None),
+        })
+    }
+
+    fn borrow_db(&self) -> Result<Option<(&Utf8Path, PooledRo)>, GitError> {
+        let Some(path) = self.db_path.as_deref() else {
+            return Ok(None);
         };
-        match std::fs::metadata(&db_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(empty(root)),
-            Err(e) => {
-                return Err(GitError::Store(format!("cannot read {db_path}: {e}")));
-            }
-            Ok(m) if m.len() == 0 => return Ok(empty(root)),
-            Ok(_) => {}
-        }
-        use rusqlite::OpenFlags;
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_URI;
-        let has_table = |c: &rusqlite::Connection| -> rusqlite::Result<bool> {
-            c.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'metadata'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|n| n > 0)
-        };
-        let try_open = |spec: &str| -> rusqlite::Result<(rusqlite::Connection, bool)> {
-            let c = rusqlite::Connection::open_with_flags(spec, flags)?;
-            c.busy_timeout(Duration::from_secs(5))?;
-            let t = has_table(&c)?;
-            Ok((c, t))
-        };
-        // A read-only open of a WAL database needs its -shm file (or the
-        // right to create it); when that fails (a read-only `.git`), read
-        // the database file as it is.
-        let uri = |immutable: bool| {
-            let mut p = String::from("file:");
-            for ch in db_path.as_str().chars() {
-                match ch {
-                    '%' => p.push_str("%25"),
-                    '?' => p.push_str("%3f"),
-                    '#' => p.push_str("%23"),
-                    c => p.push(c),
-                }
-            }
-            if immutable {
-                p.push_str("?immutable=1");
-            }
-            p
-        };
-        let opened = match try_open(&uri(false)) {
-            Ok(o) => o,
-            Err(first) => try_open(&uri(true)).map_err(|second| {
-                GitError::Store(format!(
-                    "cannot open {db_path} read-only: {first} (and as an immutable file: {second})"
-                ))
-            })?,
-        };
-        match opened {
-            (c, true) => Ok(Reader {
-                db: Some((db_path, c)),
-                root: root.to_owned(),
-                gix_blobs: RefCell::new(None),
-                local_tree: RefCell::new(None),
-                blobs: RefCell::new(None),
-                present: RefCell::new(None),
-                promised_present: RefCell::new(None),
-            }),
-            (_, false) => Ok(empty(root)),
-        }
+        Ok(open_shared_ro(path, false)?.map(|db| (path, db)))
     }
 
     /// False when the repository has no git-meta store (nothing was ever
     /// attested or fetched here).
     pub fn has_store(&self) -> bool {
-        self.db.is_some()
+        self.db_path.is_some()
     }
 
     /// Look up specific `(target_type, target_value, key)` string rows via the
@@ -2097,7 +2363,7 @@ impl Reader {
         keys: &BTreeSet<(String, String, String)>,
     ) -> Result<Vec<KeyStringRow>, GitError> {
         use rusqlite::OptionalExtension as _;
-        let Some((path, db)) = &self.db else {
+        let Some((path, db)) = self.borrow_db()? else {
             return Ok(Vec::new());
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
@@ -2134,7 +2400,7 @@ impl Reader {
     }
 
     fn rows(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<Row>, GitError> {
-        let Some((path, db)) = &self.db else {
+        let Some((path, db)) = self.borrow_db()? else {
             return Ok(Vec::new());
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
@@ -2376,7 +2642,9 @@ impl Reader {
         if self.present.borrow().is_some() {
             return;
         }
-        let Some((_, db)) = &self.db else { return };
+        let Ok(Some((_, db))) = self.borrow_db() else {
+            return;
+        };
         let oids: Vec<String> = db
             .prepare("SELECT value FROM metadata WHERE is_git_ref = 1 AND is_promised = 0")
             .and_then(|mut st| {
@@ -2465,11 +2733,11 @@ impl Reader {
     /// prefix no kind has, or whose value is not a string, is foreign and
     /// left out.
     pub fn object_rows(&self) -> Result<Vec<ObjectRow>, GitError> {
-        let Some((path, db)) = &self.db else {
+        let Some((path, db)) = self.borrow_db()? else {
             return Ok(Vec::new());
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
-        object_rows_on(path, db)
+        object_rows_on(path, &db)
     }
 
     /// The keys of the run-state links on the `project` target that start
@@ -2482,11 +2750,11 @@ impl Reader {
     /// of the key read every `project` row instead, 3 ms a lookup on vex's
     /// 32,358 (2.10.0).
     pub fn run_state_keys(&self, prefix: &str) -> Result<Vec<String>, GitError> {
-        let Some((path, db)) = &self.db else {
+        let Some((path, db)) = self.borrow_db()? else {
             return Ok(Vec::new());
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
-        run_state_keys_on(path, db, prefix)
+        run_state_keys_on(path, &db, prefix)
     }
 
     /// The run-object links on the `project` target
@@ -2496,7 +2764,7 @@ impl Reader {
     /// (target, key) index. Keys that do not parse as links are foreign and
     /// left out.
     pub fn run_object_links(&self) -> Result<Vec<(String, i64)>, GitError> {
-        let Some((path, db)) = &self.db else {
+        let Some((path, db)) = self.borrow_db()? else {
             return Ok(Vec::new());
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
@@ -2543,7 +2811,7 @@ impl Reader {
     /// Every stored attestation's key, on any target, and whether its value
     /// is not fetched here yet (a promised row), values not read.
     pub fn attestation_keys_promised(&self) -> Result<Vec<(String, bool)>, GitError> {
-        let Some((path, db)) = &self.db else {
+        let Some((path, db)) = self.borrow_db()? else {
             return Ok(Vec::new());
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
@@ -2574,11 +2842,11 @@ impl Reader {
     /// attestation's key, on any target, values not read: the runs that
     /// still have a record here.
     pub fn attestation_hints(&self) -> Result<BTreeSet<String>, GitError> {
-        let Some((path, db)) = &self.db else {
+        let Some((path, db)) = self.borrow_db()? else {
             return Ok(BTreeSet::new());
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
-        attestation_hints_on(path, db)
+        attestation_hints_on(path, &db)
     }
 
     /// The stored object of this kind and id, as stored (its base64 text):
@@ -2649,7 +2917,7 @@ impl Reader {
     /// type, else `None` (no row: not held). Four index lookups per id.
     pub fn object_size_rows(&self, ids: &[&str]) -> Result<Vec<Option<ObjectSizeRow>>, GitError> {
         use rusqlite::OptionalExtension as _;
-        let Some((path, db)) = &self.db else {
+        let Some((path, db)) = self.borrow_db()? else {
             return Ok(vec![None; ids.len()]);
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
@@ -2755,7 +3023,7 @@ impl Reader {
 
     /// How many attestations are stored (values not read).
     pub fn count(&self) -> Result<usize, GitError> {
-        let Some((path, db)) = &self.db else {
+        let Some((path, db)) = self.borrow_db()? else {
             return Ok(0);
         };
         READER_QUERIES.with(|n| n.set(n.get() + 1));
@@ -2792,7 +3060,7 @@ impl Reader {
 
     /// How many values of the store have not been fetched (promised rows).
     pub fn promised(&self) -> Result<usize, GitError> {
-        let Some((path, db)) = &self.db else {
+        let Some((path, db)) = self.borrow_db()? else {
             return Ok(0);
         };
         db.query_row(
@@ -2807,7 +3075,7 @@ impl Reader {
     /// Whether the store holds at least one promised row (stops at the first
     /// matching row instead of scanning the whole table).
     fn has_promised(&self) -> Result<bool, GitError> {
-        let Some((path, db)) = &self.db else {
+        let Some((path, db)) = self.borrow_db()? else {
             return Ok(false);
         };
         db.query_row(
@@ -2820,7 +3088,7 @@ impl Reader {
 
     /// Promised keys read directly over this read-only connection.
     fn promised_keys_ro(&self) -> Result<BTreeSet<Key>, GitError> {
-        let Some((path, db)) = &self.db else {
+        let Some((path, db)) = self.borrow_db()? else {
             return Ok(BTreeSet::new());
         };
         let mut stmt = db
@@ -2851,7 +3119,7 @@ impl Reader {
 
     /// Read the local prefetch-completeness stamp `(local_commit, pack_sig)` if present.
     fn prefetch_stamp_ro(&self) -> Option<(String, String)> {
-        let (_, db) = self.db.as_ref()?;
+        let (_, db) = self.borrow_db().ok()??;
         db.query_row(
             "SELECT local_commit, pack_sig FROM vci_prefetch_stamp LIMIT 1",
             [],
@@ -2868,7 +3136,7 @@ impl Reader {
         wanted: &BTreeSet<(String, String, String)>,
         choose: &impl Fn(&[StoredEnvelope]) -> Vec<usize>,
     ) -> Result<BTreeSet<(String, String, String)>, GitError> {
-        let Some((path, db)) = &self.db else {
+        let Some((path, db)) = self.borrow_db()? else {
             return Ok(BTreeSet::new());
         };
         if wanted.is_empty() {
@@ -3916,7 +4184,7 @@ impl<'a> AttestStore<'a> {
             }
             None => {}
         }
-        let mut db = self.db_rw()?;
+        let mut db = self.db_rw_keeping_ro()?;
         if db.as_ref().is_some_and(|(_, c)| !Self::db_schema_ready(c)) {
             db = None;
         }
@@ -4446,6 +4714,7 @@ impl<'a> AttestStore<'a> {
     /// scratch git directory sharing its store: see [`ScratchGitDir`]).
     fn session_at(&self, at: &Utf8Path) -> Result<Session, GitError> {
         Self::clear_ro_scope();
+        Self::clear_rw_cache();
         let dir = self.store_dir()?;
         let _lock = self.lock_file(dir.join(SESSION_LOCK))?;
         let store_file = dir.join(STORE_FILE);
@@ -5405,7 +5674,15 @@ impl<'a> AttestStore<'a> {
     /// `NORMAL` (1 pack fsync total) while preserving full stock-git
     /// compatibility and promisor markers.
     fn index_pack_bytes(&self, pack: &[u8], promisor: bool) -> Result<(), GitError> {
-        let sync = store_sync_mode() != "OFF";
+        self.index_pack_bytes_opts(pack, promisor, store_sync_mode() != "OFF")
+    }
+
+    fn index_pack_bytes_opts(
+        &self,
+        pack: &[u8],
+        promisor: bool,
+        sync: bool,
+    ) -> Result<(), GitError> {
         if crate::gix_read::index_self_contained_pack(self.repo.root(), pack, promisor, sync)
             .is_some()
         {
@@ -5445,7 +5722,10 @@ impl<'a> AttestStore<'a> {
         let pack = pending.fetch_pack(&ids).map_err(GitError::Meta)?;
         self.ensure_no_lazy_fetch_remote()?;
         let _ = remote;
-        self.index_pack_bytes(&pack, true)
+        // Downloaded promisor blobs are a re-fetchable local cache of objects
+        // already durable on the remote; atomic rename into `objects/pack`
+        // before `.idx` creation preserves consistency without an extra fsync.
+        self.index_pack_bytes_opts(&pack, true, false)
     }
 
     /// Drop an advertisement that prefetch will not use.
@@ -6218,7 +6498,19 @@ impl<'a> AttestStore<'a> {
     /// large store that is most of what a full fetch used to download.
     pub fn hydrate_attestations(&self) -> Result<Hydration, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "hydrate_attestations");
-        if self.reader()?.promised()? == 0 {
+        let _gix_scope = crate::gix_read::repo_scope(self.repo.root());
+        let _ro_scope = self.ro_scope();
+        let has_promised = match self.db_ro()? {
+            None => false,
+            Some((path, ro)) => ro
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM metadata WHERE is_promised = 1)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|e| sql_err(&path, e))?,
+        };
+        if !has_promised {
             return Ok(Hydration::default());
         }
         let _lock = self.exchange_lock()?;
@@ -6424,7 +6716,22 @@ impl<'a> AttestStore<'a> {
             promised.len() - blobs.keys().filter(|k| have.contains(&blobs[*k])).count();
         beside_out.unresolved =
             extra.len() - extra_blobs.values().filter(|o| have.contains(*o)).count();
-        if let Some((path, db)) = self.db_rw()? {
+        if !resolve.is_empty()
+            && let Some((path, db)) = self.db_rw_keeping_ro()?
+        {
+            // Resolving `is_promised = 0` for blobs already written into
+            // `objects/pack` is a rebuildable cache update: commit under
+            // `wal_autocheckpoint = 0; synchronous = OFF`, restore defaults,
+            // and stash the RW connection so an immediately following write
+            // batch (e.g. `vci prune`) reuses the same connection and flushes
+            // everything in one `wal_checkpoint(TRUNCATE)`. If no batch
+            // follows, dropping `Repo` closes the stashed connection and
+            // SQLite's close-checkpoint truncates the WAL cleanly.
+            let restore_sync = store_sync_mode() == "NORMAL";
+            if restore_sync {
+                let _ =
+                    db.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF;");
+            }
             let tx = db.unchecked_transaction().map_err(|e| sql_err(&path, e))?;
             for (k, oid) in &resolve {
                 let n = tx
@@ -6441,6 +6748,12 @@ impl<'a> AttestStore<'a> {
                 }
             }
             tx.commit().map_err(|e| sql_err(&path, e))?;
+            if restore_sync {
+                let _ = db.execute_batch(
+                    "PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000;",
+                );
+            }
+            Self::stash_rw(path, db);
         }
         let resolved: Vec<Key> = resolve.iter().map(|(k, _)| (*k).clone()).collect();
         for k in &resolved {
@@ -6526,6 +6839,8 @@ impl<'a> AttestStore<'a> {
                 None => {
                     *s = Some(RoScopeState {
                         path,
+                        file_id: None,
+                        has_all_four: false,
                         conn: None,
                         depth: 1,
                     });
@@ -6542,6 +6857,50 @@ impl<'a> AttestStore<'a> {
                 state.conn = None;
             }
         });
+        SHARED_RO.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+
+    fn clear_rw_cache() {
+        SHARED_RW.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+
+    fn stash_rw(path: Utf8PathBuf, conn: rusqlite::Connection) {
+        let file_id = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| sqlite_file_id_from_meta(&m));
+        SHARED_RW.with(|cell| {
+            *cell.borrow_mut() = Some(CachedRwConn {
+                path,
+                file_id,
+                conn,
+            });
+        });
+    }
+
+    /// Checkpoint and truncate `.git/git-meta.sqlite-wal` when non-empty.
+    ///
+    /// Used at the end of `push` so deferred WAL frames from a preceding
+    /// `BatchGuard::finish_without_checkpoint()`, `record_post_serialize_meta`,
+    /// or `drop_old_deletion_records` are flushed durably and `-wal` is left at
+    /// `0 B`. When `-wal` is absent or already `0 B` (e.g., no-op pushes), this
+    /// does a single `stat` with zero SQLite opens and zero fsyncs.
+    fn truncate_wal_if_nonempty(&self) {
+        let Ok(path) = self.db_path() else {
+            return;
+        };
+        let wal_path = format!("{path}-wal");
+        if !std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) {
+            return;
+        }
+        Self::clear_ro_scope();
+        let Ok(Some((path, db))) = self.db_rw() else {
+            return;
+        };
+        Self::checkpoint_wal_durable(&path, &db, false);
     }
 
     /// Whether `db` has finished `git-meta-lib`'s schema migrations (current
@@ -6724,6 +7083,7 @@ impl<'a> AttestStore<'a> {
         GitError,
     > {
         Self::clear_ro_scope();
+        Self::clear_rw_cache();
         let path = self.db_path()?;
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > 8192) {
             let db = rusqlite::Connection::open(&path).map_err(|e| sql_err(&path, e))?;
@@ -6816,9 +7176,36 @@ impl<'a> AttestStore<'a> {
     /// A read-write connection to the store, `None` when there is none yet.
     fn db_rw(&self) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
         Self::clear_ro_scope();
+        self.db_rw_inner()
+    }
+
+    fn db_rw_keeping_ro(&self) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
+        self.db_rw_inner()
+    }
+
+    fn db_rw_inner(&self) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
         let path = self.db_path()?;
-        if !path.exists() {
-            return Ok(None);
+        let meta = match std::fs::metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Self::clear_rw_cache();
+                return Ok(None);
+            }
+            Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
+            Ok(m) => m,
+        };
+        let file_id = sqlite_file_id_from_meta(&meta);
+        let cached = SHARED_RW.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let matches = slot
+                .as_ref()
+                .is_some_and(|c| c.path == path && c.file_id == file_id);
+            if matches { slot.take() } else { None }
+        });
+        if let Some(CachedRwConn { path, conn, .. }) = cached {
+            let sync = store_sync_mode();
+            conn.pragma_update(None, "synchronous", sync)
+                .map_err(|e| sql_err(&path, e))?;
+            return Ok(Some((path, conn)));
         }
         let db = rusqlite::Connection::open(&path).map_err(|e| sql_err(&path, e))?;
         db.busy_timeout(Duration::from_secs(5))
@@ -6847,75 +7234,7 @@ impl<'a> AttestStore<'a> {
     /// A read-only connection to the store, `None` when there is none yet.
     fn db_ro(&self) -> Result<Option<(Utf8PathBuf, PooledRo)>, GitError> {
         let path = self.db_path()?;
-        let cached = RO_SCOPE.with(|s| {
-            let mut s = s.borrow_mut();
-            s.as_mut()
-                .filter(|state| state.path == path)
-                .and_then(|state| state.conn.take())
-        });
-        if let Some(db) = cached {
-            return Ok(Some((
-                path.clone(),
-                PooledRo {
-                    path,
-                    conn: Some(db),
-                },
-            )));
-        }
-        match std::fs::metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
-            Ok(m) if m.len() == 0 => return Ok(None),
-            Ok(_) => {}
-        }
-        use rusqlite::OpenFlags;
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_URI;
-        let has_table = |c: &rusqlite::Connection| -> rusqlite::Result<bool> {
-            c.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('metadata', 'tombstones', 'metadata_log', 'sync_state')",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|n| n >= 4)
-        };
-        let try_open = |spec: &str| -> rusqlite::Result<(rusqlite::Connection, bool)> {
-            let c = rusqlite::Connection::open_with_flags(spec, flags)?;
-            c.busy_timeout(Duration::from_secs(5))?;
-            let t = has_table(&c)?;
-            Ok((c, t))
-        };
-        let uri = |immutable: bool| {
-            let mut p = String::from("file:");
-            for ch in path.as_str().chars() {
-                match ch {
-                    '%' => p.push_str("%25"),
-                    '?' => p.push_str("%3f"),
-                    '#' => p.push_str("%23"),
-                    c => p.push(c),
-                }
-            }
-            if immutable {
-                p.push_str("?immutable=1");
-            }
-            p
-        };
-        let (db, exists) = match try_open(&uri(false)) {
-            Ok(o) => o,
-            Err(first) => try_open(&uri(true)).map_err(|second| {
-                GitError::Store(format!(
-                    "cannot open {path} read-only: {first} (and as an immutable file: {second})"
-                ))
-            })?,
-        };
-        Ok(exists.then_some((
-            path.clone(),
-            PooledRo {
-                path,
-                conn: Some(db),
-            },
-        )))
+        Ok(open_shared_ro(&path, true)?.map(|db| (path, db)))
     }
 
     /// The local commit the store is known to cover (2.7.5): every value of
@@ -8118,12 +8437,36 @@ impl<'a> AttestStore<'a> {
 
     /// The keys of the store's promised rows.
     fn promised_keys(&self) -> Result<BTreeSet<Key>, GitError> {
-        Ok(self
-            .store_rows()?
-            .into_iter()
-            .filter(|(_, (_, p))| *p)
-            .map(|(k, _)| k)
-            .collect())
+        let Some((path, db)) = self.db_ro()? else {
+            return Ok(BTreeSet::new());
+        };
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT target_type, target_value, key FROM metadata
+                 WHERE source_ref IS NULL AND is_promised = 1",
+            )
+            .map_err(|e| sql_err(&path, e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| sql_err(&path, e))?;
+        let mut out = BTreeSet::new();
+        for r in rows {
+            let (ty, value, key) = r.map_err(|e| sql_err(&path, e))?;
+            if let Ok(target_type) = TargetType::from_str(&ty) {
+                out.insert(Key {
+                    target_type,
+                    target_value: value,
+                    key,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Whether the store has no value row at all (or cannot say: `false`).
@@ -8271,26 +8614,30 @@ impl<'a> AttestStore<'a> {
         new_oid: Option<&str>,
         carry_complete: bool,
         local_complete_hint: Option<&str>,
+        checkpoint_after: bool,
     ) {
-        let Ok(Some((_, db))) = self.db_rw() else {
+        let Ok(Some((path, db))) = self.db_rw() else {
             return;
         };
         // All three fields (`sync_state.last_materialized`, `vci_complete`,
         // `vci_cover`) are idempotent/rebuildable post-serialize markers:
         // committing them to the checksummed WAL with `wal_autocheckpoint = 0`
-        // and `synchronous = OFF` eliminates a second SQLite WAL sync cycle in
-        // `vci push` (after `collect_objects`) without risking main-DB writes
-        // under `synchronous = OFF`.
+        // and `synchronous = OFF` avoids a double WAL sync cycle. When no
+        // `materialize_lazy` follows (`checkpoint_after`), flush and truncate
+        // the WAL once on this same connection so deferred frames (e.g. from
+        // `BatchGuard::finish_without_checkpoint`) leave `0 B` WAL on exit.
         let restore_sync = store_sync_mode() == "NORMAL";
         if restore_sync {
             let _ = db.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF;");
         }
-        // Prevent SQLite's implicit close-checkpoint when `db` drops as the
-        // last open connection after writing only rebuildable markers.
-        let _ = db.set_db_config(
-            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-            true,
-        );
+        if !checkpoint_after {
+            // Prevent SQLite's implicit close-checkpoint when `db` drops as the
+            // last open connection before an immediately following materialize.
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
+        }
         if let Ok(tx) =
             rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
         {
@@ -8312,7 +8659,9 @@ impl<'a> AttestStore<'a> {
             }
             let _ = tx.commit();
         }
-        if restore_sync {
+        if checkpoint_after {
+            Self::checkpoint_wal_durable(&path, &db, restore_sync);
+        } else if restore_sync {
             let _ = db.pragma_update(None, "synchronous", "NORMAL");
         }
     }
@@ -8735,30 +9084,7 @@ impl<'a> AttestStore<'a> {
     /// repository or an object cannot be read here) sends the caller to
     /// git.
     fn present_sizes_in_process(&self, oids: &BTreeSet<String>) -> Option<BTreeMap<String, u64>> {
-        use gix::objs::FindHeader as _;
-        let repo = gix::open_opts(
-            self.repo.root().as_std_path(),
-            gix::open::Options::isolated(),
-        )
-        .ok()?;
-        let mut odb = repo.objects.clone();
-        // An object the indexes read now do not hold is not here: no
-        // second look at the disk for it (the default looks again).
-        odb.refresh_never();
-        let mut out = BTreeMap::new();
-        for o in oids {
-            let id = gix::ObjectId::from_hex(o.as_bytes()).ok()?;
-            match odb.try_header(&id) {
-                Ok(Some(h)) => {
-                    if h.kind == gix::objs::Kind::Blob {
-                        out.insert(o.clone(), h.size);
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => return None,
-            }
-        }
-        Some(out)
+        crate::gix_read::present_blob_sizes(self.repo.root(), oids)
     }
 
     /// Try to fetch `oids` in one protocol v2 session (`fetch_v2::try_fetch_blobs`).
@@ -8773,7 +9099,11 @@ impl<'a> AttestStore<'a> {
         };
         let oid_strs: Vec<&str> = oids.iter().map(|o| o.as_str()).collect();
         let mut ensure_promisor = || self.ensure_no_lazy_fetch_remote();
-        let index_pack = |pack: &[u8], promisor: bool| self.index_pack_bytes(pack, promisor);
+        // Downloaded promisor blobs are a re-fetchable local cache of objects
+        // already durable on the remote; atomic rename into `objects/pack`
+        // before `.idx` creation preserves consistency without an extra fsync.
+        let index_pack =
+            |pack: &[u8], promisor: bool| self.index_pack_bytes_opts(pack, promisor, false);
         crate::fetch_v2::try_fetch_blobs(
             self.repo.root(),
             remote,
@@ -11072,6 +11402,7 @@ impl<'a> AttestStore<'a> {
         prev_hint: Option<&str>,
         local_complete_hint: Option<&str>,
         commit_parent_override: Option<&str>,
+        checkpoint_after: bool,
     ) -> Result<(bool, Option<String>, bool), GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "serialize_checked");
         let _gix_scope = crate::gix_read::repo_scope(self.repo.root());
@@ -11103,6 +11434,7 @@ impl<'a> AttestStore<'a> {
                     Some(now),
                     used_fast,
                     local_complete_hint,
+                    checkpoint_after,
                 );
             } else {
                 let mark_complete = used_fast
@@ -11116,7 +11448,7 @@ impl<'a> AttestStore<'a> {
             return Ok((true, current, used_fast));
         }
         if let Some(ts) = fast_serialized_at {
-            self.record_post_serialize_meta(ts, None, None, false, None);
+            self.record_post_serialize_meta(ts, None, None, false, None, checkpoint_after);
         }
         Ok((false, current, false))
     }
@@ -13095,6 +13427,7 @@ impl<'a> AttestStore<'a> {
                 local_initial.as_deref(),
                 deferred_local_complete.as_deref(),
                 push_parent_override,
+                !found || unchanged,
             )?;
             if moved {
                 deferred_local_complete = None;
@@ -13278,6 +13611,7 @@ impl<'a> AttestStore<'a> {
                     local_initial.as_deref(),
                     deferred_local_complete.as_deref(),
                     None,
+                    false,
                 )?;
                 if moved {
                     deferred_local_complete = None;
@@ -13494,6 +13828,7 @@ impl<'a> AttestStore<'a> {
                         None,
                         deferred_local_complete.as_deref(),
                         None,
+                        true,
                     )?
                     .0;
                 if moved {
@@ -13998,6 +14333,7 @@ impl<'a> AttestStore<'a> {
             }
         }
         let _lock = self.exchange_lock()?;
+        let _gix_scope = crate::gix_read::repo_scope(self.repo.root());
         let ns = self.namespace()?;
         let local_ref = format!("refs/{ns}/local/main");
         let remote_ref = format!("refs/{ns}/remotes/main");
@@ -17647,12 +17983,15 @@ impl<'a> AttestStore<'a> {
         // Whether a failed push already fetched every deletion record of
         // the pushed tree this clone lacks (see below).
         let mut fetched_tombstones = false;
-        let done = |status, report: Report, rewritten: bool| PushOutcome {
-            remote: name.clone(),
-            status,
-            warnings: report.warnings,
-            notes: report.notes,
-            rewritten,
+        let done = |status, report: Report, rewritten: bool| {
+            self.truncate_wal_if_nonempty();
+            PushOutcome {
+                remote: name.clone(),
+                status,
+                warnings: report.warnings,
+                notes: report.notes,
+                rewritten,
+            }
         };
         let mut attempt: u32 = 0;
         // Rounds that merged again because the remote moved, without
