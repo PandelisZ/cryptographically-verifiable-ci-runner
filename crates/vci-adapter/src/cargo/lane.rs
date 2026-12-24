@@ -34,17 +34,20 @@
 //! first.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::process::Stdio;
 use std::sync::{Mutex, mpsc};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Artifact, BuildRun, CargoAdapter, Dependency, LIB_KINDS, Locked, Package, PkgId, RunCtx,
-    UnitKind, cfgexpr, child_vars, default_features, exec, lock, manifest_arg, parse_pkgid,
-    parse_unit, receipt, rustc_info, rustc_sysroot, split_messages, unit_result,
+    Artifact, ArtifactDocMeta, BuildRun, CargoAdapter, Dependency, LIB_KINDS, Locked, Package,
+    ParsedMessage, PkgId, RunCtx, UnitKind, cfgexpr, child_vars, default_features, exe_name, exec,
+    has_custom_rustdoc_config, is_rustup_proxy, lock, manifest_arg, parse_message_line,
+    parse_pkgid, parse_unit, receipt, rustc_info, rustc_sysroot, split_messages, unit_result,
 };
+use crate::pytest::{NativeBinaryIdentity, native_binary_identity_at};
 use crate::vitest::describe;
 use crate::{AdapterError, ChildEnv, Observed};
 
@@ -1258,6 +1261,114 @@ impl OverlapCtx {
     }
 }
 
+/// An eligible pure-leaf `#doc` unit that can launch direct `rustdoc --test`
+/// immediately when `warm_up_group` streams its non-test `lib` artifact.
+struct PendingStreamDoc {
+    pkg_idx: usize,
+    lock_idx: usize,
+    canon_dir: Utf8PathBuf,
+    pkg_dir: Utf8PathBuf,
+    graph: PkgFeatureGraph,
+    rustdoc: Utf8PathBuf,
+    rustdoc_id: NativeBinaryIdentity,
+}
+
+/// A completed direct `rustdoc --test` overlapped with `warm_up_group`.
+struct StreamedDocResult {
+    canon_dir: Utf8PathBuf,
+    graph: PkgFeatureGraph,
+    lib_art: Artifact,
+    doc_spec: receipt::DocSpec,
+    ran: exec::Ran,
+    rustc_used: Option<String>,
+}
+
+fn manifest_has_no_lints_or_profiles(path: &Utf8Path, check_workspace_lints: bool) -> bool {
+    let Ok(text) = std::fs::read_to_string(path.as_std_path()) else {
+        return false;
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(&text) else {
+        return false;
+    };
+    if table.contains_key("lints") || table.contains_key("profile") {
+        return false;
+    }
+    if check_workspace_lints
+        && table
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|w| w.contains_key("lints"))
+    {
+        return false;
+    }
+    true
+}
+
+fn build_leaf_doc_spec(
+    pending: &PendingStreamDoc,
+    art: &Artifact,
+    meta: &ArtifactDocMeta,
+    ctx: &RunCtx,
+) -> Option<receipt::DocSpec> {
+    let edition = meta.edition.as_deref().filter(|s| !s.is_empty())?;
+    let src_path = meta.src_path.as_ref()?;
+    let rlib = art
+        .filenames
+        .iter()
+        .find(|f| f.as_str().ends_with(".rlib"))?;
+    let crate_name = art.target_name.replace('-', "_");
+    if crate_name.is_empty() {
+        return None;
+    }
+    let test_src = src_path
+        .strip_prefix(&ctx.ws.root)
+        .map(Utf8Path::as_str)
+        .unwrap_or(src_path.as_str())
+        .to_owned();
+    let deps_dir = ctx.target_dir.join("debug").join("deps");
+    let args = vec![
+        format!("--edition={edition}"),
+        "--crate-type".into(),
+        "lib".into(),
+        "--color".into(),
+        "auto".into(),
+        "--crate-name".into(),
+        crate_name.clone(),
+        "--test".into(),
+        test_src,
+        "--test-run-directory".into(),
+        pending.pkg_dir.to_string(),
+        "--extern".into(),
+        format!("{crate_name}={rlib}"),
+        "-L".into(),
+        format!("dependency={deps_dir}"),
+        "-C".into(),
+        "embed-bitcode=no".into(),
+        "--check-cfg".into(),
+        "cfg(docsrs,test)".into(),
+        "--check-cfg".into(),
+        "cfg(feature, values())".into(),
+        "--error-format".into(),
+        "json".into(),
+    ];
+    Some(receipt::DocSpec {
+        rustdoc: pending.rustdoc.clone(),
+        rustdoc_id: pending.rustdoc_id.clone(),
+        args,
+        crate_name,
+    })
+}
+
+fn group_may_compile_doc(group: &WarmUpGroup, pending: &PendingStreamDoc) -> bool {
+    group.items.iter().any(|item| {
+        item.canon_dir == pending.canon_dir
+            || match &item.graph {
+                MemberGraph::Resolved(g) => g.reach.contains(&pending.lock_idx),
+                MemberGraph::Opaque => false,
+            }
+    })
+}
+
 impl CargoAdapter {
     /// Build and run `files` (unit ids relative to the project dir): the
     /// cargo lane on this thread, the execution pool on others. Per unit, in
@@ -1286,7 +1397,20 @@ impl CargoAdapter {
         let (tx, rx) = mpsc::channel::<Prepared>();
         let rx = Mutex::new(rx);
         let mut fresh_records: Vec<FreshBuildRecord> = Vec::new();
+        let needs_proxy_env = ctx.cargo_exe.1
+            && ctx.proxy_env.get().is_none()
+            && (files
+                .iter()
+                .any(|f| parse_unit(f).is_some_and(|(_, k)| k != UnitKind::Doc))
+                || pre_warmed
+                    .as_ref()
+                    .is_some_and(|w| !w.docs_by_dir.is_empty()));
         let lane = std::thread::scope(|s| {
+            if needs_proxy_env {
+                s.spawn(|| {
+                    let _ = self.resolve_proxy_env(env, ctx);
+                });
+            }
             for _ in 0..workers {
                 s.spawn(|| {
                     loop {
@@ -1501,13 +1625,26 @@ impl CargoAdapter {
         // Phase 2: Clean dirty packages and compile them on the lane thread
         // concurrently with any Phase 1 units already running in the pool.
         if !dirty_to_clean.is_empty() {
-            let block = self.clean(dirty_to_clean, env, ctx)?;
+            let block = self.clean(dirty_to_clean, env, ctx, false)?;
             let _ = std::io::stderr().write_all(&block);
         }
-        self.warm_up_items(warm_up_items, env, ctx, collect, &mut warmed, fresh_records)?;
+        let mut pending_docs =
+            self.collect_streamable_docs(files, env, ctx, &warmed, &warm_up_items, &gctx);
+        let mut streamed_docs: BTreeMap<Utf8PathBuf, StreamedDocResult> = BTreeMap::new();
+        self.warm_up_items(
+            warm_up_items,
+            env,
+            ctx,
+            collect,
+            &mut warmed,
+            fresh_records,
+            &mut pending_docs,
+            &mut streamed_docs,
+        )?;
 
         // Phase 3:
-        // 1. Dispatch newly warmed units (just built in Phase 2).
+        // 1. Dispatch newly warmed units (just built in Phase 2) and any
+        //    overlapped `#doc` units already completed during warm-up.
         // 2. Run `self.prepare` for all remaining non-warmed / uncached `#doc` /
         //    fallback units so every `cargo` build exits before any held-back
         //    verified unit runs.
@@ -1529,6 +1666,11 @@ impl CargoAdapter {
                     self.try_prepare_verified_doc(idx, unit, env, ctx, collect, &warmed)
                 {
                     held_back_docs.push(p);
+                } else if let Some(done) = streamed_docs.remove(&canon_dir) {
+                    let p = self.prepare_streamed_doc(idx, unit, &pkg_rel, done, ctx, collect);
+                    if tx.send(p).is_err() {
+                        return Ok(());
+                    }
                 } else {
                     deferred.push((idx, unit.as_str()));
                 }
@@ -1611,11 +1753,203 @@ impl CargoAdapter {
         items
     }
 
+    /// Identify unverified `#doc` units that belong to pure zero-dep,
+    /// zero-feature, zero-build-script library crates and whose non-test `lib`
+    /// artifact will be compiled by `warm_up_items`. Returns empty (fail-closed
+    /// to `cargo test --doc`) whenever any custom rustdoc/rustc/profile/lints
+    /// config could affect `rustdoc --test` arguments.
+    fn collect_streamable_docs<F: Fn(&Utf8Path) -> Utf8PathBuf>(
+        &self,
+        files: &[String],
+        env: &ChildEnv,
+        ctx: &RunCtx,
+        warmed: &Warmed,
+        warm_up_items: &[WarmUpItem],
+        gctx: &GraphCtx<'_, F>,
+    ) -> BTreeMap<String, PendingStreamDoc> {
+        let mut out = BTreeMap::new();
+        if !cfg!(unix)
+            || warm_up_items.is_empty()
+            || ctx.has_build_dir
+            || receipt::build_cache_disabled(env)
+            || !ctx.probe.rustflags.is_empty()
+            || !ctx.config.taints.is_empty()
+        {
+            return out;
+        }
+        let cfg_files = &ctx.shared_ctx.cargo_configs(env).files;
+        if has_custom_rustdoc_config(env, cfg_files) {
+            return out;
+        }
+        if !manifest_has_no_lints_or_profiles(&ctx.ws.root.join("Cargo.toml"), true) {
+            return out;
+        }
+        let rustdoc = ctx.probe.sysroot.join("bin").join(exe_name("rustdoc"));
+        let Some(rustdoc_id) = native_binary_identity_at(rustdoc.as_std_path()) else {
+            return out;
+        };
+        if is_rustup_proxy(&rustdoc_id) {
+            return out;
+        }
+        for f in files {
+            let Some((pkg_rel, kind)) = parse_unit(f) else {
+                continue;
+            };
+            if kind != UnitKind::Doc {
+                continue;
+            }
+            let canon_dir = ctx.canon(&self.project_dir.join(&pkg_rel));
+            if warmed.docs_by_dir.contains_key(&canon_dir) {
+                continue;
+            }
+            let Some(&pkg_idx) = ctx.members.get(&canon_dir) else {
+                continue;
+            };
+            let pkg = &ctx.ws.meta.packages[pkg_idx];
+            if out.contains_key(&pkg.id)
+                || !pkg.dependencies.is_empty()
+                || !pkg.features.is_empty()
+                || pkg
+                    .targets
+                    .iter()
+                    .any(|t| t.kind.iter().any(|k| k == "custom-build"))
+            {
+                continue;
+            }
+            let lib_targets: Vec<_> = pkg
+                .targets
+                .iter()
+                .filter(|t| t.kind.iter().any(|k| LIB_KINDS.contains(&k.as_str())))
+                .collect();
+            if lib_targets.len() != 1
+                || !lib_targets[0].doctest
+                || lib_targets[0].kind.len() != 1
+                || lib_targets[0].kind[0] != "lib"
+            {
+                continue;
+            }
+            let manifest_path = Utf8Path::new(&pkg.manifest_path);
+            let Some(pkg_dir) = manifest_path.parent() else {
+                continue;
+            };
+            if !manifest_has_no_lints_or_profiles(manifest_path, false) {
+                continue;
+            }
+            let Some(lock_idx) = member_lock_index(pkg, &ctx.lock) else {
+                continue;
+            };
+            let MemberGraph::Resolved(graph) = analyze_member_graph(pkg_idx, gctx) else {
+                continue;
+            };
+            let will_compile = warm_up_items.iter().any(|item| {
+                item.canon_dir == canon_dir
+                    || match &item.graph {
+                        MemberGraph::Resolved(g) => g.reach.contains(&lock_idx),
+                        MemberGraph::Opaque => false,
+                    }
+            });
+            if !will_compile {
+                continue;
+            }
+            out.insert(
+                pkg.id.clone(),
+                PendingStreamDoc {
+                    pkg_idx,
+                    lock_idx,
+                    canon_dir,
+                    pkg_dir: pkg_dir.to_owned(),
+                    graph,
+                    rustdoc: rustdoc.clone(),
+                    rustdoc_id: rustdoc_id.clone(),
+                },
+            );
+        }
+        out
+    }
+
+    fn leaf_doc_exec_spec(
+        &self,
+        pkg: &Package,
+        doc_spec: &receipt::DocSpec,
+        env: &ChildEnv,
+        ctx: &RunCtx,
+    ) -> exec::Spec {
+        let sysroot = &ctx.probe.sysroot;
+        let te = exec::TestEnv {
+            cargo_exe: ctx.cargo_exe.0.clone(),
+            pkg: pkg.fields(),
+            bins: vec![],
+            out_dir: None,
+            script_env: vec![],
+            linked_paths: vec![],
+            root_output: ctx.target_dir.join("debug"),
+            sysroot_libdir: sysroot
+                .join("lib/rustlib")
+                .join(&ctx.probe.versions.rust_host)
+                .join("lib"),
+            rustup_lib: ctx.cargo_exe.1.then(|| sysroot.join("lib")),
+            crate_name: Some(doc_spec.crate_name.clone()),
+            config_env: ctx.config_env.clone(),
+            proxy_env: self.resolve_proxy_env(env, ctx).to_vec(),
+        };
+        let var = |k: &str| Self::child_var_raw(env, k);
+        exec::Spec {
+            exe: doc_spec.rustdoc.clone(),
+            args: doc_spec.args.clone(),
+            cwd: ctx.ws.root.clone(),
+            vars: te.vars(std::env::consts::OS, &var),
+        }
+    }
+
+    fn prepare_streamed_doc(
+        &self,
+        idx: usize,
+        unit: &str,
+        pkg_rel: &str,
+        done: StreamedDocResult,
+        ctx: &RunCtx,
+        collect: bool,
+    ) -> Prepared {
+        let mut o = Observed {
+            shared_group: None,
+            test_id: unit.to_owned(),
+            root: self.project_dir.to_string(),
+            adapter: "cargo".into(),
+            collector: "cargo".into(),
+            runner_version: ctx.probe.versions.runner.clone(),
+            ..Default::default()
+        };
+        if collect && let Some(used) = done.rustc_used {
+            o.runner_version = used;
+        }
+        let mut block = format!(
+            "vci: overlapped doc-test: cargo test --locked --manifest-path {} --doc\n",
+            manifest_arg(pkg_rel),
+        )
+        .into_bytes();
+        block.extend_from_slice(done.ran.header.as_bytes());
+        block.extend_from_slice(&done.ran.stderr);
+        block.extend_from_slice(done.ran.stdout.as_bytes());
+        Prepared {
+            idx,
+            o,
+            arts: vec![done.lib_art],
+            runs: vec![],
+            block,
+            step: Step::Ran {
+                code: Some(0),
+                text: done.ran.stdout,
+                elapsed: done.ran.elapsed_ms,
+            },
+        }
+    }
+
     /// Warm-up builds of requested packages with non-doc units, grouped by
     /// identical build config and compatible feature unification so compatible
     /// workspace members compile in one parallel `cargo test --no-run -p ...`
     /// invocation. Captures each successful batch's JSON messages for
     /// [`Self::try_prepare_warmed`].
+    #[allow(clippy::too_many_arguments)]
     fn warm_up_items(
         &self,
         items: Vec<WarmUpItem>,
@@ -1624,6 +1958,8 @@ impl CargoAdapter {
         collect: bool,
         warmed: &mut Warmed,
         fresh_records: &mut Vec<FreshBuildRecord>,
+        pending_docs: &mut BTreeMap<String, PendingStreamDoc>,
+        streamed_docs: &mut BTreeMap<Utf8PathBuf, StreamedDocResult>,
     ) -> Result<(), AdapterError> {
         let groups = partition_warm_up_groups(items);
         if groups.is_empty() {
@@ -1631,7 +1967,16 @@ impl CargoAdapter {
         }
         let _span = vci_core::span!(info, "vci.cargo.warm_up", groups = groups.len());
         for group in groups {
-            if !self.warm_up_group(&group, env, ctx, collect, warmed, fresh_records)? {
+            if !self.warm_up_group(
+                &group,
+                env,
+                ctx,
+                collect,
+                warmed,
+                fresh_records,
+                pending_docs,
+                streamed_docs,
+            )? {
                 break;
             }
         }
@@ -1641,6 +1986,7 @@ impl CargoAdapter {
     /// Run one warm-up group (`--manifest-path` when solo, `-p ...` when
     /// multi-package); returns `false` only when a temporary directory cannot
     /// be created.
+    #[allow(clippy::too_many_arguments)]
     fn warm_up_group(
         &self,
         group: &WarmUpGroup,
@@ -1649,6 +1995,8 @@ impl CargoAdapter {
         collect: bool,
         warmed: &mut Warmed,
         fresh_records: &mut Vec<FreshBuildRecord>,
+        pending_docs: &mut BTreeMap<String, PendingStreamDoc>,
+        streamed_docs: &mut BTreeMap<Utf8PathBuf, StreamedDocResult>,
     ) -> Result<bool, AdapterError> {
         let is_solo = group.items.len() == 1;
         let _span = vci_core::span!(
@@ -1683,17 +2031,100 @@ impl CargoAdapter {
                 .arg("--target-dir")
                 .arg(ctx.target_dir.as_str())
                 .env("TMPDIR", tmp.path());
-            let out = cmd.output().map_err(|e| self.not_installed("cargo", e))?;
-            let (arts, runs, _) = split_messages(&String::from_utf8_lossy(&out.stdout));
+
+            let stream_docs = !retried
+                && pending_docs
+                    .values()
+                    .any(|p| group_may_compile_doc(group, p));
+            let (status, stderr_bytes, arts, runs, spec_docs) = if stream_docs {
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                let mut child = cmd.spawn().map_err(|e| self.not_installed("cargo", e))?;
+                let mut child_stdout = child.stdout.take().expect("piped stdout");
+                let mut child_stderr = child.stderr.take().expect("piped stderr");
+                let mut arts = Vec::new();
+                let mut runs = Vec::new();
+                let (stderr_bytes, spec_docs) = std::thread::scope(|sc| {
+                    let stderr_handle = sc.spawn(move || {
+                        let mut buf = Vec::new();
+                        let _ = child_stderr.read_to_end(&mut buf);
+                        buf
+                    });
+                    let mut doc_handles = Vec::new();
+                    let reader = BufReader::new(&mut child_stdout);
+                    for line in reader.lines() {
+                        let Ok(line) = line else { break };
+                        match parse_message_line(&line) {
+                            ParsedMessage::Artifact(art, meta) => {
+                                if !art.test_profile
+                                    && !art.fresh
+                                    && art.kind.len() == 1
+                                    && art.kind[0] == "lib"
+                                    && meta.crate_types.len() == 1
+                                    && meta.crate_types[0] == "lib"
+                                    && meta.doctest
+                                    && art.features.is_empty()
+                                    && let Some(pending) = pending_docs.remove(&art.package_id)
+                                    && let Some(doc_spec) =
+                                        build_leaf_doc_spec(&pending, &art, &meta, ctx)
+                                {
+                                    let pkg = &ctx.ws.meta.packages[pending.pkg_idx];
+                                    let lib_art = art.clone();
+                                    doc_handles.push(sc.spawn(move || {
+                                        let _ds = vci_core::span!(
+                                            info,
+                                            "vci.cargo.overlapped_doc",
+                                            crate_name = doc_spec.crate_name.clone()
+                                        );
+                                        let spec =
+                                            self.leaf_doc_exec_spec(pkg, &doc_spec, env, ctx);
+                                        match exec::run(&spec, env) {
+                                            Ok(ran) if ran.success => Some(StreamedDocResult {
+                                                canon_dir: pending.canon_dir,
+                                                graph: pending.graph,
+                                                lib_art,
+                                                doc_spec,
+                                                ran,
+                                                rustc_used: None,
+                                            }),
+                                            _ => None,
+                                        }
+                                    }));
+                                }
+                                arts.push(art);
+                            }
+                            ParsedMessage::BuildRun(r) => runs.push(r),
+                            ParsedMessage::OtherJson | ParsedMessage::Text => {}
+                        }
+                    }
+                    let stderr_bytes = stderr_handle
+                        .join()
+                        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+                    let mut done = Vec::new();
+                    for h in doc_handles {
+                        if let Some(res) = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+                        {
+                            done.push(res);
+                        }
+                    }
+                    (stderr_bytes, done)
+                });
+                let status = child.wait().map_err(|e| self.not_installed("cargo", e))?;
+                (status, stderr_bytes, arts, runs, spec_docs)
+            } else {
+                let out = cmd.output().map_err(|e| self.not_installed("cargo", e))?;
+                let (arts, runs, _) = split_messages(&String::from_utf8_lossy(&out.stdout));
+                (out.status, out.stderr, arts, runs, Vec::new())
+            };
+
             let mut block = format!(
                 "vci: warm-up build: {} (exit {})\n",
                 describe(&cmd),
-                out.status
+                status
                     .code()
                     .map_or_else(|| "signal".to_owned(), |c| c.to_string())
             )
             .into_bytes();
-            block.extend_from_slice(&out.stderr);
+            block.extend_from_slice(&stderr_bytes);
             if collect && !retried {
                 let reused = self.reused_repo_packages(&arts, ctx);
                 if !reused.is_empty() {
@@ -1709,12 +2140,12 @@ impl CargoAdapter {
                         )
                         .as_bytes(),
                     );
-                    block.extend(self.clean(&reused, env, ctx)?);
+                    block.extend(self.clean(&reused, env, ctx, true)?);
                     let _ = std::io::stderr().write_all(&block);
                     continue;
                 }
             }
-            if !out.status.success() {
+            if !status.success() {
                 block.extend_from_slice(
                     b"vci: the warm-up build failed; each unit's own build compiles what it needs\n",
                 );
@@ -1724,6 +2155,26 @@ impl CargoAdapter {
                 } else {
                     (None, rustc_sysroot(&ctx.target_dir))
                 };
+                let sysroot_matches = used_sysroot
+                    .as_deref()
+                    .is_none_or(|s| s == ctx.probe.sysroot);
+                if sysroot_matches {
+                    for mut res in spec_docs {
+                        res.rustc_used = rustc_used_val.clone();
+                        if collect {
+                            fresh_records.push(FreshBuildRecord {
+                                canon_dir: res.canon_dir.clone(),
+                                graph: res.graph.clone(),
+                                arts: vec![res.lib_art.clone()],
+                                runs: vec![],
+                                rustc_used: rustc_used_val.clone(),
+                                is_root_test: false,
+                                doc_spec: Some(res.doc_spec.clone()),
+                            });
+                        }
+                        streamed_docs.insert(res.canon_dir.clone(), res);
+                    }
+                }
                 if collect {
                     for item in &group.items {
                         if let MemberGraph::Resolved(g) = &item.graph {
@@ -1999,7 +2450,7 @@ impl CargoAdapter {
                         )
                         .as_bytes(),
                     );
-                    p.block.extend(self.clean(&reused, env, ctx)?);
+                    p.block.extend(self.clean(&reused, env, ctx, true)?);
                     continue;
                 }
                 // The rustc cargo actually built with; `vci run` refuses the
@@ -2137,7 +2588,7 @@ impl CargoAdapter {
             rustup_lib: ctx.cargo_exe.1.then(|| sysroot.join("lib")),
             crate_name: None,
             config_env: ctx.config_env.clone(),
-            proxy_env: ctx.proxy_env.clone(),
+            proxy_env: self.resolve_proxy_env(env, ctx).to_vec(),
         };
         let var = |k: &str| Self::child_var_raw(env, k);
         Ok(exec::Spec {
@@ -2182,7 +2633,7 @@ impl CargoAdapter {
             rustup_lib: ctx.cargo_exe.1.then(|| sysroot.join("lib")),
             crate_name: Some(doc.doc_spec.crate_name.clone()),
             config_env: ctx.config_env.clone(),
-            proxy_env: ctx.proxy_env.clone(),
+            proxy_env: self.resolve_proxy_env(env, ctx).to_vec(),
         };
         let var = |k: &str| Self::child_var_raw(env, k);
         Ok(exec::Spec {
@@ -3238,5 +3689,141 @@ mod tests {
             warm_up_reach: BTreeSet::new(),
         };
         assert!(!ov_opaque.can_overlap(&[c_art], Some(&c_graph), true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streamed_cold_doc_overlaps_warm_up_matches_stock_cargo_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join("a/src")).unwrap();
+        std::fs::create_dir_all(ws.join("b/src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/src/lib.rs"),
+            "/// ```\n/// assert_eq!(a::add(2, 3), 5);\n/// ```\npub fn add(x: i32, y: i32) -> i32 { x + y }\n#[test] fn t_a() { assert_eq!(add(1, 2), 3); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("b/Cargo.toml"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ndoctest = false\n[dependencies]\na = { path = \"../a\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("b/src/lib.rs"),
+            "#[test] fn t_b() { assert_eq!(a::add(4, 5), 9); }\n",
+        )
+        .unwrap();
+        assert!(
+            Command::new("cargo")
+                .args(["generate-lockfile", "--offline"])
+                .current_dir(&ws)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let mk_env = |extra: &[(&str, &str)]| -> ChildEnv {
+            let mut vars: Vec<(OsString, OsString)> = vec![
+                ("CARGO_NET_OFFLINE".into(), "true".into()),
+                ("XDG_CACHE_HOME".into(), root.join("xdg").as_str().into()),
+            ];
+            for k in [
+                "PATH",
+                "HOME",
+                "CARGO_HOME",
+                "RUSTUP_HOME",
+                "RUSTUP_TOOLCHAIN",
+            ] {
+                if let Some(v) = std::env::var_os(k) {
+                    vars.push((k.into(), v));
+                }
+            }
+            for (k, v) in extra {
+                vars.push(((*k).into(), (*v).into()));
+            }
+            Some(vars)
+        };
+
+        let units: Vec<String> = ["a#doc", "a#lib", "b#lib"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // 1. Cold run with overlapped leaf `#doc`: should pass, write DocTest
+        //    receipt, and match VCI_CARGO_BUILD_CACHE=0 stock `cargo test --doc`.
+        let env = mk_env(&[]);
+        let a1 = CargoAdapter::new(&ws);
+        let out_cold = a1.run_collect(&units, &env).unwrap();
+        assert_eq!(out_cold.exit_code, Some(0));
+        assert!(out_cold.files.iter().all(|o| o.taints.is_empty()));
+
+        // Stock uncached `cargo test --doc` parity.
+        let off_env = mk_env(&[("VCI_CARGO_BUILD_CACHE", "0")]);
+        let a_stock = CargoAdapter::new(&ws);
+        let out_stock = a_stock.run_collect(&units, &off_env).unwrap();
+        assert_eq!(out_stock.exit_code, Some(0));
+        for (o1, o2) in out_cold.files.iter().zip(out_stock.files.iter()) {
+            assert_eq!(o1.test_id, o2.test_id);
+            assert_eq!(o1.modules, o2.modules, "modules mismatch on {}", o1.test_id);
+            assert_eq!(
+                o1.externals, o2.externals,
+                "externals mismatch on {}",
+                o1.test_id
+            );
+            assert_eq!(
+                o1.runner_version, o2.runner_version,
+                "runner_version mismatch on {}",
+                o1.test_id
+            );
+            assert_eq!(o1.taints, o2.taints, "taints mismatch on {}", o1.test_id);
+        }
+
+        // 2. Failing doctest MUST fail closed (falls back to cargo test --doc,
+        //    reports non-zero exit, never a false pass).
+        let _ = std::fs::remove_dir_all(ws.join("target"));
+        std::fs::write(
+            ws.join("a/src/lib.rs"),
+            "/// ```\n/// assert_eq!(a::add(2, 3), 999);\n/// ```\npub fn add(x: i32, y: i32) -> i32 { x + y }\n#[test] fn t_a() { assert_eq!(add(1, 2), 3); }\n",
+        )
+        .unwrap();
+        let a_fail = CargoAdapter::new(&ws);
+        let out_fail = a_fail.run_collect(&units, &env).unwrap();
+        assert_ne!(
+            out_fail.exit_code,
+            Some(0),
+            "failing doctest must fail closed"
+        );
+        let doc_obs = out_fail
+            .files
+            .iter()
+            .find(|o| o.test_id == "a#doc")
+            .unwrap();
+        assert!(doc_obs.result.as_ref().unwrap().failed > 0);
+
+        // 3. Crate with `[lints]` table or RUSTDOCFLAGS fails closed out of
+        //    streamable doc synthesis.
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lints.rust]\nmissing_docs = \"allow\"\n",
+        )
+        .unwrap();
+        assert!(!manifest_has_no_lints_or_profiles(
+            &ws.join("a/Cargo.toml"),
+            false
+        ));
+        let rd_env = mk_env(&[("RUSTDOCFLAGS", "-Dwarnings")]);
+        assert!(has_custom_rustdoc_config(&rd_env, &[]));
     }
 }
