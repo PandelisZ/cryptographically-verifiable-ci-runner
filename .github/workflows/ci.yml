@@ -1565,41 +1565,54 @@ jobs:
             a_write_sends_its_transactions_without_a_pause
             a_write_sizes_its_transactions_from_their_commit_times
           )
-          longest_test="a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds"
-          slow_tests=(
+          timer_long=(
+            a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds
             a_process_that_keeps_storing_writes_past_six_timeouts
             a_read_of_values_on_a_slow_link_is_bounded_and_not_sent_at_once
+            a_process_writes_for_a_bounded_time_in_all
             a_write_out_of_time_is_sent_again_past_the_time_bound
             writes_out_of_time_are_sent_again_within_a_bounded_time
             removing_manifests_keeps_to_the_time_for_writes
-            a_write_out_of_time_is_sent_again_only_when_the_server_lacks_it
-            a_write_whose_question_goes_unanswered_is_sent_again
-            a_server_that_never_answers_costs_the_connect_timeout
-            a_write_committed_after_the_question_is_applied_once
-            a_stalled_server_latches_a_handle_written_by_six_threads_with_its_reason
-            a_process_writes_for_a_bounded_time_in_all
           )
-          skip_args=(--skip "$longest_test")
-          for t in "${quiet_tests[@]}" "${slow_tests[@]}"; do
+          timer_mid=(
+            a_large_read_of_values_is_given_a_timeout_per_800_values
+            a_handles_threads_on_a_slow_link_store_every_write
+            a_read_whose_deadline_runs_out_is_sent_again_once
+            a_server_that_never_answers_costs_the_connect_timeout
+            a_write_out_of_time_is_sent_again_only_when_the_server_lacks_it
+            a_lone_request_of_values_out_of_time_is_read_again_in_halves
+            a_read_of_values_out_of_time_keeps_its_halves_and_reads_no_more
+            a_hint_write_is_dropped_after_its_deadline
+            a_stalled_server_latches_a_handle_written_by_six_threads_with_its_reason
+            a_connection_the_server_dropped_while_idle_is_replaced
+            a_write_committed_after_the_question_is_applied_once
+            a_copy_sent_again_does_not_size_a_write
+            a_write_whose_question_goes_unanswered_is_sent_again
+          )
+          skip_args=()
+          for t in "${quiet_tests[@]}" "${timer_long[@]}" "${timer_mid[@]}"; do
             skip_args+=(--skip "$t")
           done
-          # Run the long-wait timer test, the 11 other timer-bound slow tests,
-          # the remaining libsql tests, the 132-test conformance binary, the
-          # smaller binaries, and doctests concurrently from t=0 so nothing
-          # queues mid-batch behind fast tests, buffering each suite for clean
-          # per-suite timing output.
-          out_longest=$(mktemp)
-          out_slow=$(mktemp)
+          # Run the 7 longest timer-bound tests (1 thread each from t=0), the
+          # 13 mid-length timer-bound tests, the remaining fast libsql tests,
+          # the 132-test conformance binary, the smaller binaries, and doctests
+          # concurrently from t=0. Once the CPU-heavy suites (fast libsql,
+          # conformance, unit/format3, doctests) finish, run both quiet timing
+          # tests sequentially in a single process (sharing one sqld) while any
+          # remaining timer-sleeping tests finish on their own sqld instances.
+          out_timer_long=$(mktemp)
+          out_timer_mid=$(mktemp)
           out_libsql=$(mktemp)
           out_conf=$(mktemp)
           out_other=$(mktemp)
           out_doc=$(mktemp)
-          trap 'rm -f "$json" "$err_log" "$out_longest" "$out_slow" "$out_libsql" "$out_conf" "$out_other" "$out_doc"' EXIT
-          "$libsql_bin" --exact "$longest_test" --test-threads=1 >"$out_longest" 2>&1 &
-          p_longest=$!
-          "$libsql_bin" --exact "${slow_tests[@]}" --test-threads=11 >"$out_slow" 2>&1 &
-          p_slow=$!
-          "$libsql_bin" "${skip_args[@]}" --test-threads=6 >"$out_libsql" 2>&1 &
+          out_quiet=$(mktemp)
+          trap 'rm -f "$json" "$err_log" "$out_timer_long" "$out_timer_mid" "$out_libsql" "$out_conf" "$out_other" "$out_doc" "$out_quiet"' EXIT
+          "$libsql_bin" --exact "${timer_long[@]}" --test-threads=7 >"$out_timer_long" 2>&1 &
+          p_timer_long=$!
+          "$libsql_bin" --exact "${timer_mid[@]}" --test-threads=7 >"$out_timer_mid" 2>&1 &
+          p_timer_mid=$!
+          "$libsql_bin" "${skip_args[@]}" --test-threads=3 >"$out_libsql" 2>&1 &
           p_libsql=$!
           p_conf=""
           if [ -n "$conf_bin" ]; then
@@ -1617,10 +1630,6 @@ jobs:
           cargo test --doc "${cargo_args[@]}" "${offline_args[@]}" >"$out_doc" 2>&1 &
           p_doc=$!
           fail=0
-          wait "$p_longest" || fail=1
-          cat "$out_longest"
-          wait "$p_slow" || fail=1
-          cat "$out_slow"
           wait "$p_libsql" || fail=1
           cat "$out_libsql"
           if [ -n "$p_conf" ]; then
@@ -1631,9 +1640,14 @@ jobs:
           cat "$out_other"
           wait "$p_doc" || fail=1
           cat "$out_doc"
-          for t in "${quiet_tests[@]}"; do
-            "$libsql_bin" --exact "$t" --test-threads=1 || fail=1
-          done
+          "$libsql_bin" --exact "${quiet_tests[@]}" --test-threads=1 >"$out_quiet" 2>&1 &
+          p_quiet=$!
+          wait "$p_timer_long" || fail=1
+          cat "$out_timer_long"
+          wait "$p_timer_mid" || fail=1
+          cat "$out_timer_mid"
+          wait "$p_quiet" || fail=1
+          cat "$out_quiet"
           exit "$fail"
       # Only save the workspace overlay when rust-cache was a hit so workspace
       # fingerprints match the cached third-party dependency mtimes rather than
@@ -2174,7 +2188,11 @@ jobs:
           cache-on-failure: true
       - name: Prepare store-cli workspace cache key
         id: ws-key
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v4 >> "$GITHUB_OUTPUT"
+        env:
+          CARGO_INCREMENTAL: "1"
+        run: |
+          echo "CARGO_INCREMENTAL=1" >> "$GITHUB_ENV"
+          scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v5 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -2197,12 +2215,12 @@ jobs:
             target/debug/.fingerprint/curve25519-dalek-*
             target/debug/.fingerprint/ed25519-*
             target/debug/.fingerprint/ssh-key-*
+            target/debug/incremental
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
-            store-cli-ws-v3-
       - name: Start compiling the store CLI tests
         env:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
@@ -2279,6 +2297,7 @@ jobs:
         # t=0 (and starting non-Postgres groups before postgres:16 is ready).
         env:
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          GOMAXPROCS: "2"
         run: |
           set -euo pipefail
           json="${RUNNER_TEMP:-/tmp}/store-cli-compile.json"
@@ -2318,8 +2337,6 @@ jobs:
               "a_connection_string_in_vci_store_reaches_no_test_and_no_output",
               "a_password_git_meta_ignores_is_never_printed",
               "sqlite_reads_the_candidates_it_set_aside",
-              "sqlite_runs_plans_and_explains",
-              "sqlite_supersedes_and_prunes",
               "unreachable_postgres_fails_open_and_keeps_its_secret",
           }
           pg_slow = {"postgres_supersedes_and_prunes"}
@@ -2352,12 +2369,12 @@ jobs:
           p_timeout=$!
           p_non_pg_heavy=""
           if [ "${#non_pg_heavy[@]}" -gt 0 ]; then
-            "$bin" --exact "${non_pg_heavy[@]}" --test-threads=3 >"$out_non_pg_heavy" 2>&1 &
+            "$bin" --exact "${non_pg_heavy[@]}" --test-threads=4 >"$out_non_pg_heavy" 2>&1 &
             p_non_pg_heavy=$!
           fi
           p_non_pg_rest=""
           if [ "${#non_pg_rest[@]}" -gt 0 ]; then
-            nice -n 5 "$bin" --exact "${non_pg_rest[@]}" --test-threads=2 >"$out_non_pg_rest" 2>&1 &
+            "$bin" --exact "${non_pg_rest[@]}" --test-threads=3 >"$out_non_pg_rest" 2>&1 &
             p_non_pg_rest=$!
           fi
 
@@ -2369,7 +2386,7 @@ jobs:
               p_pg_slow=$!
             fi
             if [ "${#pg_rest[@]}" -gt 0 ]; then
-              nice -n 5 "$bin" --exact "${pg_rest[@]}" --test-threads=2 >"$out_pg_rest" 2>&1 &
+              "$bin" --exact "${pg_rest[@]}" --test-threads=2 >"$out_pg_rest" 2>&1 &
               p_pg_rest=$!
             fi
           else
@@ -2428,6 +2445,7 @@ jobs:
             target/debug/.fingerprint/curve25519-dalek-*
             target/debug/.fingerprint/ed25519-*
             target/debug/.fingerprint/ssh-key-*
+            target/debug/incremental
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
@@ -2481,7 +2499,7 @@ jobs:
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
       # Share store-cli's third-party dependency cache so its dependency
-      # fingerprints match the store-cli-ws-v4 workspace overlay saved by
+      # fingerprints match the store-cli-ws-v5 workspace overlay saved by
       # store-cli (both run the identical store_backends compile).
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
@@ -2490,7 +2508,11 @@ jobs:
           cache-on-failure: true
       - name: Prepare store-cli workspace cache key
         id: ws-key
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v4 >> "$GITHUB_OUTPUT"
+        env:
+          CARGO_INCREMENTAL: "1"
+        run: |
+          echo "CARGO_INCREMENTAL=1" >> "$GITHUB_ENV"
+          scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v5 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -2513,12 +2535,12 @@ jobs:
             target/debug/.fingerprint/curve25519-dalek-*
             target/debug/.fingerprint/ed25519-*
             target/debug/.fingerprint/ssh-key-*
+            target/debug/incremental
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
-            store-cli-ws-v3-
       - name: Start compiling the libSQL store CLI tests
         env:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
@@ -2581,6 +2603,7 @@ jobs:
       - name: libSQL store end to end
         env:
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          GOMAXPROCS: "2"
         run: |
           set -euo pipefail
           json="${RUNNER_TEMP:-/tmp}/store-cli-compile.json"
@@ -2653,8 +2676,6 @@ jobs:
               "libsql_replica_supersedes_and_prunes",
               "libsql_remote_reads_newer_candidates_after_an_inputs_failure",
               "unreachable_libsql_fails_open_and_keeps_its_tokens",
-              "a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code",
-              "libsql_supersedes_and_prunes",
           }
           for line in out.splitlines():
               if not line.endswith(": test"):
@@ -2678,7 +2699,7 @@ jobs:
           p_timeout=$!
           p_heavy=""
           if [ "${#heavy[@]}" -gt 0 ]; then
-            "$bin" --exact "${heavy[@]}" --test-threads=3 >"$out_heavy" 2>&1 &
+            "$bin" --exact "${heavy[@]}" --test-threads=4 >"$out_heavy" 2>&1 &
             p_heavy=$!
           fi
           p_rest=""
@@ -2766,7 +2787,11 @@ jobs:
           cache-on-failure: true
       - name: Prepare credential workspace cache key
         id: ws-key
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v3 >> "$GITHUB_OUTPUT"
+        env:
+          CARGO_INCREMENTAL: "1"
+        run: |
+          echo "CARGO_INCREMENTAL=1" >> "$GITHUB_ENV"
+          scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v4 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         with:
@@ -2791,6 +2816,7 @@ jobs:
             target/debug/.fingerprint/curve25519-dalek-*
             target/debug/.fingerprint/ed25519-*
             target/debug/.fingerprint/ssh-key-*
+            target/debug/incremental
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
@@ -2860,6 +2886,7 @@ jobs:
         env:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          GOMAXPROCS: "2"
         run: scripts/ci-credential-tests.sh
       - uses: actions/cache/save@v4
         if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
@@ -2896,6 +2923,7 @@ jobs:
             target/debug/.fingerprint/curve25519-dalek-*
             target/debug/.fingerprint/ed25519-*
             target/debug/.fingerprint/ssh-key-*
+            target/debug/incremental
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
