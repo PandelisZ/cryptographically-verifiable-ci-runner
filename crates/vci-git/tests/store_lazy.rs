@@ -1517,14 +1517,17 @@ fn many_values_are_fetched_in_parallel() {
     let w = lazy_world(1);
     let (a, [r1, _]) = publish(&w);
     let sa = AttestStore::new(&a);
-    for i in 0..1200u64 {
-        sa.put(
-            A,
-            S1,
-            &format!("{:064x}", 0x1000 + i),
-            &env(&format!("v{i}"), &r1),
-        )
-        .unwrap();
+    {
+        let _batch = sa.batch().unwrap();
+        for i in 0..1200u64 {
+            sa.put(
+                A,
+                S1,
+                &format!("{:064x}", 0x1000 + i),
+                &env(&format!("v{i}"), &r1),
+            )
+            .unwrap();
+        }
     }
     sa.push(None).unwrap();
     for (name, jobs) in [("par", "4"), ("seq", "1")] {
