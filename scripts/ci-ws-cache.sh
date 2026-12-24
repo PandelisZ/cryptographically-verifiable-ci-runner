@@ -4,6 +4,7 @@
 # workspace crates stay Fresh across commits and actions/checkout.
 #
 # Usage:
+#   scripts/ci-ws-cache.sh bins-key <prefix> [--cred]
 #   scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git]
 #   scripts/ci-ws-cache.sh restore-mtimes [--vci-git]
 #   scripts/ci-ws-cache.sh save-manifest [--with-cred-crypto|--vci-git]
@@ -11,6 +12,105 @@ set -euo pipefail
 
 cmd=${1:-}
 MANIFEST="target/debug/.vci-ci-src-manifest.tsv"
+
+bins_key() {
+  local prefix=${1:-}
+  local scope=${2:-}
+  if [ -z "$prefix" ]; then
+    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred]" >&2
+    exit 2
+  fi
+
+  local cred=0
+  if [ "$scope" = "--cred" ]; then
+    cred=1
+  fi
+
+  python3 - "$prefix" "$cred" <<'PY'
+import glob, hashlib, os, subprocess, sys
+
+prefix = sys.argv[1]
+cred = sys.argv[2] == "1"
+
+def git_files(paths):
+    existing = [p for p in paths if os.path.exists(p)]
+    if not existing:
+        return []
+    out = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *existing]
+    )
+    files = sorted({p.decode() for p in out.split(b"\0") if p})
+    return [f for f in files if os.path.isfile(f)]
+
+def hash_files(paths):
+    h = hashlib.sha256()
+    for rel in paths:
+        h.update(rel.encode())
+        h.update(b"\0")
+        with open(rel, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+# Build environment + host libc version so OS/glibc upgrades invalidate
+# prebuilt binaries without requiring rustup/rustc before lookup.
+try:
+    ldd_ver = subprocess.check_output(["ldd", "--version"], text=True, stderr=subprocess.STDOUT).splitlines()[0]
+except Exception:
+    ldd_ver = ""
+
+env_h = hashlib.sha256()
+for val in (
+    os.environ.get("RUNNER_OS", "Linux"),
+    os.environ.get("RUNNER_ARCH", "X64"),
+    ldd_ver,
+    os.environ.get("CARGO_PROFILE_DEV_DEBUG", ""),
+    os.environ.get("CARGO_PROFILE_TEST_DEBUG", ""),
+    os.environ.get("RUSTFLAGS", ""),
+):
+    env_h.update(val.encode())
+    env_h.update(b"\0")
+env_hash = env_h.hexdigest()[:16]
+
+# Every workspace source, manifest, build script, and include_str!/include_bytes!
+# asset that can affect target/debug/vci and the targeted test executable(s).
+paths = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "examples",
+    "js/vitest-plugin/src/node-test/list.js",
+]
+for entry in sorted(os.listdir("crates")):
+    base = os.path.join("crates", entry)
+    for rel in ("Cargo.toml", "build.rs", "src"):
+        cand = os.path.join(base, rel)
+        if os.path.exists(cand):
+            paths.append(cand)
+
+if cred:
+    paths.extend([
+        "crates/vci-store-libsql/tests/libsql.rs",
+        "crates/vci-cli/tests/store_credential.rs",
+        "crates/vci-cli/tests/store_select.rs",
+    ])
+else:
+    paths.append("crates/vci-cli/tests/store_backends.rs")
+
+if os.path.exists("crates/vci-cli/tests/common"):
+    paths.append("crates/vci-cli/tests/common")
+
+src_inputs = git_files(paths)
+src_hash = hash_files(src_inputs)
+
+runner_os = os.environ.get("RUNNER_OS", "Linux")
+runner_arch = os.environ.get("RUNNER_ARCH", "X64")
+print(f"key={prefix}-{runner_os}-{runner_arch}-{env_hash}-{src_hash}")
+PY
+}
 
 prepare_cache() {
   local prefix=${1:-}
@@ -50,6 +150,8 @@ prepare_cache() {
     rm -rf \
       target/debug/vci \
       target/debug/vci.d \
+      target/debug/.vci-ci-store-backends \
+      target/debug/.vci-ci-cred-* \
       target/debug/build/vci-* \
       target/debug/deps/vci-* \
       target/debug/deps/vci_* \
@@ -443,6 +545,10 @@ PY
 }
 
 case "$cmd" in
+  bins-key)
+    shift
+    bins_key "$@"
+    ;;
   prepare-cache)
     shift
     prepare_cache "$@"
@@ -456,7 +562,7 @@ case "$cmd" in
     save_manifest "$@"
     ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git]|restore-mtimes [--vci-git]|save-manifest [--with-cred-crypto|--vci-git]" >&2
+    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred]|prepare-cache <prefix> [--vci-git]|restore-mtimes [--vci-git]|save-manifest [--with-cred-crypto|--vci-git]" >&2
     exit 2
     ;;
 esac
