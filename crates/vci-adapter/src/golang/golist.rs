@@ -856,6 +856,434 @@ struct GoFileHeader {
     body_start: usize,
 }
 
+/// Result of parsing a `.go` file for `go-deps-v2` cache keying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GoDepsFileKind {
+    /// Clean header-only Go source: `go list -e -deps -test -json=<DEPS_FIELDS>`
+    /// depends strictly on pre-package build constraints (if any), `package`,
+    /// and `import` paths.
+    Header {
+        /// Exact raw bytes preceding the `package` keyword when any build
+        /// constraint (`//go:build` or `+build`) appeared before `package`;
+        /// empty otherwise.
+        build_preamble: Vec<u8>,
+        package_name: String,
+        imports: Vec<String>,
+    },
+    /// File uses `//go:embed` / `import "embed"`, another `//go:` or `//line`
+    /// directive, or non-trivial header syntax: hash full bytes so any edit
+    /// falls back fail-closed to live `go list`.
+    FullBytes,
+    /// File imports `"C"` or carries `#cgo` directives: bail out of `go-deps`
+    /// caching fail-closed so cgo modules always run live `go list`.
+    CgoBailout,
+}
+
+enum StrictCommentErr {
+    Fallback,
+    Cgo,
+}
+
+fn skip_go_ws_and_comments_pre_pkg(text: &str) -> Result<(usize, bool), StrictCommentErr> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut has_build_tag = false;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                pos += 1;
+            }
+            b'/' if pos + 1 < bytes.len() && bytes[pos + 1] == b'/' => {
+                let comment_start = pos + 2;
+                pos += 2;
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                let body = text[comment_start..pos].trim_end_matches('\r');
+                let trimmed = body.trim_start_matches([' ', '\t']);
+                if body.contains("#cgo") {
+                    return Err(StrictCommentErr::Cgo);
+                }
+                if body.starts_with("go:build")
+                    || trimmed.starts_with("go:build")
+                    || trimmed.starts_with("+build")
+                {
+                    has_build_tag = true;
+                } else if body.starts_with("go:")
+                    || trimmed.starts_with("go:")
+                    || body.starts_with("line ")
+                {
+                    return Err(StrictCommentErr::Fallback);
+                }
+                if pos < bytes.len() && bytes[pos] == b'\n' {
+                    pos += 1;
+                }
+            }
+            b'/' if pos + 1 < bytes.len() && bytes[pos + 1] == b'*' => {
+                let inner_start = pos + 2;
+                pos += 2;
+                let mut closed = false;
+                while pos + 1 < bytes.len() {
+                    if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        let inner = &text[inner_start..pos];
+                        if inner.contains("#cgo") {
+                            return Err(StrictCommentErr::Cgo);
+                        }
+                        if inner.starts_with("line ")
+                            || inner.contains("go:")
+                            || inner.contains("+build")
+                        {
+                            return Err(StrictCommentErr::Fallback);
+                        }
+                        pos += 2;
+                        closed = true;
+                        break;
+                    }
+                    pos += 1;
+                }
+                if !closed {
+                    return Err(StrictCommentErr::Fallback);
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok((pos, has_build_tag))
+}
+
+fn skip_go_ws_and_comments_strict(
+    text: &str,
+    mut pos: usize,
+) -> Result<(usize, bool), StrictCommentErr> {
+    let bytes = text.as_bytes();
+    let mut saw_nl = false;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b' ' | b'\t' | b'\r' => {
+                pos += 1;
+            }
+            b'\n' => {
+                saw_nl = true;
+                pos += 1;
+            }
+            b'/' if pos + 1 < bytes.len() && bytes[pos + 1] == b'/' => {
+                let comment_start = pos + 2;
+                pos += 2;
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                let body = text[comment_start..pos].trim_end_matches('\r');
+                let trimmed = body.trim_start_matches([' ', '\t']);
+                if body.contains("#cgo") {
+                    return Err(StrictCommentErr::Cgo);
+                }
+                if body.starts_with("go:")
+                    || trimmed.starts_with("go:")
+                    || trimmed.starts_with("+build")
+                    || body.starts_with("line ")
+                {
+                    return Err(StrictCommentErr::Fallback);
+                }
+                if pos < bytes.len() && bytes[pos] == b'\n' {
+                    saw_nl = true;
+                    pos += 1;
+                }
+            }
+            b'/' if pos + 1 < bytes.len() && bytes[pos + 1] == b'*' => {
+                let inner_start = pos + 2;
+                pos += 2;
+                let mut closed = false;
+                while pos + 1 < bytes.len() {
+                    if bytes[pos] == b'\n' {
+                        saw_nl = true;
+                    }
+                    if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        let inner = &text[inner_start..pos];
+                        if inner.contains("#cgo") {
+                            return Err(StrictCommentErr::Cgo);
+                        }
+                        if inner.starts_with("line ")
+                            || inner.contains("go:")
+                            || inner.contains("+build")
+                        {
+                            return Err(StrictCommentErr::Fallback);
+                        }
+                        pos += 2;
+                        closed = true;
+                        break;
+                    }
+                    pos += 1;
+                }
+                if !closed {
+                    return Err(StrictCommentErr::Fallback);
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok((pos, saw_nl))
+}
+
+fn parse_deps_import_spec(
+    text: &str,
+    mut pos: usize,
+    imports: &mut Vec<String>,
+) -> Result<usize, StrictCommentErr> {
+    let bytes = text.as_bytes();
+    if pos >= bytes.len() {
+        return Err(StrictCommentErr::Fallback);
+    }
+    if bytes[pos] == b'.' {
+        pos += 1;
+        let (next, saw_nl) = skip_go_ws_and_comments_strict(text, pos)?;
+        if saw_nl {
+            return Err(StrictCommentErr::Fallback);
+        }
+        pos = next;
+    } else if bytes[pos] != b'"' && bytes[pos] != b'`' {
+        let Some((alias, end)) = read_go_ident(text, pos) else {
+            return Err(StrictCommentErr::Fallback);
+        };
+        if !is_valid_go_ident(alias) {
+            return Err(StrictCommentErr::Fallback);
+        }
+        let (next, saw_nl) = skip_go_ws_and_comments_strict(text, end)?;
+        if saw_nl {
+            return Err(StrictCommentErr::Fallback);
+        }
+        pos = next;
+    }
+    if pos >= bytes.len() {
+        return Err(StrictCommentErr::Fallback);
+    }
+    let quote = bytes[pos];
+    if quote != b'"' && quote != b'`' {
+        return Err(StrictCommentErr::Fallback);
+    }
+    let start = pos + 1;
+    let mut i = start;
+    while i < bytes.len() && bytes[i] != quote {
+        let b = bytes[i];
+        if !(0x20..0x7f).contains(&b) || (quote == b'"' && b == b'\\') {
+            return Err(StrictCommentErr::Fallback);
+        }
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return Err(StrictCommentErr::Fallback);
+    }
+    let path = &text[start..i];
+    if path.is_empty() {
+        return Err(StrictCommentErr::Fallback);
+    }
+    if path == "C" {
+        return Err(StrictCommentErr::Cgo);
+    }
+    if path == "embed" {
+        return Err(StrictCommentErr::Fallback);
+    }
+    if path.starts_with('/')
+        || path.starts_with('.')
+        || path.contains('\\')
+        || path.bytes().any(|b| b.is_ascii_whitespace())
+        || path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(StrictCommentErr::Fallback);
+    }
+    imports.push(path.to_owned());
+    Ok(i + 1)
+}
+
+/// Parse a `.go` file strictly for `go-deps-v2` cache keying.
+/// Returns [`GoDepsFileKind::Header`] only when `go list -e -deps -test`
+/// depends solely on build constraints, `package`, and `import` declarations;
+/// returns [`GoDepsFileKind::CgoBailout`] on `import "C"` / `#cgo`, and
+/// [`GoDepsFileKind::FullBytes`] on `import "embed"`, `//go:*` directives in
+/// the body, `//line`/`/*line`, or any non-trivial header syntax.
+pub(crate) fn parse_go_deps_header(bytes: &[u8]) -> GoDepsFileKind {
+    if bytes.contains(&0) {
+        return GoDepsFileKind::FullBytes;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return GoDepsFileKind::FullBytes;
+    };
+    if text.starts_with('\u{FEFF}') {
+        return GoDepsFileKind::FullBytes;
+    }
+
+    let (pkg_kw_pos, has_build_tag) = match skip_go_ws_and_comments_pre_pkg(text) {
+        Ok(v) => v,
+        Err(StrictCommentErr::Cgo) => return GoDepsFileKind::CgoBailout,
+        Err(StrictCommentErr::Fallback) => return GoDepsFileKind::FullBytes,
+    };
+    let Some((kw, after_kw)) = read_go_ident(text, pkg_kw_pos) else {
+        return GoDepsFileKind::FullBytes;
+    };
+    if kw != "package" {
+        return GoDepsFileKind::FullBytes;
+    }
+    let (pkg_pos, saw_nl) = match skip_go_ws_and_comments_strict(text, after_kw) {
+        Ok(v) => v,
+        Err(StrictCommentErr::Cgo) => return GoDepsFileKind::CgoBailout,
+        Err(StrictCommentErr::Fallback) => return GoDepsFileKind::FullBytes,
+    };
+    if saw_nl {
+        return GoDepsFileKind::FullBytes;
+    }
+    let Some((pkg, pkg_end)) = read_go_ident(text, pkg_pos) else {
+        return GoDepsFileKind::FullBytes;
+    };
+    if !is_valid_go_ident(pkg) || pkg == "_" || pkg == "documentation" {
+        return GoDepsFileKind::FullBytes;
+    }
+
+    let mut header_end = pkg_end;
+    let (mut pos, saw_nl) = match skip_go_ws_and_comments_strict(text, pkg_end) {
+        Ok(v) => v,
+        Err(StrictCommentErr::Cgo) => return GoDepsFileKind::CgoBailout,
+        Err(StrictCommentErr::Fallback) => return GoDepsFileKind::FullBytes,
+    };
+    let mut imports: Vec<String> = Vec::new();
+    if pos < bytes.len() {
+        if bytes[pos] == b';' {
+            pos += 1;
+            header_end = pos;
+        } else if !saw_nl {
+            return GoDepsFileKind::FullBytes;
+        }
+
+        loop {
+            let (p, _) = match skip_go_ws_and_comments_strict(text, pos) {
+                Ok(v) => v,
+                Err(StrictCommentErr::Cgo) => return GoDepsFileKind::CgoBailout,
+                Err(StrictCommentErr::Fallback) => return GoDepsFileKind::FullBytes,
+            };
+            if p == bytes.len() {
+                header_end = p;
+                break;
+            }
+            let Some((tok, after_tok)) = read_go_ident(text, p) else {
+                return GoDepsFileKind::FullBytes;
+            };
+            if tok == "import" {
+                let (p_imp, _) = match skip_go_ws_and_comments_strict(text, after_tok) {
+                    Ok(v) => v,
+                    Err(StrictCommentErr::Cgo) => return GoDepsFileKind::CgoBailout,
+                    Err(StrictCommentErr::Fallback) => return GoDepsFileKind::FullBytes,
+                };
+                if p_imp >= bytes.len() {
+                    return GoDepsFileKind::FullBytes;
+                }
+                if bytes[p_imp] == b'(' {
+                    let mut cur = p_imp + 1;
+                    loop {
+                        let (q, _) = match skip_go_ws_and_comments_strict(text, cur) {
+                            Ok(v) => v,
+                            Err(StrictCommentErr::Cgo) => return GoDepsFileKind::CgoBailout,
+                            Err(StrictCommentErr::Fallback) => return GoDepsFileKind::FullBytes,
+                        };
+                        if q >= bytes.len() {
+                            return GoDepsFileKind::FullBytes;
+                        }
+                        if bytes[q] == b')' {
+                            cur = q + 1;
+                            break;
+                        }
+                        let spec_end = match parse_deps_import_spec(text, q, &mut imports) {
+                            Ok(end) => end,
+                            Err(StrictCommentErr::Cgo) => return GoDepsFileKind::CgoBailout,
+                            Err(StrictCommentErr::Fallback) => return GoDepsFileKind::FullBytes,
+                        };
+                        let (after_spec, spec_nl) =
+                            match skip_go_ws_and_comments_strict(text, spec_end) {
+                                Ok(v) => v,
+                                Err(StrictCommentErr::Cgo) => return GoDepsFileKind::CgoBailout,
+                                Err(StrictCommentErr::Fallback) => {
+                                    return GoDepsFileKind::FullBytes;
+                                }
+                            };
+                        if after_spec >= bytes.len() {
+                            return GoDepsFileKind::FullBytes;
+                        }
+                        if bytes[after_spec] == b')' {
+                            cur = after_spec;
+                        } else if bytes[after_spec] == b';' {
+                            cur = after_spec + 1;
+                        } else if spec_nl {
+                            cur = after_spec;
+                        } else {
+                            return GoDepsFileKind::FullBytes;
+                        }
+                    }
+                    header_end = cur;
+                    let (after_close, close_nl) = match skip_go_ws_and_comments_strict(text, cur) {
+                        Ok(v) => v,
+                        Err(StrictCommentErr::Cgo) => return GoDepsFileKind::CgoBailout,
+                        Err(StrictCommentErr::Fallback) => return GoDepsFileKind::FullBytes,
+                    };
+                    if after_close == bytes.len() {
+                        pos = after_close;
+                    } else if bytes[after_close] == b';' {
+                        pos = after_close + 1;
+                        header_end = pos;
+                    } else if close_nl {
+                        pos = after_close;
+                    } else {
+                        return GoDepsFileKind::FullBytes;
+                    }
+                } else {
+                    let spec_end = match parse_deps_import_spec(text, p_imp, &mut imports) {
+                        Ok(end) => end,
+                        Err(StrictCommentErr::Cgo) => return GoDepsFileKind::CgoBailout,
+                        Err(StrictCommentErr::Fallback) => return GoDepsFileKind::FullBytes,
+                    };
+                    header_end = spec_end;
+                    let (after_spec, spec_nl) = match skip_go_ws_and_comments_strict(text, spec_end)
+                    {
+                        Ok(v) => v,
+                        Err(StrictCommentErr::Cgo) => return GoDepsFileKind::CgoBailout,
+                        Err(StrictCommentErr::Fallback) => return GoDepsFileKind::FullBytes,
+                    };
+                    if after_spec == bytes.len() {
+                        pos = after_spec;
+                    } else if bytes[after_spec] == b';' {
+                        pos = after_spec + 1;
+                        header_end = pos;
+                    } else if spec_nl {
+                        pos = after_spec;
+                    } else {
+                        return GoDepsFileKind::FullBytes;
+                    }
+                }
+            } else if matches!(tok, "func" | "var" | "type" | "const") {
+                break;
+            } else {
+                return GoDepsFileKind::FullBytes;
+            }
+        }
+    }
+
+    let body = &text[header_end..];
+    if body.contains("#cgo") {
+        return GoDepsFileKind::CgoBailout;
+    }
+    if body.contains("//go:") || body.contains("//line") || body.contains("/*line") {
+        return GoDepsFileKind::FullBytes;
+    }
+
+    GoDepsFileKind::Header {
+        build_preamble: if has_build_tag {
+            bytes[..pkg_kw_pos].to_vec()
+        } else {
+            Vec::new()
+        },
+        package_name: pkg.to_owned(),
+        imports,
+    }
+}
+
 /// Skip ASCII whitespace and Go comments, reporting whether a newline was seen.
 /// When `check_build_tags` is true (before the `package` clause), any
 /// `//go:build` or `// +build` / `//+build` comment bails out fail-closed.
@@ -1401,23 +1829,50 @@ pub(crate) fn validate_gomod_for_fast_list(content: &str) -> Result<(), &'static
 /// sorted list of canonical package directories under `root` that contain
 /// `_test.go` files, or `Err(reason)` whenever any non-trivial condition holds
 /// so the caller falls back immediately to live `go list`.
+#[cfg(test)]
 pub(crate) fn scan_module_test_dirs(
     root: &Utf8Path,
     max_dirs: usize,
     max_go_files: usize,
     max_go_bytes: u64,
 ) -> Result<Vec<Utf8PathBuf>, &'static str> {
-    let go_mod_path = root.join("go.mod");
-    let go_mod_meta = std::fs::symlink_metadata(&go_mod_path).map_err(|_| "missing go.mod")?;
-    if go_mod_meta.file_type().is_symlink() || !go_mod_meta.is_file() {
-        return Err("go.mod is not regular file");
-    }
-    let go_mod_text = std::fs::read_to_string(&go_mod_path).map_err(|_| "unreadable go.mod")?;
-    validate_gomod_for_fast_list(&go_mod_text)?;
+    scan_module_test_dirs_with_gomod(root, None, None, max_dirs, max_go_files, max_go_bytes)
+}
 
-    match std::fs::symlink_metadata(root.join("vendor")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        _ => return Err("vendor dir present"),
+/// Like [`scan_module_test_dirs`], reusing an already-validated `go.mod` byte
+/// slice and `vendor_present` check from `go_cache_key_parts` when available.
+pub(crate) fn scan_module_test_dirs_with_gomod(
+    root: &Utf8Path,
+    preloaded_go_mod: Option<&[u8]>,
+    prechecked_vendor_present: Option<bool>,
+    max_dirs: usize,
+    max_go_files: usize,
+    max_go_bytes: u64,
+) -> Result<Vec<Utf8PathBuf>, &'static str> {
+    let owned_go_mod;
+    let go_mod_text = match preloaded_go_mod {
+        Some(bytes) => std::str::from_utf8(bytes).map_err(|_| "unreadable go.mod")?,
+        None => {
+            let go_mod_path = root.join("go.mod");
+            let go_mod_meta =
+                std::fs::symlink_metadata(&go_mod_path).map_err(|_| "missing go.mod")?;
+            if go_mod_meta.file_type().is_symlink() || !go_mod_meta.is_file() {
+                return Err("go.mod is not regular file");
+            }
+            owned_go_mod =
+                std::fs::read_to_string(&go_mod_path).map_err(|_| "unreadable go.mod")?;
+            owned_go_mod.as_str()
+        }
+    };
+    validate_gomod_for_fast_list(go_mod_text)?;
+
+    match prechecked_vendor_present {
+        Some(true) => return Err("vendor dir present"),
+        Some(false) => {}
+        None => match std::fs::symlink_metadata(root.join("vendor")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("vendor dir present"),
+        },
     }
 
     let mut test_dirs: Vec<Utf8PathBuf> = Vec::new();
