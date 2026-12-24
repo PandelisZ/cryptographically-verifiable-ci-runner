@@ -1743,5 +1743,57 @@ def test_batch_fast_exit_runs_atexit_joins_nondaemon_threads_and_respects_optout
     assert atexit_marker.read_text() == "ok"
 
 
+def test_dist_index_clone_for_child_cow_preserves_parent_state(tmp_path, monkeypatch):
+    """Copy-on-write `_DistIndex.clone_for_child` shares parent verified dicts
+    until a child verifies a new file, then isolates mutations to the child."""
+    import time
+    import vci_pytest._collector as col
+
+    site_dir = tmp_path / "site-packages"
+    dist_dir = site_dir / "demo_pkg-1.0.0.dist-info"
+    dist_dir.mkdir(parents=True)
+    mod_file = site_dir / "demo_pkg.py"
+    mod_file.write_bytes(b"X = 1\n")
+    digest = col._b64url_nopad(col._sha256(b"X = 1\n").digest())
+    (dist_dir / "METADATA").write_text("Name: demo-pkg\nVersion: 1.0.0\n")
+    (dist_dir / "RECORD").write_text(f"demo_pkg.py,sha256={digest},6\n")
+    # Age timestamps past the 20 ms racy-stat window so caching triggers.
+    old_t = time.time() - 5.0
+    for p in (site_dir, dist_dir, dist_dir / "METADATA", dist_dir / "RECORD", mod_file):
+        os.utime(p, (old_t, old_t))
+
+    xdg = tmp_path / "xdg"
+    xdg.mkdir()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg))
+    monkeypatch.delenv("VCI_PYTEST_DIST_CACHE", raising=False)
+    monkeypatch.delenv("VCI_PROBE_CACHE", raising=False)
+    monkeypatch.setattr(col, "_stat_is_stable", lambda st, now_ns: True)
+    monkeypatch.setattr(sys, "pycache_prefix", None, raising=False)
+    monkeypatch.setattr(sys, "path", [str(site_dir)])
+
+    root = str(tmp_path / "repo")
+    os.makedirs(root)
+    parent = col._DistIndex(root=root, real_cache={})
+    parent._build()
+    monkeypatch.setattr(col, "_PREWARM_SYS_PATH", (str(site_dir),))
+    monkeypatch.setattr(col, "_PREWARM_DIST_DIRS", (str(site_dir),))
+
+    child = parent.clone_for_child(root, {}, allow_prewarm_verified=True)
+    assert child is not None
+    # Initially shares parent dict read-only.
+    assert child._verified_stats is parent._verified_stats
+    assert child._dir_caches[str(site_dir)]["verified"] is parent._dir_caches[str(site_dir)]["verified"]
+
+    # Verifying a file in the child triggers COW and does not mutate parent.
+    hit, is_mod = child.lookup_and_modified(str(mod_file))
+    assert hit == ("demo-pkg", "1.0.0")
+    assert is_mod is False
+    assert str(mod_file) in child._verified_stats
+    assert str(mod_file) not in parent._verified_stats
+    assert child._verified_stats is not parent._verified_stats
+    assert child._dir_caches[str(site_dir)]["verified"] is not parent._dir_caches[str(site_dir)]["verified"]
+
+
+
 
 
