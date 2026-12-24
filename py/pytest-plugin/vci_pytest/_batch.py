@@ -17,7 +17,10 @@ import sys as _sys
 
 
 def _load_batch_impl():
-    impl = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "_batch_impl.py")
+    if _os.sep == "/" and __file__.startswith("/"):
+        impl = __file__.rsplit("/", 1)[0] + "/_batch_impl.py"
+    else:
+        impl = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "_batch_impl.py")
     code = None
     if _sys.pycache_prefix:
         try:
@@ -29,7 +32,7 @@ def _load_batch_impl():
                 _imp_ext._validate_timestamp_pyc(
                     data, int(st.st_mtime), st.st_size & 0xFFFFFFFF, __name__, cp
                 )
-                code = _marshal.loads(data[16:])
+                code = _marshal.loads(memoryview(data)[16:])
         except Exception:
             pass
     if code is None:

@@ -67,6 +67,9 @@ _PREWARM_REAL_CACHE: dict = {}
 _PREWARM_DIST = None
 _PREWARM_SYS_PATH: tuple = ()
 _PREWARM_DIST_DIRS: tuple = ()
+_PY_VER_CACHE: str | None = None
+_PY_ARCH_CACHE: str | None = None
+_JSON_ENCODE = json.JSONEncoder(sort_keys=False, separators=(",", ":")).encode
 
 
 def _set_prewarm_own(names: frozenset) -> None:
@@ -78,7 +81,11 @@ def _prewarm_batch(root: str | None = None) -> None:
     """Pre-populate realpath cache and `_DistIndex` once in the batch parent
     before `os.fork()` so forked children share read-only dist metadata via
     copy-on-write and avoid duplicate RECORD/SHA-256 work."""
-    global _PREWARM_DIST, _PREWARM_SYS_PATH, _PREWARM_DIST_DIRS
+    global _PREWARM_DIST, _PREWARM_SYS_PATH, _PREWARM_DIST_DIRS, _PY_VER_CACHE, _PY_ARCH_CACHE
+    if _PY_VER_CACHE is None:
+        _PY_VER_CACHE = platform.python_version()
+    if _PY_ARCH_CACHE is None:
+        _PY_ARCH_CACHE = platform.machine()
     rc: dict = {}
     seed = [os.path.dirname(os.__file__), PKG_DIR, PLUGIN_ENTRY]
     try:
@@ -426,6 +433,7 @@ class Collector:
         self.finished = False
         self._frame_cache: dict = {}
         self._code_kind: dict = {}
+        self._safe_bottom_frames: set = set()
         self._finder_path_cache: dict = {}
         self._finder_suffix_cache: dict = {}
         self._user_exec_seen = True
@@ -510,6 +518,10 @@ class Collector:
         self.user_ctx_codes = codes
         for code in codes:
             self._code_kind[code] = 2
+        if self._safe_bottom_frames:
+            self._safe_bottom_frames = {
+                bf for bf in self._safe_bottom_frames if bf.f_code not in codes
+            }
 
     def frame_is_tool(self, fn: str) -> bool:
         k = self._frame_cache.get(fn)
@@ -542,7 +554,13 @@ class Collector:
                 return top in TOOL_TOPS
         return False
 
-    def stack(self):
+    def stack(
+        self,
+        _get_ident=threading.get_ident,
+        _getframe=sys._getframe,
+        _pkg_dir=PKG_DIR,
+        _main_tid=_MAIN_TID,
+    ):
         """Return (first frame outside this plugin, any user frame on the stack).
 
         Everything on a thread other than the main thread counts as the test's:
@@ -550,24 +568,27 @@ class Collector:
         pathlib) even when the test submitted the work. So does anything below
         a frame of ``user_ctx_codes`` (pytest consuming lazy parametrize
         argvalues/ids for the test)."""
-        if threading.get_ident() != _MAIN_TID:
-            f = sys._getframe(1)
-            while f is not None and f.f_code.co_filename.startswith(PKG_DIR):
+        if _get_ident() != _main_tid:
+            f = _getframe(1)
+            while f is not None and f.f_code.co_filename.startswith(_pkg_dir):
                 f = f.f_back
             return f, True
         if not self._user_exec_seen:
             return None, False
-        f = sys._getframe(1)
+        f = _getframe(1)
         first = None
         code_kind = self._code_kind
-        code_get = code_kind.get
         ctx = self.user_ctx_codes
+        safe_bottom = self._safe_bottom_frames
         while f is not None:
+            if safe_bottom and f in safe_bottom:
+                return first, False
             code = f.f_code
-            kind = code_get(code)
-            if kind is None:
+            try:
+                kind = code_kind[code]
+            except KeyError:
                 fn = code.co_filename
-                if fn.startswith(PKG_DIR):
+                if fn.startswith(_pkg_dir):
                     kind = 1
                 elif code in ctx or not self.frame_is_tool(fn):
                     kind = 2
@@ -809,27 +830,40 @@ class Collector:
     def on_find_spec(self, finder, fullname, spec):
         raw_path = finder.path
         if raw_path:
-            path = self._finder_path_cache.get(raw_path)
-            if path is None:
+            cached = self._finder_path_cache.get(raw_path)
+            if cached is None:
                 p = raw_path if os.path.isabs(raw_path) else os.path.join(_o_getcwd(), raw_path)
                 path = os.path.normpath(p)
-                self._finder_path_cache[raw_path] = path
+                skip = (
+                    (path.startswith(self._pkg_seps) or path in self._pkg_exact)
+                    or (
+                        (path.startswith(self._stdlib_seps) or path in self._stdlib_exact)
+                        and not _is_site_component(path)
+                    )
+                    or path.startswith(self._sites_seps)
+                    or path in self.sites
+                )
+                cached = (path, skip)
+                self._finder_path_cache[raw_path] = cached
+            path, skip = cached
         else:
             path = os.path.normpath(_o_getcwd())
-        tail = fullname.rpartition(".")[2]
-        loaders = getattr(finder, "_loaders", None)
-        if loaders is not None:
-            lid = id(loaders)
-            suffixes = self._finder_suffix_cache.get(lid)
-            if suffixes is None:
-                try:
-                    suffixes = tuple(s for s, _ in loaders)
-                except Exception:
-                    suffixes = tuple(importlib.machinery.all_suffixes())
-                self._finder_suffix_cache[lid] = suffixes
-        else:
-            suffixes = tuple(importlib.machinery.all_suffixes())
-        self.finder.add((path, tail, suffixes))
+            skip = False
+        if not skip:
+            tail = fullname.rpartition(".")[2]
+            loaders = getattr(finder, "_loaders", None)
+            if loaders is not None:
+                lid = id(loaders)
+                suffixes = self._finder_suffix_cache.get(lid)
+                if suffixes is None:
+                    try:
+                        suffixes = tuple(s for s, _ in loaders)
+                    except Exception:
+                        suffixes = tuple(importlib.machinery.all_suffixes())
+                    self._finder_suffix_cache[lid] = suffixes
+            else:
+                suffixes = tuple(importlib.machinery.all_suffixes())
+            self.finder.add((path, tail, suffixes))
         if spec is not None:
             origin = getattr(spec, "origin", None)
             if isinstance(origin, str) and origin and (origin[0] == "/" if _IS_POSIX_SEP else os.path.isabs(origin)) and getattr(spec, "has_location", True):
@@ -916,10 +950,10 @@ def _guarded(fn, *args):
 
 _AUDIT_TABLE = {
     "open": (3, Collector.on_open),
-    "exec": (0, Collector.on_exec),
+    "exec": (6, Collector.on_exec),
     "os.listdir": (3, Collector.on_listdir),
     "os.scandir": (3, Collector.on_listdir),
-    "import": (0, Collector.on_import),
+    "import": (5, Collector.on_import),
     "ctypes.dlopen": (0, Collector.on_dlopen),
     "sqlite3.connect": (0, Collector.on_sqlite),
     "sqlite3.connect/handle": (0, Collector.on_sqlite_handle),
@@ -934,7 +968,14 @@ for _e in TAINT_EVENTS:
     _AUDIT_TABLE[_e] = (1, None)
 
 
-def _audit(event, args, _get=_AUDIT_TABLE.get, _get_ident=threading.get_ident):
+def _audit(
+    event,
+    args,
+    _get=_AUDIT_TABLE.get,
+    _get_ident=threading.get_ident,
+    _tls_ref=_tls,
+    _main_tid=_MAIN_TID,
+):
     # Called for every audit event in the process: keep the common path cheap.
     entry = _get(event)
     if entry is None:
@@ -942,49 +983,90 @@ def _audit(event, args, _get=_AUDIT_TABLE.get, _get_ident=threading.get_ident):
     c = _COLLECTOR
     if c is None or not c.active:
         return
-    kind, fn = entry
+    kind = entry[0]
     if kind == 1:
         c.taint(event)
         return
-    if _tls.busy:
+    if kind == 5:
+        if not args or type(args[0]) is not str or not args[0].startswith("multiprocessing."):
+            return
+    elif kind == 6:
+        if args:
+            fn = getattr(args[0], "co_filename", None)
+            if not fn or fn[0] == "<":
+                return
+            if c._user_exec_seen and fn in c.modules:
+                return
+    if _tls_ref.busy:
         return
-    if kind >= 3 and not c._user_exec_seen and _get_ident() == _MAIN_TID and _tls.open_override is None:
+    if (
+        (kind == 3 or kind == 4)
+        and not c._user_exec_seen
+        and _get_ident() == _main_tid
+        and _tls_ref.open_override is None
+    ):
         return
-    _tls.busy = True
+    _tls_ref.busy = True
     try:
-        if kind == 0 or kind == 3:
-            fn(c, args)
+        if kind == 4:
+            entry[1](c, event, args)
         else:
-            fn(c, event, args)
+            entry[1](c, args)
     except _Unresolvable as e:
         c.taint(f"vci:unresolvable-dir-fd:{e}")
     except Exception as e:  # never break the test because of the collector
         c.taint(f"vci:collector-error:{type(e).__name__}:{e}")
     finally:
-        _tls.busy = False
+        _tls_ref.busy = False
 
 
-def _stat_wrapper(orig, lstat_call, _get_ident=threading.get_ident):
+def _stat_wrapper(orig, lstat_call, _get_ident=threading.get_ident, _tls_ref=_tls, _main_tid=_MAIN_TID):
     def wrapper(path, *args, **kwargs):
         c = _COLLECTOR
         if (
             c is None
             or not c.active
-            or _tls.busy
+            or _tls_ref.busy
             or isinstance(path, int)
-            or (not c._user_exec_seen and _get_ident() == _MAIN_TID)
+            or (not c._user_exec_seen and _get_ident() == _main_tid)
         ):
             return orig(path, *args, **kwargs)
-        dir_fd = kwargs.get("dir_fd")
+        dir_fd = kwargs.get("dir_fd") if kwargs else None
+        if dir_fd is None and type(path) is str and path.startswith(c._ignore_seps) and ".." not in path:
+            return orig(path, *args, **kwargs)
         try:
             r = orig(path, *args, **kwargs)
         except (FileNotFoundError, NotADirectoryError):
-            _guarded(c.on_stat, path, dir_fd, None, True, lstat_call)
+            _tls_ref.busy = True
+            try:
+                c.on_stat(path, dir_fd, None, True, lstat_call)
+            except _Unresolvable as e:
+                c.taint(f"vci:unresolvable-dir-fd:{e}")
+            except Exception as e:
+                c.taint(f"vci:collector-error:{type(e).__name__}:{e}")
+            finally:
+                _tls_ref.busy = False
             raise
         except OSError:
-            _guarded(c.on_stat, path, dir_fd, None, False, lstat_call)
+            _tls_ref.busy = True
+            try:
+                c.on_stat(path, dir_fd, None, False, lstat_call)
+            except _Unresolvable as e:
+                c.taint(f"vci:unresolvable-dir-fd:{e}")
+            except Exception as e:
+                c.taint(f"vci:collector-error:{type(e).__name__}:{e}")
+            finally:
+                _tls_ref.busy = False
             raise
-        _guarded(c.on_stat, path, dir_fd, r, False, lstat_call)
+        _tls_ref.busy = True
+        try:
+            c.on_stat(path, dir_fd, r, False, lstat_call)
+        except _Unresolvable as e:
+            c.taint(f"vci:unresolvable-dir-fd:{e}")
+        except Exception as e:
+            c.taint(f"vci:collector-error:{type(e).__name__}:{e}")
+        finally:
+            _tls_ref.busy = False
         return r
 
     wrapper.__name__ = orig.__name__
@@ -1057,26 +1139,32 @@ def _open(path, flags, mode=0o777, *, dir_fd=None):
         _tls.open_override = None
 
 
-def _env_getitem(self, key, _get_ident=threading.get_ident):
+def _env_getitem(self, key, _get_ident=threading.get_ident, _tls_ref=_tls, _main_tid=_MAIN_TID):
     c = _COLLECTOR
     if (
         c is not None
         and c.active
-        and not _tls.busy
-        and (c._user_exec_seen or _get_ident() != _MAIN_TID)
+        and not _tls_ref.busy
+        and (c._user_exec_seen or _get_ident() != _main_tid)
     ):
-        _guarded(c.env_read, key)
+        _tls_ref.busy = True
+        try:
+            c.env_read(key)
+        except Exception as e:
+            c.taint(f"vci:collector-error:{type(e).__name__}:{e}")
+        finally:
+            _tls_ref.busy = False
     return _o_env_getitem(self, key)
 
 
-def _env_all_wrapper(orig, _get_ident=threading.get_ident):
+def _env_all_wrapper(orig, _get_ident=threading.get_ident, _tls_ref=_tls, _main_tid=_MAIN_TID):
     def wrapper(self, *a, **k):
         c = _COLLECTOR
         if (
             c is not None
             and c.active
-            and not _tls.busy
-            and (c._user_exec_seen or _get_ident() != _MAIN_TID)
+            and not _tls_ref.busy
+            and (c._user_exec_seen or _get_ident() != _main_tid)
         ):
             _guarded(c.env_all)
         return orig(self, *a, **k)
@@ -1085,17 +1173,17 @@ def _env_all_wrapper(orig, _get_ident=threading.get_ident):
     return wrapper
 
 
-def _find_spec(self, fullname, target=None):
+def _find_spec(self, fullname, target=None, _tls_ref=_tls):
     spec = _o_find_spec(self, fullname, target)
     c = _COLLECTOR
-    if c is not None and c.active and not _tls.busy:
-        _tls.busy = True
+    if c is not None and c.active and not _tls_ref.busy:
+        _tls_ref.busy = True
         try:
             c.on_find_spec(self, fullname, spec)
         except Exception as e:
             c.taint(f"vci:collector-error:{type(e).__name__}:{e}")
         finally:
-            _tls.busy = False
+            _tls_ref.busy = False
     return spec
 
 
@@ -1106,14 +1194,20 @@ def install(out_dir: str) -> Collector:
     c = Collector(out_dir)
     # Only skip main-thread stack walks before the first non-tool exec when the
     # startup call stack itself contains no user frames (e.g. `.venv/bin/pytest`).
+    # Record those proven tool-only startup frames so later `stack()` walks stop
+    # as soon as they reach them (cleared in `finalize()`).
     user_now = False
+    startup_frames = []
     f = sys._getframe(1)
     while f is not None:
         if not c.frame_is_tool(f.f_code.co_filename):
             user_now = True
             break
+        startup_frames.append(f)
         f = f.f_back
     c._user_exec_seen = user_now
+    if not user_now and startup_frames:
+        c._safe_bottom_frames = set(startup_frames)
     _COLLECTOR = c
     sys.addaudithook(_audit)
     _instrument_sqlite()
@@ -1170,33 +1264,48 @@ def get() -> Collector | None:
 _B64_URLSAFE = bytes.maketrans(b"+/", b"-_")
 _DIST_CACHE_VERSION = 3
 _DIST_CACHE_TAG = sys.implementation.cache_tag or f"{sys.version_info[0]}.{sys.version_info[1]}"
+_SHA256_FN = None
+_B2A_B64_FN = None
 
 
 def _sha256(data: bytes = b""):
-    try:
-        import _sha2
-
-        return _sha2.sha256(data)
-    except ImportError:
+    global _SHA256_FN
+    fn = _SHA256_FN
+    if fn is None:
         try:
-            import _sha256
+            import _sha2
 
-            return _sha256.sha256(data)
+            fn = _sha2.sha256
         except ImportError:
-            import hashlib
+            try:
+                import _sha256
 
-            return hashlib.sha256(data)
+                fn = _sha256.sha256
+            except ImportError:
+                import hashlib
+
+                fn = hashlib.sha256
+        _SHA256_FN = fn
+    return fn(data)
 
 
 def _b64url_nopad(digest: bytes) -> str:
-    try:
-        import binascii
+    global _B2A_B64_FN
+    fn = _B2A_B64_FN
+    if fn is None:
+        try:
+            import binascii
 
-        return binascii.b2a_base64(digest, newline=False).rstrip(b"=").translate(_B64_URLSAFE).decode("ascii")
-    except Exception:
-        import base64
+            fn = binascii.b2a_base64
+            _B2A_B64_FN = fn
+        except Exception:
+            fn = False
+            _B2A_B64_FN = fn
+    if fn:
+        return fn(digest, newline=False).rstrip(b"=").translate(_B64_URLSAFE).decode("ascii")
+    import base64
 
-        return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
 def _stat_is_stable(st, now_ns: int) -> bool:
@@ -1245,30 +1354,38 @@ def _lstat_reg(path: str):
     return st
 
 
-def _dist_cache_dir(root: str | None) -> str | None:
+def _dist_cache_dir(root: str | None, real_cache: dict | None = None) -> str | None:
     if os.environ.get("VCI_PYTEST_DIST_CACHE") == "0" or os.environ.get("VCI_PROBE_CACHE") == "0":
         return None
     if os.name != "posix":
         return None
-    root_prefixes = _prefixes([root]) if root else ()
+    root_prefixes = _prefixes([root], real_cache) if root else ()
     cands = []
     py_pfx = getattr(sys, "pycache_prefix", None)
     if isinstance(py_pfx, str) and py_pfx and os.path.isabs(py_pfx):
-        p = os.path.normpath(py_pfx)
+        p = _fast_normpath(py_pfx)
         parent = os.path.dirname(p)
         grand = os.path.dirname(parent)
         if os.path.basename(parent) == "pycache" and os.path.basename(grand) == "vci":
             cands.append(os.path.join(grand, "pytest-dist-v1"))
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg and os.path.isabs(xdg):
-        cands.append(os.path.join(os.path.normpath(xdg), "vci", "pytest-dist-v1"))
+        cands.append(os.path.join(_fast_normpath(xdg), "vci", "pytest-dist-v1"))
     home = os.environ.get("HOME")
     if home and os.path.isabs(home):
-        cands.append(os.path.join(os.path.normpath(home), ".cache", "vci", "pytest-dist-v1"))
+        cands.append(os.path.join(_fast_normpath(home), ".cache", "vci", "pytest-dist-v1"))
     for cand in cands:
-        nc = os.path.normpath(os.path.abspath(cand))
-        if root_prefixes and (_under(nc, root_prefixes) or _under(os.path.realpath(nc), root_prefixes)):
-            continue
+        nc = _fast_normpath(os.path.abspath(cand))
+        if root_prefixes:
+            if _under(nc, root_prefixes):
+                continue
+            rnc = real_cache.get(nc) if real_cache is not None else None
+            if rnc is None:
+                rnc = os.path.realpath(nc)
+                if real_cache is not None:
+                    real_cache[nc] = rnc
+            if _under(rnc, root_prefixes):
+                continue
         return nc
     return None
 
@@ -1473,6 +1590,7 @@ class _DistIndex:
         self._dir_caches: dict = {}
         # full path -> (mode, want, sig_list) loaded from cache
         self._verified_stats: dict = {}
+        self._shared_verified_stats: bool = False
         # full path -> (mode, want, sig_list) pre-verified in batch parent before fork
         self._prewarm_verified: dict = {}
         # ordered list of sys.path directories containing distributions scanned in _build
@@ -1486,7 +1604,7 @@ class _DistIndex:
             self._files is None
             or self._has_recordless
             or self._root != root
-            or self._cache_dir != _dist_cache_dir(root)
+            or self._cache_dir != _dist_cache_dir(root, real_cache)
         ):
             return None
         prewarm_set = set(_PREWARM_SYS_PATH)
@@ -1521,7 +1639,8 @@ class _DistIndex:
         child._cache_dir = self._cache_dir
         child._lock_hash = self._lock_hash
         child._root_prefixes = self._root_prefixes
-        child._verified_stats = dict(self._verified_stats)
+        child._verified_stats = self._verified_stats
+        child._shared_verified_stats = True
         child._prewarm_verified = self._prewarm_verified if allow_prewarm_verified else {}
         child._scanned_dist_dirs = list(self._scanned_dist_dirs)
         child._dir_caches = {
@@ -1533,7 +1652,8 @@ class _DistIndex:
                 "dists_meta": dc["dists_meta"],
                 "files": dc["files"],
                 "has_recordless": dc["has_recordless"],
-                "verified": dict(dc["verified"]),
+                "verified": dc["verified"],
+                "shared_verified": True,
                 "dirty": False,
             }
             for ap, dc in self._dir_caches.items()
@@ -1606,10 +1726,10 @@ class _DistIndex:
             self._has_recordless = True
             self._build_importlib()
             return
-        self._cache_dir = _dist_cache_dir(self._root)
+        self._cache_dir = _dist_cache_dir(self._root, self._real_cache)
         if self._cache_dir is not None:
             self._lock_hash = _uv_lock_digest(self._root)
-            self._root_prefixes = _prefixes([self._root]) if self._root else ()
+            self._root_prefixes = _prefixes([self._root], self._real_cache) if self._root else ()
         now_ns = time.time_ns()
         files = None
         verified_stats = None
@@ -1888,6 +2008,12 @@ class _DistIndex:
                     if st is not None and _stat_is_stable(st, time.time_ns()):
                         sig = _file_sig(st)
                         v_entry = (mode, want, sig)
+                        if dc.get("shared_verified"):
+                            dc["verified"] = dict(dc["verified"])
+                            dc["shared_verified"] = False
+                        if self._shared_verified_stats:
+                            self._verified_stats = dict(self._verified_stats)
+                            self._shared_verified_stats = False
                         dc["verified"][p] = v_entry
                         self._verified_stats[p] = v_entry
                         dc["dirty"] = True
@@ -1990,6 +2116,7 @@ def finalize(session, exitstatus) -> list:
     try:
         return _finalize(c, session, exitstatus)
     finally:
+        c._safe_bottom_frames.clear()
         c.finished = True
         c.active = False
         _tls.busy = False
@@ -2029,11 +2156,12 @@ def _finalize(c: Collector, session, exitstatus) -> list:
     exists_cache: dict = {}
 
     def exists_c(p: str):
-        if p in exists_cache:
+        try:
             return exists_cache[p]
-        r = _exists(p)
-        exists_cache[p] = r
-        return r
+        except KeyError:
+            r = _exists(p)
+            exists_cache[p] = r
+            return r
 
     def real_c(p: str) -> str:
         r = real_cache.get(p)
@@ -2225,8 +2353,8 @@ def _finalize(c: Collector, session, exitstatus) -> list:
             pe = os.path.normpath(os.path.join(cwd, e))
             if pe not in seen_entries and cl.classify(pe)[0] == cl.ROOT:
                 seen_entries.append(pe)
-    for name in sorted(c.own_modules):
-        top = name.split(".", 1)[0]
+    own_tops = {name.split(".", 1)[0] for name in c.own_modules}
+    for top in sorted(own_tops):
         if top in sys.builtin_module_names or top == "vci_pytest":
             continue
         for e in seen_entries:
@@ -2236,15 +2364,16 @@ def _finalize(c: Collector, session, exitstatus) -> list:
     dir_entries_cache: dict = {}
 
     def dir_names(d: str):
-        if d in dir_entries_cache:
-            return dir_entries_cache[d]
         try:
-            raw = os.listdir(d)
-            res = set(raw) if case_sensitive else {x.lower() for x in raw}
-        except OSError:
-            res = None
-        dir_entries_cache[d] = res
-        return res
+            return dir_entries_cache[d]
+        except KeyError:
+            try:
+                raw = os.listdir(d)
+                res = set(raw) if case_sensitive else {x.lower() for x in raw}
+            except OSError:
+                res = None
+            dir_entries_cache[d] = res
+            return res
 
     sep = os.sep
     finder_dir_cache: dict = {}
@@ -2265,43 +2394,75 @@ def _finalize(c: Collector, session, exitstatus) -> list:
         ed_pfx, names = info
         base = ed_pfx + tail
         if names is not None:
-            tail_key = tail if case_sensitive else tail.lower()
-            if tail_key not in names:
-                probes.add(base)
-                init_pfx = base + sep + "__init__"
-                for s in suffixes:
-                    probes.add(init_pfx + s)
-            else:
-                state = exists_c(base)
-                if state is None:
+            if case_sensitive:
+                if tail not in names:
                     probes.add(base)
-                elif state != "dir":
-                    reads.add(base)
-                sub_names = dir_names(base) if state == "dir" else None
-                init_pfx = base + sep + "__init__"
-                for s in suffixes:
-                    cp = init_pfx + s
-                    if sub_names is not None:
-                        in_key = "__init__" + s if case_sensitive else ("__init__" + s).lower()
-                        if in_key not in sub_names:
+                    init_pfx = base + sep + "__init__"
+                    for s in suffixes:
+                        probes.add(init_pfx + s)
+                else:
+                    state = exists_c(base)
+                    if state is None:
+                        probes.add(base)
+                    elif state != "dir":
+                        reads.add(base)
+                    sub_names = dir_names(base) if state == "dir" else None
+                    init_pfx = base + sep + "__init__"
+                    for s in suffixes:
+                        cp = init_pfx + s
+                        if sub_names is not None and ("__init__" + s) not in sub_names:
                             probes.add(cp)
                             continue
+                        st2 = exists_c(cp)
+                        if st2 is None:
+                            probes.add(cp)
+                        elif st2 != "file":
+                            reads.add(cp)
+                for s in suffixes:
+                    if (tail + s) not in names:
+                        probes.add(base + s)
+                        continue
+                    cp = base + s
                     st2 = exists_c(cp)
                     if st2 is None:
                         probes.add(cp)
                     elif st2 != "file":
                         reads.add(cp)
-            for s in suffixes:
-                cand_name = tail + s
-                if (cand_name if case_sensitive else cand_name.lower()) not in names:
-                    probes.add(base + s)
-                    continue
-                cp = base + s
-                st2 = exists_c(cp)
-                if st2 is None:
-                    probes.add(cp)
-                elif st2 != "file":
-                    reads.add(cp)
+            else:
+                tail_key = tail.lower()
+                if tail_key not in names:
+                    probes.add(base)
+                    init_pfx = base + sep + "__init__"
+                    for s in suffixes:
+                        probes.add(init_pfx + s)
+                else:
+                    state = exists_c(base)
+                    if state is None:
+                        probes.add(base)
+                    elif state != "dir":
+                        reads.add(base)
+                    sub_names = dir_names(base) if state == "dir" else None
+                    init_pfx = base + sep + "__init__"
+                    for s in suffixes:
+                        cp = init_pfx + s
+                        if sub_names is not None and ("__init__" + s).lower() not in sub_names:
+                            probes.add(cp)
+                            continue
+                        st2 = exists_c(cp)
+                        if st2 is None:
+                            probes.add(cp)
+                        elif st2 != "file":
+                            reads.add(cp)
+                for s in suffixes:
+                    if (tail + s).lower() not in names:
+                        probes.add(base + s)
+                        continue
+                    cp = base + s
+                    st2 = exists_c(cp)
+                    if st2 is None:
+                        probes.add(cp)
+                    elif st2 != "file":
+                        reads.add(cp)
         else:
             cands = [(base, "dir")]
             cands += [(base + sep + "__init__" + s, "file") for s in suffixes]
@@ -2465,11 +2626,18 @@ def _finalize(c: Collector, session, exitstatus) -> list:
             if k != cl.ROOT:
                 c.taint(f"pytest:test-file-outside-rootdir:{tf}")
         ids.append(test_id)
-    encode = json.JSONEncoder(sort_keys=False, separators=(",", ":")).encode
-    py_ver = platform.python_version()
+    global _PY_VER_CACHE, _PY_ARCH_CACHE
+    encode = _JSON_ENCODE
+    py_ver = _PY_VER_CACHE
+    if py_ver is None:
+        py_ver = platform.python_version()
+        _PY_VER_CACHE = py_ver
     py_impl = sys.implementation.name
     pytest_ver = pytest.__version__
-    py_arch = platform.machine()
+    py_arch = _PY_ARCH_CACHE
+    if py_arch is None:
+        py_arch = platform.machine()
+        _PY_ARCH_CACHE = py_arch
     taint_lines = [f'{{"kind":"taint","reason":{_enc_str(r)}}}' for r in c.taints]
     result_line = encode(result)
     tail_lines = common_lines + taint_lines + [result_line]
