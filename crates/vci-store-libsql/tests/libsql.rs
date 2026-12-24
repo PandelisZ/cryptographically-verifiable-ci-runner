@@ -3005,8 +3005,8 @@ fn the_store_commands_fail_on_a_replica_that_cannot_be_kept() {
 
 // ---- 2.8.2: bounded retries, hints, compression, leaner storage ----------------------------
 
-/// A handle through a [`Proxy`] whose requests are given `secs` each.
-fn proxied(proxy: &Proxy, token: Option<&str>, ns: &str, secs: u64) -> LibsqlStore {
+/// A handle through a [`Proxy`] whose requests are given `timeout` each.
+fn proxied_timeout(proxy: &Proxy, token: Option<&str>, ns: &str, timeout: Duration) -> LibsqlStore {
     let mut sel = testkit::selection(
         LibsqlMode::Remote,
         Some(&proxy.url()),
@@ -3015,10 +3015,15 @@ fn proxied(proxy: &Proxy, token: Option<&str>, ns: &str, secs: u64) -> LibsqlSto
         None,
     );
     sel.timeout = Sourced {
-        value: Duration::from_secs(secs),
+        value: timeout,
         source: Source::File,
     };
     open(&sel)
+}
+
+/// A handle through a [`Proxy`] whose requests are given `secs` each.
+fn proxied(proxy: &Proxy, token: Option<&str>, ns: &str, secs: u64) -> LibsqlStore {
+    proxied_timeout(proxy, token, ns, Duration::from_secs(secs))
 }
 
 /// A read whose deadline runs out (a large read answered slowly while
@@ -3516,7 +3521,7 @@ fn a_read_of_values_on_a_slow_link_is_bounded_and_not_sent_at_once() {
     }
     let proxy = Proxy::start(&server, Duration::from_secs(60), Close::Fin);
     let prefetch = |rate: usize| {
-        let r = proxied(&proxy, token.as_deref(), &ns, 3);
+        let r = proxied(&proxy, token.as_deref(), &ns, 2);
         r.status().unwrap();
         proxy.limit_rate(rate);
         let (t, b) = (Instant::now(), proxy.passed());
@@ -3534,19 +3539,19 @@ fn a_read_of_values_on_a_slow_link_is_bounded_and_not_sent_at_once() {
     };
     let (h, _, all) = prefetch(0);
     assert_eq!(h.unresolved, 0, "{h:?}");
-    // About 1 s a request alone: one at a time, about 5 s, every value
-    // read once (four at once took 4 s each and ran out of time after 3 s,
-    // and their keys were read again).
-    let (h, took, bytes) = prefetch(1_700_000);
+    // About 0.7 s a request alone: one at a time, about 3.2 s, every value
+    // read once (four at once take ~2.8 s each and run out of time after
+    // 2 s, and their keys are read again).
+    let (h, took, bytes) = prefetch(2_500_000);
     assert_eq!(h.unresolved, 0, "{h:?} in {took:?}");
-    assert!(took < Duration::from_millis(6_500), "{took:?}");
+    assert!(took < Duration::from_millis(4_800), "{took:?}");
     assert!(bytes < all + all / 10, "read twice: {bytes} of {all}");
     assert_eq!(proxy.stalled(), 0);
-    // About 2 s a request alone: the read stops after two request
-    // timeouts (6 s), with the values read by then (it took about 13 s).
-    let (h, took, _) = prefetch(1_000_000);
+    // About 1.1 s a request alone: the read stops after two request
+    // timeouts (4 s), with the values read by then.
+    let (h, took, _) = prefetch(1_500_000);
     assert!(h.unresolved > 0 && h.unresolved < n, "{h:?} in {took:?}");
-    assert!(took < Duration::from_secs(7), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
 }
 
 /// A request of values that ran out of time is read again in halves, and a
@@ -4465,8 +4470,11 @@ fn a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds() {
         b.finish().unwrap();
     }
     let proxy = Proxy::start(&server, Duration::from_secs(60), Close::Fin);
-    proxy.delay_answers(3_000);
-    let r = proxied(&proxy, token.as_deref(), &ns, 30);
+    // Scaled 800 ms wait / 8 s timeout preserves the exact 10% wait-to-timeout
+    // ratio of 3 s / 30 s: a naive sizer that does not subtract the wait keeps
+    // requests small (~100-150 values) and sends 12-16 requests instead of <= 8.
+    proxy.delay_answers(800);
+    let r = proxied(&proxy, token.as_deref(), &ns, 8);
     r.status().unwrap();
     let c0 = proxy.cursors();
     let t = Instant::now();
@@ -4480,14 +4488,15 @@ fn a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds() {
     assert_eq!(h.unresolved, 0, "{h:?}");
     let cursors = proxy.cursors() - c0;
     // The listing, four requests of 100 at once, then the other 1,100 in
-    // three of up to 400 at once: 8 requests in about 15 s, where the
-    // draft sent 16 in 21 s (each a statement described, then run, on a
-    // new connection: two waits).
+    // three of up to 400 at once: <= 8 requests in ~4 s, where the draft
+    // sent 16 (each a statement described, then run, on a new connection:
+    // two waits).
     assert!(cursors <= 8, "{cursors} requests in {took:?}");
     assert!(
-        took < Duration::from_secs(18),
+        took < Duration::from_secs(6),
         "{cursors} requests in {took:?}"
     );
+    proxy.delay_answers(0);
     let all: Vec<_> = r.list_units(&ids).unwrap().into_iter().flatten().collect();
     assert_eq!(all.len(), n);
 }
@@ -4896,13 +4905,13 @@ fn a_write_sizes_its_transactions_from_their_commit_times() {
     };
     let proxy = Proxy::start(&server, Duration::from_secs(60), Close::Fin);
     let ns = testkit::namespace();
-    let s = proxied(&proxy, token.as_deref(), &ns, 2);
+    let s = proxied_timeout(&proxy, token.as_deref(), &ns, Duration::from_millis(1_200));
     // The tables made first.
     let (f, _) = small_batch(&s, "seed", 1, 100);
     assert_eq!(f.lost_count(), 0);
-    // Each answer held 0.8 s: more than a third of the 2 s timeout, the
+    // Each answer held 0.5 s: more than a third of the 1.2 s timeout, the
     // same for any size.
-    proxy.delay_answers(800);
+    proxy.delay_answers(500);
     let w0 = proxy.write_sizes().len();
     // 80 units of about 25 kB as sent: 2 MB, 2 transactions.
     let (f, _) = small_batch(&s, "wait", 80, 20_000);
@@ -4991,24 +5000,24 @@ fn a_write_out_of_time_is_sent_again_past_the_time_bound() {
     };
     let proxy = Proxy::start(&server, Duration::from_secs(60), Close::Fin);
     let ns = testkit::namespace();
-    // A 2 s timeout: 12 s of writes, and a little more for what is stored.
-    let s = proxied(&proxy, token.as_deref(), &ns, 2);
+    // A 1 s timeout: 6 s of writes, and a little more for what is stored.
+    let s = proxied(&proxy, token.as_deref(), &ns, 1);
     let (f, _) = small_batch(&s, "seed", 1, 100);
     assert_eq!(f.lost_count(), 0);
-    // About 10 s of writes that commit, each answer held 1 s.
-    proxy.delay_answers(1_000);
+    // About 5 s of writes that commit, each answer held 0.5 s.
+    proxy.delay_answers(500);
     let t = Instant::now();
     let mut i = 0;
-    while t.elapsed() < Duration::from_millis(10_200) {
+    while t.elapsed() < Duration::from_millis(5_100) {
         let (f, _) = small_batch(&s, &format!("burn{i}"), 1, 100);
         assert_eq!(f.lost_count(), 0, "{:?}", f.into_error());
         i += 1;
     }
     proxy.delay_answers(0);
-    // The next transaction reaches the server 3 s late and commits: its
-    // deadline (2 s) and question (0.5 s) end first, which spends the
+    // The next transaction reaches the server 1.5 s late and commits: its
+    // deadline (1 s) and question (0.25 s) end first, which spends the
     // process's time for writes, before it is sent again.
-    proxy.late_writes(1, 3_000);
+    proxy.late_writes(1, 1_500);
     let (f, keys) = small_batch(&s, "late", 4, 100);
     assert_eq!(f.lost_count(), 0, "{:?}", f.into_error());
     let r = testkit::open_remote(&ns).unwrap();
@@ -5031,23 +5040,23 @@ fn a_process_that_keeps_storing_writes_past_six_timeouts() {
     };
     let proxy = Proxy::start(&server, Duration::from_secs(60), Close::Fin);
     let ns = testkit::namespace();
-    // A 2 s timeout: 12 s of writes, and 2 s more for each 4 MiB stored
-    // (a 1 s timeout left a debug build's 1 MiB transaction too little).
-    let s = proxied(&proxy, token.as_deref(), &ns, 2);
+    // A 1.1 s timeout: 6.6 s of writes, and 1.1 s more for each 4 MiB stored
+    // (leaves >650 ms headroom per 1 MiB transaction on debug CI builds).
+    let timeout = Duration::from_millis(1_100);
+    let s = proxied_timeout(&proxy, token.as_deref(), &ns, timeout);
     let (f, _) = small_batch(&s, "seed", 1, 100);
     assert_eq!(f.lost_count(), 0);
-    // Each answer held 800 ms: about 1 MiB a second.
-    proxy.delay_answers(800);
+    // Each answer held 400 ms: keeps every 1 MiB transaction well below the
+    // 1.1 s timeout while exceeding six timeouts (6.6 s) across 12 MB with
+    // ~2 s of headroom below the ~9.9 s total write budget on slow CI runners.
+    proxy.delay_answers(400);
     let t = Instant::now();
-    // 480 units of about 25 kB: 12 MB, 12 transactions, earning 6 s.
+    // 480 units of about 25 kB: 12 MB, earning ~3.3 s beyond the 6.6 s base.
     let (f, keys) = small_batch(&s, "big", 480, 20_000);
     let took = t.elapsed();
     assert_eq!(f.lost_count(), 0, "{took:?}: {:?}", f.into_error());
     eprintln!("took {took:?}");
-    assert!(
-        took > Duration::from_secs(12),
-        "past six timeouts: {took:?}"
-    );
+    assert!(took > timeout * 6, "past six timeouts: {took:?}");
     proxy.delay_answers(0);
     let r = testkit::open_remote(&ns).unwrap();
     assert_eq!(r.list_all().unwrap().len(), 1 + keys.len());

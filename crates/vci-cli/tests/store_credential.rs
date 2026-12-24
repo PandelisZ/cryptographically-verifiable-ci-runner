@@ -165,13 +165,45 @@ struct World {
     ns: String,
 }
 
+fn keypair() -> &'static (Vec<u8>, Vec<u8>) {
+    static PAIR: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    PAIR.get_or_init(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trusted");
+        let st = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "trusted", "-f"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        (
+            std::fs::read(&path).unwrap(),
+            std::fs::read(path.with_extension("pub")).unwrap(),
+        )
+    })
+}
+
 fn keygen(path: &Path) {
-    let st = Command::new("ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-C", "trusted", "-f"])
-        .arg(path)
-        .status()
-        .unwrap();
-    assert!(st.success());
+    use std::os::unix::fs::PermissionsExt as _;
+    let (priv_bytes, pub_bytes) = keypair();
+    std::fs::write(path, priv_bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(path.with_extension("pub"), pub_bytes).unwrap();
+}
+
+fn go_modules_ready(dir: &Path) -> bool {
+    static READY: OnceLock<bool> = OnceLock::new();
+    *READY.get_or_init(|| {
+        let out = go(dir, &["mod", "download"]);
+        if !out.status.success() {
+            eprintln!(
+                "SKIPPED: `go mod download` failed for the Go fixture (offline without a module cache?): {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return false;
+        }
+        true
+    })
 }
 
 fn pubkey(path: &Path) -> String {
@@ -200,10 +232,11 @@ fn go(dir: &Path, args: &[&str]) -> Output {
     cmd.output().unwrap()
 }
 
-/// A test that writes its whole environment to `dump`.
-fn envdump_test(dump: &Path) -> String {
-    format!(
-        r#"package envdump
+/// A test that writes its whole environment outside the repository to
+/// `w.dump` (`base/env-dump.txt`, two levels above `base/work/envdump`).
+/// Keeping the source byte-identical across worlds lets Go's build cache
+/// reuse the compiled `envdump` package across tests.
+const ENVDUMP_TEST: &str = r#"package envdump
 
 import (
 	"os"
@@ -211,16 +244,13 @@ import (
 	"testing"
 )
 
-func TestDumpEnvironment(t *testing.T) {{
+func TestDumpEnvironment(t *testing.T) {
 	text := strings.Join(os.Environ(), "\n") + "\n"
-	if err := os.WriteFile({dump:?}, []byte(text), 0o644); err != nil {{
+	if err := os.WriteFile("../../env-dump.txt", []byte(text), 0o644); err != nil {
 		t.Fatal(err)
-	}}
-}}
-"#,
-        dump = dump.to_str().unwrap()
-    )
+	}
 }
+"#;
 
 impl World {
     /// `None` (test skipped) when go or sqld is unavailable.
@@ -258,7 +288,7 @@ impl World {
         for name in ["go.mod", "go.sum", "a", "b", "c", "d", "internal"] {
             copy_tree(&fx.join(name), &w.work.join(name));
         }
-        w.put("envdump/envdump_test.go", &envdump_test(&w.dump));
+        w.put("envdump/envdump_test.go", ENVDUMP_TEST);
         w.put(".gitignore", ".vci/out/\n");
         w.put("vci.toml", VCI_TOML);
         w.put(
@@ -277,12 +307,7 @@ impl World {
         );
         w.git(&w.work, &["push", "-q", "origin", "main"]);
         w.git(&w.work, &["checkout", "-q", "-b", "feature"]);
-        let out = go(&w.work, &["mod", "download"]);
-        if !out.status.success() {
-            eprintln!(
-                "SKIPPED: `go mod download` failed for the Go fixture (offline without a module cache?): {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if !go_modules_ready(&w.work) {
             return None;
         }
         Some(w)
@@ -744,89 +769,92 @@ const LEAKS: &[&str] = &[
 ///    warnings say it. Nothing the helper printed, on standard output or
 ///    standard error, reaches vci's standard output or error, a plan's JSON
 ///    or GitHub output, its warnings, the audit log or the metrics log.
-fn assert_failing_token_commands_fail_open(w: &World, cases: &[(TokenCommand, &str, usize)]) {
+fn assert_failing_token_command_fails_open(
+    w: &World,
+    cmd: &TokenCommand,
+    kind: &str,
+    per_run: usize,
+) {
     let key = w.key.to_str().unwrap().to_owned();
     let github_output = w.base.join("github-output.txt");
     let audit = w.base.join("audit.json");
     let mut outs = Vec::new();
     let mut files = String::new();
-    for (cmd, kind, per_run) in cases {
-        w.use_command(cmd);
-        let says = format!("the token_command ({}) {kind}", cmd.display());
-        let before = w.helper_runs();
-        let (plan, open_outs) = fails_open_with_plan(w, &[], &says);
-        outs.extend(open_outs);
-        // The plan's JSON warnings, its text and GitHub forms, and the
-        // GitHub output file.
-        assert!(
-            plan.warnings
-                .iter()
-                .any(|m| m.contains(&says) && m.contains(HINT)),
-            "{says}: {plan:?}"
-        );
-        let _ = std::fs::remove_file(&github_output);
-        let gh = github_output.to_str().unwrap();
-        for (args, env) in [
-            (&["plan", "--base-ref", "main"][..], &[][..]),
-            (
-                &["plan", "--base-ref", "main", "--format", "github"],
-                &[("GITHUB_OUTPUT", gh)],
-            ),
-        ] {
-            let out = w.vci(args, env);
-            assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-            let err = String::from_utf8_lossy(&out.stderr);
-            assert!(err.contains(&format!("{says}; {HINT}")), "{args:?}: {err}");
-            outs.push(out);
-        }
-        files.push_str(&std::fs::read_to_string(&github_output).unwrap());
-        // vci run and vci ci keep the tests' exit code and store nothing;
-        // vci ci's audit log says why in its warnings.
-        let out = w.run(&[]);
-        let all = text(&out);
-        assert_eq!(out.status.code(), Some(0), "the tests passed: {all}");
-        assert!(!all.contains("vci: attested"), "{all}");
-        assert!(all.contains(&format!("{says}; {HINT}")), "{all}");
+    w.use_command(cmd);
+    let says = format!("the token_command ({}) {kind}", cmd.display());
+    let before = w.helper_runs();
+    let (plan, open_outs) = fails_open_with_plan(w, &[], &says);
+    outs.extend(open_outs);
+    // The plan's JSON warnings, its text and GitHub forms, and the
+    // GitHub output file.
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|m| m.contains(&says) && m.contains(HINT)),
+        "{says}: {plan:?}"
+    );
+    let _ = std::fs::remove_file(&github_output);
+    let gh = github_output.to_str().unwrap();
+    for (args, env) in [
+        (&["plan", "--base-ref", "main"][..], &[][..]),
+        (
+            &["plan", "--base-ref", "main", "--format", "github"],
+            &[("GITHUB_OUTPUT", gh)],
+        ),
+    ] {
+        let out = w.vci(args, env);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&format!("{says}; {HINT}")), "{args:?}: {err}");
         outs.push(out);
-        let out = w.vci(
-            &[
-                "ci",
-                "--base-ref",
-                "main",
-                "--audit-log",
-                audit.to_str().unwrap(),
-                "--key",
-                &key,
-            ],
-            &[],
-        );
-        let all = text(&out);
-        assert_eq!(out.status.code(), Some(0), "the tests passed: {all}");
-        assert!(!all.contains("vci: attested"), "{all}");
-        outs.push(out);
-        let log = std::fs::read_to_string(&audit).unwrap();
-        let v: Value = serde_json::from_str(&log).unwrap();
-        assert!(
-            v["warnings"].as_array().unwrap().iter().any(|m| m
-                .as_str()
-                .is_some_and(|m| m.contains(&says) && m.contains(HINT))),
-            "{log}"
-        );
-        // Signed at most, never stored (the store is shared, and was not
-        // given --push).
-        assert!(
-            v["attested"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|a| a["stored"] == false),
-            "{log}"
-        );
-        files.push_str(&log);
-        // Once per process: the JSON plan, the five commands, the text and
-        // GitHub plans, the run and vci ci.
-        assert_eq!(w.helper_runs(), before + 10 * per_run, "{cmd:?}");
     }
+    files.push_str(&std::fs::read_to_string(&github_output).unwrap());
+    // vci run and vci ci keep the tests' exit code and store nothing;
+    // vci ci's audit log says why in its warnings.
+    let out = w.run(&[]);
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "the tests passed: {all}");
+    assert!(!all.contains("vci: attested"), "{all}");
+    assert!(all.contains(&format!("{says}; {HINT}")), "{all}");
+    outs.push(out);
+    let out = w.vci(
+        &[
+            "ci",
+            "--base-ref",
+            "main",
+            "--audit-log",
+            audit.to_str().unwrap(),
+            "--key",
+            &key,
+        ],
+        &[],
+    );
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "the tests passed: {all}");
+    assert!(!all.contains("vci: attested"), "{all}");
+    outs.push(out);
+    let log = std::fs::read_to_string(&audit).unwrap();
+    let v: Value = serde_json::from_str(&log).unwrap();
+    assert!(
+        v["warnings"].as_array().unwrap().iter().any(|m| m
+            .as_str()
+            .is_some_and(|m| m.contains(&says) && m.contains(HINT))),
+        "{log}"
+    );
+    // Signed at most, never stored (the store is shared, and was not
+    // given --push).
+    assert!(
+        v["attested"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["stored"] == false),
+        "{log}"
+    );
+    files.push_str(&log);
+    // Once per process: the JSON plan, the five commands, the text and
+    // GitHub plans, the run and vci ci.
+    assert_eq!(w.helper_runs(), before + 10 * per_run, "{cmd:?}");
     files.push_str(&std::fs::read_to_string(&w.metrics).unwrap_or_default());
     for out in &outs {
         let t = text(out);
@@ -841,70 +869,82 @@ fn assert_failing_token_commands_fail_open(w: &World, cases: &[(TokenCommand, &s
 }
 
 #[test]
-fn a_token_command_that_fails_fails_open_exit_empty_and_missing() {
+fn a_token_command_that_fails_fails_open_exit_nonzero() {
     let Some(w) = World::new() else { return };
-    let cases = [
-        (
-            com(&w.helper(
-                "com-denied",
-                &format!(
-                    "printf '%s\\n' '{TOKEN}'\necho 'com: not an admin of vex {CANARY}' >&2\nexit 3"
-                ),
-            )),
-            "exited 3",
-            1,
-        ),
-        (
-            com(&w.helper("com-empty", "true")),
-            "printed nothing on standard output",
-            1,
-        ),
-        (
-            com(w.base.join("helpers/com-missing").to_str().unwrap()),
-            "was not found (No such file or directory (os error 2))",
-            0,
-        ),
-    ];
-    assert_failing_token_commands_fail_open(&w, &cases);
+    let cmd = com(&w.helper(
+        "com-denied",
+        &format!("printf '%s\\n' '{TOKEN}'\necho 'com: not an admin of vex {CANARY}' >&2\nexit 3"),
+    ));
+    assert_failing_token_command_fails_open(&w, &cmd, "exited 3", 1);
 }
 
 #[test]
-fn a_token_command_that_fails_fails_open_multiline_output() {
+fn a_token_command_that_fails_fails_open_empty_output() {
     let Some(w) = World::new() else { return };
-    let cases = [
-        (
-            com(&w.helper("com-lines", &format!("echo '{TOKEN}'\necho '{TOKEN}'"))),
-            "printed more than one line on standard output: it must print the credential alone",
-            1,
-        ),
-        (
-            // JSON (a secrets CLI without its raw flag), the token echoed on
-            // standard error (debug logging).
-            com(&w.helper(
-                "com-json",
-                &format!(
-                    "printf '{{\\n  \"value\": \"%s\"\\n}}\\n' '{TOKEN}'\necho \"debug: decrypted {TOKEN} {CANARY}\" >&2"
-                ),
-            )),
-            "printed more than one line on standard output: it must print the credential alone",
-            1,
-        ),
-        (
-            com(&w.helper(
-                "com-bang",
-                &format!(
-                    "printf 'k=%s!\\nexpires: 1h\\n' '{TOKEN}'\necho \"k={TOKEN}! {CANARY}\" >&2"
-                ),
-            )),
-            "printed more than one line on standard output: it must print the credential alone",
-            1,
-        ),
-    ];
-    assert_failing_token_commands_fail_open(&w, &cases);
+    let cmd = com(&w.helper("com-empty", "true"));
+    assert_failing_token_command_fails_open(&w, &cmd, "printed nothing on standard output", 1);
 }
 
 #[test]
-fn a_token_command_that_fails_fails_open_pipeline_and_wrapper() {
+fn a_token_command_that_fails_fails_open_missing_binary() {
+    let Some(w) = World::new() else { return };
+    let cmd = com(w.base.join("helpers/com-missing").to_str().unwrap());
+    assert_failing_token_command_fails_open(
+        &w,
+        &cmd,
+        "was not found (No such file or directory (os error 2))",
+        0,
+    );
+}
+
+#[test]
+fn a_token_command_that_fails_fails_open_two_lines() {
+    let Some(w) = World::new() else { return };
+    let cmd = com(&w.helper("com-lines", &format!("echo '{TOKEN}'\necho '{TOKEN}'")));
+    assert_failing_token_command_fails_open(
+        &w,
+        &cmd,
+        "printed more than one line on standard output: it must print the credential alone",
+        1,
+    );
+}
+
+#[test]
+fn a_token_command_that_fails_fails_open_json_output() {
+    let Some(w) = World::new() else { return };
+    // JSON (a secrets CLI without its raw flag), the token echoed on
+    // standard error (debug logging).
+    let cmd = com(&w.helper(
+        "com-json",
+        &format!(
+            "printf '{{\\n  \"value\": \"%s\"\\n}}\\n' '{TOKEN}'\necho \"debug: decrypted {TOKEN} {CANARY}\" >&2"
+        ),
+    ));
+    assert_failing_token_command_fails_open(
+        &w,
+        &cmd,
+        "printed more than one line on standard output: it must print the credential alone",
+        1,
+    );
+}
+
+#[test]
+fn a_token_command_that_fails_fails_open_multiline_with_stderr_secret() {
+    let Some(w) = World::new() else { return };
+    let cmd = com(&w.helper(
+        "com-bang",
+        &format!("printf 'k=%s!\\nexpires: 1h\\n' '{TOKEN}'\necho \"k={TOKEN}! {CANARY}\" >&2"),
+    ));
+    assert_failing_token_command_fails_open(
+        &w,
+        &cmd,
+        "printed more than one line on standard output: it must print the credential alone",
+        1,
+    );
+}
+
+#[test]
+fn a_token_command_that_fails_fails_open_pipeline() {
     let Some(w) = World::new() else { return };
     let print = w.helper("com-raw", &format!("printf '%s\\n' '{TOKEN}'"));
     let jq = w.helper(
@@ -913,57 +953,48 @@ fn a_token_command_that_fails_fails_open_pipeline_and_wrapper() {
             "IFS= read -r line\necho \"jq: error (at <stdin>:1): Cannot index string with string \\\"value\\\" (while parsing '$line') {CANARY}\" >&2\nexit 5"
         ),
     );
-    let cases = [
-        (
-            // A pipeline whose last stage fails on its input and echoes it
-            // on standard error, printing nothing.
-            TokenCommand::Shell(format!("{print} | {jq} .value")),
-            "exited 5",
-            2,
-        ),
-        (
-            // A wrapper that logs the token on standard error and prints
-            // nothing.
-            com(&w.helper(
-                "com-wrapper",
-                &format!(
-                    "{print} > /dev/null\necho \"com-wrapper: fetched {TOKEN} {CANARY}\" >&2"
-                ),
-            )),
-            "printed nothing on standard output",
-            2,
-        ),
-    ];
-    assert_failing_token_commands_fail_open(&w, &cases);
+    // A pipeline whose last stage fails on its input and echoes it
+    // on standard error, printing nothing.
+    let cmd = TokenCommand::Shell(format!("{print} | {jq} .value"));
+    assert_failing_token_command_fails_open(&w, &cmd, "exited 5", 2);
 }
 
 #[test]
-fn a_token_command_that_fails_fails_open_query_and_passphrase() {
+fn a_token_command_that_fails_fails_open_wrapper() {
+    let Some(w) = World::new() else { return };
+    let print = w.helper("com-raw", &format!("printf '%s\\n' '{TOKEN}'"));
+    // A wrapper that logs the token on standard error and prints
+    // nothing.
+    let cmd = com(&w.helper(
+        "com-wrapper",
+        &format!("{print} > /dev/null\necho \"com-wrapper: fetched {TOKEN} {CANARY}\" >&2"),
+    ));
+    assert_failing_token_command_fails_open(&w, &cmd, "printed nothing on standard output", 2);
+}
+
+#[test]
+fn a_token_command_that_fails_fails_open_query_string() {
+    let Some(w) = World::new() else { return };
+    let cmd = com(&w.helper(
+        "com-query",
+        &format!(
+            "printf 'token=%s&expires_in=3600\\n' '{TOKEN}'\necho \"debug: token={TOKEN}&expires_in=3600 {CANARY}\" >&2\nexit 2"
+        ),
+    ));
+    assert_failing_token_command_fails_open(&w, &cmd, "exited 2", 1);
+}
+
+#[test]
+fn a_token_command_that_fails_fails_open_passphrase() {
     let Some(w) = World::new() else { return };
     let phrase = "quill zephyr mango tundra";
-    let cases = [
-        (
-            com(&w.helper(
-                "com-query",
-                &format!(
-                    "printf 'token=%s&expires_in=3600\\n' '{TOKEN}'\necho \"debug: token={TOKEN}&expires_in=3600 {CANARY}\" >&2\nexit 2"
-                ),
-            )),
-            "exited 2",
-            1,
+    let cmd = com(&w.helper(
+        "com-phrase",
+        &format!(
+            "printf '%s\\n' '{phrase}'\necho \"unlocking with  quill  zephyr\nmango tundra {CANARY}\" >&2\nexit 1"
         ),
-        (
-            com(&w.helper(
-                "com-phrase",
-                &format!(
-                    "printf '%s\\n' '{phrase}'\necho \"unlocking with  quill  zephyr\nmango tundra {CANARY}\" >&2\nexit 1"
-                ),
-            )),
-            "exited 1",
-            1,
-        ),
-    ];
-    assert_failing_token_commands_fail_open(&w, &cases);
+    ));
+    assert_failing_token_command_fails_open(&w, &cmd, "exited 1", 1);
 }
 
 /// 4. A helper that hangs is stopped after its bound, with what it started
