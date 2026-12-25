@@ -17,21 +17,88 @@
 //!   lookup of exported `LLVMGetVersion` + exact 34-byte x86_64 instruction
 //!   verification for `(major, minor, patch)`, cross-checked against `M.m`).
 //!
+//! The three independent inspections (`multirust-channel-manifest.toml`,
+//! `bin/cargo`, and `bin/rustc` -> `librustc_driver` -> `libLLVM`) run in
+//! parallel inside a single `std::thread::scope`, with baseline x86_64 SSE2
+//! two-byte prefix filtering and `posix_fadvise(POSIX_FADV_WILLNEED)` hints.
+//! Verified results are cached in a stat-validated XDG cache keyed by
+//! canonical paths and full `(dev, ino, size, mtime, ctime, mode)` stat
+//! fingerprints of every inspected toolchain file.
+//!
 //! Every check fails closed (`None`), falling back cleanly to spawning
 //! `cargo -vV` and `rustc -vV`.
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::pytest::{StatFingerprint, read_checked_cache, write_checked_cache};
 
 /// Synthesized `cargo -vV`, `rustc -vV`, and (for verified Linux x86_64
 /// stable releases) sorted `rustc --print cfg` output matching the live
 /// toolchain.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct DirectVersions {
     pub(super) cargo_vv: String,
     pub(super) rustc_vv: String,
     /// Sorted lines matching `rustc --print cfg` with no extra flags, or
     /// `None` to fail closed and spawn `rustc --print sysroot --print cfg`.
     pub(super) plain_cfg: Option<Vec<String>>,
+}
+
+/// Canonical paths and full stat fingerprints proving a [`DirectVersions`]
+/// entry matches the exact on-disk toolchain files without re-reading ELFs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct DirectVersionsProof {
+    pub(super) sysroot: String,
+    pub(super) toolchain_name: String,
+    pub(super) host: String,
+    pub(super) sysroot_stat: StatFingerprint,
+    pub(super) bin_dir_stat: StatFingerprint,
+    pub(super) lib_dir_stat: StatFingerprint,
+    pub(super) rustlib_dir_stat: StatFingerprint,
+    pub(super) manifest_path: String,
+    pub(super) manifest_stat: StatFingerprint,
+    pub(super) manifest_rustc_stat: StatFingerprint,
+    pub(super) manifest_cargo_stat: StatFingerprint,
+    pub(super) cargo_path: String,
+    pub(super) cargo_stat: StatFingerprint,
+    pub(super) rustc_path: String,
+    pub(super) rustc_stat: StatFingerprint,
+    pub(super) driver_name: String,
+    pub(super) driver_path: String,
+    pub(super) driver_stat: StatFingerprint,
+    pub(super) llvm_name: String,
+    pub(super) llvm_path: String,
+    pub(super) llvm_stat: StatFingerprint,
+    pub(super) rustlib_host_lib_stat: Option<StatFingerprint>,
+}
+
+/// Stat-validated XDG cache payload for [`DirectVersions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct DirectVersionsCacheEntry {
+    pub(super) proof: DirectVersionsProof,
+    pub(super) versions: DirectVersions,
+}
+
+pub(super) fn direct_versions_cache_key(
+    sysroot: &Utf8Path,
+    toolchain_name: &str,
+    host: &str,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"vci-cargo-direct-versions-v1\0");
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(b"\0");
+    h.update(std::env::consts::ARCH.as_bytes());
+    h.update(b"\0");
+    h.update(sysroot.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(toolchain_name.as_bytes());
+    h.update(b"\0");
+    h.update(host.as_bytes());
+    h.update(b"\0");
+    hex::encode(h.finalize())
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -43,28 +110,87 @@ pub(super) fn inspect_direct_toolchain_versions(
     None
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub(super) fn inspect_direct_toolchain_versions_with_proof(
+    _sysroot: &Utf8Path,
+    _toolchain_name: &str,
+    _host: &str,
+) -> Option<DirectVersionsCacheEntry> {
+    None
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub(super) fn read_direct_versions_cache(
+    _dirs: &[Utf8PathBuf],
+    _sysroot: &Utf8Path,
+    _toolchain_name: &str,
+    _host: &str,
+) -> Option<DirectVersions> {
+    None
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub(super) fn write_direct_versions_cache(
+    _dirs: &[Utf8PathBuf],
+    _entry: &DirectVersionsCacheEntry,
+) {
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn inspect_direct_toolchain_versions(
     sysroot: &Utf8Path,
     toolchain_name: &str,
     host: &str,
 ) -> Option<DirectVersions> {
-    linux_x86_64::inspect(sysroot, toolchain_name, host)
+    linux_x86_64::inspect_with_proof(sysroot, toolchain_name, host).map(|e| e.versions)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn inspect_direct_toolchain_versions_with_proof(
+    sysroot: &Utf8Path,
+    toolchain_name: &str,
+    host: &str,
+) -> Option<DirectVersionsCacheEntry> {
+    linux_x86_64::inspect_with_proof(sysroot, toolchain_name, host)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn read_direct_versions_cache(
+    dirs: &[Utf8PathBuf],
+    sysroot: &Utf8Path,
+    toolchain_name: &str,
+    host: &str,
+) -> Option<DirectVersions> {
+    linux_x86_64::read_cache(dirs, sysroot, toolchain_name, host)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn write_direct_versions_cache(dirs: &[Utf8PathBuf], entry: &DirectVersionsCacheEntry) {
+    linux_x86_64::write_cache(dirs, entry);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
     use std::fs::File;
-    use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::{FileExt, MetadataExt as _};
+    use std::os::unix::io::AsRawFd as _;
     use std::path::Path;
+    use std::sync::{Condvar, Mutex};
 
-    use camino::Utf8Path;
+    use camino::{Utf8Path, Utf8PathBuf};
 
-    use super::DirectVersions;
+    use super::{
+        DirectVersions, DirectVersionsCacheEntry, DirectVersionsProof, StatFingerprint,
+        direct_versions_cache_key, read_checked_cache, write_checked_cache,
+    };
 
     const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
-    const MANIFEST_HEAD_BYTES: usize = 16 * 1024;
-    const MANIFEST_TAIL_BYTES: usize = 256 * 1024;
+    const MANIFEST_HEAD_INITIAL: usize = 4 * 1024;
+    const MANIFEST_HEAD_WIDEN: usize = 32 * 1024;
+    const MANIFEST_TAIL_INITIAL: usize = 80 * 1024;
+    const MANIFEST_TAIL_WIDEN: usize = 256 * 1024;
+    const MANIFEST_BAND_OVERLAP: usize = 256;
     const MAX_SHNUM: usize = 512;
     const MAX_PHNUM: usize = 128;
     const MAX_SHSTRTAB_BYTES: usize = 256 * 1024;
@@ -74,7 +200,7 @@ mod linux_x86_64 {
     const MAX_DYNSTR_ENTRY_BYTES: usize = 512;
     const MAX_CARGO_RODATA_BYTES: u64 = 32 * 1024 * 1024;
     const DRIVER_RODATA_SCAN_BYTES: usize = 512 * 1024;
-    const RODATA_CHUNK_BYTES: usize = 256 * 1024;
+    const RODATA_CHUNK_BYTES: usize = 1024 * 1024;
 
     const SHT_DYNAMIC: u32 = 6;
     const SHT_DYNSYM: u32 = 11;
@@ -94,6 +220,46 @@ mod linux_x86_64 {
         semver: &'a str,
         short_hash: &'a str,
         date: &'a str,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ManifestData {
+        cshort: String,
+        cdate: String,
+        rver: String,
+        rshort: String,
+        rdate: String,
+        rustc_stamp: String,
+    }
+
+    /// One-shot latch carrying parsed manifest metadata from the main thread
+    /// to the concurrent ELF inspection workers.
+    struct ManifestLatch {
+        state: Mutex<Option<Option<ManifestData>>>,
+        ready: Condvar,
+    }
+
+    impl ManifestLatch {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(None),
+                ready: Condvar::new(),
+            }
+        }
+
+        fn set(&self, val: Option<ManifestData>) {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(val);
+            self.ready.notify_all();
+        }
+
+        fn wait(&self) -> Option<ManifestData> {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.is_none() {
+                guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            guard.as_ref().and_then(Clone::clone)
+        }
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -117,6 +283,7 @@ mod linux_x86_64 {
     struct Elf64 {
         file: File,
         file_len: u64,
+        stat: StatFingerprint,
         phoff: u64,
         phentsize: u16,
         phnum: u16,
@@ -124,12 +291,87 @@ mod linux_x86_64 {
         shstrtab: Vec<u8>,
     }
 
-    fn is_regular_file_no_symlink(path: &Path) -> bool {
-        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+    fn stat_from_meta(meta: &std::fs::Metadata) -> StatFingerprint {
+        StatFingerprint {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: u32::try_from(meta.ctime_nsec()).unwrap_or(0),
+            mode: meta.mode(),
+        }
     }
 
-    fn is_dir_no_symlink(path: &Path) -> bool {
-        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+    fn stat_regular_file_no_symlink(path: &Path) -> Option<StatFingerprint> {
+        let lmeta = std::fs::symlink_metadata(path).ok()?;
+        if !lmeta.file_type().is_file() {
+            return None;
+        }
+        Some(stat_from_meta(&lmeta))
+    }
+
+    fn stat_dir_no_symlink(path: &Path) -> Option<StatFingerprint> {
+        let lmeta = std::fs::symlink_metadata(path).ok()?;
+        if !lmeta.file_type().is_dir() {
+            return None;
+        }
+        Some(stat_from_meta(&lmeta))
+    }
+
+    /// Open a regular non-symlink file and verify `(dev, ino)` between `lstat`
+    /// and `fstat` so a concurrent symlink swap cannot fool us.
+    fn open_regular_file_no_symlink(path: &Path) -> Option<(File, StatFingerprint)> {
+        let lmeta = std::fs::symlink_metadata(path).ok()?;
+        if !lmeta.file_type().is_file() {
+            return None;
+        }
+        let file = File::open(path).ok()?;
+        let fmeta = file.metadata().ok()?;
+        if !fmeta.file_type().is_file() || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino()
+        {
+            return None;
+        }
+        Some((file, stat_from_meta(&fmeta)))
+    }
+
+    fn fadvise_willneed(file: &File, offset: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        if let (Ok(off), Ok(l)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) {
+            // SAFETY: `file` is a valid open fd; `posix_fadvise` is strictly
+            // advisory and never mutates process memory or invalidates the fd.
+            unsafe {
+                let _ = libc::posix_fadvise(file.as_raw_fd(), off, l, libc::POSIX_FADV_WILLNEED);
+            }
+        }
+    }
+
+    fn now_unix_timespec() -> Option<(i64, u32)> {
+        let dur = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some((i64::try_from(dur.as_secs()).ok()?, dur.subsec_nanos()))
+    }
+
+    /// Racy-timestamp guard for stat-keyed caching (modeled after racy-git).
+    fn stat_is_stable_for_cache(st: &StatFingerprint, now: (i64, u32)) -> bool {
+        let m = (st.mtime_sec, st.mtime_nsec);
+        let c = (st.ctime_sec, st.ctime_nsec);
+        let latest = if m >= c { m } else { c };
+        if latest > now {
+            return false;
+        }
+        if st.mtime_nsec == 0 && st.ctime_nsec == 0 {
+            return now.0.saturating_sub(latest.0) >= 2;
+        }
+        let diff_sec = now.0.saturating_sub(latest.0);
+        if diff_sec >= 1 {
+            return true;
+        }
+        now.1.saturating_sub(latest.1) >= 20_000_000
     }
 
     fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> Option<()> {
@@ -180,11 +422,8 @@ mod linux_x86_64 {
 
     impl Elf64 {
         fn open(path: &Path) -> Option<Self> {
-            if !is_regular_file_no_symlink(path) {
-                return None;
-            }
-            let file = File::open(path).ok()?;
-            let file_len = file.metadata().ok()?.len();
+            let (file, stat) = open_regular_file_no_symlink(path)?;
+            let file_len = stat.size;
             if file_len < 64 {
                 return None;
             }
@@ -238,6 +477,7 @@ mod linux_x86_64 {
             Some(Self {
                 file,
                 file_len,
+                stat,
                 phoff,
                 phentsize,
                 phnum,
@@ -546,78 +786,143 @@ mod linux_x86_64 {
         None
     }
 
+    /// Fast byte-level `[pkg.<name>]` section lookup that avoids validating
+    /// UTF-8 or splitting lines over unrelated manifest content, falling back
+    /// to [`extract_pkg_version_from_slice`] when non-standard whitespace is used.
+    fn extract_pkg_version_from_bytes(
+        bytes: &[u8],
+        header: &str,
+        drop_partial_first_line: bool,
+    ) -> Option<(String, String, String)> {
+        let start = if drop_partial_first_line {
+            bytes.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1)
+        } else {
+            0
+        };
+        let slice = bytes.get(start..)?;
+        let hb = header.as_bytes();
+        if let Some(first) = hb.first().copied() {
+            let mut pos = 0usize;
+            while pos + hb.len() <= slice.len() {
+                let Some(rel) =
+                    super::super::exec::find_byte(&slice[pos..=slice.len() - hb.len()], first)
+                else {
+                    break;
+                };
+                pos += rel;
+                if &slice[pos..pos + hb.len()] == hb {
+                    // Check that `header` is the only non-whitespace token on its line.
+                    let line_start = slice[..pos]
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(0, |i| i + 1);
+                    let line_end = slice[pos + hb.len()..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(slice.len(), |i| pos + hb.len() + i);
+                    let before_ok = slice[line_start..pos]
+                        .iter()
+                        .all(|&b| b == b' ' || b == b'\t');
+                    let after_ok = slice[pos + hb.len()..line_end]
+                        .iter()
+                        .all(|&b| b == b' ' || b == b'\t' || b == b'\r');
+                    if before_ok && after_ok {
+                        // Only parse from `line_start` through the end of this
+                        // section (at most 4 KiB to find the `version = "..."` line).
+                        let sec_end = (line_start + 4096).min(slice.len());
+                        let mut sec_bytes = &slice[line_start..sec_end];
+                        while !sec_bytes.is_empty() && std::str::from_utf8(sec_bytes).is_err() {
+                            sec_bytes = &sec_bytes[..sec_bytes.len() - 1];
+                        }
+                        if let Ok(sec_text) = std::str::from_utf8(sec_bytes)
+                            && let Some(p) = extract_pkg_version_from_slice(sec_text, header)
+                        {
+                            return Some((
+                                p.semver.to_owned(),
+                                p.short_hash.to_owned(),
+                                p.date.to_owned(),
+                            ));
+                        }
+                    }
+                }
+                pos += 1;
+            }
+        }
+        None
+    }
+
+    type ManifestVersionTuple = (String, String, String, String, String, String);
+
     fn read_manifest_versions(
         manifest_path: &Path,
-    ) -> Option<(String, String, String, String, String, String)> {
-        if !is_regular_file_no_symlink(manifest_path) {
-            return None;
-        }
-        let file = File::open(manifest_path).ok()?;
-        let len = file.metadata().ok()?.len();
+    ) -> Option<(ManifestVersionTuple, StatFingerprint)> {
+        let (file, stat) = open_regular_file_no_symlink(manifest_path)?;
+        let len = stat.size;
         if !(64..=MAX_MANIFEST_BYTES).contains(&len) {
             return None;
         }
 
-        // `[pkg.cargo]` sits near the top of `multirust-channel-manifest.toml`.
-        let head_len = usize::try_from(len.min(MANIFEST_HEAD_BYTES as u64)).ok()?;
-        let head = pread_vec(&file, len, 0, head_len)?;
-        let head_str = std::str::from_utf8(&head)
-            .ok()
-            .or_else(|| std::str::from_utf8(&head[..head.len().saturating_sub(4)]).ok());
-        let cargo_from_head = head_str
-            .and_then(|s| extract_pkg_version_from_slice(s, "[pkg.cargo]"))
-            .map(|p| {
-                (
-                    p.semver.to_owned(),
-                    p.short_hash.to_owned(),
-                    p.date.to_owned(),
-                )
-            });
-
-        // `[pkg.rustc]` sits near the tail of `multirust-channel-manifest.toml`.
-        let tail_len = usize::try_from(len.min(MANIFEST_TAIL_BYTES as u64)).ok()?;
-        let tail_off = len - tail_len as u64;
-        let tail = pread_vec(&file, len, tail_off, tail_len)?;
-        // Advance past any partial UTF-8 character/line at the start of the tail slice.
-        let tail_start = if tail_off == 0 {
-            0
-        } else {
-            tail.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1)
-        };
-        let rustc_from_tail = std::str::from_utf8(&tail[tail_start..])
-            .ok()
-            .and_then(|s| extract_pkg_version_from_slice(s, "[pkg.rustc]"))
-            .map(|p| {
-                (
-                    p.semver.to_owned(),
-                    p.short_hash.to_owned(),
-                    p.date.to_owned(),
-                )
-            });
-
-        let (cargo, rustc) = match (cargo_from_head, rustc_from_tail) {
-            (Some(c), Some(r)) => (c, r),
-            _ => {
-                // Full-file fallback if a manifest orders sections differently.
-                let full = pread_vec(&file, len, 0, usize::try_from(len).ok()?)?;
-                let text = std::str::from_utf8(&full).ok()?;
-                let c = extract_pkg_version_from_slice(text, "[pkg.cargo]")?;
-                let r = extract_pkg_version_from_slice(text, "[pkg.rustc]")?;
-                (
-                    (
-                        c.semver.to_owned(),
-                        c.short_hash.to_owned(),
-                        c.date.to_owned(),
-                    ),
-                    (
-                        r.semver.to_owned(),
-                        r.short_hash.to_owned(),
-                        r.date.to_owned(),
-                    ),
-                )
+        // `[pkg.cargo]` sits at byte offset ~44 of `multirust-channel-manifest.toml`.
+        // Start with a 4 KiB head read and widen fail-closed to 32 KiB -> full file.
+        let mut head_read = usize::try_from(len.min(MANIFEST_HEAD_INITIAL as u64)).ok()?;
+        let head = pread_vec(&file, len, 0, head_read)?;
+        let mut cargo_ver = extract_pkg_version_from_bytes(&head, "[pkg.cargo]", false);
+        if cargo_ver.is_none() && (head_read as u64) < len {
+            let widen_len = usize::try_from(len.min(MANIFEST_HEAD_WIDEN as u64)).ok()?;
+            if widen_len > head_read {
+                let extra_start = head_read.saturating_sub(MANIFEST_BAND_OVERLAP);
+                let extra = pread_vec(&file, len, extra_start as u64, widen_len - extra_start)?;
+                cargo_ver = extract_pkg_version_from_bytes(&extra, "[pkg.cargo]", extra_start > 0);
+                head_read = widen_len;
             }
+        }
+
+        // `[pkg.rustc]` sits ~46-68 KiB from the tail of official manifests.
+        // Start with an 80 KiB tail read and widen fail-closed to 256 KiB -> full file.
+        let mut rustc_ver = if head_read as u64 == len {
+            extract_pkg_version_from_bytes(&head, "[pkg.rustc]", false)
+        } else {
+            let tail_len = usize::try_from(len.min(MANIFEST_TAIL_INITIAL as u64)).ok()?;
+            let tail_off = len - tail_len as u64;
+            let tail = pread_vec(&file, len, tail_off, tail_len)?;
+            let mut found = extract_pkg_version_from_bytes(&tail, "[pkg.rustc]", tail_off > 0);
+            if found.is_none() && tail_off > 0 {
+                let widen_len = usize::try_from(len.min(MANIFEST_TAIL_WIDEN as u64)).ok()?;
+                if widen_len > tail_len {
+                    let widen_off = len - widen_len as u64;
+                    let band_end = (tail_off + MANIFEST_BAND_OVERLAP as u64).min(len);
+                    let band_len = usize::try_from(band_end - widen_off).ok()?;
+                    let band = pread_vec(&file, len, widen_off, band_len)?;
+                    found = extract_pkg_version_from_bytes(&band, "[pkg.rustc]", widen_off > 0);
+                }
+            }
+            found
         };
-        Some((cargo.0, cargo.1, cargo.2, rustc.0, rustc.1, rustc.2))
+
+        if cargo_ver.is_none() || rustc_ver.is_none() {
+            // Full-file fallback if a manifest orders sections differently.
+            let full = pread_vec(&file, len, 0, usize::try_from(len).ok()?)?;
+            let text = std::str::from_utf8(&full).ok()?;
+            if cargo_ver.is_none() {
+                let c = extract_pkg_version_from_slice(text, "[pkg.cargo]")?;
+                cargo_ver = Some((
+                    c.semver.to_owned(),
+                    c.short_hash.to_owned(),
+                    c.date.to_owned(),
+                ));
+            }
+            if rustc_ver.is_none() {
+                let r = extract_pkg_version_from_slice(text, "[pkg.rustc]")?;
+                rustc_ver = Some((
+                    r.semver.to_owned(),
+                    r.short_hash.to_owned(),
+                    r.date.to_owned(),
+                ));
+            }
+        }
+
+        let (cargo, rustc) = (cargo_ver?, rustc_ver?);
+        Some(((cargo.0, cargo.1, cargo.2, rustc.0, rustc.1, rustc.2), stat))
     }
 
     fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
@@ -627,103 +932,210 @@ mod linux_x86_64 {
         haystack.windows(needle.len()).any(|w| w == needle)
     }
 
-    /// Scan `cargo`'s `.rodata` in bounded chunks for a unique 40-hex lowercase
-    /// commit hash starting with `short_hash` (not bounded by ASCII hex chars).
-    fn find_unique_cargo_commit_hash(elf: &Elf64, short_hash: &str) -> Option<String> {
-        let rodata = elf.find_section_by_name(".rodata")?;
+    /// Scan `slice` for every 40-byte lowercase-hex commit hash starting with
+    /// the 9-byte `needle`, using baseline x86_64 SSE2 two-byte prefix
+    /// filtering (`needle[0]` at `i` and `needle[8]` at `i + 8`) plus `u64`
+    /// exact prefix matching. Returns `false` immediately if two distinct
+    /// 40-hex candidates are observed (fail closed).
+    fn scan_cargo_commit_hash_slice(
+        slice: &[u8],
+        needle: &[u8; 9],
+        found: &mut Option<[u8; 40]>,
+    ) -> bool {
+        if slice.len() < 40 {
+            return true;
+        }
+        let max_start = slice.len() - 40;
+        let needle_u64 = u64::from_le_bytes(needle[0..8].try_into().unwrap());
+        let first_b = needle[0];
+        let last_b = needle[8];
+        let mut i = 0usize;
+
+        {
+            use std::arch::x86_64::{
+                _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+            };
+            let ptr = slice.as_ptr();
+            // SAFETY: SSE2 is baseline on `target_arch = "x86_64"`. Loop
+            // invariant `i + 15 <= max_start = slice.len() - 40` guarantees
+            // `i + 24 <= slice.len() - 16 < slice.len()`, so both 16-byte
+            // unaligned loads at `ptr.add(i)` and `ptr.add(i + 8)` are strictly
+            // in-bounds, and every set bit `pos = i + bit <= max_start` gives
+            // `pos + 40 <= slice.len()`.
+            unsafe {
+                let v_first = _mm_set1_epi8(first_b as i8);
+                let v_last = _mm_set1_epi8(last_b as i8);
+                while i + 15 <= max_start {
+                    let v0 = _mm_loadu_si128(ptr.add(i).cast());
+                    let v8 = _mm_loadu_si128(ptr.add(i + 8).cast());
+                    let eq = _mm_and_si128(_mm_cmpeq_epi8(v0, v_first), _mm_cmpeq_epi8(v8, v_last));
+                    let mut mask = _mm_movemask_epi8(eq) as u32;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let pos = i + bit;
+                        if u64::from_le_bytes(slice[pos..pos + 8].try_into().unwrap()) == needle_u64
+                            && slice[pos + 9..pos + 40].iter().all(|&b| is_lower_hex(b))
+                        {
+                            let cand: [u8; 40] = slice[pos..pos + 40].try_into().unwrap();
+                            match found {
+                                None => *found = Some(cand),
+                                Some(prev) if prev == &cand => {}
+                                Some(_) => return false,
+                            }
+                        }
+                    }
+                    i += 16;
+                }
+            }
+        }
+
+        while i <= max_start {
+            if slice[i] == first_b
+                && slice[i + 8] == last_b
+                && u64::from_le_bytes(slice[i..i + 8].try_into().unwrap()) == needle_u64
+                && slice[i + 9..i + 40].iter().all(|&b| is_lower_hex(b))
+            {
+                let cand: [u8; 40] = slice[i..i + 40].try_into().unwrap();
+                match found {
+                    None => *found = Some(cand),
+                    Some(prev) if prev == &cand => {}
+                    Some(_) => return false,
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Scan `cargo`'s `.rodata` in bounded 1 MiB chunks (with 39-byte carry
+    /// overlap so every 40-byte window is visited without re-reading bytes) for
+    /// a unique 40-hex lowercase commit hash starting with `short_hash`.
+    fn find_unique_cargo_commit_hash(
+        elf: &Elf64,
+        rodata: Shdr,
+        short_hash: &str,
+    ) -> Option<String> {
         if rodata.size < 40
             || rodata.size > MAX_CARGO_RODATA_BYTES
             || rodata.offset.checked_add(rodata.size)? > elf.file_len
         {
             return None;
         }
-        let needle = short_hash.as_bytes();
-        if needle.len() != 9 {
-            return None;
-        }
+        let needle: &[u8; 9] = short_hash.as_bytes().try_into().ok()?;
 
         let mut found: Option<[u8; 40]> = None;
-        let overlap = 41usize;
-        let mut buf = vec![0u8; RODATA_CHUNK_BYTES + overlap];
+        const CARRY: usize = 39;
+        let alloc_len = usize::try_from(rodata.size.min(RODATA_CHUNK_BYTES as u64)).ok()? + CARRY;
+        let mut buf = vec![0u8; alloc_len];
+        let mut carry = 0usize;
         let mut pos: u64 = 0;
 
         while pos < rodata.size {
-            let chunk_start = pos.saturating_sub(overlap as u64);
-            let chunk_end = (pos + RODATA_CHUNK_BYTES as u64).min(rodata.size);
-            let chunk_len = usize::try_from(chunk_end - chunk_start).ok()?;
+            let to_read =
+                usize::try_from((rodata.size - pos).min(RODATA_CHUNK_BYTES as u64)).ok()?;
             pread_exact(
                 &elf.file,
-                rodata.offset.checked_add(chunk_start)?,
-                &mut buf[..chunk_len],
+                rodata.offset.checked_add(pos)?,
+                &mut buf[carry..carry + to_read],
             )?;
-            let slice = &buf[..chunk_len];
-            let first_b = needle[0];
-            let last_b = needle[8];
-            let mut i = 0usize;
-            while i + 40 <= slice.len() {
-                let Some(rel) =
-                    super::super::exec::find_byte(&slice[i..=slice.len() - 40], first_b)
-                else {
-                    break;
-                };
-                i += rel;
-                if slice[i + 8] == last_b
-                    && &slice[i..i + 9] == needle
-                    && slice[i + 9..i + 40].iter().all(|&b| is_lower_hex(b))
-                {
-                    let cand: [u8; 40] = slice[i..i + 40].try_into().ok()?;
-                    match &found {
-                        None => found = Some(cand),
-                        Some(prev) if prev == &cand => {}
-                        Some(_) => return None,
-                    }
-                }
-                i += 1;
+            let valid_len = carry + to_read;
+            if !scan_cargo_commit_hash_slice(&buf[..valid_len], needle, &mut found) {
+                return None;
             }
-            pos = chunk_end;
+            pos += to_read as u64;
+            if pos < rodata.size {
+                let keep = valid_len.min(CARRY);
+                buf.copy_within(valid_len - keep..valid_len, 0);
+                carry = keep;
+            }
         }
 
         let bytes = found?;
         std::str::from_utf8(&bytes).ok().map(str::to_owned)
     }
 
-    /// Scan `librustc_driver-*.so`'s `.bolt.org.rodata` (else `.rodata`) prefix
-    /// for a unique `/rustc/<40-hex>/` starting with `short_hash`.
-    fn find_unique_rustc_commit_hash(elf: &Elf64, short_hash: &str) -> Option<String> {
-        let sh = elf
-            .find_section_by_name(".bolt.org.rodata")
-            .or_else(|| elf.find_section_by_name(".rodata"))?;
-        let scan_len = usize::try_from(sh.size.min(DRIVER_RODATA_SCAN_BYTES as u64)).ok()?;
-        let needle = format!("/rustc/{short_hash}");
-        let nb = needle.as_bytes();
+    /// Scan a `.bolt.org.rodata` / `.rodata` buffer for a unique
+    /// `/rustc/<40-hex>/` starting with `short_hash`, using baseline x86_64
+    /// SSE2 two-byte filtering (`b'r'` at `+1` and `short_hash[8]` at `+15`)
+    /// plus dual `u64` verification of the exact 16-byte `/rustc/<9-hex>`
+    /// prefix.
+    fn scan_rustc_commit_hash_slice(buf: &[u8], short_hash: &str) -> Option<String> {
+        let short_bytes: &[u8; 9] = short_hash.as_bytes().try_into().ok()?;
         // `/rustc/` (7) + 40 hex + `/` (1) = 48 bytes.
-        if scan_len < 48 {
+        if buf.len() < 48 {
             return None;
         }
-        let buf = pread_vec(&elf.file, elf.file_len, sh.offset, scan_len)?;
+        let mut prefix16 = [0u8; 16];
+        prefix16[..7].copy_from_slice(b"/rustc/");
+        prefix16[7..16].copy_from_slice(short_bytes);
+        let p0 = u64::from_le_bytes(prefix16[0..8].try_into().unwrap());
+        let p1 = u64::from_le_bytes(prefix16[8..16].try_into().unwrap());
+        let b_last = short_bytes[8];
+        let max_start = buf.len() - 48;
+
         let mut found: Option<[u8; 40]> = None;
         let mut i = 0usize;
-        while i + 48 <= buf.len() {
-            let Some(rel) = super::super::exec::find_byte(&buf[i..=buf.len() - 48], b'/') else {
-                break;
+
+        {
+            use std::arch::x86_64::{
+                _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
             };
-            i += rel;
-            if buf[i + 1] == b'r' && &buf[i..i + nb.len()] == nb {
-                let hash_start = i + 7;
-                let hash_end = hash_start + 40;
-                if buf[hash_end] == b'/'
-                    && buf[hash_start..hash_end].iter().all(|&b| is_lower_hex(b))
-                {
-                    let cand: [u8; 40] = buf[hash_start..hash_end].try_into().ok()?;
-                    match &found {
-                        None => found = Some(cand),
-                        Some(prev) if prev == &cand => {}
-                        Some(_) => return None,
+            let ptr = buf.as_ptr();
+            // SAFETY: SSE2 is baseline on `target_arch = "x86_64"`. Loop
+            // invariant `i + 15 <= max_start = buf.len() - 48` guarantees
+            // `i + 31 <= buf.len() - 32 < buf.len()`, so both 16-byte unaligned
+            // loads at `ptr.add(i + 1)` and `ptr.add(i + 15)` are strictly
+            // in-bounds, and every set bit `pos = i + bit <= max_start` gives
+            // `pos + 48 <= buf.len()`.
+            unsafe {
+                let v_r = _mm_set1_epi8(b'r' as i8);
+                let v_last = _mm_set1_epi8(b_last as i8);
+                while i + 15 <= max_start {
+                    let v1 = _mm_loadu_si128(ptr.add(i + 1).cast());
+                    let v15 = _mm_loadu_si128(ptr.add(i + 15).cast());
+                    let eq = _mm_and_si128(_mm_cmpeq_epi8(v1, v_r), _mm_cmpeq_epi8(v15, v_last));
+                    let mut mask = _mm_movemask_epi8(eq) as u32;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let pos = i + bit;
+                        if buf[pos + 47] == b'/'
+                            && u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap()) == p0
+                            && u64::from_le_bytes(buf[pos + 8..pos + 16].try_into().unwrap()) == p1
+                            && buf[pos + 16..pos + 47].iter().all(|&b| is_lower_hex(b))
+                        {
+                            let cand: [u8; 40] = buf[pos + 7..pos + 47].try_into().unwrap();
+                            match &found {
+                                None => found = Some(cand),
+                                Some(prev) if prev == &cand => {}
+                                Some(_) => return None,
+                            }
+                        }
                     }
+                    i += 16;
+                }
+            }
+        }
+
+        while i <= max_start {
+            if buf[i + 1] == b'r'
+                && buf[i + 15] == b_last
+                && buf[i + 47] == b'/'
+                && u64::from_le_bytes(buf[i..i + 8].try_into().unwrap()) == p0
+                && u64::from_le_bytes(buf[i + 8..i + 16].try_into().unwrap()) == p1
+                && buf[i + 16..i + 47].iter().all(|&b| is_lower_hex(b))
+            {
+                let cand: [u8; 40] = buf[i + 7..i + 47].try_into().unwrap();
+                match &found {
+                    None => found = Some(cand),
+                    Some(prev) if prev == &cand => {}
+                    Some(_) => return None,
                 }
             }
             i += 1;
         }
+
         let bytes = found?;
         std::str::from_utf8(&bytes).ok().map(str::to_owned)
     }
@@ -861,110 +1273,341 @@ mod linux_x86_64 {
         Some(table.iter().map(|&s| s.to_owned()).collect())
     }
 
-    pub(super) fn inspect(
+    pub(super) fn inspect_with_proof(
         sysroot: &Utf8Path,
         toolchain_name: &str,
         host: &str,
-    ) -> Option<DirectVersions> {
+    ) -> Option<DirectVersionsCacheEntry> {
         let host_suffix = format!("-{host}");
-        if !toolchain_name.ends_with(&host_suffix) {
+        if !sysroot.is_absolute() || !toolchain_name.ends_with(&host_suffix) {
             return None;
         }
-        let rustlib = sysroot.join("lib/rustlib");
-        if !is_regular_file_no_symlink(rustlib.join(format!("manifest-rustc-{host}")).as_std_path())
-            || !is_regular_file_no_symlink(
-                rustlib.join(format!("manifest-cargo-{host}")).as_std_path(),
-            )
-        {
-            return None;
-        }
-
-        let (cver, cshort, cdate, rver, rshort, rdate) = read_manifest_versions(
-            rustlib
-                .join("multirust-channel-manifest.toml")
-                .as_std_path(),
+        let bin_dir = sysroot.join("bin");
+        let lib_dir = sysroot.join("lib");
+        let rustlib = lib_dir.join("rustlib");
+        let sysroot_stat = stat_dir_no_symlink(sysroot.as_std_path())?;
+        let bin_dir_stat = stat_dir_no_symlink(bin_dir.as_std_path())?;
+        let lib_dir_stat = stat_dir_no_symlink(lib_dir.as_std_path())?;
+        let rustlib_dir_stat = stat_dir_no_symlink(rustlib.as_std_path())?;
+        let manifest_rustc_stat = stat_regular_file_no_symlink(
+            rustlib.join(format!("manifest-rustc-{host}")).as_std_path(),
         )?;
-        // Stable numeric release `1.Y.Z` paired with Cargo package `0.(Y+1).Z`.
-        let (rmaj, rmin, rpat) = parse_three_part_semver(&rver)?;
-        let (cmaj, cmin, cpat) = parse_three_part_semver(&cver)?;
-        if rmaj != 1 || cmaj != 0 || cmin != rmin.checked_add(1)? || cpat != rpat {
-            return None;
+        let manifest_cargo_stat = stat_regular_file_no_symlink(
+            rustlib.join(format!("manifest-cargo-{host}")).as_std_path(),
+        )?;
+        let rustlib_host_lib_stat =
+            stat_dir_no_symlink(rustlib.join(host).join("lib").as_std_path());
+
+        let manifest_path = rustlib.join("multirust-channel-manifest.toml");
+        let cargo_path = bin_dir.join("cargo");
+        let rustc_path = bin_dir.join("rustc");
+
+        struct DriverInspectOut {
+            rustc_commit_hash: String,
+            llvm_major: u32,
+            llvm_minor: u32,
+            llvm_patch: u32,
+            rustc_stat: StatFingerprint,
+            driver_name: String,
+            driver_stat: StatFingerprint,
+            llvm_name: String,
+            llvm_stat: StatFingerprint,
         }
 
-        let rustc_stamp = format!("rustc version {rver} ({rshort} {rdate})");
+        let latch = ManifestLatch::new();
 
-        // 1) Inspect `<sysroot>/bin/cargo`.
-        let cargo_elf = Elf64::open(sysroot.join("bin/cargo").as_std_path())?;
-        let cargo_comment = cargo_elf.read_comment()?;
-        if !bytes_contain(&cargo_comment, rustc_stamp.as_bytes()) {
-            return None;
-        }
-        let cargo_commit_hash = find_unique_cargo_commit_hash(&cargo_elf, &cshort)?;
+        let (manifest_res, cargo_res, driver_res) = std::thread::scope(|sc| {
+            // Worker A: `<sysroot>/bin/cargo` ELF inspection (parallel with manifest & driver).
+            let cargo_handle = sc.spawn(|| -> Option<(String, StatFingerprint)> {
+                let cargo_elf = Elf64::open(cargo_path.as_std_path())?;
+                let rodata = cargo_elf.find_section_by_name(".rodata")?;
+                fadvise_willneed(&cargo_elf.file, rodata.offset, rodata.size);
+                let cargo_comment = cargo_elf.read_comment()?;
+                let m = latch.wait()?;
+                if !bytes_contain(&cargo_comment, m.rustc_stamp.as_bytes()) {
+                    return None;
+                }
+                let cargo_commit_hash =
+                    find_unique_cargo_commit_hash(&cargo_elf, rodata, &m.cshort)?;
+                Some((cargo_commit_hash, cargo_elf.stat))
+            });
 
-        // 2) Inspect `<sysroot>/bin/rustc` -> `lib/librustc_driver-*.so`.
-        let rustc_elf = Elf64::open(sysroot.join("bin/rustc").as_std_path())?;
-        let (rustc_needed, rustc_runpath) = rustc_elf.read_dynamic()?;
-        if rustc_runpath.as_deref() != Some("$ORIGIN/../lib") {
-            return None;
-        }
-        let mut drivers = rustc_needed
-            .iter()
-            .filter(|n| n.starts_with("librustc_driver-") && n.ends_with(".so"));
-        let driver_name = drivers.next()?;
-        if drivers.next().is_some() || !is_single_filename(driver_name) {
-            return None;
-        }
+            // Worker B: `<sysroot>/bin/rustc` -> `lib/librustc_driver-*.so` -> `lib/libLLVM.so.*`.
+            let driver_handle = sc.spawn(|| -> Option<DriverInspectOut> {
+                let rustc_elf = Elf64::open(rustc_path.as_std_path())?;
+                let (rustc_needed, rustc_runpath) = rustc_elf.read_dynamic()?;
+                if rustc_runpath.as_deref() != Some("$ORIGIN/../lib") {
+                    return None;
+                }
+                let mut drivers = rustc_needed
+                    .iter()
+                    .filter(|n| n.starts_with("librustc_driver-") && n.ends_with(".so"));
+                let driver_name = drivers.next()?.clone();
+                if drivers.next().is_some() || !is_single_filename(&driver_name) {
+                    return None;
+                }
 
-        let driver_elf = Elf64::open(sysroot.join("lib").join(driver_name).as_std_path())?;
-        let driver_comment = driver_elf.read_comment()?;
-        if !bytes_contain(&driver_comment, rustc_stamp.as_bytes()) {
-            return None;
-        }
-        let (driver_needed, driver_runpath) = driver_elf.read_dynamic()?;
-        if driver_runpath.as_deref() != Some("$ORIGIN/../lib") {
-            return None;
-        }
-        let mut llvms = driver_needed
-            .iter()
-            .filter_map(|n| parse_llvm_needed_name(n, &rver));
-        let (expected_llvm_maj, expected_llvm_min, llvm_name) = llvms.next()?;
-        if llvms.next().is_some() {
-            return None;
-        }
-        let rustc_commit_hash = find_unique_rustc_commit_hash(&driver_elf, &rshort)?;
+                let driver_elf = Elf64::open(lib_dir.join(&driver_name).as_std_path())?;
+                let rodata_sh = driver_elf
+                    .find_section_by_name(".bolt.org.rodata")
+                    .or_else(|| driver_elf.find_section_by_name(".rodata"))?;
+                let scan_len =
+                    usize::try_from(rodata_sh.size.min(DRIVER_RODATA_SCAN_BYTES as u64)).ok()?;
+                if scan_len < 48 {
+                    return None;
+                }
+                fadvise_willneed(&driver_elf.file, rodata_sh.offset, scan_len as u64);
 
-        // 3) Inspect `<sysroot>/lib/libLLVM.so.<M>.<m>-rust-<rver>-stable`.
-        let llvm_elf = Elf64::open(sysroot.join("lib").join(llvm_name).as_std_path())?;
-        let (sym_va, sym_size) = llvm_elf.lookup_gnu_hash_symbol("LLVMGetVersion")?;
-        if sym_size < 34 {
-            return None;
-        }
-        let phdrs = llvm_elf.read_load_phdrs()?;
-        let code_off = vaddr_to_offset(&phdrs, sym_va, 34)?;
-        let mut code = [0u8; 34];
-        pread_exact(&llvm_elf.file, code_off, &mut code)?;
-        let (llvm_maj, llvm_min, llvm_pat) = decode_llvm_get_version_x86_64(&code)?;
-        if llvm_maj != expected_llvm_maj || llvm_min != expected_llvm_min {
-            return None;
-        }
+                let driver_comment = driver_elf.read_comment()?;
+                let (driver_needed, driver_runpath) = driver_elf.read_dynamic()?;
+                if driver_runpath.as_deref() != Some("$ORIGIN/../lib") {
+                    return None;
+                }
+                let rodata_buf = pread_vec(
+                    &driver_elf.file,
+                    driver_elf.file_len,
+                    rodata_sh.offset,
+                    scan_len,
+                )?;
 
-        let plain_cfg = if is_dir_no_symlink(rustlib.join(host).join("lib").as_std_path()) {
-            verified_linux_x86_64_plain_cfg(host, &rver, &rustc_commit_hash)
+                let m = latch.wait()?;
+                if !bytes_contain(&driver_comment, m.rustc_stamp.as_bytes()) {
+                    return None;
+                }
+                let mut llvms = driver_needed
+                    .iter()
+                    .filter_map(|n| parse_llvm_needed_name(n, &m.rver));
+                let (expected_llvm_maj, expected_llvm_min, llvm_name_ref) = llvms.next()?;
+                if llvms.next().is_some() {
+                    return None;
+                }
+                let llvm_name = llvm_name_ref.to_owned();
+                let rustc_commit_hash = scan_rustc_commit_hash_slice(&rodata_buf, &m.rshort)?;
+
+                let llvm_elf = Elf64::open(lib_dir.join(&llvm_name).as_std_path())?;
+                let (sym_va, sym_size) = llvm_elf.lookup_gnu_hash_symbol("LLVMGetVersion")?;
+                if sym_size < 34 {
+                    return None;
+                }
+                let phdrs = llvm_elf.read_load_phdrs()?;
+                let code_off = vaddr_to_offset(&phdrs, sym_va, 34)?;
+                let mut code = [0u8; 34];
+                pread_exact(&llvm_elf.file, code_off, &mut code)?;
+                let (llvm_maj, llvm_min, llvm_pat) = decode_llvm_get_version_x86_64(&code)?;
+                if llvm_maj != expected_llvm_maj || llvm_min != expected_llvm_min {
+                    return None;
+                }
+
+                Some(DriverInspectOut {
+                    rustc_commit_hash,
+                    llvm_major: llvm_maj,
+                    llvm_minor: llvm_min,
+                    llvm_patch: llvm_pat,
+                    rustc_stat: rustc_elf.stat,
+                    driver_name,
+                    driver_stat: driver_elf.stat,
+                    llvm_name,
+                    llvm_stat: llvm_elf.stat,
+                })
+            });
+
+            // Main thread: parse `<sysroot>/lib/rustlib/multirust-channel-manifest.toml`
+            // and unblock both ELF workers immediately.
+            let parsed_manifest = read_manifest_versions(manifest_path.as_std_path()).and_then(
+                |((cver, cshort, cdate, rver, rshort, rdate), manifest_stat)| {
+                    // Stable numeric release `1.Y.Z` paired with Cargo package `0.(Y+1).Z`.
+                    let (rmaj, rmin, rpat) = parse_three_part_semver(&rver)?;
+                    let (cmaj, cmin, cpat) = parse_three_part_semver(&cver)?;
+                    if rmaj != 1 || cmaj != 0 || cmin != rmin.checked_add(1)? || cpat != rpat {
+                        return None;
+                    }
+                    let rustc_stamp = format!("rustc version {rver} ({rshort} {rdate})");
+                    Some((
+                        ManifestData {
+                            cshort,
+                            cdate,
+                            rver,
+                            rshort,
+                            rdate,
+                            rustc_stamp,
+                        },
+                        manifest_stat,
+                    ))
+                },
+            );
+            latch.set(parsed_manifest.as_ref().map(|(m, _)| m.clone()));
+
+            let cargo_out = cargo_handle.join().ok().flatten();
+            let driver_out = driver_handle.join().ok().flatten();
+            (parsed_manifest, cargo_out, driver_out)
+        });
+
+        let (m, manifest_stat) = manifest_res?;
+        let (cargo_commit_hash, cargo_stat) = cargo_res?;
+        let DriverInspectOut {
+            rustc_commit_hash,
+            llvm_major: llvm_maj,
+            llvm_minor: llvm_min,
+            llvm_patch: llvm_pat,
+            rustc_stat,
+            driver_name,
+            driver_stat,
+            llvm_name,
+            llvm_stat,
+        } = driver_res?;
+
+        let plain_cfg = if rustlib_host_lib_stat.is_some() {
+            verified_linux_x86_64_plain_cfg(host, &m.rver, &rustc_commit_hash)
         } else {
             None
         };
 
         let cargo_vv = format!(
-            "cargo {rver} ({cshort} {cdate})\nrelease: {rver}\ncommit-hash: {cargo_commit_hash}\ncommit-date: {cdate}\nhost: {host}\n"
+            "cargo {} ({} {})\nrelease: {}\ncommit-hash: {cargo_commit_hash}\ncommit-date: {}\nhost: {host}\n",
+            m.rver, m.cshort, m.cdate, m.rver, m.cdate
         );
         let rustc_vv = format!(
-            "rustc {rver} ({rshort} {rdate})\nbinary: rustc\ncommit-hash: {rustc_commit_hash}\ncommit-date: {rdate}\nhost: {host}\nrelease: {rver}\nLLVM version: {llvm_maj}.{llvm_min}.{llvm_pat}\n"
+            "rustc {} ({} {})\nbinary: rustc\ncommit-hash: {rustc_commit_hash}\ncommit-date: {}\nhost: {host}\nrelease: {}\nLLVM version: {llvm_maj}.{llvm_min}.{llvm_pat}\n",
+            m.rver, m.rshort, m.rdate, m.rdate, m.rver
         );
-        Some(DirectVersions {
-            cargo_vv,
-            rustc_vv,
-            plain_cfg,
+        let proof = DirectVersionsProof {
+            sysroot: sysroot.to_string(),
+            toolchain_name: toolchain_name.to_owned(),
+            host: host.to_owned(),
+            sysroot_stat,
+            bin_dir_stat,
+            lib_dir_stat,
+            rustlib_dir_stat,
+            manifest_path: manifest_path.into_string(),
+            manifest_stat,
+            manifest_rustc_stat,
+            manifest_cargo_stat,
+            cargo_path: cargo_path.into_string(),
+            cargo_stat,
+            rustc_path: rustc_path.into_string(),
+            rustc_stat,
+            driver_path: lib_dir.join(&driver_name).into_string(),
+            driver_name,
+            driver_stat,
+            llvm_path: lib_dir.join(&llvm_name).into_string(),
+            llvm_name,
+            llvm_stat,
+            rustlib_host_lib_stat,
+        };
+        Some(DirectVersionsCacheEntry {
+            proof,
+            versions: DirectVersions {
+                cargo_vv,
+                rustc_vv,
+                plain_cfg,
+            },
         })
+    }
+
+    pub(super) fn read_cache(
+        dirs: &[Utf8PathBuf],
+        sysroot: &Utf8Path,
+        toolchain_name: &str,
+        host: &str,
+    ) -> Option<DirectVersions> {
+        if !sysroot.is_absolute() || dirs.is_empty() {
+            return None;
+        }
+        let key = direct_versions_cache_key(sysroot, toolchain_name, host);
+        let entry = read_checked_cache::<DirectVersionsCacheEntry>(dirs, &key)?;
+        let p = &entry.proof;
+        if p.sysroot != sysroot.as_str()
+            || p.toolchain_name != toolchain_name
+            || p.host != host
+            || !is_single_filename(&p.driver_name)
+            || !is_single_filename(&p.llvm_name)
+        {
+            return None;
+        }
+
+        let bin_dir = sysroot.join("bin");
+        let lib_dir = sysroot.join("lib");
+        let rustlib = lib_dir.join("rustlib");
+        let manifest_path = rustlib.join("multirust-channel-manifest.toml");
+        let cargo_path = bin_dir.join("cargo");
+        let rustc_path = bin_dir.join("rustc");
+        let driver_path = lib_dir.join(&p.driver_name);
+        let llvm_path = lib_dir.join(&p.llvm_name);
+
+        if p.manifest_path != manifest_path.as_str()
+            || p.cargo_path != cargo_path.as_str()
+            || p.rustc_path != rustc_path.as_str()
+            || p.driver_path != driver_path.as_str()
+            || p.llvm_path != llvm_path.as_str()
+        {
+            return None;
+        }
+
+        if stat_dir_no_symlink(sysroot.as_std_path())? != p.sysroot_stat
+            || stat_dir_no_symlink(bin_dir.as_std_path())? != p.bin_dir_stat
+            || stat_dir_no_symlink(lib_dir.as_std_path())? != p.lib_dir_stat
+            || stat_dir_no_symlink(rustlib.as_std_path())? != p.rustlib_dir_stat
+            || stat_regular_file_no_symlink(manifest_path.as_std_path())? != p.manifest_stat
+            || stat_regular_file_no_symlink(
+                rustlib.join(format!("manifest-rustc-{host}")).as_std_path(),
+            )? != p.manifest_rustc_stat
+            || stat_regular_file_no_symlink(
+                rustlib.join(format!("manifest-cargo-{host}")).as_std_path(),
+            )? != p.manifest_cargo_stat
+            || stat_regular_file_no_symlink(cargo_path.as_std_path())? != p.cargo_stat
+            || stat_regular_file_no_symlink(rustc_path.as_std_path())? != p.rustc_stat
+            || stat_regular_file_no_symlink(driver_path.as_std_path())? != p.driver_stat
+            || stat_regular_file_no_symlink(llvm_path.as_std_path())? != p.llvm_stat
+            || stat_dir_no_symlink(rustlib.join(host).join("lib").as_std_path())
+                != p.rustlib_host_lib_stat
+        {
+            return None;
+        }
+
+        Some(entry.versions)
+    }
+
+    pub(super) fn write_cache(dirs: &[Utf8PathBuf], entry: &DirectVersionsCacheEntry) {
+        if dirs.is_empty() {
+            return;
+        }
+        let Some(now) = now_unix_timespec() else {
+            return;
+        };
+        let p = &entry.proof;
+        let all_stats = [
+            &p.sysroot_stat,
+            &p.bin_dir_stat,
+            &p.lib_dir_stat,
+            &p.rustlib_dir_stat,
+            &p.manifest_stat,
+            &p.manifest_rustc_stat,
+            &p.manifest_cargo_stat,
+            &p.cargo_stat,
+            &p.rustc_stat,
+            &p.driver_stat,
+            &p.llvm_stat,
+        ];
+        if all_stats
+            .iter()
+            .any(|st| !stat_is_stable_for_cache(st, now))
+            || p.rustlib_host_lib_stat
+                .as_ref()
+                .is_some_and(|st| !stat_is_stable_for_cache(st, now))
+        {
+            return;
+        }
+        let key = direct_versions_cache_key(Utf8Path::new(&p.sysroot), &p.toolchain_name, &p.host);
+        write_checked_cache(dirs, &key, entry);
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspect(
+        sysroot: &Utf8Path,
+        toolchain_name: &str,
+        host: &str,
+    ) -> Option<DirectVersions> {
+        inspect_with_proof(sysroot, toolchain_name, host).map(|e| e.versions)
     }
 
     #[cfg(test)]
@@ -1180,6 +1823,328 @@ mod linux_x86_64 {
             )
             .unwrap();
             assert!(inspect(&root, &tc, host).is_none());
+        }
+
+        #[test]
+        fn simd_cargo_commit_hash_scanner_handles_all_alignments_ambiguity_and_boundaries() {
+            let needle: &[u8; 9] = b"f2d3ce0bd";
+            let h1 = b"f2d3ce0bd1111111111111111111111111111111";
+            let h2 = b"f2d3ce0bd2222222222222222222222222222222";
+            let upper = b"f2d3ce0bd111111111111111111111111111111A";
+            let non_hex = b"f2d3ce0bd111111111111111111111111111111g";
+
+            // Single hash at every alignment 0..32 (covers SIMD body + scalar tail).
+            for pad in 0..32 {
+                let mut buf = vec![b'x'; pad];
+                buf.extend_from_slice(h1);
+                buf.extend_from_slice(&[b'y'; 20]);
+                let mut found = None;
+                assert!(scan_cargo_commit_hash_slice(&buf, needle, &mut found));
+                assert_eq!(found, Some(*h1), "alignment pad={pad}");
+            }
+
+            // Duplicate identical hash -> still unique.
+            let mut dup = vec![b'a'; 17];
+            dup.extend_from_slice(h1);
+            dup.extend_from_slice(b"---");
+            dup.extend_from_slice(h1);
+            let mut found = None;
+            assert!(scan_cargo_commit_hash_slice(&dup, needle, &mut found));
+            assert_eq!(found, Some(*h1));
+
+            // Two distinct hashes with same 9-hex prefix -> fail closed (returns false).
+            let mut ambig = vec![b'z'; 5];
+            ambig.extend_from_slice(h1);
+            ambig.extend_from_slice(b"___");
+            ambig.extend_from_slice(h2);
+            let mut found = None;
+            assert!(!scan_cargo_commit_hash_slice(&ambig, needle, &mut found));
+
+            // Uppercase / non-hex / truncated -> rejected.
+            for bad in [upper.as_slice(), non_hex.as_slice(), &h1[..39]] {
+                let mut buf = vec![b'0'; 19];
+                buf.extend_from_slice(bad);
+                let mut found = None;
+                assert!(scan_cargo_commit_hash_slice(&buf, needle, &mut found));
+                assert_eq!(found, None);
+            }
+
+            // Chunk-boundary carry: hash straddling `RODATA_CHUNK_BYTES` at multiple offsets.
+            let tmp = tempfile::tempdir().unwrap();
+            let fake_path = tmp.path().join("fake-cargo");
+            for offset_before_boundary in [1usize, 9, 20, 39] {
+                let mut data = vec![b'.'; RODATA_CHUNK_BYTES + 128];
+                let pos = RODATA_CHUNK_BYTES - offset_before_boundary;
+                data[pos..pos + 40].copy_from_slice(h1);
+                std::fs::write(&fake_path, &data).unwrap();
+                let (file, stat) = open_regular_file_no_symlink(&fake_path).unwrap();
+                let elf = Elf64 {
+                    file,
+                    file_len: data.len() as u64,
+                    stat,
+                    phoff: 0,
+                    phentsize: 0,
+                    phnum: 0,
+                    shdrs: Vec::new(),
+                    shstrtab: Vec::new(),
+                };
+                let rodata = Shdr {
+                    name_off: 0,
+                    sh_type: 1,
+                    offset: 0,
+                    size: data.len() as u64,
+                    link: 0,
+                    entsize: 0,
+                };
+                assert_eq!(
+                    find_unique_cargo_commit_hash(&elf, rodata, "f2d3ce0bd").as_deref(),
+                    Some(std::str::from_utf8(h1).unwrap()),
+                    "straddle offset_before_boundary={offset_before_boundary}"
+                );
+            }
+        }
+
+        #[test]
+        fn simd_rustc_commit_hash_scanner_handles_all_alignments_and_ambiguity() {
+            let short = "59807616e";
+            let h1 = "59807616e1111111111111111111111111111111";
+            let h2 = "59807616e2222222222222222222222222222222";
+            let pat1 = format!("/rustc/{h1}/");
+            let pat2 = format!("/rustc/{h2}/");
+
+            for pad in 0..32 {
+                let mut buf = vec![b'q'; pad];
+                buf.extend_from_slice(pat1.as_bytes());
+                buf.extend_from_slice(&[b'r'; 20]);
+                assert_eq!(
+                    scan_rustc_commit_hash_slice(&buf, short).as_deref(),
+                    Some(h1),
+                    "alignment pad={pad}"
+                );
+            }
+
+            // Duplicate identical `/rustc/<h1>/` -> accepted.
+            let mut dup = vec![b'x'; 13];
+            dup.extend_from_slice(pat1.as_bytes());
+            dup.extend_from_slice(b"src/lib.rs\0");
+            dup.extend_from_slice(pat1.as_bytes());
+            assert_eq!(
+                scan_rustc_commit_hash_slice(&dup, short).as_deref(),
+                Some(h1)
+            );
+
+            // Two distinct `/rustc/<h>/` hashes -> fail closed (`None`).
+            let mut ambig = vec![b'x'; 7];
+            ambig.extend_from_slice(pat1.as_bytes());
+            ambig.extend_from_slice(b"\0");
+            ambig.extend_from_slice(pat2.as_bytes());
+            assert_eq!(scan_rustc_commit_hash_slice(&ambig, short), None);
+
+            // Missing trailing `/` or uppercase hex -> rejected.
+            let no_slash = format!("xxx/rustc/{h1}xxx");
+            assert_eq!(
+                scan_rustc_commit_hash_slice(no_slash.as_bytes(), short),
+                None
+            );
+            let upper = format!("xxx/rustc/{}A/xxx", &h1[..39]);
+            assert_eq!(scan_rustc_commit_hash_slice(upper.as_bytes(), short), None);
+        }
+
+        #[test]
+        fn read_manifest_versions_widens_head_and_tail_fail_closed() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("multirust-channel-manifest.toml");
+            let cargo_sec = "[pkg.cargo]\nversion = \"1.95.0 (f2d3ce0bd 2026-03-21)\"\n";
+            let rustc_sec = "[pkg.rustc]\nversion = \"1.95.0 (59807616e 2026-04-14)\"\n";
+
+            // Case 1: Normal layout (cargo in first 4 KiB, rustc in last 80 KiB).
+            let mut m = String::new();
+            m.push_str("manifest-version = \"2\"\n");
+            m.push_str(cargo_sec);
+            m.push_str(&"# padding\n".repeat(12_000)); // ~120 KiB middle
+            m.push_str(rustc_sec);
+            m.push_str(&"# tail\n".repeat(2_000)); // ~14 KiB tail (< 80 KiB)
+            std::fs::write(&path, &m).unwrap();
+            let ((cv, ch, cd, rv, rh, rd), _) = read_manifest_versions(&path).unwrap();
+            assert_eq!(
+                (cv.as_str(), ch.as_str(), cd.as_str()),
+                ("1.95.0", "f2d3ce0bd", "2026-03-21")
+            );
+            assert_eq!(
+                (rv.as_str(), rh.as_str(), rd.as_str()),
+                ("1.95.0", "59807616e", "2026-04-14")
+            );
+
+            // Case 2: Widened head (> 4 KiB, < 32 KiB) + widened tail (> 80 KiB, < 256 KiB).
+            let mut m2 = String::new();
+            m2.push_str(&"# headpad\n".repeat(800)); // ~8 KiB before [pkg.cargo]
+            m2.push_str(cargo_sec);
+            m2.push_str(&"# midpad\n".repeat(5_000));
+            m2.push_str(rustc_sec);
+            m2.push_str(&"# tailpad\n".repeat(12_000)); // ~120 KiB after [pkg.rustc]
+            std::fs::write(&path, &m2).unwrap();
+            let ((cv2, ch2, cd2, rv2, rh2, rd2), _) = read_manifest_versions(&path).unwrap();
+            assert_eq!(
+                (cv2, ch2, cd2, rv2, rh2, rd2),
+                (
+                    cv.clone(),
+                    ch.clone(),
+                    cd.clone(),
+                    rv.clone(),
+                    rh.clone(),
+                    rd.clone()
+                )
+            );
+
+            // Case 3: Full-file fallback (cargo past 32 KiB, rustc past 256 KiB from EOF).
+            let mut m3 = String::new();
+            m3.push_str(&"# bighead\n".repeat(5_000)); // ~50 KiB before [pkg.cargo]
+            m3.push_str(cargo_sec);
+            m3.push_str(rustc_sec);
+            m3.push_str(&"# bigtail\n".repeat(30_000)); // ~300 KiB after [pkg.rustc]
+            std::fs::write(&path, &m3).unwrap();
+            let ((cv3, ch3, cd3, rv3, rh3, rd3), _) = read_manifest_versions(&path).unwrap();
+            assert_eq!((cv3, ch3, cd3, rv3, rh3, rd3), (cv, ch, cd, rv, rh, rd));
+
+            // Case 4: Symlink manifest -> fails closed.
+            let link = tmp.path().join("manifest-link.toml");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(read_manifest_versions(&link).is_none());
+        }
+
+        #[test]
+        fn direct_versions_cache_roundtrip_and_invalidation() {
+            let rustup_home = std::env::var_os("RUSTUP_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".rustup"))
+                });
+            let Some(tc_root) = rustup_home.map(|h| h.join("toolchains")) else {
+                return;
+            };
+            if !tc_root.is_dir() {
+                return;
+            }
+            let host = "x86_64-unknown-linux-gnu";
+            let mut checked = 0usize;
+            for ent in std::fs::read_dir(&tc_root).unwrap().flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if !name.ends_with(host)
+                    || !(name.starts_with("stable-")
+                        || name.as_bytes().first().is_some_and(u8::is_ascii_digit))
+                {
+                    continue;
+                }
+                let sysroot = Utf8PathBuf::from_path_buf(ent.path()).unwrap();
+                let Some(entry) = inspect_with_proof(&sysroot, &name, host) else {
+                    continue;
+                };
+                let tmp = tempfile::tempdir().unwrap();
+                let cache_dir = Utf8PathBuf::from_path_buf(tmp.path().join("cache")).unwrap();
+                let dirs = vec![cache_dir.clone()];
+
+                // Cold miss before write.
+                assert!(read_cache(&dirs, &sysroot, &name, host).is_none());
+
+                // Write and verify warm hit matches byte-for-byte.
+                write_cache(&dirs, &entry);
+                let hit = read_cache(&dirs, &sysroot, &name, host)
+                    .unwrap_or_else(|| panic!("expected warm cache hit for {name}"));
+                assert_eq!(hit, entry.versions);
+
+                // Wrong toolchain_name or host misses.
+                assert!(
+                    read_cache(&dirs, &sysroot, "other-x86_64-unknown-linux-gnu", host).is_none()
+                );
+                assert!(read_cache(&dirs, &sysroot, &name, "aarch64-unknown-linux-gnu").is_none());
+
+                // Tampered cache file fails closed (SHA-256 envelope check).
+                let key = direct_versions_cache_key(&sysroot, &name, host);
+                let file_path = cache_dir.join(format!("{key}.json"));
+                let raw = std::fs::read_to_string(&file_path).unwrap();
+                let tampered = raw.replacen("rustc ", "rustc!", 1);
+                assert_ne!(tampered, raw);
+                std::fs::write(&file_path, tampered).unwrap();
+                assert!(read_cache(&dirs, &sysroot, &name, host).is_none());
+
+                // Build a fake sysroot to verify stat & symlink invalidation without mutating rustup.
+                let fake_sysroot =
+                    Utf8PathBuf::from_path_buf(tmp.path().join("fake-sysroot")).unwrap();
+                let bin_dir = fake_sysroot.join("bin");
+                let lib_dir = fake_sysroot.join("lib");
+                let rustlib_dir = lib_dir.join("rustlib");
+                let host_lib_dir = rustlib_dir.join(host).join("lib");
+                std::fs::create_dir_all(&bin_dir).unwrap();
+                std::fs::create_dir_all(&host_lib_dir).unwrap();
+                let manifest_path = rustlib_dir.join("multirust-channel-manifest.toml");
+                let r_man = rustlib_dir.join(format!("manifest-rustc-{host}"));
+                let c_man = rustlib_dir.join(format!("manifest-cargo-{host}"));
+                let f_cargo = bin_dir.join("cargo");
+                let f_rustc = bin_dir.join("rustc");
+                let f_drv = lib_dir.join("librustc_driver-test.so");
+                let f_llvm = lib_dir.join("libLLVM.so.test");
+                for p in [
+                    &manifest_path,
+                    &r_man,
+                    &c_man,
+                    &f_cargo,
+                    &f_rustc,
+                    &f_drv,
+                    &f_llvm,
+                ] {
+                    std::fs::write(p, b"stub").unwrap();
+                }
+                let fake_entry = DirectVersionsCacheEntry {
+                    versions: entry.versions.clone(),
+                    proof: DirectVersionsProof {
+                        sysroot: fake_sysroot.to_string(),
+                        toolchain_name: name.clone(),
+                        host: host.to_owned(),
+                        sysroot_stat: stat_dir_no_symlink(fake_sysroot.as_std_path()).unwrap(),
+                        bin_dir_stat: stat_dir_no_symlink(bin_dir.as_std_path()).unwrap(),
+                        lib_dir_stat: stat_dir_no_symlink(lib_dir.as_std_path()).unwrap(),
+                        rustlib_dir_stat: stat_dir_no_symlink(rustlib_dir.as_std_path()).unwrap(),
+                        manifest_path: manifest_path.to_string(),
+                        manifest_stat: stat_regular_file_no_symlink(manifest_path.as_std_path())
+                            .unwrap(),
+                        manifest_rustc_stat: stat_regular_file_no_symlink(r_man.as_std_path())
+                            .unwrap(),
+                        manifest_cargo_stat: stat_regular_file_no_symlink(c_man.as_std_path())
+                            .unwrap(),
+                        cargo_path: f_cargo.to_string(),
+                        cargo_stat: stat_regular_file_no_symlink(f_cargo.as_std_path()).unwrap(),
+                        rustc_path: f_rustc.to_string(),
+                        rustc_stat: stat_regular_file_no_symlink(f_rustc.as_std_path()).unwrap(),
+                        driver_name: "librustc_driver-test.so".to_owned(),
+                        driver_path: f_drv.to_string(),
+                        driver_stat: stat_regular_file_no_symlink(f_drv.as_std_path()).unwrap(),
+                        llvm_name: "libLLVM.so.test".to_owned(),
+                        llvm_path: f_llvm.to_string(),
+                        llvm_stat: stat_regular_file_no_symlink(f_llvm.as_std_path()).unwrap(),
+                        rustlib_host_lib_stat: Some(
+                            stat_dir_no_symlink(host_lib_dir.as_std_path()).unwrap(),
+                        ),
+                    },
+                };
+                // Write directly via `write_checked_cache` (bypassing stability sleep on fresh tempdir files).
+                let fake_key = direct_versions_cache_key(&fake_sysroot, &name, host);
+                write_checked_cache(&dirs, &fake_key, &fake_entry);
+                assert_eq!(
+                    read_cache(&dirs, &fake_sysroot, &name, host),
+                    Some(entry.versions.clone())
+                );
+                // Modifying `bin/cargo` size/mtime invalidates immediately.
+                std::fs::write(&f_cargo, b"modified-cargo-binary").unwrap();
+                assert!(read_cache(&dirs, &fake_sysroot, &name, host).is_none());
+
+                // Replacing `bin/cargo` with a symlink also fails closed.
+                std::fs::remove_file(&f_cargo).unwrap();
+                std::os::unix::fs::symlink(&f_rustc, &f_cargo).unwrap();
+                assert!(read_cache(&dirs, &fake_sysroot, &name, host).is_none());
+
+                checked += 1;
+            }
+            assert!(checked >= 1);
         }
 
         use camino::Utf8PathBuf;
