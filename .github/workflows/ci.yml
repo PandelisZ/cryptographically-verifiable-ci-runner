@@ -2177,7 +2177,7 @@ jobs:
               echo "RUSTUP_MAX_RETRIES=10"
             } >> "$GITHUB_ENV"
           fi
-          scripts/ci-ws-cache.sh bins-key unit-linux-bins-v2 --unit-linux >> "$GITHUB_OUTPUT"
+          scripts/ci-ws-cache.sh bins-key unit-linux-bins-v3 --unit-linux >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2203,7 +2203,6 @@ jobs:
           key: ${{ steps.ws-key.outputs.deps_key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.deps_restore_key }}
-            v0-rust-unit-linux-v1-unit-linux-Linux-x64-
       - name: Clean stale workspace artifacts on deps-cache fallback
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
         run: scripts/ci-ws-cache.sh clean-ws --unit-linux
@@ -2404,7 +2403,7 @@ jobs:
       # cargo release compilation.
       - name: Prepare OpenTelemetry prebuilt binary cache key
         id: otel-bins-key
-        run: scripts/ci-otel-build.sh bins-key otel-bin-v3 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-otel-build.sh bins-key otel-bin-v4 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: otel-bins-cache
         with:
@@ -2494,7 +2493,6 @@ jobs:
           key: ${{ steps.otel-ws-key.outputs.deps_key }}
           restore-keys: |
             ${{ steps.otel-ws-key.outputs.deps_restore_key }}
-            v0-rust-otel-build-Linux-x64-
       - name: Clean stale workspace artifacts on deps-cache fallback
         if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true'
         run: scripts/ci-otel-build.sh clean-ws
@@ -2640,7 +2638,7 @@ jobs:
       # and skip rustup + rust-cache + ws-cache (~683 MB) + cargo compilation.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v4 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v5 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2732,7 +2730,6 @@ jobs:
           key: ${{ steps.ws-key.outputs.deps_key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.deps_restore_key }}
-            v0-rust-store-cli-v3-store-cli-Linux-x64-
       - name: Clean stale workspace artifacts on deps-cache fallback
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
         run: scripts/ci-ws-cache.sh clean-ws
@@ -2870,15 +2867,9 @@ jobs:
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
-      - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          path: |
-            target/debug/vci
-            target/debug/.vci-ci-store-backends
-          key: ${{ steps.bins-key.outputs.key }}
+      # store-cli-libsql owns saving the shared store-cli-bins-v5 cache (it has
+      # no ws-cache save and finishes compiling first), keeping duplicate zstd
+      # compression off store-cli's 22-test critical path.
       - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
         run: scripts/ci-bg.sh wait store-cli-tests
       - name: Prune workspace artifacts before saving store-cli deps cache
@@ -2928,7 +2919,7 @@ jobs:
       # sources skip rustup + rust-cache + ws-cache (~683 MB) + cargo compile.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v4 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v5 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3018,7 +3009,6 @@ jobs:
           key: ${{ steps.ws-key.outputs.deps_key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.deps_restore_key }}
-            v0-rust-store-cli-v3-store-cli-Linux-x64-
       - name: Clean stale workspace artifacts on deps-cache fallback
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
         run: scripts/ci-ws-cache.sh clean-ws
@@ -3171,7 +3161,7 @@ jobs:
       # and libsql token tests only execute target/debug/vci, sqld, and go.
       - name: Prepare prebuilt credential binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v4 --cred >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v5 --cred >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3263,7 +3253,6 @@ jobs:
           key: ${{ steps.ws-key.outputs.deps_key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.deps_restore_key }}
-            v0-rust-store-cli-v3-store-cli-Linux-x64-
       - name: Clean stale workspace artifacts on deps-cache fallback
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
         run: scripts/ci-ws-cache.sh clean-ws
