@@ -378,8 +378,22 @@ jobs:
         with:
           path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
+      # Exact-hit prebuilt binary fast path: store-stock-git only executes
+      # git 2.43.7 and its compiled test binaries (0 doctests), so when
+      # vci-core, vci-store, and vci-git sources are unchanged we restore the
+      # test binaries directly and skip rustup + rust-cache + ws-cache (~375 MB)
+      # + cargo compilation.
+      - name: Prepare prebuilt vci-git binary cache key
+        id: bins-key
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-main-bins-v1 --vci-git-main >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bins-cache
+        with:
+          path: target/debug/.vci-ci-git-main
+          key: ${{ steps.bins-key.outputs.key }}
       - name: Configure minimal rustup profile
         id: rustup-minimal
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           if command -v rustup >/dev/null 2>&1; then
@@ -404,27 +418,31 @@ jobs:
             fi
           fi
       - uses: actions/cache@v4
-        if: steps.rustup-minimal.outputs.cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
         with:
           path: |
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.bins-cache.outputs.cache-hit != 'true'
       # Keep third-party dependencies in Swatinem/rust-cache (immutable per
       # Cargo.lock) and cache vci-core/vci-store/vci-git + test binaries in a
       # single-generation workspace overlay below with content-hashed mtime
       # restoration so unchanged crates stay Fresh across commits.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           key: vci-git-v4
           cache-on-failure: true
       - name: Prepare vci-git workspace cache key
         id: ws-key
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v3 --vci-git >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/build/vci-core
@@ -448,6 +466,7 @@ jobs:
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Git store tests
         env:
+          VCI_PREBUILT_BINS: ${{ steps.bins-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
@@ -459,47 +478,51 @@ jobs:
           esac
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
-          scripts/ci-ws-cache.sh restore-mtimes --vci-git
-          # Run every vci-git unit test, doctest, and integration test except
-          # conformance (store-stock-git-conformance), the rewrite suite
-          # (store-stock-git-rewrite), and store_lazy / store_drop_cost
-          # (store-stock-git-lazy) running beside this job.
-          # Discover tests/*.rs dynamically so new test files are picked up
-          # automatically.
-          test_args=(--lib)
-          for f in crates/vci-git/tests/*.rs; do
-            name=$(basename "$f" .rs)
-            case "$name" in
-              conformance|store_lazy|store_drop_cost|store_rewrite_killed|store_rewrite_stale_cache|store_ref_damage|store_history_rewrite|store_robustness) continue ;;
-            esac
-            test_args+=(--test "$name")
-          done
-          scripts/ci-cargo-test.sh --locked -p vci-git "${test_args[@]}"
-          if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
-            err=$(mktemp)
-            rc=0
-            cargo test --locked --doc -p vci-git --offline 2>"$err" || rc=$?
-            cat "$err" >&2
-            if [ "$rc" -ne 0 ]; then
-              if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
-                rm -f "$err"
-                cargo test --locked --doc -p vci-git
+          if [ "${VCI_PREBUILT_BINS:-0}" = "1" ] && [ -d target/debug/.vci-ci-git-main ]; then
+            scripts/ci-cargo-test.sh --prebuilt-dir target/debug/.vci-ci-git-main
+          else
+            scripts/ci-ws-cache.sh restore-mtimes --vci-git
+            # Run every vci-git unit test, doctest, and integration test except
+            # conformance (store-stock-git-conformance), the rewrite suite
+            # (store-stock-git-rewrite), and store_lazy / store_drop_cost
+            # (store-stock-git-lazy) running beside this job.
+            # Discover tests/*.rs dynamically so new test files are picked up
+            # automatically.
+            test_args=(--lib)
+            for f in crates/vci-git/tests/*.rs; do
+              name=$(basename "$f" .rs)
+              case "$name" in
+                conformance|store_lazy|store_drop_cost|store_rewrite_killed|store_rewrite_stale_cache|store_ref_damage|store_history_rewrite|store_robustness) continue ;;
+              esac
+              test_args+=(--test "$name")
+            done
+            scripts/ci-cargo-test.sh --save-prebuilt-dir target/debug/.vci-ci-git-main --locked -p vci-git "${test_args[@]}"
+            if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+              err=$(mktemp)
+              rc=0
+              cargo test --locked --doc -p vci-git --offline 2>"$err" || rc=$?
+              cat "$err" >&2
+              if [ "$rc" -ne 0 ]; then
+                if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
+                  rm -f "$err"
+                  cargo test --locked --doc -p vci-git
+                else
+                  rm -f "$err"
+                  exit "$rc"
+                fi
               else
                 rm -f "$err"
-                exit "$rc"
               fi
             else
-              rm -f "$err"
+              cargo test --locked --doc -p vci-git
             fi
-          else
-            cargo test --locked --doc -p vci-git
+            scripts/ci-ws-cache.sh save-manifest --vci-git
           fi
-          scripts/ci-ws-cache.sh save-manifest --vci-git
       # Only save the workspace overlay when rust-cache was a hit so workspace
       # fingerprints match the cached third-party dependency mtimes rather than
       # an ephemeral cold build that another sibling job may overwrite.
       - uses: actions/cache/save@v4
-        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -521,6 +544,13 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
+      - uses: actions/cache/save@v4
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: target/debug/.vci-ci-git-main
+          key: ${{ steps.bins-key.outputs.key }}
 
   # The vci-git conformance suite (44 tests) on stock Ubuntu 24.04 git 2.43,
   # split out of store-stock-git so it runs uncontended across all 4 vCPUs
@@ -591,8 +621,17 @@ jobs:
         with:
           path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
+      - name: Prepare prebuilt vci-git conformance binary cache key
+        id: bins-key
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-conf-bins-v1 --vci-git-conformance >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bins-cache
+        with:
+          path: target/debug/.vci-ci-git-conformance
+          key: ${{ steps.bins-key.outputs.key }}
       - name: Configure minimal rustup profile
         id: rustup-minimal
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           if command -v rustup >/dev/null 2>&1; then
@@ -617,23 +656,27 @@ jobs:
             fi
           fi
       - uses: actions/cache@v4
-        if: steps.rustup-minimal.outputs.cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
         with:
           path: |
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.bins-cache.outputs.cache-hit != 'true'
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           shared-key: vci-git-v4-store-stock-git
           cache-on-failure: true
       - name: Prepare vci-git workspace cache key
         id: ws-key
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: scripts/ci-ws-cache.sh prepare-cache store-stock-git-conf-ws-v3 --vci-git >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/build/vci-core
@@ -653,6 +696,7 @@ jobs:
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Git store conformance tests
         env:
+          VCI_PREBUILT_BINS: ${{ steps.bins-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
@@ -664,29 +708,41 @@ jobs:
           esac
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
-          scripts/ci-ws-cache.sh restore-mtimes --vci-git
-          if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
-            err=$(mktemp)
-            rc=0
-            cargo test --locked --offline -p vci-git --test conformance 2>"$err" || rc=$?
-            cat "$err" >&2
-            if [ "$rc" -ne 0 ]; then
-              if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
-                rm -f "$err"
-                cargo test --locked -p vci-git --test conformance
-              else
-                rm -f "$err"
-                exit "$rc"
+          prebuilt="target/debug/.vci-ci-git-conformance/conformance"
+          if [ "${VCI_PREBUILT_BINS:-0}" = "1" ] && [ -x "$prebuilt" ]; then
+            conf_bin="$prebuilt"
+          else
+            scripts/ci-ws-cache.sh restore-mtimes --vci-git
+            json=$(mktemp)
+            err_log=$(mktemp)
+            trap 'rm -f "$json" "$err_log"' EXIT
+            cargo_args=(--locked --no-run --message-format=json -p vci-git --test conformance)
+            if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+              rc=0
+              cargo test "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
+              cat "$err_log" >&2
+              if [ "$rc" -ne 0 ]; then
+                if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
+                  cargo test "${cargo_args[@]}" >"$json"
+                else
+                  exit "$rc"
+                fi
               fi
             else
-              rm -f "$err"
+              cargo test "${cargo_args[@]}" >"$json"
             fi
-          else
-            cargo test --locked -p vci-git --test conformance
+            scripts/ci-ws-cache.sh save-manifest --vci-git
+            conf_bin=$(grep '"reason":"compiler-artifact"' "$json" \
+              | grep '"overflow_checks":true,"test":true' \
+              | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | grep '/conformance-')
+            test -x "$conf_bin"
+            rm -rf target/debug/.vci-ci-git-conformance
+            mkdir -p target/debug/.vci-ci-git-conformance
+            ln "$conf_bin" "$prebuilt" 2>/dev/null || cp -p "$conf_bin" "$prebuilt"
           fi
-          scripts/ci-ws-cache.sh save-manifest --vci-git
+          "$conf_bin"
       - uses: actions/cache/save@v4
-        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -704,6 +760,13 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
+      - uses: actions/cache/save@v4
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: target/debug/.vci-ci-git-conformance
+          key: ${{ steps.bins-key.outputs.key }}
 
   # The history-rewrite and ref-damage suites of vci-git on stock Ubuntu 24.04
   # git 2.43, in their own job beside store-stock-git. Both
@@ -777,8 +840,17 @@ jobs:
         with:
           path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
+      - name: Prepare prebuilt vci-git rewrite binary cache key
+        id: bins-key
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-rewrite-bins-v1 --vci-git-rewrite >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bins-cache
+        with:
+          path: target/debug/.vci-ci-git-rewrite
+          key: ${{ steps.bins-key.outputs.key }}
       - name: Configure minimal rustup profile
         id: rustup-minimal
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           if command -v rustup >/dev/null 2>&1; then
@@ -803,23 +875,27 @@ jobs:
             fi
           fi
       - uses: actions/cache@v4
-        if: steps.rustup-minimal.outputs.cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
         with:
           path: |
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.bins-cache.outputs.cache-hit != 'true'
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           shared-key: vci-git-v4-store-stock-git
           cache-on-failure: true
       - name: Prepare vci-git workspace cache key
         id: ws-key
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: scripts/ci-ws-cache.sh prepare-cache store-stock-git-rewrite-ws-v3 --vci-git >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/build/vci-core
@@ -842,6 +918,7 @@ jobs:
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Rewrite git store tests
         env:
+          VCI_PREBUILT_BINS: ${{ steps.bins-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
@@ -853,46 +930,67 @@ jobs:
           esac
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
-          scripts/ci-ws-cache.sh restore-mtimes --vci-git
-          json=$(mktemp)
-          err_log=$(mktemp)
-          trap 'rm -f "$json" "$err_log"' EXIT
-          cargo_args=(
-            --locked --no-run --message-format=json -p vci-git
-            --test store_rewrite_killed
-            --test store_rewrite_stale_cache
-            --test store_ref_damage
-            --test store_history_rewrite
-            --test store_robustness
-          )
-          if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
-            rc=0
-            cargo test "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
-            cat "$err_log" >&2
-            if [ "$rc" -ne 0 ]; then
-              if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
-                cargo test "${cargo_args[@]}" >"$json"
-              else
-                exit "$rc"
-              fi
-            fi
+          prebuilt_dir="target/debug/.vci-ci-git-rewrite"
+          if [ "${VCI_PREBUILT_BINS:-0}" = "1" ] \
+            && [ -x "$prebuilt_dir/store_rewrite_killed" ] \
+            && [ -x "$prebuilt_dir/store_rewrite_stale_cache" ] \
+            && [ -x "$prebuilt_dir/store_ref_damage" ] \
+            && [ -x "$prebuilt_dir/store_history_rewrite" ] \
+            && [ -x "$prebuilt_dir/store_robustness" ]; then
+            killed_bin="$prebuilt_dir/store_rewrite_killed"
+            stale_bin="$prebuilt_dir/store_rewrite_stale_cache"
+            ref_bin="$prebuilt_dir/store_ref_damage"
+            hist_bin="$prebuilt_dir/store_history_rewrite"
+            robust_bin="$prebuilt_dir/store_robustness"
           else
-            cargo test "${cargo_args[@]}" >"$json"
+            scripts/ci-ws-cache.sh restore-mtimes --vci-git
+            json=$(mktemp)
+            err_log=$(mktemp)
+            trap 'rm -f "$json" "$err_log"' EXIT
+            cargo_args=(
+              --locked --no-run --message-format=json -p vci-git
+              --test store_rewrite_killed
+              --test store_rewrite_stale_cache
+              --test store_ref_damage
+              --test store_history_rewrite
+              --test store_robustness
+            )
+            if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+              rc=0
+              cargo test "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
+              cat "$err_log" >&2
+              if [ "$rc" -ne 0 ]; then
+                if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
+                  cargo test "${cargo_args[@]}" >"$json"
+                else
+                  exit "$rc"
+                fi
+              fi
+            else
+              cargo test "${cargo_args[@]}" >"$json"
+            fi
+            scripts/ci-ws-cache.sh save-manifest --vci-git
+            bins=$(grep '"reason":"compiler-artifact"' "$json" \
+              | grep '"overflow_checks":true,"test":true' \
+              | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++')
+            killed_bin=$(printf '%s\n' "$bins" | grep '/store_rewrite_killed-')
+            stale_bin=$(printf '%s\n' "$bins" | grep '/store_rewrite_stale_cache-')
+            ref_bin=$(printf '%s\n' "$bins" | grep '/store_ref_damage-')
+            hist_bin=$(printf '%s\n' "$bins" | grep '/store_history_rewrite-')
+            robust_bin=$(printf '%s\n' "$bins" | grep '/store_robustness-')
+            test -x "$killed_bin"
+            test -x "$stale_bin"
+            test -x "$ref_bin"
+            test -x "$hist_bin"
+            test -x "$robust_bin"
+            rm -rf "$prebuilt_dir"
+            mkdir -p "$prebuilt_dir"
+            ln "$killed_bin" "$prebuilt_dir/store_rewrite_killed" 2>/dev/null || cp -p "$killed_bin" "$prebuilt_dir/store_rewrite_killed"
+            ln "$stale_bin" "$prebuilt_dir/store_rewrite_stale_cache" 2>/dev/null || cp -p "$stale_bin" "$prebuilt_dir/store_rewrite_stale_cache"
+            ln "$ref_bin" "$prebuilt_dir/store_ref_damage" 2>/dev/null || cp -p "$ref_bin" "$prebuilt_dir/store_ref_damage"
+            ln "$hist_bin" "$prebuilt_dir/store_history_rewrite" 2>/dev/null || cp -p "$hist_bin" "$prebuilt_dir/store_history_rewrite"
+            ln "$robust_bin" "$prebuilt_dir/store_robustness" 2>/dev/null || cp -p "$robust_bin" "$prebuilt_dir/store_robustness"
           fi
-          scripts/ci-ws-cache.sh save-manifest --vci-git
-          bins=$(grep '"reason":"compiler-artifact"' "$json" \
-            | grep '"overflow_checks":true,"test":true' \
-            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++')
-          killed_bin=$(printf '%s\n' "$bins" | grep '/store_rewrite_killed-')
-          stale_bin=$(printf '%s\n' "$bins" | grep '/store_rewrite_stale_cache-')
-          ref_bin=$(printf '%s\n' "$bins" | grep '/store_ref_damage-')
-          hist_bin=$(printf '%s\n' "$bins" | grep '/store_history_rewrite-')
-          robust_bin=$(printf '%s\n' "$bins" | grep '/store_robustness-')
-          test -x "$killed_bin"
-          test -x "$stale_bin"
-          test -x "$ref_bin"
-          test -x "$hist_bin"
-          test -x "$robust_bin"
           (
             rc=0
             "$killed_bin" killed_after --test-threads=2 || rc=1
@@ -923,7 +1021,7 @@ jobs:
           wait "$p4" || fail=1
           exit "$fail"
       - uses: actions/cache/save@v4
-        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -944,6 +1042,13 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
+      - uses: actions/cache/save@v4
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: target/debug/.vci-ci-git-rewrite
+          key: ${{ steps.bins-key.outputs.key }}
 
   # The heaviest git-meta integration suites (store_lazy and store_drop_cost)
   # on stock Ubuntu 24.04 git 2.43, in their own job beside store-stock-git.
@@ -1019,8 +1124,17 @@ jobs:
         with:
           path: ~/.local/vci-git-2.43.7
           key: ${{ steps.stock-git-key.outputs.key }}
+      - name: Prepare prebuilt vci-git lazy binary cache key
+        id: bins-key
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-lazy-bins-v1 --vci-git-lazy >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bins-cache
+        with:
+          path: target/debug/.vci-ci-git-lazy
+          key: ${{ steps.bins-key.outputs.key }}
       - name: Configure minimal rustup profile
         id: rustup-minimal
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           if command -v rustup >/dev/null 2>&1; then
@@ -1045,23 +1159,27 @@ jobs:
             fi
           fi
       - uses: actions/cache@v4
-        if: steps.rustup-minimal.outputs.cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
         with:
           path: |
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.bins-cache.outputs.cache-hit != 'true'
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           shared-key: vci-git-v4-store-stock-git
           cache-on-failure: true
       - name: Prepare vci-git workspace cache key
         id: ws-key
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: scripts/ci-ws-cache.sh prepare-cache store-stock-git-lazy-ws-v3 --vci-git >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/build/vci-core
@@ -1082,6 +1200,7 @@ jobs:
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Lazy git store tests
         env:
+          VCI_PREBUILT_BINS: ${{ steps.bins-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
@@ -1093,36 +1212,48 @@ jobs:
           esac
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
-          scripts/ci-ws-cache.sh restore-mtimes --vci-git
-          json=$(mktemp)
-          err_log=$(mktemp)
-          trap 'rm -f "$json" "$err_log"' EXIT
-          cargo_args=(
-            --locked --no-run --message-format=json -p vci-git
-            --test store_lazy --test store_drop_cost
-          )
-          if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
-            rc=0
-            cargo test "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
-            cat "$err_log" >&2
-            if [ "$rc" -ne 0 ]; then
-              if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
-                cargo test "${cargo_args[@]}" >"$json"
-              else
-                exit "$rc"
-              fi
-            fi
+          prebuilt_dir="target/debug/.vci-ci-git-lazy"
+          if [ "${VCI_PREBUILT_BINS:-0}" = "1" ] \
+            && [ -x "$prebuilt_dir/store_lazy" ] \
+            && [ -x "$prebuilt_dir/store_drop_cost" ]; then
+            lazy_bin="$prebuilt_dir/store_lazy"
+            drop_bin="$prebuilt_dir/store_drop_cost"
           else
-            cargo test "${cargo_args[@]}" >"$json"
+            scripts/ci-ws-cache.sh restore-mtimes --vci-git
+            json=$(mktemp)
+            err_log=$(mktemp)
+            trap 'rm -f "$json" "$err_log"' EXIT
+            cargo_args=(
+              --locked --no-run --message-format=json -p vci-git
+              --test store_lazy --test store_drop_cost
+            )
+            if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+              rc=0
+              cargo test "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
+              cat "$err_log" >&2
+              if [ "$rc" -ne 0 ]; then
+                if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
+                  cargo test "${cargo_args[@]}" >"$json"
+                else
+                  exit "$rc"
+                fi
+              fi
+            else
+              cargo test "${cargo_args[@]}" >"$json"
+            fi
+            scripts/ci-ws-cache.sh save-manifest --vci-git
+            bins=$(grep '"reason":"compiler-artifact"' "$json" \
+              | grep '"overflow_checks":true,"test":true' \
+              | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++')
+            lazy_bin=$(printf '%s\n' "$bins" | grep '/store_lazy-')
+            drop_bin=$(printf '%s\n' "$bins" | grep '/store_drop_cost-')
+            test -x "$lazy_bin"
+            test -x "$drop_bin"
+            rm -rf "$prebuilt_dir"
+            mkdir -p "$prebuilt_dir"
+            ln "$lazy_bin" "$prebuilt_dir/store_lazy" 2>/dev/null || cp -p "$lazy_bin" "$prebuilt_dir/store_lazy"
+            ln "$drop_bin" "$prebuilt_dir/store_drop_cost" 2>/dev/null || cp -p "$drop_bin" "$prebuilt_dir/store_drop_cost"
           fi
-          scripts/ci-ws-cache.sh save-manifest --vci-git
-          bins=$(grep '"reason":"compiler-artifact"' "$json" \
-            | grep '"overflow_checks":true,"test":true' \
-            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++')
-          lazy_bin=$(printf '%s\n' "$bins" | grep '/store_lazy-')
-          drop_bin=$(printf '%s\n' "$bins" | grep '/store_drop_cost-')
-          test -x "$lazy_bin"
-          test -x "$drop_bin"
           "$lazy_bin" --exact many_values_are_fetched_in_parallel &
           p_many=$!
           "$drop_bin" &
@@ -1135,7 +1266,7 @@ jobs:
           wait "$p_rest" || fail=1
           exit "$fail"
       - uses: actions/cache/save@v4
-        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1154,6 +1285,13 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
+      - uses: actions/cache/save@v4
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: target/debug/.vci-ci-git-lazy
+          key: ${{ steps.bins-key.outputs.key }}
 
   # The store contract, SQLite and PostgreSQL crates' tests and conformance
   # suites. None of these invoke git, so the job uses the native runner image
@@ -1170,28 +1308,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Start PostgreSQL 16
-        run: |
-          scripts/ci-bg.sh start store-pg -- bash -euo pipefail -c '
-            docker rm -f vci-store-postgres >/dev/null 2>&1 || true
-            docker pull postgres:16 >/dev/null
-            docker run -d --name vci-store-postgres \
-              -e POSTGRES_PASSWORD=vci \
-              -p 5432:5432 \
-              postgres:16 \
-              -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=300 >/dev/null
-            for _ in $(seq 240); do
-              if docker exec vci-store-postgres pg_isready -h 127.0.0.1 -p 5432 -U postgres >/dev/null 2>&1; then
-                echo "postgres:16 ready on localhost:5432"
-                exit 0
-              fi
-              sleep 0.25
-            done
-            echo "postgres:16 did not become ready" >&2
-            docker logs vci-store-postgres >&2 || true
-            exit 1
-          '
+        run: scripts/ci-bg.sh start store-pg -- scripts/ci-store-cli-services.sh --postgres-only
+      # Exact-hit prebuilt binary fast path: store-sqlite-postgres only executes
+      # its compiled test binaries (0 active doctests), so when vci-core,
+      # vci-store, vci-store-sqlite, vci-store-postgres, vci-telemetry, and
+      # vci-attest sources are unchanged we restore the binaries directly and
+      # skip rustup + rust-cache + ws-cache + cargo compilation.
+      - name: Prepare prebuilt sqlite/postgres binary cache key
+        id: bins-key
+        run: scripts/ci-ws-cache.sh bins-key store-sqlite-postgres-bins-v1 --sqlite-postgres >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bins-cache
+        with:
+          path: target/debug/.vci-ci-sqlite-pg
+          key: ${{ steps.bins-key.outputs.key }}
       - name: Configure minimal rustup profile
         id: rustup-minimal
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           if command -v rustup >/dev/null 2>&1; then
@@ -1216,27 +1349,31 @@ jobs:
             fi
           fi
       - uses: actions/cache@v4
-        if: steps.rustup-minimal.outputs.cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
         with:
           path: |
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.bins-cache.outputs.cache-hit != 'true'
       # Keep third-party debug dependencies in Swatinem/rust-cache (immutable
       # per Cargo.lock) and cache the workspace crates + test binaries in a
       # single-generation overlay below with content-hashed mtime restoration
       # so unchanged crates stay Fresh across commits.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           key: store-sqlite-postgres-v1
           cache-on-failure: true
       - name: Prepare store-sqlite-postgres workspace cache key
         id: ws-key
-        run: scripts/ci-ws-cache.sh prepare-cache store-sqlite-postgres-ws-v1 >> "$GITHUB_OUTPUT"
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh prepare-cache store-sqlite-postgres-ws-v2 --sqlite-postgres >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/build/vci-*
@@ -1259,42 +1396,54 @@ jobs:
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Store tests (vci-store, SQLite, PostgreSQL)
         env:
+          VCI_PREBUILT_BINS: ${{ steps.bins-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
-          scripts/ci-ws-cache.sh restore-mtimes
-          json=$(mktemp)
-          err_log=$(mktemp)
-          trap 'rm -f "$json" "$err_log"' EXIT
+          prebuilt_dir="target/debug/.vci-ci-sqlite-pg"
+          run_doc=0
           cargo_args=(
             --locked -p vci-store --features vci-store/conformance
             -p vci-store-sqlite -p vci-store-postgres
           )
           offline_args=()
-          if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
-            offline_args=(--offline)
-            rc=0
-            cargo test --no-run --message-format=json "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
-            cat "$err_log" >&2
-            if [ "$rc" -ne 0 ]; then
-              if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
-                echo "store-sqlite-postgres: --offline compile missed local registry; retrying online" >&2
-                offline_args=()
-                cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
-              else
-                exit "$rc"
-              fi
-            fi
+          if [ "${VCI_PREBUILT_BINS:-0}" = "1" ] && [ -s "$prebuilt_dir/manifest.tsv" ]; then
+            mapfile -t parsed < "$prebuilt_dir/manifest.tsv"
           else
-            cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
-          fi
-          scripts/ci-ws-cache.sh save-manifest
+            run_doc=1
+            scripts/ci-ws-cache.sh restore-mtimes --sqlite-postgres
+            json=$(mktemp)
+            err_log=$(mktemp)
+            trap 'rm -f "$json" "$err_log"' EXIT
+            if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+              offline_args=(--offline)
+              rc=0
+              cargo test --no-run --message-format=json "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
+              cat "$err_log" >&2
+              if [ "$rc" -ne 0 ]; then
+                if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
+                  echo "store-sqlite-postgres: --offline compile missed local registry; retrying online" >&2
+                  offline_args=()
+                  cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+                else
+                  exit "$rc"
+                fi
+              fi
+            else
+              cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+            fi
+            scripts/ci-ws-cache.sh save-manifest --sqlite-postgres
 
-          mapfile -t parsed < <(
-            python3 - "$json" <<'PY'
-          import json, sys
+            rm -rf "$prebuilt_dir"
+            mkdir -p "$prebuilt_dir"
+            mapfile -t parsed < <(
+              python3 - "$json" "$prebuilt_dir" <<'PY'
+          import json, os, shutil, sys
 
+          prebuilt_dir = sys.argv[2]
           seen = set()
+          rows = []
+          idx = 0
           with open(sys.argv[1], "r", encoding="utf-8") as f:
               for line in f:
                   try:
@@ -1312,9 +1461,21 @@ jobs:
                   manifest = obj.get("manifest_path") or ""
                   target_name = (obj.get("target") or {}).get("name") or ""
                   group = "pg" if manifest.endswith("/crates/vci-store-postgres/Cargo.toml") else "non_pg"
-                  print(f"{group}\t{target_name}\t{exe}")
+                  dst = os.path.join(prebuilt_dir, f"{group}__{target_name}__{idx}")
+                  idx += 1
+                  try:
+                      os.link(exe, dst)
+                  except OSError:
+                      shutil.copy2(exe, dst)
+                  rows.append(f"{group}\t{target_name}\t{dst}")
+
+          with open(os.path.join(prebuilt_dir, "manifest.tsv"), "w", encoding="utf-8") as out:
+              for r in rows:
+                  out.write(r + "\n")
+                  print(r)
           PY
-          )
+            )
+          fi
 
           sqlite_bin=""
           sqlite_conf_bin=""
@@ -1347,8 +1508,8 @@ jobs:
           test -x "$pg_bin"
 
           # Launch SQLite and vci-store tests immediately while PostgreSQL 16
-          # finishes pulling/booting in the background, splitting sqlite's
-          # 24 MiB fsync-heavy compaction test into its own process from t=0.
+          # finishes booting in the background, splitting sqlite's 24 MiB
+          # fsync-heavy compaction test into its own process from t=0.
           pids=()
           sqlite_slow="compact_frees_the_pages_of_a_large_removal"
           if "$sqlite_bin" --list 2>/dev/null | grep -qx "${sqlite_slow}: test"; then
@@ -1375,9 +1536,9 @@ jobs:
 
           scripts/ci-bg.sh wait store-pg
 
-          # Launch PostgreSQL tests as soon as the container is ready,
-          # splitting the 10 s advisory-lock timeout test into its own process
-          # from t=0 so pg finishes right alongside sqlite compaction.
+          # Launch PostgreSQL tests as soon as PostgreSQL is ready, splitting
+          # the 10 s advisory-lock timeout test into its own process from t=0
+          # so pg finishes right alongside sqlite compaction.
           pg_slow="a_schema_lock_timeout_names_the_key_and_the_holder"
           if "$pg_bin" --list 2>/dev/null | grep -qx "${pg_slow}: test"; then
             "$pg_bin" --exact "$pg_slow" &
@@ -1397,7 +1558,9 @@ jobs:
             for b in "${pg_other[@]}"; do
               "$b" --test-threads=2 || rc=1
             done
-            cargo test --doc "${cargo_args[@]}" "${offline_args[@]}" || rc=1
+            if [ "$run_doc" -eq 1 ]; then
+              cargo test --doc "${cargo_args[@]}" "${offline_args[@]}" || rc=1
+            fi
             exit "$rc"
           ) &
           pids+=($!)
@@ -1411,7 +1574,7 @@ jobs:
       # fingerprints match the cached third-party dependency mtimes rather than
       # an ephemeral cold build.
       - uses: actions/cache/save@v4
-        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1432,6 +1595,13 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
+      - uses: actions/cache/save@v4
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: target/debug/.vci-ci-sqlite-pg
+          key: ${{ steps.bins-key.outputs.key }}
 
   # The libSQL crate's tests, on their own job so they do not sit on the
   # critical path next to the git, SQLite and PostgreSQL tests. These tests
@@ -1454,8 +1624,22 @@ jobs:
       - uses: actions/checkout@v4
       - name: Start installing sqld 0.24.32
         run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
+      # Exact-hit prebuilt binary fast path: store-stock-git-libsql only
+      # executes sqld and its compiled test binaries (0 doctests), so when
+      # vci-core, vci-store, vci-store-sqlite, vci-store-libsql, vci-telemetry,
+      # and vci-attest sources are unchanged we restore the binaries directly
+      # and skip rustup + rust-cache + ws-cache + cargo compilation.
+      - name: Prepare prebuilt libsql binary cache key
+        id: bins-key
+        run: scripts/ci-ws-cache.sh bins-key store-libsql-bins-v1 --libsql >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bins-cache
+        with:
+          path: target/debug/.vci-ci-libsql
+          key: ${{ steps.bins-key.outputs.key }}
       - name: Configure minimal rustup profile
         id: rustup-minimal
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           if command -v rustup >/dev/null 2>&1; then
@@ -1480,27 +1664,31 @@ jobs:
             fi
           fi
       - uses: actions/cache@v4
-        if: steps.rustup-minimal.outputs.cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
         with:
           path: |
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.bins-cache.outputs.cache-hit != 'true'
       # Keep third-party debug dependencies in Swatinem/rust-cache (immutable
       # per Cargo.lock) and cache the 6 workspace crates + 4 test binaries in
       # a lean single-generation overlay below with content-hashed mtime
       # restoration so unchanged crates stay Fresh across commits.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           key: store-libsql-v2
           cache-on-failure: true
       - name: Prepare libsql workspace cache key
         id: ws-key
-        run: scripts/ci-ws-cache.sh prepare-cache store-libsql-ws-v2 >> "$GITHUB_OUTPUT"
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh prepare-cache store-libsql-ws-v3 --libsql >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/build/vci-*
@@ -1517,49 +1705,98 @@ jobs:
             ${{ steps.ws-key.outputs.restore_key }}
       - name: libSQL store tests
         env:
+          VCI_PREBUILT_BINS: ${{ steps.bins-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
-          scripts/ci-ws-cache.sh restore-mtimes
-          json=$(mktemp)
-          err_log=$(mktemp)
-          trap 'rm -f "$json" "$err_log"' EXIT
+          prebuilt_dir="target/debug/.vci-ci-libsql"
+          run_doc=0
           cargo_args=(--locked -p vci-store-libsql)
           offline_args=()
-          if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
-            offline_args=(--offline)
-            rc=0
-            cargo test --no-run --message-format=json "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
-            cat "$err_log" >&2
-            if [ "$rc" -ne 0 ]; then
-              if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
-                echo "store-stock-git-libsql: --offline compile missed local registry; retrying online" >&2
-                offline_args=()
-                cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
-              else
-                exit "$rc"
-              fi
-            fi
-          else
-            cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
-          fi
-          scripts/ci-ws-cache.sh save-manifest
-          scripts/ci-bg.sh wait libsql-sqld
-          mapfile -t bins < <(
-            grep '"reason":"compiler-artifact"' "$json" \
-              | grep '"overflow_checks":true,"test":true' \
-              | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++'
-          )
+          json=""
+          err_log=""
+          out_timer_long=$(mktemp)
+          out_timer_mid=$(mktemp)
+          out_libsql=$(mktemp)
+          out_conf=$(mktemp)
+          out_doc=$(mktemp)
+          out_quiet=$(mktemp)
+          out_others=()
+          cleanup() {
+            rm -f "$json" "$err_log" "$out_timer_long" "$out_timer_mid" "$out_libsql" "$out_conf" "$out_doc" "$out_quiet" "${out_others[@]}"
+          }
+          trap cleanup EXIT
+
           libsql_bin=""
           conf_bin=""
           other_bins=()
-          for b in "${bins[@]}"; do
-            case "$(basename "$b")" in
-              libsql-*) libsql_bin="$b" ;;
-              conformance-*) conf_bin="$b" ;;
-              *) other_bins+=("$b") ;;
-            esac
-          done
+          if [ "${VCI_PREBUILT_BINS:-0}" = "1" ] && [ -s "$prebuilt_dir/manifest.tsv" ]; then
+            while IFS=$'\t' read -r kind exe; do
+              test -x "$exe"
+              case "$kind" in
+                libsql) libsql_bin="$exe" ;;
+                conformance) conf_bin="$exe" ;;
+                *) other_bins+=("$exe") ;;
+              esac
+            done < "$prebuilt_dir/manifest.tsv"
+          else
+            run_doc=1
+            scripts/ci-ws-cache.sh restore-mtimes --libsql
+            json=$(mktemp)
+            err_log=$(mktemp)
+            if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+              offline_args=(--offline)
+              rc=0
+              cargo test --no-run --message-format=json "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
+              cat "$err_log" >&2
+              if [ "$rc" -ne 0 ]; then
+                if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
+                  echo "store-stock-git-libsql: --offline compile missed local registry; retrying online" >&2
+                  offline_args=()
+                  cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+                else
+                  exit "$rc"
+                fi
+              fi
+            else
+              cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+            fi
+            scripts/ci-ws-cache.sh save-manifest --libsql
+            mapfile -t bins < <(
+              grep '"reason":"compiler-artifact"' "$json" \
+                | grep '"overflow_checks":true,"test":true' \
+                | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++'
+            )
+            rm -rf "$prebuilt_dir"
+            mkdir -p "$prebuilt_dir"
+            : > "$prebuilt_dir/manifest.tsv"
+            other_idx=0
+            for b in "${bins[@]}"; do
+              base=$(basename "$b")
+              case "$base" in
+                libsql-*)
+                  dst="$prebuilt_dir/libsql"
+                  ln "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
+                  libsql_bin="$dst"
+                  printf 'libsql\t%s\n' "$dst" >> "$prebuilt_dir/manifest.tsv"
+                  ;;
+                conformance-*)
+                  dst="$prebuilt_dir/conformance"
+                  ln "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
+                  conf_bin="$dst"
+                  printf 'conformance\t%s\n' "$dst" >> "$prebuilt_dir/manifest.tsv"
+                  ;;
+                *)
+                  dst="$prebuilt_dir/other__${other_idx}"
+                  other_idx=$((other_idx + 1))
+                  ln "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
+                  other_bins+=("$dst")
+                  printf 'other\t%s\n' "$dst" >> "$prebuilt_dir/manifest.tsv"
+                  ;;
+              esac
+            done
+          fi
+          scripts/ci-bg.sh wait libsql-sqld
           test -x "$libsql_bin"
           quiet_tests=(
             a_write_sends_its_transactions_without_a_pause
@@ -1588,47 +1825,44 @@ jobs:
             a_write_committed_after_the_question_is_applied_once
             a_copy_sent_again_does_not_size_a_write
             a_write_whose_question_goes_unanswered_is_sent_again
+            a_read_of_values_on_a_link_slow_to_answer_takes_few_round_trips
+            a_request_of_values_out_of_time_beside_others_is_read_again_alone
+            a_handles_threads_write_one_transaction_at_a_time
           )
           skip_args=()
           for t in "${quiet_tests[@]}" "${timer_long[@]}" "${timer_mid[@]}"; do
             skip_args+=(--skip "$t")
           done
           # Run the 7 longest timer-bound tests (1 thread each from t=0), the
-          # 13 mid-length timer-bound tests, the remaining fast libsql tests,
-          # the 132-test conformance binary, the smaller binaries, and doctests
-          # concurrently from t=0. Once the CPU-heavy suites (fast libsql,
-          # conformance, unit/format3, doctests) finish, run both quiet timing
-          # tests sequentially in a single process (sharing one sqld) while any
-          # remaining timer-sleeping tests finish on their own sqld instances.
-          out_timer_long=$(mktemp)
-          out_timer_mid=$(mktemp)
-          out_libsql=$(mktemp)
-          out_conf=$(mktemp)
-          out_other=$(mktemp)
-          out_doc=$(mktemp)
-          out_quiet=$(mktemp)
-          trap 'rm -f "$json" "$err_log" "$out_timer_long" "$out_timer_mid" "$out_libsql" "$out_conf" "$out_other" "$out_doc" "$out_quiet"' EXIT
+          # 16 mid-length timer-bound tests (9 threads), the remaining fast
+          # libsql tests (4 threads), the 132-test conformance binary (6
+          # threads), the smaller binaries in parallel, and doctests (on
+          # compile miss) concurrently from t=0. Once the CPU-heavy suites
+          # finish, run both quiet timing tests concurrently (each with its
+          # own thread-local sqld) on the quiet runner.
           "$libsql_bin" --exact "${timer_long[@]}" --test-threads=7 >"$out_timer_long" 2>&1 &
           p_timer_long=$!
-          "$libsql_bin" --exact "${timer_mid[@]}" --test-threads=7 >"$out_timer_mid" 2>&1 &
+          "$libsql_bin" --exact "${timer_mid[@]}" --test-threads=9 >"$out_timer_mid" 2>&1 &
           p_timer_mid=$!
-          "$libsql_bin" "${skip_args[@]}" --test-threads=3 >"$out_libsql" 2>&1 &
+          "$libsql_bin" "${skip_args[@]}" --test-threads=4 >"$out_libsql" 2>&1 &
           p_libsql=$!
           p_conf=""
           if [ -n "$conf_bin" ]; then
-            "$conf_bin" --test-threads=4 >"$out_conf" 2>&1 &
+            "$conf_bin" --test-threads=6 >"$out_conf" 2>&1 &
             p_conf=$!
           fi
-          (
-            rc=0
-            for b in "${other_bins[@]}"; do
-              "$b" --test-threads=2 || rc=1
-            done
-            exit "$rc"
-          ) >"$out_other" 2>&1 &
-          p_other=$!
-          cargo test --doc "${cargo_args[@]}" "${offline_args[@]}" >"$out_doc" 2>&1 &
-          p_doc=$!
+          p_others=()
+          for b in "${other_bins[@]}"; do
+            out_b=$(mktemp)
+            out_others+=("$out_b")
+            "$b" --test-threads=2 >"$out_b" 2>&1 &
+            p_others+=($!)
+          done
+          p_doc=""
+          if [ "$run_doc" -eq 1 ]; then
+            cargo test --doc "${cargo_args[@]}" "${offline_args[@]}" >"$out_doc" 2>&1 &
+            p_doc=$!
+          fi
           fail=0
           wait "$p_libsql" || fail=1
           cat "$out_libsql"
@@ -1636,11 +1870,15 @@ jobs:
             wait "$p_conf" || fail=1
             cat "$out_conf"
           fi
-          wait "$p_other" || fail=1
-          cat "$out_other"
-          wait "$p_doc" || fail=1
-          cat "$out_doc"
-          "$libsql_bin" --exact "${quiet_tests[@]}" --test-threads=1 >"$out_quiet" 2>&1 &
+          for i in "${!p_others[@]}"; do
+            wait "${p_others[$i]}" || fail=1
+            cat "${out_others[$i]}"
+          done
+          if [ -n "$p_doc" ]; then
+            wait "$p_doc" || fail=1
+            cat "$out_doc"
+          fi
+          "$libsql_bin" --exact "${quiet_tests[@]}" --test-threads=2 >"$out_quiet" 2>&1 &
           p_quiet=$!
           wait "$p_timer_long" || fail=1
           cat "$out_timer_long"
@@ -1653,7 +1891,7 @@ jobs:
       # fingerprints match the cached third-party dependency mtimes rather than
       # an ephemeral cold build.
       - uses: actions/cache/save@v4
-        if: success() && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1668,6 +1906,13 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
+      - uses: actions/cache/save@v4
+        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: target/debug/.vci-ci-libsql
+          key: ${{ steps.bins-key.outputs.key }}
 
   # The store crates' rustdoc: vci-store is the contract a backend implements
   # (its rustdoc is authoritative), and every public item is documented.
@@ -1730,8 +1975,24 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
+      # Exact-hit prebuilt binary fast path: when vci-core and vci-adapter
+      # sources are unchanged we restore the two test binaries directly (~9 MB
+      # zstd) and skip rustup update + rust-cache + ws-cache + cargo
+      # compilation; vci-adapter's cargo unit tests use the runner's
+      # preinstalled stable rustc/cargo directly.
+      - name: Prepare prebuilt unit-linux binary cache key
+        id: bins-key
+        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v1 --unit-linux >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bins-cache
+        with:
+          path: |
+            target/debug/.vci-ci-unit-adapter
+            target/debug/.vci-ci-unit-core
+          key: ${{ steps.bins-key.outputs.key }}
       - name: Configure minimal rustup profile
         id: rustup-minimal
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           if command -v rustup >/dev/null 2>&1; then
@@ -1756,28 +2017,14 @@ jobs:
             fi
           fi
       - uses: actions/cache@v4
-        if: steps.rustup-minimal.outputs.cache_key != ''
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
         with:
           path: |
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-      # Exact-hit prebuilt binary fast path: unit-linux still needs rustup/cargo
-      # above because vci-adapter's cargo unit tests invoke cargo/rustc, but
-      # when vci-core and vci-adapter sources are unchanged we restore the two
-      # test binaries directly (~9 MB zstd) and skip rust-cache + ws-cache +
-      # cargo compilation.
-      - name: Prepare prebuilt unit-linux binary cache key
-        id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v1 --unit-linux >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
-        id: bins-cache
-        with:
-          path: |
-            target/debug/.vci-ci-unit-adapter
-            target/debug/.vci-ci-unit-core
-          key: ${{ steps.bins-key.outputs.key }}
+        if: steps.bins-cache.outputs.cache-hit != 'true'
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -1931,9 +2178,9 @@ jobs:
           # behind cargo unit tests.
           "$adapter_bin" nodetest:: --test-threads=4 >"$out_nodetest" 2>&1 &
           p_nodetest=$!
-          "$adapter_bin" golang:: --skip nodetest:: --test-threads=2 >"$out_golang" 2>&1 &
+          "$adapter_bin" golang:: --skip nodetest:: --test-threads=4 >"$out_golang" 2>&1 &
           p_golang=$!
-          "$adapter_bin" --skip nodetest:: --skip golang:: --test-threads=3 >"$out_adapter_rest" 2>&1 &
+          "$adapter_bin" --skip nodetest:: --skip golang:: --test-threads=4 >"$out_adapter_rest" 2>&1 &
           p_adapter_rest=$!
           "$core_bin" --test-threads=2 >"$out_core" 2>&1 &
           p_core=$!
@@ -2028,24 +2275,6 @@ jobs:
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-      # The smoke plan below probes demo/cargo-app, whose rust-toolchain.toml
-      # pins a toolchain other than stable: without this, rustup installs it
-      # in the middle of the plan's rust probe (about 9 s of its wall time).
-      # The default toolchain stays stable and the toolchain file is only
-      # read, so the units vci considers affected do not change.
-      # Install before rust-cache: that action hashes every installed rustc.
-      - uses: actions/cache@v4
-        with:
-          path: ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
-          key: otel-build-rust-1.95.0-${{ runner.os }}-v1
-      - name: Pre-install the demo's pinned Rust toolchain
-        run: |
-          set -euo pipefail
-          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' demo/cargo-app/rust-toolchain.toml)
-          test -n "$channel"
-          if ! rustup toolchain list | grep -q "^${channel}-"; then
-            rustup toolchain install "$channel" --profile minimal --no-self-update
-          fi
       # Keep third-party release dependencies in Swatinem/rust-cache (immutable
       # per Cargo.lock) and cache the 10 workspace crates in a separate lean
       # source-keyed overlay below with content-hashed mtime restoration so
@@ -2077,6 +2306,23 @@ jobs:
         env:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: scripts/ci-otel-build.sh start
+
+      # The smoke plan below probes demo/cargo-app, whose rust-toolchain.toml
+      # pins a toolchain other than stable: restore/pre-install it here so it
+      # overlaps with the background release compile (which runs on stable)
+      # rather than delaying build start.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
+          key: otel-build-rust-1.95.0-${{ runner.os }}-v1
+      - name: Pre-install the demo's pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' demo/cargo-app/rust-toolchain.toml)
+          test -n "$channel"
+          if ! rustup toolchain list | grep -q "^${channel}-"; then
+            rustup toolchain install "$channel" --profile minimal --no-self-update
+          fi
 
       # Cache the pinned standalone otelcol-contrib 0.116.1 binary (verified by
       # SHA-256 on miss in the background) so span capture starts natively in

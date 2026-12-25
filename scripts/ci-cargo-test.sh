@@ -5,7 +5,7 @@
 # their walls. Coverage is unchanged: every binary `cargo test` would have
 # started is started here, with the same extra arguments after `--`.
 #
-# Usage: scripts/ci-cargo-test.sh [cargo test args]
+# Usage: scripts/ci-cargo-test.sh [--prebuilt-dir <dir> | --save-prebuilt-dir <dir>] [cargo test args]
 # Extra libtest args go after `--`, as with cargo test.
 # CARGO_TEST_JOBS caps how many binaries run at once (default: nproc).
 set -euo pipefail
@@ -15,10 +15,39 @@ if [ -z "$jobs" ]; then
   jobs=$(nproc 2>/dev/null || echo 4)
 fi
 
+prebuilt_dir=""
+save_prebuilt_dir=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --prebuilt-dir)
+      prebuilt_dir=${2:-}
+      if [ -z "$prebuilt_dir" ]; then
+        echo "ci-cargo-test: --prebuilt-dir requires a path" >&2
+        exit 2
+      fi
+      shift 2
+      ;;
+    --save-prebuilt-dir)
+      save_prebuilt_dir=${2:-}
+      if [ -z "$save_prebuilt_dir" ]; then
+        echo "ci-cargo-test: --save-prebuilt-dir requires a path" >&2
+        exit 2
+      fi
+      shift 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
 cargo_args=()
 test_args=()
 seen_ddash=0
 run_doc=1
+if [ -n "$prebuilt_dir" ]; then
+  run_doc=0
+fi
 for arg in "$@"; do
   if [ "$seen_ddash" -eq 0 ] && [ "$arg" = "--" ]; then
     seen_ddash=1
@@ -44,33 +73,59 @@ if [ "${#test_args[@]}" -gt 0 ]; then
   printf '%s\0' "${test_args[@]}" >"$args_file"
 fi
 
-# stdout is JSON; cargo's progress stays on stderr.
 offline_args=()
-if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
-  offline_args=(--offline)
-  rc=0
-  cargo test --no-run --message-format=json "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
-  cat "$err_log" >&2
-  if [ "$rc" -ne 0 ]; then
-    if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
-      echo "ci-cargo-test: --offline compile missed local registry; retrying online" >&2
-      offline_args=()
-      cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
-    else
-      exit "$rc"
-    fi
+bins=()
+if [ -n "$prebuilt_dir" ]; then
+  if [ ! -d "$prebuilt_dir" ]; then
+    echo "ci-cargo-test: prebuilt dir not found: $prebuilt_dir" >&2
+    exit 1
   fi
+  for cand in "$prebuilt_dir"/*; do
+    if [ -f "$cand" ] && [ -x "$cand" ]; then
+      bins+=("$cand")
+    fi
+  done
 else
-  cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
-fi
+  # stdout is JSON; cargo's progress stays on stderr.
+  if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+    offline_args=(--offline)
+    rc=0
+    cargo test --no-run --message-format=json "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
+    cat "$err_log" >&2
+    if [ "$rc" -ne 0 ]; then
+      if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
+        echo "ci-cargo-test: --offline compile missed local registry; retrying online" >&2
+        offline_args=()
+        cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+      else
+        exit "$rc"
+      fi
+    fi
+  else
+    cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+  fi
 
-mapfile -t bins < <(
-  # Only test artifacts: cargo test also builds the package binary, which
-  # integration tests invoke, and that binary is not a test harness.
-  # profile.test is the harness; target.test is true for bins too.
-  grep '"reason":"compiler-artifact"' "$json" | grep '"overflow_checks":true,"test":true' \
-    | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++'
-)
+  mapfile -t bins < <(
+    # Only test artifacts: cargo test also builds the package binary, which
+    # integration tests invoke, and that binary is not a test harness.
+    # profile.test is the harness; target.test is true for bins too.
+    grep '"reason":"compiler-artifact"' "$json" | grep '"overflow_checks":true,"test":true' \
+      | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++'
+  )
+
+  if [ -n "$save_prebuilt_dir" ] && [ "${#bins[@]}" -gt 0 ]; then
+    rm -rf "$save_prebuilt_dir"
+    mkdir -p "$save_prebuilt_dir"
+    for b in "${bins[@]}"; do
+      base=$(basename "$b")
+      # Strip trailing -<16-hex> cargo hash so cached names stay deterministic
+      # while preserving the `<target>-` prefix used for LPT scheduling below.
+      prefix=$(printf '%s' "$base" | sed -E 's/-[0-9a-f]{16}$//')
+      dst="$save_prebuilt_dir/${prefix}-prebuilt"
+      ln -f "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
+    done
+  fi
+fi
 
 # cargo test sets CARGO_BIN_EXE_<name> for each package binary; running the
 # test harness ourselves must do the same (assert_cmd reads it at runtime).

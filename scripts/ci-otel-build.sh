@@ -331,11 +331,11 @@ wait_file() {
   local file=$1
   local label=$2
   local i
-  for i in $(seq 1 900); do
+  for i in $(seq 1 4500); do
     if [ -f "$file" ]; then
       return 0
     fi
-    sleep 1
+    sleep 0.2
   done
   echo "ci-otel-build: timed out waiting for $label" >&2
   return 1
