@@ -2825,7 +2825,7 @@ jobs:
       # and skip rustup + rust-cache + ws-cache (~683 MB) + cargo compilation.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v9 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v10 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2836,7 +2836,7 @@ jobs:
       # Coalesce the minimal stable rustup toolchain and immutable third-party
       # debug dependencies into a single restore (store-cli-toolchain-deps-v1,
       # shared with store-cli-libsql and store-cli-credential) and keep the
-      # workspace crates in a slim source-keyed overlay (store-cli-ws-v10).
+      # workspace crates in a slim source-keyed overlay (store-cli-ws-v11).
       - name: Prepare store-cli toolchain and cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -2858,11 +2858,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v10 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
               --deps-prefix store-cli-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v10 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
               --deps-prefix store-cli-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -2997,9 +2997,9 @@ jobs:
           test -x "$bin"
           ln -f "$bin" target/debug/.vci-ci-store-backends 2>/dev/null || cp -f "$bin" target/debug/.vci-ci-store-backends
           # target/debug/vci and store_backends are cached separately in
-          # store-cli-bins-v9 (and already stripped by the linker); remove
+          # store-cli-bins-v10 (and already stripped by the linker); remove
           # vci-cli build/deps/fingerprint entries before saving
-          # store-cli-ws-v10 so only library rlibs (libvci_*) are archived.
+          # store-cli-ws-v11 so only library rlibs (libvci_*) are archived.
           rm -rf "$bin" "${bin}.d" \
             target/debug/build/vci-cli \
             target/debug/.fingerprint/vci-cli-* \
@@ -3037,7 +3037,7 @@ jobs:
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
-      # store-cli-libsql owns saving the shared store-cli-bins-v9 cache (it has
+      # store-cli-libsql owns saving the shared store-cli-bins-v10 cache (it has
       # no ws-cache save and finishes compiling first), keeping duplicate zstd
       # compression off store-cli's 22-test critical path.
       - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
@@ -3091,7 +3091,7 @@ jobs:
       # sources skip rustup + rust-cache + ws-cache (~683 MB) + cargo compile.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v9 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v10 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3100,7 +3100,7 @@ jobs:
             target/debug/.vci-ci-store-backends
           key: ${{ steps.bins-key.outputs.key }}
       # Share store-cli's coalesced toolchain + third-party dependency cache so
-      # its dependency fingerprints match the store-cli-ws-v10 workspace overlay
+      # its dependency fingerprints match the store-cli-ws-v11 workspace overlay
       # saved by store-cli (both run the identical store_backends compile).
       - name: Prepare store-cli toolchain and cache keys
         id: ws-key
@@ -3123,11 +3123,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v10 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
               --deps-prefix store-cli-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v10 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
               --deps-prefix store-cli-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -3334,7 +3334,7 @@ jobs:
       # When bins-cache misses on a non-libsql PR, restore the prebuilt
       # vci-store-libsql test binary directly (~6 MB) so this job skips
       # compiling -p vci-store-libsql --test libsql + its crypto dev-deps,
-      # shares store-cli-ws-v10 read-only, and never saves a ws-cache.
+      # shares store-cli-ws-v11 read-only, and never saves a ws-cache.
       - uses: actions/cache/restore@v4
         id: cred-libsql-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -3343,7 +3343,7 @@ jobs:
           key: ${{ steps.bins-key.outputs.libsql_key }}
       # Share store-cli's coalesced toolchain + third-party dependency cache
       # (store-cli-toolchain-deps-v1) and read-only library workspace overlay
-      # (store-cli-ws-v10; store-cli owns saving it).
+      # (store-cli-ws-v11; store-cli owns saving it).
       - name: Prepare credential toolchain and cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -3365,11 +3365,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v10 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
               --deps-prefix store-cli-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v10 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
               --deps-prefix store-cli-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -3546,7 +3546,7 @@ jobs:
                   os.unlink(dst)
               if name == "libsql":
                   # vci-store-libsql is compiled without linker strip to stay
-                  # consistent with store-cli-ws-v10; strip only on the rare
+                  # consistent with store-cli-ws-v11; strip only on the rare
                   # cred-libsql-cache miss.
                   subprocess.check_call(["strip", "-s", "-o", dst, src])
                   for p in (src, f"{src}.d"):

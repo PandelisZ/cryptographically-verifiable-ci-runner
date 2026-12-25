@@ -561,9 +561,9 @@ else:
         src_paths.append("crates/vci-attest/tests/fixtures")
     for entry in sorted(os.listdir("crates")):
         base = os.path.join("crates", entry)
-        manifest = os.path.join(base, "Cargo.toml")
-        if os.path.isfile(manifest):
-            src_paths.append(manifest)
+        manifest_toml = os.path.join(base, "Cargo.toml")
+        if os.path.isfile(manifest_toml):
+            src_paths.append(manifest_toml)
         if entry == "vci-cli":
             continue
         for rel in ("build.rs", "src"):
@@ -660,9 +660,9 @@ else:
         git_scope.append("crates/vci-attest/tests/fixtures")
     for entry in sorted(os.listdir("crates")):
         base = os.path.join("crates", entry)
-        manifest = os.path.join(base, "Cargo.toml")
-        if os.path.isfile(manifest):
-            git_scope.append(manifest)
+        manifest_toml = os.path.join(base, "Cargo.toml")
+        if os.path.isfile(manifest_toml):
+            git_scope.append(manifest_toml)
         if entry == "vci-cli":
             continue
         for rel in ("build.rs", "src"):
@@ -799,9 +799,9 @@ else:
         git_scope.append("crates/vci-attest/tests/fixtures")
     for entry in sorted(os.listdir("crates")):
         base = os.path.join("crates", entry)
-        manifest = os.path.join(base, "Cargo.toml")
-        if os.path.isfile(manifest):
-            git_scope.append(manifest)
+        manifest_toml = os.path.join(base, "Cargo.toml")
+        if os.path.isfile(manifest_toml):
+            git_scope.append(manifest_toml)
         if entry == "vci-cli":
             continue
         for rel in ("build.rs", "src"):
