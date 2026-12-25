@@ -672,6 +672,7 @@ fn pytest_probe_cache_matches_live_probe_and_invalidates_on_mutations() {
         .installed_externals(&cached_env)
         .unwrap()
         .unwrap();
+    drop(cold_adapter);
     assert_eq!(cold_v, live_v);
     assert_eq!(cold_ext, live_ext);
 
@@ -707,6 +708,7 @@ fn pytest_probe_cache_matches_live_probe_and_invalidates_on_mutations() {
         repair_adapter.tool_versions_with_env(&cached_env).unwrap(),
         live_v
     );
+    drop(repair_adapter);
     let repaired = std::fs::read_to_string(&cache_file).unwrap();
     assert!(
         repaired.contains("sha256"),
@@ -747,6 +749,7 @@ fn pytest_probe_cache_matches_live_probe_and_invalidates_on_mutations() {
         utf8_adapter.tool_versions_with_env(&env_utf8).unwrap(),
         live_v
     );
+    drop(utf8_adapter);
     let count_after_env = std::fs::read_dir(&cache_dir).unwrap().count();
     assert_eq!(
         count_after_env, 2,
@@ -815,6 +818,7 @@ fn pytest_probe_cache_hits_across_fresh_clones_via_xdg() {
     let a = adapter(&dir_a);
     let tv_a = a.tool_versions_with_env(&env).unwrap();
     let ext_a = a.installed_externals(&env).unwrap().unwrap();
+    drop(a);
 
     let cache_dir = xdg.join("vci/pytest-probe-v2");
     let entries_a: Vec<_> = std::fs::read_dir(&cache_dir)
@@ -829,6 +833,7 @@ fn pytest_probe_cache_hits_across_fresh_clones_via_xdg() {
     let b = adapter(&dir_b);
     let tv_b = b.tool_versions_with_env(&env).unwrap();
     let ext_b = b.installed_externals(&env).unwrap().unwrap();
+    drop(b);
     assert_eq!(tv_b, tv_a);
     assert_eq!(ext_b, ext_a);
     assert_eq!(

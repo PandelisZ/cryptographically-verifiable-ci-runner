@@ -47,6 +47,7 @@ pub const NODE_ENV: &str = "VCI_NODE";
 const JS_PACKAGE_NAME: &str = "@vci/vitest";
 
 const VITEST_PROBE_CACHE_ENV: &str = "VCI_VITEST_PROBE_CACHE";
+const VITEST_ELF_PROBE_ENV: &str = "VCI_VITEST_ELF_PROBE";
 const VITEST_NODE_CACHE_BUCKET: &str = "vitest-node-v1";
 const VITEST_TOOLS_CACHE_BUCKET: &str = "vitest-tools-v2";
 const VITEST_LIST_CACHE_BUCKET: &str = "vitest-list-v2";
@@ -2022,7 +2023,11 @@ impl VitestAdapter {
         }
     }
 
-    fn read_node_version_cache(&self, env: &ChildEnv) -> Option<String> {
+    fn read_node_version_cache_with_bin(
+        &self,
+        env: &ChildEnv,
+        known_node_bin: Option<&NativeBinaryIdentity>,
+    ) -> Option<String> {
         if !cfg!(unix)
             || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV)
             || node_options_non_empty(env)
@@ -2030,7 +2035,14 @@ impl VitestAdapter {
             return None;
         }
         let now = current_unix_time()?;
-        let node_bin = resolve_native_executable(&self.node, env)?;
+        let owned_node_bin;
+        let node_bin = match known_node_bin {
+            Some(bin) => bin,
+            None => {
+                owned_node_bin = resolve_native_executable(&self.node, env)?;
+                &owned_node_bin
+            }
+        };
         if !stat_is_stable_for_cache(&node_bin.stat, now) {
             return None;
         }
@@ -2041,16 +2053,21 @@ impl VitestAdapter {
             &self.raw_project_dir,
             &stop_root,
         );
-        let key = node_cache_key(&node_bin);
+        let key = node_cache_key(node_bin);
         let dirs = self.cache_dirs_for(env, VITEST_NODE_CACHE_BUCKET, portable);
         let entry: NodeVersionCacheEntry = read_checked_cache(&dirs, &key)?;
-        if !entry.stable_at_write || entry.node_bin != node_bin {
+        if !entry.stable_at_write || entry.node_bin != *node_bin {
             return None;
         }
         Some(entry.node_version)
     }
 
-    fn write_node_version_cache(&self, env: &ChildEnv, node_version: &str) {
+    fn write_node_version_cache_with_bin(
+        &self,
+        env: &ChildEnv,
+        node_version: &str,
+        known_node_bin: Option<&NativeBinaryIdentity>,
+    ) {
         if !cfg!(unix)
             || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV)
             || node_options_non_empty(env)
@@ -2060,8 +2077,12 @@ impl VitestAdapter {
         let Some(now) = current_unix_time() else {
             return;
         };
-        let Some(node_bin) = resolve_native_executable(&self.node, env) else {
-            return;
+        let node_bin = match known_node_bin {
+            Some(bin) => bin.clone(),
+            None => match resolve_native_executable(&self.node, env) {
+                Some(bin) => bin,
+                None => return,
+            },
         };
         let stable_at_write = stat_is_stable_for_cache(&node_bin.stat, now);
         if !stable_at_write {
@@ -2490,9 +2511,21 @@ impl VitestAdapter {
         Some(checks.into_iter().collect())
     }
 
-    fn resolve_node_version(&self, env: &ChildEnv) -> Result<String, AdapterError> {
-        if let Some(cached) = self.read_node_version_cache(env) {
+    fn resolve_node_version_with_bin(
+        &self,
+        env: &ChildEnv,
+        known_node_bin: Option<&NativeBinaryIdentity>,
+    ) -> Result<String, AdapterError> {
+        if let Some(cached) = self.read_node_version_cache_with_bin(env, known_node_bin) {
             return Ok(cached);
+        }
+        if let Some((ver, probed_bin)) = self.try_linux_elf_node_version(env, known_node_bin) {
+            self.write_node_version_cache_with_bin(
+                env,
+                &ver,
+                known_node_bin.or(probed_bin.as_ref()),
+            );
+            return Ok(ver);
         }
         let _s = vci_core::span!(info, "vci.adapter.tool", tool = "node --version");
         let mut cmd = self.node_cmd();
@@ -2510,8 +2543,43 @@ impl VitestAdapter {
             .trim()
             .trim_start_matches('v')
             .to_owned();
-        self.write_node_version_cache(env, &node);
+        self.write_node_version_cache_with_bin(env, &node, known_node_bin);
         Ok(node)
+    }
+
+    fn try_linux_elf_node_version(
+        &self,
+        env: &ChildEnv,
+        known_node_bin: Option<&NativeBinaryIdentity>,
+    ) -> Option<(String, Option<NativeBinaryIdentity>)> {
+        if !cfg!(target_os = "linux")
+            || node_options_non_empty(env)
+            || env_var_pub(env, "LD_PRELOAD").is_some_and(|v| !v.is_empty())
+            || env_var_pub(env, "LD_AUDIT").is_some_and(|v| !v.is_empty())
+            || env_var_pub(env, VITEST_ELF_PROBE_ENV).as_deref() == Some(OsStr::new("0"))
+        {
+            return None;
+        }
+        let _s = vci_core::span!(
+            info,
+            "vci.adapter.node_elf_probe",
+            outcome = vci_core::trace::Empty,
+        );
+        let owned_bin = match known_node_bin {
+            Some(_) => None,
+            None => Some(resolve_native_executable(&self.node, env)?),
+        };
+        let bin = known_node_bin.or(owned_bin.as_ref())?;
+        match inspect_linux_elf_node_version(Path::new(&bin.canonical_path)) {
+            Some(ver) => {
+                vci_core::record!(_s, "outcome", "hit_elf");
+                Some((ver, owned_bin))
+            }
+            None => {
+                vci_core::record!(_s, "outcome", "miss");
+                None
+            }
+        }
     }
 
     fn maybe_prepare_compile_cache(&self, env: &ChildEnv) -> Option<Utf8PathBuf> {
@@ -2561,6 +2629,660 @@ impl VitestAdapter {
         std::fs::write(&out_file, src)?;
         Ok((out_file, Some(wrapper_dir)))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_linux_elf_node_version(path: &Path) -> Option<String> {
+    use std::os::unix::fs::FileExt as _;
+
+    const ET_EXEC: u16 = 2;
+    const ET_DYN: u16 = 3;
+    const EM_X86_64: u16 = 62;
+    const EM_AARCH64: u16 = 183;
+    const SHT_NOBITS: u32 = 8;
+    const SHF_WRITE: u64 = 0x1;
+    const SHF_ALLOC: u64 = 0x2;
+    const SHF_EXECINSTR: u64 = 0x4;
+    const STT_FUNC: u8 = 2;
+    const R_X86_64_RELATIVE: u32 = 8;
+    const R_AARCH64_RELATIVE: u32 = 1027;
+    const MAX_GNU_HASH_CHAIN: usize = 1024;
+
+    #[derive(Clone, Copy)]
+    struct Shdr64 {
+        sh_name: u32,
+        sh_type: u32,
+        sh_flags: u64,
+        sh_addr: u64,
+        sh_offset: u64,
+        sh_size: u64,
+        sh_entsize: u64,
+    }
+
+    fn read_bytes_at(file: &std::fs::File, off: u64, len: u64, cap: usize) -> Option<Vec<u8>> {
+        let len_usize = usize::try_from(len).ok()?;
+        if len_usize == 0 || len_usize > cap {
+            return None;
+        }
+        let mut buf = vec![0u8; len_usize];
+        file.read_exact_at(&mut buf, off).ok()?;
+        Some(buf)
+    }
+
+    fn read_cstr_slice(buf: &[u8], start: usize) -> Option<&str> {
+        let rest = buf.get(start..)?;
+        let nul = rest.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(&rest[..nul]).ok()
+    }
+
+    fn gnu_hash(name: &[u8]) -> u32 {
+        let mut h: u32 = 5381;
+        for &b in name {
+            h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+        }
+        h
+    }
+
+    #[derive(Clone, Copy)]
+    struct GnuHashHeader {
+        nbuckets: u64,
+        symoffset: u32,
+        buckets_rel: u64,
+        chains_rel: u64,
+    }
+
+    fn read_gnu_hash_header(file: &std::fs::File, sh_gnuhash: Shdr64) -> Option<GnuHashHeader> {
+        if sh_gnuhash.sh_size < 16 {
+            return None;
+        }
+        let mut hdr = [0u8; 16];
+        file.read_exact_at(&mut hdr, sh_gnuhash.sh_offset).ok()?;
+        let nbuckets = u64::from(u32::from_le_bytes(hdr[0..4].try_into().ok()?));
+        let symoffset = u32::from_le_bytes(hdr[4..8].try_into().ok()?);
+        let bloom_size = u64::from(u32::from_le_bytes(hdr[8..12].try_into().ok()?));
+        if nbuckets == 0 || bloom_size == 0 {
+            return None;
+        }
+        let buckets_rel = 16u64.checked_add(bloom_size.checked_mul(8)?)?;
+        let chains_rel = buckets_rel.checked_add(nbuckets.checked_mul(4)?)?;
+        if chains_rel > sh_gnuhash.sh_size {
+            return None;
+        }
+        Some(GnuHashHeader {
+            nbuckets,
+            symoffset,
+            buckets_rel,
+            chains_rel,
+        })
+    }
+
+    fn lookup_gnu_hash_func(
+        file: &std::fs::File,
+        sh_gnuhash: Shdr64,
+        gh: GnuHashHeader,
+        sh_dynsym: Shdr64,
+        sh_dynstr: Shdr64,
+        sections_len: usize,
+        name: &[u8],
+    ) -> Option<(u16, u64, u64)> {
+        if sh_dynsym.sh_entsize != 24 {
+            return None;
+        }
+        let h = gnu_hash(name);
+        let bucket_idx = u64::from(h) % gh.nbuckets;
+        let bucket_off = sh_gnuhash
+            .sh_offset
+            .checked_add(gh.buckets_rel)?
+            .checked_add(bucket_idx.checked_mul(4)?)?;
+        let mut bkt_bytes = [0u8; 4];
+        file.read_exact_at(&mut bkt_bytes, bucket_off).ok()?;
+        let mut sym_idx = u32::from_le_bytes(bkt_bytes);
+        if sym_idx < gh.symoffset {
+            return None;
+        }
+        let max_syms = sh_dynsym.sh_size / 24;
+        let mut name_buf = vec![0u8; name.len().checked_add(1)?];
+        let mut chain_buf = [0u8; 64]; // 16 chain entries per pread64
+        let mut steps = 0usize;
+        while steps < MAX_GNU_HASH_CHAIN {
+            let chain_idx = u64::from(sym_idx.checked_sub(gh.symoffset)?);
+            let chain_rel = gh.chains_rel.checked_add(chain_idx.checked_mul(4)?)?;
+            let avail_bytes = sh_gnuhash.sh_size.checked_sub(chain_rel)?;
+            let batch_entries = usize::try_from(avail_bytes / 4)
+                .ok()?
+                .min(16)
+                .min(MAX_GNU_HASH_CHAIN - steps);
+            if batch_entries == 0 {
+                return None;
+            }
+            let batch_bytes = batch_entries * 4;
+            file.read_exact_at(
+                &mut chain_buf[..batch_bytes],
+                sh_gnuhash.sh_offset.checked_add(chain_rel)?,
+            )
+            .ok()?;
+            for slot in 0..batch_entries {
+                let ch = u32::from_le_bytes(chain_buf[slot * 4..slot * 4 + 4].try_into().ok()?);
+                if (ch | 1) == (h | 1) && u64::from(sym_idx) < max_syms {
+                    let mut sym = [0u8; 24];
+                    file.read_exact_at(
+                        &mut sym,
+                        sh_dynsym
+                            .sh_offset
+                            .checked_add(u64::from(sym_idx).checked_mul(24)?)?,
+                    )
+                    .ok()?;
+                    let st_name = u64::from(u32::from_le_bytes(sym[0..4].try_into().ok()?));
+                    if st_name.checked_add(name_buf.len() as u64)? <= sh_dynstr.sh_size {
+                        file.read_exact_at(
+                            &mut name_buf,
+                            sh_dynstr.sh_offset.checked_add(st_name)?,
+                        )
+                        .ok()?;
+                        if &name_buf[..name.len()] == name && name_buf[name.len()] == 0 {
+                            let st_info = sym[4];
+                            let st_shndx = u16::from_le_bytes(sym[6..8].try_into().ok()?);
+                            let st_value = u64::from_le_bytes(sym[8..16].try_into().ok()?);
+                            let st_size = u64::from_le_bytes(sym[16..24].try_into().ok()?);
+                            if st_shndx != 0
+                                && usize::from(st_shndx) < sections_len
+                                && (st_info & 0x0f) == STT_FUNC
+                                && st_size > 0
+                            {
+                                return Some((st_shndx, st_value, st_size));
+                            }
+                            return None;
+                        }
+                    }
+                }
+                if (ch & 1) != 0 {
+                    return None;
+                }
+                sym_idx = sym_idx.checked_add(1)?;
+                steps += 1;
+            }
+        }
+        None
+    }
+
+    fn vaddr_to_ro_off(sections: &[Shdr64], vaddr: u64, min_len: u64) -> Option<u64> {
+        let end = vaddr.checked_add(min_len)?;
+        for sh in sections {
+            let is_ro = sh.sh_type != SHT_NOBITS
+                && (sh.sh_flags & SHF_ALLOC) != 0
+                && (sh.sh_flags & SHF_WRITE) == 0
+                && (sh.sh_flags & SHF_EXECINSTR) == 0;
+            if !is_ro || sh.sh_addr == 0 {
+                continue;
+            }
+            let Some(sec_end) = sh.sh_addr.checked_add(sh.sh_size) else {
+                continue;
+            };
+            if vaddr >= sh.sh_addr && end <= sec_end {
+                return sh.sh_offset.checked_add(vaddr - sh.sh_addr);
+            }
+        }
+        None
+    }
+
+    fn vaddr_to_data_off(sections: &[Shdr64], vaddr: u64, min_len: u64) -> Option<u64> {
+        let end = vaddr.checked_add(min_len)?;
+        for sh in sections {
+            let is_data = sh.sh_type != SHT_NOBITS
+                && (sh.sh_flags & SHF_ALLOC) != 0
+                && (sh.sh_flags & SHF_EXECINSTR) == 0;
+            if !is_data || sh.sh_addr == 0 {
+                continue;
+            }
+            let Some(sec_end) = sh.sh_addr.checked_add(sh.sh_size) else {
+                continue;
+            };
+            if vaddr >= sh.sh_addr && end <= sec_end {
+                return sh.sh_offset.checked_add(vaddr - sh.sh_addr);
+            }
+        }
+        None
+    }
+
+    fn ro_cstr_equals(
+        file: &std::fs::File,
+        sections: &[Shdr64],
+        vaddr: u64,
+        expected: &[u8],
+    ) -> bool {
+        let Some(need) = (expected.len() as u64).checked_add(1) else {
+            return false;
+        };
+        let Some(off) = vaddr_to_ro_off(sections, vaddr, need) else {
+            return false;
+        };
+        let mut buf = vec![0u8; expected.len() + 1];
+        file.read_exact_at(&mut buf, off).is_ok()
+            && &buf[..expected.len()] == expected
+            && buf[expected.len()] == 0
+    }
+
+    fn find_rela_relative_addend(
+        file: &std::fs::File,
+        sh_rela: Shdr64,
+        target_offset: u64,
+        expected_type: u32,
+    ) -> Option<u64> {
+        if sh_rela.sh_entsize != 24 || sh_rela.sh_size == 0 || sh_rela.sh_size > 32 * 1024 * 1024 {
+            return None;
+        }
+        const CHUNK: usize = (256 * 1024 / 24) * 24;
+        let mut buf = vec![0u8; CHUNK];
+        let mut off = 0u64;
+        while off < sh_rela.sh_size {
+            let take = ((sh_rela.sh_size - off) as usize).min(CHUNK);
+            let aligned = (take / 24) * 24;
+            if aligned == 0 {
+                break;
+            }
+            file.read_exact_at(&mut buf[..aligned], sh_rela.sh_offset.checked_add(off)?)
+                .ok()?;
+            for entry in buf[..aligned].as_chunks::<24>().0 {
+                let r_offset = u64::from_le_bytes(entry[0..8].try_into().ok()?);
+                if r_offset == target_offset {
+                    let r_info = u64::from_le_bytes(entry[8..16].try_into().ok()?);
+                    let r_type = (r_info & 0xffff_ffff) as u32;
+                    if r_type == expected_type {
+                        let r_addend = i64::from_le_bytes(entry[16..24].try_into().ok()?);
+                        return u64::try_from(r_addend).ok();
+                    }
+                    return None;
+                }
+            }
+            off = off.checked_add(aligned as u64)?;
+        }
+        None
+    }
+
+    fn extract_napi_struct_vaddr_x86_64(
+        code: &[u8],
+        func_vaddr: u64,
+        is_et_exec: bool,
+    ) -> Option<u64> {
+        let mut found: Option<u64> = None;
+        let mut record = |addr: u64| -> bool {
+            match found {
+                None => {
+                    found = Some(addr);
+                    true
+                }
+                Some(prev) => prev == addr,
+            }
+        };
+        let len = code.len();
+        for i in 0..len {
+            // `movq $imm32, (%rsi)`: 48 c7 06 <imm32> (ET_EXEC non-PIE).
+            if is_et_exec
+                && i + 7 <= len
+                && code[i] == 0x48
+                && code[i + 1] == 0xc7
+                && code[i + 2] == 0x06
+            {
+                let imm = i32::from_le_bytes(code[i + 3..i + 7].try_into().ok()?);
+                let addr = i64::from(imm) as u64;
+                if !record(addr) {
+                    return None;
+                }
+            }
+            // `lea disp32(%rip), %reg` followed shortly by `mov %reg, (%rsi)` (PIE / ET_DYN).
+            if i + 7 <= len
+                && (code[i] == 0x48 || code[i] == 0x4c)
+                && code[i + 1] == 0x8d
+                && (code[i + 2] & 0xc7) == 0x05
+            {
+                let rex_r = u8::from(code[i] == 0x4c);
+                let reg = (code[i + 2] >> 3) & 7;
+                let disp = i32::from_le_bytes(code[i + 3..i + 7].try_into().ok()?);
+                let target = func_vaddr
+                    .checked_add((i + 7) as u64)?
+                    .wrapping_add_signed(i64::from(disp));
+                let want_rex = if rex_r == 1 { 0x4c } else { 0x48 };
+                let want_modrm = (reg << 3) | 0x06;
+                let win_end = (i + 24).min(len);
+                for j in (i + 7)..win_end.saturating_sub(2) {
+                    if code[j] == want_rex && code[j + 1] == 0x89 && code[j + 2] == want_modrm {
+                        if !record(target) {
+                            return None;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn decode_aarch64_adrp_imm(insn: u32) -> i64 {
+        let immlo = u64::from((insn >> 29) & 0x3);
+        let immhi = u64::from((insn >> 5) & 0x7ffff);
+        let imm21 = (immhi << 2) | immlo;
+        ((imm21 as i64) << 43) >> 43
+    }
+
+    fn extract_napi_struct_vaddr_aarch64(code: &[u8], func_vaddr: u64) -> Option<u64> {
+        let mut adrp_page = [None::<u64>; 32];
+        let mut reg_val = [None::<u64>; 32];
+        let mut found: Option<u64> = None;
+        for (idx, chunk) in code.as_chunks::<4>().0.iter().enumerate() {
+            let insn = u32::from_le_bytes(*chunk);
+            let pc = func_vaddr.checked_add((idx * 4) as u64)?;
+            let rd = (insn & 0x1f) as usize;
+            if (insn & 0x9f00_0000) == 0x9000_0000 {
+                // ADRP Xd, label
+                let signed_pages = decode_aarch64_adrp_imm(insn);
+                let page = (pc & !0xfff).wrapping_add_signed(signed_pages << 12);
+                adrp_page[rd] = Some(page);
+                reg_val[rd] = None;
+            } else if (insn & 0x9f00_0000) == 0x1000_0000 {
+                // ADR Xd, label
+                let signed_off = decode_aarch64_adrp_imm(insn);
+                adrp_page[rd] = None;
+                reg_val[rd] = Some(pc.wrapping_add_signed(signed_off));
+            } else if (insn & 0xff80_0000) == 0x9100_0000 {
+                // ADD Xd, Xn, #imm12{, lsl #12}
+                let rn = ((insn >> 5) & 0x1f) as usize;
+                let imm12 = u64::from((insn >> 10) & 0xfff);
+                let shift = if ((insn >> 22) & 1) != 0 { 12 } else { 0 };
+                reg_val[rd] = adrp_page[rn].map(|p| p.wrapping_add(imm12 << shift));
+                if rd != rn {
+                    adrp_page[rd] = None;
+                }
+            } else if (insn & 0xffff_ffe0) == 0xf900_0020 {
+                // STR Xt, [X1]
+                if let Some(addr) = reg_val[rd] {
+                    match found {
+                        None => found = Some(addr),
+                        Some(prev) if prev == addr => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn collect_rodata_refs_x86_64(
+        code: &[u8],
+        func_vaddr: u64,
+        is_et_exec: bool,
+        sections: &[Shdr64],
+    ) -> Vec<u64> {
+        let mut out = Vec::new();
+        let len = code.len();
+        let mut push_ro = |addr: u64| {
+            if vaddr_to_ro_off(sections, addr, 1).is_some() && !out.contains(&addr) {
+                out.push(addr);
+            }
+        };
+        for i in 0..len {
+            // `lea disp32(%rip), %reg`
+            if i + 7 <= len
+                && (code[i] == 0x48 || code[i] == 0x4c)
+                && code[i + 1] == 0x8d
+                && (code[i + 2] & 0xc7) == 0x05
+            {
+                let disp = i32::from_le_bytes([code[i + 3], code[i + 4], code[i + 5], code[i + 6]]);
+                if let Some(next_ip) = func_vaddr.checked_add((i + 7) as u64) {
+                    push_ro(next_ip.wrapping_add_signed(i64::from(disp)));
+                }
+            }
+            if !is_et_exec {
+                continue;
+            }
+            // `mov $imm32, %eXX` (b8..bf)
+            if i + 5 <= len && (0xb8..=0xbf).contains(&code[i]) {
+                let addr = u64::from(u32::from_le_bytes([
+                    code[i + 1],
+                    code[i + 2],
+                    code[i + 3],
+                    code[i + 4],
+                ]));
+                push_ro(addr);
+            }
+            // `mov $imm32, %r8d..%r15d` (41 b8..bf)
+            if i + 6 <= len && code[i] == 0x41 && (0xb8..=0xbf).contains(&code[i + 1]) {
+                let addr = u64::from(u32::from_le_bytes([
+                    code[i + 2],
+                    code[i + 3],
+                    code[i + 4],
+                    code[i + 5],
+                ]));
+                push_ro(addr);
+            }
+            // `movq $imm32, %rXX` (48/49 c7 c0..c7)
+            if i + 7 <= len
+                && (code[i] == 0x48 || code[i] == 0x49)
+                && code[i + 1] == 0xc7
+                && (0xc0..=0xc7).contains(&code[i + 2])
+            {
+                let imm = i32::from_le_bytes([code[i + 3], code[i + 4], code[i + 5], code[i + 6]]);
+                push_ro(i64::from(imm) as u64);
+            }
+        }
+        out
+    }
+
+    fn collect_rodata_refs_aarch64(code: &[u8], func_vaddr: u64, sections: &[Shdr64]) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut adrp_page = [None::<u64>; 32];
+        let mut push_ro = |addr: u64| {
+            if vaddr_to_ro_off(sections, addr, 1).is_some() && !out.contains(&addr) {
+                out.push(addr);
+            }
+        };
+        for (idx, chunk) in code.as_chunks::<4>().0.iter().enumerate() {
+            let insn = u32::from_le_bytes(*chunk);
+            let Some(pc) = func_vaddr.checked_add((idx * 4) as u64) else {
+                break;
+            };
+            let rd = (insn & 0x1f) as usize;
+            if (insn & 0x9f00_0000) == 0x9000_0000 {
+                let signed_pages = decode_aarch64_adrp_imm(insn);
+                adrp_page[rd] = Some((pc & !0xfff).wrapping_add_signed(signed_pages << 12));
+            } else if (insn & 0x9f00_0000) == 0x1000_0000 {
+                let signed_off = decode_aarch64_adrp_imm(insn);
+                adrp_page[rd] = None;
+                push_ro(pc.wrapping_add_signed(signed_off));
+            } else if (insn & 0xff80_0000) == 0x9100_0000 {
+                let rn = ((insn >> 5) & 0x1f) as usize;
+                let imm12 = u64::from((insn >> 10) & 0xfff);
+                let shift = if ((insn >> 22) & 1) != 0 { 12 } else { 0 };
+                if let Some(page) = adrp_page[rn] {
+                    push_ro(page.wrapping_add(imm12 << shift));
+                }
+                if rd != rn {
+                    adrp_page[rd] = None;
+                }
+            }
+        }
+        out
+    }
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut ehdr = [0u8; 64];
+    file.read_exact_at(&mut ehdr, 0).ok()?;
+    if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+        return None;
+    }
+    let e_type = u16::from_le_bytes(ehdr[16..18].try_into().ok()?);
+    let e_machine = u16::from_le_bytes(ehdr[18..20].try_into().ok()?);
+    if !matches!(e_type, ET_EXEC | ET_DYN) || !matches!(e_machine, EM_X86_64 | EM_AARCH64) {
+        return None;
+    }
+    let e_shoff = u64::from_le_bytes(ehdr[40..48].try_into().ok()?);
+    let e_shentsize = u16::from_le_bytes(ehdr[58..60].try_into().ok()?);
+    let e_shnum = u16::from_le_bytes(ehdr[60..62].try_into().ok()?);
+    let e_shstrndx = u16::from_le_bytes(ehdr[62..64].try_into().ok()?);
+    if e_shoff == 0 || e_shentsize != 64 || e_shnum == 0 || e_shstrndx >= e_shnum {
+        return None;
+    }
+
+    let sh_bytes = read_bytes_at(&file, e_shoff, u64::from(e_shnum) * 64, 4 * 1024 * 1024)?;
+    let mut sections = Vec::with_capacity(usize::from(e_shnum));
+    for chunk in sh_bytes.as_chunks::<64>().0 {
+        sections.push(Shdr64 {
+            sh_name: u32::from_le_bytes(chunk[0..4].try_into().ok()?),
+            sh_type: u32::from_le_bytes(chunk[4..8].try_into().ok()?),
+            sh_flags: u64::from_le_bytes(chunk[8..16].try_into().ok()?),
+            sh_addr: u64::from_le_bytes(chunk[16..24].try_into().ok()?),
+            sh_offset: u64::from_le_bytes(chunk[24..32].try_into().ok()?),
+            sh_size: u64::from_le_bytes(chunk[32..40].try_into().ok()?),
+            sh_entsize: u64::from_le_bytes(chunk[56..64].try_into().ok()?),
+        });
+    }
+    let shstr_hdr = sections[usize::from(e_shstrndx)];
+    let shstrtab = read_bytes_at(
+        &file,
+        shstr_hdr.sh_offset,
+        shstr_hdr.sh_size,
+        4 * 1024 * 1024,
+    )?;
+
+    let mut sec_gnuhash: Option<Shdr64> = None;
+    let mut sec_dynsym: Option<Shdr64> = None;
+    let mut sec_dynstr: Option<Shdr64> = None;
+    let mut sec_rela_dyn: Option<Shdr64> = None;
+    for sh in &sections {
+        let Some(name) = read_cstr_slice(&shstrtab, sh.sh_name as usize) else {
+            continue;
+        };
+        match name {
+            ".gnu.hash" => sec_gnuhash = Some(*sh),
+            ".dynsym" => sec_dynsym = Some(*sh),
+            ".dynstr" => sec_dynstr = Some(*sh),
+            ".rela.dyn" => sec_rela_dyn = Some(*sh),
+            _ => {}
+        }
+    }
+    let (sh_gnuhash, sh_dynsym, sh_dynstr) = (sec_gnuhash?, sec_dynsym?, sec_dynstr?);
+    let gh = read_gnu_hash_header(&file, sh_gnuhash)?;
+
+    let read_func_prefix =
+        |shndx: u16, func_vaddr: u64, func_size: u64, max_len: u64| -> Option<Vec<u8>> {
+            let sec = sections[usize::from(shndx)];
+            if sec.sh_type == SHT_NOBITS
+                || (sec.sh_flags & SHF_EXECINSTR) == 0
+                || func_vaddr < sec.sh_addr
+            {
+                return None;
+            }
+            let delta = func_vaddr.checked_sub(sec.sh_addr)?;
+            let avail = sec.sh_size.checked_sub(delta)?;
+            let take = func_size.min(max_len).min(avail);
+            let file_off = sec.sh_offset.checked_add(delta)?;
+            read_bytes_at(&file, file_off, take, max_len as usize)
+        };
+
+    // 1. Decode `napi_get_node_version` -> `napi_node_version { major, minor, patch, pad, release }`.
+    let (napi_shndx, napi_vaddr, napi_size) = lookup_gnu_hash_func(
+        &file,
+        sh_gnuhash,
+        gh,
+        sh_dynsym,
+        sh_dynstr,
+        sections.len(),
+        b"napi_get_node_version",
+    )?;
+    let napi_code = read_func_prefix(napi_shndx, napi_vaddr, napi_size, 256)?;
+    let is_et_exec = e_type == ET_EXEC;
+    let struct_vaddr = match e_machine {
+        EM_X86_64 => extract_napi_struct_vaddr_x86_64(&napi_code, napi_vaddr, is_et_exec)?,
+        EM_AARCH64 => extract_napi_struct_vaddr_aarch64(&napi_code, napi_vaddr)?,
+        _ => return None,
+    };
+    let struct_off = vaddr_to_data_off(&sections, struct_vaddr, 24)?;
+    let mut ver_struct = [0u8; 24];
+    file.read_exact_at(&mut ver_struct, struct_off).ok()?;
+    let major = u32::from_le_bytes(ver_struct[0..4].try_into().ok()?);
+    let minor = u32::from_le_bytes(ver_struct[4..8].try_into().ok()?);
+    let patch = u32::from_le_bytes(ver_struct[8..12].try_into().ok()?);
+    let pad = u32::from_le_bytes(ver_struct[12..16].try_into().ok()?);
+    let mut release_ptr = u64::from_le_bytes(ver_struct[16..24].try_into().ok()?);
+    if pad != 0 || !(1..=999).contains(&major) || minor > 999 || patch > 999 {
+        return None;
+    }
+    if e_type == ET_DYN && release_ptr == 0 {
+        let rel_type = if e_machine == EM_X86_64 {
+            R_X86_64_RELATIVE
+        } else {
+            R_AARCH64_RELATIVE
+        };
+        release_ptr = find_rela_relative_addend(
+            &file,
+            sec_rela_dyn?,
+            struct_vaddr.checked_add(16)?,
+            rel_type,
+        )?;
+    }
+    if !ro_cstr_equals(&file, &sections, release_ptr, b"node") {
+        return None;
+    }
+
+    let version = format!("{major}.{minor}.{patch}");
+
+    // 2. Cross-check `node::Metadata::Versions::Versions()` references exact
+    //    `NODE_VERSION_STRING` (`"{M}.{m}.{p}\0"`) in read-only data.
+    let (ver_shndx, ver_vaddr, ver_size) = lookup_gnu_hash_func(
+        &file,
+        sh_gnuhash,
+        gh,
+        sh_dynsym,
+        sh_dynstr,
+        sections.len(),
+        b"_ZN4node8Metadata8VersionsC1Ev",
+    )?;
+    let ver_code = read_func_prefix(ver_shndx, ver_vaddr, ver_size, 512)?;
+    let ver_refs = match e_machine {
+        EM_X86_64 => collect_rodata_refs_x86_64(&ver_code, ver_vaddr, is_et_exec, &sections),
+        EM_AARCH64 => collect_rodata_refs_aarch64(&ver_code, ver_vaddr, &sections),
+        _ => return None,
+    };
+    if !ver_refs
+        .iter()
+        .any(|&addr| ro_cstr_equals(&file, &sections, addr, version.as_bytes()))
+    {
+        return None;
+    }
+
+    // 3. Cross-check `node::Metadata::Release::Release()` references exact official
+    //    release tarball URL (`NODE_VERSION_IS_RELEASE == 1` and `NODE_TAG == ""`).
+    //    Any prerelease/rc/nightly/custom-tag build has a different or absent URL
+    //    and fails closed to spawning `node --version`.
+    let (rel_shndx, rel_vaddr, rel_size) = lookup_gnu_hash_func(
+        &file,
+        sh_gnuhash,
+        gh,
+        sh_dynsym,
+        sh_dynstr,
+        sections.len(),
+        b"_ZN4node8Metadata7ReleaseC1Ev",
+    )?;
+    let rel_code = read_func_prefix(rel_shndx, rel_vaddr, rel_size, 512)?;
+    let rel_refs = match e_machine {
+        EM_X86_64 => collect_rodata_refs_x86_64(&rel_code, rel_vaddr, is_et_exec, &sections),
+        EM_AARCH64 => collect_rodata_refs_aarch64(&rel_code, rel_vaddr, &sections),
+        _ => return None,
+    };
+    let expected_url =
+        format!("https://nodejs.org/download/release/v{version}/node-v{version}.tar.gz");
+    if !rel_refs
+        .iter()
+        .any(|&addr| ro_cstr_equals(&file, &sections, addr, expected_url.as_bytes()))
+    {
+        return None;
+    }
+
+    Some(version)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn inspect_linux_elf_node_version(_path: &Path) -> Option<String> {
+    None
 }
 
 // Only for the unfiltered `list --filesOnly` command below. This is an
@@ -3137,7 +3859,8 @@ impl Adapter for VitestAdapter {
         {
             return Ok(cached);
         }
-        let node = self.resolve_node_version(env)?;
+        let node =
+            self.resolve_node_version_with_bin(env, snapshot.as_ref().map(|s| &s.node_bin))?;
         let vitest_pj = walk_up_find(&self.project_dir, "node_modules/vitest/package.json")
             .ok_or_else(|| AdapterError::NotFound("vitest package.json".into()))?;
         let runner = package_version(&vitest_pj)?;
@@ -3906,5 +4629,398 @@ mod tests {
         let (p3, g3) = adapter.write_cached_wrapper(&env_probe_off, src).unwrap();
         assert!(g3.is_some());
         assert_ne!(p3, p1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_elf_node_version_probe_matches_live_node_and_fails_closed() {
+        let t = tempfile::tempdir().unwrap();
+        let proj = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+
+        // 1. Live parity against real `node` binary on PATH (when ELF64 official release).
+        if let Some(node_bin) = resolve_native_executable(OsStr::new("node"), &None) {
+            let out = Command::new(&node_bin.canonical_path)
+                .arg("--version")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let expected = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .trim_start_matches('v')
+                .to_owned();
+            let probed = inspect_linux_elf_node_version(Path::new(&node_bin.canonical_path));
+            if let Some(got) = probed {
+                assert_eq!(
+                    got, expected,
+                    "ELF64 probe must match `node --version` byte-for-byte"
+                );
+            }
+            // Official release binaries (e.g. `22.24.0`, no `-pre`/`-rc` suffix) on x86_64/aarch64
+            // without libnode.so should hit the fast path.
+            if !expected.contains('-') {
+                let mut adapter = VitestAdapter::new(&proj);
+                adapter.node = OsString::from(&node_bin.canonical_path);
+                let env_clean: ChildEnv = Some(vec![
+                    ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+                    (VITEST_PROBE_CACHE_ENV.into(), "0".into()),
+                ]);
+                let got_ver = adapter
+                    .resolve_node_version_with_bin(&env_clean, None)
+                    .unwrap();
+                assert_eq!(got_ver, expected);
+
+                // Kill-switch, NODE_OPTIONS, LD_PRELOAD, and LD_AUDIT all fail closed (`None`).
+                for (k, v) in [
+                    (VITEST_ELF_PROBE_ENV, "0"),
+                    ("NODE_OPTIONS", "--no-warnings"),
+                    ("LD_PRELOAD", "/nonexistent.so"),
+                    ("LD_AUDIT", "/nonexistent.so"),
+                ] {
+                    let env_guard: ChildEnv = Some(vec![
+                        ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+                        (k.into(), v.into()),
+                    ]);
+                    assert!(
+                        adapter
+                            .try_linux_elf_node_version(&env_guard, None)
+                            .is_none(),
+                        "ELF probe must fail closed when {k}={v}"
+                    );
+                }
+            }
+        }
+
+        // 2. Non-Node ELF binary (this test runner executable) fails closed cleanly.
+        let self_exe = std::env::current_exe().unwrap();
+        assert!(inspect_linux_elf_node_version(&self_exe).is_none());
+
+        // 3. Truncated / non-ELF file fails closed cleanly.
+        let bad = proj.join("not-node");
+        std::fs::write(&bad, b"#!/bin/sh\necho v20.99.0\n").unwrap();
+        assert!(inspect_linux_elf_node_version(bad.as_std_path()).is_none());
+        std::fs::write(&bad, b"\x7fELF\x02\x01\x01\x00truncated").unwrap();
+        assert!(inspect_linux_elf_node_version(bad.as_std_path()).is_none());
+
+        // 4. Shell script wrapper still resolves via `node --version` fallback.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let shim = proj.join("node-shim");
+            std::fs::write(&shim, "#!/bin/sh\necho v20.99.1-custom\n").unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut adapter = VitestAdapter::new(&proj);
+            adapter.node = OsString::from(shim.as_str());
+            let env_shim: ChildEnv = Some(vec![
+                ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+                (VITEST_PROBE_CACHE_ENV.into(), "0".into()),
+            ]);
+            assert!(
+                adapter
+                    .try_linux_elf_node_version(&env_shim, None)
+                    .is_none()
+            );
+            assert_eq!(
+                adapter
+                    .resolve_node_version_with_bin(&env_shim, None)
+                    .unwrap(),
+                "20.99.1-custom"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_elf_node_version_probe_synthetic_pie_x86_64_aarch64_and_prerelease_reject() {
+        fn build_synthetic_node_elf(
+            e_machine: u16,
+            major: u32,
+            minor: u32,
+            patch: u32,
+            release_cstr: &[u8],
+            ver_cstr: &[u8],
+            url_cstr: &[u8],
+        ) -> Vec<u8> {
+            fn gnu_hash(name: &[u8]) -> u32 {
+                let mut h: u32 = 5381;
+                for &b in name {
+                    h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+                }
+                h
+            }
+            const TEXT_VA: u64 = 0x1000;
+            const RODATA_VA: u64 = 0x2000;
+            const RELRO_VA: u64 = 0x3000;
+
+            let mut rodata = Vec::new();
+            let rel_off = rodata.len() as u64;
+            rodata.extend_from_slice(release_cstr);
+            rodata.push(0);
+            let ver_off = rodata.len() as u64;
+            rodata.extend_from_slice(ver_cstr);
+            rodata.push(0);
+            let url_off = rodata.len() as u64;
+            rodata.extend_from_slice(url_cstr);
+            rodata.push(0);
+
+            let rel_va = RODATA_VA + rel_off;
+            let ver_va = RODATA_VA + ver_off;
+            let url_va = RODATA_VA + url_off;
+
+            // napi_node_version { major, minor, patch, pad=0, release_ptr=0 (filled by .rela.dyn) }
+            let mut relro = Vec::new();
+            relro.extend_from_slice(&major.to_le_bytes());
+            relro.extend_from_slice(&minor.to_le_bytes());
+            relro.extend_from_slice(&patch.to_le_bytes());
+            relro.extend_from_slice(&0u32.to_le_bytes());
+            relro.extend_from_slice(&0u64.to_le_bytes());
+
+            let rela_type: u64 = if e_machine == 62 { 8 } else { 1027 };
+            let mut rela_dyn = Vec::new();
+            rela_dyn.extend_from_slice(&(RELRO_VA + 16).to_le_bytes());
+            rela_dyn.extend_from_slice(&rela_type.to_le_bytes());
+            rela_dyn.extend_from_slice(&(rel_va as i64).to_le_bytes());
+
+            let mut text = Vec::new();
+            let (napi_off, napi_sz, ver_fn_off, ver_fn_sz, rel_fn_off, rel_fn_sz);
+            if e_machine == 62 {
+                // x86_64 PIE: `lea disp32(%rip), %rax; mov %rax, (%rsi); ret`
+                napi_off = text.len() as u64;
+                let disp = (RELRO_VA as i64) - ((TEXT_VA + napi_off + 7) as i64);
+                text.extend_from_slice(&[0x48, 0x8d, 0x05]);
+                text.extend_from_slice(&(disp as i32).to_le_bytes());
+                text.extend_from_slice(&[0x48, 0x89, 0x06, 0xc3]);
+                napi_sz = text.len() as u64 - napi_off;
+
+                ver_fn_off = text.len() as u64;
+                let disp_v = (ver_va as i64) - ((TEXT_VA + ver_fn_off + 7) as i64);
+                text.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+                text.extend_from_slice(&(disp_v as i32).to_le_bytes());
+                text.push(0xc3);
+                ver_fn_sz = text.len() as u64 - ver_fn_off;
+
+                rel_fn_off = text.len() as u64;
+                let disp_u = (url_va as i64) - ((TEXT_VA + rel_fn_off + 7) as i64);
+                text.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+                text.extend_from_slice(&(disp_u as i32).to_le_bytes());
+                text.push(0xc3);
+                rel_fn_sz = text.len() as u64 - rel_fn_off;
+            } else {
+                // aarch64 PIE: `adrp x0, page; add x0, x0, #lo12; str x0, [x1]; ret`
+                fn encode_adrp(rd: u32, pc: u64, target: u64) -> u32 {
+                    let delta_pages = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+                    let imm = (delta_pages as u64) & 0x1fffff;
+                    let immlo = ((imm & 0x3) as u32) << 29;
+                    let immhi = (((imm >> 2) & 0x7ffff) as u32) << 5;
+                    0x9000_0000 | immlo | immhi | rd
+                }
+                fn encode_add_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+                    0x9100_0000 | ((imm12 & 0xfff) << 10) | (rn << 5) | rd
+                }
+                napi_off = text.len() as u64;
+                text.extend_from_slice(&encode_adrp(0, TEXT_VA + napi_off, RELRO_VA).to_le_bytes());
+                text.extend_from_slice(
+                    &encode_add_imm(0, 0, (RELRO_VA & 0xfff) as u32).to_le_bytes(),
+                );
+                text.extend_from_slice(&0xf900_0020u32.to_le_bytes()); // str x0, [x1]
+                text.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+                napi_sz = text.len() as u64 - napi_off;
+
+                ver_fn_off = text.len() as u64;
+                text.extend_from_slice(&encode_adrp(2, TEXT_VA + ver_fn_off, ver_va).to_le_bytes());
+                text.extend_from_slice(
+                    &encode_add_imm(2, 2, (ver_va & 0xfff) as u32).to_le_bytes(),
+                );
+                text.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+                ver_fn_sz = text.len() as u64 - ver_fn_off;
+
+                rel_fn_off = text.len() as u64;
+                text.extend_from_slice(&encode_adrp(3, TEXT_VA + rel_fn_off, url_va).to_le_bytes());
+                text.extend_from_slice(
+                    &encode_add_imm(3, 3, (url_va & 0xfff) as u32).to_le_bytes(),
+                );
+                text.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+                rel_fn_sz = text.len() as u64 - rel_fn_off;
+            }
+
+            let syms: &[(&[u8], u64, u64)] = &[
+                (b"napi_get_node_version", TEXT_VA + napi_off, napi_sz),
+                (
+                    b"_ZN4node8Metadata8VersionsC1Ev",
+                    TEXT_VA + ver_fn_off,
+                    ver_fn_sz,
+                ),
+                (
+                    b"_ZN4node8Metadata7ReleaseC1Ev",
+                    TEXT_VA + rel_fn_off,
+                    rel_fn_sz,
+                ),
+            ];
+            let mut dynstr = vec![0u8];
+            let mut dynsym = vec![0u8; 24]; // sym 0 = STN_UNDEF
+            let mut chains = Vec::new();
+            for (idx, (name, va, sz)) in syms.iter().enumerate() {
+                let noff = dynstr.len() as u32;
+                dynstr.extend_from_slice(name);
+                dynstr.push(0);
+                dynsym.extend_from_slice(&noff.to_le_bytes());
+                dynsym.push((1 << 4) | 2); // STB_GLOBAL | STT_FUNC
+                dynsym.push(0);
+                dynsym.extend_from_slice(&1u16.to_le_bytes()); // section 1 = .text
+                dynsym.extend_from_slice(&va.to_le_bytes());
+                dynsym.extend_from_slice(&sz.to_le_bytes());
+                let mut h = gnu_hash(name) & !1;
+                if idx + 1 == syms.len() {
+                    h |= 1;
+                }
+                chains.push(h);
+            }
+            // .gnu.hash: nbuckets=1, symoffset=1, bloom_size=1, bloom_shift=1
+            let mut gnuhash = Vec::new();
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&(!0u64).to_le_bytes()); // bloom word
+            gnuhash.extend_from_slice(&1u32.to_le_bytes()); // bucket 0 -> sym 1
+            for h in chains {
+                gnuhash.extend_from_slice(&h.to_le_bytes());
+            }
+
+            let mut shstrtab = vec![0u8];
+            let mut add_shname = |s: &[u8]| -> u32 {
+                let off = shstrtab.len() as u32;
+                shstrtab.extend_from_slice(s);
+                shstrtab.push(0);
+                off
+            };
+            let n_text = add_shname(b".text");
+            let n_rodata = add_shname(b".rodata");
+            let n_relro = add_shname(b".data.rel.ro");
+            let n_gnuhash = add_shname(b".gnu.hash");
+            let n_dynsym = add_shname(b".dynsym");
+            let n_dynstr = add_shname(b".dynstr");
+            let n_rela = add_shname(b".rela.dyn");
+            let n_shstr = add_shname(b".shstrtab");
+
+            let mut img = vec![0u8; 64];
+            let mut append = |data: &[u8]| -> (u64, u64) {
+                while img.len() % 8 != 0 {
+                    img.push(0);
+                }
+                let off = img.len() as u64;
+                img.extend_from_slice(data);
+                (off, data.len() as u64)
+            };
+            let (text_foff, text_fsz) = append(&text);
+            let (ro_foff, ro_fsz) = append(&rodata);
+            let (relro_foff, relro_fsz) = append(&relro);
+            let (gh_foff, gh_fsz) = append(&gnuhash);
+            let (dsym_foff, dsym_fsz) = append(&dynsym);
+            let (dstr_foff, dstr_fsz) = append(&dynstr);
+            let (rela_foff, rela_fsz) = append(&rela_dyn);
+            let (shstr_foff, shstr_fsz) = append(&shstrtab);
+
+            while img.len() % 8 != 0 {
+                img.push(0);
+            }
+            let e_shoff = img.len() as u64;
+            let push_shdr = |buf: &mut Vec<u8>,
+                             name: u32,
+                             stype: u32,
+                             flags: u64,
+                             addr: u64,
+                             off: u64,
+                             size: u64,
+                             entsize: u64| {
+                buf.extend_from_slice(&name.to_le_bytes());
+                buf.extend_from_slice(&stype.to_le_bytes());
+                buf.extend_from_slice(&flags.to_le_bytes());
+                buf.extend_from_slice(&addr.to_le_bytes());
+                buf.extend_from_slice(&off.to_le_bytes());
+                buf.extend_from_slice(&size.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&8u64.to_le_bytes());
+                buf.extend_from_slice(&entsize.to_le_bytes());
+            };
+            push_shdr(&mut img, 0, 0, 0, 0, 0, 0, 0); // 0: SHT_NULL
+            push_shdr(&mut img, n_text, 1, 0x6, TEXT_VA, text_foff, text_fsz, 0);
+            push_shdr(&mut img, n_rodata, 1, 0x2, RODATA_VA, ro_foff, ro_fsz, 0);
+            push_shdr(
+                &mut img, n_relro, 1, 0x3, RELRO_VA, relro_foff, relro_fsz, 0,
+            );
+            push_shdr(&mut img, n_gnuhash, 0x6fff_fff6, 0x2, 0, gh_foff, gh_fsz, 0);
+            push_shdr(&mut img, n_dynsym, 11, 0x2, 0, dsym_foff, dsym_fsz, 24);
+            push_shdr(&mut img, n_dynstr, 3, 0x2, 0, dstr_foff, dstr_fsz, 0);
+            push_shdr(&mut img, n_rela, 4, 0x2, 0, rela_foff, rela_fsz, 24);
+            push_shdr(&mut img, n_shstr, 3, 0, 0, shstr_foff, shstr_fsz, 0);
+
+            // Populate ELF64 LE ET_DYN header.
+            img[0..4].copy_from_slice(b"\x7fELF");
+            img[4] = 2;
+            img[5] = 1;
+            img[6] = 1;
+            img[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+            img[18..20].copy_from_slice(&e_machine.to_le_bytes());
+            img[20..24].copy_from_slice(&1u32.to_le_bytes());
+            img[40..48].copy_from_slice(&e_shoff.to_le_bytes());
+            img[52..54].copy_from_slice(&64u16.to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&9u16.to_le_bytes());
+            img[62..64].copy_from_slice(&8u16.to_le_bytes());
+            img
+        }
+
+        let t = tempfile::tempdir().unwrap();
+        for (arch_name, e_machine) in [("x86_64", 62u16), ("aarch64", 183u16)] {
+            let p = t.path().join(format!("node-{arch_name}-pie"));
+            let ok_elf = build_synthetic_node_elf(
+                e_machine,
+                22,
+                24,
+                0,
+                b"node",
+                b"22.24.0",
+                b"https://nodejs.org/download/release/v22.24.0/node-v22.24.0.tar.gz",
+            );
+            std::fs::write(&p, ok_elf).unwrap();
+            assert_eq!(
+                inspect_linux_elf_node_version(&p).as_deref(),
+                Some("22.24.0"),
+                "{arch_name} PIE official release must decode"
+            );
+
+            // Prerelease / custom tag mismatch must fail closed (`None`).
+            let pre_elf = build_synthetic_node_elf(
+                e_machine,
+                22,
+                24,
+                0,
+                b"node",
+                b"22.24.0-rc.0",
+                b"https://nodejs.org/download/release/v22.24.0-rc.0/node-v22.24.0-rc.0.tar.gz",
+            );
+            std::fs::write(&p, pre_elf).unwrap();
+            assert!(
+                inspect_linux_elf_node_version(&p).is_none(),
+                "{arch_name} prerelease tag must fail closed"
+            );
+
+            // Non-node release name (e.g. fork) must fail closed (`None`).
+            let fork_elf = build_synthetic_node_elf(
+                e_machine,
+                22,
+                24,
+                0,
+                b"io.js",
+                b"22.24.0",
+                b"https://nodejs.org/download/release/v22.24.0/node-v22.24.0.tar.gz",
+            );
+            std::fs::write(&p, fork_elf).unwrap();
+            assert!(
+                inspect_linux_elf_node_version(&p).is_none(),
+                "{arch_name} non-node release must fail closed"
+            );
+        }
     }
 }
