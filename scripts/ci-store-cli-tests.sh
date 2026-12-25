@@ -39,9 +39,11 @@ if [ "${VCI_GO_OVERLAY_WARM:-0}" != "1" ]; then
 fi
 
 # Partition the 22 non-libsql tests in one --list pass into strictly disjoint
-# LPT buckets: give sqlite_supersedes_and_prunes and postgres_supersedes_and_prunes
-# their own t=0 normal-priority slots, pair only the fastest git-meta test onto
-# the timeout worker, and run non_pg_rest / pg_rest at nice -n 5.
+# LPT buckets: give postgres_supersedes_and_prunes, sqlite_supersedes_and_prunes,
+# and the timeout worker the only 3 top-priority slots on 4 vCPU, and run
+# non_pg_heavy (nice +3, 3 threads), pg_rest (nice +4, 2 threads), and
+# non_pg_rest (nice +6, 2 threads) below them so the solo pg_slow straggler
+# never starves under 15-thread oversubscription.
 python3 - "$bin" "$bucket_dir" "$timeout_test" "$warm_skip" <<'PY'
 import os, subprocess, sys
 
@@ -111,13 +113,8 @@ if [ "${#sqlite_slow[@]}" -gt 0 ]; then
 fi
 p_non_pg_heavy=""
 if [ "${#non_pg_heavy[@]}" -gt 0 ]; then
-  "$bin" --exact "${non_pg_heavy[@]}" --test-threads=4 >"$out_non_pg_heavy" 2>&1 &
+  nice -n 3 "$bin" --exact "${non_pg_heavy[@]}" --test-threads=3 >"$out_non_pg_heavy" 2>&1 &
   p_non_pg_heavy=$!
-fi
-p_non_pg_rest=""
-if [ "${#non_pg_rest[@]}" -gt 0 ]; then
-  nice -n 5 "$bin" --exact "${non_pg_rest[@]}" --test-threads=4 >"$out_non_pg_rest" 2>&1 &
-  p_non_pg_rest=$!
 fi
 
 p_pg_slow=""
@@ -128,11 +125,17 @@ if scripts/ci-bg.sh wait store-cli-services; then
     p_pg_slow=$!
   fi
   if [ "${#pg_rest[@]}" -gt 0 ]; then
-    nice -n 5 "$bin" --exact "${pg_rest[@]}" --test-threads=4 >"$out_pg_rest" 2>&1 &
+    nice -n 4 "$bin" --exact "${pg_rest[@]}" --test-threads=2 >"$out_pg_rest" 2>&1 &
     p_pg_rest=$!
   fi
 else
   fail=1
+fi
+
+p_non_pg_rest=""
+if [ "${#non_pg_rest[@]}" -gt 0 ]; then
+  nice -n 6 "$bin" --exact "${non_pg_rest[@]}" --test-threads=2 >"$out_non_pg_rest" 2>&1 &
+  p_non_pg_rest=$!
 fi
 
 wait "$p_timeout" || fail=1

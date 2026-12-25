@@ -5,7 +5,7 @@
 #
 # Usage:
 #   scripts/ci-ws-cache.sh rustup-minimal
-#   scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]
+#   scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--cred-libsql|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]
 #   scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]
 #   scripts/ci-ws-cache.sh clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
@@ -63,13 +63,14 @@ bins_key() {
   local prefix=${1:-}
   local scope=${2:-}
   if [ -z "$prefix" ]; then
-    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]" >&2
+    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--cred-libsql|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]" >&2
     exit 2
   fi
 
   local mode="store-cli"
   case "$scope" in
     --cred) mode="cred" ;;
+    --cred-libsql) mode="cred-libsql" ;;
     --unit-linux) mode="unit-linux" ;;
     --libsql) mode="libsql" ;;
     --sqlite-postgres) mode="sqlite-postgres" ;;
@@ -146,13 +147,19 @@ if mode == "unit-linux":
     ]
     add_crate_sources(paths, ("vci-core", "vci-adapter"))
     src_inputs = git_files(paths)
-elif mode == "libsql":
+elif mode in ("libsql", "cred-libsql"):
     paths = ["Cargo.toml", "Cargo.lock"]
     add_crate_sources(
         paths,
         ("vci-core", "vci-store", "vci-store-sqlite", "vci-telemetry", "vci-attest", "vci-store-libsql"),
     )
-    if os.path.exists("crates/vci-store-libsql/tests"):
+    if os.path.exists("crates/vci-attest/tests/fixtures"):
+        paths.append("crates/vci-attest/tests/fixtures")
+    if mode == "cred-libsql":
+        paths.append("crates/vci-store-libsql/tests/libsql.rs")
+        if os.path.exists("crates/vci-store-libsql/tests/common"):
+            paths.append("crates/vci-store-libsql/tests/common")
+    elif os.path.exists("crates/vci-store-libsql/tests"):
         paths.append("crates/vci-store-libsql/tests")
     src_inputs = git_files(paths)
 elif mode == "sqlite-postgres":
@@ -390,9 +397,13 @@ clean_ws() {
 }
 
 prune_deps() {
-  # Strip workspace crates, test binaries, incremental state, and unpacked
-  # registry/src before saving the immutable third-party dependency cache.
+  # Strip workspace crates, test binaries, incremental state, intermediate C
+  # object files (lib*.a stays intact), and unpacked registry/src before saving
+  # the immutable third-party dependency cache.
   clean_ws_mode "$(parse_mode_arg "${1:-}")"
+  if [ -d target/debug/build ]; then
+    find target/debug/build -path '*/out/*' \( -name '*.o' -o -name '*.obj' \) -delete 2>/dev/null || true
+  fi
   rm -rf "${CARGO_HOME:-$HOME/.cargo}/registry/src"
 }
 
@@ -536,13 +547,30 @@ else:
         manifest = os.path.join("crates", entry, "Cargo.toml")
         if os.path.isfile(manifest):
             lock_inputs.append(manifest)
-    src_inputs = git_files([
+    # store-cli-ws only archives workspace library crates (libvci_*); vci-cli
+    # is [[bin]]-only and cached separately in bins-cache, so key ws-cache
+    # strictly on library inputs (plus Cargo manifests and fail-closed
+    # include_str!/include_bytes! targets) to skip ws-cache saves on
+    # vci-cli-only, examples-only, and test-only PRs.
+    src_paths = [
         "Cargo.toml",
         "Cargo.lock",
-        "crates",
-        "examples",
         "js/vitest-plugin/src/node-test/list.js",
-    ])
+    ]
+    if os.path.exists("crates/vci-attest/tests/fixtures"):
+        src_paths.append("crates/vci-attest/tests/fixtures")
+    for entry in sorted(os.listdir("crates")):
+        base = os.path.join("crates", entry)
+        manifest = os.path.join(base, "Cargo.toml")
+        if os.path.isfile(manifest):
+            src_paths.append(manifest)
+        if entry == "vci-cli":
+            continue
+        for rel in ("build.rs", "src"):
+            cand = os.path.join(base, rel)
+            if os.path.exists(cand):
+                src_paths.append(cand)
+    src_inputs = git_files(src_paths)
 lock_hash = hash_files(lock_inputs)
 src_hash = hash_files(src_inputs)
 
@@ -627,7 +655,20 @@ elif mode == "sqlite-postgres":
         "crates/vci-core", "crates/vci-store", "crates/vci-store-sqlite", "crates/vci-store-postgres",
     ]
 else:
-    git_scope = ["Cargo.toml", "Cargo.lock", "crates", "examples", "js/vitest-plugin/src/node-test/list.js"]
+    git_scope = ["Cargo.toml", "Cargo.lock", "js/vitest-plugin/src/node-test/list.js"]
+    if os.path.exists("crates/vci-attest/tests/fixtures"):
+        git_scope.append("crates/vci-attest/tests/fixtures")
+    for entry in sorted(os.listdir("crates")):
+        base = os.path.join("crates", entry)
+        manifest = os.path.join(base, "Cargo.toml")
+        if os.path.isfile(manifest):
+            git_scope.append(manifest)
+        if entry == "vci-cli":
+            continue
+        for rel in ("build.rs", "src"):
+            cand = os.path.join(base, rel)
+            if os.path.exists(cand):
+                git_scope.append(cand)
 out = subprocess.check_output([
     "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
     *git_scope,
@@ -753,7 +794,20 @@ elif mode == "sqlite-postgres":
         "crates/vci-core", "crates/vci-store", "crates/vci-store-sqlite", "crates/vci-store-postgres",
     ]
 else:
-    git_scope = ["Cargo.toml", "Cargo.lock", "crates", "examples", "js/vitest-plugin/src/node-test/list.js"]
+    git_scope = ["Cargo.toml", "Cargo.lock", "js/vitest-plugin/src/node-test/list.js"]
+    if os.path.exists("crates/vci-attest/tests/fixtures"):
+        git_scope.append("crates/vci-attest/tests/fixtures")
+    for entry in sorted(os.listdir("crates")):
+        base = os.path.join("crates", entry)
+        manifest = os.path.join(base, "Cargo.toml")
+        if os.path.isfile(manifest):
+            git_scope.append(manifest)
+        if entry == "vci-cli":
+            continue
+        for rel in ("build.rs", "src"):
+            cand = os.path.join(base, rel)
+            if os.path.exists(cand):
+                git_scope.append(cand)
 out = subprocess.check_output([
     "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
     *git_scope,
@@ -802,16 +856,11 @@ elif mode == "sqlite-postgres":
     )
     build_dirs = glob.glob("target/debug/build/vci-*")
 else:
-    dep_files = set(
-        glob.glob("target/debug/vci.d")
-        + glob.glob("target/debug/deps/vci-*.d")
-        + glob.glob("target/debug/deps/vci_*.d")
-        + glob.glob("target/debug/deps/conformance-*.d")
-        + glob.glob("target/debug/deps/format3-*.d")
-        + glob.glob("target/debug/deps/store_*.d")
-        + glob.glob("target/debug/deps/libsql-*.d")
-    )
-    build_dirs = glob.glob("target/debug/build/vci-*")
+    dep_files = set(glob.glob("target/debug/deps/libvci_*.d"))
+    build_dirs = [
+        d for d in glob.glob("target/debug/build/vci-*")
+        if os.path.basename(d) != "vci-cli"
+    ]
 
 for build_dir in build_dirs:
     for dp, _, fns in os.walk(build_dir):
@@ -896,14 +945,7 @@ elif mode == "sqlite-postgres":
     ]
 else:
     file_pats = [
-        "target/debug/deps/vci_*",
         "target/debug/deps/libvci_*",
-        "target/debug/deps/conformance-*",
-        "target/debug/deps/format3-*",
-        "target/debug/deps/store_backends-*",
-        "target/debug/deps/store_credential-*",
-        "target/debug/deps/store_select-*",
-        "target/debug/deps/libsql-*",
     ]
     dir_pats = [
         "target/debug/build/vci-*",
@@ -911,6 +953,7 @@ else:
     ]
     if with_cred_crypto:
         file_pats.extend([
+            "target/debug/deps/libsql-*",
             "target/debug/deps/libcurve25519_dalek*",
             "target/debug/deps/libed25519*",
             "target/debug/deps/libssh_key*",
@@ -933,6 +976,9 @@ for pat in file_pats:
 
 for dir_pat in dir_pats:
     for d in glob.glob(dir_pat):
+        base = os.path.basename(d)
+        if mode == "all" and (base == "vci-cli" or base.startswith("vci-cli-")):
+            continue
         for dp, _, fns in os.walk(d):
             for fn in fns:
                 full = os.path.join(dp, fn)
@@ -984,7 +1030,7 @@ case "$cmd" in
     save_manifest "$@"
     ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh rustup-minimal|bins-key <prefix> [--cred|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
+    echo "usage: scripts/ci-ws-cache.sh rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
     exit 2
     ;;
 esac
