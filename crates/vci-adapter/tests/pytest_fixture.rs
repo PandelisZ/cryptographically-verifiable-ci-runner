@@ -735,6 +735,7 @@ fn pytest_probe_cache_matches_live_probe_and_invalidates_on_mutations() {
             .contains(&"stray-pkg==1.0.0".to_owned()),
         "venv mutation must invalidate cache and observe stray-pkg: {v_after:?}"
     );
+    drop(after_venv_edit);
     std::fs::remove_dir_all(&stray).unwrap();
     let after_cleanup = adapter(&dir);
     assert_eq!(
