@@ -36,14 +36,13 @@ use super::lane::{
 };
 use super::{
     Artifact, BuildRun, CargoAdapter, Package, RunCtx, UNWALKED, UnitKind, Walked, canonical,
-    child_vars, depinfo, hash_cargo_configs, hash_rustup_context, hash_str, is_rustup_proxy,
-    parse_pkgid, parse_unit, repo_root_of, rustc_info_with_bytes, scan, sha256_file_hex,
-    sysroot_bin, through_links,
+    child_vars, depinfo, hash_str, is_rustup_proxy, parse_pkgid, parse_unit, rustc_info_with_bytes,
+    scan, sha256_file_hex, sysroot_bin, through_links,
 };
 use crate::ChildEnv;
 use crate::golang::normalise;
 use crate::pytest::{
-    NativeBinaryIdentity, StatFingerprint, env_var_pub, hash_optional_file, hash_required_file,
+    NativeBinaryIdentity, StatFingerprint, env_var_pub, hash_required_file,
     native_binary_identity_at, read_checked_cache, resolve_native_executable, stat_fingerprint,
     write_checked_cache,
 };
@@ -951,7 +950,8 @@ fn build_env_keys_with_sysroot(
 
     let has_rustup_proxy = is_rustup_proxy(cargo_id) || is_rustup_proxy(rustc_id);
     if has_rustup_proxy {
-        hash_rustup_context(&mut hasher, &adapter.project_dir, env)?;
+        let rctx = ctx.shared_ctx.rustup_ctx(env)?;
+        hasher.update(&rctx.hash_bytes);
     }
 
     hash_str(&mut hasher, "runner", &ctx.probe.versions.runner);
@@ -1013,29 +1013,21 @@ fn build_env_keys_with_sysroot(
         .ok()?;
     }
     hash_required_bytes(&mut hasher, "root-cargo-lock", &ctx.lock_bytes);
-    hash_cargo_configs(&mut hasher, &adapter.project_dir, env)?;
-    // When cargo or rustc is a rustup proxy, `hash_rustup_context` above has
+    let (cfg_bytes, _) = ctx.shared_ctx.cargo_configs(env).hash_material.as_ref()?;
+    hasher.update(cfg_bytes);
+    // When cargo or rustc is a rustup proxy, `rustup_ctx` above has
     // already hashed every ancestor `rust-toolchain.toml` and `rust-toolchain`.
     if !has_rustup_proxy {
-        for d in adapter.project_dir.ancestors() {
-            hash_optional_file(
-                &mut hasher,
-                "rust-toolchain.toml",
-                d.join("rust-toolchain.toml").as_std_path(),
-            )
-            .ok()?;
-            hash_optional_file(
-                &mut hasher,
-                "rust-toolchain",
-                d.join("rust-toolchain").as_std_path(),
-            )
-            .ok()?;
+        for (depth, d) in adapter.project_dir.ancestors().enumerate() {
+            let tc = ctx.shared_ctx.toolchain_files_at(depth, d)?;
+            hash_optional_bytes(&mut hasher, "rust-toolchain.toml", tc.toml_bytes.as_deref());
+            hash_optional_bytes(&mut hasher, "rust-toolchain", tc.plain_bytes.as_deref());
         }
     }
 
     let mut vars = child_vars(env);
     vars.sort();
-    let repo_raw = repo_root_of(&adapter.project_dir);
+    let repo_raw = &ctx.shared_ctx.repo_root;
 
     let mut xdg_free_hasher = hasher.clone();
 
@@ -1071,6 +1063,20 @@ fn build_env_keys_with_sysroot(
         strict: hex::encode(hasher.finalize()),
         xdg_free: hex::encode(xdg_free_hasher.finalize()),
     })
+}
+
+fn hash_optional_bytes(h: &mut Sha256, label: &str, bytes: Option<&[u8]>) {
+    h.update(label.as_bytes());
+    h.update(b"\0");
+    match bytes {
+        Some(b) => {
+            h.update(b"F");
+            h.update((b.len() as u64).to_le_bytes());
+            h.update(b);
+            h.update(b"\0");
+        }
+        None => h.update(b"A\0"),
+    }
 }
 
 pub(crate) fn feature_graph_digest(graph: &PkgFeatureGraph) -> Option<String> {

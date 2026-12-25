@@ -278,6 +278,11 @@ pub struct GoAdapter {
     repo_root: Utf8PathBuf,
     go: OsString,
     probe: OnceLock<Result<GoEnv, String>>,
+    direct_probe_flight: Mutex<()>,
+    direct_modules_flight: Mutex<()>,
+    ancestor_go_work: OnceLock<bool>,
+    vendor_present: OnceLock<bool>,
+    direct_go_mod: OnceLock<Option<Arc<Vec<u8>>>>,
     goroot_env_sha256: Mutex<Option<(String, Option<String>)>>,
     go_bin_id_cache: Mutex<Option<CachedGoBinId>>,
     cache_base_dirs: Mutex<Option<CachedCacheBaseDirs>>,
@@ -368,6 +373,11 @@ impl GoAdapter {
             repo_root,
             go,
             probe: OnceLock::new(),
+            direct_probe_flight: Mutex::new(()),
+            direct_modules_flight: Mutex::new(()),
+            ancestor_go_work: OnceLock::new(),
+            vendor_present: OnceLock::new(),
+            direct_go_mod: OnceLock::new(),
             goroot_env_sha256: Mutex::new(None),
             go_bin_id_cache: Mutex::new(None),
             cache_base_dirs: Mutex::new(None),
@@ -537,15 +547,15 @@ impl GoAdapter {
         preloaded_go_mod: Option<&[u8]>,
         prechecked_ancestor_go_work: Option<bool>,
     ) -> Result<GoEnv, AdapterError> {
+        if let Some(direct) =
+            self.try_direct_probe_no_spawn(env, preloaded_go_mod, prechecked_ancestor_go_work)
+        {
+            return Ok(direct);
+        }
         self.probe
             .get_or_init(|| {
-                self.run_probe_with_hints(
-                    env,
-                    precomputed_key,
-                    preloaded_go_mod,
-                    prechecked_ancestor_go_work,
-                )
-                .map_err(|e| e.to_string())
+                self.run_probe_fallback(env, precomputed_key)
+                    .map_err(|e| e.to_string())
             })
             .clone()
             .map_err(|e| AdapterError::Parse {
@@ -580,19 +590,11 @@ impl GoAdapter {
         self.build_go_env_from_vars(direct.vars, true).ok()
     }
 
-    fn run_probe_with_hints(
+    fn run_probe_fallback(
         &self,
         env: &ChildEnv,
         precomputed_key: Option<GoCacheKey>,
-        preloaded_go_mod: Option<&[u8]>,
-        prechecked_ancestor_go_work: Option<bool>,
     ) -> Result<GoEnv, AdapterError> {
-        if let Some(direct) =
-            self.try_direct_go_env_probe(env, preloaded_go_mod, prechecked_ancestor_go_work)
-        {
-            return Ok(direct);
-        }
-
         let cache_key = precomputed_key.or_else(|| self.go_cache_key(GO_PROBE_CACHE_TAG, env));
         if let Some(key) = &cache_key
             && let Some(cached) = self.read_probe_cache(key, env)
@@ -2565,8 +2567,11 @@ impl GoAdapter {
             }
             Err(_) => return None,
         };
-        let vendor_modules =
-            read_optional_non_symlink(vendor_dir.join("modules.txt").as_std_path(), &mut portable)?;
+        let vendor_modules = if vendor_present {
+            read_optional_non_symlink(vendor_dir.join("modules.txt").as_std_path(), &mut portable)?
+        } else {
+            None
+        };
         hash_opt_bytes(&mut h, "vendor-modules", vendor_modules.as_deref());
 
         hash_env_matching(&mut h, env, go_probe_env_relevant);
@@ -3135,6 +3140,7 @@ impl GoAdapter {
         &self,
         parsed: &golist::DirectGoMod,
         go: &GoEnv,
+        sum_already_verified: bool,
     ) -> Result<InstalledExternals, &'static str> {
         let _s = vci_core::span!(info, "vci.adapter.go_direct_gomod");
         fast_list_probed_ok(go)?;
@@ -3156,9 +3162,11 @@ impl GoAdapter {
             return Err("invalid GOMODCACHE");
         }
         let sum_path = self.project_dir.join("go.sum");
-        let sum_meta = std::fs::symlink_metadata(&sum_path).map_err(|_| "missing go.sum")?;
-        if sum_meta.file_type().is_symlink() || !sum_meta.is_file() {
-            return Err("go.sum is not regular file");
+        if !sum_already_verified {
+            let sum_meta = std::fs::symlink_metadata(&sum_path).map_err(|_| "missing go.sum")?;
+            if sum_meta.file_type().is_symlink() || !sum_meta.is_file() {
+                return Err("go.sum is not regular file");
+            }
         }
         let sum_bytes = std::fs::read(&sum_path).map_err(|_| "unreadable go.sum")?;
         let go_sum = golist::parse_go_sum(&sum_bytes)?;
@@ -3290,7 +3298,7 @@ impl GoAdapter {
     ) -> Result<InstalledExternals, AdapterError> {
         if let Ok(parsed) = self.direct_gomod_precheck(env, cache_parts)
             && let Ok(go) = self.probe_with_key(env, probe_key.clone())
-            && let Ok(modules) = self.resolve_direct_gomod(&parsed, &go)
+            && let Ok(modules) = self.resolve_direct_gomod(&parsed, &go, true)
         {
             if let Some(key) = cache_key
                 && let Some(goroot) = go.vars.get("GOROOT")
@@ -4284,52 +4292,77 @@ impl GoAdapter {
 
 const DIRECT_GOMOD_NO_CACHE_MAX_REQUIRES: usize = 16;
 
-fn fast_list_env_ok_no_bin_check(
-    project_dir: &Utf8Path,
-    project_dir_is_canonical: bool,
-    env: &ChildEnv,
-) -> Result<(), &'static str> {
-    if !project_dir.is_absolute() || !project_dir_is_canonical {
-        return Err("non-canonical project_dir");
-    }
-    if let Some(gf) = env_var_pub(env, "GOFLAGS")
-        && !gf.to_string_lossy().trim().is_empty()
-    {
-        return Err("non-empty GOFLAGS");
-    }
-    if let Some(ge) = env_var_pub(env, "GOEXPERIMENT")
-        && !ge.to_string_lossy().trim().is_empty()
-    {
-        return Err("non-empty GOEXPERIMENT");
-    }
-    let gowork_off = match env_var_pub(env, "GOWORK") {
-        None => false,
-        Some(v) => {
-            let s = v.to_string_lossy();
-            if s.is_empty() {
-                false
-            } else if s == "off" {
-                true
-            } else {
-                return Err("non-empty GOWORK");
-            }
-        }
-    };
-    if !gowork_off {
-        for ancestor in project_dir.ancestors() {
-            match std::fs::symlink_metadata(ancestor.join("go.work")) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                _ => return Err("ancestor go.work present"),
-            }
-        }
-    }
-    match std::fs::symlink_metadata(project_dir.join("vendor")) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        _ => Err("vendor dir present"),
-    }
-}
-
 impl GoAdapter {
+    fn has_ancestor_go_work(&self) -> bool {
+        *self.ancestor_go_work.get_or_init(|| {
+            for ancestor in self.project_dir.ancestors() {
+                match std::fs::symlink_metadata(ancestor.join("go.work")) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    _ => return true,
+                }
+            }
+            false
+        })
+    }
+
+    fn has_vendor_dir(&self) -> bool {
+        *self.vendor_present.get_or_init(|| {
+            !matches!(
+                std::fs::symlink_metadata(self.project_dir.join("vendor")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        })
+    }
+
+    fn direct_go_mod_bytes(&self) -> Option<Arc<Vec<u8>>> {
+        self.direct_go_mod
+            .get_or_init(|| {
+                let go_mod_path = self.project_dir.join("go.mod");
+                let meta = std::fs::symlink_metadata(&go_mod_path).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return None;
+                }
+                std::fs::read(&go_mod_path).ok().map(Arc::new)
+            })
+            .clone()
+    }
+
+    fn fast_list_env_ok_cached(&self, env: &ChildEnv) -> Result<(), &'static str> {
+        if !self.project_dir.is_absolute() || !self.project_dir_is_canonical {
+            return Err("non-canonical project_dir");
+        }
+        if let Some(gf) = env_var_pub(env, "GOFLAGS")
+            && !gf.to_string_lossy().trim().is_empty()
+        {
+            return Err("non-empty GOFLAGS");
+        }
+        if let Some(ge) = env_var_pub(env, "GOEXPERIMENT")
+            && !ge.to_string_lossy().trim().is_empty()
+        {
+            return Err("non-empty GOEXPERIMENT");
+        }
+        let gowork_off = match env_var_pub(env, "GOWORK") {
+            None => false,
+            Some(v) => {
+                let s = v.to_string_lossy();
+                if s.is_empty() {
+                    false
+                } else if s == "off" {
+                    true
+                } else {
+                    return Err("non-empty GOWORK");
+                }
+            }
+        };
+        if !gowork_off && self.has_ancestor_go_work() {
+            return Err("ancestor go.work present");
+        }
+        if self.has_vendor_dir() {
+            return Err("vendor dir present");
+        }
+        Ok(())
+    }
+
     fn try_direct_installed_externals(
         &self,
         go_mod_bytes: &[u8],
@@ -4339,15 +4372,15 @@ impl GoAdapter {
         if parsed.requires.len() > DIRECT_GOMOD_NO_CACHE_MAX_REQUIRES {
             return None;
         }
+        let _flight = self
+            .direct_modules_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let go_mod_sha256: [u8; 32] = Sha256::digest(go_mod_bytes).into();
         let go_sum_stat = if parsed.requires.is_empty() {
             None
         } else {
             let sum_path = self.project_dir.join("go.sum");
-            let meta = std::fs::symlink_metadata(&sum_path).ok()?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return None;
-            }
             Some(stat_fingerprint_no_follow(sum_path.as_std_path())?)
         };
         let gomodcache = go.vars.get("GOMODCACHE").map(String::as_str).unwrap_or("");
@@ -4364,7 +4397,7 @@ impl GoAdapter {
                 return Some(cached.modules.clone());
             }
         }
-        let mods = self.resolve_direct_gomod(parsed, go).ok()?;
+        let mods = self.resolve_direct_gomod(parsed, go, true).ok()?;
         let mut guard = self
             .direct_modules_mem
             .lock()
@@ -4387,21 +4420,37 @@ impl GoAdapter {
         if let Some(res) = self.probe.get() {
             return res.as_ref().ok().cloned();
         }
-        let direct =
-            self.try_direct_go_env_probe(env, preloaded_go_mod, prechecked_ancestor_go_work)?;
+        let _flight = self
+            .direct_probe_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(res) = self.probe.get() {
+            return res.as_ref().ok().cloned();
+        }
+        let cached_go_mod = if preloaded_go_mod.is_none() {
+            self.direct_go_mod_bytes()
+        } else {
+            None
+        };
+        let go_mod_hint = preloaded_go_mod.or(cached_go_mod.as_deref().map(Vec::as_slice));
+        let gowork_hint = prechecked_ancestor_go_work.or_else(|| {
+            let needs_walk = match env_var_pub(env, "GOWORK") {
+                None => true,
+                Some(v) => {
+                    let s = v.to_string_lossy();
+                    s.is_empty() || s == "auto"
+                }
+            };
+            needs_walk.then(|| self.has_ancestor_go_work())
+        });
+        let direct = self.try_direct_go_env_probe(env, go_mod_hint, gowork_hint)?;
         let _ = self.probe.set(Ok(direct.clone()));
         Some(direct)
     }
 
     fn try_direct_externals_no_spawn(&self, env: &ChildEnv) -> Option<InstalledExternals> {
-        fast_list_env_ok_no_bin_check(&self.project_dir, self.project_dir_is_canonical, env)
-            .ok()?;
-        let go_mod_path = self.project_dir.join("go.mod");
-        let meta = std::fs::symlink_metadata(&go_mod_path).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return None;
-        }
-        let go_mod_bytes = std::fs::read(&go_mod_path).ok()?;
+        self.fast_list_env_ok_cached(env).ok()?;
+        let go_mod_bytes = self.direct_go_mod_bytes()?;
         let go_mod_text = std::str::from_utf8(&go_mod_bytes).ok()?;
         let parsed = golist::parse_direct_gomod(go_mod_text, false).ok()?;
         if parsed.requires.len() > DIRECT_GOMOD_NO_CACHE_MAX_REQUIRES {
@@ -4435,13 +4484,8 @@ impl Adapter for GoAdapter {
     /// `vci plan` runs everything.
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
         let mut pre_fast_dirs: Option<Vec<Utf8PathBuf>> = None;
-        if fast_list_env_ok_no_bin_check(&self.project_dir, self.project_dir_is_canonical, env)
-            .is_ok()
-            && let go_mod_path = self.project_dir.join("go.mod")
-            && let Ok(meta) = std::fs::symlink_metadata(&go_mod_path)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-            && let Ok(go_mod_bytes) = std::fs::read(&go_mod_path)
+        if self.fast_list_env_ok_cached(env).is_ok()
+            && let Some(go_mod_bytes) = self.direct_go_mod_bytes()
             && let Some(direct_go) =
                 self.try_direct_probe_no_spawn(env, Some(&go_mod_bytes), Some(false))
             && fast_list_probed_ok(&direct_go).is_ok()
@@ -5516,6 +5560,11 @@ replace ( example.com/inline => ./inline )
             repo_root: repo_root_of(&clone_a),
             go: poison_go.clone().into_os_string(),
             probe: OnceLock::new(),
+            direct_probe_flight: Mutex::new(()),
+            direct_modules_flight: Mutex::new(()),
+            ancestor_go_work: OnceLock::new(),
+            vendor_present: OnceLock::new(),
+            direct_go_mod: OnceLock::new(),
             goroot_env_sha256: Mutex::new(None),
             go_bin_id_cache: Mutex::new(None),
             cache_base_dirs: Mutex::new(None),
@@ -5532,6 +5581,11 @@ replace ( example.com/inline => ./inline )
             repo_root: repo_root_of(&clone_b),
             go: poison_go.into_os_string(),
             probe: OnceLock::new(),
+            direct_probe_flight: Mutex::new(()),
+            direct_modules_flight: Mutex::new(()),
+            ancestor_go_work: OnceLock::new(),
+            vendor_present: OnceLock::new(),
+            direct_go_mod: OnceLock::new(),
             goroot_env_sha256: Mutex::new(None),
             go_bin_id_cache: Mutex::new(None),
             cache_base_dirs: Mutex::new(None),
@@ -8626,6 +8680,98 @@ replace ( example.com/inline => ./inline )
                 direct_env::try_direct_go_env(fake_go.as_os_str(), &proj, true, &env, None, None,)
                     .is_err(),
                 "unexpected GOROOT/VERSION must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn go_ancestor_cache_fails_closed_on_symlinks_and_single_flights_concurrent_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_tmp(&tmp).unwrap();
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(&xdg).unwrap();
+
+        // 1. Clean module: concurrent list_test_files + tool_versions + installed_externals
+        //    shares cached ancestor/vendor/go.mod scan & single-flight probe with 0 spawns.
+        let clean = root.join("clean");
+        std::fs::create_dir_all(clean.join("a")).unwrap();
+        std::fs::write(
+            clean.join("go.mod"),
+            "module example.com/clean\n\ngo 1.22\n",
+        )
+        .unwrap();
+        std::fs::write(
+            clean.join("a/a_test.go"),
+            "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+        )
+        .unwrap();
+        let mut vars: Vec<(OsString, OsString)> = Vec::new();
+        for k in ["PATH", "HOME", "GOPATH", "GOMODCACHE", "GOROOT"] {
+            if let Some(v) = std::env::var_os(k) {
+                vars.push((k.into(), v));
+            }
+        }
+        vars.push(("XDG_CACHE_HOME".into(), xdg.as_str().into()));
+        let env: ChildEnv = Some(vars);
+
+        let a = GoAdapter::new(&clean);
+        std::thread::scope(|sc| {
+            let h1 = sc.spawn(|| a.list_test_files(&env).unwrap());
+            let h2 = sc.spawn(|| {
+                let tv = a.tool_versions_with_env(&env).unwrap();
+                let ext = a.installed_externals(&env).unwrap().unwrap();
+                (tv, ext)
+            });
+            let files = h1.join().unwrap();
+            let (tv, ext) = h2.join().unwrap();
+            assert_eq!(files.len(), 1);
+            assert!(!tv.runner.is_empty());
+            assert!(ext.is_empty());
+        });
+        assert_eq!(
+            a.spawns.load(Ordering::Relaxed),
+            0,
+            "concurrent direct GoAdapter pass must complete with 0 go spawns"
+        );
+        assert!(!a.has_ancestor_go_work());
+        assert!(!a.has_vendor_dir());
+        assert!(a.direct_go_mod_bytes().is_some());
+
+        // 2. Symlinked ancestor go.work, symlinked vendor, and symlinked go.mod all fail closed.
+        #[cfg(unix)]
+        {
+            let target_file = root.join("target.txt");
+            std::fs::write(&target_file, "go 1.22\n").unwrap();
+
+            let ws_sym = root.join("sym-work/proj");
+            std::fs::create_dir_all(&ws_sym).unwrap();
+            std::fs::write(ws_sym.join("go.mod"), "module example.com/sw\n\ngo 1.22\n").unwrap();
+            std::os::unix::fs::symlink(&target_file, root.join("sym-work/go.work")).unwrap();
+            let a_sw = GoAdapter::new(&ws_sym);
+            assert!(
+                a_sw.has_ancestor_go_work(),
+                "symlinked ancestor go.work must fail closed"
+            );
+            assert!(a_sw.fast_list_env_ok_cached(&env).is_err());
+
+            let v_sym = root.join("sym-vendor");
+            std::fs::create_dir_all(&v_sym).unwrap();
+            std::fs::write(v_sym.join("go.mod"), "module example.com/sv\n\ngo 1.22\n").unwrap();
+            std::os::unix::fs::symlink(&target_file, v_sym.join("vendor")).unwrap();
+            let a_sv = GoAdapter::new(&v_sym);
+            assert!(
+                a_sv.has_vendor_dir(),
+                "symlinked vendor entry must fail closed"
+            );
+            assert!(a_sv.fast_list_env_ok_cached(&env).is_err());
+
+            let m_sym = root.join("sym-mod");
+            std::fs::create_dir_all(&m_sym).unwrap();
+            std::os::unix::fs::symlink(clean.join("go.mod"), m_sym.join("go.mod")).unwrap();
+            let a_sm = GoAdapter::new(&m_sym);
+            assert!(
+                a_sm.direct_go_mod_bytes().is_none(),
+                "symlinked go.mod must fail closed to None"
             );
         }
     }
