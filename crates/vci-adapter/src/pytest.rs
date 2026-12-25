@@ -1166,6 +1166,7 @@ impl PytestAdapter {
         env: &ChildEnv,
         pycache: &Utf8Path,
         direct: Option<&VerifiedDirectVenv>,
+        skip_batch_precompile: bool,
     ) -> Result<OneRun, AdapterError> {
         let out_dir = tempfile::Builder::new().prefix("vci-out-").tempdir()?;
         let out_p = utf8_tmp(&out_dir)?;
@@ -1174,6 +1175,9 @@ impl PytestAdapter {
             && let Some(mut c) =
                 self.direct_venv_pytest_cmd(venv, env, pycache, batch_script.as_deref())
         {
+            if skip_batch_precompile {
+                c.env("VCI_PYTEST_PRECOMPILE", "0");
+            }
             c.args(["-p", PLUGIN_MODULE]).arg(file_arg(file));
             c
         } else if let Some(ref bs) = batch_script
@@ -1215,10 +1219,14 @@ impl PytestAdapter {
         pycache: &Utf8Path,
         direct: Option<&VerifiedDirectVenv>,
         batch_script: Option<&Utf8Path>,
+        skip_batch_precompile: bool,
     ) -> Result<OneRun, AdapterError> {
         let mut cmd = if let Some(venv) = direct
             && let Some(mut c) = self.direct_venv_pytest_cmd(venv, env, pycache, batch_script)
         {
+            if skip_batch_precompile {
+                c.env("VCI_PYTEST_PRECOMPILE", "0");
+            }
             c.arg(file_arg(file));
             c
         } else if let Some(bs) = batch_script
@@ -1319,6 +1327,9 @@ impl PytestAdapter {
             .env_remove("UV_ENV_FILE")
             .env("UV_NO_ENV_FILE", "1")
             .env("PYTHONPYCACHEPREFIX", pycache.as_str());
+        if ctx.skip_batch_precompile {
+            cmd.env("VCI_PYTEST_PRECOMPILE", "0");
+        }
         if collect {
             cmd.env("PYTHONPATH", plugin.as_str());
         }
@@ -2572,6 +2583,335 @@ fn prepare_persistent_pycache(
     Ok(pycache)
 }
 
+#[cfg(unix)]
+struct BgPycachePrecompile {
+    child: Option<std::process::Child>,
+    _manifest: tempfile::NamedTempFile,
+}
+
+#[cfg(unix)]
+impl Drop for BgPycachePrecompile {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn has_cached_pyc_only(src: &Path, pycache: &Utf8Path, cache_tag: &str) -> bool {
+    let Some(src_u) = Utf8Path::from_path(src) else {
+        return false;
+    };
+    let (Some(parent), Some(fname)) = (src_u.parent(), src_u.file_name()) else {
+        return false;
+    };
+    let Some(stem) = fname.strip_suffix(".py") else {
+        return false;
+    };
+    let Some(cached_dir) = pycache_subpath(pycache, parent) else {
+        return false;
+    };
+    let cached_pyc = cached_dir.join(format!("{stem}.{cache_tag}.pyc"));
+    std::fs::symlink_metadata(cached_pyc.as_std_path()).is_ok_and(|m| m.file_type().is_file())
+}
+
+#[cfg(unix)]
+fn has_shipped_or_cached_pyc(src: &Path, pycache: &Utf8Path, cache_tag: &str) -> bool {
+    let Some(fname) = src.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let Some(stem) = fname.strip_suffix(".py") else {
+        return false;
+    };
+    if let Some(parent) = src.parent() {
+        let shipped = parent
+            .join("__pycache__")
+            .join(format!("{stem}.{cache_tag}.pyc"));
+        if std::fs::symlink_metadata(&shipped).is_ok_and(|m| m.file_type().is_file()) {
+            return true;
+        }
+    }
+    has_cached_pyc_only(src, pycache, cache_tag)
+}
+
+#[cfg(unix)]
+const COLD_PYCACHE_STDLIB_REL: &[&str] = &[
+    "__future__.py",
+    "_colorize.py",
+    "_opcode_metadata.py",
+    "_py_warnings.py",
+    "_pyrepl/__init__.py",
+    "_pyrepl/_colorize.py",
+    "_pyrepl/trace.py",
+    "_pyrepl/types.py",
+    "_pyrepl/utils.py",
+    "_weakrefset.py",
+    "annotationlib.py",
+    "argparse.py",
+    "ast.py",
+    "asyncio/__init__.py",
+    "asyncio/base_events.py",
+    "asyncio/base_futures.py",
+    "asyncio/base_subprocess.py",
+    "asyncio/base_tasks.py",
+    "asyncio/constants.py",
+    "asyncio/coroutines.py",
+    "asyncio/events.py",
+    "asyncio/exceptions.py",
+    "asyncio/format_helpers.py",
+    "asyncio/futures.py",
+    "asyncio/graph.py",
+    "asyncio/locks.py",
+    "asyncio/log.py",
+    "asyncio/mixins.py",
+    "asyncio/protocols.py",
+    "asyncio/queues.py",
+    "asyncio/runners.py",
+    "asyncio/selector_events.py",
+    "asyncio/sslproto.py",
+    "asyncio/staggered.py",
+    "asyncio/streams.py",
+    "asyncio/subprocess.py",
+    "asyncio/taskgroups.py",
+    "asyncio/tasks.py",
+    "asyncio/threads.py",
+    "asyncio/timeouts.py",
+    "asyncio/transports.py",
+    "asyncio/trsock.py",
+    "asyncio/unix_events.py",
+    "base64.py",
+    "bdb.py",
+    "bisect.py",
+    "bz2.py",
+    "cmd.py",
+    "code.py",
+    "codeop.py",
+    "collections/__init__.py",
+    "compression/__init__.py",
+    "compression/_common/__init__.py",
+    "compression/_common/_streams.py",
+    "compression/zstd/__init__.py",
+    "compression/zstd/_zstdfile.py",
+    "concurrent/__init__.py",
+    "concurrent/futures/__init__.py",
+    "concurrent/futures/_base.py",
+    "contextlib.py",
+    "contextvars.py",
+    "copy.py",
+    "copyreg.py",
+    "dataclasses.py",
+    "datetime.py",
+    "decimal.py",
+    "difflib.py",
+    "dis.py",
+    "email/__init__.py",
+    "encodings/punycode.py",
+    "enum.py",
+    "fnmatch.py",
+    "functools.py",
+    "gettext.py",
+    "glob.py",
+    "heapq.py",
+    "html/__init__.py",
+    "html/entities.py",
+    "importlib/_abc.py",
+    "importlib/abc.py",
+    "importlib/metadata/__init__.py",
+    "importlib/metadata/_collections.py",
+    "importlib/metadata/_functools.py",
+    "importlib/metadata/_itertools.py",
+    "importlib/metadata/_meta.py",
+    "importlib/resources/__init__.py",
+    "importlib/resources/_common.py",
+    "importlib/resources/_functional.py",
+    "importlib/resources/_itertools.py",
+    "importlib/resources/abc.py",
+    "importlib/resources/readers.py",
+    "inspect.py",
+    "json/__init__.py",
+    "json/decoder.py",
+    "json/encoder.py",
+    "json/scanner.py",
+    "keyword.py",
+    "linecache.py",
+    "locale.py",
+    "logging/__init__.py",
+    "lzma.py",
+    "numbers.py",
+    "opcode.py",
+    "operator.py",
+    "pathlib/__init__.py",
+    "pathlib/_os.py",
+    "pdb.py",
+    "platform.py",
+    "pprint.py",
+    "random.py",
+    "re/__init__.py",
+    "re/_casefix.py",
+    "re/_compiler.py",
+    "re/_constants.py",
+    "re/_parser.py",
+    "reprlib.py",
+    "selectors.py",
+    "shlex.py",
+    "shutil.py",
+    "signal.py",
+    "socket.py",
+    "sqlite3/__init__.py",
+    "sqlite3/dbapi2.py",
+    "ssl.py",
+    "string/__init__.py",
+    "struct.py",
+    "subprocess.py",
+    "tempfile.py",
+    "textwrap.py",
+    "threading.py",
+    "token.py",
+    "tokenize.py",
+    "tomllib/__init__.py",
+    "tomllib/_parser.py",
+    "tomllib/_re.py",
+    "traceback.py",
+    "types.py",
+    "typing.py",
+    "unittest/__init__.py",
+    "unittest/case.py",
+    "unittest/loader.py",
+    "unittest/main.py",
+    "unittest/result.py",
+    "unittest/runner.py",
+    "unittest/signals.py",
+    "unittest/suite.py",
+    "unittest/util.py",
+    "uuid.py",
+    "warnings.py",
+    "weakref.py",
+    "xml/__init__.py",
+    "xml/etree/ElementPath.py",
+    "xml/etree/ElementTree.py",
+    "xml/etree/__init__.py",
+    "zipfile/__init__.py",
+    "zipfile/_path/__init__.py",
+    "zipfile/_path/glob.py",
+];
+
+#[cfg(unix)]
+const COLD_PYCACHE_PYGMENTS_REL: &[&str] = &[
+    "pygments/__init__.py",
+    "pygments/console.py",
+    "pygments/filter.py",
+    "pygments/formatter.py",
+    "pygments/lexer.py",
+    "pygments/modeline.py",
+    "pygments/plugin.py",
+    "pygments/regexopt.py",
+    "pygments/token.py",
+    "pygments/unistring.py",
+    "pygments/util.py",
+    "pygments/filters/__init__.py",
+    "pygments/formatters/__init__.py",
+    "pygments/formatters/_mapping.py",
+    "pygments/formatters/terminal.py",
+    "pygments/lexers/__init__.py",
+    "pygments/lexers/_mapping.py",
+    "pygments/lexers/diff.py",
+    "pygments/lexers/python.py",
+    "pygments/styles/__init__.py",
+    "pygments/styles/_mapping.py",
+];
+
+#[cfg(unix)]
+const COLD_PYCACHE_VENV_PACKAGES: &[&str] = &["_pytest", "pytest", "pluggy", "iniconfig", "py.py"];
+
+#[cfg(unix)]
+const COLD_PYCACHE_PRECOMPILE_SCRIPT: &str = r#"import _frozen_importlib_external as ie, os, sys
+n = max(1, int(sys.argv[1]))
+with open(sys.argv[2], "r", encoding="utf-8") as f:
+    items = [l.split("\t") for l in f.read().splitlines() if l]
+if not items:
+    sys.exit(0)
+n = min(n, len(items))
+buckets = [[] for _ in range(n)]
+loads = [0] * n
+for sz_s, src, mt_s in items:
+    sz = int(sz_s)
+    bi = min(range(n), key=loads.__getitem__)
+    buckets[bi].append((sz, src, int(mt_s)))
+    loads[bi] += sz
+opt = sys.flags.optimize
+to_pyc = ie._code_to_timestamp_pyc
+cfs = ie.cache_from_source
+pfx = os.path.normpath(os.path.abspath(sys.pycache_prefix)) + os.sep
+o_r = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+o_w = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+def work(b):
+    pid = os.getpid()
+    dirs = set()
+    for sz, src, mt in b:
+        tmp = ""
+        try:
+            dst = os.path.normpath(cfs(src))
+            if not dst.startswith(pfx):
+                continue
+            try:
+                os.lstat(dst)
+                continue
+            except OSError:
+                pass
+            fd = os.open(src, o_r)
+            try:
+                raw = os.read(fd, sz + 1) if sz > 0 else b""
+                if sz > 0 and len(raw) != sz:
+                    cs = [raw]
+                    while True:
+                        m = os.read(fd, 65536)
+                        if not m:
+                            break
+                        cs.append(m)
+                    raw = b"".join(cs)
+            finally:
+                os.close(fd)
+            code = compile(raw, src, "exec", dont_inherit=True, optimize=opt)
+            data = to_pyc(code, mt, len(raw))
+            d = os.path.dirname(dst)
+            if d not in dirs:
+                os.makedirs(d, exist_ok=True)
+                dirs.add(d)
+            tmp = f"{dst}.vci.{pid}"
+            tfd = os.open(tmp, o_w, 0o600)
+            try:
+                v = memoryview(data)
+                o = 0
+                t = len(data)
+                while o < t:
+                    o += os.write(tfd, v[o:])
+            finally:
+                os.close(tfd)
+            os.replace(tmp, dst)
+        except Exception:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+pids = []
+for bi in range(1, n):
+    pid = os.fork()
+    if pid == 0:
+        try:
+            work(buckets[bi])
+        finally:
+            os._exit(0)
+    pids.append(pid)
+work(buckets[0])
+for pid in pids:
+    try:
+        os.waitpid(pid, 0)
+    except OSError:
+        pass
+"#;
+
 impl PytestAdapter {
     /// Prepare `PYTHONPYCACHEPREFIX` once before spawning pytest workers:
     ///
@@ -2678,6 +3018,205 @@ impl PytestAdapter {
             }
         }
         PycacheDir::fresh_temp()
+    }
+
+    #[cfg(unix)]
+    fn maybe_spawn_bg_pycache_precompile(
+        &self,
+        venv: &VerifiedDirectVenv,
+        env: &ChildEnv,
+        pyc: &PycacheDir,
+        plugin_dir: Option<&Utf8Path>,
+    ) -> Option<BgPycachePrecompile> {
+        // Respect opt-out and bytecode/optimization env vars fail-closed.
+        if env_var(env, "VCI_PYTEST_PRECOMPILE").as_deref() == Some(OsStr::new("0"))
+            || non_empty_env(env, "PYTHONDONTWRITEBYTECODE")
+            || non_empty_env(env, "PYTHONOPTIMIZE")
+        {
+            return None;
+        }
+        let ncpu = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        if ncpu < 2 {
+            return None;
+        }
+        let PycacheDir::Persistent(pycache) = pyc else {
+            return None;
+        };
+        let probe = self.probe(env).ok()?;
+        let cache_tag = probe.cache_tag.as_str();
+        if cache_tag.is_empty()
+            || !cache_tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        let base_lib_dir = venv.base_lib_dir.as_deref()?;
+
+        // Warm-run fast path: check 3–4 sentinel `.pyc` files (~0.015 ms).
+        let need_stdlib = !has_shipped_or_cached_pyc(
+            base_lib_dir.join("inspect.py").as_std_path(),
+            pycache,
+            cache_tag,
+        ) || !has_shipped_or_cached_pyc(
+            base_lib_dir.join("typing.py").as_std_path(),
+            pycache,
+            cache_tag,
+        );
+        let need_venv = !has_shipped_or_cached_pyc(
+            venv.site_packages
+                .join("_pytest/config/__init__.py")
+                .as_std_path(),
+            pycache,
+            cache_tag,
+        );
+        let pygments_sentinel = venv.site_packages.join("pygments/lexers/_mapping.py");
+        let need_pygments = std::fs::symlink_metadata(pygments_sentinel.as_std_path())
+            .is_ok_and(|m| m.file_type().is_file())
+            && !has_shipped_or_cached_pyc(pygments_sentinel.as_std_path(), pycache, cache_tag);
+        let plugin_vci_dir = plugin_dir.map(|p| p.join(PLUGIN_MODULE));
+        let need_plugin = plugin_vci_dir.as_deref().is_some_and(|dir| {
+            let coll = dir.join("_collector.py");
+            std::fs::symlink_metadata(coll.as_std_path()).is_ok_and(|m| m.file_type().is_file())
+                && !has_cached_pyc_only(coll.as_std_path(), pycache, cache_tag)
+        });
+
+        if !need_stdlib && !need_venv && !need_pygments && !need_plugin {
+            return None;
+        }
+
+        let mut items: Vec<(u64, String, u64)> = Vec::with_capacity(288);
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+
+        let mut enqueue = |path: &Path, allow_shipped: bool| {
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return;
+            };
+            if !meta.file_type().is_file() {
+                return;
+            }
+            if allow_shipped {
+                if has_shipped_or_cached_pyc(path, pycache, cache_tag) {
+                    return;
+                }
+            } else if has_cached_pyc_only(path, pycache, cache_tag) {
+                return;
+            }
+            let Some(s) = path.to_str() else {
+                return;
+            };
+            if !seen.insert(s.to_owned()) {
+                return;
+            }
+            let Ok(mtime) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .ok_or(())
+            else {
+                return;
+            };
+            items.push((meta.len(), s.to_owned(), mtime));
+        };
+
+        if need_stdlib {
+            for rel in COLD_PYCACHE_STDLIB_REL {
+                enqueue(base_lib_dir.join(rel).as_std_path(), true);
+            }
+        }
+        if need_plugin && let Some(dir) = plugin_vci_dir.as_deref() {
+            for name in ["_collector.py", "__init__.py"] {
+                enqueue(dir.join(name).as_std_path(), false);
+            }
+        }
+        if need_pygments {
+            for rel in COLD_PYCACHE_PYGMENTS_REL {
+                enqueue(venv.site_packages.join(rel).as_std_path(), true);
+            }
+        }
+        if need_venv {
+            for pkg in COLD_PYCACHE_VENV_PACKAGES {
+                let root = venv.site_packages.join(pkg).into_std_path_buf();
+                let Ok(rmeta) = std::fs::symlink_metadata(&root) else {
+                    continue;
+                };
+                if rmeta.file_type().is_file() && pkg.ends_with(".py") {
+                    enqueue(&root, true);
+                    continue;
+                }
+                if !rmeta.file_type().is_dir() {
+                    continue;
+                }
+                let mut stack = vec![root];
+                while let Some(dir) = stack.pop() {
+                    let Ok(rd) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for ent in rd.flatten() {
+                        let fname = ent.file_name();
+                        if fname == OsStr::new("__pycache__") {
+                            continue;
+                        }
+                        let full = ent.path();
+                        let Ok(emeta) = std::fs::symlink_metadata(&full) else {
+                            continue;
+                        };
+                        if emeta.file_type().is_dir() {
+                            stack.push(full);
+                        } else if emeta.file_type().is_file()
+                            && fname.to_str().is_some_and(|n| n.ends_with(".py"))
+                        {
+                            enqueue(&full, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        if items.len() < 4 {
+            return None;
+        }
+        // Longest-Processing-Time sort so Python's worker buckets stay balanced.
+        items.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+
+        let mut manifest = tempfile::Builder::new()
+            .prefix("vci-pyc-pre-")
+            .tempfile()
+            .ok()?;
+        let mut buf = String::with_capacity(items.len() * 96);
+        for (sz, src, mt) in &items {
+            use std::fmt::Write as _;
+            let _ = writeln!(buf, "{sz}\t{src}\t{mt}");
+        }
+        manifest.write_all(buf.as_bytes()).ok()?;
+        manifest.flush().ok()?;
+        let manifest_path = manifest.path().to_str()?.to_owned();
+
+        let workers = (ncpu - 1).clamp(1, 6);
+        let mut cmd = Command::new(venv.py_exe.as_str());
+        cmd.arg("-S")
+            .arg("-c")
+            .arg(COLD_PYCACHE_PRECOMPILE_SCRIPT)
+            .arg(workers.to_string())
+            .arg(&manifest_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env_clear()
+            .env("PYTHONPYCACHEPREFIX", pycache.as_str());
+        for key in ["HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"] {
+            if let Some(val) = env_var(env, key) {
+                cmd.env(key, val);
+            }
+        }
+        let child = cmd.spawn().ok()?;
+        Some(BgPycachePrecompile {
+            child: Some(child),
+            _manifest: manifest,
+        })
     }
 
     fn probe_stat_lookup_key(&self, env: &ChildEnv) -> Option<String> {
@@ -3340,13 +3879,10 @@ impl PytestAdapter {
         Some((verified, Some(extras), write_task))
     }
 
-    fn verified_direct_venv_for_run(&self, env: &ChildEnv) -> Option<VerifiedDirectVenv> {
+    fn cached_probe_verified_venv(&self, env: &ChildEnv) -> Option<VerifiedDirectVenv> {
         if direct_venv_run_disabled(env) {
             return None;
         }
-        // If `try_direct_venv_probe` already verified `.venv` in this process
-        // for the same env/project, only the pytest console script remains to
-        // check before direct execution.
         if let Some(key) = direct_venv_cache_key(&self.project_dir, &self.uv, env, false)
             && let Ok(guard) = self.probe_verified_venv.lock()
             && let Some((ref cached_key, ref venv)) = *guard
@@ -3354,6 +3890,19 @@ impl PytestAdapter {
             && pytest_console_script_valid(venv.pytest_script.as_std_path())
         {
             return Some(venv.clone());
+        }
+        None
+    }
+
+    fn verified_direct_venv_for_run(&self, env: &ChildEnv) -> Option<VerifiedDirectVenv> {
+        if direct_venv_run_disabled(env) {
+            return None;
+        }
+        // If `try_direct_venv_probe` already verified `.venv` in this process
+        // for the same env/project, only the pytest console script remains to
+        // check before direct execution.
+        if let Some(venv) = self.cached_probe_verified_venv(env) {
+            return Some(venv);
         }
         self.verify_direct_venv(env, true)
     }
@@ -4054,6 +4603,7 @@ struct DirectBatchCtx<'a> {
     plugin: &'a Utf8Path,
     env: &'a ChildEnv,
     pycache: &'a Utf8Path,
+    skip_batch_precompile: bool,
 }
 
 type OptionalPathStats = Vec<(String, Option<StatFingerprint>)>;
@@ -5448,6 +5998,13 @@ fn write_base_interp_cache(
 }
 
 #[cfg(target_os = "linux")]
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+#[cfg(target_os = "linux")]
 fn scan_clean_stdlib_dir(
     dir: &Utf8Path,
     forbid_sqlite_ssl_so: bool,
@@ -5465,12 +6022,11 @@ fn scan_clean_stdlib_dir(
         let ent = ent.ok()?;
         let os_name = ent.file_name();
         let name = os_name.to_str()?;
-        let low = name.to_ascii_lowercase();
-        if low.ends_with(".dist-info")
-            || low.ends_with(".egg-info")
-            || low.ends_with(".egg")
-            || low.ends_with(".egg-link")
-            || low.ends_with(".pth")
+        if ends_with_ignore_ascii_case(name, ".dist-info")
+            || ends_with_ignore_ascii_case(name, ".egg-info")
+            || ends_with_ignore_ascii_case(name, ".egg")
+            || ends_with_ignore_ascii_case(name, ".egg-link")
+            || ends_with_ignore_ascii_case(name, ".pth")
             || is_site_or_user_customize_name(name)
         {
             return None;
@@ -6382,34 +6938,43 @@ fn extract_elf64_static_builtin_libs_from_file(
         return None;
     }
 
-    // Trigger asynchronous kernel readahead for `.strtab` and `.symtab` only;
-    // `.rodata`/`.bolt.org.rodata` (4+ MiB) is skipped when direct
-    // `OpenSSL_version(0)` decoding succeeds.
+    // Trigger bounded asynchronous kernel readahead ONLY for the initial
+    // windows expected to hold `OpenSSL_version` and `sqlite3_version` (first
+    // <= 512 KiB of `.strtab` and trailing <= 512 KiB of `.symtab`), avoiding
+    // full-section multi-MB readahead; `.rodata`/`.bolt.org.rodata` is skipped
+    // when direct `OpenSSL_version(0)` decoding succeeds.
     let fd = file.as_raw_fd();
-    let advise_willneed = |sh: Shdr64| {
-        if sh.sh_size > 0
-            && let (Ok(off), Ok(len)) = (
-                libc::off_t::try_from(sh.sh_offset),
-                libc::off_t::try_from(sh.sh_size),
-            )
+    let advise_range = |off: u64, len: u64| {
+        if len > 0
+            && let (Ok(o), Ok(l)) = (libc::off_t::try_from(off), libc::off_t::try_from(len))
         {
             // SAFETY: `fd` is an open file descriptor owned by `file`.
             unsafe {
-                let _ = libc::posix_fadvise(fd, off, len, libc::POSIX_FADV_WILLNEED);
+                let _ = libc::posix_fadvise(fd, o, l, libc::POSIX_FADV_WILLNEED);
             }
         }
     };
-    advise_willneed(sh_strtab);
-    advise_willneed(sh_symtab);
+    const PREFETCH_WINDOW: u64 = 512 * 1024;
+    advise_range(sh_strtab.sh_offset, sh_strtab.sh_size.min(PREFETCH_WINDOW));
+    let sym_tail_len = sh_symtab.sh_size.min(PREFETCH_WINDOW);
+    advise_range(
+        sh_symtab.sh_offset + (sh_symtab.sh_size - sym_tail_len),
+        sym_tail_len,
+    );
 
-    // 2. Stream `.strtab` and `.symtab` through a single reusable 1 MiB
-    //    buffer to locate both `sqlite3_version` and `OpenSSL_version` in one
-    //    pass, avoiding the 4+ MiB `.bolt.org.rodata`/`.rodata` linear scan.
-    const CHUNK: usize = 1024 * 1024;
+    // 2. Stream `.strtab` and reverse-scan `.symtab` through a single bounded
+    //    256 KiB buffer (zero multi-MB heap allocations) to locate both
+    //    `sqlite3_version` and `OpenSSL_version`.
+    const CHUNK: usize = 256 * 1024;
+    const SYM_CHUNK: usize = (CHUNK / 24) * 24;
     let mut buf = vec![0u8; CHUNK + 128];
 
-    // 2a. Find the exact `.strtab` offset(s) of `"sqlite3_version"` (searching
-    //     `'q'`) and `"OpenSSL_version"` (searching `'O'`) in a single pass.
+    // 2a. Stream `.strtab` in bounded 256 KiB chunks (with 32-byte overlap so
+    //     NUL-delimited names straddling chunk edges are never missed) to find
+    //     the exact `st_name` `u32` offset(s) of `"sqlite3_version"` and
+    //     `"OpenSSL_version"`. Stop at the end of a chunk once both names are
+    //     uniquely located; fall through to the full section whenever either
+    //     name is missing or duplicated within the scanned prefix.
     const SQLITE_SYM: &[u8] = b"sqlite3_version";
     const OPENSSL_SYM: &[u8] = b"OpenSSL_version";
     let mut sqlite_name_offs: Vec<u32> = Vec::new();
@@ -6475,6 +7040,9 @@ fn extract_elf64_static_builtin_libs_from_file(
                 }
             }
             off += take as u64;
+            if sqlite_name_offs.len() == 1 && openssl_name_offs.len() == 1 {
+                break;
+            }
             if off < sh_strtab.sh_size {
                 let keep = total.min(OVERLAP);
                 buf.copy_within(total - keep..total, 0);
@@ -6486,22 +7054,32 @@ fn extract_elf64_static_builtin_libs_from_file(
         return None;
     }
 
-    // 2b. Stream `.symtab` in 24-byte-aligned 512 KiB chunks matching both
-    //     `sqlite3_version` (`STT_OBJECT`) and `OpenSSL_version` (`STT_FUNC`).
-    const SYM_CHUNK: usize = (CHUNK / 24) * 24;
+    // 2b. Reverse-scan `.symtab` in bounded 24-byte-aligned 256 KiB chunks
+    //     matching both `sqlite3_version` (`STT_OBJECT`) and `OpenSSL_version`
+    //     (`STT_FUNC`) by `st_name: u32` equality. Both symbols sit in the
+    //     upper 22% of `.symtab` on `uv`/PBS CPython builds; scanning each
+    //     complete chunk detects in-chunk duplicates fail-closed, and if
+    //     either symbol lies in the lower half the loop walks all the way to 0.
     let mut sqlite_loc: Option<(u16, u64, u64)> = None;
     let mut openssl_fn_loc: Option<(u16, u64, u64)> = None;
     let mut openssl_fn_ambiguous = false;
     {
-        let single_sq = (sqlite_name_offs.len() == 1).then_some(sqlite_name_offs[0]);
-        let single_ssl = (openssl_name_offs.len() == 1).then_some(openssl_name_offs[0]);
+        let single_sq = match sqlite_name_offs.as_slice() {
+            [x] => Some(*x),
+            _ => None,
+        };
+        let single_ssl = match openssl_name_offs.as_slice() {
+            [x] => Some(*x),
+            _ => None,
+        };
         let has_ssl_targets = !openssl_name_offs.is_empty();
-        let mut off = 0u64;
-        while off < sh_symtab.sh_size {
-            let take = ((sh_symtab.sh_size - off) as usize).min(SYM_CHUNK);
-            file.read_exact_at(&mut buf[..take], sh_symtab.sh_offset + off)
+        let mut rem = sh_symtab.sh_size;
+        while rem > 0 {
+            let take = usize::try_from(rem.min(SYM_CHUNK as u64)).ok()?;
+            let chunk_off = rem - take as u64;
+            file.read_exact_at(&mut buf[..take], sh_symtab.sh_offset + chunk_off)
                 .ok()?;
-            for chunk in buf[..take].as_chunks::<24>().0 {
+            for chunk in buf[..take].as_chunks::<24>().0.iter().rev() {
                 let st_name = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 let sq_match = match single_sq {
                     Some(t) => st_name == t,
@@ -6548,7 +7126,13 @@ fn extract_elf64_static_builtin_libs_from_file(
                     }
                 }
             }
-            off += take as u64;
+            rem = chunk_off;
+            if single_sq.is_some()
+                && sqlite_loc.is_some()
+                && (openssl_fn_loc.is_some() || openssl_fn_ambiguous || !has_ssl_targets)
+            {
+                break;
+            }
         }
     }
     let (sq_shndx, sq_addr, sq_size) = sqlite_loc?;
@@ -6577,11 +7161,11 @@ fn extract_elf64_static_builtin_libs_from_file(
         return Some(format!("sqlite={sqlite_ver};openssl={openssl_ver}"));
     }
 
-    // 2d. Fallback: stream `.rodata` / `.bolt.org.rodata` in 512 KiB chunks
+    // 2d. Fallback: stream `.rodata` / `.bolt.org.rodata` in 256 KiB chunks
     //     with 96-byte overlap using `memchr('O')` + single-word `u64` prefix
     //     match to find the unique `OPENSSL_VERSION_TEXT`.
     for &rsh in &rodata_secs {
-        advise_willneed(rsh);
+        advise_range(rsh.sh_offset, rsh.sh_size);
     }
     let mut openssl_ver: Option<String> = None;
     const NEEDLE_U64: u64 = u64::from_ne_bytes(*b"OpenSSL ");
@@ -9506,12 +10090,24 @@ impl Adapter for PytestAdapter {
     /// [`per_file_pytest`]'s.
     fn run_collect(&self, files: &[String], env: &ChildEnv) -> Result<RunOutput, AdapterError> {
         let plugin = self.plugin_dir()?;
-        let (pyc_res, direct) = std::thread::scope(|s| {
-            let direct_h = s.spawn(|| self.verified_direct_venv_for_run(env));
-            let pyc = self.prepare_pycache(env);
-            (pyc, direct_h.join().ok().flatten())
-        });
+        let (pyc_res, direct) = if let Some(cached) = self.cached_probe_verified_venv(env) {
+            (self.prepare_pycache(env), Some(cached))
+        } else {
+            std::thread::scope(|s| {
+                let direct_h = s.spawn(|| self.verified_direct_venv_for_run(env));
+                let pyc = self.prepare_pycache(env);
+                (pyc, direct_h.join().ok().flatten())
+            })
+        };
         let pyc = pyc_res?;
+        #[cfg(unix)]
+        let _bg_precompile = direct.as_ref().and_then(|venv| {
+            self.maybe_spawn_bg_pycache_precompile(venv, env, &pyc, Some(&plugin))
+        });
+        #[cfg(unix)]
+        let skip_batch_precompile = _bg_precompile.is_some();
+        #[cfg(not(unix))]
+        let skip_batch_precompile = false;
         #[cfg(unix)]
         if let Some(venv) = direct.as_ref() {
             let jobs = pytest_jobs();
@@ -9520,6 +10116,7 @@ impl Adapter for PytestAdapter {
                 plugin: &plugin,
                 env,
                 pycache: pyc.path(),
+                skip_batch_precompile,
             };
             if should_use_pytest_batch(files.len(), jobs, env)
                 && let Some(res) = self.run_batch_direct(&ctx, files, jobs, true)
@@ -9528,7 +10125,14 @@ impl Adapter for PytestAdapter {
             }
         }
         per_file_pytest(files, |f| {
-            self.run_one(&plugin, f, env, pyc.path(), direct.as_ref())
+            self.run_one(
+                &plugin,
+                f,
+                env,
+                pyc.path(),
+                direct.as_ref(),
+                skip_batch_precompile,
+            )
         })
     }
 
@@ -9541,11 +10145,22 @@ impl Adapter for PytestAdapter {
         let direct = self.verified_direct_venv_for_run(env);
         let plugin = self.plugin_dir().ok();
         let batch_script = plugin.as_deref().and_then(batch_script_for_plugin);
+        #[cfg(unix)]
+        let _bg_precompile = direct
+            .as_ref()
+            .and_then(|venv| self.maybe_spawn_bg_pycache_precompile(venv, env, &pyc, None));
+        #[cfg(unix)]
+        let skip_batch_precompile = _bg_precompile.is_some();
+        #[cfg(not(unix))]
+        let skip_batch_precompile = false;
         if files.is_empty() {
             let mut cmd = if let Some(venv) = direct.as_ref()
-                && let Some(c) =
+                && let Some(mut c) =
                     self.direct_venv_pytest_cmd(venv, env, pyc.path(), batch_script.as_deref())
             {
+                if skip_batch_precompile {
+                    c.env("VCI_PYTEST_PRECOMPILE", "0");
+                }
                 c
             } else if let Some(ref bs) = batch_script
                 && !non_empty_env(env, "PYTEST_DEBUG")
@@ -9572,6 +10187,7 @@ impl Adapter for PytestAdapter {
                         plugin,
                         env,
                         pycache: pyc.path(),
+                        skip_batch_precompile,
                     },
                     files,
                     jobs,
@@ -9582,7 +10198,14 @@ impl Adapter for PytestAdapter {
             }
         }
         Ok(per_file_pytest(files, |f| {
-            self.run_one_plain(f, env, pyc.path(), direct.as_ref(), batch_script.as_deref())
+            self.run_one_plain(
+                f,
+                env,
+                pyc.path(),
+                direct.as_ref(),
+                batch_script.as_deref(),
+                skip_batch_precompile,
+            )
         })?
         .exit_code)
     }
@@ -13440,5 +14063,422 @@ mod tests {
                 .expect("synthetic python ELF64 must extract sqlite and openssl");
             assert_eq!(libs, "sqlite=3.49.1;openssl=OpenSSL 3.5.6 7 Apr 2026");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn elf64_bounded_strtab_chunk_edges_and_reverse_symtab_fail_closed() {
+        const TEXT_VA: u64 = 0x10_0000;
+        const RODATA_VA: u64 = 0x20_0000;
+        const STR_CHUNK: usize = 256 * 1024;
+        const SYM_CHUNK_ENTRIES: usize = (256 * 1024) / 24;
+
+        enum Case {
+            /// Both symbol names straddle the 256 KiB `.strtab` chunk edge and
+            /// both `.symtab` entries sit in the upper 256 KiB chunk.
+            ChunkEdgeUpperSymtab,
+            /// Both `.symtab` entries sit at the very bottom (lower chunk) of a
+            /// more than 512 KiB `.symtab`, forcing the reverse scan to walk
+            /// all the way to offset 0.
+            LowerHalfSymtab,
+            /// Duplicate `sqlite3_version` `STT_OBJECT` entries in the same
+            /// `.symtab` chunk must fail closed (`None`).
+            DuplicateSqliteFailClosed,
+            /// Duplicate `OpenSSL_version` `STT_FUNC` entries must mark
+            /// `openssl_fn_ambiguous` and fall back cleanly to `.rodata` scan.
+            DuplicateOpenSslFallsBack,
+            /// Missing `OpenSSL_version` in `.strtab` must fall back cleanly to
+            /// `.rodata` scan.
+            MissingOpenSslSymFallsBack,
+        }
+
+        fn gnu_hash(name: &[u8]) -> u32 {
+            let mut h: u32 = 5381;
+            for &b in name {
+                h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+            }
+            h
+        }
+
+        fn build_elf(case: Case) -> Vec<u8> {
+            let py_ver: u32 = (3 << 24) | (14 << 16) | (4 << 8) | 0xf0;
+            let mut rodata = Vec::new();
+            let pv_off = rodata.len() as u64;
+            rodata.extend_from_slice(&py_ver.to_le_bytes());
+            rodata.push(0);
+            let sq_off = rodata.len() as u64;
+            rodata.extend_from_slice(b"3.49.1\0");
+            let ssl_off = rodata.len() as u64;
+            rodata.extend_from_slice(b"OpenSSL 3.5.6 7 Apr 2026\0");
+            let ssl_va = RODATA_VA + ssl_off;
+
+            // x86_64 direct branch `test %edi,%edi; jne +8; lea ssl(%rip),%rax; ret`
+            let mut text = vec![0x90u8; 16];
+            let openssl_fn_off = text.len() as u64;
+            let fn_va = TEXT_VA + openssl_fn_off;
+            text.extend_from_slice(&[0x85, 0xff, 0x75, 0x08]);
+            let lea_next_va = fn_va + 4 + 7;
+            let disp = (ssl_va as i64 - lea_next_va as i64) as i32;
+            text.extend_from_slice(&[0x48, 0x8d, 0x05]);
+            text.extend_from_slice(&disp.to_le_bytes());
+            text.push(0xc3);
+            let openssl_fn_sz = text.len() as u64 - openssl_fn_off;
+
+            let mut dynstr = vec![0u8];
+            let mut add_dstr = |s: &[u8]| -> u32 {
+                let off = dynstr.len() as u32;
+                dynstr.extend_from_slice(s);
+                dynstr.push(0);
+                off
+            };
+            let libc_off = add_dstr(b"libc.so.6");
+            let dyn_syms: &[(&[u8], u8, u16, u64, u64)] = &[
+                (b"PyInit__sqlite3", (1 << 4) | 2, 1, TEXT_VA, 4),
+                (b"PyInit__ssl", (1 << 4) | 2, 1, TEXT_VA, 4),
+                (b"Py_Version", (1 << 4) | 1, 2, RODATA_VA + pv_off, 4),
+            ];
+            let mut dynsym = vec![0u8; 24];
+            let mut chains = Vec::new();
+            for (idx, (name, info, shndx, va, sz)) in dyn_syms.iter().enumerate() {
+                let noff = add_dstr(name);
+                dynsym.extend_from_slice(&noff.to_le_bytes());
+                dynsym.push(*info);
+                dynsym.push(0);
+                dynsym.extend_from_slice(&shndx.to_le_bytes());
+                dynsym.extend_from_slice(&va.to_le_bytes());
+                dynsym.extend_from_slice(&sz.to_le_bytes());
+                let mut h = gnu_hash(name) & !1;
+                if idx + 1 == dyn_syms.len() {
+                    h |= 1;
+                }
+                chains.push(h);
+            }
+            let mut gnuhash = Vec::new();
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&(!0u64).to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            for h in chains {
+                gnuhash.extend_from_slice(&h.to_le_bytes());
+            }
+
+            let mut dynamic = Vec::new();
+            dynamic.extend_from_slice(&1i64.to_le_bytes());
+            dynamic.extend_from_slice(&u64::from(libc_off).to_le_bytes());
+            dynamic.extend_from_slice(&0i64.to_le_bytes());
+            dynamic.extend_from_slice(&0u64.to_le_bytes());
+
+            // Build >512 KiB `.strtab` so chunking & early-stop are exercised.
+            let mut strtab = vec![b'x'; STR_CHUNK - 6];
+            strtab[0] = 0;
+            strtab[STR_CHUNK - 7] = 0;
+            // `sqlite3_version` straddles the exact 256 KiB boundary!
+            let sq_name_off = strtab.len() as u32;
+            strtab.extend_from_slice(b"sqlite3_version\0");
+            // Pad up to the 512 KiB boundary for `OpenSSL_version`.
+            let pad2 = (2 * STR_CHUNK).saturating_sub(strtab.len() + 5);
+            strtab.resize(strtab.len() + pad2, b'y');
+            *strtab.last_mut().unwrap() = 0;
+            let ssl_name_off = if matches!(case, Case::MissingOpenSslSymFallsBack) {
+                0u32
+            } else {
+                let off = strtab.len() as u32;
+                strtab.extend_from_slice(b"OpenSSL_version\0");
+                off
+            };
+            // Append an extra trailing chunk that early-stop does not need to read.
+            strtab.resize(strtab.len() + STR_CHUNK, b'z');
+            *strtab.last_mut().unwrap() = 0;
+
+            // Build >512 KiB `.symtab` (2.5 chunks = ~27,300 entries).
+            let total_entries = SYM_CHUNK_ENTRIES * 2 + 500;
+            let mut symtab = vec![0u8; total_entries * 24];
+            let write_sym = |tab: &mut [u8],
+                             idx: usize,
+                             name_off: u32,
+                             st_type: u8,
+                             shndx: u16,
+                             va: u64,
+                             sz: u64| {
+                let base = idx * 24;
+                tab[base..base + 4].copy_from_slice(&name_off.to_le_bytes());
+                tab[base + 4] = st_type;
+                tab[base + 6..base + 8].copy_from_slice(&shndx.to_le_bytes());
+                tab[base + 8..base + 16].copy_from_slice(&va.to_le_bytes());
+                tab[base + 16..base + 24].copy_from_slice(&sz.to_le_bytes());
+            };
+            match case {
+                Case::ChunkEdgeUpperSymtab => {
+                    write_sym(
+                        &mut symtab,
+                        total_entries - 10,
+                        sq_name_off,
+                        1,
+                        2,
+                        RODATA_VA + sq_off,
+                        7,
+                    );
+                    write_sym(
+                        &mut symtab,
+                        total_entries - 25,
+                        ssl_name_off,
+                        2,
+                        1,
+                        fn_va,
+                        openssl_fn_sz,
+                    );
+                }
+                Case::LowerHalfSymtab => {
+                    write_sym(&mut symtab, 3, sq_name_off, 1, 2, RODATA_VA + sq_off, 7);
+                    write_sym(&mut symtab, 7, ssl_name_off, 2, 1, fn_va, openssl_fn_sz);
+                }
+                Case::DuplicateSqliteFailClosed => {
+                    write_sym(
+                        &mut symtab,
+                        total_entries - 10,
+                        sq_name_off,
+                        1,
+                        2,
+                        RODATA_VA + sq_off,
+                        7,
+                    );
+                    write_sym(
+                        &mut symtab,
+                        total_entries - 20,
+                        sq_name_off,
+                        1,
+                        2,
+                        RODATA_VA + sq_off,
+                        7,
+                    );
+                    write_sym(
+                        &mut symtab,
+                        total_entries - 30,
+                        ssl_name_off,
+                        2,
+                        1,
+                        fn_va,
+                        openssl_fn_sz,
+                    );
+                }
+                Case::DuplicateOpenSslFallsBack => {
+                    write_sym(
+                        &mut symtab,
+                        total_entries - 10,
+                        sq_name_off,
+                        1,
+                        2,
+                        RODATA_VA + sq_off,
+                        7,
+                    );
+                    write_sym(
+                        &mut symtab,
+                        total_entries - 20,
+                        ssl_name_off,
+                        2,
+                        1,
+                        fn_va,
+                        openssl_fn_sz,
+                    );
+                    write_sym(
+                        &mut symtab,
+                        total_entries - 30,
+                        ssl_name_off,
+                        2,
+                        1,
+                        fn_va,
+                        openssl_fn_sz,
+                    );
+                }
+                Case::MissingOpenSslSymFallsBack => {
+                    write_sym(
+                        &mut symtab,
+                        total_entries - 10,
+                        sq_name_off,
+                        1,
+                        2,
+                        RODATA_VA + sq_off,
+                        7,
+                    );
+                }
+            }
+
+            let mut shstrtab = vec![0u8];
+            let mut add_sh = |s: &[u8]| -> u32 {
+                let off = shstrtab.len() as u32;
+                shstrtab.extend_from_slice(s);
+                shstrtab.push(0);
+                off
+            };
+            let n_text = add_sh(b".text");
+            let n_rodata = add_sh(b".rodata");
+            let n_dyn = add_sh(b".dynamic");
+            let n_dynstr = add_sh(b".dynstr");
+            let n_dynsym = add_sh(b".dynsym");
+            let n_gnuhash = add_sh(b".gnu.hash");
+            let n_symtab = add_sh(b".symtab");
+            let n_strtab = add_sh(b".strtab");
+            let n_shstr = add_sh(b".shstrtab");
+
+            let mut img = vec![0u8; 64];
+            let mut append = |data: &[u8]| -> (u64, u64) {
+                while img.len() % 8 != 0 {
+                    img.push(0);
+                }
+                let off = img.len() as u64;
+                img.extend_from_slice(data);
+                (off, data.len() as u64)
+            };
+            let (t_off, t_sz) = append(&text);
+            let (r_off, r_sz) = append(&rodata);
+            let (dn_off, dn_sz) = append(&dynamic);
+            let (ds_off, ds_sz) = append(&dynstr);
+            let (dy_off, dy_sz) = append(&dynsym);
+            let (gh_off, gh_sz) = append(&gnuhash);
+            let (sy_off, sy_sz) = append(&symtab);
+            let (st_off, st_sz) = append(&strtab);
+            let (sh_off, sh_sz) = append(&shstrtab);
+            while img.len() % 8 != 0 {
+                img.push(0);
+            }
+            let e_shoff = img.len() as u64;
+            let push_shdr = |buf: &mut Vec<u8>,
+                             name: u32,
+                             stype: u32,
+                             flags: u64,
+                             addr: u64,
+                             off: u64,
+                             size: u64,
+                             entsize: u64| {
+                buf.extend_from_slice(&name.to_le_bytes());
+                buf.extend_from_slice(&stype.to_le_bytes());
+                buf.extend_from_slice(&flags.to_le_bytes());
+                buf.extend_from_slice(&addr.to_le_bytes());
+                buf.extend_from_slice(&off.to_le_bytes());
+                buf.extend_from_slice(&size.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&8u64.to_le_bytes());
+                buf.extend_from_slice(&entsize.to_le_bytes());
+            };
+            push_shdr(&mut img, 0, 0, 0, 0, 0, 0, 0);
+            push_shdr(&mut img, n_text, 1, 0x6, TEXT_VA, t_off, t_sz, 0);
+            push_shdr(&mut img, n_rodata, 1, 0x2, RODATA_VA, r_off, r_sz, 0);
+            push_shdr(&mut img, n_dyn, 6, 0x3, 0, dn_off, dn_sz, 16);
+            push_shdr(&mut img, n_dynstr, 3, 0x2, 0, ds_off, ds_sz, 0);
+            push_shdr(&mut img, n_dynsym, 11, 0x2, 0, dy_off, dy_sz, 24);
+            push_shdr(&mut img, n_gnuhash, 0x6fff_fff6, 0x2, 0, gh_off, gh_sz, 0);
+            push_shdr(&mut img, n_symtab, 2, 0, 0, sy_off, sy_sz, 24);
+            push_shdr(&mut img, n_strtab, 3, 0, 0, st_off, st_sz, 0);
+            push_shdr(&mut img, n_shstr, 3, 0, 0, sh_off, sh_sz, 0);
+
+            img[0..4].copy_from_slice(b"\x7fELF");
+            img[4] = 2;
+            img[5] = 1;
+            img[6] = 1;
+            img[16..18].copy_from_slice(&3u16.to_le_bytes());
+            img[18..20].copy_from_slice(&62u16.to_le_bytes());
+            img[20..24].copy_from_slice(&1u32.to_le_bytes());
+            img[40..48].copy_from_slice(&e_shoff.to_le_bytes());
+            img[52..54].copy_from_slice(&64u16.to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&10u16.to_le_bytes());
+            img[62..64].copy_from_slice(&9u16.to_le_bytes());
+            img
+        }
+
+        let t = tempfile::tempdir().unwrap();
+        let run_case = |case: Case| -> Option<String> {
+            let p = t.path().join("fake-py-chunked");
+            std::fs::write(&p, build_elf(case)).unwrap();
+            let f = std::fs::File::open(&p).unwrap();
+            extract_elf64_static_builtin_libs_from_file(&f, (3, 14, 4))
+        };
+
+        assert_eq!(
+            run_case(Case::ChunkEdgeUpperSymtab).as_deref(),
+            Some("sqlite=3.49.1;openssl=OpenSSL 3.5.6 7 Apr 2026")
+        );
+        assert_eq!(
+            run_case(Case::LowerHalfSymtab).as_deref(),
+            Some("sqlite=3.49.1;openssl=OpenSSL 3.5.6 7 Apr 2026")
+        );
+        assert_eq!(run_case(Case::DuplicateSqliteFailClosed), None);
+        assert_eq!(
+            run_case(Case::DuplicateOpenSslFallsBack).as_deref(),
+            Some("sqlite=3.49.1;openssl=OpenSSL 3.5.6 7 Apr 2026")
+        );
+        assert_eq!(
+            run_case(Case::MissingOpenSslSymFallsBack).as_deref(),
+            Some("sqlite=3.49.1;openssl=OpenSSL 3.5.6 7 Apr 2026")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pycache_sentinel_helpers_detect_shipped_cached_and_reject_symlinks() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let pycache = root.join("pycache");
+        let src_dir = root.join("stdlib");
+        std::fs::create_dir_all(&pycache).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("inspect.py");
+        std::fs::write(&src, b"x = 1\n").unwrap();
+
+        assert!(!has_cached_pyc_only(
+            src.as_std_path(),
+            &pycache,
+            "cpython-314"
+        ));
+        assert!(!has_shipped_or_cached_pyc(
+            src.as_std_path(),
+            &pycache,
+            "cpython-314"
+        ));
+
+        // Shipped `__pycache__/*.pyc` satisfies `has_shipped_or_cached_pyc` only.
+        let shipped_dir = src_dir.join("__pycache__");
+        std::fs::create_dir_all(&shipped_dir).unwrap();
+        let shipped_pyc = shipped_dir.join("inspect.cpython-314.pyc");
+        std::fs::write(&shipped_pyc, b"pyc").unwrap();
+        assert!(!has_cached_pyc_only(
+            src.as_std_path(),
+            &pycache,
+            "cpython-314"
+        ));
+        assert!(has_shipped_or_cached_pyc(
+            src.as_std_path(),
+            &pycache,
+            "cpython-314"
+        ));
+
+        // Symlinked shipped `.pyc` is rejected fail-closed.
+        std::fs::remove_file(&shipped_pyc).unwrap();
+        let target = root.join("other.pyc");
+        std::fs::write(&target, b"pyc").unwrap();
+        std::os::unix::fs::symlink(target.as_std_path(), shipped_pyc.as_std_path()).unwrap();
+        assert!(!has_shipped_or_cached_pyc(
+            src.as_std_path(),
+            &pycache,
+            "cpython-314"
+        ));
+
+        // Cached `.pyc` under `PYTHONPYCACHEPREFIX` satisfies both helpers.
+        let cached_dir = pycache_subpath(&pycache, &src_dir).unwrap();
+        std::fs::create_dir_all(&cached_dir).unwrap();
+        std::fs::write(cached_dir.join("inspect.cpython-314.pyc"), b"pyc").unwrap();
+        assert!(has_cached_pyc_only(
+            src.as_std_path(),
+            &pycache,
+            "cpython-314"
+        ));
+        assert!(has_shipped_or_cached_pyc(
+            src.as_std_path(),
+            &pycache,
+            "cpython-314"
+        ));
     }
 }
