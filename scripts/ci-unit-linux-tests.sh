@@ -83,10 +83,11 @@ fi
 sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
 ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
 
-# Prioritize the two longest buckets (golang::tests::go_deps_ and
-# cargo::receipt::) on 4 vCPU and cap nested cargo build jobs inside the
+# Prioritize the longest buckets (golang::tests::go_deps_ and cargo::receipt::)
+# on 4 vCPU, give adapter_rest/core/cargo_rest enough worker threads so they do
+# not trail behind golang_deps, and cap nested cargo build jobs inside the
 # cargo:: test buckets so subprocess rustc waves do not thrash 4 vCPU.
-nice -n 3 "$adapter_bin" nodetest:: --test-threads=3 >"$out_nodetest" 2>&1 &
+nice -n 4 "$adapter_bin" nodetest:: --test-threads=3 >"$out_nodetest" 2>&1 &
 p_nodetest=$!
 "$adapter_bin" golang::tests::go_deps_ --skip nodetest:: --test-threads=5 >"$out_golang_deps" 2>&1 &
 p_golang_deps=$!
@@ -94,11 +95,11 @@ nice -n 4 "$adapter_bin" golang:: --skip nodetest:: --skip golang::tests::go_dep
 p_golang_rest=$!
 CARGO_BUILD_JOBS=2 "$adapter_bin" cargo::receipt:: --skip nodetest:: --skip golang:: --test-threads=4 >"$out_cargo_receipt" 2>&1 &
 p_cargo_receipt=$!
-CARGO_BUILD_JOBS=2 nice -n 2 "$adapter_bin" cargo:: --skip nodetest:: --skip golang:: --skip cargo::receipt:: --test-threads=2 >"$out_cargo_rest" 2>&1 &
+CARGO_BUILD_JOBS=2 nice -n 1 "$adapter_bin" cargo:: --skip nodetest:: --skip golang:: --skip cargo::receipt:: --test-threads=3 >"$out_cargo_rest" 2>&1 &
 p_cargo_rest=$!
-nice -n 5 "$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo:: --test-threads=2 >"$out_adapter_rest" 2>&1 &
+nice -n 2 "$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo:: --test-threads=4 >"$out_adapter_rest" 2>&1 &
 p_adapter_rest=$!
-nice -n 5 "$core_bin" --test-threads=2 >"$out_core" 2>&1 &
+nice -n 3 "$core_bin" --test-threads=4 >"$out_core" 2>&1 &
 p_core=$!
 
 fail=0

@@ -5,7 +5,7 @@
 #
 # Usage:
 #   scripts/ci-ws-cache.sh rustup-minimal
-#   scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--cred-libsql|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]
+#   scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]
 #   scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]
 #   scripts/ci-ws-cache.sh clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
@@ -63,7 +63,7 @@ bins_key() {
   local prefix=${1:-}
   local scope=${2:-}
   if [ -z "$prefix" ]; then
-    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--cred-libsql|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]" >&2
+    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]" >&2
     exit 2
   fi
 
@@ -71,6 +71,8 @@ bins_key() {
   case "$scope" in
     --cred) mode="cred" ;;
     --cred-libsql) mode="cred-libsql" ;;
+    --cred-harnesses) mode="cred-harnesses" ;;
+    --store-backends-harness) mode="store-backends-harness" ;;
     --unit-linux) mode="unit-linux" ;;
     --libsql) mode="libsql" ;;
     --sqlite-postgres) mode="sqlite-postgres" ;;
@@ -147,18 +149,43 @@ if mode == "unit-linux":
     ]
     add_crate_sources(paths, ("vci-core", "vci-adapter"))
     src_inputs = git_files(paths)
-elif mode in ("libsql", "cred-libsql"):
+elif mode in ("libsql", "cred-libsql", "cred-harnesses", "store-backends-harness"):
     paths = ["Cargo.toml", "Cargo.lock"]
-    add_crate_sources(
-        paths,
-        ("vci-core", "vci-store", "vci-store-sqlite", "vci-telemetry", "vci-attest", "vci-store-libsql"),
+    crates = (
+        "vci-core",
+        "vci-store",
+        "vci-store-sqlite",
+        "vci-telemetry",
+        "vci-attest",
+        "vci-store-libsql",
     )
+    if mode == "store-backends-harness":
+        crates = (*crates, "vci-store-postgres")
+    add_crate_sources(paths, crates)
     if os.path.exists("crates/vci-attest/tests/fixtures"):
         paths.append("crates/vci-attest/tests/fixtures")
     if mode == "cred-libsql":
         paths.append("crates/vci-store-libsql/tests/libsql.rs")
         if os.path.exists("crates/vci-store-libsql/tests/common"):
             paths.append("crates/vci-store-libsql/tests/common")
+    elif mode == "cred-harnesses":
+        paths.extend([
+            "crates/vci-cli/Cargo.toml",
+            "crates/vci-cli/tests/store_credential.rs",
+            "crates/vci-cli/tests/store_select.rs",
+            "crates/vci-store-libsql/tests/libsql.rs",
+        ])
+        if os.path.exists("crates/vci-cli/tests/common"):
+            paths.append("crates/vci-cli/tests/common")
+        if os.path.exists("crates/vci-store-libsql/tests/common"):
+            paths.append("crates/vci-store-libsql/tests/common")
+    elif mode == "store-backends-harness":
+        paths.extend([
+            "crates/vci-cli/Cargo.toml",
+            "crates/vci-cli/tests/store_backends.rs",
+        ])
+        if os.path.exists("crates/vci-cli/tests/common"):
+            paths.append("crates/vci-cli/tests/common")
     elif os.path.exists("crates/vci-store-libsql/tests"):
         paths.append("crates/vci-store-libsql/tests")
     src_inputs = git_files(paths)
@@ -375,6 +402,7 @@ clean_ws_mode() {
       target/debug/deps/store_backends-* \
       target/debug/deps/store_credential-* \
       target/debug/deps/store_select-* \
+      target/debug/deps/workflow_key-* \
       target/debug/deps/libsql-* \
       target/debug/.fingerprint/vci-* \
       target/debug/incremental \
@@ -1030,7 +1058,7 @@ case "$cmd" in
     save_manifest "$@"
     ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
+    echo "usage: scripts/ci-ws-cache.sh rustup-minimal|bins-key <prefix> [--cred|--cred-libsql|--cred-harnesses|--store-backends-harness|--unit-linux|--libsql|--sqlite-postgres|--pg-initdb|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
     exit 2
     ;;
 esac
