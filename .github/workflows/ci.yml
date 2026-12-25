@@ -338,7 +338,7 @@ jobs:
       # + cargo compilation.
       - name: Prepare prebuilt vci-git binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-main-bins-v2 --vci-git-main >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-main-bins-v3 --vci-git-main >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -567,7 +567,7 @@ jobs:
             prefix=$(printf '%s' "$base" | sed -E 's/-[0-9a-f]{16}$//')
             dst="target/debug/.vci-ci-git-main/${prefix}-prebuilt"
             ln -f "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
-            # Test binaries (~102 MB zstd) are cached in store-stock-git-main-bins-v2;
+            # Test binaries (~102 MB zstd) are cached in store-stock-git-main-bins-v3;
             # unlink the build-dir copies before saving ws-cache so only libvci_*
             # rlibs (~6-8 MB zstd) are archived there.
             rm -f "$b" "${b}.d"
@@ -652,7 +652,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prepare prebuilt vci-git conformance binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-conf-bins-v2 --vci-git-conformance >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-conf-bins-v3 --vci-git-conformance >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -899,7 +899,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prepare prebuilt vci-git rewrite binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-rewrite-bins-v2 --vci-git-rewrite >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-rewrite-bins-v3 --vci-git-rewrite >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -1202,7 +1202,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prepare prebuilt vci-git lazy binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-lazy-bins-v2 --vci-git-lazy >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-lazy-bins-v3 --vci-git-lazy >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -1888,7 +1888,7 @@ jobs:
       # and skip rustup + rust-cache + ws-cache + cargo compilation.
       - name: Prepare prebuilt libsql binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-libsql-bins-v2 --libsql >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-libsql-bins-v3 --libsql >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2058,7 +2058,7 @@ jobs:
                 printf 'other\t%s\n' "$dst" >> "$prebuilt_dir/manifest.tsv"
                 ;;
             esac
-            # Test binaries are cached in store-libsql-bins-v2; unlink Cargo's
+            # Test binaries are cached in store-libsql-bins-v3; unlink Cargo's
             # build-dir copies before saving ws-cache so only libvci_* rlibs
             # are archived there and staged copies have link count 1.
             rm -f "$b" "${b}.d"
@@ -2301,7 +2301,7 @@ jobs:
       # deps into a single restore (unit-linux-toolchain-deps-v1).
       - name: Prepare prebuilt unit-linux binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v7 --unit-linux >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v8 --unit-linux >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2814,7 +2814,7 @@ jobs:
       # and skip rustup + rust-cache + ws-cache (~683 MB) + cargo compilation.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v6 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v7 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3033,7 +3033,7 @@ jobs:
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
-      # store-cli-libsql owns saving the shared store-cli-bins-v6 cache (it has
+      # store-cli-libsql owns saving the shared store-cli-bins-v7 cache (it has
       # no ws-cache save and finishes compiling first), keeping duplicate zstd
       # compression off store-cli's 22-test critical path.
       - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
@@ -3087,7 +3087,7 @@ jobs:
       # sources skip rustup + rust-cache + ws-cache (~683 MB) + cargo compile.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v6 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v7 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3320,7 +3320,7 @@ jobs:
       # and libsql token tests only execute target/debug/vci, sqld, and go.
       - name: Prepare prebuilt credential binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v6 --cred >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v7 --cred >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
