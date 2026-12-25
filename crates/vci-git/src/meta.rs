@@ -1151,9 +1151,134 @@ fn sqlite_file_id_from_meta(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
+static NEXT_SQLITE_CONN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_sqlite_conn_id() -> u64 {
+    NEXT_SQLITE_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+static HYDRATE_CACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, PartialEq, Eq)]
+struct HydrateStamp {
+    file_id: Option<(u64, u64)>,
+    conn_id: u64,
+    data_version: i64,
+    epoch: u64,
+}
+
+struct CachedHydrateState {
+    stamp: HydrateStamp,
+    promised: std::sync::Arc<BTreeSet<Key>>,
+    promised_units: BTreeSet<(String, String, String)>,
+    manifests_promised: bool,
+    promised_manifests: BTreeSet<String>,
+    promised_objects: BTreeSet<String>,
+    resolved_manifest_roots: BTreeMap<(String, String, String), Option<String>>,
+    resolved_manifest_bases: BTreeMap<String, Option<String>>,
+}
+
+impl CachedHydrateState {
+    fn new(
+        stamp: HydrateStamp,
+        promised: BTreeSet<Key>,
+        resolved_manifest_roots: BTreeMap<(String, String, String), Option<String>>,
+        resolved_manifest_bases: BTreeMap<String, Option<String>>,
+    ) -> Self {
+        let mut promised_units = BTreeSet::new();
+        let mut promised_manifests = BTreeSet::new();
+        let mut promised_objects = BTreeSet::new();
+        for k in &promised {
+            if k.target_type == TargetType::Project {
+                if let Some(root) = parse_manifest_key(&k.key) {
+                    promised_manifests.insert(root.to_owned());
+                    continue;
+                }
+                if let Some((_, id)) = parse_object_key(&k.key) {
+                    promised_objects.insert(id.to_owned());
+                    continue;
+                }
+            }
+            if let Some((tk, _, _)) = parse_key(&k.key) {
+                promised_units.insert((
+                    k.target_type.as_str().to_owned(),
+                    k.target_value.clone(),
+                    tk.to_owned(),
+                ));
+            }
+        }
+        let manifests_promised = !promised_manifests.is_empty();
+        Self {
+            stamp,
+            promised: std::sync::Arc::new(promised),
+            promised_units,
+            manifests_promised,
+            promised_manifests,
+            promised_objects,
+            resolved_manifest_roots,
+            resolved_manifest_bases,
+        }
+    }
+}
+
+static HYDRATE_STATE_CACHE: std::sync::Mutex<
+    BTreeMap<Utf8PathBuf, std::sync::Arc<CachedHydrateState>>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+fn invalidate_hydrate_cache(path: Option<&Utf8Path>) {
+    HYDRATE_CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    if let Ok(mut cache) = HYDRATE_STATE_CACHE.lock() {
+        match path {
+            Some(p) => {
+                cache.remove(p);
+            }
+            None => cache.clear(),
+        }
+    }
+}
+
+fn lookup_hydrate_state(
+    path: &Utf8Path,
+    stamp: &HydrateStamp,
+) -> Option<std::sync::Arc<CachedHydrateState>> {
+    let cache = HYDRATE_STATE_CACHE.lock().ok()?;
+    let entry = cache.get(path)?;
+    (entry.stamp == *stamp).then(|| std::sync::Arc::clone(entry))
+}
+
+fn store_hydrate_state(path: &Utf8Path, state: CachedHydrateState) {
+    // Only publish if no write/invalidation raced after `state.stamp` was read.
+    if HYDRATE_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != state.stamp.epoch {
+        return;
+    }
+    if let Ok(mut cache) = HYDRATE_STATE_CACHE.lock() {
+        if HYDRATE_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != state.stamp.epoch {
+            return;
+        }
+        if cache.len() >= 16 && !cache.contains_key(path) {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), std::sync::Arc::new(state));
+    }
+}
+
+fn hydrate_stamp_for_ro(db: &PooledRo) -> Option<HydrateStamp> {
+    let epoch = HYDRATE_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let data_version: i64 = db
+        .pragma_query_value(None, "data_version", |r| r.get(0))
+        .ok()?;
+    Some(HydrateStamp {
+        file_id: db.file_id,
+        conn_id: db.conn_id,
+        data_version,
+        epoch,
+    })
+}
+
 struct CachedRoConn {
     path: Utf8PathBuf,
     file_id: Option<(u64, u64)>,
+    conn_id: u64,
     has_all_four: bool,
     conn: rusqlite::Connection,
 }
@@ -1161,12 +1286,14 @@ struct CachedRoConn {
 struct CachedRwConn {
     path: Utf8PathBuf,
     file_id: Option<(u64, u64)>,
+    conn_id: u64,
     conn: rusqlite::Connection,
 }
 
 struct RoScopeState {
     path: Utf8PathBuf,
     file_id: Option<(u64, u64)>,
+    conn_id: u64,
     has_all_four: bool,
     conn: Option<rusqlite::Connection>,
     depth: usize,
@@ -1197,6 +1324,7 @@ impl Drop for RoScopeGuard {
         if let Some(RoScopeState {
             path,
             file_id,
+            conn_id,
             has_all_four,
             conn: Some(conn),
             ..
@@ -1208,6 +1336,7 @@ impl Drop for RoScopeGuard {
                     *slot = Some(CachedRoConn {
                         path,
                         file_id,
+                        conn_id,
                         has_all_four,
                         conn,
                     });
@@ -1220,6 +1349,7 @@ impl Drop for RoScopeGuard {
 pub(crate) struct PooledRo {
     path: Utf8PathBuf,
     file_id: Option<(u64, u64)>,
+    conn_id: u64,
     has_all_four: bool,
     from_rw: bool,
     conn: Option<rusqlite::Connection>,
@@ -1245,6 +1375,7 @@ impl Drop for PooledRo {
                     *slot = Some(CachedRwConn {
                         path: self.path.clone(),
                         file_id: self.file_id,
+                        conn_id: self.conn_id,
                         conn,
                     });
                 }
@@ -1258,6 +1389,7 @@ impl Drop for PooledRo {
                 && state.conn.is_none()
             {
                 state.file_id = self.file_id;
+                state.conn_id = self.conn_id;
                 state.has_all_four = self.has_all_four;
                 state.conn = Some(conn);
                 None
@@ -1271,6 +1403,7 @@ impl Drop for PooledRo {
                 *slot = Some(CachedRoConn {
                     path: self.path.clone(),
                     file_id: self.file_id,
+                    conn_id: self.conn_id,
                     has_all_four: self.has_all_four,
                     conn,
                 });
@@ -1296,6 +1429,7 @@ pub(crate) fn clear_thread_sqlite_caches_for_root(_root: &Utf8Path) {
     SHARED_RW.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    invalidate_hydrate_cache(None);
     clear_config_stamp_cache();
 }
 
@@ -1314,9 +1448,9 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
         let mut s = s.borrow_mut();
         let state = s.as_mut().filter(|st| st.path == path)?;
         let conn = state.conn.take()?;
-        Some((state.file_id, state.has_all_four, conn))
+        Some((state.file_id, state.conn_id, state.has_all_four, conn))
     });
-    if let Some((file_id, mut has_all_four, conn)) = from_scope {
+    if let Some((file_id, conn_id, mut has_all_four, conn)) = from_scope {
         if require_all_four && !has_all_four {
             let (_, all_four) = sqlite_ro_tables(&conn).map_err(|e| sql_err(path, e))?;
             has_all_four = all_four;
@@ -1327,6 +1461,7 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
         return Ok(Some(PooledRo {
             path: path.to_owned(),
             file_id,
+            conn_id,
             has_all_four,
             from_rw: false,
             conn: Some(conn),
@@ -1381,12 +1516,14 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
     if let Some(CachedRwConn {
         path,
         file_id,
+        conn_id,
         conn,
     }) = from_shared_rw
     {
         return Ok(Some(PooledRo {
             path,
             file_id,
+            conn_id,
             has_all_four: true,
             from_rw: true,
             conn: Some(conn),
@@ -1402,6 +1539,7 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
     if let Some(CachedRoConn {
         path,
         file_id,
+        conn_id,
         mut has_all_four,
         conn,
     }) = from_shared
@@ -1416,6 +1554,7 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
         return Ok(Some(PooledRo {
             path,
             file_id,
+            conn_id,
             has_all_four,
             from_rw: false,
             conn: Some(conn),
@@ -1483,6 +1622,7 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
     Ok(Some(PooledRo {
         path: path.to_owned(),
         file_id,
+        conn_id: next_sqlite_conn_id(),
         has_all_four,
         from_rw: opened_rw && has_all_four,
         conn: Some(conn),
@@ -1630,14 +1770,15 @@ impl BatchGuard {
             let _ = db.execute_batch("ROLLBACK");
             return Err(write_err(e));
         }
-        if sync_deferred {
-            let _ = db.pragma_update(None, "synchronous", "NORMAL");
-        }
+        invalidate_hydrate_cache(Some(&path));
         AttestStore::clear_ro_scope();
         let _ = db.busy_timeout(Duration::from_millis(100));
         let outcome = match sqlite_vacuum_plan(&db) {
             Ok(Some((before, true))) => {
-                // Incremental mode: vacuum in-place, then truncate the WAL once.
+                // Incremental mode: run `PRAGMA incremental_vacuum` while
+                // `synchronous = OFF` and `wal_autocheckpoint = 0` are still
+                // active, then restore `synchronous = NORMAL` once right before
+                // the single durable `PRAGMA wal_checkpoint(TRUNCATE)`.
                 let vacuumed = (|| -> rusqlite::Result<(u64, u64)> {
                     let mut stmt = db.prepare("PRAGMA incremental_vacuum")?;
                     let mut rows = stmt.query([])?;
@@ -1650,6 +1791,9 @@ impl BatchGuard {
                         .max(0) as u64;
                     Ok((before, pages * page))
                 })();
+                if sync_deferred {
+                    let _ = db.pragma_update(None, "synchronous", "NORMAL");
+                }
                 let ckpt = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -1676,11 +1820,15 @@ impl BatchGuard {
                 // Non-incremental DB above threshold needs full `VACUUM` after
                 // dropping any pooled readers; leave WAL checkpoint to it.
                 if sync_deferred {
+                    let _ = db.pragma_update(None, "synchronous", "NORMAL");
                     AttestStore::sync_wal_file(&path);
                 }
                 BatchCompactOutcome::NeedsStoreCompact(None)
             }
             Ok(None) => {
+                if sync_deferred {
+                    let _ = db.pragma_update(None, "synchronous", "NORMAL");
+                }
                 let ckpt = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -1785,6 +1933,7 @@ impl BatchGuard {
             let _ = db.execute_batch("ROLLBACK");
             return Err(write_err(e));
         }
+        invalidate_hydrate_cache(Some(&path));
         if checkpoint {
             // Empty the write-ahead log (best effort, waiting briefly for
             // readers), as the SQLite store does when it closes: the one
@@ -3463,51 +3612,104 @@ impl Reader {
         if wanted.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let prefix = format!("{KEY_PREFIX}:");
-        let upper = format!("{KEY_PREFIX};");
-        let mut stmt = db
-            .prepare(
-                "SELECT target_type, target_value, key FROM metadata \
-                 WHERE value_type = 'string' AND key >= ?1 AND key < ?2",
-            )
-            .map_err(|e| sql_err(path, e))?;
-        let rows = stmt
-            .query_map(rusqlite::params![prefix, upper], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|e| sql_err(path, e))?;
         let mut by_unit: BTreeMap<(String, String, String), Vec<StoredEnvelope>> = BTreeMap::new();
-        for row in rows {
-            let (tt, tv, key) = row.map_err(|e| sql_err(path, e))?;
-            let Some((tk, signer, sk)) = parse_key(&key) else {
-                continue;
-            };
-            let (test_key, signer, storage_key) = (tk.to_owned(), signer.to_owned(), sk.to_owned());
-            let unit = (tt, tv, test_key.clone());
-            if !wanted.contains(&unit) {
-                continue;
+        if wanted.len() <= 16 {
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT key FROM metadata \
+                     WHERE target_type = ?1 AND target_value = ?2 \
+                     AND key >= ?3 AND key < ?4 AND value_type = 'string'",
+                )
+                .map_err(|e| sql_err(path, e))?;
+            for unit in wanted {
+                let (tt, tv, tk) = unit;
+                let Ok(target_type) = TargetType::from_str(tt) else {
+                    continue;
+                };
+                let target = Target::from_parts(target_type, (!tv.is_empty()).then(|| tv.clone()));
+                let label = target_label(&target);
+                let prefix = format!("{KEY_PREFIX}:{tk}:");
+                let upper = format!("{KEY_PREFIX}:{tk};");
+                let rows = stmt
+                    .query_map(rusqlite::params![tt, tv, prefix, upper], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .map_err(|e| sql_err(path, e))?;
+                let mut cands = Vec::new();
+                for row in rows {
+                    let key = row.map_err(|e| sql_err(path, e))?;
+                    let Some((parsed_tk, signer, sk)) = parse_key(&key) else {
+                        continue;
+                    };
+                    if parsed_tk != tk {
+                        continue;
+                    }
+                    let (test_key, signer, storage_key) =
+                        (parsed_tk.to_owned(), signer.to_owned(), sk.to_owned());
+                    let hint = parse_key_hint(&key);
+                    cands.push(StoredEnvelope {
+                        target: label.clone(),
+                        key,
+                        test_key,
+                        signer,
+                        storage_key,
+                        issued: hint.as_ref().map(|h| h.issued),
+                        tree: hint.and_then(|h| h.tree),
+                        bytes: Vec::new(),
+                        error: None,
+                    });
+                }
+                if !cands.is_empty() {
+                    by_unit.insert(unit.clone(), cands);
+                }
             }
-            let Ok(target_type) = TargetType::from_str(&unit.0) else {
-                continue;
-            };
-            let target =
-                Target::from_parts(target_type, (!unit.1.is_empty()).then(|| unit.1.clone()));
-            let hint = parse_key_hint(&key);
-            by_unit.entry(unit).or_default().push(StoredEnvelope {
-                target: target_label(&target),
-                key,
-                test_key,
-                signer,
-                storage_key,
-                issued: hint.as_ref().map(|h| h.issued),
-                tree: hint.and_then(|h| h.tree),
-                bytes: Vec::new(),
-                error: None,
-            });
+        } else {
+            let prefix = format!("{KEY_PREFIX}:");
+            let upper = format!("{KEY_PREFIX};");
+            let mut stmt = db
+                .prepare(
+                    "SELECT target_type, target_value, key FROM metadata \
+                     WHERE value_type = 'string' AND key >= ?1 AND key < ?2",
+                )
+                .map_err(|e| sql_err(path, e))?;
+            let rows = stmt
+                .query_map(rusqlite::params![prefix, upper], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| sql_err(path, e))?;
+            for row in rows {
+                let (tt, tv, key) = row.map_err(|e| sql_err(path, e))?;
+                let Some((tk, signer, sk)) = parse_key(&key) else {
+                    continue;
+                };
+                let (test_key, signer, storage_key) =
+                    (tk.to_owned(), signer.to_owned(), sk.to_owned());
+                let unit = (tt, tv, test_key.clone());
+                if !wanted.contains(&unit) {
+                    continue;
+                }
+                let Ok(target_type) = TargetType::from_str(&unit.0) else {
+                    continue;
+                };
+                let target =
+                    Target::from_parts(target_type, (!unit.1.is_empty()).then(|| unit.1.clone()));
+                let hint = parse_key_hint(&key);
+                by_unit.entry(unit).or_default().push(StoredEnvelope {
+                    target: target_label(&target),
+                    key,
+                    test_key,
+                    signer,
+                    storage_key,
+                    issued: hint.as_ref().map(|h| h.issued),
+                    tree: hint.and_then(|h| h.tree),
+                    bytes: Vec::new(),
+                    error: None,
+                });
+            }
         }
         let mut chosen_keys = BTreeSet::new();
         for ((tt, tv, _), mut cands) in by_unit {
@@ -5041,6 +5243,7 @@ impl<'a> AttestStore<'a> {
         let dir = self.store_dir()?;
         let _lock = self.lock_file(dir.join(SESSION_LOCK))?;
         let store_file = dir.join(STORE_FILE);
+        invalidate_hydrate_cache(Some(&store_file));
         let _ = Self::init_fresh_store_wal(&store_file)?;
         let mut last = None;
         for attempt in 0..5u64 {
@@ -6424,39 +6627,96 @@ impl<'a> AttestStore<'a> {
         // promised, hydration is a guaranteed no-op (warm `vci plan` case where
         // only unchosen older attestations remain `is_promised = 1`).
         let reader = self.reader()?;
-        let pre_version = reader.borrow_db()?.and_then(|(_, db)| {
-            let conn: &rusqlite::Connection = &db;
-            let v: i64 = conn
-                .pragma_query_value(None, "data_version", |r| r.get(0))
-                .ok()?;
-            Some((conn as *const rusqlite::Connection as usize, v))
-        });
-        let promised_ro = reader.promised_keys_ro()?;
-        if promised_ro.is_empty() {
+        let pre_info = reader
+            .borrow_db()?
+            .and_then(|(path, db)| hydrate_stamp_for_ro(&db).map(|s| (path.to_owned(), s)));
+        let cached_state = pre_info
+            .as_ref()
+            .and_then(|(path, stamp)| lookup_hydrate_state(path, stamp));
+        let mut cache_hit = cached_state.is_some();
+        let mut resolved_roots_memo = cached_state
+            .as_ref()
+            .map(|c| c.resolved_manifest_roots.clone())
+            .unwrap_or_default();
+        let mut resolved_bases_memo = cached_state
+            .as_ref()
+            .map(|c| c.resolved_manifest_bases.clone())
+            .unwrap_or_default();
+        let mut memo_grew = false;
+
+        let promised_arc: std::sync::Arc<BTreeSet<Key>> = match cached_state.as_ref() {
+            Some(c) => std::sync::Arc::clone(&c.promised),
+            None => std::sync::Arc::new(reader.promised_keys_ro()?),
+        };
+        let cache_noop = |roots_memo: BTreeMap<(String, String, String), Option<String>>,
+                          bases_memo: BTreeMap<String, Option<String>>,
+                          cache_hit: bool,
+                          memo_grew: bool,
+                          promised: &std::sync::Arc<BTreeSet<Key>>| {
+            if (!cache_hit || memo_grew)
+                && let Some((path, stamp)) = pre_info.as_ref()
+            {
+                store_hydrate_state(
+                    path,
+                    CachedHydrateState::new(
+                        stamp.clone(),
+                        (**promised).clone(),
+                        roots_memo,
+                        bases_memo,
+                    ),
+                );
+            }
+        };
+        if promised_arc.is_empty() {
+            cache_noop(
+                resolved_roots_memo,
+                resolved_bases_memo,
+                cache_hit,
+                memo_grew,
+                &promised_arc,
+            );
             return Ok(Hydration::default());
         }
-        let manifests_promised_ro = promised_ro
-            .iter()
-            .any(|k| k.target_type == TargetType::Project && parse_manifest_key(&k.key).is_some());
+        let manifests_promised_ro = match cached_state.as_ref() {
+            Some(c) => c.manifests_promised,
+            None => promised_arc.iter().any(|k| {
+                k.target_type == TargetType::Project && parse_manifest_key(&k.key).is_some()
+            }),
+        };
         let mut chosen_full_ro: Option<BTreeSet<(String, String, String)>> = None;
         if !manifests_promised_ro {
-            let wanted_with_promised: BTreeSet<(String, String, String)> = promised_ro
-                .iter()
-                .filter_map(|k| {
-                    let (tk, _, _) = parse_key(&k.key)?;
-                    let unit = (
-                        k.target_type.as_str().to_owned(),
-                        k.target_value.clone(),
-                        tk.to_owned(),
-                    );
-                    wanted.contains(&unit).then_some(unit)
-                })
-                .collect();
+            let wanted_with_promised: BTreeSet<(String, String, String)> =
+                match cached_state.as_ref() {
+                    Some(c) => wanted
+                        .iter()
+                        .filter(|u| c.promised_units.contains(*u))
+                        .cloned()
+                        .collect(),
+                    None => promised_arc
+                        .iter()
+                        .filter_map(|k| {
+                            let (tk, _, _) = parse_key(&k.key)?;
+                            let unit = (
+                                k.target_type.as_str().to_owned(),
+                                k.target_value.clone(),
+                                tk.to_owned(),
+                            );
+                            wanted.contains(&unit).then_some(unit)
+                        })
+                        .collect(),
+                };
             if wanted_with_promised.is_empty() {
+                cache_noop(
+                    resolved_roots_memo,
+                    resolved_bases_memo,
+                    cache_hit,
+                    memo_grew,
+                    &promised_arc,
+                );
                 return Ok(Hydration::default());
             }
             let chosen_ro = reader.choose_candidates_bulk(&wanted_with_promised, &choose)?;
-            let any_chosen_promised = promised_ro.iter().any(|k| {
+            let any_chosen_promised = promised_arc.iter().any(|k| {
                 chosen_ro.contains(&(
                     k.target_type.as_str().to_owned(),
                     k.target_value.clone(),
@@ -6464,6 +6724,13 @@ impl<'a> AttestStore<'a> {
                 ))
             });
             if !any_chosen_promised {
+                cache_noop(
+                    resolved_roots_memo,
+                    resolved_bases_memo,
+                    cache_hit,
+                    memo_grew,
+                    &promised_arc,
+                );
                 return Ok(Hydration::default());
             }
             if wanted_with_promised.len() == wanted.len() {
@@ -6476,9 +6743,16 @@ impl<'a> AttestStore<'a> {
             // chosen candidates reference is already resolved locally.
             let chosen_ro = reader.choose_candidates_bulk(&wanted, &choose)?;
             if chosen_ro.is_empty() {
+                cache_noop(
+                    resolved_roots_memo,
+                    resolved_bases_memo,
+                    cache_hit,
+                    memo_grew,
+                    &promised_arc,
+                );
                 return Ok(Hydration::default());
             }
-            let any_chosen_promised = promised_ro.iter().any(|k| {
+            let any_chosen_promised = promised_arc.iter().any(|k| {
                 chosen_ro.contains(&(
                     k.target_type.as_str().to_owned(),
                     k.target_value.clone(),
@@ -6486,30 +6760,77 @@ impl<'a> AttestStore<'a> {
                 ))
             });
             if !any_chosen_promised {
-                let promised_manifests: BTreeSet<&str> = promised_ro
-                    .iter()
-                    .filter(|k| k.target_type == TargetType::Project)
-                    .filter_map(|k| parse_manifest_key(&k.key))
-                    .collect();
-                let roots = self.resolve_chosen_manifest_roots(&reader, &chosen_ro)?;
-                let any_root_promised = roots
-                    .iter()
-                    .any(|r| promised_manifests.contains(r.as_str()));
+                let before_roots_len = resolved_roots_memo.len();
+                let roots = self.resolve_chosen_manifest_roots_cached(
+                    &reader,
+                    &chosen_ro,
+                    &mut resolved_roots_memo,
+                )?;
+                if resolved_roots_memo.len() != before_roots_len {
+                    memo_grew = true;
+                }
+                let any_root_promised = match cached_state.as_ref() {
+                    Some(c) => roots.iter().any(|r| c.promised_manifests.contains(r)),
+                    None => {
+                        let promised_manifests: BTreeSet<&str> = promised_arc
+                            .iter()
+                            .filter(|k| k.target_type == TargetType::Project)
+                            .filter_map(|k| parse_manifest_key(&k.key))
+                            .collect();
+                        roots
+                            .iter()
+                            .any(|r| promised_manifests.contains(r.as_str()))
+                    }
+                };
                 if !any_root_promised {
                     if roots.is_empty() {
+                        cache_noop(
+                            resolved_roots_memo,
+                            resolved_bases_memo,
+                            cache_hit,
+                            memo_grew,
+                            &promised_arc,
+                        );
                         return Ok(Hydration::default());
                     }
-                    let bases = self.resolve_manifest_bases(&reader, &roots)?;
-                    let any_base_promised = bases
-                        .iter()
-                        .any(|b| promised_manifests.contains(b.as_str()));
+                    let before_bases_len = resolved_bases_memo.len();
+                    let bases = self.resolve_manifest_bases_cached(
+                        &reader,
+                        &roots,
+                        &mut resolved_bases_memo,
+                    )?;
+                    if resolved_bases_memo.len() != before_bases_len {
+                        memo_grew = true;
+                    }
+                    let any_base_promised = match cached_state.as_ref() {
+                        Some(c) => bases.iter().any(|b| c.promised_manifests.contains(b)),
+                        None => {
+                            let promised_manifests: BTreeSet<&str> = promised_arc
+                                .iter()
+                                .filter(|k| k.target_type == TargetType::Project)
+                                .filter_map(|k| parse_manifest_key(&k.key))
+                                .collect();
+                            bases
+                                .iter()
+                                .any(|b| promised_manifests.contains(b.as_str()))
+                        }
+                    };
                     if !any_base_promised {
+                        cache_noop(
+                            resolved_roots_memo,
+                            resolved_bases_memo,
+                            cache_hit,
+                            memo_grew,
+                            &promised_arc,
+                        );
                         return Ok(Hydration::default());
                     }
                 }
             }
             chosen_full_ro = Some(chosen_ro);
         }
+        cache_hit = false;
+        let _ = cache_hit;
         drop(reader);
         // Each part's time under VCI_TIMING (2.7.8: 23 s a vex plan, about
         // 5 of them fetching).
@@ -6528,20 +6849,16 @@ impl<'a> AttestStore<'a> {
         part("wait for the exchange lock");
         let remote = self.value_remote()?;
         // Reuse the RO pre-check snapshot when the exact same pooled SQLite
-        // connection reports an unchanged `PRAGMA data_version` after taking
-        // `exchange_lock` (zero concurrent writes in between).
+        // connection reports an unchanged `PRAGMA data_version` and epoch
+        // after taking `exchange_lock` (zero concurrent writes in between).
         let reader = self.reader()?;
-        let post_version = reader.borrow_db()?.and_then(|(_, db)| {
-            let conn: &rusqlite::Connection = &db;
-            let v: i64 = conn
-                .pragma_query_value(None, "data_version", |r| r.get(0))
-                .ok()?;
-            Some((conn as *const rusqlite::Connection as usize, v))
-        });
-        let unchanged = pre_version.is_some() && pre_version == post_version;
+        let post_info = reader
+            .borrow_db()?
+            .and_then(|(path, db)| hydrate_stamp_for_ro(&db).map(|s| (path.to_owned(), s)));
+        let unchanged = pre_info.is_some() && pre_info == post_info;
         let mut ctx = if unchanged {
             HydrateCtx {
-                promised: promised_ro,
+                promised: (*promised_arc).clone(),
                 local_ref: format!("refs/{}/local/main", self.namespace()?),
                 snap: None,
             }
@@ -6613,12 +6930,30 @@ impl<'a> AttestStore<'a> {
                     chosen_keys.len()
                 );
             }
+            if let Ok(reader) = self.reader()
+                && let Ok(Some((path, db))) = reader.borrow_db()
+                && let Some(final_stamp) = hydrate_stamp_for_ro(&db)
+            {
+                store_hydrate_state(
+                    path,
+                    CachedHydrateState::new(
+                        final_stamp,
+                        ctx.promised,
+                        resolved_roots_memo,
+                        resolved_bases_memo,
+                    ),
+                );
+            }
             return Ok(out);
         }
         // The manifest each chosen attestation names, remembered by its
         // blob id when read before (2.7.19); only the others are read.
         let reader = self.reader()?;
-        let roots = self.resolve_chosen_manifest_roots(&reader, &chosen_keys)?;
+        let roots = self.resolve_chosen_manifest_roots_cached(
+            &reader,
+            &chosen_keys,
+            &mut resolved_roots_memo,
+        )?;
         drop(reader);
         part("read the chosen envelopes' manifest names");
         if !roots.is_empty() {
@@ -6627,27 +6962,69 @@ impl<'a> AttestStore<'a> {
                     && parse_manifest_key(&k.key).is_some_and(|r| roots.contains(r))
             })?);
             part("fetch the manifests");
-            out.add(self.hydrate_bases_with(&mut ctx, &remote, &roots)?);
+            let reader = self.reader()?;
+            let bases =
+                self.resolve_manifest_bases_cached(&reader, &roots, &mut resolved_bases_memo)?;
+            drop(reader);
+            if !bases.is_empty() {
+                out.add(self.hydrate_with(&mut ctx, &remote, |k| {
+                    k.target_type == TargetType::Project
+                        && parse_manifest_key(&k.key).is_some_and(|r| bases.contains(r))
+                })?);
+            }
             part("fetch the base manifests");
+        }
+        if let Ok(reader) = self.reader()
+            && let Ok(Some((path, db))) = reader.borrow_db()
+            && let Some(final_stamp) = hydrate_stamp_for_ro(&db)
+        {
+            store_hydrate_state(
+                path,
+                CachedHydrateState::new(
+                    final_stamp,
+                    ctx.promised,
+                    resolved_roots_memo,
+                    resolved_bases_memo,
+                ),
+            );
         }
         Ok(out)
     }
 
-    fn resolve_chosen_manifest_roots(
+    fn resolve_chosen_manifest_roots_cached(
         &self,
         reader: &Reader,
         chosen_keys: &BTreeSet<(String, String, String)>,
+        memo: &mut BTreeMap<(String, String, String), Option<String>>,
     ) -> Result<BTreeSet<String>, GitError> {
-        let blob_of = reader.value_blob_ids(chosen_keys);
+        let mut roots = BTreeSet::new();
+        let mut missing: BTreeSet<(String, String, String)> = BTreeSet::new();
+        for k in chosen_keys {
+            match memo.get(k) {
+                Some(Some(r)) => {
+                    roots.insert(r.clone());
+                }
+                Some(None) => {}
+                None => {
+                    missing.insert(k.clone());
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(roots);
+        }
+        let blob_of = reader.value_blob_ids(&missing);
         let oids: BTreeSet<String> = blob_of.values().cloned().collect();
         let known = self.blob_refs("manifest", &oids);
-        let mut roots = BTreeSet::new();
         let mut unread: BTreeSet<(String, String, String)> = BTreeSet::new();
-        for k in chosen_keys {
+        for k in &missing {
             match blob_of.get(k).and_then(|o| known.get(o)) {
                 // "" records an envelope that names no manifest.
-                Some(r) if r.is_empty() => {}
+                Some(r) if r.is_empty() => {
+                    memo.insert(k.clone(), None);
+                }
                 Some(r) => {
+                    memo.insert(k.clone(), Some(r.clone()));
                     roots.insert(r.clone());
                 }
                 None => {
@@ -6714,6 +7091,7 @@ impl<'a> AttestStore<'a> {
                 if let Some(o) = blob_of.get(&k) {
                     learnt.insert(o.clone(), r.clone().unwrap_or_default());
                 }
+                memo.insert(k, r.clone());
                 if let Some(r) = r {
                     roots.insert(r);
                 }
@@ -6728,22 +7106,50 @@ impl<'a> AttestStore<'a> {
         reader: &Reader,
         roots: &BTreeSet<String>,
     ) -> Result<BTreeSet<String>, GitError> {
+        let mut memo = BTreeMap::new();
+        self.resolve_manifest_bases_cached(reader, roots, &mut memo)
+    }
+
+    fn resolve_manifest_bases_cached(
+        &self,
+        reader: &Reader,
+        roots: &BTreeSet<String>,
+        memo: &mut BTreeMap<String, Option<String>>,
+    ) -> Result<BTreeSet<String>, GitError> {
+        let mut bases = BTreeSet::new();
+        let mut missing: BTreeSet<String> = BTreeSet::new();
+        for r in roots {
+            match memo.get(r) {
+                Some(Some(b)) => {
+                    bases.insert(b.clone());
+                }
+                Some(None) => {}
+                None => {
+                    missing.insert(r.clone());
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(bases);
+        }
         // Remembered by the manifest's blob id when read before (2.7.19).
         let project = TargetType::Project.as_str().to_owned();
-        let keys: BTreeSet<(String, String, String)> = roots
+        let keys: BTreeSet<(String, String, String)> = missing
             .iter()
             .map(|r| (project.clone(), String::new(), manifest_key(r)))
             .collect();
         let blob_of = reader.value_blob_ids(&keys);
         let oids: BTreeSet<String> = blob_of.values().cloned().collect();
         let known = self.blob_refs("base", &oids);
-        let mut bases = BTreeSet::new();
         let mut learnt = BTreeMap::new();
-        for r in roots {
+        for r in &missing {
             let oid = blob_of.get(&(project.clone(), String::new(), manifest_key(r)));
             if let Some(b) = oid.and_then(|o| known.get(o)) {
                 if !b.is_empty() {
+                    memo.insert(r.clone(), Some(b.clone()));
                     bases.insert(b.clone());
+                } else {
+                    memo.insert(r.clone(), None);
                 }
                 continue;
             }
@@ -6754,6 +7160,7 @@ impl<'a> AttestStore<'a> {
                 if let Some(o) = oid {
                     learnt.insert(o.clone(), b.clone().unwrap_or_default());
                 }
+                memo.insert(r.clone(), b.clone());
                 if let Some(b) = b {
                     bases.insert(b);
                 }
@@ -6792,9 +7199,21 @@ impl<'a> AttestStore<'a> {
     ) -> Result<Hydration, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "hydrate_manifests");
         let roots: BTreeSet<&str> = roots.into_iter().collect();
-        if roots.is_empty() || self.reader()?.promised()? == 0 {
+        if roots.is_empty() {
             return Ok(Hydration::default());
         }
+        let reader = self.reader()?;
+        if let Some((path, db)) = reader.borrow_db()?
+            && let Some(stamp) = hydrate_stamp_for_ro(&db)
+            && let Some(cached) = lookup_hydrate_state(path, &stamp)
+            && !cached.manifests_promised
+        {
+            return Ok(Hydration::default());
+        }
+        if reader.promised()? == 0 {
+            return Ok(Hydration::default());
+        }
+        drop(reader);
         let _lock = self.exchange_lock()?;
         let remote = self.value_remote()?;
         let mut ctx = self.hydrate_ctx()?;
@@ -6817,9 +7236,21 @@ impl<'a> AttestStore<'a> {
     ) -> Result<Hydration, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "hydrate_objects");
         let ids: BTreeSet<&str> = ids.into_iter().collect();
-        if ids.is_empty() || self.reader()?.promised()? == 0 {
+        if ids.is_empty() {
             return Ok(Hydration::default());
         }
+        let reader = self.reader()?;
+        if let Some((path, db)) = reader.borrow_db()?
+            && let Some(stamp) = hydrate_stamp_for_ro(&db)
+            && let Some(cached) = lookup_hydrate_state(path, &stamp)
+            && !ids.iter().any(|id| cached.promised_objects.contains(*id))
+        {
+            return Ok(Hydration::default());
+        }
+        if reader.promised()? == 0 {
+            return Ok(Hydration::default());
+        }
+        drop(reader);
         let _lock = self.exchange_lock()?;
         let remote = self.value_remote()?;
         self.hydrate_locked(&remote, |k| {
@@ -7276,6 +7707,7 @@ impl<'a> AttestStore<'a> {
                 }
             }
             tx.commit().map_err(|e| sql_err(&path, e))?;
+            invalidate_hydrate_cache(Some(&path));
             if restore_sync {
                 let _ = db.execute_batch(
                     "PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000;",
@@ -7368,6 +7800,7 @@ impl<'a> AttestStore<'a> {
                     *s = Some(RoScopeState {
                         path,
                         file_id: None,
+                        conn_id: 0,
                         has_all_four: false,
                         conn: None,
                         depth: 1,
@@ -7405,6 +7838,7 @@ impl<'a> AttestStore<'a> {
             *cell.borrow_mut() = Some(CachedRwConn {
                 path,
                 file_id,
+                conn_id: next_sqlite_conn_id(),
                 conn,
             });
         });
@@ -7514,6 +7948,7 @@ impl<'a> AttestStore<'a> {
         if std::fs::metadata(path).is_ok_and(|m| m.len() > 8192) {
             return Ok(false);
         }
+        invalidate_hydrate_cache(Some(path));
         let restore_sync = store_sync_mode() == "NORMAL";
         if !path.exists()
             && let Some(parent) = path.parent()
@@ -7618,6 +8053,7 @@ impl<'a> AttestStore<'a> {
     > {
         Self::clear_ro_scope();
         let path = self.db_path()?;
+        invalidate_hydrate_cache(Some(&path));
         if let Ok(meta) = std::fs::metadata(&path)
             && meta.len() > 8192
         {
@@ -7746,6 +8182,7 @@ impl<'a> AttestStore<'a> {
 
     fn db_rw_inner(&self) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
         let path = self.db_path()?;
+        invalidate_hydrate_cache(Some(&path));
         let meta = match std::fs::metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Self::clear_rw_cache();
@@ -20862,5 +21299,297 @@ mod tests {
         assert_ne!(empty, with_params);
         assert_eq!(stamp_of(&[("GIT_CONFIG_COUNT", "bad")]), None);
         assert_eq!(stamp_of(&[("GIT_CONFIG_COUNT", "257")]), None);
+    }
+
+    #[test]
+    fn finish_and_compact_incremental_vacuum_leaves_zero_wal_and_normal_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(root.join("README.md"), "hi\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let repo = Repo::discover(&root).unwrap();
+        let store = AttestStore::new(&repo);
+        let db_path = store.db_path().unwrap();
+        AttestStore::init_fresh_store_wal(&db_path).unwrap();
+
+        // Put the DB into `auto_vacuum = INCREMENTAL` mode and seed > 18 MiB of
+        // rows so deleting them inside a batch crosses `sqlite_vacuum_plan`'s
+        // 16 MiB + 25% freelist threshold.
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+                .unwrap();
+            let tx = db.unchecked_transaction().unwrap();
+            let payload = format!("\"{}\"", "A".repeat(64 * 1024));
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO metadata \
+                         (target_type, target_value, key, value, value_type, last_timestamp, is_git_ref, is_promised) \
+                         VALUES ('project', '', ?1, ?2, 'string', 1, 0, 0)",
+                    )
+                    .unwrap();
+                for i in 0..320usize {
+                    stmt.execute(rusqlite::params![
+                        manifest_key(&format!("{i:064x}")),
+                        payload
+                    ])
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+            let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        clear_thread_sqlite_caches_for_root(&root);
+
+        let batch = store.batch().unwrap();
+        let keys: Vec<String> = (0..320usize).map(|i| format!("{i:064x}")).collect();
+        for k in &keys {
+            store.remove_manifest(k).unwrap();
+        }
+        let (_warnings, outcome) = batch.finish_and_compact().unwrap();
+
+        match outcome {
+            BatchCompactOutcome::Done(Some((before, after))) => {
+                assert!(
+                    after < before,
+                    "incremental_vacuum should shrink DB: before={before} after={after}"
+                );
+            }
+            other => panic!("expected Done(Some((before, after))), got {other:?}"),
+        }
+
+        // WAL must be truncated to 0 B (or absent) and integrity check must pass.
+        let wal_path = format!("{db_path}-wal");
+        let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal_len, 0, "WAL must be 0 B after finish_and_compact");
+
+        // Verify the stashed RW connection restored `PRAGMA synchronous = NORMAL`
+        // when normal sync mode is active.
+        if store_sync_mode() == "NORMAL" {
+            let sync_val: i64 = SHARED_RW.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .expect("stashed RW conn")
+                    .conn
+                    .pragma_query_value(None, "synchronous", |r| r.get(0))
+                    .unwrap()
+            });
+            assert_eq!(sync_val, 1, "synchronous must be restored to NORMAL (1)");
+        }
+
+        clear_thread_sqlite_caches_for_root(&root);
+        let check_db = rusqlite::Connection::open(&db_path).unwrap();
+        let integrity: String = check_db
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+    }
+
+    #[test]
+    fn hydrate_units_with_objects_r2_memoization_and_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = Utf8PathBuf::from_path_buf(tmp.path().join("bare.git")).unwrap();
+        let work = Utf8PathBuf::from_path_buf(tmp.path().join("work")).unwrap();
+        let consumer = Utf8PathBuf::from_path_buf(tmp.path().join("consumer")).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let run_git = |dir: &Utf8Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&bare, &["init", "--bare", "-q"]);
+        run_git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+        run_git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        run_git(&work, &["init", "-q", "-b", "main"]);
+        run_git(&work, &["config", "user.name", "Test"]);
+        run_git(&work, &["config", "user.email", "test@example.com"]);
+        std::fs::write(work.join("a.txt"), "hello\n").unwrap();
+        run_git(&work, &["add", "a.txt"]);
+        run_git(&work, &["commit", "-q", "-m", "init"]);
+        run_git(&work, &["remote", "add", "origin", bare.as_str()]);
+        run_git(&work, &["push", "-q", "-u", "origin", "main"]);
+        run_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+        // Publish two units' attestations + an object blob from `work`.
+        let work_repo = Repo::discover(&work).unwrap();
+        let work_store = AttestStore::new(&work_repo);
+        let obj_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let signer_id = "0123456789abcdef";
+        let storage_key = "fedcba9876543210";
+        work_store
+            .put(
+                "tests/a.test.ts",
+                signer_id,
+                storage_key,
+                br#"{"v":1,"unit":"a"}"#,
+            )
+            .unwrap();
+        work_store
+            .put(
+                "tests/b.test.ts",
+                signer_id,
+                storage_key,
+                br#"{"v":1,"unit":"b"}"#,
+            )
+            .unwrap();
+        work_store
+            .put_objects(&[(
+                ObjectKind::Hdr,
+                obj_id.to_owned(),
+                r#"{"hdr":true}"#.to_owned(),
+            )])
+            .unwrap();
+        work_store.push(Some("origin")).unwrap();
+
+        // Clone lazily into `consumer` and fetch metadata only (rows are promised).
+        run_git(
+            &Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap(),
+            &[
+                "clone",
+                "-q",
+                "--no-local",
+                "--filter=blob:none",
+                bare.as_str(),
+                consumer.as_str(),
+            ],
+        );
+        let cons_repo = Repo::discover(&consumer).unwrap();
+        let cons_store = AttestStore::new(&cons_repo);
+        assert!(cons_store.fetch(Some("origin")).unwrap().found);
+
+        // R1: hydrate unit A (+ beside objects/manifests because small store).
+        let objs: BTreeSet<&str> = [obj_id].into_iter().collect();
+        let h1 = cons_store
+            .hydrate_units_with_objects(
+                ["tests/a.test.ts"],
+                |cands| (0..cands.len()).collect(),
+                &objs,
+            )
+            .unwrap();
+        assert_eq!(h1.error, None);
+        assert!(h1.resolved >= 1);
+
+        // Cache must now be populated for the current RO stamp and show zero promised
+        // objects/manifests, while unit B remains in `promised_units`.
+        let db_path = cons_store.db_path().unwrap();
+        let stamp_after_r1 = {
+            let reader = cons_store.reader().unwrap();
+            let (_, db) = reader.borrow_db().unwrap().unwrap();
+            hydrate_stamp_for_ro(&db).unwrap()
+        };
+        let cached = lookup_hydrate_state(&db_path, &stamp_after_r1)
+            .expect("R1 must populate HYDRATE_STATE_CACHE");
+        assert!(!cached.manifests_promised);
+        assert!(cached.promised_objects.is_empty());
+        assert!(
+            !cached
+                .promised_units
+                .iter()
+                .any(|(_, _, tk)| tk == &vci_core::test_key("tests/a.test.ts"))
+        );
+        assert!(
+            cached
+                .promised_units
+                .iter()
+                .any(|(_, _, tk)| tk == &vci_core::test_key("tests/b.test.ts"))
+        );
+
+        // R2 for unit A (already hydrated) must hit the memoized cache with zero
+        // SQLite fetches and return Hydration::default().
+        let h2 = cons_store
+            .hydrate_units_with_objects(
+                ["tests/a.test.ts"],
+                |cands| (0..cands.len()).collect(),
+                &objs,
+            )
+            .unwrap();
+        assert_eq!(h2, Hydration::default());
+
+        // Hydrating an already-resolved object must also hit the memoized cache.
+        let h_obj = cons_store.hydrate_objects([obj_id]).unwrap();
+        assert_eq!(h_obj, Hydration::default());
+
+        // External SQLite write (separate connection) changes `PRAGMA data_version`,
+        // invalidating the cached stamp immediately.
+        {
+            let ext = rusqlite::Connection::open(&db_path).unwrap();
+            ext.execute(
+                "UPDATE metadata SET is_promised = 1 WHERE key LIKE 'vci:object:%'",
+                [],
+            )
+            .unwrap();
+        }
+        let stamp_after_ext = {
+            let reader = cons_store.reader().unwrap();
+            let (_, db) = reader.borrow_db().unwrap().unwrap();
+            hydrate_stamp_for_ro(&db).unwrap()
+        };
+        assert_ne!(
+            stamp_after_r1.data_version, stamp_after_ext.data_version,
+            "external write must bump SQLite data_version"
+        );
+        assert!(
+            lookup_hydrate_state(&db_path, &stamp_after_ext).is_none(),
+            "cache must miss after external SQLite write"
+        );
+
+        // In-process store write (`put`) must also bump `HYDRATE_CACHE_EPOCH` and
+        // invalidate any cached entry immediately.
+        let h3 = cons_store
+            .hydrate_units_with_objects(
+                ["tests/b.test.ts"],
+                |cands| (0..cands.len()).collect(),
+                &objs,
+            )
+            .unwrap();
+        assert_eq!(h3.error, None);
+        assert!(h3.resolved >= 1);
+        let stamp_before_put = {
+            let reader = cons_store.reader().unwrap();
+            let (_, db) = reader.borrow_db().unwrap().unwrap();
+            hydrate_stamp_for_ro(&db).unwrap()
+        };
+        assert!(lookup_hydrate_state(&db_path, &stamp_before_put).is_some());
+        cons_store
+            .put(
+                "tests/c.test.ts",
+                signer_id,
+                storage_key,
+                br#"{"v":1,"unit":"c"}"#,
+            )
+            .unwrap();
+        assert!(
+            lookup_hydrate_state(&db_path, &stamp_before_put).is_none(),
+            "in-process store write must invalidate HYDRATE_STATE_CACHE"
+        );
     }
 }

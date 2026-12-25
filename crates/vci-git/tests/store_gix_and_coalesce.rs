@@ -467,6 +467,11 @@ fn hydrate_units_with_objects_isolates_beside_failure_from_primary_oids() {
             let p = entry.path();
             if p.extension().and_then(|s| s.to_str()) == Some("pack") {
                 let bytes = std::fs::read(&p).unwrap();
+                std::fs::remove_file(&p).unwrap();
+                let idx = p.with_extension("idx");
+                if idx.exists() {
+                    std::fs::remove_file(idx).unwrap();
+                }
                 let mut child = Command::new("git")
                     .current_dir(&bare)
                     .arg("unpack-objects")
@@ -475,11 +480,6 @@ fn hydrate_units_with_objects_isolates_beside_failure_from_primary_oids() {
                     .unwrap();
                 std::io::Write::write_all(&mut child.stdin.take().unwrap(), &bytes).unwrap();
                 assert!(child.wait().unwrap().success());
-                std::fs::remove_file(&p).unwrap();
-                let idx = p.with_extension("idx");
-                if idx.exists() {
-                    std::fs::remove_file(idx).unwrap();
-                }
             }
         }
     }

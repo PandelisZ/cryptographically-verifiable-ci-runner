@@ -6965,6 +6965,7 @@ enum MemTreeNode {
     Unloaded(gix::ObjectId),
     Dir {
         orig: Option<gix::ObjectId>,
+        dirty: bool,
         map: BTreeMap<Vec<u8>, MemTreeChild>,
     },
 }
@@ -6977,26 +6978,34 @@ enum MemTreeChild {
 fn load_mem_dir<'a, O: gix::objs::Find + gix::objs::FindHeader>(
     odb: &O,
     node: &'a mut MemTreeNode,
-) -> Option<&'a mut BTreeMap<Vec<u8>, MemTreeChild>> {
+    buf: &mut Vec<u8>,
+) -> Option<(&'a mut bool, &'a mut BTreeMap<Vec<u8>, MemTreeChild>)> {
     if let MemTreeNode::Unloaded(oid) = *node {
         let mut map = BTreeMap::new();
         if oid != gix::ObjectId::empty_tree(gix::hash::Kind::Sha1) {
-            for e in read_tree_entries(odb, oid)? {
+            buf.clear();
+            let data = match odb.try_find(&oid, buf) {
+                Ok(Some(d)) if d.kind == Kind::Tree => d,
+                _ => return None,
+            };
+            let tree = gix::objs::TreeRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+            for e in tree.entries {
                 let child = if e.mode.is_tree() {
-                    MemTreeChild::Tree(MemTreeNode::Unloaded(e.oid))
+                    MemTreeChild::Tree(MemTreeNode::Unloaded(e.oid.to_owned()))
                 } else {
-                    MemTreeChild::Leaf(e.mode, e.oid)
+                    MemTreeChild::Leaf(e.mode, e.oid.to_owned())
                 };
-                map.insert(e.filename, child);
+                map.insert(e.filename.to_vec(), child);
             }
         }
         *node = MemTreeNode::Dir {
             orig: Some(oid),
+            dirty: false,
             map,
         };
     }
     match node {
-        MemTreeNode::Dir { map, .. } => Some(map),
+        MemTreeNode::Dir { dirty, map, .. } => Some((dirty, map)),
         MemTreeNode::Unloaded(_) => unreachable!(),
     }
 }
@@ -7021,47 +7030,68 @@ fn mem_tree_upsert<O: gix::objs::Find + gix::objs::FindHeader>(
     parts: &[&[u8]],
     mode: gix::objs::tree::EntryMode,
     oid: gix::ObjectId,
-) -> Option<()> {
-    let map = load_mem_dir(odb, node)?;
+    buf: &mut Vec<u8>,
+) -> Option<bool> {
+    let (dirty, map) = load_mem_dir(odb, node, buf)?;
     if parts.len() == 1 {
+        if matches!(map.get(parts[0]), Some(MemTreeChild::Leaf(m, o)) if *m == mode && *o == oid) {
+            return Some(false);
+        }
         map.insert(parts[0].to_vec(), MemTreeChild::Leaf(mode, oid));
-        return Some(());
+        *dirty = true;
+        return Some(true);
     }
     let seg = parts[0];
+    let mut created_dir = false;
     if !matches!(map.get(seg), Some(MemTreeChild::Tree(_))) {
         map.insert(
             seg.to_vec(),
             MemTreeChild::Tree(MemTreeNode::Dir {
                 orig: None,
+                dirty: true,
                 map: BTreeMap::new(),
             }),
         );
+        created_dir = true;
     }
     let Some(MemTreeChild::Tree(child)) = map.get_mut(seg) else {
         unreachable!();
     };
-    mem_tree_upsert(odb, child, &parts[1..], mode, oid)
+    let changed = mem_tree_upsert(odb, child, &parts[1..], mode, oid, buf)? || created_dir;
+    if changed {
+        *dirty = true;
+    }
+    Some(changed)
 }
 
 fn mem_tree_remove<O: gix::objs::Find + gix::objs::FindHeader>(
     odb: &O,
     node: &mut MemTreeNode,
     parts: &[&[u8]],
-) -> Option<bool> {
-    let map = load_mem_dir(odb, node)?;
+    buf: &mut Vec<u8>,
+) -> Option<(bool, bool)> {
+    let (dirty, map) = load_mem_dir(odb, node, buf)?;
     if parts.len() == 1 {
-        map.remove(parts[0]);
-        return Some(map.is_empty());
+        let removed = map.remove(parts[0]).is_some();
+        if removed {
+            *dirty = true;
+        }
+        return Some((removed, map.is_empty()));
     }
     let seg = parts[0];
-    let became_empty = match map.get_mut(seg) {
-        Some(MemTreeChild::Tree(child)) => mem_tree_remove(odb, child, &parts[1..])?,
-        _ => return Some(map.is_empty()),
+    let (changed, became_empty) = match map.get_mut(seg) {
+        Some(MemTreeChild::Tree(child)) => mem_tree_remove(odb, child, &parts[1..], buf)?,
+        _ => return Some((false, map.is_empty())),
     };
     if became_empty {
         map.remove(seg);
+        *dirty = true;
+        return Some((true, map.is_empty()));
     }
-    Some(map.is_empty())
+    if changed {
+        *dirty = true;
+    }
+    Some((changed, map.is_empty()))
 }
 
 fn hash_git_object(kind: Kind, data: &[u8]) -> Option<gix::ObjectId> {
@@ -7079,7 +7109,12 @@ fn serialize_mem_tree(
 ) -> Option<gix::ObjectId> {
     match node {
         MemTreeNode::Unloaded(oid) => Some(oid),
-        MemTreeNode::Dir { orig, map } => {
+        MemTreeNode::Dir {
+            orig: Some(orig_oid),
+            dirty: false,
+            ..
+        } => Some(orig_oid),
+        MemTreeNode::Dir { orig, map, .. } => {
             let empty_tree = gix::ObjectId::empty_tree(gix::hash::Kind::Sha1);
             let mut entries: Vec<(gix::objs::tree::EntryMode, Vec<u8>, gix::ObjectId)> =
                 Vec::with_capacity(map.len());
@@ -7229,22 +7264,22 @@ fn persist_pack_file(
 }
 
 type EncodedPackV2 = (Vec<u8>, Vec<(gix::ObjectId, u32, u32)>, gix::ObjectId);
+type EncodedPackChunk = (Vec<u8>, Vec<(gix::ObjectId, u32, usize)>);
 
-pub(crate) fn encode_pack_v2(objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option<EncodedPackV2> {
-    let count = u32::try_from(objects.len()).ok()?;
-    let est_size: usize = objects.iter().map(|(_, _, d)| d.len()).sum();
-    let mut pack = Vec::with_capacity((est_size / 2).max(4096));
-    pack.extend_from_slice(b"PACK");
-    pack.extend_from_slice(&2u32.to_be_bytes());
-    pack.extend_from_slice(&count.to_be_bytes());
+const PARALLEL_PACK_MIN_OBJECTS: usize = 64;
+const PARALLEL_PACK_MAX_WORKERS: usize = 8;
 
+fn encode_pack_v2_chunk(
+    objects: &[(Kind, gix::ObjectId, &[u8])],
+    out: &mut Vec<u8>,
+    entries: &mut Vec<(gix::ObjectId, u32, usize)>,
+) -> Option<()> {
     let mut compressor =
         gix::zlib::stream::deflate::Compress::new(gix::zlib::Compression::BEST_SPEED);
     let mut scratch = vec![0u8; 32 * 1024];
-    let mut entries: Vec<(gix::ObjectId, u32, u32)> = Vec::with_capacity(objects.len());
 
     for &(kind, oid, data) in objects {
-        let offset = pack.len();
+        let offset = out.len();
         if offset >= (1usize << 31) {
             return None;
         }
@@ -7258,13 +7293,33 @@ pub(crate) fn encode_pack_v2(objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option
         let mut byte = (type_code << 4) | ((size & 0x0f) as u8);
         size >>= 4;
         while size > 0 {
-            pack.push(byte | 0x80);
+            out.push(byte | 0x80);
             byte = (size & 0x7f) as u8;
             size >>= 7;
         }
-        pack.push(byte);
-        zlib_compress_into(&mut compressor, &[data], &mut pack, &mut scratch)?;
-        let crc = gix::features::hash::crc32(&pack[offset..]);
+        out.push(byte);
+        zlib_compress_into(&mut compressor, &[data], out, &mut scratch)?;
+        let crc = gix::features::hash::crc32(&out[offset..]);
+        entries.push((oid, crc, offset));
+    }
+    Some(())
+}
+
+fn encode_pack_v2_sequential(objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option<EncodedPackV2> {
+    let count = u32::try_from(objects.len()).ok()?;
+    let est_size: usize = objects.iter().map(|(_, _, d)| d.len()).sum();
+    let mut pack = Vec::with_capacity((est_size / 2).max(4096));
+    pack.extend_from_slice(b"PACK");
+    pack.extend_from_slice(&2u32.to_be_bytes());
+    pack.extend_from_slice(&count.to_be_bytes());
+
+    let mut raw_entries: Vec<(gix::ObjectId, u32, usize)> = Vec::with_capacity(objects.len());
+    encode_pack_v2_chunk(objects, &mut pack, &mut raw_entries)?;
+    let mut entries: Vec<(gix::ObjectId, u32, u32)> = Vec::with_capacity(raw_entries.len());
+    for (oid, crc, offset) in raw_entries {
+        if offset >= (1usize << 31) {
+            return None;
+        }
         entries.push((oid, crc, offset as u32));
     }
 
@@ -7273,6 +7328,96 @@ pub(crate) fn encode_pack_v2(objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option
     let pack_checksum = pack_hasher.try_finalize().ok()?;
     pack.extend_from_slice(pack_checksum.as_bytes());
     Some((pack, entries, pack_checksum))
+}
+
+fn encode_pack_v2_parallel(
+    objects: &[(Kind, gix::ObjectId, &[u8])],
+    workers: usize,
+) -> Option<EncodedPackV2> {
+    let count = u32::try_from(objects.len()).ok()?;
+    let chunk_len = objects.len().div_ceil(workers);
+    let chunks: Vec<&[(Kind, gix::ObjectId, &[u8])]> = objects.chunks(chunk_len).collect();
+
+    let encoded_chunks: Vec<Option<EncodedPackChunk>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len().saturating_sub(1));
+        for &chunk in chunks.iter().skip(1) {
+            handles.push(s.spawn(move || {
+                let est: usize = chunk.iter().map(|(_, _, d)| d.len()).sum();
+                let mut buf = Vec::with_capacity((est / 2).max(1024));
+                let mut ents = Vec::with_capacity(chunk.len());
+                encode_pack_v2_chunk(chunk, &mut buf, &mut ents)?;
+                Some((buf, ents))
+            }));
+        }
+        let first = chunks.first().copied().map(|chunk| {
+            let est: usize = chunk.iter().map(|(_, _, d)| d.len()).sum();
+            let mut buf = Vec::with_capacity((est / 2).max(1024));
+            let mut ents = Vec::with_capacity(chunk.len());
+            encode_pack_v2_chunk(chunk, &mut buf, &mut ents)?;
+            Some((buf, ents))
+        });
+        let mut results = Vec::with_capacity(chunks.len());
+        if let Some(f) = first {
+            results.push(f);
+        }
+        for h in handles {
+            results.push(h.join().ok().flatten());
+        }
+        results
+    });
+
+    let mut total_body: usize = 0;
+    for chunk in &encoded_chunks {
+        let (buf, _) = chunk.as_ref()?;
+        total_body = total_body.checked_add(buf.len())?;
+    }
+    let header_len = 12usize;
+    let total_len = header_len.checked_add(total_body)?.checked_add(20)?;
+    if header_len + total_body >= (1usize << 31) {
+        return None;
+    }
+
+    let mut pack = Vec::with_capacity(total_len);
+    pack.extend_from_slice(b"PACK");
+    pack.extend_from_slice(&2u32.to_be_bytes());
+    pack.extend_from_slice(&count.to_be_bytes());
+
+    let mut pack_hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    pack_hasher.update(&pack);
+
+    let mut entries: Vec<(gix::ObjectId, u32, u32)> = Vec::with_capacity(objects.len());
+    for chunk in encoded_chunks {
+        let (buf, chunk_entries) = chunk?;
+        let base = pack.len();
+        for (oid, crc, rel_off) in chunk_entries {
+            let off = base.checked_add(rel_off)?;
+            if off >= (1usize << 31) {
+                return None;
+            }
+            entries.push((oid, crc, off as u32));
+        }
+        pack_hasher.update(&buf);
+        pack.extend_from_slice(&buf);
+    }
+
+    let pack_checksum = pack_hasher.try_finalize().ok()?;
+    pack.extend_from_slice(pack_checksum.as_bytes());
+    Some((pack, entries, pack_checksum))
+}
+
+pub(crate) fn encode_pack_v2(objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option<EncodedPackV2> {
+    if objects.len() >= PARALLEL_PACK_MIN_OBJECTS {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(PARALLEL_PACK_MAX_WORKERS)
+            .min(objects.len() / 16)
+            .max(1);
+        if workers > 1 {
+            return encode_pack_v2_parallel(objects, workers);
+        }
+    }
+    encode_pack_v2_sequential(objects)
 }
 
 fn write_pack_v2(objects_dir: &Path, objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option<()> {
@@ -8415,6 +8560,9 @@ pub(crate) fn direct_local_push_pack(
             &mut self,
             tree_id: gix::ObjectId,
             base_tree_id: Option<gix::ObjectId>,
+            tbuf: &mut Vec<u8>,
+            base_raw: &mut Vec<u8>,
+            bbuf: &mut Vec<u8>,
         ) -> Option<()> {
             if base_tree_id == Some(tree_id)
                 || !self.visited_trees.insert(tree_id)
@@ -8422,17 +8570,16 @@ pub(crate) fn direct_local_push_pack(
             {
                 return Some(());
             }
-            let mut tbuf = Vec::new();
-            let td = self.local_odb.try_find(&tree_id, &mut tbuf).ok()??;
+            tbuf.clear();
+            let td = self.local_odb.try_find(&tree_id, tbuf).ok()??;
             if td.kind != Kind::Tree {
                 return None;
             }
             let raw = td.data.to_vec();
-            self.add_object(tree_id, Kind::Tree, raw.clone())?;
 
-            let mut base_raw = Vec::new();
+            base_raw.clear();
             let base_map: HashMap<&[u8], (bool, gix::ObjectId)> = if let Some(bid) = base_tree_id {
-                let bd = self.remote_odb.try_find(&bid, &mut base_raw).ok()??;
+                let bd = self.remote_odb.try_find(&bid, base_raw).ok()??;
                 if bd.kind != Kind::Tree {
                     return None;
                 }
@@ -8445,37 +8592,51 @@ pub(crate) fn direct_local_push_pack(
                 HashMap::new()
             };
 
-            let tree = gix::objs::TreeRef::from_bytes(&raw, gix::hash::Kind::Sha1).ok()?;
-            for entry in tree.entries {
-                if entry.mode.is_commit() {
-                    // Gitlink / submodule entry has no object in this repo.
-                    continue;
-                }
-                let child_oid = entry.oid.to_owned();
-                if let Some(&(was_tree, base_oid)) = base_map.get(entry.filename.as_bytes())
-                    && base_oid == child_oid
-                    && was_tree == entry.mode.is_tree()
-                {
-                    continue;
-                }
-                if entry.mode.is_tree() {
-                    let base_sub = base_map
-                        .get(entry.filename.as_bytes())
-                        .and_then(|&(was_tree, oid)| was_tree.then_some(oid));
-                    self.walk(child_oid, base_sub)?;
-                } else {
-                    if self.objects.contains_key(&child_oid)
-                        || self.remote_has(child_oid, Kind::Blob)
+            let mut subtrees: Vec<(gix::ObjectId, Option<gix::ObjectId>)> = Vec::new();
+            let mut blobs: Vec<gix::ObjectId> = Vec::new();
+            {
+                let tree = gix::objs::TreeRef::from_bytes(&raw, gix::hash::Kind::Sha1).ok()?;
+                for entry in tree.entries {
+                    if entry.mode.is_commit() {
+                        // Gitlink / submodule entry has no object in this repo.
+                        continue;
+                    }
+                    let child_oid = entry.oid.to_owned();
+                    let base_entry = base_map.get(entry.filename.as_bytes()).copied();
+                    if let Some((was_tree, base_oid)) = base_entry
+                        && base_oid == child_oid
+                        && was_tree == entry.mode.is_tree()
                     {
                         continue;
                     }
-                    let mut bbuf = Vec::new();
-                    let bd = self.local_odb.try_find(&child_oid, &mut bbuf).ok()??;
-                    if bd.kind != Kind::Blob {
-                        return None;
+                    if entry.mode.is_tree() {
+                        let base_sub =
+                            base_entry.and_then(|(was_tree, oid)| was_tree.then_some(oid));
+                        subtrees.push((child_oid, base_sub));
+                    } else if !self.objects.contains_key(&child_oid)
+                        && !self.remote_has(child_oid, Kind::Blob)
+                    {
+                        blobs.push(child_oid);
                     }
-                    self.add_object(child_oid, Kind::Blob, bd.data.to_vec())?;
                 }
+            }
+            drop(base_map);
+
+            self.add_object(tree_id, Kind::Tree, raw)?;
+
+            for child_oid in blobs {
+                if self.objects.contains_key(&child_oid) {
+                    continue;
+                }
+                bbuf.clear();
+                let bd = self.local_odb.try_find(&child_oid, bbuf).ok()??;
+                if bd.kind != Kind::Blob {
+                    return None;
+                }
+                self.add_object(child_oid, Kind::Blob, bd.data.to_vec())?;
+            }
+            for (child_oid, base_sub) in subtrees {
+                self.walk(child_oid, base_sub, tbuf, base_raw, bbuf)?;
             }
             Some(())
         }
@@ -8490,14 +8651,19 @@ pub(crate) fn direct_local_push_pack(
         total_bytes: &mut total_bytes,
         visited_trees: HashSet::new(),
     };
+    let mut tbuf = Vec::new();
+    let mut base_raw = Vec::new();
+    let mut bbuf = Vec::new();
     for (c_tree, base_tree) in commit_trees {
-        walker.walk(c_tree, base_tree)?;
+        walker.walk(c_tree, base_tree, &mut tbuf, &mut base_raw, &mut bbuf)?;
     }
 
     // Persist verified objects BEFORE updating the remote ref, matching stock
-    // git's crash order and `transfer.unpackLimit` small-push behavior (<= 40
-    // objects as loose objects so tiny pushes don't fragment `objects/pack`;
-    // > 40 objects as a single v2 `.pack` + `.idx`).
+    // git's crash order. When `sync` is true, each loose object requires its
+    // own `fdatasync`, so once there are more than 2 objects write a single v2
+    // `.pack` + `.idx` (bounded to at most 2 `fdatasync`s instead of up to 40
+    // loose-object syncs). When `sync` is false, keep the `<= 40` loose-object
+    // threshold so tiny unsynced pushes avoid fragmenting `objects/pack`.
     if !order.is_empty() {
         let slice: Vec<(Kind, gix::ObjectId, &[u8])> = order
             .iter()
@@ -8506,7 +8672,12 @@ pub(crate) fn direct_local_push_pack(
                 (*kind, *oid, bytes.as_slice())
             })
             .collect();
-        if slice.len() <= 40 {
+        let use_loose = if sync {
+            slice.len() <= 2
+        } else {
+            slice.len() <= 40
+        };
+        if use_loose {
             write_loose_objects_fast_opts(&remote_common.join("objects"), &slice, sync)?;
         } else {
             let (pack, mut entries, pack_checksum) = encode_pack_v2(&slice)?;
@@ -8950,19 +9121,21 @@ pub(crate) fn write_tree_and_commit_with_parent(
     } else {
         MemTreeNode::Dir {
             orig: None,
+            dirty: true,
             map: BTreeMap::new(),
         }
     };
     let blob_mode: gix::objs::tree::EntryMode = gix::objs::tree::EntryKind::Blob.into();
+    let mut tree_buf = Vec::new();
 
     for path in removed {
         let parts = split_tree_path(path)?;
-        mem_tree_remove(&odb, &mut root_node, &parts)?;
+        mem_tree_remove(&odb, &mut root_node, &parts, &mut tree_buf)?;
     }
     for (path, oid) in by_oid {
         let parts = split_tree_path(path)?;
         let id = gix::ObjectId::from_hex(oid.as_bytes()).ok()?;
-        mem_tree_upsert(&odb, &mut root_node, &parts, blob_mode, id)?;
+        mem_tree_upsert(&odb, &mut root_node, &parts, blob_mode, id, &mut tree_buf)?;
     }
     let mut seen_objects: HashSet<gix::ObjectId> = HashSet::new();
     let mut new_blobs: Vec<(gix::ObjectId, &[u8])> = Vec::new();
@@ -8972,7 +9145,7 @@ pub(crate) fn write_tree_and_commit_with_parent(
         if seen_objects.insert(id) {
             new_blobs.push((id, bytes.as_slice()));
         }
-        mem_tree_upsert(&odb, &mut root_node, &parts, blob_mode, id)?;
+        mem_tree_upsert(&odb, &mut root_node, &parts, blob_mode, id, &mut tree_buf)?;
     }
 
     let mut new_trees: Vec<(gix::ObjectId, Vec<u8>)> = Vec::new();
@@ -9091,59 +9264,81 @@ fn mem_tree_upsert_strict<O: gix::objs::Find + gix::objs::FindHeader>(
     parts: &[&[u8]],
     mode: gix::objs::tree::EntryMode,
     oid: gix::ObjectId,
-) -> Result<(), StrictTreeErr> {
-    let map = load_mem_dir(odb, node).ok_or(StrictTreeErr::MissingObject)?;
+    buf: &mut Vec<u8>,
+) -> Result<bool, StrictTreeErr> {
+    let (dirty, map) = load_mem_dir(odb, node, buf).ok_or(StrictTreeErr::MissingObject)?;
     let name = parts[0];
     if parts.len() == 1 {
         if matches!(map.get(name), Some(MemTreeChild::Tree(_))) {
             return Err(StrictTreeErr::Conflict);
         }
+        if matches!(map.get(name), Some(MemTreeChild::Leaf(m, o)) if *m == mode && *o == oid) {
+            return Ok(false);
+        }
         map.insert(name.to_vec(), MemTreeChild::Leaf(mode, oid));
-        return Ok(());
+        *dirty = true;
+        return Ok(true);
     }
     if matches!(map.get(name), Some(MemTreeChild::Leaf(_, _))) {
         return Err(StrictTreeErr::Conflict);
     }
+    let mut created_dir = false;
     let child = map.entry(name.to_vec()).or_insert_with(|| {
+        created_dir = true;
         MemTreeChild::Tree(MemTreeNode::Dir {
             orig: None,
+            dirty: true,
             map: BTreeMap::new(),
         })
     });
     let MemTreeChild::Tree(child_node) = child else {
         return Err(StrictTreeErr::Conflict);
     };
-    mem_tree_upsert_strict(odb, child_node, &parts[1..], mode, oid)
+    let changed =
+        mem_tree_upsert_strict(odb, child_node, &parts[1..], mode, oid, buf)? || created_dir;
+    if changed {
+        *dirty = true;
+    }
+    Ok(changed)
 }
 
 fn mem_tree_remove_strict<O: gix::objs::Find + gix::objs::FindHeader>(
     odb: &O,
     node: &mut MemTreeNode,
     parts: &[&[u8]],
-) -> Result<bool, StrictTreeErr> {
-    let map = load_mem_dir(odb, node).ok_or(StrictTreeErr::MissingObject)?;
+    buf: &mut Vec<u8>,
+) -> Result<(bool, bool), StrictTreeErr> {
+    let (dirty, map) = load_mem_dir(odb, node, buf).ok_or(StrictTreeErr::MissingObject)?;
     let name = parts[0];
     if parts.len() == 1 {
         if matches!(map.get(name), Some(MemTreeChild::Tree(_))) {
             return Err(StrictTreeErr::Conflict);
         }
-        map.remove(name);
-        return Ok(map.is_empty());
+        let removed = map.remove(name).is_some();
+        if removed {
+            *dirty = true;
+        }
+        return Ok((removed, map.is_empty()));
     }
     if matches!(map.get(name), Some(MemTreeChild::Leaf(_, _))) {
         return Err(StrictTreeErr::Conflict);
     }
-    let remove_child = match map.get_mut(name) {
+    let (changed, remove_child) = match map.get_mut(name) {
         Some(MemTreeChild::Tree(child_node)) => {
-            mem_tree_remove_strict(odb, child_node, &parts[1..])?
+            mem_tree_remove_strict(odb, child_node, &parts[1..], buf)?
         }
         Some(MemTreeChild::Leaf(_, _)) => return Err(StrictTreeErr::Conflict),
-        None => false,
+        None => (false, false),
     };
     if remove_child {
         map.remove(name);
+        *dirty = true;
+        return Ok((true, map.is_empty()));
     }
-    Ok(map.is_empty())
+    if changed {
+        *dirty = true;
+    }
+    Ok((changed, map.is_empty()))
 }
 
 /// Apply `(path, mode, oid)` upserts and `removed` paths to an optional base
@@ -9165,18 +9360,20 @@ pub(crate) fn write_tree_entries(
         }
         None => MemTreeNode::Dir {
             orig: None,
+            dirty: true,
             map: BTreeMap::new(),
         },
     };
+    let mut tree_buf = Vec::new();
     for path in removed {
         let parts = split_tree_path_bytes(path)?;
-        mem_tree_remove_strict(&odb, &mut root_node, &parts).ok()?;
+        mem_tree_remove_strict(&odb, &mut root_node, &parts, &mut tree_buf).ok()?;
     }
     for &(path, mode_str, oid_hex) in upserts {
         let parts = split_tree_path_bytes(path)?;
         let mode = parse_tree_mode(mode_str)?;
         let oid = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
-        mem_tree_upsert_strict(&odb, &mut root_node, &parts, mode, oid).ok()?;
+        mem_tree_upsert_strict(&odb, &mut root_node, &parts, mode, oid, &mut tree_buf).ok()?;
     }
     let mut seen_objects: HashSet<gix::ObjectId> = HashSet::new();
     let mut new_trees: Vec<(gix::ObjectId, Vec<u8>)> = Vec::new();
@@ -9384,26 +9581,29 @@ pub(crate) fn merge_disjoint_and_commit(
     } else if ours.len() < theirs_only_count {
         // Apply `ours` onto `tip_tree_id` (deletions first so file/dir swaps work).
         let mut root_node = MemTreeNode::Unloaded(tip_tree_id);
+        let mut tree_buf = Vec::new();
         for (path, entry) in &ours {
             if entry.is_none() {
                 let parts = split_tree_path_bytes(path)?;
-                mem_tree_remove_strict(&odb, &mut root_node, &parts).ok()?;
+                mem_tree_remove_strict(&odb, &mut root_node, &parts, &mut tree_buf).ok()?;
             }
         }
         for (path, entry) in &ours {
             if let Some((mode, oid)) = *entry {
                 let parts = split_tree_path_bytes(path)?;
-                mem_tree_upsert_strict(&odb, &mut root_node, &parts, mode, oid).ok()?;
+                mem_tree_upsert_strict(&odb, &mut root_node, &parts, mode, oid, &mut tree_buf)
+                    .ok()?;
             }
         }
         serialize_mem_tree(root_node, true, &mut seen_objects, &mut new_trees)?
     } else {
         // Apply `theirs \ ours` onto `local_tree_id` (deletions first).
         let mut root_node = MemTreeNode::Unloaded(local_tree_id);
+        let mut tree_buf = Vec::new();
         for (path, entry) in &theirs {
             if !ours.contains_key(path) && entry.is_none() {
                 let parts = split_tree_path_bytes(path)?;
-                mem_tree_remove_strict(&odb, &mut root_node, &parts).ok()?;
+                mem_tree_remove_strict(&odb, &mut root_node, &parts, &mut tree_buf).ok()?;
             }
         }
         for (path, entry) in &theirs {
@@ -9411,7 +9611,8 @@ pub(crate) fn merge_disjoint_and_commit(
                 && let Some((mode, oid)) = *entry
             {
                 let parts = split_tree_path_bytes(path)?;
-                mem_tree_upsert_strict(&odb, &mut root_node, &parts, mode, oid).ok()?;
+                mem_tree_upsert_strict(&odb, &mut root_node, &parts, mode, oid, &mut tree_buf)
+                    .ok()?;
             }
         }
         serialize_mem_tree(root_node, true, &mut seen_objects, &mut new_trees)?
@@ -12211,5 +12412,235 @@ mod tests {
             direct_local_push_pack(&src_u, &nonbare, &c3, "refs/heads/main", None, false, false)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn encode_pack_v2_parallel_matches_sequential_determinism() {
+        for count in [64usize, 200, 1200] {
+            let payloads: Vec<(Kind, gix::ObjectId, Vec<u8>)> = (0..count)
+                .map(|i| {
+                    let kind = match i % 3 {
+                        0 => Kind::Blob,
+                        1 => Kind::Tree,
+                        _ => Kind::Blob,
+                    };
+                    let bytes = if i == 0 {
+                        Vec::new()
+                    } else if i % 5 == 0 {
+                        format!("compressible payload {i:06} ")
+                            .repeat(16)
+                            .into_bytes()
+                    } else {
+                        format!("{{\"idx\":{i},\"tag\":\"vci-pack-test-{i:04}\"}}").into_bytes()
+                    };
+                    let oid = hash_git_object(kind, &bytes).unwrap();
+                    (kind, oid, bytes)
+                })
+                .collect();
+            let slice: Vec<(Kind, gix::ObjectId, &[u8])> = payloads
+                .iter()
+                .map(|(k, oid, b)| (*k, *oid, b.as_slice()))
+                .collect();
+
+            let seq = encode_pack_v2_sequential(&slice).unwrap();
+            let par2 = encode_pack_v2_parallel(&slice, 2).unwrap();
+            let par4 = encode_pack_v2_parallel(&slice, 4).unwrap();
+            let auto = encode_pack_v2(&slice).unwrap();
+
+            assert_eq!(seq.0, par2.0, "pack bytes mismatch (workers=2, n={count})");
+            assert_eq!(
+                seq.1, par2.1,
+                "pack entries mismatch (workers=2, n={count})"
+            );
+            assert_eq!(
+                seq.2, par2.2,
+                "pack checksum mismatch (workers=2, n={count})"
+            );
+            assert_eq!(seq.0, par4.0, "pack bytes mismatch (workers=4, n={count})");
+            assert_eq!(
+                seq.1, par4.1,
+                "pack entries mismatch (workers=4, n={count})"
+            );
+            assert_eq!(
+                seq.2, par4.2,
+                "pack checksum mismatch (workers=4, n={count})"
+            );
+            assert_eq!(seq.0, auto.0, "pack bytes mismatch (auto, n={count})");
+            assert_eq!(seq.1, auto.1, "pack entries mismatch (auto, n={count})");
+            assert_eq!(seq.2, auto.2, "pack checksum mismatch (auto, n={count})");
+        }
+
+        // Persist a parallel-encoded pack into a fresh bare repo and verify `git fsck`.
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        run_git(&bare, &["init", "--bare", "-q"]);
+        let payloads: Vec<(gix::ObjectId, Vec<u8>)> = (0..128usize)
+            .map(|i| {
+                let bytes = format!("blob-body-{i:04}-{}", "x".repeat(i % 64)).into_bytes();
+                let oid = hash_git_object(Kind::Blob, &bytes).unwrap();
+                (oid, bytes)
+            })
+            .collect();
+        let slice: Vec<(Kind, gix::ObjectId, &[u8])> = payloads
+            .iter()
+            .map(|(oid, b)| (Kind::Blob, *oid, b.as_slice()))
+            .collect();
+        let (pack, mut entries, checksum) = encode_pack_v2(&slice).unwrap();
+        persist_preindexed_pack_in_common_dir(&bare, &pack, &mut entries, checksum, false, true)
+            .unwrap();
+        let fsck = std::process::Command::new("git")
+            .current_dir(&bare)
+            .args(["fsck", "--full", "--no-dangling"])
+            .output()
+            .unwrap();
+        assert!(
+            fsck.status.success(),
+            "git fsck failed: {}",
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+    }
+
+    #[test]
+    fn direct_local_push_pack_sync_threshold_and_fsck() {
+        let count_packs = |bare: &Path| -> usize {
+            std::fs::read_dir(bare.join("objects/pack"))
+                .ok()
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".idx")))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let count_loose = |bare: &Path| -> usize {
+            let mut n = 0usize;
+            if let Ok(rd) = std::fs::read_dir(bare.join("objects")) {
+                for dir in rd.flatten() {
+                    let name = dir.file_name();
+                    let s = name.to_string_lossy();
+                    if s.len() == 2
+                        && s.bytes().all(|b| b.is_ascii_hexdigit())
+                        && let Ok(sub) = std::fs::read_dir(dir.path())
+                    {
+                        n += sub.flatten().count();
+                    }
+                }
+            }
+            n
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("bare.git");
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        run_git(&bare, &["init", "--bare", "-q"]);
+        run_git(&src, &["init", "-q", "-b", "main"]);
+        let src_u = Utf8PathBuf::from_path_buf(src.clone()).unwrap();
+
+        // 1. Small synced push with > 2 objects (19 objects) writes ONE `.pack` + `.idx`
+        //    and ZERO loose objects (consolidating up to 40 loose-object `fdatasync`s).
+        let small: Vec<(String, Vec<u8>)> = (0..8)
+            .map(|i| {
+                (
+                    format!("project/s{i:02}/__value"),
+                    format!("\"small-{i}\"").into_bytes(),
+                )
+            })
+            .collect();
+        let c1 = write_tree_and_commit(&src_u, None, &[], &small, &[], "c1\n", 1_700_000_010)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            direct_local_push_pack(&src_u, &bare, &c1, "refs/meta/main", None, false, true),
+            Some(DirectLocalPush::Pushed)
+        ));
+        assert_eq!(count_packs(&bare), 1, "synced >2-object push must pack");
+        assert_eq!(
+            count_loose(&bare),
+            0,
+            "synced >2-object push avoids loose fdatasync storm"
+        );
+
+        // 2. Tiny synced push with <= 2 objects (1 commit object reusing same tree) stays loose.
+        let c2 = write_tree_and_commit_with_parent(
+            &src_u,
+            Some(&c1),
+            Some(&c1),
+            &[],
+            &[],
+            &[],
+            "c2\n",
+            1_700_000_011,
+        )
+        .unwrap();
+        assert!(c2.is_none());
+        let c_empty_child = run_git(
+            &src,
+            &[
+                "-c",
+                "user.name=vci",
+                "-c",
+                "user.email=vci@example.com",
+                "commit-tree",
+                &format!("{c1}^{{tree}}"),
+                "-p",
+                &c1,
+                "-m",
+                "tiny",
+            ],
+        );
+        assert!(matches!(
+            direct_local_push_pack(
+                &src_u,
+                &bare,
+                &c_empty_child,
+                "refs/meta/main",
+                Some(&c1),
+                false,
+                true
+            ),
+            Some(DirectLocalPush::Pushed)
+        ));
+        assert_eq!(count_packs(&bare), 1, "synced <=2-object push stays loose");
+        assert_eq!(count_loose(&bare), 1);
+
+        // 3. Unsynced small push (sync = false, <= 40 objects) preserves loose threshold.
+        let unsynced_bare = tmp.path().join("bare-unsynced.git");
+        std::fs::create_dir_all(&unsynced_bare).unwrap();
+        run_git(&unsynced_bare, &["init", "--bare", "-q"]);
+        assert!(matches!(
+            direct_local_push_pack(
+                &src_u,
+                &unsynced_bare,
+                &c1,
+                "refs/meta/main",
+                None,
+                false,
+                false
+            ),
+            Some(DirectLocalPush::Pushed)
+        ));
+        assert_eq!(
+            count_packs(&unsynced_bare),
+            0,
+            "unsynced <=40-object push stays loose"
+        );
+        assert!(count_loose(&unsynced_bare) > 2);
+
+        for repo_dir in [&bare, &unsynced_bare] {
+            let fsck = std::process::Command::new("git")
+                .current_dir(repo_dir)
+                .args(["fsck", "--full", "--no-dangling"])
+                .output()
+                .unwrap();
+            assert!(
+                fsck.status.success(),
+                "git fsck failed on {}: {}",
+                repo_dir.display(),
+                String::from_utf8_lossy(&fsck.stderr)
+            );
+        }
     }
 }
