@@ -1035,7 +1035,7 @@ impl AttestationStore for GitMetaStore {
     }
 
     fn list_all(&self) -> Result<Vec<StoredEnvelope>, StoreError> {
-        self.with_reader(|r| r.all_reading(|_| false))
+        self.with_reader(Reader::all_meta)
     }
 
     fn read_values(&self, envs: &mut [&mut StoredEnvelope]) -> Result<(), StoreError> {
@@ -1509,76 +1509,86 @@ impl AttestationStore for GitMetaStore {
         state_older_than: Duration,
     ) -> Result<vci_store::Collected, StoreError> {
         let began = now_ms();
-        let keys = self.with_reader(Reader::gc_keys)?;
+        let now_secs = began / 1000;
         let ttl = i64::try_from(state_older_than.as_secs()).unwrap_or(i64::MAX);
-        let d = crate::gc::decide(
-            &keys,
-            began / 1000,
-            ttl,
-            crate::gc::run_grace_secs(),
-            |legacy| {
-                let wanted: BTreeSet<&str> = legacy.iter().copied().collect();
-                if let Ok(Some(done)) = self.scan_rows_cached(
-                    "obj_refs_v1",
-                    Some(&wanted),
-                    &|| (),
-                    &|_, env, bytes| {
-                        if env.error.is_some() || bytes.is_empty() {
-                            None
+        let grace_secs = crate::gc::run_grace_secs();
+        let legacy_reads_max = crate::gc::legacy_reads_max();
+        if let Some(clean) =
+            self.with_reader(|r| r.check_gc_clean(now_secs, ttl, grace_secs, legacy_reads_max))?
+        {
+            if vci_core::metrics::on() {
+                vci_core::timing_line!(
+                    "collect objects: clean gate: {:.2}s (0 objects, 0 state objects, 0 links to remove)",
+                    (now_ms() - began) as f64 / 1000.0,
+                );
+            }
+            return Ok(clean);
+        }
+        let (keys, db_snap) = self.with_reader(Reader::gc_keys_with_snapshot)?;
+        let d = crate::gc::decide(&keys, now_secs, ttl, grace_secs, |legacy| {
+            let wanted: BTreeSet<&str> = legacy.iter().copied().collect();
+            if let Ok(Some(done)) = self.scan_rows_cached(
+                "obj_refs_v1",
+                Some(&wanted),
+                &|| (),
+                &|_, env, bytes| {
+                    if env.error.is_some() || bytes.is_empty() {
+                        None
+                    } else {
+                        Some(key::record_object_refs(bytes))
+                    }
+                },
+                &|refs| {
+                    refs.as_ref().map(|r| match r {
+                        key::ObjectRefs::FormatOne => "f".to_owned(),
+                        key::ObjectRefs::Unknown => "u".to_owned(),
+                        key::ObjectRefs::Named(ids) => format!("n:{}", ids.join(",")),
+                    })
+                },
+                &|s| match s {
+                    "f" => Some(Some(key::ObjectRefs::FormatOne)),
+                    "u" => Some(Some(key::ObjectRefs::Unknown)),
+                    rest => rest.strip_prefix("n:").map(|ids| {
+                        let v = if ids.is_empty() {
+                            Vec::new()
                         } else {
-                            Some(key::record_object_refs(bytes))
-                        }
-                    },
-                    &|refs| {
-                        refs.as_ref().map(|r| match r {
-                            key::ObjectRefs::FormatOne => "f".to_owned(),
-                            key::ObjectRefs::Unknown => "u".to_owned(),
-                            key::ObjectRefs::Named(ids) => format!("n:{}", ids.join(",")),
-                        })
-                    },
-                    &|s| match s {
-                        "f" => Some(Some(key::ObjectRefs::FormatOne)),
-                        "u" => Some(Some(key::ObjectRefs::Unknown)),
-                        rest => rest.strip_prefix("n:").map(|ids| {
-                            let v = if ids.is_empty() {
-                                Vec::new()
-                            } else {
-                                ids.split(',').map(str::to_owned).collect()
-                            };
-                            Some(key::ObjectRefs::Named(v))
-                        }),
-                    },
-                ) {
-                    let mut out = BTreeSet::new();
-                    for (_, refs) in done {
-                        match refs? {
-                            key::ObjectRefs::Named(ids) => out.extend(ids),
-                            key::ObjectRefs::FormatOne => {}
-                            key::ObjectRefs::Unknown => return None,
-                        }
-                    }
-                    return Some(out);
-                }
-                let read = self
-                    .with_reader(|r| r.all_reading(|k| wanted.contains(k)))
-                    .ok()?;
+                            ids.split(',').map(str::to_owned).collect()
+                        };
+                        Some(key::ObjectRefs::Named(v))
+                    }),
+                },
+            ) {
                 let mut out = BTreeSet::new();
-                for e in read.iter().filter(|e| wanted.contains(e.key.as_str())) {
-                    if e.error.is_some() || e.bytes.is_empty() {
-                        return None;
-                    }
-                    match key::record_object_refs(&e.bytes) {
+                for (_, refs) in done {
+                    match refs? {
                         key::ObjectRefs::Named(ids) => out.extend(ids),
                         key::ObjectRefs::FormatOne => {}
                         key::ObjectRefs::Unknown => return None,
                     }
                 }
-                Some(out)
-            },
-        );
-        drop(keys);
+                return Some(out);
+            }
+            let read = self
+                .with_reader(|r| r.all_reading(|k| wanted.contains(k)))
+                .ok()?;
+            let mut out = BTreeSet::new();
+            for e in read.iter().filter(|e| wanted.contains(e.key.as_str())) {
+                if e.error.is_some() || e.bytes.is_empty() {
+                    return None;
+                }
+                match key::record_object_refs(&e.bytes) {
+                    key::ObjectRefs::Named(ids) => out.extend(ids),
+                    key::ObjectRefs::FormatOne => {}
+                    key::ObjectRefs::Unknown => return None,
+                }
+            }
+            Some(out)
+        });
         let mut d = d;
         let deferred = crate::gc::cap(&mut d, crate::gc::removals_max());
+        let clean_bounds = (deferred == 0)
+            .then(|| compute_gc_clean_bounds(&keys, &d.state, &d.links, now_secs, grace_secs));
+        drop(keys);
         if vci_core::metrics::on() {
             vci_core::timing_line!(
                 "collect objects: list the keys and decide: {:.2}s ({} objects, {} state objects, {} links to remove)",
@@ -1596,7 +1606,8 @@ impl AttestationStore for GitMetaStore {
             deferred,
             ..vci_store::Collected::default()
         };
-        if !d.objects.is_empty() || !d.state.is_empty() || !d.links.is_empty() {
+        let planned_removals = d.objects.len() + d.state.len() + d.links.len();
+        if planned_removals > 0 {
             let guard = st.batch()?;
             let (n, t) = st.remove_project_keys_untouched(d.objects, began)?;
             out.objects = n;
@@ -1607,8 +1618,45 @@ impl AttestationStore for GitMetaStore {
             let (n, t) = st.remove_project_keys_untouched(d.links, began)?;
             out.links = n;
             out.touched += t;
+            let actual_removals = out.objects + out.state + out.links;
+            if deferred == 0
+                && out.touched == 0
+                && actual_removals == planned_removals
+                && let (Some(snap), Some((state_min_newest, grace_min_issued))) =
+                    (db_snap, clean_bounds)
+            {
+                st.stamp_gc_clean(
+                    snap,
+                    actual_removals,
+                    crate::meta::GcCleanStamp {
+                        state_min_newest,
+                        grace_min_issued,
+                        legacy: out.legacy,
+                        legacy_unread: out.legacy_unread,
+                        blocked: out.blocked,
+                        legacy_reads_max,
+                    },
+                );
+            }
             let _ = guard.finish()?;
             self.refresh_readers();
+        } else if deferred == 0
+            && out.touched == 0
+            && let (Some(snap), Some((state_min_newest, grace_min_issued))) =
+                (db_snap, clean_bounds)
+        {
+            st.stamp_gc_clean(
+                snap,
+                0,
+                crate::meta::GcCleanStamp {
+                    state_min_newest,
+                    grace_min_issued,
+                    legacy: out.legacy,
+                    legacy_unread: out.legacy_unread,
+                    blocked: out.blocked,
+                    legacy_reads_max,
+                },
+            );
         }
         if vci_core::metrics::on() {
             vci_core::timing_line!(
@@ -1934,6 +1982,103 @@ impl BackendFactory for GitMetaFactory {
     ) -> Result<Arc<dyn AttestationStore>, StoreError> {
         Ok(Arc::new(GitMetaStore::new(self.repo.clone())))
     }
+}
+
+/// Compute `(state_min_newest, grace_min_issued)` over the surviving live keys
+/// after a clean GC pass so `vci_gc_clean` fails closed the instant any
+/// surviving state object reaches its TTL or any grace-kept recordless link
+/// reaches `grace_secs`.
+fn compute_gc_clean_bounds(
+    keys: &crate::gc::Keys,
+    removed_state: &[String],
+    removed_links: &[String],
+    now_secs: i64,
+    grace_secs: i64,
+) -> (i64, i64) {
+    let removed_state_set: std::collections::HashSet<&str> =
+        removed_state.iter().map(String::as_str).collect();
+    let removed_links_set: std::collections::HashSet<&str> =
+        removed_links.iter().map(String::as_str).collect();
+    let mut record_families: std::collections::HashSet<(String, &str)> =
+        std::collections::HashSet::new();
+    let mut record_hints: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (k, _) in &keys.records {
+        let Some((_, signer, _)) = vci_store::parse_key(k) else {
+            continue;
+        };
+        if let Some(h) = vci_store::parse_key_hint(k) {
+            let seg = vci_store::hint_segment(&h);
+            record_families.insert((seg.clone(), signer));
+            record_hints.insert(seg);
+        }
+    }
+    let hint_issued_secs = |seg: &str| -> Option<i64> {
+        let (issued, _) = seg.split_once('.')?;
+        i64::from_str_radix(issued, 16).ok()
+    };
+    let grace_cutoff = now_secs.saturating_sub(grace_secs);
+    let mut grace_min_issued = i64::MAX;
+    let mut state_newest: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
+    for k in &keys.run_object_links {
+        if removed_links_set.contains(k.as_str()) {
+            continue;
+        }
+        let Some((hint, signer, kind, id)) = vci_store::parse_run_object_key(k) else {
+            continue;
+        };
+        let has_rec = record_families.contains(&(hint.to_owned(), signer));
+        let issued = hint_issued_secs(hint);
+        if !has_rec {
+            if let Some(t) = issued
+                && t > grace_cutoff
+            {
+                grace_min_issued = grace_min_issued.min(t);
+            } else {
+                continue;
+            }
+        }
+        if kind == vci_core::ObjectKind::State {
+            let t = issued.unwrap_or(i64::MAX);
+            let e = state_newest.entry(id).or_insert(i64::MIN);
+            *e = (*e).max(t);
+        }
+    }
+    for k in &keys.run_state_links {
+        if removed_links_set.contains(k.as_str()) {
+            continue;
+        }
+        let Some((_, hint, state)) = vci_store::parse_run_state_key(k) else {
+            continue;
+        };
+        let seg = vci_store::hint_segment(&hint);
+        let has_rec = record_hints.contains(&seg);
+        let issued = hint_issued_secs(&seg);
+        if !has_rec {
+            if let Some(t) = issued
+                && t > grace_cutoff
+            {
+                grace_min_issued = grace_min_issued.min(t);
+            } else {
+                continue;
+            }
+        }
+        let t = issued.unwrap_or(i64::MAX);
+        let e = state_newest.entry(state).or_insert(i64::MIN);
+        *e = (*e).max(t);
+    }
+    let mut state_min_newest = i64::MAX;
+    for o in &keys.objects {
+        if o.kind != vci_core::ObjectKind::State {
+            continue;
+        }
+        let obj_key = key::object_key(o.kind, &o.id);
+        if removed_state_set.contains(obj_key.as_str()) {
+            continue;
+        }
+        let newest = state_newest.get(o.id.as_str()).copied().unwrap_or(i64::MIN);
+        state_min_newest = state_min_newest.min(newest);
+    }
+    (state_min_newest, grace_min_issued)
 }
 
 #[cfg(test)]
