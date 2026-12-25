@@ -1420,7 +1420,7 @@ jobs:
       # skip rustup + rust-cache + ws-cache + cargo compilation.
       - name: Prepare prebuilt sqlite/postgres binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-sqlite-postgres-bins-v2 --sqlite-postgres >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-sqlite-postgres-bins-v3 --sqlite-postgres >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2202,7 +2202,7 @@ jobs:
       # deps into a single restore (unit-linux-toolchain-deps-v1).
       - name: Prepare prebuilt unit-linux binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v5 --unit-linux >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v6 --unit-linux >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2481,7 +2481,7 @@ jobs:
       - name: Prepare OpenTelemetry prebuilt binary and demo cache keys
         id: otel-bins-key
         run: |
-          scripts/ci-otel-build.sh bins-key otel-bin-v5 >> "$GITHUB_OUTPUT"
+          scripts/ci-otel-build.sh bins-key otel-bin-v6 >> "$GITHUB_OUTPUT"
           scripts/ci-otel-build.sh demo-key >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: otel-bins-cache
