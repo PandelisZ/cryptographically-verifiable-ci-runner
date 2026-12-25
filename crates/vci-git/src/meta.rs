@@ -1151,20 +1151,15 @@ fn sqlite_file_id_from_meta(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
-static NEXT_SQLITE_CONN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn next_sqlite_conn_id() -> u64 {
-    NEXT_SQLITE_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 static HYDRATE_CACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct HydrateStamp {
     file_id: Option<(u64, u64)>,
-    conn_id: u64,
-    data_version: i64,
-    epoch: u64,
+    db_len: u64,
+    db_change_counter: u32,
+    wal_state: Option<(Option<(u64, u64)>, u64)>,
+    shm_hdr: Option<[u8; 48]>,
 }
 
 struct CachedHydrateState {
@@ -1246,13 +1241,13 @@ fn lookup_hydrate_state(
     (entry.stamp == *stamp).then(|| std::sync::Arc::clone(entry))
 }
 
-fn store_hydrate_state(path: &Utf8Path, state: CachedHydrateState) {
-    // Only publish if no write/invalidation raced after `state.stamp` was read.
-    if HYDRATE_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != state.stamp.epoch {
+fn store_hydrate_state(path: &Utf8Path, read_epoch: u64, state: CachedHydrateState) {
+    // Only publish if no write/invalidation raced after `read_epoch` was sampled.
+    if HYDRATE_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != read_epoch {
         return;
     }
     if let Ok(mut cache) = HYDRATE_STATE_CACHE.lock() {
-        if HYDRATE_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != state.stamp.epoch {
+        if HYDRATE_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != read_epoch {
             return;
         }
         if cache.len() >= 16 && !cache.contains_key(path) {
@@ -1262,23 +1257,60 @@ fn store_hydrate_state(path: &Utf8Path, state: CachedHydrateState) {
     }
 }
 
-fn hydrate_stamp_for_ro(db: &PooledRo) -> Option<HydrateStamp> {
+fn hydrate_stamp_for_ro(db: &PooledRo) -> Option<(HydrateStamp, u64)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
     let epoch = HYDRATE_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-    let data_version: i64 = db
-        .pragma_query_value(None, "data_version", |r| r.get(0))
-        .ok()?;
-    Some(HydrateStamp {
-        file_id: db.file_id,
-        conn_id: db.conn_id,
-        data_version,
+    let mut file = std::fs::File::open(db.path.as_std_path()).ok()?;
+    let meta = file.metadata().ok()?;
+    let file_id = sqlite_file_id_from_meta(&meta);
+    if file_id != db.file_id {
+        return None;
+    }
+    let db_len = meta.len();
+    if db_len < 28 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(24)).ok()?;
+    let mut cc = [0u8; 4];
+    file.read_exact(&mut cc).ok()?;
+    let db_change_counter = u32::from_be_bytes(cc);
+
+    let wal_path = format!("{}-wal", db.path);
+    let wal_state = match std::fs::metadata(&wal_path) {
+        Ok(wm) => Some((sqlite_file_id_from_meta(&wm), wm.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    let shm_hdr = if wal_state.is_some_and(|(_, len)| len > 0) {
+        let shm_path = format!("{}-shm", db.path);
+        let mut sf = std::fs::File::open(&shm_path).ok()?;
+        let mut raw = [0u8; 96];
+        sf.read_exact(&mut raw).ok()?;
+        if raw[..48] != raw[48..96] {
+            return None;
+        }
+        let mut hdr = [0u8; 48];
+        hdr.copy_from_slice(&raw[..48]);
+        Some(hdr)
+    } else {
+        None
+    };
+
+    Some((
+        HydrateStamp {
+            file_id,
+            db_len,
+            db_change_counter,
+            wal_state,
+            shm_hdr,
+        },
         epoch,
-    })
+    ))
 }
 
 struct CachedRoConn {
     path: Utf8PathBuf,
     file_id: Option<(u64, u64)>,
-    conn_id: u64,
     has_all_four: bool,
     conn: rusqlite::Connection,
 }
@@ -1286,14 +1318,12 @@ struct CachedRoConn {
 struct CachedRwConn {
     path: Utf8PathBuf,
     file_id: Option<(u64, u64)>,
-    conn_id: u64,
     conn: rusqlite::Connection,
 }
 
 struct RoScopeState {
     path: Utf8PathBuf,
     file_id: Option<(u64, u64)>,
-    conn_id: u64,
     has_all_four: bool,
     conn: Option<rusqlite::Connection>,
     depth: usize,
@@ -1324,7 +1354,6 @@ impl Drop for RoScopeGuard {
         if let Some(RoScopeState {
             path,
             file_id,
-            conn_id,
             has_all_four,
             conn: Some(conn),
             ..
@@ -1336,7 +1365,6 @@ impl Drop for RoScopeGuard {
                     *slot = Some(CachedRoConn {
                         path,
                         file_id,
-                        conn_id,
                         has_all_four,
                         conn,
                     });
@@ -1349,7 +1377,6 @@ impl Drop for RoScopeGuard {
 pub(crate) struct PooledRo {
     path: Utf8PathBuf,
     file_id: Option<(u64, u64)>,
-    conn_id: u64,
     has_all_four: bool,
     from_rw: bool,
     conn: Option<rusqlite::Connection>,
@@ -1375,7 +1402,6 @@ impl Drop for PooledRo {
                     *slot = Some(CachedRwConn {
                         path: self.path.clone(),
                         file_id: self.file_id,
-                        conn_id: self.conn_id,
                         conn,
                     });
                 }
@@ -1389,7 +1415,6 @@ impl Drop for PooledRo {
                 && state.conn.is_none()
             {
                 state.file_id = self.file_id;
-                state.conn_id = self.conn_id;
                 state.has_all_four = self.has_all_four;
                 state.conn = Some(conn);
                 None
@@ -1403,7 +1428,6 @@ impl Drop for PooledRo {
                 *slot = Some(CachedRoConn {
                     path: self.path.clone(),
                     file_id: self.file_id,
-                    conn_id: self.conn_id,
                     has_all_four: self.has_all_four,
                     conn,
                 });
@@ -1429,7 +1453,6 @@ pub(crate) fn clear_thread_sqlite_caches_for_root(_root: &Utf8Path) {
     SHARED_RW.with(|cell| {
         *cell.borrow_mut() = None;
     });
-    invalidate_hydrate_cache(None);
     clear_config_stamp_cache();
 }
 
@@ -1448,9 +1471,9 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
         let mut s = s.borrow_mut();
         let state = s.as_mut().filter(|st| st.path == path)?;
         let conn = state.conn.take()?;
-        Some((state.file_id, state.conn_id, state.has_all_four, conn))
+        Some((state.file_id, state.has_all_four, conn))
     });
-    if let Some((file_id, conn_id, mut has_all_four, conn)) = from_scope {
+    if let Some((file_id, mut has_all_four, conn)) = from_scope {
         if require_all_four && !has_all_four {
             let (_, all_four) = sqlite_ro_tables(&conn).map_err(|e| sql_err(path, e))?;
             has_all_four = all_four;
@@ -1461,7 +1484,6 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
         return Ok(Some(PooledRo {
             path: path.to_owned(),
             file_id,
-            conn_id,
             has_all_four,
             from_rw: false,
             conn: Some(conn),
@@ -1516,14 +1538,12 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
     if let Some(CachedRwConn {
         path,
         file_id,
-        conn_id,
         conn,
     }) = from_shared_rw
     {
         return Ok(Some(PooledRo {
             path,
             file_id,
-            conn_id,
             has_all_four: true,
             from_rw: true,
             conn: Some(conn),
@@ -1539,7 +1559,6 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
     if let Some(CachedRoConn {
         path,
         file_id,
-        conn_id,
         mut has_all_four,
         conn,
     }) = from_shared
@@ -1554,7 +1573,6 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
         return Ok(Some(PooledRo {
             path,
             file_id,
-            conn_id,
             has_all_four,
             from_rw: false,
             conn: Some(conn),
@@ -1622,7 +1640,6 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
     Ok(Some(PooledRo {
         path: path.to_owned(),
         file_id,
-        conn_id: next_sqlite_conn_id(),
         has_all_four,
         from_rw: opened_rw && has_all_four,
         conn: Some(conn),
@@ -6627,12 +6644,12 @@ impl<'a> AttestStore<'a> {
         // promised, hydration is a guaranteed no-op (warm `vci plan` case where
         // only unchosen older attestations remain `is_promised = 1`).
         let reader = self.reader()?;
-        let pre_info = reader
-            .borrow_db()?
-            .and_then(|(path, db)| hydrate_stamp_for_ro(&db).map(|s| (path.to_owned(), s)));
+        let pre_info = reader.borrow_db()?.and_then(|(path, db)| {
+            hydrate_stamp_for_ro(&db).map(|(s, ep)| (path.to_owned(), s, ep))
+        });
         let cached_state = pre_info
             .as_ref()
-            .and_then(|(path, stamp)| lookup_hydrate_state(path, stamp));
+            .and_then(|(path, stamp, _)| lookup_hydrate_state(path, stamp));
         let mut cache_hit = cached_state.is_some();
         let mut resolved_roots_memo = cached_state
             .as_ref()
@@ -6654,10 +6671,11 @@ impl<'a> AttestStore<'a> {
                           memo_grew: bool,
                           promised: &std::sync::Arc<BTreeSet<Key>>| {
             if (!cache_hit || memo_grew)
-                && let Some((path, stamp)) = pre_info.as_ref()
+                && let Some((path, stamp, read_epoch)) = pre_info.as_ref()
             {
                 store_hydrate_state(
                     path,
+                    *read_epoch,
                     CachedHydrateState::new(
                         stamp.clone(),
                         (**promised).clone(),
@@ -6852,10 +6870,13 @@ impl<'a> AttestStore<'a> {
         // connection reports an unchanged `PRAGMA data_version` and epoch
         // after taking `exchange_lock` (zero concurrent writes in between).
         let reader = self.reader()?;
-        let post_info = reader
-            .borrow_db()?
-            .and_then(|(path, db)| hydrate_stamp_for_ro(&db).map(|s| (path.to_owned(), s)));
-        let unchanged = pre_info.is_some() && pre_info == post_info;
+        let post_info = reader.borrow_db()?.and_then(|(path, db)| {
+            hydrate_stamp_for_ro(&db).map(|(s, ep)| (path.to_owned(), s, ep))
+        });
+        let unchanged = matches!(
+            (&pre_info, &post_info),
+            (Some((p1, s1, _)), Some((p2, s2, _))) if p1 == p2 && s1 == s2
+        );
         let mut ctx = if unchanged {
             HydrateCtx {
                 promised: (*promised_arc).clone(),
@@ -6932,10 +6953,11 @@ impl<'a> AttestStore<'a> {
             }
             if let Ok(reader) = self.reader()
                 && let Ok(Some((path, db))) = reader.borrow_db()
-                && let Some(final_stamp) = hydrate_stamp_for_ro(&db)
+                && let Some((final_stamp, final_epoch)) = hydrate_stamp_for_ro(&db)
             {
                 store_hydrate_state(
                     path,
+                    final_epoch,
                     CachedHydrateState::new(
                         final_stamp,
                         ctx.promised,
@@ -6976,10 +6998,11 @@ impl<'a> AttestStore<'a> {
         }
         if let Ok(reader) = self.reader()
             && let Ok(Some((path, db))) = reader.borrow_db()
-            && let Some(final_stamp) = hydrate_stamp_for_ro(&db)
+            && let Some((final_stamp, final_epoch)) = hydrate_stamp_for_ro(&db)
         {
             store_hydrate_state(
                 path,
+                final_epoch,
                 CachedHydrateState::new(
                     final_stamp,
                     ctx.promised,
@@ -7204,7 +7227,7 @@ impl<'a> AttestStore<'a> {
         }
         let reader = self.reader()?;
         if let Some((path, db)) = reader.borrow_db()?
-            && let Some(stamp) = hydrate_stamp_for_ro(&db)
+            && let Some((stamp, _)) = hydrate_stamp_for_ro(&db)
             && let Some(cached) = lookup_hydrate_state(path, &stamp)
             && !cached.manifests_promised
         {
@@ -7241,7 +7264,7 @@ impl<'a> AttestStore<'a> {
         }
         let reader = self.reader()?;
         if let Some((path, db)) = reader.borrow_db()?
-            && let Some(stamp) = hydrate_stamp_for_ro(&db)
+            && let Some((stamp, _)) = hydrate_stamp_for_ro(&db)
             && let Some(cached) = lookup_hydrate_state(path, &stamp)
             && !ids.iter().any(|id| cached.promised_objects.contains(*id))
         {
@@ -7800,7 +7823,6 @@ impl<'a> AttestStore<'a> {
                     *s = Some(RoScopeState {
                         path,
                         file_id: None,
-                        conn_id: 0,
                         has_all_four: false,
                         conn: None,
                         depth: 1,
@@ -7838,7 +7860,6 @@ impl<'a> AttestStore<'a> {
             *cell.borrow_mut() = Some(CachedRwConn {
                 path,
                 file_id,
-                conn_id: next_sqlite_conn_id(),
                 conn,
             });
         });
@@ -21486,28 +21507,43 @@ mod tests {
         let cons_store = AttestStore::new(&cons_repo);
         assert!(cons_store.fetch(Some("origin")).unwrap().found);
 
-        // R1: hydrate unit A (+ beside objects/manifests because small store).
-        let objs: BTreeSet<&str> = [obj_id].into_iter().collect();
-        let h1 = cons_store
-            .hydrate_units_with_objects(
-                ["tests/a.test.ts"],
-                |cands| (0..cands.len()).collect(),
-                &objs,
-            )
-            .unwrap();
+        // Mirror `vci plan`: main thread already holds a pooled RO connection
+        // (opened during `passing_memos`) while the background R1 thread runs
+        // `hydrate_units_with_objects`.
+        let _ = cons_store.reader().unwrap().borrow_db().unwrap();
+
+        // R1 on a background thread: hydrate unit A (+ beside objects/manifests
+        // because small store), mirroring `vci plan`'s background R1 thread.
+        let consumer_bg = consumer.clone();
+        let h1 = std::thread::spawn(move || {
+            let bg_repo = Repo::discover(&consumer_bg).unwrap();
+            let bg_store = AttestStore::new(&bg_repo);
+            let bg_objs: BTreeSet<&str> = [obj_id].into_iter().collect();
+            bg_store
+                .hydrate_units_with_objects(
+                    ["tests/a.test.ts"],
+                    |cands| (0..cands.len()).collect(),
+                    &bg_objs,
+                )
+                .unwrap()
+        })
+        .join()
+        .unwrap();
         assert_eq!(h1.error, None);
         assert!(h1.resolved >= 1);
 
-        // Cache must now be populated for the current RO stamp and show zero promised
+        // Cache populated by the background R1 thread must be hit cross-thread
+        // from the main thread's RO connection and show zero promised
         // objects/manifests, while unit B remains in `promised_units`.
+        let objs: BTreeSet<&str> = [obj_id].into_iter().collect();
         let db_path = cons_store.db_path().unwrap();
         let stamp_after_r1 = {
             let reader = cons_store.reader().unwrap();
             let (_, db) = reader.borrow_db().unwrap().unwrap();
-            hydrate_stamp_for_ro(&db).unwrap()
+            hydrate_stamp_for_ro(&db).unwrap().0
         };
         let cached = lookup_hydrate_state(&db_path, &stamp_after_r1)
-            .expect("R1 must populate HYDRATE_STATE_CACHE");
+            .expect("R1 on background thread must populate HYDRATE_STATE_CACHE for main thread");
         assert!(!cached.manifests_promised);
         assert!(cached.promised_objects.is_empty());
         assert!(
@@ -21538,8 +21574,8 @@ mod tests {
         let h_obj = cons_store.hydrate_objects([obj_id]).unwrap();
         assert_eq!(h_obj, Hydration::default());
 
-        // External SQLite write (separate connection) changes `PRAGMA data_version`,
-        // invalidating the cached stamp immediately.
+        // External SQLite write (separate connection) changes the WAL/SHM or DB
+        // change-counter stamp, invalidating the cached entry immediately.
         {
             let ext = rusqlite::Connection::open(&db_path).unwrap();
             ext.execute(
@@ -21551,11 +21587,11 @@ mod tests {
         let stamp_after_ext = {
             let reader = cons_store.reader().unwrap();
             let (_, db) = reader.borrow_db().unwrap().unwrap();
-            hydrate_stamp_for_ro(&db).unwrap()
+            hydrate_stamp_for_ro(&db).unwrap().0
         };
         assert_ne!(
-            stamp_after_r1.data_version, stamp_after_ext.data_version,
-            "external write must bump SQLite data_version"
+            stamp_after_r1, stamp_after_ext,
+            "external write must change cross-thread HydrateStamp"
         );
         assert!(
             lookup_hydrate_state(&db_path, &stamp_after_ext).is_none(),
@@ -21576,7 +21612,7 @@ mod tests {
         let stamp_before_put = {
             let reader = cons_store.reader().unwrap();
             let (_, db) = reader.borrow_db().unwrap().unwrap();
-            hydrate_stamp_for_ro(&db).unwrap()
+            hydrate_stamp_for_ro(&db).unwrap().0
         };
         assert!(lookup_hydrate_state(&db_path, &stamp_before_put).is_some());
         cons_store
