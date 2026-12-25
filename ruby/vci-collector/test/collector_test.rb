@@ -5312,6 +5312,57 @@ class CollectorTest < Minitest::Test
     [repo_dir, out_dir].each { |d| FileUtils.rm_rf(d) if d }
   end
 
+  def test_relative_feature_snapshot_load_path_and_buffered_output
+    repo_dir = Dir.mktmpdir("vci-snap-buf-")
+    out_dir = Dir.mktmpdir("vci-snap-buf-out-")
+    FileUtils.mkdir_p(File.join(repo_dir, "lib"))
+    # Generate enough reads (> 32 KiB of JSONL) to cross buffered flush boundary.
+    420.times { |i| File.write(File.join(repo_dir, "lib", "f_#{i}_#{"x" * 60}.txt"), "v#{i}") }
+
+    script = <<~RUBY
+      raise "rel foo" unless VciCollector.relative_feature?("foo")
+      raise "rel .hidden" unless VciCollector.relative_feature?(".hidden")
+      raise "rel ..weird" unless VciCollector.relative_feature?("..weird")
+      raise "abs /" if VciCollector.relative_feature?("/abs/path")
+      raise "rel ./" if VciCollector.relative_feature?("./local")
+      raise "rel ../" if VciCollector.relative_feature?("../up")
+      raise "rel ~" if VciCollector.relative_feature?("~/home")
+
+      $LOAD_PATH.unshift(File.join(#{repo_dir.inspect}, "lib"))
+      VciCollector.compiled_load_path($LOAD_PATH.dup)
+      s1 = VciCollector.snapshot_load_path
+      s2 = VciCollector.snapshot_load_path
+      raise "expected reused snapshot" unless s1.equal?(s2)
+
+      # Mutating $LOAD_PATH in place with the same length must return a fresh snapshot.
+      saved = $LOAD_PATH[0]
+      $LOAD_PATH[0] = File.join(#{repo_dir.inspect}, "other")
+      s3 = VciCollector.snapshot_load_path
+      raise "expected fresh snapshot after in-place replace" if s3.equal?(s1)
+      $LOAD_PATH[0] = saved
+
+      Dir.glob(File.join(#{repo_dir.inspect}, "lib", "f_*.txt")).sort.each { |p| File.read(p) }
+      puts "SNAP_BUF_OK"
+    RUBY
+
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => out_dir,
+      "VCI_ROOT" => repo_dir, "VCI_REPO" => repo_dir, "VCI_TEST_ID" => "snap_buf_test.rb",
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    o, e, s = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: repo_dir)
+    assert s.success?, "stdout:\n#{o}\nstderr:\n#{e}"
+    assert_includes o, "SNAP_BUF_OK"
+    jsonl = Dir.glob(File.join(out_dir, "*.jsonl")).first
+    assert jsonl, "expected output jsonl"
+    assert_operator File.size(jsonl), :>, 32_768
+    recs = File.readlines(jsonl).map { |l| JSON.parse(l) }
+    reads = recs.select { |r| r["kind"] == "read" && r["path"].to_s.include?("/lib/f_") }
+    assert_equal 420, reads.size
+  ensure
+    [repo_dir, out_dir].each { |d| FileUtils.rm_rf(d) if d }
+  end
+
   # A batch file's output lines as vci reads them (rails.rs, read_batch):
   # when they name the lines the files of their boot share, those lines
   # (their content as named, but those dropped), then the file's own.
