@@ -22,7 +22,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -165,8 +165,7 @@ pub(crate) fn try_local_push(
     ) || !matches!(
         gix_read::config_get(root, &format!("remote.{remote_name}.pushurl")),
         Some(None)
-    ) || !matches!(gix_read::has_url_instead_of(root, remote_url), Some(false))
-    {
+    ) {
         return None;
     }
     let remote_path = resolve_local_remote(root, remote_url)?;
@@ -186,6 +185,24 @@ pub(crate) fn try_local_push(
     let mut stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
     let mut reader = BufReader::new(stdout);
+
+    // Overlap local pack construction with `git receive-pack` process boot:
+    // when `expected_old` matches the remote's advertised ref and no other
+    // advertised ref intersects the packed commit chain, the pack is
+    // bit-for-bit identical and ready to stream immediately after the ref
+    // advertisement arrives.
+    let prebuilt_pack: Option<(&str, Vec<u8>, Vec<String>)> = expected_old
+        .filter(|exp| !exp.is_empty() && *exp != ZERO_OID && *exp != pushed)
+        .and_then(|exp| {
+            gix_read::build_push_pack_with_commits(
+                root,
+                pushed,
+                &[exp],
+                MAX_PUSH_OBJECTS,
+                MAX_PUSH_BYTES,
+            )
+            .map(|(pack, commits)| (exp, pack, commits))
+        });
 
     let abort_child = |mut stdin: std::process::ChildStdin, mut child: std::process::Child| {
         let _ = stdin.write_all(b"0000");
@@ -262,26 +279,40 @@ pub(crate) fn try_local_push(
         }
     }
 
-    // Build the pack excluding `advertised_old` first (so orphan rewrites diff
-    // against it) and all other advertised refs on the remote.
-    let mut exclude_refs: Vec<&str> = Vec::with_capacity(advertised.len() + 1);
-    if advertised_old != ZERO_OID {
-        exclude_refs.push(advertised_old);
-    }
-    for oid in advertised.values() {
-        if oid != ZERO_OID && oid != advertised_old {
-            exclude_refs.push(oid.as_str());
+    // Reuse the overlapped pack when `advertised_old == exp` and no other
+    // advertised ref matches a commit inside the pack; otherwise build against
+    // the full advertised ref set.
+    let reused_pack = prebuilt_pack.and_then(|(exp, pack, commits)| {
+        let ok = advertised_old == exp
+            && !advertised
+                .values()
+                .any(|oid| oid != advertised_old && commits.iter().any(|c| c == oid));
+        ok.then_some(pack)
+    });
+    let pack = match reused_pack {
+        Some(pack) => pack,
+        None => {
+            let mut exclude_refs: Vec<&str> = Vec::with_capacity(advertised.len() + 1);
+            if advertised_old != ZERO_OID {
+                exclude_refs.push(advertised_old);
+            }
+            for oid in advertised.values() {
+                if oid != ZERO_OID && oid != advertised_old {
+                    exclude_refs.push(oid.as_str());
+                }
+            }
+            let Some(pack) = gix_read::build_push_pack(
+                root,
+                pushed,
+                &exclude_refs,
+                MAX_PUSH_OBJECTS,
+                MAX_PUSH_BYTES,
+            ) else {
+                abort_child(stdin, child);
+                return None;
+            };
+            pack
         }
-    }
-    let Some(pack) = gix_read::build_push_pack(
-        root,
-        pushed,
-        &exclude_refs,
-        MAX_PUSH_OBJECTS,
-        MAX_PUSH_BYTES,
-    ) else {
-        abort_child(stdin, child);
-        return None;
     };
 
     let quiet = if caps.contains("quiet") { " quiet" } else { "" };
@@ -2363,14 +2394,7 @@ struct H2Session {
 
 impl H2Session {
     async fn connect(target: &HttpsTarget) -> Result<Self, String> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let connector = tokio_rustls::TlsConnector::from(crate::fetch_blob::h2_tls_client_config());
         let tcp = tokio::time::timeout(
             HTTP_TIMEOUT,
             tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
@@ -2378,6 +2402,7 @@ impl H2Session {
         .await
         .map_err(|_| "connect timed out".to_owned())?
         .map_err(|e| e.to_string())?;
+        let _ = tcp.set_nodelay(true);
         let name = rustls::pki_types::ServerName::try_from(target.host.clone())
             .map_err(|e| e.to_string())?;
         let tls = tokio::time::timeout(HTTP_TIMEOUT, connector.connect(name, tcp))
