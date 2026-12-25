@@ -645,6 +645,22 @@ pub(crate) struct DirectProbeOutput {
     pub pending_base_cache: Option<PendingBaseRubyCache>,
 }
 
+#[derive(Debug, Clone)]
+struct SpeculativeBundleWork {
+    hint_api_ver: String,
+    hint_pref_platforms: Vec<String>,
+    selected: BTreeMap<String, LockSpec>,
+    vendor_gem_paths: BTreeSet<String>,
+    vendor_spec_files: BTreeSet<String>,
+    vendor_gem_dirs_by_name: BTreeMap<String, PathBuf>,
+    vendor_spec_files_by_name: BTreeMap<String, PathBuf>,
+    vendor_gem_path_stats: BTreeMap<String, StatFingerprint>,
+    vendor_spec_file_stats: BTreeMap<String, StatFingerprint>,
+    remaining_spec_names: Vec<String>,
+    tz_result: Option<(String, Vec<String>)>,
+    tz_stats: BTreeMap<String, StatFingerprint>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DirectRubyOutput {
@@ -674,6 +690,8 @@ struct DirectRubyOutput {
     ext_files_canonical: bool,
     #[serde(skip)]
     extra_canonical_dirs: Vec<PathBuf>,
+    #[serde(skip)]
+    speculative_bundle: Option<SpeculativeBundleWork>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -920,18 +938,31 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         return None;
     }
 
+    // Fail-closed consumption of speculative vendored-bundle work overlapped
+    // with `BASE_RUBY_INFLIGHT`: reuse only when `ruby_api_version` and the
+    // full `preferred_platforms` list match verbatim.
+    let matched_spec_bundle = ruby_out.speculative_bundle.take().filter(|sb| {
+        sb.hint_api_ver == ruby_out.ruby_api_version && sb.hint_pref_platforms == pref_platforms
+    });
+
     // Compute reachable transitive closure from Gemfile dependencies for this
     // platform, plus Bundler at `BUNDLED WITH`.
-    let mut selected = resolve_reachable_specs(&static_gemfile, &lock, &pref_platforms)?;
-    selected.insert(
-        "bundler".to_owned(),
-        LockSpec {
-            name: "bundler".to_owned(),
-            version: lock.bundled_with.clone(),
-            platform: "ruby".to_owned(),
-            deps: Vec::new(),
-        },
-    );
+    let (selected, spec_bundle_for_verify) = if let Some(mut sb) = matched_spec_bundle {
+        let sel = std::mem::take(&mut sb.selected);
+        (sel, Some(sb))
+    } else {
+        let mut sel = resolve_reachable_specs(&static_gemfile, &lock, &pref_platforms)?;
+        sel.insert(
+            "bundler".to_owned(),
+            LockSpec {
+                name: "bundler".to_owned(),
+                version: lock.bundled_with.clone(),
+                platform: "ruby".to_owned(),
+                deps: Vec::new(),
+            },
+        );
+        (sel, None)
+    };
 
     // If sqlite3 was autorequired, verify Ruby loaded the exact selected spec
     // and reported SQLITE_LOADED_VERSION.
@@ -946,14 +977,38 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
     }
 
     // Verify every selected spec exists on disk and gather cache_deps.
-    let verified = verify_specs_on_disk(
-        &selected,
-        &bundle_cfg,
-        &ruby_out.ruby_api_version,
-        &ruby_out.default_gem_dir,
-        input.env,
-        &ruby_out.precomputed_stats,
-    )?;
+    let (verified, precomputed_tz) = if let Some(sb) = spec_bundle_for_verify {
+        for (k, v) in sb.tz_stats {
+            ruby_out.precomputed_stats.entry(k).or_insert(v);
+        }
+        let tz_opt = sb.tz_result;
+        let verified = finish_verify_specs_on_disk(
+            &selected,
+            sb.vendor_gem_paths,
+            sb.vendor_spec_files,
+            sb.vendor_gem_dirs_by_name,
+            sb.vendor_spec_files_by_name,
+            sb.vendor_gem_path_stats,
+            sb.vendor_spec_file_stats,
+            &sb.remaining_spec_names,
+            &bundle_cfg,
+            &ruby_out.ruby_api_version,
+            &ruby_out.default_gem_dir,
+            input.env,
+            &ruby_out.precomputed_stats,
+        )?;
+        (verified, tz_opt)
+    } else {
+        let verified = verify_specs_on_disk(
+            &selected,
+            &bundle_cfg,
+            &ruby_out.ruby_api_version,
+            &ruby_out.default_gem_dir,
+            input.env,
+            &ruby_out.precomputed_stats,
+        )?;
+        (verified, None)
+    };
 
     // Compute Rails, runner, tz, and libs strings matching vci_probe.rb.
     let rails_version = selected
@@ -963,11 +1018,15 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
 
     let runner_version = compute_runner_version(&selected);
     let (tz_source, zoneinfo_files) = if input.rails_app {
-        compute_tz_source(
-            &selected,
-            &verified.gem_dirs_by_name,
-            &mut ruby_out.precomputed_stats,
-        )?
+        if let Some(tz) = precomputed_tz {
+            tz
+        } else {
+            compute_tz_source(
+                &selected,
+                &verified.gem_dirs_by_name,
+                &mut ruby_out.precomputed_stats,
+            )?
+        }
     } else {
         (String::new(), Vec::new())
     };
@@ -2299,6 +2358,190 @@ fn verify_specs_on_disk(
     env: &ChildEnv,
     precomputed_stats: &BTreeMap<String, StatFingerprint>,
 ) -> Option<VerifiedSpecs> {
+    verify_specs_on_disk_impl(
+        selected,
+        bundle_cfg,
+        api_ver,
+        default_gem_dir,
+        env,
+        precomputed_stats,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_verify_specs_on_disk(
+    selected: &BTreeMap<String, LockSpec>,
+    mut gem_paths_set: BTreeSet<String>,
+    mut spec_files_set: BTreeSet<String>,
+    mut gem_dirs_by_name: BTreeMap<String, PathBuf>,
+    mut spec_files_by_name: BTreeMap<String, PathBuf>,
+    mut gem_path_stats: BTreeMap<String, StatFingerprint>,
+    mut spec_file_stats: BTreeMap<String, StatFingerprint>,
+    remaining_spec_names: &[String],
+    bundle_cfg: &BundleConfig,
+    api_ver: &str,
+    default_gem_dir: &str,
+    env: &ChildEnv,
+    precomputed_stats: &BTreeMap<String, StatFingerprint>,
+) -> Option<VerifiedSpecs> {
+    if api_ver.is_empty() || default_gem_dir.is_empty() {
+        return None;
+    }
+    if !remaining_spec_names.is_empty() {
+        let mut remaining = BTreeMap::new();
+        for name in remaining_spec_names {
+            let spec = selected.get(name)?;
+            remaining.insert(name.clone(), spec.clone());
+        }
+        let rem = verify_specs_on_disk_impl(
+            &remaining,
+            bundle_cfg,
+            api_ver,
+            default_gem_dir,
+            env,
+            precomputed_stats,
+            true,
+        )?;
+        gem_paths_set.extend(rem.gem_paths);
+        spec_files_set.extend(rem.spec_files);
+        gem_dirs_by_name.extend(rem.gem_dirs_by_name);
+        spec_files_by_name.extend(rem.spec_files_by_name);
+        gem_path_stats.extend(rem.gem_path_stats);
+        spec_file_stats.extend(rem.spec_file_stats);
+    }
+    Some(VerifiedSpecs {
+        gem_paths: gem_paths_set.into_iter().collect(),
+        spec_files: spec_files_set.into_iter().collect(),
+        gem_dirs_by_name,
+        spec_files_by_name,
+        gem_path_stats,
+        spec_file_stats,
+    })
+}
+
+/// Pre-verify specs present under `<bundle_path>/ruby/<api_ver>` via batched
+/// `read_dir_kinds` so a waiting sibling probe (`rspec`) can finish its
+/// vendored-bundle verification while blocked on `BASE_RUBY_INFLIGHT`.
+#[cfg(unix)]
+#[allow(clippy::type_complexity)]
+fn preverify_vendor_root_specs(
+    selected: &BTreeMap<String, LockSpec>,
+    vendor_root: &Path,
+    precomputed_stats: &BTreeMap<String, StatFingerprint>,
+) -> Option<(
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeMap<String, PathBuf>,
+    BTreeMap<String, PathBuf>,
+    BTreeMap<String, StatFingerprint>,
+    BTreeMap<String, StatFingerprint>,
+    Vec<String>,
+)> {
+    if selected.len() < 3 {
+        return None;
+    }
+    let smap = read_dir_kinds(&vendor_root.join("specifications"))?;
+    let gmap = read_dir_kinds(&vendor_root.join("gems"));
+
+    let mut gem_paths_set = BTreeSet::new();
+    let mut spec_files_set = BTreeSet::new();
+    let mut gem_dirs_by_name = BTreeMap::new();
+    let mut spec_files_by_name = BTreeMap::new();
+    let mut gem_path_stats = BTreeMap::new();
+    let mut spec_file_stats = BTreeMap::new();
+    let mut remaining_spec_names = Vec::new();
+
+    for spec in selected.values() {
+        let full_name = spec.full_name();
+        let spec_filename = format!("{full_name}.gemspec");
+        let spec_file = vendor_root.join("specifications").join(&spec_filename);
+        let gem_dir = vendor_root.join("gems").join(&full_name);
+
+        let spec_ok_and_stat: Option<Option<StatFingerprint>> =
+            match smap.get(OsStr::new(&spec_filename)) {
+                Some(DirEntryKind::RegularFile) => {
+                    let spec_s_cand = spec_file.to_string_lossy();
+                    Some(precomputed_stats.get(spec_s_cand.as_ref()).cloned())
+                }
+                Some(DirEntryKind::Other) => {
+                    let spec_s_cand = spec_file.to_string_lossy();
+                    let st = precomputed_stats
+                        .get(spec_s_cand.as_ref())
+                        .cloned()
+                        .or_else(|| stat_fingerprint(&spec_file));
+                    st.filter(|s| stat_is_regular_file(s, &spec_file)).map(Some)
+                }
+                _ => None,
+            };
+        let mut matched = false;
+        if let Some(spec_st_opt) = spec_ok_and_stat {
+            let dir_ok_and_stat: Option<Option<StatFingerprint>> = if let Some(gmap) = gmap.as_ref()
+            {
+                match gmap.get(OsStr::new(&full_name)) {
+                    Some(DirEntryKind::Directory) => {
+                        let dir_s_cand = gem_dir.to_string_lossy();
+                        Some(precomputed_stats.get(dir_s_cand.as_ref()).cloned())
+                    }
+                    Some(DirEntryKind::Other) => {
+                        let dir_s_cand = gem_dir.to_string_lossy();
+                        let st = precomputed_stats
+                            .get(dir_s_cand.as_ref())
+                            .cloned()
+                            .or_else(|| stat_fingerprint(&gem_dir));
+                        st.filter(|s| stat_is_directory(s, &gem_dir)).map(Some)
+                    }
+                    _ => None,
+                }
+            } else {
+                let dir_s_cand = gem_dir.to_string_lossy();
+                let st = precomputed_stats
+                    .get(dir_s_cand.as_ref())
+                    .cloned()
+                    .or_else(|| stat_fingerprint(&gem_dir));
+                st.filter(|s| stat_is_directory(s, &gem_dir)).map(Some)
+            };
+            if let Some(dir_st_opt) = dir_ok_and_stat {
+                let spec_s = spec_file.to_string_lossy().into_owned();
+                let dir_s = gem_dir.to_string_lossy().into_owned();
+                if let Some(st) = spec_st_opt {
+                    spec_file_stats.insert(spec_s.clone(), st);
+                }
+                if let Some(st) = dir_st_opt {
+                    gem_path_stats.insert(dir_s.clone(), st);
+                }
+                spec_files_set.insert(spec_s);
+                gem_paths_set.insert(dir_s);
+                spec_files_by_name.insert(spec.name.clone(), spec_file);
+                gem_dirs_by_name.insert(spec.name.clone(), gem_dir);
+                matched = true;
+            }
+        }
+        if !matched {
+            remaining_spec_names.push(spec.name.clone());
+        }
+    }
+
+    Some((
+        gem_paths_set,
+        spec_files_set,
+        gem_dirs_by_name,
+        spec_files_by_name,
+        gem_path_stats,
+        spec_file_stats,
+        remaining_spec_names,
+    ))
+}
+
+fn verify_specs_on_disk_impl(
+    selected: &BTreeMap<String, LockSpec>,
+    bundle_cfg: &BundleConfig,
+    api_ver: &str,
+    default_gem_dir: &str,
+    env: &ChildEnv,
+    precomputed_stats: &BTreeMap<String, StatFingerprint>,
+    skip_vendor_root: bool,
+) -> Option<VerifiedSpecs> {
     if api_ver.is_empty() || default_gem_dir.is_empty() {
         return None;
     }
@@ -2310,7 +2553,7 @@ fn verify_specs_on_disk(
         }
     };
 
-    if let Some(bp) = bundle_cfg.path.as_ref() {
+    if !skip_vendor_root && let Some(bp) = bundle_cfg.path.as_ref() {
         push_unique(&mut all_roots, bp.join("ruby").join(api_ver));
     }
 
@@ -3193,8 +3436,8 @@ fn blake3_file_hex_cached(path: &Path, st: &StatFingerprint) -> Option<String> {
     {
         return Some(digest.clone());
     }
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() as u64 != st.size {
+    let (actual_st, bytes) = read_regular_file_with_stat(path)?;
+    if actual_st != *st || bytes.len() as u64 != st.size {
         return None;
     }
     let got = vci_core::blake3_hex(&bytes);
@@ -6227,6 +6470,41 @@ mod native_ruby_elf {
         symoffset: usize,
         buckets_off: usize,
         chains_off: usize,
+        /// Exact `.dynsym` symbol count derived from `DT_GNU_HASH` buckets and
+        /// chains when opened in `DynsymMode::Full`.
+        dynsym_count: Option<usize>,
+    }
+
+    fn gnu_hash_dynsym_count(
+        gh: &[u8],
+        nbuckets: usize,
+        symoffset: usize,
+        buckets_off: usize,
+        chains_off: usize,
+    ) -> Option<usize> {
+        let mut max_sym = 0usize;
+        for b in 0..nbuckets {
+            let sym = read_u32_le(gh, buckets_off + b * 4)? as usize;
+            if sym > max_sym {
+                max_sym = sym;
+            }
+        }
+        if max_sym == 0 {
+            return Some(symoffset);
+        }
+        if max_sym < symoffset {
+            return None;
+        }
+        let mut sym_idx = max_sym;
+        loop {
+            let chain_off =
+                chains_off.checked_add(sym_idx.checked_sub(symoffset)?.checked_mul(4)?)?;
+            let chain = read_u32_le(gh, chain_off)?;
+            if (chain & 1) != 0 {
+                return sym_idx.checked_add(1);
+            }
+            sym_idx = sym_idx.checked_add(1)?;
+        }
     }
 
     fn gnu_hash_name(name: &str) -> u32 {
@@ -6485,11 +6763,12 @@ mod native_ruby_elf {
                         Some(())
                     };
 
-                // Fast path for `DynsymMode::Lookup`: load contiguous
-                // `.gnu.hash` + `.dynsym` + `.dynstr` in at most 1 `pread`
-                // (0 when inside the 8 KiB head buffer, e.g. `libyaml`),
-                // completely avoiding the far-end `e_shoff` seek on `libruby.so`.
-                if mode == DynsymMode::Lookup
+                // Fast path for `DynsymMode::Lookup` and `DynsymMode::Full`:
+                // load contiguous `.gnu.hash` + `.dynsym` + `.dynstr` in at
+                // most 1 `pread` (0 when inside the 8 KiB head buffer, e.g.
+                // `libyaml`), avoiding far-end `e_shoff` seeks on both
+                // `libruby.so` (21 MiB) and `sqlite3_native.so` (1.22 MiB).
+                if matches!(mode, DynsymMode::Lookup | DynsymMode::Full)
                     && let (Some(gh_v), Some(sym_v), Some(ent_sz), Some(str_v), Some(str_sz)) = (
                         gnu_hash_vaddr,
                         symtab_vaddr,
@@ -6528,22 +6807,41 @@ mod native_ruby_elf {
                         && let Some(chains_off) = buckets_off.checked_add(nb.checked_mul(4)?)
                         && chains_off <= gh_len
                     {
-                        if any_str {
-                            populate_dyn_strings(&mut elf, &blob[str_rel..], 0)?;
+                        let dynsym_count = if mode == DynsymMode::Full {
+                            gnu_hash_dynsym_count(
+                                &blob[..gh_len],
+                                nb,
+                                symoff,
+                                buckets_off,
+                                chains_off,
+                            )
+                            .filter(|&count| {
+                                count
+                                    .checked_mul(ent_sz)
+                                    .is_some_and(|bytes| bytes <= str_rel - sym_rel)
+                            })
+                        } else {
+                            None
+                        };
+                        if mode == DynsymMode::Lookup || dynsym_count.is_some() {
+                            if any_str {
+                                populate_dyn_strings(&mut elf, &blob[str_rel..], 0)?;
+                            }
+                            elf.gnu_hash = Some(GnuHashTable {
+                                blob,
+                                gh_len,
+                                sym_start: sym_rel,
+                                sym_end: str_rel,
+                                str_start: str_rel,
+                                nbuckets: nb,
+                                symoffset: symoff,
+                                buckets_off,
+                                chains_off,
+                                dynsym_count,
+                            });
+                            elf.dynsym_entsize = ent_sz;
+                            dynsym_loaded = true;
                         }
-                        elf.gnu_hash = Some(GnuHashTable {
-                            blob,
-                            gh_len,
-                            sym_start: sym_rel,
-                            sym_end: str_rel,
-                            str_start: str_rel,
-                            nbuckets: nb,
-                            symoffset: symoff,
-                            buckets_off,
-                            chains_off,
-                        });
-                        elf.dynsym_entsize = ent_sz;
-                        dynsym_loaded = true;
                     }
                 }
 
@@ -6828,6 +7126,36 @@ mod native_ruby_elf {
 
         fn any_dynsym_name<F: Fn(&str) -> bool>(&self, pred: F) -> bool {
             if self.dynsym_entsize == 0 {
+                return false;
+            }
+            if let Some(gh) = self.gnu_hash.as_ref()
+                && let Some(count) = gh.dynsym_count
+            {
+                let Some(byte_len) = count.checked_mul(self.dynsym_entsize) else {
+                    return false;
+                };
+                let Some(end) = gh.sym_start.checked_add(byte_len) else {
+                    return false;
+                };
+                if end > gh.sym_end {
+                    return false;
+                }
+                let dynsym = &gh.blob[gh.sym_start..end];
+                let dynstr = &gh.blob[gh.str_start..];
+                let mut cur = 0usize;
+                while cur + self.dynsym_entsize <= dynsym.len() {
+                    let Some(st_name) =
+                        read_u32_le(dynsym, cur).and_then(|v| usize::try_from(v).ok())
+                    else {
+                        break;
+                    };
+                    cur += self.dynsym_entsize;
+                    if let Some(name) = read_cstr(dynstr, st_name, 256)
+                        && pred(name)
+                    {
+                        return true;
+                    }
+                }
                 return false;
             }
             let mut cur = 0usize;
@@ -8375,25 +8703,14 @@ mod native_ruby_elf {
         })
     }
 
-    fn sqlite_so_needs_blake3(
-        so_canon: &Path,
-        project_dir: &Utf8Path,
-        repo_root: &Utf8Path,
-        cache_disabled: bool,
-    ) -> bool {
-        !cache_disabled
-            && (so_canon.starts_with(repo_root.as_std_path())
-                || so_canon.starts_with(project_dir.as_std_path()))
-    }
-
     struct SpeculativeWorkArgs<'a> {
         project_dir: &'a Utf8Path,
         repo_root: &'a Utf8Path,
         project_dir_canonical: bool,
+        rails_app: bool,
         bundle_cfg: &'a BundleConfig,
         sqlite_autoreq: bool,
         sqlite_candidates: &'a str,
-        cache_disabled: bool,
         env: &'a ChildEnv,
         hint_api_ver: &'a str,
         hint_minor_ver: &'a str,
@@ -8413,13 +8730,14 @@ mod native_ruby_elf {
         hint_minor_ver: String,
         hint_arch: &'static str,
         sqlite: Option<SpeculativeSqliteResult>,
+        bundle_work: Option<SpeculativeBundleWork>,
         precomputed_stats: BTreeMap<String, StatFingerprint>,
     }
 
     fn run_speculative_work(args: &SpeculativeWorkArgs<'_>) -> Option<SpeculativeWorkResult> {
         // Speculative probing only runs for vendored/path bundles where the
         // gem root does not depend on Ruby's `default_gem_dir`.
-        args.bundle_cfg.path.as_ref()?;
+        let bundle_path = args.bundle_cfg.path.as_ref()?;
         let hint_arch = "x86_64-linux";
         let mut precomputed_stats: BTreeMap<String, StatFingerprint> = BTreeMap::new();
 
@@ -8459,13 +8777,11 @@ mod native_ruby_elf {
                     args.hint_minor_ver,
                     &mut canon_cache,
                 )?;
-                let need_blake3 = sqlite_so_needs_blake3(
-                    &so_canon,
-                    args.project_dir,
-                    args.repo_root,
-                    args.cache_disabled,
-                );
-                let so_elf = inspect_sqlite_native_so(&so_canon, need_blake3).ok()?;
+                // Targeted `DT_GNU_HASH` + `.rodata` ELF inspection only on the
+                // foreground critical path; full `sqlite3_native.so` BLAKE3
+                // hashing runs asynchronously in `spawn_cache_write` (fail-closed
+                // against `so_elf.stat`).
+                let so_elf = inspect_sqlite_native_so(&so_canon, false).ok()?;
                 let canon_dirs = canon_cache.export_dir_mappings();
                 Some(SpeculativeSqliteResult {
                     located,
@@ -8479,12 +8795,71 @@ mod native_ruby_elf {
             None
         };
 
-        // Speculative work runs only `sqlite3` single-pass ELF + BLAKE3 probing
-        // while overlapping `probe_base_ruby`; `verify_specs_on_disk` uses a
-        // single batched `read_dir` (`getdents64`) pass instead of per-gem `statx`.
-        let _ = args.spec_inputs;
+        // Overlap independent `Gemfile.lock` transitive closure, vendored
+        // `vendor/bundle/ruby/<api_ver>` verification, and `tzinfo` resolution
+        // while a waiting sibling probe (`rspec`) blocks on `BASE_RUBY_INFLIGHT`.
+        // Consumed fail-closed only when `ruby_api_version` and the full
+        // `preferred_platforms` list match verbatim.
+        let bundle_work = args.spec_inputs.and_then(|(gf, lock)| {
+            let hint_pref_platforms = vec![
+                "x86_64-linux-gnu".to_owned(),
+                "x86_64-linux".to_owned(),
+                "ruby".to_owned(),
+            ];
+            if !lock
+                .platforms
+                .iter()
+                .any(|p| hint_pref_platforms.iter().any(|cand| cand == p))
+            {
+                return None;
+            }
+            let mut selected = resolve_reachable_specs(gf, lock, &hint_pref_platforms)?;
+            selected.insert(
+                "bundler".to_owned(),
+                LockSpec {
+                    name: "bundler".to_owned(),
+                    version: lock.bundled_with.clone(),
+                    platform: "ruby".to_owned(),
+                    deps: Vec::new(),
+                },
+            );
+            let vendor_root = bundle_path.join("ruby").join(args.hint_api_ver);
+            let (
+                vendor_gem_paths,
+                vendor_spec_files,
+                vendor_gem_dirs_by_name,
+                vendor_spec_files_by_name,
+                vendor_gem_path_stats,
+                vendor_spec_file_stats,
+                remaining_spec_names,
+            ) = preverify_vendor_root_specs(&selected, &vendor_root, &precomputed_stats)?;
+            let mut tz_stats = BTreeMap::new();
+            let tz_result = if !args.rails_app || !selected.contains_key("tzinfo") {
+                Some((String::new(), Vec::new()))
+            } else if !selected.contains_key("tzinfo-data")
+                || vendor_gem_dirs_by_name.contains_key("tzinfo-data")
+            {
+                compute_tz_source(&selected, &vendor_gem_dirs_by_name, &mut tz_stats)
+            } else {
+                None
+            };
+            Some(SpeculativeBundleWork {
+                hint_api_ver: args.hint_api_ver.to_owned(),
+                hint_pref_platforms,
+                selected,
+                vendor_gem_paths,
+                vendor_spec_files,
+                vendor_gem_dirs_by_name,
+                vendor_spec_files_by_name,
+                vendor_gem_path_stats,
+                vendor_spec_file_stats,
+                remaining_spec_names,
+                tz_result,
+                tz_stats,
+            })
+        });
 
-        if sqlite.is_none() && precomputed_stats.is_empty() {
+        if sqlite.is_none() && bundle_work.is_none() && precomputed_stats.is_empty() {
             return None;
         }
         Some(SpeculativeWorkResult {
@@ -8492,6 +8867,7 @@ mod native_ruby_elf {
             hint_minor_ver: args.hint_minor_ver.to_owned(),
             hint_arch,
             sqlite,
+            bundle_work,
             precomputed_stats,
         })
     }
@@ -8627,43 +9003,19 @@ mod native_ruby_elf {
             guard.complete(None);
             return Err("ld_cache_parse");
         };
-        // Overlap single-pass `sqlite3_native.so` read + in-memory ELF parse +
-        // BLAKE3 hash with `probe_base_ruby` (`libruby.so` / `libyaml` / system
-        // DSO inspection) on a scoped worker thread when at least 2 CPUs are
-        // available and `sqlite3` is autorequired. Wake co-located sibling
-        // probes as soon as `probe_base_ruby` completes.
-        let (resolved, own_spec) = if let Some(sa) = spec_args.filter(|a| a.sqlite_autoreq)
-            && cached_available_parallelism() >= 2
-        {
-            let mut base_out: Result<Arc<BaseRubyResolved>, &'static str> = Err("uninitialized");
-            let mut spec_out: Option<SpeculativeWorkResult> = None;
-            std::thread::scope(|s| {
-                let h = s.spawn(|| run_speculative_work(sa));
-                match probe_base_ruby(ruby_bin, &ld_cache) {
-                    Ok(r) => {
-                        let arc = Arc::new(r);
-                        guard.complete(Some(Arc::clone(&arc)));
-                        base_out = Ok(arc);
-                    }
-                    Err(reason) => {
-                        guard.complete(None);
-                        base_out = Err(reason);
-                    }
-                }
-                spec_out = h.join().ok().flatten();
-            });
-            (base_out?, spec_out)
-        } else {
-            let arc = match probe_base_ruby(ruby_bin, &ld_cache) {
-                Ok(r) => Arc::new(r),
-                Err(reason) => {
-                    guard.complete(None);
-                    return Err(reason);
-                }
-            };
-            guard.complete(Some(Arc::clone(&arc)));
-            (arc, None)
+        // Run `probe_base_ruby` inline on the owner thread and wake any
+        // waiting sibling probes (`rspec`) immediately; foreground
+        // `sqlite3_native.so` inspection uses targeted `DT_GNU_HASH` `pread`s
+        // (~20 KiB) with BLAKE3 deferred to `spawn_cache_write`, avoiding an
+        // extra thread spawn and 4-vCPU contention on `all_21u`.
+        let resolved = match probe_base_ruby(ruby_bin, &ld_cache) {
+            Ok(r) => Arc::new(r),
+            Err(reason) => {
+                guard.complete(None);
+                return Err(reason);
+            }
         };
+        guard.complete(Some(Arc::clone(&resolved)));
         let pending = (!cache_dirs.is_empty()).then(|| PendingBaseRubyCache {
             cache_dirs,
             cache_key,
@@ -8675,7 +9027,7 @@ mod native_ruby_elf {
             base_ext_stats: resolved.base_ext_stats.clone(),
             data: resolved.data.clone(),
         });
-        Ok((resolved, pending, "hit_elf", own_spec))
+        Ok((resolved, pending, "hit_elf", None))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8735,7 +9087,6 @@ mod native_ruby_elf {
             fallback!("ld_cache_stat");
         };
 
-        let cache_disabled = probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE");
         let spec_args = if (sqlite_autoreq || spec_inputs.is_some())
             && bundle_cfg.path.is_some()
             && let Some((hint_api_ver, hint_minor_ver)) = ruby_version_hint
@@ -8744,10 +9095,10 @@ mod native_ruby_elf {
                 project_dir: input.project_dir,
                 repo_root: input.repo_root,
                 project_dir_canonical,
+                rails_app: input.rails_app,
                 bundle_cfg,
                 sqlite_autoreq,
                 sqlite_candidates,
-                cache_disabled,
                 env: input.env,
                 hint_api_ver,
                 hint_minor_ver,
@@ -8782,13 +9133,13 @@ mod native_ruby_elf {
                 && s.hint_minor_ver == base.minor_ver
                 && s.hint_arch == base.arch
         });
-        let matched_sqlite = if let Some(work) = matched_work {
+        let (matched_sqlite, matched_bundle_work) = if let Some(work) = matched_work {
             for (k, v) in work.precomputed_stats {
                 precomputed_stats.entry(k).or_insert(v);
             }
-            work.sqlite
+            (work.sqlite, work.bundle_work)
         } else {
-            None
+            (None, None)
         };
 
         // Inspect sqlite3_native.so when sqlite3 is autorequired using targeted `pread`
@@ -8842,13 +9193,7 @@ mod native_ruby_elf {
                 ) else {
                     fallback!("sqlite_so_missing");
                 };
-                let need_blake3 = sqlite_so_needs_blake3(
-                    &so_canon,
-                    input.project_dir,
-                    input.repo_root,
-                    cache_disabled,
-                );
-                let so_elf = match inspect_sqlite_native_so(&so_canon, need_blake3) {
+                let so_elf = match inspect_sqlite_native_so(&so_canon, false) {
                     Ok(e) => e,
                     Err(_reason) => fallback!(_reason),
                 };
@@ -9076,6 +9421,7 @@ mod native_ruby_elf {
                 precomputed_stats,
                 ext_files_canonical,
                 extra_canonical_dirs,
+                speculative_bundle: matched_bundle_work,
             },
             pending_base_cache,
         ))
@@ -10349,6 +10695,7 @@ BUNDLED WITH
             precomputed_stats: BTreeMap::new(),
             ext_files_canonical: false,
             extra_canonical_dirs: Vec::new(),
+            speculative_bundle: None,
         };
 
         let gemfile_a = clone_a.join("Gemfile");
@@ -10578,6 +10925,7 @@ BUNDLED WITH
             precomputed_stats: BTreeMap::new(),
             ext_files_canonical: false,
             extra_canonical_dirs: Vec::new(),
+            speculative_bundle: None,
         };
 
         let gemfile_a = clone_a.join("Gemfile");
@@ -12882,7 +13230,151 @@ end
                     let cached = inspect_sqlite_native_so(&so, true).expect("cached inspect");
                     assert_eq!(cached.blake3.as_deref(), Some(expected_b3.as_str()));
                 }
+
+                // Verify `DynsymMode::Full` takes the `DT_GNU_HASH` fast path
+                // and matches full in-memory `Elf64::parse` symbol scanning.
+                let elf_full =
+                    native_ruby_elf::Elf64File::open(&so, native_ruby_elf::DynsymMode::Full)
+                        .expect("targeted Full ELF open");
+                assert!(
+                    elf_full.gnu_hash.is_some(),
+                    "sqlite3_native.so should use DT_GNU_HASH fast path in DynsymMode::Full"
+                );
+                assert!(elf_full.find_dynsym("Init_sqlite3_native").is_some());
             }
         }
+    }
+
+    #[test]
+    fn blake3_file_hex_cached_fails_closed_on_same_size_toctou() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("ext.so");
+        std::fs::write(&p, b"aaaa1111").unwrap();
+        let st1 = stat_fingerprint(&p).expect("stat 1");
+        let h1 = blake3_file_hex_cached(&p, &st1).expect("hash 1");
+        assert_eq!(h1, vci_core::blake3_hex(b"aaaa1111"));
+
+        // Replace with a distinct inode of the exact same byte length (atomic rename),
+        // simulating a TOCTOU swap between foreground stat and async `spawn_cache_write`.
+        let p_new = tmp.path().join("ext.so.new");
+        std::fs::write(&p_new, b"bbbb2222").unwrap();
+        std::fs::rename(&p_new, &p).unwrap();
+        let st2 = stat_fingerprint(&p).expect("stat 2");
+        assert_ne!(
+            st1, st2,
+            "replaced file must have a distinct stat fingerprint"
+        );
+        assert_eq!(
+            blake3_file_hex_cached(&p, &st1),
+            None,
+            "stale stat fingerprint must fail closed even when file size matches"
+        );
+        assert_eq!(
+            blake3_file_hex_cached(&p, &st2).as_deref(),
+            Some(vci_core::blake3_hex(b"bbbb2222").as_str())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn speculative_vendor_preverify_matches_verify_specs_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let bundle_path = root.join("vendor/bundle");
+        let vendor_root = bundle_path.join("ruby/3.4.0");
+        let default_root = root.join("default_gems");
+        std::fs::create_dir_all(vendor_root.join("specifications")).unwrap();
+        std::fs::create_dir_all(vendor_root.join("gems")).unwrap();
+        std::fs::create_dir_all(default_root.join("specifications/default")).unwrap();
+        std::fs::create_dir_all(default_root.join("gems")).unwrap();
+
+        let mut selected = BTreeMap::new();
+        for (name, ver, plat) in [
+            ("alpha", "1.0.0", "ruby"),
+            ("beta", "2.1.0", "x86_64-linux-gnu"),
+            ("gamma", "0.5.0", "ruby"),
+        ] {
+            let spec = LockSpec {
+                name: name.to_owned(),
+                version: ver.to_owned(),
+                platform: plat.to_owned(),
+                deps: Vec::new(),
+            };
+            let full = spec.full_name();
+            std::fs::write(
+                vendor_root
+                    .join("specifications")
+                    .join(format!("{full}.gemspec")),
+                b"# spec\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(vendor_root.join("gems").join(&full)).unwrap();
+            selected.insert(name.to_owned(), spec);
+        }
+        // Bundler lives only in default_gem_dir (the exact `rspec` / `rails` layout).
+        selected.insert(
+            "bundler".to_owned(),
+            LockSpec {
+                name: "bundler".to_owned(),
+                version: "4.0.9".to_owned(),
+                platform: "ruby".to_owned(),
+                deps: Vec::new(),
+            },
+        );
+        std::fs::write(
+            default_root.join("specifications/default/bundler-4.0.9.gemspec"),
+            b"# bundler\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(default_root.join("gems/bundler-4.0.9")).unwrap();
+
+        let bundle_cfg = BundleConfig {
+            path: Some(bundle_path),
+            isolated: true,
+        };
+        let env: ChildEnv = Some(vec![(
+            "HOME".into(),
+            root.to_string_lossy().into_owned().into(),
+        )]);
+        let precomputed_stats = BTreeMap::new();
+
+        let expected = verify_specs_on_disk(
+            &selected,
+            &bundle_cfg,
+            "3.4.0",
+            &default_root.to_string_lossy(),
+            &env,
+            &precomputed_stats,
+        )
+        .expect("baseline verify_specs_on_disk");
+
+        let (gp, sf, gdn, sfn, gps, sfs, rem) =
+            preverify_vendor_root_specs(&selected, &vendor_root, &precomputed_stats)
+                .expect("preverify vendor root");
+        assert_eq!(rem, vec!["bundler".to_owned()]);
+
+        let actual = finish_verify_specs_on_disk(
+            &selected,
+            gp,
+            sf,
+            gdn,
+            sfn,
+            gps,
+            sfs,
+            &rem,
+            &bundle_cfg,
+            "3.4.0",
+            &default_root.to_string_lossy(),
+            &env,
+            &precomputed_stats,
+        )
+        .expect("finish_verify_specs_on_disk");
+
+        assert_eq!(actual.gem_paths, expected.gem_paths);
+        assert_eq!(actual.spec_files, expected.spec_files);
+        assert_eq!(actual.gem_dirs_by_name, expected.gem_dirs_by_name);
+        assert_eq!(actual.spec_files_by_name, expected.spec_files_by_name);
+        assert_eq!(actual.gem_path_stats, expected.gem_path_stats);
+        assert_eq!(actual.spec_file_stats, expected.spec_file_stats);
     }
 }
