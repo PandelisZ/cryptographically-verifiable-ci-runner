@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::cache_util::{
     ExternalCacheRoots, GitRepo, NativeBinaryIdentity, StatFingerprint, env_var_pub, find_git_repo,
-    hash_env_matching, native_binary_identity_and_file, probe_cache_disabled, read_checked_cache,
+    hash_env_matching, looks_like_shim_path, probe_cache_disabled, read_checked_cache,
     resolve_executable_path, stat_fingerprint, stat_fingerprint_from_meta, write_checked_cache,
 };
 pub(crate) use crate::cache_util::{apply_env, describe};
@@ -199,12 +199,315 @@ struct CachedFileEntry {
     bytes: Option<Vec<u8>>,
 }
 
+/// Pre-read 4 KiB head and tail edges of a native binary captured while
+/// computing `NativeBinaryIdentity::edge_sha256`, reused by the Linux ELF64
+/// Node version inspector so ELF header, section headers, `.shstrtab`, and
+/// `.gnu.hash` header reads require zero additional `pread64` syscalls.
 #[derive(Debug, Clone)]
-struct CachedNodeBin {
+struct ElfFileEdges {
+    head: Vec<u8>,
+    tail_offset: u64,
+    tail: Vec<u8>,
+}
+
+impl ElfFileEdges {
+    fn slice(&self, off: u64, len: u64) -> Option<&[u8]> {
+        let end = off.checked_add(len)?;
+        if end <= self.head.len() as u64 {
+            let s = usize::try_from(off).ok()?;
+            let e = usize::try_from(end).ok()?;
+            return self.head.get(s..e);
+        }
+        if !self.tail.is_empty()
+            && off >= self.tail_offset
+            && end <= self.tail_offset.saturating_add(self.tail.len() as u64)
+        {
+            let s = usize::try_from(off - self.tail_offset).ok()?;
+            let e = usize::try_from(end - self.tail_offset).ok()?;
+            return self.tail.get(s..e);
+        }
+        None
+    }
+}
+
+fn is_native_binary_magic_bytes(head: &[u8]) -> bool {
+    if head.len() >= 4 {
+        let m = &head[..4];
+        if m == b"\x7fELF"
+            || m == [0xfe, 0xed, 0xfa, 0xce]
+            || m == [0xfe, 0xed, 0xfa, 0xcf]
+            || m == [0xce, 0xfa, 0xed, 0xfe]
+            || m == [0xcf, 0xfa, 0xed, 0xfe]
+            || m == [0xca, 0xfe, 0xba, 0xbe]
+            || m == [0xbe, 0xba, 0xfe, 0xca]
+        {
+            return true;
+        }
+    }
+    head.len() >= 2 && &head[..2] == b"MZ"
+}
+
+fn native_binary_identity_file_and_edges(
+    original: &Path,
+) -> Option<(NativeBinaryIdentity, Arc<std::fs::File>, Arc<ElfFileEdges>)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let canonical = std::fs::canonicalize(original).ok()?;
+    if looks_like_shim_path(original, &canonical) {
+        return None;
+    }
+    let mut f = std::fs::File::open(&canonical).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stat = stat_fingerprint_from_meta(&meta);
+    let file_len = meta.len();
+    const EDGE: usize = 4096;
+    let mut head = vec![0u8; EDGE.min(file_len as usize)];
+    f.read_exact(&mut head).ok()?;
+    if !is_native_binary_magic_bytes(&head) {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(&head);
+    let (tail_offset, tail) = if file_len > EDGE as u64 {
+        let mut tail = vec![0u8; EDGE];
+        f.seek(SeekFrom::End(-(EDGE as i64))).ok()?;
+        f.read_exact(&mut tail).ok()?;
+        h.update(&tail);
+        (file_len - EDGE as u64, tail)
+    } else {
+        (0, Vec::new())
+    };
+    Some((
+        NativeBinaryIdentity {
+            canonical_path: canonical.to_string_lossy().into_owned(),
+            stat,
+            edge_sha256: hex::encode(h.finalize()),
+        },
+        Arc::new(f),
+        Arc::new(ElfFileEdges {
+            head,
+            tail_offset,
+            tail,
+        }),
+    ))
+}
+
+/// Locate the enclosing git repository starting from a known-canonical
+/// directory without re-canonicalizing on the common non-worktree path.
+fn find_git_repo_from_canonical(canonical_start: &Utf8Path) -> Option<GitRepo> {
+    for dir in canonical_start.ancestors() {
+        let dot_git = dir.join(".git");
+        let Ok(lmeta) = std::fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if lmeta.file_type().is_dir() {
+            match std::fs::read_to_string(dot_git.join("commondir")) {
+                Ok(s) if !s.trim().is_empty() => return find_git_repo(canonical_start),
+                _ => {
+                    return Some(GitRepo {
+                        root: dir.to_owned(),
+                        raw_root: dir.to_owned(),
+                        common_dir: dot_git,
+                    });
+                }
+            }
+        }
+        if lmeta.file_type().is_file() || lmeta.file_type().is_symlink() {
+            return find_git_repo(canonical_start);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NodeBinCacheKey {
     program: OsString,
     path_env: Option<OsString>,
+    /// Populated only when `$PATH` contains a relative component so changes to
+    /// `cwd` invalidate relative `$PATH` lookups while avoiding `getcwd` on the
+    /// common all-absolute `$PATH` case.
+    cwd: Option<PathBuf>,
+}
+
+impl NodeBinCacheKey {
+    fn new(program: &OsStr, env: &ChildEnv) -> Self {
+        let has_sep = program.to_string_lossy().contains(['/', '\\']);
+        if has_sep {
+            let cwd = if Path::new(program).is_absolute() {
+                None
+            } else {
+                std::env::current_dir().ok()
+            };
+            return Self {
+                program: program.to_os_string(),
+                path_env: None,
+                cwd,
+            };
+        }
+        let path_env = env_var_pub(env, "PATH");
+        // Treat empty `$PATH` entries as relative (`.` per POSIX) as well.
+        let has_relative_path = path_env
+            .as_ref()
+            .is_some_and(|p| std::env::split_paths(p).any(|dir| !dir.is_absolute()));
+        let cwd = if has_relative_path {
+            std::env::current_dir().ok()
+        } else {
+            None
+        };
+        Self {
+            program: program.to_os_string(),
+            path_env,
+            cwd,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedNodeBin {
+    key: NodeBinCacheKey,
     resolved_path: PathBuf,
     identity: NativeBinaryIdentity,
+    file: Arc<std::fs::File>,
+    edges: Arc<ElfFileEdges>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct NodeBinCacheState {
+    entries: Vec<CachedNodeBin>,
+    in_flight: Vec<NodeBinCacheKey>,
+    waiters: usize,
+    generation: u64,
+}
+
+type ResolvedNodeBin = (
+    NativeBinaryIdentity,
+    Option<Arc<std::fs::File>>,
+    Option<Arc<ElfFileEdges>>,
+);
+
+#[derive(Default)]
+struct NodeBinCache {
+    state: Mutex<NodeBinCacheState>,
+    notify: Condvar,
+    #[cfg(test)]
+    miss_count: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Debug for NodeBinCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.state.lock().map(|g| g.entries.len()).unwrap_or(0);
+        f.debug_struct("NodeBinCache")
+            .field("entries", &count)
+            .finish()
+    }
+}
+
+impl NodeBinCache {
+    const MAX_ENTRIES: usize = 4;
+
+    fn resolve(
+        &self,
+        program: &OsStr,
+        env: &ChildEnv,
+        now: Option<(i64, u32)>,
+    ) -> Option<(NativeBinaryIdentity, Arc<std::fs::File>, Arc<ElfFileEdges>)> {
+        let key = NodeBinCacheKey::new(program, env);
+        let mut guard = self.state.lock().ok()?;
+        loop {
+            if guard.in_flight.iter().any(|k| k == &key) {
+                let wait_gen = guard.generation;
+                guard.waiters += 1;
+                guard = match self.notify.wait(guard) {
+                    Ok(mut g) => {
+                        g.waiters = g.waiters.saturating_sub(1);
+                        g
+                    }
+                    Err(_) => return None,
+                };
+                if let Some(hit) = guard
+                    .entries
+                    .iter()
+                    .find(|e| e.key == key && e.generation > wait_gen)
+                {
+                    return Some((
+                        hit.identity.clone(),
+                        Arc::clone(&hit.file),
+                        Arc::clone(&hit.edges),
+                    ));
+                }
+                continue;
+            }
+
+            if let Some(now_ts) = now
+                && let Some(hit) = guard.entries.iter().find(|e| e.key == key).cloned()
+            {
+                drop(guard);
+                if stat_is_stable_for_cache(&hit.identity.stat, now_ts)
+                    && stat_fingerprint(&hit.resolved_path).as_ref() == Some(&hit.identity.stat)
+                {
+                    return Some((hit.identity, hit.file, hit.edges));
+                }
+                guard = self.state.lock().ok()?;
+                guard.entries.retain(|e| e.key != key);
+                if guard.in_flight.iter().any(|k| k == &key) {
+                    continue;
+                }
+            }
+
+            guard.in_flight.push(key.clone());
+            drop(guard);
+            break;
+        }
+
+        #[cfg(test)]
+        self.miss_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        struct InFlightGuard<'a> {
+            cache: &'a NodeBinCache,
+            key: NodeBinCacheKey,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.cache.state.lock() {
+                    if let Some(pos) = guard.in_flight.iter().position(|k| k == &self.key) {
+                        guard.in_flight.swap_remove(pos);
+                    }
+                    if guard.waiters > 0 {
+                        self.cache.notify.notify_all();
+                    }
+                }
+            }
+        }
+        let _in_flight = InFlightGuard {
+            cache: self,
+            key: key.clone(),
+        };
+
+        let resolved_path = resolve_executable_path(program, env)?;
+        let (identity, file, edges) = native_binary_identity_file_and_edges(&resolved_path)?;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.generation = guard.generation.wrapping_add(1).max(1);
+            let generation = guard.generation;
+            guard.entries.retain(|e| e.key != key);
+            if guard.entries.len() >= Self::MAX_ENTRIES {
+                guard.entries.remove(0);
+            }
+            guard.entries.push(CachedNodeBin {
+                key,
+                resolved_path,
+                identity: identity.clone(),
+                file: Arc::clone(&file),
+                edges: Arc::clone(&edges),
+                generation,
+            });
+        }
+        Some((identity, file, edges))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -232,13 +535,36 @@ struct CachedExternalRoots {
 #[derive(Default)]
 struct VitestFsCache {
     git_repo: Option<GitRepo>,
+    git_repo_in_flight: bool,
     raw_git_repo: Option<GitRepo>,
     ext_roots: Option<CachedExternalRoots>,
-    node_bin: Option<CachedNodeBin>,
     files: BTreeMap<PathBuf, CachedFileEntry>,
+    in_flight_files: BTreeSet<PathBuf>,
+    waiters: usize,
     dirs: BTreeMap<PathBuf, CachedDirEntry>,
     node_modules: BTreeMap<PathBuf, CachedNodeModulesEntry>,
     plugin: Option<CachedPlugin>,
+}
+
+#[derive(Default)]
+struct VitestFsCacheSync {
+    inner: Mutex<VitestFsCache>,
+    notify: Condvar,
+}
+
+impl VitestFsCacheSync {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, VitestFsCache>> {
+        self.inner.lock()
+    }
+}
+
+impl std::fmt::Debug for VitestFsCacheSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.inner.lock() {
+            Ok(g) => g.fmt(f),
+            Err(_) => f.write_str("VitestFsCacheSync(<poisoned>)"),
+        }
+    }
 }
 
 impl std::fmt::Debug for VitestFsCache {
@@ -246,7 +572,6 @@ impl std::fmt::Debug for VitestFsCache {
         f.debug_struct("VitestFsCache")
             .field("has_git_repo", &self.git_repo.is_some())
             .field("has_ext_roots", &self.ext_roots.is_some())
-            .field("has_node_bin", &self.node_bin.is_some())
             .field("files", &self.files.len())
             .field("dirs", &self.dirs.len())
             .field("node_modules", &self.node_modules.len())
@@ -262,7 +587,8 @@ pub struct VitestAdapter {
     raw_project_dir: Utf8PathBuf,
     node: OsString,
     js_plugin: Option<Utf8PathBuf>,
-    fs_cache: Arc<Mutex<VitestFsCache>>,
+    fs_cache: Arc<VitestFsCacheSync>,
+    node_bin_cache: Arc<NodeBinCache>,
 }
 
 pub(crate) fn walk_up_find(start: &Utf8Path, rel: &str) -> Option<Utf8PathBuf> {
@@ -669,7 +995,8 @@ struct VitestToolsSnapshot {
     key: String,
     portable: bool,
     node_bin: NativeBinaryIdentity,
-    node_file: Option<std::fs::File>,
+    node_file: Option<Arc<std::fs::File>>,
+    node_edges: Option<Arc<ElfFileEdges>>,
     vitest_pj_path: Utf8PathBuf,
     vitest_pj_bytes: Option<Vec<u8>>,
     vite_pj_path: Utf8PathBuf,
@@ -945,7 +1272,7 @@ fn capture_portable_file_check_cached(
     stop_root: &Utf8Path,
     disallow_external_symlink: bool,
     keep_bytes: bool,
-    cache: Option<&Mutex<VitestFsCache>>,
+    cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
 ) -> Option<(PortableFileCheck, Option<Vec<u8>>)> {
     let lmeta = match std::fs::symlink_metadata(path) {
@@ -962,22 +1289,58 @@ fn capture_portable_file_check_cached(
     };
     let is_symlink = lmeta.file_type().is_symlink();
     // For non-symlink regular files, validate against our stat-keyed cache
-    // when the file's mtime/ctime are past the racy-timestamp window.
+    // when the file's mtime/ctime are past the racy-timestamp window, and
+    // coalesce concurrent cold reads of the same file (e.g. `package-lock.json`
+    // shared between parallel `list_test_files` and `tool_versions_with_env`).
+    struct InFlightFileGuard<'a> {
+        cache: &'a VitestFsCacheSync,
+        path: PathBuf,
+    }
+    impl Drop for InFlightFileGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.cache.lock() {
+                guard.in_flight_files.remove(&self.path);
+                if guard.waiters > 0 {
+                    self.cache.notify.notify_all();
+                }
+            }
+        }
+    }
+    let mut _in_flight_file: Option<InFlightFileGuard<'_>> = None;
     if !is_symlink
         && lmeta.is_file()
         && let (Some(c), Some(now_ts)) = (cache, now)
     {
         let st = stat_fingerprint_from_meta(&lmeta);
         if stat_is_stable_for_cache(&st, now_ts)
-            && let Ok(guard) = c.lock()
-            && let Some(hit) = guard.files.get(path)
-            && hit.stat == st
-            && (!keep_bytes || hit.bytes.is_some() || lmeta.len() > MAX_CACHED_FILE_BYTES)
+            && let Ok(mut guard) = c.lock()
         {
-            return Some((
-                hit.check.clone(),
-                if keep_bytes { hit.bytes.clone() } else { None },
-            ));
+            loop {
+                if let Some(hit) = guard.files.get(path)
+                    && hit.stat == st
+                    && (!keep_bytes || hit.bytes.is_some() || lmeta.len() > MAX_CACHED_FILE_BYTES)
+                {
+                    return Some((
+                        hit.check.clone(),
+                        if keep_bytes { hit.bytes.clone() } else { None },
+                    ));
+                }
+                if guard.in_flight_files.contains(path) {
+                    guard.waiters += 1;
+                    let Ok(mut next) = c.notify.wait(guard) else {
+                        break;
+                    };
+                    next.waiters = next.waiters.saturating_sub(1);
+                    guard = next;
+                    continue;
+                }
+                guard.in_flight_files.insert(path.to_path_buf());
+                _in_flight_file = Some(InFlightFileGuard {
+                    cache: c,
+                    path: path.to_path_buf(),
+                });
+                break;
+            }
         }
     }
     let (symlink_target, check_path, tmeta) = if is_symlink {
@@ -1065,7 +1428,7 @@ fn capture_node_modules_dir_check_cached(
     project_dir: &Utf8Path,
     raw_project_dir: &Utf8Path,
     stop_root: &Utf8Path,
-    cache: Option<&Mutex<VitestFsCache>>,
+    cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
 ) -> Option<(PortableFileCheck, Option<CachedNodeModulesEntry>)> {
     let lmeta = match std::fs::symlink_metadata(path) {
@@ -1132,7 +1495,7 @@ fn capture_walk_up_portable_cached(
     raw_project_dir: &Utf8Path,
     stop_root: &Utf8Path,
     rel: &str,
-    cache: Option<&Mutex<VitestFsCache>>,
+    cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
 ) -> Option<(Utf8PathBuf, Option<Vec<u8>>, PortableProbeList, bool)> {
     let mut probes = Vec::new();
@@ -1169,7 +1532,7 @@ fn capture_vite_pj_portable_cached(
     raw_project_dir: &Utf8Path,
     stop_root: &Utf8Path,
     vitest_pj: &Utf8Path,
-    cache: Option<&Mutex<VitestFsCache>>,
+    cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
 ) -> Option<(Utf8PathBuf, Option<Vec<u8>>, PortableProbeList, bool)> {
     let mut in_repo_probes = Vec::new();
@@ -1893,7 +2256,7 @@ fn resolve_local_config_import(
     raw_project_dir: &Utf8Path,
     stop_root: &Utf8Path,
     checks: &mut BTreeMap<PortablePath, PortableFileCheck>,
-    cache: Option<&Mutex<VitestFsCache>>,
+    cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
 ) -> Option<(Utf8PathBuf, Option<Vec<u8>>)> {
     let raw = if let Some(rest) = spec.strip_prefix("file://") {
@@ -1960,7 +2323,7 @@ fn track_js_config_graph(
     checks: &mut BTreeMap<PortablePath, PortableFileCheck>,
     visited: &mut BTreeSet<String>,
     depth: usize,
-    cache: Option<&Mutex<VitestFsCache>>,
+    cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
 ) -> Option<()> {
     if depth > MAX_CONFIG_IMPORT_DEPTH {
@@ -2027,7 +2390,7 @@ fn track_tsconfig_extends(
     stop_root: &Utf8Path,
     checks: &mut BTreeMap<PortablePath, PortableFileCheck>,
     depth: usize,
-    cache: Option<&Mutex<VitestFsCache>>,
+    cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
 ) -> Option<()> {
     if depth > MAX_CONFIG_IMPORT_DEPTH {
@@ -2128,7 +2491,7 @@ fn track_tsconfig_extends(
 
 fn read_dir_snapshot_cached(
     dir: &Path,
-    cache: Option<&Mutex<VitestFsCache>>,
+    cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
 ) -> Option<CachedDirEntry> {
     let lmeta = std::fs::symlink_metadata(dir).ok()?;
@@ -2175,7 +2538,7 @@ fn read_dir_snapshot_cached(
 /// snapshot and (when all static-discovery invariants hold) the walked file list.
 fn capture_project_dir_checks_full(
     project_dir: &Utf8Path,
-    cache: Option<&Mutex<VitestFsCache>>,
+    cache: Option<&VitestFsCacheSync>,
 ) -> Option<(
     Vec<PortableDirCheck>,
     CachedDirEntry,
@@ -2297,7 +2660,7 @@ fn collect_manifest_checks_cached(
     project_dir: &Utf8Path,
     raw_project_dir: &Utf8Path,
     stop_root: &Utf8Path,
-    cache: Option<&Mutex<VitestFsCache>>,
+    cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
 ) -> Option<PortableProbeList> {
     let mut map = BTreeMap::new();
@@ -2363,7 +2726,8 @@ impl VitestAdapter {
             raw_project_dir,
             node,
             js_plugin: None,
-            fs_cache: Arc::new(Mutex::new(VitestFsCache::default())),
+            fs_cache: Arc::new(VitestFsCacheSync::default()),
+            node_bin_cache: Arc::new(NodeBinCache::default()),
         }
     }
 
@@ -2378,13 +2742,51 @@ impl VitestAdapter {
 
     fn cached_git_repo(&self) -> Option<GitRepo> {
         let Ok(mut guard) = self.fs_cache.lock() else {
-            return find_git_repo(&self.project_dir);
+            return find_git_repo_from_canonical(&self.project_dir);
         };
-        if let Some(ref repo) = guard.git_repo {
-            return Some(repo.clone());
+        loop {
+            if let Some(ref repo) = guard.git_repo {
+                return Some(repo.clone());
+            }
+            if guard.git_repo_in_flight {
+                guard.waiters += 1;
+                guard = match self.fs_cache.notify.wait(guard) {
+                    Ok(mut g) => {
+                        g.waiters = g.waiters.saturating_sub(1);
+                        g
+                    }
+                    Err(_) => return find_git_repo_from_canonical(&self.project_dir),
+                };
+                if let Some(ref repo) = guard.git_repo {
+                    return Some(repo.clone());
+                }
+                // Previous in-flight probe found no `.git`; do not cache
+                // negative results so deferred `git init` is still observed.
+                if !guard.git_repo_in_flight {
+                    return None;
+                }
+                continue;
+            }
+            guard.git_repo_in_flight = true;
+            drop(guard);
+            break;
         }
-        let repo = find_git_repo(&self.project_dir)?;
-        guard.git_repo = Some(repo.clone());
+        struct GitRepoInFlight<'a>(&'a VitestFsCacheSync);
+        impl Drop for GitRepoInFlight<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.git_repo_in_flight = false;
+                    if guard.waiters > 0 {
+                        self.0.notify.notify_all();
+                    }
+                }
+            }
+        }
+        let _in_flight = GitRepoInFlight(&self.fs_cache);
+        let repo = find_git_repo_from_canonical(&self.project_dir)?;
+        if let Ok(mut guard) = self.fs_cache.lock() {
+            guard.git_repo = Some(repo.clone());
+        }
         Some(repo)
     }
 
@@ -2392,14 +2794,17 @@ impl VitestAdapter {
         if self.raw_project_dir == self.project_dir {
             return None;
         }
-        let Ok(mut guard) = self.fs_cache.lock() else {
+        let Ok(guard) = self.fs_cache.lock() else {
             return find_git_repo(&self.raw_project_dir);
         };
         if let Some(ref repo) = guard.raw_git_repo {
             return Some(repo.clone());
         }
+        drop(guard);
         let repo = find_git_repo(&self.raw_project_dir)?;
-        guard.raw_git_repo = Some(repo.clone());
+        if let Ok(mut guard) = self.fs_cache.lock() {
+            guard.raw_git_repo = Some(repo.clone());
+        }
         Some(repo)
     }
 
@@ -2417,30 +2822,13 @@ impl VitestAdapter {
         env: &ChildEnv,
         now: Option<(i64, u32)>,
         want_file: bool,
-    ) -> Option<(NativeBinaryIdentity, Option<std::fs::File>)> {
-        let path_env = env_var_pub(env, "PATH");
-        if !want_file
-            && let Some(now_ts) = now
-            && let Ok(guard) = self.fs_cache.lock()
-            && let Some(ref cached) = guard.node_bin
-            && cached.program == self.node
-            && cached.path_env == path_env
-            && stat_is_stable_for_cache(&cached.identity.stat, now_ts)
-            && stat_fingerprint(&cached.resolved_path).as_ref() == Some(&cached.identity.stat)
-        {
-            return Some((cached.identity.clone(), None));
+    ) -> Option<ResolvedNodeBin> {
+        let (identity, file, edges) = self.node_bin_cache.resolve(&self.node, env, now)?;
+        if want_file {
+            Some((identity, Some(file), Some(edges)))
+        } else {
+            Some((identity, None, None))
         }
-        let resolved_path = resolve_executable_path(&self.node, env)?;
-        let (identity, file) = native_binary_identity_and_file(&resolved_path)?;
-        if let Ok(mut guard) = self.fs_cache.lock() {
-            guard.node_bin = Some(CachedNodeBin {
-                program: self.node.clone(),
-                path_env,
-                resolved_path,
-                identity: identity.clone(),
-            });
-        }
-        Some((identity, want_file.then_some(file)))
     }
 
     fn cached_plugin(&self) -> Result<(Utf8PathBuf, Utf8PathBuf, Utf8PathBuf), AdapterError> {
@@ -2610,11 +2998,11 @@ impl VitestAdapter {
         }
     }
 
-    fn read_node_version_cache_with_bin(
+    fn node_version_cache_ctx(
         &self,
         env: &ChildEnv,
         known_node_bin: Option<&NativeBinaryIdentity>,
-    ) -> Option<String> {
+    ) -> Option<(NativeBinaryIdentity, String, Vec<Utf8PathBuf>)> {
         if !cfg!(unix)
             || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV)
             || node_options_non_empty(env)
@@ -2622,58 +3010,12 @@ impl VitestAdapter {
             return None;
         }
         let now = current_unix_time()?;
-        let owned_node_bin;
         let node_bin = match known_node_bin {
-            Some(bin) => bin,
-            None => {
-                owned_node_bin = self.cached_resolve_node_bin(env, Some(now), false)?.0;
-                &owned_node_bin
-            }
+            Some(bin) => bin.clone(),
+            None => self.cached_resolve_node_bin(env, Some(now), false)?.0,
         };
         if !stat_is_stable_for_cache(&node_bin.stat, now) {
             return None;
-        }
-        let stop_root = self.cached_stop_root();
-        let portable = !is_canonical_inside_clone(
-            Path::new(&node_bin.canonical_path),
-            &self.project_dir,
-            &self.raw_project_dir,
-            &stop_root,
-        );
-        let key = node_cache_key(node_bin);
-        let dirs = self.cache_dirs_for(env, VITEST_NODE_CACHE_BUCKET, portable);
-        let entry: NodeVersionCacheEntry = read_checked_cache(&dirs, &key)?;
-        if !entry.stable_at_write || entry.node_bin != *node_bin {
-            return None;
-        }
-        Some(entry.node_version)
-    }
-
-    fn write_node_version_cache_with_bin(
-        &self,
-        env: &ChildEnv,
-        node_version: &str,
-        known_node_bin: Option<&NativeBinaryIdentity>,
-    ) {
-        if !cfg!(unix)
-            || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV)
-            || node_options_non_empty(env)
-        {
-            return;
-        }
-        let Some(now) = current_unix_time() else {
-            return;
-        };
-        let node_bin = match known_node_bin {
-            Some(bin) => bin.clone(),
-            None => match self.cached_resolve_node_bin(env, Some(now), false) {
-                Some((bin, _)) => bin,
-                None => return,
-            },
-        };
-        let stable_at_write = stat_is_stable_for_cache(&node_bin.stat, now);
-        if !stable_at_write {
-            return;
         }
         let stop_root = self.cached_stop_root();
         let portable = !is_canonical_inside_clone(
@@ -2684,12 +3026,33 @@ impl VitestAdapter {
         );
         let key = node_cache_key(&node_bin);
         let dirs = self.cache_dirs_for(env, VITEST_NODE_CACHE_BUCKET, portable);
+        Some((node_bin, key, dirs))
+    }
+
+    fn read_node_version_cache_from_ctx(
+        node_bin: &NativeBinaryIdentity,
+        key: &str,
+        dirs: &[Utf8PathBuf],
+    ) -> Option<String> {
+        let entry: NodeVersionCacheEntry = read_checked_cache(dirs, key)?;
+        if !entry.stable_at_write || entry.node_bin != *node_bin {
+            return None;
+        }
+        Some(entry.node_version)
+    }
+
+    fn write_node_version_cache_from_ctx(
+        node_bin: NativeBinaryIdentity,
+        key: &str,
+        dirs: &[Utf8PathBuf],
+        node_version: &str,
+    ) {
         let entry = NodeVersionCacheEntry {
             node_bin,
-            stable_at_write,
+            stable_at_write: true,
             node_version: node_version.to_owned(),
         };
-        write_checked_cache(&dirs, &key, &entry);
+        write_checked_cache(dirs, key, &entry);
     }
 
     fn capture_tools_snapshot(&self, env: &ChildEnv) -> Option<VitestToolsSnapshot> {
@@ -2700,10 +3063,11 @@ impl VitestAdapter {
             return None;
         }
         let now = current_unix_time()?;
-        let (node_bin, node_file) = self.cached_resolve_node_bin(env, Some(now), false)?;
-        if !stat_is_stable_for_cache(&node_bin.stat, now) {
-            return None;
-        }
+        // Resolve git root and manifest/package.json checks BEFORE resolving
+        // `node`: `list_test_files` runs concurrently and starts with
+        // `cached_resolve_node_bin`, so staging the work in opposite order
+        // overlaps both cores with zero singleflight `futex` stalls and still
+        // deduplicates every `$PATH` scan, `openat`, and file hash.
         let stop_root = self.cached_stop_root();
         let project_rel = self
             .project_dir
@@ -2711,12 +3075,6 @@ impl VitestAdapter {
             .ok()
             .map(Utf8Path::as_str)
             .unwrap_or("");
-        let mut portable = !is_canonical_inside_clone(
-            Path::new(&node_bin.canonical_path),
-            &self.project_dir,
-            &self.raw_project_dir,
-            &stop_root,
-        );
         let (vitest_pj_path, vitest_pj_bytes, vitest_pj_probes, vitest_pj_portable) =
             capture_walk_up_portable_cached(
                 &self.project_dir,
@@ -2726,7 +3084,6 @@ impl VitestAdapter {
                 Some(&self.fs_cache),
                 Some(now),
             )?;
-        portable &= vitest_pj_portable;
         let (vite_pj_path, vite_pj_bytes, vite_pj_probes, vite_pj_portable) =
             capture_vite_pj_portable_cached(
                 &self.project_dir,
@@ -2736,7 +3093,6 @@ impl VitestAdapter {
                 Some(&self.fs_cache),
                 Some(now),
             )?;
-        portable &= vite_pj_portable;
         let manifest_checks = collect_manifest_checks_cached(
             &self.project_dir,
             &self.raw_project_dir,
@@ -2744,6 +3100,19 @@ impl VitestAdapter {
             Some(&self.fs_cache),
             Some(now),
         )?;
+        let (node_bin, node_file, node_edges) =
+            self.cached_resolve_node_bin(env, Some(now), true)?;
+        if !stat_is_stable_for_cache(&node_bin.stat, now) {
+            return None;
+        }
+        let portable = vitest_pj_portable
+            && vite_pj_portable
+            && !is_canonical_inside_clone(
+                Path::new(&node_bin.canonical_path),
+                &self.project_dir,
+                &self.raw_project_dir,
+                &stop_root,
+            );
         let key = tools_cache_key(
             portable,
             &self.project_dir,
@@ -2759,6 +3128,7 @@ impl VitestAdapter {
             portable,
             node_bin,
             node_file,
+            node_edges,
             vitest_pj_path,
             vitest_pj_bytes,
             vite_pj_path,
@@ -2820,7 +3190,7 @@ impl VitestAdapter {
             return None;
         }
         let now = current_unix_time()?;
-        let (node_bin, _) = self.cached_resolve_node_bin(env, Some(now), false)?;
+        let (node_bin, _, _) = self.cached_resolve_node_bin(env, Some(now), false)?;
         if !stat_is_stable_for_cache(&node_bin.stat, now) {
             return None;
         }
@@ -3257,18 +3627,23 @@ impl VitestAdapter {
         env: &ChildEnv,
         known_node_bin: Option<&NativeBinaryIdentity>,
         known_node_file: Option<&std::fs::File>,
+        known_node_edges: Option<&ElfFileEdges>,
     ) -> Result<String, AdapterError> {
-        if let Some(cached) = self.read_node_version_cache_with_bin(env, known_node_bin) {
+        let mut cache_ctx = self.node_version_cache_ctx(env, known_node_bin);
+        if let Some((ref bin, ref key, ref dirs)) = cache_ctx
+            && let Some(cached) = Self::read_node_version_cache_from_ctx(bin, key, dirs)
+        {
             return Ok(cached);
         }
         if let Some((ver, probed_bin)) =
-            self.try_linux_elf_node_version(env, known_node_bin, known_node_file)
+            self.try_linux_elf_node_version(env, known_node_bin, known_node_file, known_node_edges)
         {
-            self.write_node_version_cache_with_bin(
-                env,
-                &ver,
-                known_node_bin.or(probed_bin.as_ref()),
-            );
+            if let Some((bin, key, dirs)) = cache_ctx
+                .take()
+                .or_else(|| self.node_version_cache_ctx(env, probed_bin.as_ref()))
+            {
+                Self::write_node_version_cache_from_ctx(bin, &key, &dirs, &ver);
+            }
             return Ok(ver);
         }
         let _s = vci_core::span!(info, "vci.adapter.tool", tool = "node --version");
@@ -3287,7 +3662,12 @@ impl VitestAdapter {
             .trim()
             .trim_start_matches('v')
             .to_owned();
-        self.write_node_version_cache_with_bin(env, &node, known_node_bin);
+        if let Some((bin, key, dirs)) = cache_ctx
+            .take()
+            .or_else(|| self.node_version_cache_ctx(env, known_node_bin))
+        {
+            Self::write_node_version_cache_from_ctx(bin, &key, &dirs, &node);
+        }
         Ok(node)
     }
 
@@ -3296,6 +3676,7 @@ impl VitestAdapter {
         env: &ChildEnv,
         known_node_bin: Option<&NativeBinaryIdentity>,
         known_node_file: Option<&std::fs::File>,
+        known_node_edges: Option<&ElfFileEdges>,
     ) -> Option<(String, Option<NativeBinaryIdentity>)> {
         if !cfg!(target_os = "linux")
             || node_options_non_empty(env)
@@ -3312,17 +3693,20 @@ impl VitestAdapter {
         );
         let mut owned_bin = None;
         let mut owned_file = None;
+        let mut owned_edges = None;
         let bin = match known_node_bin {
             Some(bin) => bin,
             None => {
-                let (b, f) = self.cached_resolve_node_bin(env, current_unix_time(), true)?;
+                let (b, f, e) = self.cached_resolve_node_bin(env, current_unix_time(), true)?;
                 owned_bin = Some(b);
                 owned_file = f;
+                owned_edges = e;
                 owned_bin.as_ref()?
             }
         };
-        let ver = match known_node_file.or(owned_file.as_ref()) {
-            Some(f) => inspect_linux_elf_node_version_file(f),
+        let edges = known_node_edges.or(owned_edges.as_deref());
+        let ver = match known_node_file.or(owned_file.as_deref()) {
+            Some(f) => inspect_linux_elf_node_version_file_with_edges(f, edges),
             None => inspect_linux_elf_node_version(Path::new(&bin.canonical_path)),
         };
         match ver {
@@ -3471,13 +3855,32 @@ impl Drop for PreseedGuard {
 }
 
 #[cfg(target_os = "linux")]
-fn inspect_linux_elf_node_version(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    inspect_linux_elf_node_version_file(&file)
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ElfProbeStats {
+    pread_calls: usize,
+    pread_bytes: u64,
 }
 
 #[cfg(target_os = "linux")]
-fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
+fn inspect_linux_elf_node_version(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    inspect_linux_elf_node_version_file_with_edges_and_stats(&file, None, None)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_linux_elf_node_version_file_with_edges(
+    file: &std::fs::File,
+    edges: Option<&ElfFileEdges>,
+) -> Option<String> {
+    inspect_linux_elf_node_version_file_with_edges_and_stats(file, edges, None)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_linux_elf_node_version_file_with_edges_and_stats(
+    file: &std::fs::File,
+    edges: Option<&ElfFileEdges>,
+    mut stats: Option<&mut ElfProbeStats>,
+) -> Option<String> {
     use std::os::unix::fs::FileExt as _;
 
     const ET_EXEC: u16 = 2;
@@ -3493,6 +3896,22 @@ fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
     const R_AARCH64_RELATIVE: u32 = 1027;
     const MAX_GNU_HASH_CHAIN: usize = 1024;
 
+    const SMALL_GNUHASH_READ: u64 = 16 * 1024;
+    // Keep coalescing bounds page-tight so evicted-ELF page faults never
+    // increase: two reads are merged only when they sit within the same or an
+    // immediately adjacent 4 KiB page (matching the proven `pytest.rs` design).
+    const BUCKET_COALESCE_MAX_GAP: u64 = 1024;
+    const BUCKET_COALESCE_MAX_SPAN: usize = 4 * 1024;
+    const CHAIN_BATCH_ENTRIES: usize = 8;
+    const CHAIN_COALESCE_MAX_GAP: u64 = 1024;
+    const CHAIN_COALESCE_MAX_SPAN: usize = 4 * 1024;
+    const SYM_COALESCE_MAX_GAP: u64 = 1024;
+    const SYM_COALESCE_MAX_SPAN: usize = 4 * 1024;
+    const TEXT_COALESCE_MAX_GAP: u64 = 4 * 1024;
+    const TEXT_COALESCE_MAX_SPAN: usize = 8 * 1024;
+    const RODATA_COALESCE_MAX_GAP: u64 = 4 * 1024;
+    const RODATA_COALESCE_MAX_SPAN: usize = 8 * 1024;
+
     #[derive(Clone, Copy)]
     struct Shdr64 {
         sh_name: u32,
@@ -3504,14 +3923,101 @@ fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
         sh_entsize: u64,
     }
 
-    fn read_bytes_at(file: &std::fs::File, off: u64, len: u64, cap: usize) -> Option<Vec<u8>> {
+    fn read_exact_at_counted(
+        file: &std::fs::File,
+        buf: &mut [u8],
+        off: u64,
+        stats: &mut Option<&mut ElfProbeStats>,
+    ) -> Option<()> {
+        if let Some(st) = stats.as_deref_mut() {
+            st.pread_calls += 1;
+            st.pread_bytes += buf.len() as u64;
+        }
+        file.read_exact_at(buf, off).ok()
+    }
+
+    fn read_bytes_or_edges(
+        file: &std::fs::File,
+        edges: Option<&ElfFileEdges>,
+        off: u64,
+        len: u64,
+        cap: usize,
+        stats: &mut Option<&mut ElfProbeStats>,
+    ) -> Option<Vec<u8>> {
         let len_usize = usize::try_from(len).ok()?;
         if len_usize == 0 || len_usize > cap {
             return None;
         }
+        if let Some(slice) = edges.and_then(|e| e.slice(off, len)) {
+            return Some(slice.to_vec());
+        }
         let mut buf = vec![0u8; len_usize];
-        file.read_exact_at(&mut buf, off).ok()?;
+        read_exact_at_counted(file, &mut buf, off, stats)?;
         Some(buf)
+    }
+
+    /// Read multiple `(file_offset, len)` spans while serving any span already
+    /// contained in `edges` with zero syscalls and coalescing nearby disk spans
+    /// within `(max_gap, max_group_len)` into a single bounded `pread64`.
+    fn read_coalesced_file_spans(
+        file: &std::fs::File,
+        edges: Option<&ElfFileEdges>,
+        reqs: &[(u64, usize)],
+        max_gap: u64,
+        max_group_len: usize,
+        stats: &mut Option<&mut ElfProbeStats>,
+    ) -> Option<Vec<Vec<u8>>> {
+        let mut out: Vec<Vec<u8>> = vec![Vec::new(); reqs.len()];
+        let mut pending: Vec<(u64, usize, usize)> = Vec::new();
+        for (idx, &(off, len)) in reqs.iter().enumerate() {
+            if len == 0 || off.checked_add(len as u64).is_none() {
+                return None;
+            }
+            if let Some(slice) = edges.and_then(|e| e.slice(off, len as u64)) {
+                out[idx] = slice.to_vec();
+            } else {
+                pending.push((off, len, idx));
+            }
+        }
+        pending.sort_unstable_by_key(|&(off, _, _)| off);
+
+        let mut stack_buf = [0u8; 4096];
+        let mut i = 0usize;
+        while i < pending.len() {
+            let group_start = pending[i].0;
+            let mut group_end = group_start.checked_add(pending[i].1 as u64)?;
+            let mut j = i + 1;
+            while j < pending.len() {
+                let (next_off, next_len, _) = pending[j];
+                let next_end = next_off.checked_add(next_len as u64)?;
+                let merged_end = group_end.max(next_end);
+                if next_off <= group_end.saturating_add(max_gap)
+                    && merged_end.saturating_sub(group_start) <= max_group_len as u64
+                {
+                    group_end = merged_end;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let span_len = usize::try_from(group_end.checked_sub(group_start)?).ok()?;
+            if span_len <= stack_buf.len() {
+                read_exact_at_counted(file, &mut stack_buf[..span_len], group_start, stats)?;
+                for &(off, len, orig_idx) in &pending[i..j] {
+                    let local = usize::try_from(off - group_start).ok()?;
+                    out[orig_idx] = stack_buf[local..local + len].to_vec();
+                }
+            } else {
+                let mut heap_buf = vec![0u8; span_len];
+                read_exact_at_counted(file, &mut heap_buf, group_start, stats)?;
+                for &(off, len, orig_idx) in &pending[i..j] {
+                    let local = usize::try_from(off - group_start).ok()?;
+                    out[orig_idx] = heap_buf[local..local + len].to_vec();
+                }
+            }
+            i = j;
+        }
+        Some(out)
     }
 
     fn read_cstr_slice(buf: &[u8], start: usize) -> Option<&str> {
@@ -3536,12 +4042,10 @@ fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
         chains_rel: u64,
     }
 
-    fn read_gnu_hash_header(file: &std::fs::File, sh_gnuhash: Shdr64) -> Option<GnuHashHeader> {
-        if sh_gnuhash.sh_size < 16 {
+    fn parse_gnu_hash_header(hdr: &[u8], sh_size: u64) -> Option<GnuHashHeader> {
+        if hdr.len() < 16 || sh_size < 16 {
             return None;
         }
-        let mut hdr = [0u8; 16];
-        file.read_exact_at(&mut hdr, sh_gnuhash.sh_offset).ok()?;
         let nbuckets = u64::from(u32::from_le_bytes(hdr[0..4].try_into().ok()?));
         let symoffset = u32::from_le_bytes(hdr[4..8].try_into().ok()?);
         let bloom_size = u64::from(u32::from_le_bytes(hdr[8..12].try_into().ok()?));
@@ -3550,7 +4054,7 @@ fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
         }
         let buckets_rel = 16u64.checked_add(bloom_size.checked_mul(8)?)?;
         let chains_rel = buckets_rel.checked_add(nbuckets.checked_mul(4)?)?;
-        if chains_rel > sh_gnuhash.sh_size {
+        if chains_rel > sh_size {
             return None;
         }
         Some(GnuHashHeader {
@@ -3561,93 +4065,252 @@ fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
         })
     }
 
-    fn lookup_gnu_hash_func(
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_gnu_hash_funcs_batch<const N: usize>(
         file: &std::fs::File,
+        edges: Option<&ElfFileEdges>,
         sh_gnuhash: Shdr64,
         gh: GnuHashHeader,
+        small_gnuhash: Option<&[u8]>,
         sh_dynsym: Shdr64,
         sh_dynstr: Shdr64,
         sections_len: usize,
-        name: &[u8],
-    ) -> Option<(u16, u64, u64)> {
+        names: [&[u8]; N],
+        stats: &mut Option<&mut ElfProbeStats>,
+    ) -> Option<[(u16, u64, u64); N]> {
         if sh_dynsym.sh_entsize != 24 {
             return None;
         }
-        let h = gnu_hash(name);
-        let bucket_idx = u64::from(h) % gh.nbuckets;
-        let bucket_off = sh_gnuhash
-            .sh_offset
-            .checked_add(gh.buckets_rel)?
-            .checked_add(bucket_idx.checked_mul(4)?)?;
-        let mut bkt_bytes = [0u8; 4];
-        file.read_exact_at(&mut bkt_bytes, bucket_off).ok()?;
-        let mut sym_idx = u32::from_le_bytes(bkt_bytes);
-        if sym_idx < gh.symoffset {
-            return None;
-        }
         let max_syms = sh_dynsym.sh_size / 24;
-        let mut name_buf = vec![0u8; name.len().checked_add(1)?];
-        let mut chain_buf = [0u8; 64]; // 16 chain entries per pread64
-        let mut steps = 0usize;
-        while steps < MAX_GNU_HASH_CHAIN {
-            let chain_idx = u64::from(sym_idx.checked_sub(gh.symoffset)?);
-            let chain_rel = gh.chains_rel.checked_add(chain_idx.checked_mul(4)?)?;
-            let avail_bytes = sh_gnuhash.sh_size.checked_sub(chain_rel)?;
-            let batch_entries = usize::try_from(avail_bytes / 4)
-                .ok()?
-                .min(16)
-                .min(MAX_GNU_HASH_CHAIN - steps);
-            if batch_entries == 0 {
-                return None;
-            }
-            let batch_bytes = batch_entries * 4;
-            file.read_exact_at(
-                &mut chain_buf[..batch_bytes],
-                sh_gnuhash.sh_offset.checked_add(chain_rel)?,
-            )
-            .ok()?;
-            for slot in 0..batch_entries {
-                let ch = u32::from_le_bytes(chain_buf[slot * 4..slot * 4 + 4].try_into().ok()?);
-                if (ch | 1) == (h | 1) && u64::from(sym_idx) < max_syms {
-                    let mut sym = [0u8; 24];
-                    file.read_exact_at(
-                        &mut sym,
-                        sh_dynsym
-                            .sh_offset
-                            .checked_add(u64::from(sym_idx).checked_mul(24)?)?,
-                    )
-                    .ok()?;
-                    let st_name = u64::from(u32::from_le_bytes(sym[0..4].try_into().ok()?));
-                    if st_name.checked_add(name_buf.len() as u64)? <= sh_dynstr.sh_size {
-                        file.read_exact_at(
-                            &mut name_buf,
-                            sh_dynstr.sh_offset.checked_add(st_name)?,
-                        )
-                        .ok()?;
-                        if &name_buf[..name.len()] == name && name_buf[name.len()] == 0 {
-                            let st_info = sym[4];
-                            let st_shndx = u16::from_le_bytes(sym[6..8].try_into().ok()?);
-                            let st_value = u64::from_le_bytes(sym[8..16].try_into().ok()?);
-                            let st_size = u64::from_le_bytes(sym[16..24].try_into().ok()?);
-                            if st_shndx != 0
-                                && usize::from(st_shndx) < sections_len
-                                && (st_info & 0x0f) == STT_FUNC
-                                && st_size > 0
-                            {
-                                return Some((st_shndx, st_value, st_size));
-                            }
-                            return None;
-                        }
-                    }
-                }
-                if (ch & 1) != 0 {
+        let mut hashes = [0u32; N];
+        let mut bucket_offs = [0u64; N];
+        for i in 0..N {
+            let h = gnu_hash(names[i]);
+            hashes[i] = h;
+            let bucket_idx = u64::from(h) % gh.nbuckets;
+            bucket_offs[i] = sh_gnuhash
+                .sh_offset
+                .checked_add(gh.buckets_rel)?
+                .checked_add(bucket_idx.checked_mul(4)?)?;
+        }
+
+        let mut sym_idx = [0u32; N];
+        if let Some(gh_buf) = small_gnuhash {
+            for i in 0..N {
+                let rel =
+                    usize::try_from(bucket_offs[i].checked_sub(sh_gnuhash.sh_offset)?).ok()?;
+                let arr: [u8; 4] = gh_buf.get(rel..rel + 4)?.try_into().ok()?;
+                let idx = u32::from_le_bytes(arr);
+                if idx < gh.symoffset {
                     return None;
                 }
-                sym_idx = sym_idx.checked_add(1)?;
-                steps += 1;
+                sym_idx[i] = idx;
+            }
+        } else {
+            let reqs: Vec<(u64, usize)> = bucket_offs.iter().map(|&o| (o, 4)).collect();
+            let bufs = read_coalesced_file_spans(
+                file,
+                edges,
+                &reqs,
+                BUCKET_COALESCE_MAX_GAP,
+                BUCKET_COALESCE_MAX_SPAN,
+                stats,
+            )?;
+            for i in 0..N {
+                let arr: [u8; 4] = bufs[i].as_slice().try_into().ok()?;
+                let idx = u32::from_le_bytes(arr);
+                if idx < gh.symoffset {
+                    return None;
+                }
+                sym_idx[i] = idx;
             }
         }
-        None
+
+        let mut results: [Option<(u16, u64, u64)>; N] = [None; N];
+        let mut steps = [0usize; N];
+        let mut chain_bufs: [Vec<u8>; N] = std::array::from_fn(|_| Vec::new());
+        let mut chain_pos = [0usize; N];
+
+        while results.iter().any(Option::is_none) {
+            // Refill chain buffers for unresolved symbols whose buffer is exhausted.
+            if let Some(gh_buf) = small_gnuhash {
+                for i in 0..N {
+                    if results[i].is_some() || chain_pos[i] * 4 < chain_bufs[i].len() {
+                        continue;
+                    }
+                    if steps[i] >= MAX_GNU_HASH_CHAIN {
+                        return None;
+                    }
+                    let chain_idx = u64::from(sym_idx[i].checked_sub(gh.symoffset)?);
+                    let chain_rel = gh.chains_rel.checked_add(chain_idx.checked_mul(4)?)?;
+                    let avail_bytes = sh_gnuhash.sh_size.checked_sub(chain_rel)?;
+                    let batch_entries = usize::try_from(avail_bytes / 4)
+                        .ok()?
+                        .min(CHAIN_BATCH_ENTRIES)
+                        .min(MAX_GNU_HASH_CHAIN - steps[i]);
+                    if batch_entries == 0 {
+                        return None;
+                    }
+                    let start = usize::try_from(chain_rel).ok()?;
+                    let end = start.checked_add(batch_entries * 4)?;
+                    chain_bufs[i] = gh_buf.get(start..end)?.to_vec();
+                    chain_pos[i] = 0;
+                }
+            } else {
+                let mut need_indices = Vec::new();
+                let mut reqs = Vec::new();
+                for i in 0..N {
+                    if results[i].is_some() || chain_pos[i] * 4 < chain_bufs[i].len() {
+                        continue;
+                    }
+                    if steps[i] >= MAX_GNU_HASH_CHAIN {
+                        return None;
+                    }
+                    let chain_idx = u64::from(sym_idx[i].checked_sub(gh.symoffset)?);
+                    let chain_rel = gh.chains_rel.checked_add(chain_idx.checked_mul(4)?)?;
+                    let avail_bytes = sh_gnuhash.sh_size.checked_sub(chain_rel)?;
+                    let batch_entries = usize::try_from(avail_bytes / 4)
+                        .ok()?
+                        .min(CHAIN_BATCH_ENTRIES)
+                        .min(MAX_GNU_HASH_CHAIN - steps[i]);
+                    if batch_entries == 0 {
+                        return None;
+                    }
+                    need_indices.push(i);
+                    reqs.push((
+                        sh_gnuhash.sh_offset.checked_add(chain_rel)?,
+                        batch_entries * 4,
+                    ));
+                }
+                if !reqs.is_empty() {
+                    let fetched = read_coalesced_file_spans(
+                        file,
+                        edges,
+                        &reqs,
+                        CHAIN_COALESCE_MAX_GAP,
+                        CHAIN_COALESCE_MAX_SPAN,
+                        stats,
+                    )?;
+                    for (slot, &sym_slot) in need_indices.iter().enumerate() {
+                        chain_bufs[sym_slot] = fetched[slot].clone();
+                        chain_pos[sym_slot] = 0;
+                    }
+                }
+            }
+
+            // Advance each unresolved symbol through its buffered chain entries
+            // until a hash candidate is found, end-of-chain is hit, or the buffer empties.
+            let mut candidates: Vec<(usize, u32, u32)> = Vec::new(); // (slot, sym_idx, ch)
+            for i in 0..N {
+                if results[i].is_some() {
+                    continue;
+                }
+                let entries = chain_bufs[i].len() / 4;
+                while chain_pos[i] < entries {
+                    let pos = chain_pos[i];
+                    let ch =
+                        u32::from_le_bytes(chain_bufs[i][pos * 4..pos * 4 + 4].try_into().ok()?);
+                    chain_pos[i] += 1;
+                    if (ch | 1) == (hashes[i] | 1) && u64::from(sym_idx[i]) < max_syms {
+                        candidates.push((i, sym_idx[i], ch));
+                        break;
+                    }
+                    if (ch & 1) != 0 {
+                        return None;
+                    }
+                    sym_idx[i] = sym_idx[i].checked_add(1)?;
+                    steps[i] += 1;
+                }
+            }
+
+            if candidates.is_empty() {
+                continue;
+            }
+
+            // Batch-read `.dynsym` entries for all hash-matching candidates.
+            let mut sym_reqs = Vec::with_capacity(candidates.len());
+            for &(_, sidx, _) in &candidates {
+                sym_reqs.push((
+                    sh_dynsym
+                        .sh_offset
+                        .checked_add(u64::from(sidx).checked_mul(24)?)?,
+                    24usize,
+                ));
+            }
+            let sym_bufs = read_coalesced_file_spans(
+                file,
+                edges,
+                &sym_reqs,
+                SYM_COALESCE_MAX_GAP,
+                SYM_COALESCE_MAX_SPAN,
+                stats,
+            )?;
+
+            // Batch-read `.dynstr` names for candidates whose `st_name` is in bounds.
+            let mut str_indices = Vec::new();
+            let mut str_reqs = Vec::new();
+            for (c_idx, &(slot, _, _)) in candidates.iter().enumerate() {
+                let sym = &sym_bufs[c_idx];
+                let st_name = u64::from(u32::from_le_bytes(sym[0..4].try_into().ok()?));
+                let need = names[slot].len().checked_add(1)?;
+                if st_name.checked_add(need as u64)? <= sh_dynstr.sh_size {
+                    str_indices.push(c_idx);
+                    str_reqs.push((sh_dynstr.sh_offset.checked_add(st_name)?, need));
+                }
+            }
+            let str_bufs = if !str_reqs.is_empty() {
+                read_coalesced_file_spans(
+                    file,
+                    edges,
+                    &str_reqs,
+                    SYM_COALESCE_MAX_GAP,
+                    SYM_COALESCE_MAX_SPAN,
+                    stats,
+                )?
+            } else {
+                Vec::new()
+            };
+
+            let mut str_by_cand: Vec<Option<&[u8]>> = vec![None; candidates.len()];
+            for (s_pos, &c_idx) in str_indices.iter().enumerate() {
+                str_by_cand[c_idx] = Some(&str_bufs[s_pos]);
+            }
+
+            for (c_idx, &(slot, _, ch)) in candidates.iter().enumerate() {
+                let name = names[slot];
+                let matched = str_by_cand[c_idx].is_some_and(|b| {
+                    b.len() == name.len() + 1 && &b[..name.len()] == name && b[name.len()] == 0
+                });
+                if matched {
+                    let sym = &sym_bufs[c_idx];
+                    let st_info = sym[4];
+                    let st_shndx = u16::from_le_bytes(sym[6..8].try_into().ok()?);
+                    let st_value = u64::from_le_bytes(sym[8..16].try_into().ok()?);
+                    let st_size = u64::from_le_bytes(sym[16..24].try_into().ok()?);
+                    if st_shndx != 0
+                        && usize::from(st_shndx) < sections_len
+                        && (st_info & 0x0f) == STT_FUNC
+                        && st_size > 0
+                    {
+                        results[slot] = Some((st_shndx, st_value, st_size));
+                    } else {
+                        return None;
+                    }
+                } else {
+                    if (ch & 1) != 0 {
+                        return None;
+                    }
+                    sym_idx[slot] = sym_idx[slot].checked_add(1)?;
+                    steps[slot] += 1;
+                }
+            }
+        }
+
+        let mut out = [(0u16, 0u64, 0u64); N];
+        for i in 0..N {
+            out[i] = results[i]?;
+        }
+        Some(out)
     }
 
     fn vaddr_to_ro_off(sections: &[Shdr64], vaddr: u64, min_len: u64) -> Option<u64> {
@@ -3689,31 +4352,30 @@ fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
         None
     }
 
-    fn ro_cstr_equals(
-        file: &std::fs::File,
-        sections: &[Shdr64],
-        vaddr: u64,
-        expected: &[u8],
-    ) -> bool {
-        let Some(need) = (expected.len() as u64).checked_add(1) else {
-            return false;
-        };
-        let Some(off) = vaddr_to_ro_off(sections, vaddr, need) else {
-            return false;
-        };
-        let mut buf = vec![0u8; expected.len() + 1];
-        file.read_exact_at(&mut buf, off).is_ok()
-            && &buf[..expected.len()] == expected
-            && buf[expected.len()] == 0
-    }
-
     fn find_rela_relative_addend(
         file: &std::fs::File,
+        edges: Option<&ElfFileEdges>,
         sh_rela: Shdr64,
         target_offset: u64,
         expected_type: u32,
+        stats: &mut Option<&mut ElfProbeStats>,
     ) -> Option<u64> {
         if sh_rela.sh_entsize != 24 || sh_rela.sh_size == 0 || sh_rela.sh_size > 32 * 1024 * 1024 {
+            return None;
+        }
+        if let Some(slice) = edges.and_then(|e| e.slice(sh_rela.sh_offset, sh_rela.sh_size)) {
+            for entry in slice.as_chunks::<24>().0 {
+                let r_offset = u64::from_le_bytes(entry[0..8].try_into().ok()?);
+                if r_offset == target_offset {
+                    let r_info = u64::from_le_bytes(entry[8..16].try_into().ok()?);
+                    let r_type = (r_info & 0xffff_ffff) as u32;
+                    if r_type == expected_type {
+                        let r_addend = i64::from_le_bytes(entry[16..24].try_into().ok()?);
+                        return u64::try_from(r_addend).ok();
+                    }
+                    return None;
+                }
+            }
             return None;
         }
         const CHUNK: usize = (256 * 1024 / 24) * 24;
@@ -3725,8 +4387,12 @@ fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
             if aligned == 0 {
                 break;
             }
-            file.read_exact_at(&mut buf[..aligned], sh_rela.sh_offset.checked_add(off)?)
-                .ok()?;
+            read_exact_at_counted(
+                file,
+                &mut buf[..aligned],
+                sh_rela.sh_offset.checked_add(off)?,
+                stats,
+            )?;
             for entry in buf[..aligned].as_chunks::<24>().0 {
                 let r_offset = u64::from_le_bytes(entry[0..8].try_into().ok()?);
                 if r_offset == target_offset {
@@ -3948,8 +4614,32 @@ fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
         out
     }
 
+    fn cluster_rodata_offsets(offs: &[u64], max_gap: u64) -> Vec<Vec<u64>> {
+        let mut clusters: Vec<(u64, u64, Vec<u64>)> = Vec::new();
+        for &off in offs {
+            let mut placed = false;
+            for (lo, hi, members) in &mut clusters {
+                if off + max_gap >= *lo && off <= hi.saturating_add(max_gap) {
+                    *lo = (*lo).min(off);
+                    *hi = (*hi).max(off);
+                    members.push(off);
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                clusters.push((off, off, vec![off]));
+            }
+        }
+        clusters.into_iter().map(|(_, _, m)| m).collect()
+    }
+
     let mut ehdr = [0u8; 64];
-    file.read_exact_at(&mut ehdr, 0).ok()?;
+    if let Some(slice) = edges.and_then(|e| e.slice(0, 64)) {
+        ehdr.copy_from_slice(slice);
+    } else {
+        read_exact_at_counted(file, &mut ehdr, 0, &mut stats)?;
+    }
     if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
         return None;
     }
@@ -3966,7 +4656,14 @@ fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
         return None;
     }
 
-    let sh_bytes = read_bytes_at(file, e_shoff, u64::from(e_shnum) * 64, 4 * 1024 * 1024)?;
+    let sh_len = u64::from(e_shnum) * 64;
+    let sh_owned;
+    let sh_bytes: &[u8] = if let Some(slice) = edges.and_then(|e| e.slice(e_shoff, sh_len)) {
+        slice
+    } else {
+        sh_owned = read_bytes_or_edges(file, edges, e_shoff, sh_len, 4 * 1024 * 1024, &mut stats)?;
+        &sh_owned
+    };
     let mut sections = Vec::with_capacity(usize::from(e_shnum));
     for chunk in sh_bytes.as_chunks::<64>().0 {
         sections.push(Shdr64 {
@@ -3980,19 +4677,28 @@ fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
         });
     }
     let shstr_hdr = sections[usize::from(e_shstrndx)];
-    let shstrtab = read_bytes_at(
-        file,
-        shstr_hdr.sh_offset,
-        shstr_hdr.sh_size,
-        4 * 1024 * 1024,
-    )?;
+    let shstr_owned;
+    let shstrtab: &[u8] =
+        if let Some(slice) = edges.and_then(|e| e.slice(shstr_hdr.sh_offset, shstr_hdr.sh_size)) {
+            slice
+        } else {
+            shstr_owned = read_bytes_or_edges(
+                file,
+                edges,
+                shstr_hdr.sh_offset,
+                shstr_hdr.sh_size,
+                4 * 1024 * 1024,
+                &mut stats,
+            )?;
+            &shstr_owned
+        };
 
     let mut sec_gnuhash: Option<Shdr64> = None;
     let mut sec_dynsym: Option<Shdr64> = None;
     let mut sec_dynstr: Option<Shdr64> = None;
     let mut sec_rela_dyn: Option<Shdr64> = None;
     for sh in &sections {
-        let Some(name) = read_cstr_slice(&shstrtab, sh.sh_name as usize) else {
+        let Some(name) = read_cstr_slice(shstrtab, sh.sh_name as usize) else {
             continue;
         };
         match name {
@@ -4004,10 +4710,61 @@ fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
         }
     }
     let (sh_gnuhash, sh_dynsym, sh_dynstr) = (sec_gnuhash?, sec_dynsym?, sec_dynstr?);
-    let gh = read_gnu_hash_header(file, sh_gnuhash)?;
 
-    let read_func_prefix =
-        |shndx: u16, func_vaddr: u64, func_size: u64, max_len: u64| -> Option<Vec<u8>> {
+    // Read `.gnu.hash` header (or entire `.gnu.hash` when compact <= 16 KiB).
+    let small_gh_owned;
+    let (gh, small_gnuhash): (GnuHashHeader, Option<&[u8]>) =
+        if sh_gnuhash.sh_size <= SMALL_GNUHASH_READ {
+            let buf: &[u8] = if let Some(slice) =
+                edges.and_then(|e| e.slice(sh_gnuhash.sh_offset, sh_gnuhash.sh_size))
+            {
+                slice
+            } else {
+                small_gh_owned = read_bytes_or_edges(
+                    file,
+                    edges,
+                    sh_gnuhash.sh_offset,
+                    sh_gnuhash.sh_size,
+                    SMALL_GNUHASH_READ as usize,
+                    &mut stats,
+                )?;
+                &small_gh_owned
+            };
+            (parse_gnu_hash_header(buf, sh_gnuhash.sh_size)?, Some(buf))
+        } else {
+            let mut hdr = [0u8; 16];
+            if let Some(slice) = edges.and_then(|e| e.slice(sh_gnuhash.sh_offset, 16)) {
+                hdr.copy_from_slice(slice);
+            } else {
+                read_exact_at_counted(file, &mut hdr, sh_gnuhash.sh_offset, &mut stats)?;
+            }
+            (parse_gnu_hash_header(&hdr, sh_gnuhash.sh_size)?, None)
+        };
+
+    // 1. Batch-lookup all 3 required Node symbols in `.gnu.hash`.
+    let [
+        (napi_shndx, napi_vaddr, napi_size),
+        (ver_shndx, ver_vaddr, ver_size),
+        (rel_shndx, rel_vaddr, rel_size),
+    ] = lookup_gnu_hash_funcs_batch(
+        file,
+        edges,
+        sh_gnuhash,
+        gh,
+        small_gnuhash,
+        sh_dynsym,
+        sh_dynstr,
+        sections.len(),
+        [
+            b"napi_get_node_version",
+            b"_ZN4node8Metadata8VersionsC1Ev",
+            b"_ZN4node8Metadata7ReleaseC1Ev",
+        ],
+        &mut stats,
+    )?;
+
+    let func_span =
+        |shndx: u16, func_vaddr: u64, func_size: u64, max_len: u64| -> Option<(u64, usize)> {
             let sec = sections[usize::from(shndx)];
             if sec.sh_type == SHT_NOBITS
                 || (sec.sh_flags & SHF_EXECINSTR) == 0
@@ -4018,30 +4775,56 @@ fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
             let delta = func_vaddr.checked_sub(sec.sh_addr)?;
             let avail = sec.sh_size.checked_sub(delta)?;
             let take = func_size.min(max_len).min(avail);
+            if take == 0 {
+                return None;
+            }
             let file_off = sec.sh_offset.checked_add(delta)?;
-            read_bytes_at(file, file_off, take, max_len as usize)
+            Some((file_off, usize::try_from(take).ok()?))
         };
 
-    // 1. Decode `napi_get_node_version` -> `napi_node_version { major, minor, patch, pad, release }`.
-    let (napi_shndx, napi_vaddr, napi_size) = lookup_gnu_hash_func(
+    // 2. Batch-read `.text` prefixes for all 3 functions (coalesces adjacent
+    //    `Metadata::Release::Release()` and `Metadata::Versions::Versions()`).
+    let text_reqs = [
+        func_span(napi_shndx, napi_vaddr, napi_size, 256)?,
+        func_span(ver_shndx, ver_vaddr, ver_size, 512)?,
+        func_span(rel_shndx, rel_vaddr, rel_size, 512)?,
+    ];
+    let text_bufs = read_coalesced_file_spans(
         file,
-        sh_gnuhash,
-        gh,
-        sh_dynsym,
-        sh_dynstr,
-        sections.len(),
-        b"napi_get_node_version",
+        edges,
+        &text_reqs,
+        TEXT_COALESCE_MAX_GAP,
+        TEXT_COALESCE_MAX_SPAN,
+        &mut stats,
     )?;
-    let napi_code = read_func_prefix(napi_shndx, napi_vaddr, napi_size, 256)?;
+    let (napi_code, ver_code, rel_code) = (&text_bufs[0], &text_bufs[1], &text_bufs[2]);
+
+    // 3. Decode `napi_get_node_version`, `Metadata::Versions`, and `Metadata::Release`.
     let is_et_exec = e_type == ET_EXEC;
     let struct_vaddr = match e_machine {
-        EM_X86_64 => extract_napi_struct_vaddr_x86_64(&napi_code, napi_vaddr, is_et_exec)?,
-        EM_AARCH64 => extract_napi_struct_vaddr_aarch64(&napi_code, napi_vaddr)?,
+        EM_X86_64 => extract_napi_struct_vaddr_x86_64(napi_code, napi_vaddr, is_et_exec)?,
+        EM_AARCH64 => extract_napi_struct_vaddr_aarch64(napi_code, napi_vaddr)?,
         _ => return None,
     };
+    let ver_refs = match e_machine {
+        EM_X86_64 => collect_rodata_refs_x86_64(ver_code, ver_vaddr, is_et_exec, &sections),
+        EM_AARCH64 => collect_rodata_refs_aarch64(ver_code, ver_vaddr, &sections),
+        _ => return None,
+    };
+    let rel_refs = match e_machine {
+        EM_X86_64 => collect_rodata_refs_x86_64(rel_code, rel_vaddr, is_et_exec, &sections),
+        EM_AARCH64 => collect_rodata_refs_aarch64(rel_code, rel_vaddr, &sections),
+        _ => return None,
+    };
+
+    // 4. Read `napi_node_version { major, minor, patch, pad, release }`.
     let struct_off = vaddr_to_data_off(&sections, struct_vaddr, 24)?;
     let mut ver_struct = [0u8; 24];
-    file.read_exact_at(&mut ver_struct, struct_off).ok()?;
+    if let Some(slice) = edges.and_then(|e| e.slice(struct_off, 24)) {
+        ver_struct.copy_from_slice(slice);
+    } else {
+        read_exact_at_counted(file, &mut ver_struct, struct_off, &mut stats)?;
+    }
     let major = u32::from_le_bytes(ver_struct[0..4].try_into().ok()?);
     let minor = u32::from_le_bytes(ver_struct[4..8].try_into().ok()?);
     let patch = u32::from_le_bytes(ver_struct[8..12].try_into().ok()?);
@@ -4058,66 +4841,127 @@ fn inspect_linux_elf_node_version_file(file: &std::fs::File) -> Option<String> {
         };
         release_ptr = find_rela_relative_addend(
             file,
+            edges,
             sec_rela_dyn?,
             struct_vaddr.checked_add(16)?,
             rel_type,
+            &mut stats,
         )?;
-    }
-    if !ro_cstr_equals(file, &sections, release_ptr, b"node") {
-        return None;
     }
 
     let version = format!("{major}.{minor}.{patch}");
+    let expected_url =
+        format!("https://nodejs.org/download/release/v{version}/node-v{version}.tar.gz");
 
-    // 2. Cross-check `node::Metadata::Versions::Versions()` references exact
-    //    `NODE_VERSION_STRING` (`"{M}.{m}.{p}\0"`) in read-only data.
-    let (ver_shndx, ver_vaddr, ver_size) = lookup_gnu_hash_func(
-        file,
-        sh_gnuhash,
-        gh,
-        sh_dynsym,
-        sh_dynstr,
-        sections.len(),
-        b"_ZN4node8Metadata8VersionsC1Ev",
-    )?;
-    let ver_code = read_func_prefix(ver_shndx, ver_vaddr, ver_size, 512)?;
-    let ver_refs = match e_machine {
-        EM_X86_64 => collect_rodata_refs_x86_64(&ver_code, ver_vaddr, is_et_exec, &sections),
-        EM_AARCH64 => collect_rodata_refs_aarch64(&ver_code, ver_vaddr, &sections),
-        _ => return None,
-    };
-    if !ver_refs
+    // 5. Coalesced `.rodata` verification of:
+    //    - `release_ptr == "node\0"`
+    //    - `Versions` referencing `"{M}.{m}.{p}\0"`
+    //    - `Release` referencing official release tarball URL (`NODE_VERSION_IS_RELEASE == 1`, `NODE_TAG == ""`).
+    let release_off = vaddr_to_ro_off(&sections, release_ptr, 5)?;
+    let ver_need = version.len().checked_add(1)?;
+    let rel_need = expected_url.len().checked_add(1)?;
+
+    let ver_offs: Vec<u64> = ver_refs
         .iter()
-        .any(|&addr| ro_cstr_equals(file, &sections, addr, version.as_bytes()))
-    {
+        .filter_map(|&addr| vaddr_to_ro_off(&sections, addr, ver_need as u64))
+        .collect();
+    if ver_offs.is_empty() {
+        return None;
+    }
+    // Any `Release` ref inside `[release_off .. release_off + 5)` points into
+    // `"node\0"`, which starts with `'n'|'o'|'d'|'e'|'\0'` and can never match
+    // `"https://..."`; skipping it avoids redundant `.rodata` reads.
+    let rel_offs: Vec<u64> = rel_refs
+        .iter()
+        .filter_map(|&addr| vaddr_to_ro_off(&sections, addr, rel_need as u64))
+        .filter(|&off| !(off >= release_off && off < release_off.saturating_add(5)))
+        .collect();
+    if rel_offs.is_empty() {
         return None;
     }
 
-    // 3. Cross-check `node::Metadata::Release::Release()` references exact official
-    //    release tarball URL (`NODE_VERSION_IS_RELEASE == 1` and `NODE_TAG == ""`).
-    //    Any prerelease/rc/nightly/custom-tag build has a different or absent URL
-    //    and fails closed to spawning `node --version`.
-    let (rel_shndx, rel_vaddr, rel_size) = lookup_gnu_hash_func(
+    let ver_clusters = cluster_rodata_offsets(&ver_offs, RODATA_COALESCE_MAX_GAP);
+    let rel_clusters = cluster_rodata_offsets(&rel_offs, RODATA_COALESCE_MAX_GAP);
+
+    // Batch-read `release_ptr` + first `Versions` cluster + first `Release` cluster.
+    let mut batch_reqs: Vec<(u64, usize)> =
+        Vec::with_capacity(1 + ver_clusters[0].len() + rel_clusters[0].len());
+    batch_reqs.push((release_off, 5));
+    let ver_start = batch_reqs.len();
+    for &off in &ver_clusters[0] {
+        batch_reqs.push((off, ver_need));
+    }
+    let rel_start = batch_reqs.len();
+    for &off in &rel_clusters[0] {
+        batch_reqs.push((off, rel_need));
+    }
+    let batch_bufs = read_coalesced_file_spans(
         file,
-        sh_gnuhash,
-        gh,
-        sh_dynsym,
-        sh_dynstr,
-        sections.len(),
-        b"_ZN4node8Metadata7ReleaseC1Ev",
+        edges,
+        &batch_reqs,
+        RODATA_COALESCE_MAX_GAP,
+        RODATA_COALESCE_MAX_SPAN,
+        &mut stats,
     )?;
-    let rel_code = read_func_prefix(rel_shndx, rel_vaddr, rel_size, 512)?;
-    let rel_refs = match e_machine {
-        EM_X86_64 => collect_rodata_refs_x86_64(&rel_code, rel_vaddr, is_et_exec, &sections),
-        EM_AARCH64 => collect_rodata_refs_aarch64(&rel_code, rel_vaddr, &sections),
-        _ => return None,
+
+    if batch_bufs[0].as_slice() != b"node\0" {
+        return None;
+    }
+
+    let matches_cstr = |buf: &[u8], expected: &[u8]| -> bool {
+        buf.len() == expected.len() + 1
+            && &buf[..expected.len()] == expected
+            && buf[expected.len()] == 0
     };
-    let expected_url =
-        format!("https://nodejs.org/download/release/v{version}/node-v{version}.tar.gz");
-    if !rel_refs
+
+    let mut ver_ok = batch_bufs[ver_start..rel_start]
         .iter()
-        .any(|&addr| ro_cstr_equals(file, &sections, addr, expected_url.as_bytes()))
-    {
+        .any(|b| matches_cstr(b, version.as_bytes()));
+    if !ver_ok {
+        for cluster in &ver_clusters[1..] {
+            let reqs: Vec<(u64, usize)> = cluster.iter().map(|&o| (o, ver_need)).collect();
+            let bufs = read_coalesced_file_spans(
+                file,
+                edges,
+                &reqs,
+                RODATA_COALESCE_MAX_GAP,
+                RODATA_COALESCE_MAX_SPAN,
+                &mut stats,
+            )?;
+            if bufs.iter().any(|b| matches_cstr(b, version.as_bytes())) {
+                ver_ok = true;
+                break;
+            }
+        }
+    }
+    if !ver_ok {
+        return None;
+    }
+
+    let mut rel_ok = batch_bufs[rel_start..]
+        .iter()
+        .any(|b| matches_cstr(b, expected_url.as_bytes()));
+    if !rel_ok {
+        for cluster in &rel_clusters[1..] {
+            let reqs: Vec<(u64, usize)> = cluster.iter().map(|&o| (o, rel_need)).collect();
+            let bufs = read_coalesced_file_spans(
+                file,
+                edges,
+                &reqs,
+                RODATA_COALESCE_MAX_GAP,
+                RODATA_COALESCE_MAX_SPAN,
+                &mut stats,
+            )?;
+            if bufs
+                .iter()
+                .any(|b| matches_cstr(b, expected_url.as_bytes()))
+            {
+                rel_ok = true;
+                break;
+            }
+        }
+    }
+    if !rel_ok {
         return None;
     }
 
@@ -4130,7 +4974,10 @@ fn inspect_linux_elf_node_version(_path: &Path) -> Option<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn inspect_linux_elf_node_version_file(_file: &std::fs::File) -> Option<String> {
+fn inspect_linux_elf_node_version_file_with_edges(
+    _file: &std::fs::File,
+    _edges: Option<&ElfFileEdges>,
+) -> Option<String> {
     None
 }
 
@@ -4672,7 +5519,8 @@ impl Adapter for VitestAdapter {
         let node = self.resolve_node_version_with_bin(
             env,
             snapshot.as_ref().map(|s| &s.node_bin),
-            snapshot.as_ref().and_then(|s| s.node_file.as_ref()),
+            snapshot.as_ref().and_then(|s| s.node_file.as_deref()),
+            snapshot.as_ref().and_then(|s| s.node_edges.as_deref()),
         )?;
         let runner = if let Some(snap) = snapshot.as_ref()
             && let Some(ref bytes) = snap.vitest_pj_bytes
@@ -5522,7 +6370,7 @@ mod tests {
                     (VITEST_PROBE_CACHE_ENV.into(), "0".into()),
                 ]);
                 let got_ver = adapter
-                    .resolve_node_version_with_bin(&env_clean, None, None)
+                    .resolve_node_version_with_bin(&env_clean, None, None, None)
                     .unwrap();
                 assert_eq!(got_ver, expected);
 
@@ -5539,7 +6387,7 @@ mod tests {
                     ]);
                     assert!(
                         adapter
-                            .try_linux_elf_node_version(&env_guard, None, None)
+                            .try_linux_elf_node_version(&env_guard, None, None, None)
                             .is_none(),
                         "ELF probe must fail closed when {k}={v}"
                     );
@@ -5573,12 +6421,12 @@ mod tests {
             ]);
             assert!(
                 adapter
-                    .try_linux_elf_node_version(&env_shim, None, None)
+                    .try_linux_elf_node_version(&env_shim, None, None, None)
                     .is_none()
             );
             assert_eq!(
                 adapter
-                    .resolve_node_version_with_bin(&env_shim, None, None)
+                    .resolve_node_version_with_bin(&env_shim, None, None, None)
                     .unwrap(),
                 "20.99.1-custom"
             );
@@ -5973,5 +6821,502 @@ mod tests {
         )
         .unwrap();
         assert!(d2.may_contain("pnpm-lock.yaml"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_elf_node_version_coalesced_reads_match_edges_and_bound_preads() {
+        let Some(expected_id) = resolve_native_executable(OsStr::new("node"), &None) else {
+            return;
+        };
+        let out = Command::new(&expected_id.canonical_path)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let expected_ver = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_start_matches('v')
+            .to_owned();
+
+        let (got_id, file, edges) =
+            native_binary_identity_file_and_edges(Path::new(&expected_id.canonical_path))
+                .expect("native binary identity + edges");
+        assert_eq!(got_id, expected_id);
+
+        let mut stats_with_edges = ElfProbeStats::default();
+        let v_edges = inspect_linux_elf_node_version_file_with_edges_and_stats(
+            &file,
+            Some(&edges),
+            Some(&mut stats_with_edges),
+        );
+        let mut stats_no_edges = ElfProbeStats::default();
+        let v_no_edges = inspect_linux_elf_node_version_file_with_edges_and_stats(
+            &file,
+            None,
+            Some(&mut stats_no_edges),
+        );
+        assert_eq!(v_edges, v_no_edges);
+
+        if let Some(ver) = v_edges {
+            assert_eq!(ver, expected_ver);
+            // Reusing `ElfFileEdges` eliminates `ehdr`, `shdrs`, `.shstrtab`,
+            // and `.gnu.hash` header `pread64` calls (at least 4 fewer calls)
+            // while keeping total `pread64` bytes compact (<= 4 KiB).
+            assert!(
+                stats_with_edges.pread_calls + 4 <= stats_no_edges.pread_calls,
+                "expected edges to eliminate >=4 pread64s: with={stats_with_edges:?} without={stats_no_edges:?}"
+            );
+            assert!(
+                stats_with_edges.pread_calls <= 18,
+                "too many pread64s with edges: {stats_with_edges:?}"
+            );
+            assert!(
+                stats_with_edges.pread_bytes <= 4096,
+                "pread64 bytes grew too large (evicted-ELF risk): {stats_with_edges:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_elf_node_version_probe_shifted_large_gap_truncated_and_collision_layouts() {
+        fn gnu_hash(name: &[u8]) -> u32 {
+            let mut h: u32 = 5381;
+            for &b in name {
+                h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+            }
+            h
+        }
+
+        // Builds a customizable x86_64 ET_DYN synthetic Node ELF64 to exercise:
+        // - `text_gap`: extra padding between Metadata::Release and Metadata::Versions
+        // - `ro_gap`: extra padding between `.rodata` strings
+        // - `extra_dummy_syms`: colliding symbols in bucket 0 (`nbuckets = 1`)
+        // - `trailing_pad`: bytes appended AFTER section headers (pushes shdrs out of tail)
+        #[allow(clippy::too_many_arguments)]
+        fn build_custom_elf(
+            major: u32,
+            minor: u32,
+            patch: u32,
+            text_gap: usize,
+            ro_gap: usize,
+            extra_dummy_syms: usize,
+            trailing_pad: usize,
+            include_release_sym: bool,
+            bad_release_ptr: bool,
+        ) -> Vec<u8> {
+            const TEXT_VA: u64 = 0x10_0000;
+            const RODATA_VA: u64 = 0x20_0000;
+            const RELRO_VA: u64 = 0x30_0000;
+
+            let ver_cstr = format!("{major}.{minor}.{patch}");
+            let url_cstr =
+                format!("https://nodejs.org/download/release/v{ver_cstr}/node-v{ver_cstr}.tar.gz");
+
+            let mut rodata = Vec::new();
+            let ro_rel = rodata.len() as u64;
+            rodata.extend_from_slice(b"node\0");
+            rodata.resize(rodata.len() + ro_gap, 0);
+            let ro_ver = rodata.len() as u64;
+            rodata.extend_from_slice(ver_cstr.as_bytes());
+            rodata.push(0);
+            rodata.resize(rodata.len() + ro_gap, 0);
+            let ro_url = rodata.len() as u64;
+            rodata.extend_from_slice(url_cstr.as_bytes());
+            rodata.push(0);
+
+            let mut relro = vec![0u8; 24];
+            relro[0..4].copy_from_slice(&major.to_le_bytes());
+            relro[4..8].copy_from_slice(&minor.to_le_bytes());
+            relro[8..12].copy_from_slice(&patch.to_le_bytes());
+            let mut rela = vec![0u8; 24];
+            rela[0..8].copy_from_slice(&(RELRO_VA + 16).to_le_bytes());
+            rela[8..16].copy_from_slice(&8u64.to_le_bytes()); // R_X86_64_RELATIVE
+            let rel_addend = if bad_release_ptr {
+                0x9999_0000u64
+            } else {
+                RODATA_VA + ro_rel
+            };
+            rela[16..24].copy_from_slice(&rel_addend.to_le_bytes());
+
+            let emit_lea = |buf: &mut Vec<u8>, target_va: u64| {
+                let pc = TEXT_VA + buf.len() as u64 + 7;
+                let disp = (target_va as i64 - pc as i64) as i32;
+                buf.extend_from_slice(&[0x48, 0x8d, 0x05]);
+                buf.extend_from_slice(&disp.to_le_bytes());
+            };
+            let mut text = Vec::new();
+            let f_napi_off = text.len() as u64;
+            emit_lea(&mut text, RELRO_VA);
+            text.extend_from_slice(&[0x48, 0x89, 0x06, 0xc3]); // mov %rax, (%rsi); ret
+            let f_napi_sz = text.len() as u64 - f_napi_off;
+
+            let f_rel_off = text.len() as u64;
+            emit_lea(&mut text, RODATA_VA + ro_url);
+            text.push(0xc3);
+            let f_rel_sz = text.len() as u64 - f_rel_off;
+
+            text.resize(text.len() + text_gap, 0x90);
+            let f_ver_off = text.len() as u64;
+            emit_lea(&mut text, RODATA_VA + ro_ver);
+            text.push(0xc3);
+            let f_ver_sz = text.len() as u64 - f_ver_off;
+
+            let mut syms: Vec<(String, u64, u64)> = Vec::new();
+            for i in 0..extra_dummy_syms {
+                syms.push((format!("dummy_collider_{i}"), TEXT_VA, 1));
+            }
+            syms.push((
+                "napi_get_node_version".into(),
+                TEXT_VA + f_napi_off,
+                f_napi_sz,
+            ));
+            syms.push((
+                "_ZN4node8Metadata8VersionsC1Ev".into(),
+                TEXT_VA + f_ver_off,
+                f_ver_sz,
+            ));
+            if include_release_sym {
+                syms.push((
+                    "_ZN4node8Metadata7ReleaseC1Ev".into(),
+                    TEXT_VA + f_rel_off,
+                    f_rel_sz,
+                ));
+            }
+
+            let mut dynstr = vec![0u8];
+            let mut dynsym = vec![0u8; 24];
+            let mut chains = Vec::new();
+            for (idx, (name, va, sz)) in syms.iter().enumerate() {
+                let off = dynstr.len() as u32;
+                dynstr.extend_from_slice(name.as_bytes());
+                dynstr.push(0);
+                let mut sym = [0u8; 24];
+                sym[0..4].copy_from_slice(&off.to_le_bytes());
+                sym[4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+                sym[6..8].copy_from_slice(&1u16.to_le_bytes()); // .text
+                sym[8..16].copy_from_slice(&va.to_le_bytes());
+                sym[16..24].copy_from_slice(&sz.to_le_bytes());
+                dynsym.extend_from_slice(&sym);
+                let mut h = gnu_hash(name.as_bytes()) & !1;
+                if idx + 1 == syms.len() {
+                    h |= 1;
+                }
+                chains.push(h);
+            }
+
+            // nbuckets = 1 puts ALL symbols in one collision chain starting at symoffset=1.
+            let mut gnuhash = Vec::new();
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&0u32.to_le_bytes());
+            gnuhash.extend_from_slice(&u64::MAX.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            for c in chains {
+                gnuhash.extend_from_slice(&c.to_le_bytes());
+            }
+
+            let mut shstrtab = vec![0u8];
+            let mut add_s = |s: &[u8]| -> u32 {
+                let o = shstrtab.len() as u32;
+                shstrtab.extend_from_slice(s);
+                shstrtab.push(0);
+                o
+            };
+            let n_text = add_s(b".text");
+            let n_rodata = add_s(b".rodata");
+            let n_relro = add_s(b".data.rel.ro");
+            let n_gnuhash = add_s(b".gnu.hash");
+            let n_dynsym = add_s(b".dynsym");
+            let n_dynstr = add_s(b".dynstr");
+            let n_rela = add_s(b".rela.dyn");
+            let n_shstr = add_s(b".shstrtab");
+
+            let mut img = vec![0u8; 64];
+            let mut push_sec = |data: &[u8]| -> (u64, u64) {
+                while !img.len().is_multiple_of(8) {
+                    img.push(0);
+                }
+                let off = img.len() as u64;
+                img.extend_from_slice(data);
+                (off, data.len() as u64)
+            };
+            let (gh_foff, gh_fsz) = push_sec(&gnuhash);
+            let (text_foff, text_fsz) = push_sec(&text);
+            let (ro_foff, ro_fsz) = push_sec(&rodata);
+            let (relro_foff, relro_fsz) = push_sec(&relro);
+            let (dsym_foff, dsym_fsz) = push_sec(&dynsym);
+            let (dstr_foff, dstr_fsz) = push_sec(&dynstr);
+            let (rela_foff, rela_fsz) = push_sec(&rela);
+            let (shstr_foff, shstr_fsz) = push_sec(&shstrtab);
+            while !img.len().is_multiple_of(8) {
+                img.push(0);
+            }
+            let e_shoff = img.len() as u64;
+            let push_shdr = |buf: &mut Vec<u8>,
+                             name: u32,
+                             ty: u32,
+                             flags: u64,
+                             addr: u64,
+                             off: u64,
+                             size: u64,
+                             entsize: u64| {
+                let mut s = [0u8; 64];
+                s[0..4].copy_from_slice(&name.to_le_bytes());
+                s[4..8].copy_from_slice(&ty.to_le_bytes());
+                s[8..16].copy_from_slice(&flags.to_le_bytes());
+                s[16..24].copy_from_slice(&addr.to_le_bytes());
+                s[24..32].copy_from_slice(&off.to_le_bytes());
+                s[32..40].copy_from_slice(&size.to_le_bytes());
+                s[56..64].copy_from_slice(&entsize.to_le_bytes());
+                buf.extend_from_slice(&s);
+            };
+            push_shdr(&mut img, 0, 0, 0, 0, 0, 0, 0);
+            push_shdr(&mut img, n_text, 1, 0x6, TEXT_VA, text_foff, text_fsz, 0);
+            push_shdr(&mut img, n_rodata, 1, 0x2, RODATA_VA, ro_foff, ro_fsz, 0);
+            push_shdr(
+                &mut img, n_relro, 1, 0x3, RELRO_VA, relro_foff, relro_fsz, 0,
+            );
+            push_shdr(&mut img, n_gnuhash, 0x6fff_fff6, 0x2, 0, gh_foff, gh_fsz, 0);
+            push_shdr(&mut img, n_dynsym, 11, 0x2, 0, dsym_foff, dsym_fsz, 24);
+            push_shdr(&mut img, n_dynstr, 3, 0x2, 0, dstr_foff, dstr_fsz, 0);
+            push_shdr(&mut img, n_rela, 4, 0x2, 0, rela_foff, rela_fsz, 24);
+            push_shdr(&mut img, n_shstr, 3, 0, 0, shstr_foff, shstr_fsz, 0);
+            img.resize(img.len() + trailing_pad, 0xab);
+
+            img[0..4].copy_from_slice(b"\x7fELF");
+            img[4] = 2;
+            img[5] = 1;
+            img[6] = 1;
+            img[16..18].copy_from_slice(&3u16.to_le_bytes());
+            img[18..20].copy_from_slice(&62u16.to_le_bytes());
+            img[20..24].copy_from_slice(&1u32.to_le_bytes());
+            img[40..48].copy_from_slice(&e_shoff.to_le_bytes());
+            img[52..54].copy_from_slice(&64u16.to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&9u16.to_le_bytes());
+            img[62..64].copy_from_slice(&8u16.to_le_bytes());
+            img
+        }
+
+        let t = tempfile::tempdir().unwrap();
+
+        // 1. Compact layout with `ElfFileEdges`: almost everything sits inside
+        //    head/tail edges so pread count is tiny and result is exact.
+        let p_compact = t.path().join("node-compact");
+        std::fs::write(
+            &p_compact,
+            build_custom_elf(22, 23, 4, 0, 0, 0, 0, true, false),
+        )
+        .unwrap();
+        let (_, f_compact, e_compact) = native_binary_identity_file_and_edges(&p_compact).unwrap();
+        let mut st_compact = ElfProbeStats::default();
+        assert_eq!(
+            inspect_linux_elf_node_version_file_with_edges_and_stats(
+                &f_compact,
+                Some(&e_compact),
+                Some(&mut st_compact),
+            )
+            .as_deref(),
+            Some("22.23.4")
+        );
+        assert!(
+            st_compact.pread_calls <= 2,
+            "compact synthetic ELF should serve almost entirely from edges: {st_compact:?}"
+        );
+
+        // 2. Shifted section headers (16 KiB trailing padding pushes shdrs and
+        //    `.shstrtab` outside the 4 KiB tail) + large gaps (> 16 KiB in `.text`
+        //    and `.rodata`) + long `.gnu.hash` collision chain (12 dummy entries
+        //    forcing multi-batch chain refills beyond CHAIN_BATCH_ENTRIES=8).
+        let p_shifted = t.path().join("node-shifted-large-gap");
+        std::fs::write(
+            &p_shifted,
+            build_custom_elf(24, 1, 7, 20 * 1024, 20 * 1024, 12, 16 * 1024, true, false),
+        )
+        .unwrap();
+        let (_, f_shifted, e_shifted) = native_binary_identity_file_and_edges(&p_shifted).unwrap();
+        assert_eq!(
+            inspect_linux_elf_node_version_file_with_edges(&f_shifted, Some(&e_shifted)).as_deref(),
+            Some("24.1.7")
+        );
+        assert_eq!(
+            inspect_linux_elf_node_version_file_with_edges(&f_shifted, None).as_deref(),
+            Some("24.1.7")
+        );
+
+        // 3. Fail-closed safety: missing required symbol, out-of-section release ptr,
+        //    corrupted e_shoff past EOF, and truncated section table.
+        let p_missing_sym = t.path().join("node-missing-sym");
+        std::fs::write(
+            &p_missing_sym,
+            build_custom_elf(22, 23, 4, 0, 0, 0, 0, false, false),
+        )
+        .unwrap();
+        assert!(inspect_linux_elf_node_version(&p_missing_sym).is_none());
+
+        let p_bad_rel = t.path().join("node-bad-rel");
+        std::fs::write(
+            &p_bad_rel,
+            build_custom_elf(22, 23, 4, 0, 0, 0, 0, true, true),
+        )
+        .unwrap();
+        assert!(inspect_linux_elf_node_version(&p_bad_rel).is_none());
+
+        let mut bad_shoff = build_custom_elf(22, 23, 4, 0, 0, 0, 0, true, false);
+        bad_shoff[40..48].copy_from_slice(&0xffff_fff0u64.to_le_bytes());
+        let p_bad_shoff = t.path().join("node-bad-shoff");
+        std::fs::write(&p_bad_shoff, &bad_shoff).unwrap();
+        assert!(inspect_linux_elf_node_version(&p_bad_shoff).is_none());
+
+        let mut truncated = build_custom_elf(22, 23, 4, 0, 0, 0, 0, true, false);
+        truncated.truncate(truncated.len() - 100);
+        let p_trunc = t.path().join("node-trunc");
+        std::fs::write(&p_trunc, &truncated).unwrap();
+        assert!(inspect_linux_elf_node_version(&p_trunc).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_bin_cache_keys_on_path_revalidates_mutations_and_coalesces_concurrent_lookups() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::Ordering;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let bin_a = root.join("bin_a");
+        let bin_b = root.join("bin_b");
+        let bin_sym = root.join("bin_sym");
+        std::fs::create_dir_all(&bin_a).unwrap();
+        std::fs::create_dir_all(&bin_b).unwrap();
+        std::fs::create_dir_all(&bin_sym).unwrap();
+
+        // Build two distinct valid native binaries (copies of current_exe with
+        // different trailing bytes so size + edge_sha256 differ).
+        let self_bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let node_a = bin_a.join("node");
+        let node_b = bin_b.join("node");
+        std::fs::write(&node_a, &self_bytes).unwrap();
+        let mut b_bytes = self_bytes.clone();
+        b_bytes.extend_from_slice(b"VCI-BIN-B");
+        std::fs::write(&node_b, &b_bytes).unwrap();
+        std::fs::set_permissions(&node_a, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&node_b, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let adapter = VitestAdapter::new(&root);
+        let env_a: ChildEnv = Some(vec![("PATH".into(), OsString::from(bin_a.as_str()))]);
+        let env_b: ChildEnv = Some(vec![("PATH".into(), OsString::from(bin_b.as_str()))]);
+        let future = (i64::MAX / 2, 0u32);
+
+        // 1. Concurrent singleflight: 4 threads resolve the same PATH simultaneously
+        //    and trigger exactly ONE `$PATH` scan + open + edge-read.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let results: Vec<_> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let a = adapter.clone();
+                let env = env_a.clone();
+                let bar = std::sync::Arc::clone(&barrier);
+                handles.push(s.spawn(move || {
+                    bar.wait();
+                    a.cached_resolve_node_bin(&env, Some(future), true).unwrap()
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(adapter.node_bin_cache.miss_count.load(Ordering::Relaxed), 1);
+        for (id, file, edges) in &results {
+            assert_eq!(id.canonical_path, node_a.as_str());
+            assert!(file.is_some() && edges.is_some());
+        }
+
+        // 2. Repeated lookup on the same PATH hits the stat-validated cache (0 new misses).
+        let (id_a2, _, _) = adapter
+            .cached_resolve_node_bin(&env_a, Some(future), false)
+            .unwrap();
+        assert_eq!(id_a2, results[0].0);
+        assert_eq!(adapter.node_bin_cache.miss_count.load(Ordering::Relaxed), 1);
+
+        // 3. Changing PATH resolves bin_b (miss #2), and switching back to bin_a
+        //    still hits the multi-entry cache (no extra miss).
+        let (id_b, _, _) = adapter
+            .cached_resolve_node_bin(&env_b, Some(future), true)
+            .unwrap();
+        assert_eq!(id_b.canonical_path, node_b.as_str());
+        assert_ne!(id_b.edge_sha256, id_a2.edge_sha256);
+        assert_eq!(adapter.node_bin_cache.miss_count.load(Ordering::Relaxed), 2);
+
+        let (id_a3, _, _) = adapter
+            .cached_resolve_node_bin(&env_a, Some(future), false)
+            .unwrap();
+        assert_eq!(id_a3, id_a2);
+        assert_eq!(adapter.node_bin_cache.miss_count.load(Ordering::Relaxed), 2);
+
+        // 4. In-place mutation of bin_a/node invalidates the cached entry immediately.
+        let mut a_mut = self_bytes;
+        a_mut.extend_from_slice(b"VCI-BIN-A-MUTATED");
+        std::fs::write(&node_a, &a_mut).unwrap();
+        std::fs::set_permissions(&node_a, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (id_a_mut, _, _) = adapter
+            .cached_resolve_node_bin(&env_a, Some(future), false)
+            .unwrap();
+        assert_ne!(id_a_mut.edge_sha256, id_a2.edge_sha256);
+        assert_eq!(adapter.node_bin_cache.miss_count.load(Ordering::Relaxed), 3);
+
+        // 5. Symlink retargeting invalidates the cache immediately.
+        let sym_node = bin_sym.join("node");
+        std::os::unix::fs::symlink(&node_a, &sym_node).unwrap();
+        let env_sym: ChildEnv = Some(vec![("PATH".into(), OsString::from(bin_sym.as_str()))]);
+        let (id_s1, _, _) = adapter
+            .cached_resolve_node_bin(&env_sym, Some(future), false)
+            .unwrap();
+        assert_eq!(id_s1.canonical_path, node_a.as_str());
+        std::fs::remove_file(&sym_node).unwrap();
+        std::os::unix::fs::symlink(&node_b, &sym_node).unwrap();
+        let (id_s2, _, _) = adapter
+            .cached_resolve_node_bin(&env_sym, Some(future), false)
+            .unwrap();
+        assert_eq!(id_s2.canonical_path, node_b.as_str());
+        assert_ne!(id_s1.edge_sha256, id_s2.edge_sha256);
+
+        // 6. Deleting the binary fails closed (`None`) and does not return stale data.
+        std::fs::remove_file(&sym_node).unwrap();
+        assert!(
+            adapter
+                .cached_resolve_node_bin(&env_sym, Some(future), false)
+                .is_none()
+        );
+
+        // 7. Cache key tracks `cwd` iff `$PATH` (or `program`) has a relative component.
+        let abs_env: ChildEnv = Some(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+        let rel_env: ChildEnv = Some(vec![("PATH".into(), "./bin:/usr/bin".into())]);
+        let empty_comp_env: ChildEnv = Some(vec![("PATH".into(), ":/usr/bin".into())]);
+        assert!(
+            NodeBinCacheKey::new(OsStr::new("node"), &abs_env)
+                .cwd
+                .is_none()
+        );
+        assert!(
+            NodeBinCacheKey::new(OsStr::new("node"), &rel_env)
+                .cwd
+                .is_some()
+        );
+        assert!(
+            NodeBinCacheKey::new(OsStr::new("node"), &empty_comp_env)
+                .cwd
+                .is_some()
+        );
+        assert!(
+            NodeBinCacheKey::new(OsStr::new("./node"), &abs_env)
+                .cwd
+                .is_some()
+        );
+        assert!(
+            NodeBinCacheKey::new(OsStr::new("/usr/bin/node"), &rel_env)
+                .cwd
+                .is_none()
+        );
     }
 }
