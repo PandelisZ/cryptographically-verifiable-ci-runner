@@ -31,13 +31,13 @@
 //! One pytest process per test file, for attestation (`run_collect`) and in
 //! CI (`run_plain` with files), so both see the same per-file isolation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -584,6 +584,91 @@ struct EnvProbe {
     cache_tag: String,
 }
 
+/// Per-adapter canonical-path memoization cache (lives only for one
+/// `PytestAdapter` instance so symlink changes across runs are never stale).
+/// Recording any resolved canonical path also seeds all of its ancestors,
+/// collapsing repeated `readlink` / `statx` walks on shared repo, venv,
+/// interpreter, and cache prefixes.
+#[derive(Debug, Default)]
+struct CanonCache {
+    entries: Mutex<HashMap<PathBuf, PathBuf>>,
+}
+
+impl CanonCache {
+    fn seed_canonical(&self, canon: &Path) {
+        if let Ok(mut map) = self.entries.lock() {
+            Self::insert_canonical_ancestors(&mut map, canon);
+        }
+    }
+
+    fn insert_canonical_ancestors(map: &mut HashMap<PathBuf, PathBuf>, canon: &Path) {
+        for anc in canon.ancestors() {
+            if map.contains_key(anc) {
+                break;
+            }
+            let owned = anc.to_path_buf();
+            map.insert(owned.clone(), owned);
+        }
+    }
+
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        if let Ok(map) = self.entries.lock()
+            && let Some(hit) = map.get(path)
+        {
+            return Ok(hit.clone());
+        }
+        let canon = std::fs::canonicalize(path)?;
+        if let Ok(mut map) = self.entries.lock() {
+            map.insert(path.to_path_buf(), canon.clone());
+            Self::insert_canonical_ancestors(&mut map, &canon);
+        }
+        Ok(canon)
+    }
+
+    fn canonicalize_utf8(&self, path: &Utf8Path) -> std::io::Result<Utf8PathBuf> {
+        let canon = self.canonicalize(path.as_std_path())?;
+        Utf8PathBuf::from_path_buf(canon).map_err(|p| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("non-UTF-8 canonical path: {}", p.display()),
+            )
+        })
+    }
+}
+
+fn canonicalize_cached(cache: Option<&CanonCache>, path: &Path) -> std::io::Result<PathBuf> {
+    match cache {
+        Some(c) => c.canonicalize(path),
+        None => std::fs::canonicalize(path),
+    }
+}
+
+fn canonicalize_utf8_cached(
+    cache: Option<&CanonCache>,
+    path: &Utf8Path,
+) -> std::io::Result<Utf8PathBuf> {
+    match cache {
+        Some(c) => c.canonicalize_utf8(path),
+        None => path.canonicalize_utf8(),
+    }
+}
+
+/// Stat-validated in-memory cache of `<project_dir>/pyproject.toml` bytes and
+/// parsed TOML table, shared between `list_test_files` and
+/// `probe_cache_keys_with_git` on the same `PytestAdapter`.
+#[derive(Debug, Clone)]
+struct CachedPyproject {
+    stat: StatFingerprint,
+    bytes: Vec<u8>,
+    table: Arc<toml::Table>,
+}
+
+struct LoadedPyproject {
+    bytes: Vec<u8>,
+    stat: Option<StatFingerprint>,
+    table: Arc<toml::Table>,
+}
+
 /// The pytest adapter.
 #[derive(Debug)]
 pub struct PytestAdapter {
@@ -591,6 +676,9 @@ pub struct PytestAdapter {
     raw_project_dir: Utf8PathBuf,
     uv: OsString,
     plugin: Option<Utf8PathBuf>,
+    plugin_dir_memo: OnceLock<Utf8PathBuf>,
+    canon_cache: Arc<CanonCache>,
+    pyproject_memo: Mutex<Option<CachedPyproject>>,
     probe: OnceLock<Result<EnvProbe, String>>,
     git_repo: OnceLock<Option<GitRepo>>,
     raw_git_repo: OnceLock<Option<GitRepo>>,
@@ -713,9 +801,11 @@ impl PytestAdapter {
                 .and_then(|d| Utf8PathBuf::from_path_buf(d).ok())
                 .map_or_else(|| project_dir.to_owned(), |d| d.join(project_dir))
         };
-        let project_dir = raw_project_dir
-            .canonicalize_utf8()
-            .unwrap_or_else(|_| raw_project_dir.clone());
+        let canon_cache = Arc::new(CanonCache::default());
+        let project_dir = match canon_cache.canonicalize_utf8(&raw_project_dir) {
+            Ok(c) => c,
+            Err(_) => raw_project_dir.clone(),
+        };
         let uv = std::env::var_os(UV_ENV)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "uv".into());
@@ -724,6 +814,9 @@ impl PytestAdapter {
             raw_project_dir,
             uv,
             plugin: None,
+            plugin_dir_memo: OnceLock::new(),
+            canon_cache,
+            pyproject_memo: Mutex::new(None),
             probe: OnceLock::new(),
             git_repo: OnceLock::new(),
             raw_git_repo: OnceLock::new(),
@@ -800,7 +893,13 @@ impl PytestAdapter {
 
     fn git_repo(&self) -> Option<&GitRepo> {
         self.git_repo
-            .get_or_init(|| find_git_repo(&self.project_dir))
+            .get_or_init(|| {
+                let repo = find_git_repo(&self.project_dir);
+                if let Some(ref g) = repo {
+                    self.canon_cache.seed_canonical(g.root.as_std_path());
+                }
+                repo
+            })
             .as_ref()
     }
 
@@ -808,12 +907,54 @@ impl PytestAdapter {
         self.raw_git_repo
             .get_or_init(|| {
                 if self.raw_project_dir != self.project_dir {
-                    find_git_repo(&self.raw_project_dir)
+                    let repo = find_git_repo(&self.raw_project_dir);
+                    if let Some(ref g) = repo {
+                        self.canon_cache.seed_canonical(g.root.as_std_path());
+                    }
+                    repo
                 } else {
                     None
                 }
             })
             .as_ref()
+    }
+
+    /// Read and parse `<project_dir>/pyproject.toml` once per adapter while the
+    /// file's non-symlink stat fingerprint stays unchanged, sharing the parsed
+    /// `toml::Table` and raw bytes between `list_test_files` and
+    /// `probe_cache_keys_with_git`.
+    fn load_project_pyproject(&self) -> Result<LoadedPyproject, String> {
+        let pyproject = self.project_dir.join("pyproject.toml");
+        if let Some(cur_stat) = stat_non_symlink(pyproject.as_std_path())
+            && let Ok(guard) = self.pyproject_memo.lock()
+            && let Some(ref cached) = *guard
+            && cached.stat == cur_stat
+        {
+            return Ok(LoadedPyproject {
+                bytes: cached.bytes.clone(),
+                stat: Some(cached.stat.clone()),
+                table: Arc::clone(&cached.table),
+            });
+        }
+        let (bytes, stat_opt) = read_file_and_non_symlink_stat(pyproject.as_std_path())
+            .map_err(|e| format!("{pyproject}: {e}"))?;
+        let text = std::str::from_utf8(&bytes).map_err(|e| format!("{pyproject}: {e}"))?;
+        let table: toml::Table = toml::from_str(text).map_err(|e| format!("{pyproject}: {e}"))?;
+        let table = Arc::new(table);
+        if let Some(ref st) = stat_opt
+            && let Ok(mut guard) = self.pyproject_memo.lock()
+        {
+            *guard = Some(CachedPyproject {
+                stat: st.clone(),
+                bytes: bytes.clone(),
+                table: Arc::clone(&table),
+            });
+        }
+        Ok(LoadedPyproject {
+            bytes,
+            stat: stat_opt,
+            table,
+        })
     }
 
     fn record_verified_native_uv(&self, env: &ChildEnv) {
@@ -832,17 +973,26 @@ impl PytestAdapter {
     /// Use this plugin directory instead of looking it up.
     pub fn with_py_plugin(mut self, dir: impl Into<Utf8PathBuf>) -> Self {
         self.plugin = Some(dir.into());
+        self.plugin_dir_memo = OnceLock::new();
         self
     }
 
     fn plugin_dir(&self) -> Result<Utf8PathBuf, AdapterError> {
-        match &self.plugin {
-            Some(p) if plugin_ok(p) => Ok(p.canonicalize_utf8()?),
-            Some(p) => Err(AdapterError::NotFound(format!(
-                "{p} does not contain {PLUGIN_MODULE}/__init__.py"
-            ))),
-            None => find_py_plugin(&self.project_dir),
+        if let Some(cached) = self.plugin_dir_memo.get() {
+            return Ok(cached.clone());
         }
+        let dir = match &self.plugin {
+            Some(p) if plugin_ok(p) => self.canon_cache.canonicalize_utf8(p)?,
+            Some(p) => {
+                return Err(AdapterError::NotFound(format!(
+                    "{p} does not contain {PLUGIN_MODULE}/__init__.py"
+                )));
+            }
+            None => find_py_plugin(&self.project_dir)?,
+        };
+        self.canon_cache.seed_canonical(dir.as_std_path());
+        let _ = self.plugin_dir_memo.set(dir.clone());
+        Ok(dir)
     }
 
     /// `uv run --locked --exact --no-env-file <args>` in the project dir with
@@ -925,6 +1075,7 @@ impl PytestAdapter {
                 git_repo,
                 &self.uv,
                 env,
+                Some(&self.canon_cache),
             )
         {
             self.record_verified_native_uv(env);
@@ -953,18 +1104,20 @@ impl PytestAdapter {
             (Vec::new(), Vec::new())
         };
         if let Some(ref keys) = cache_keys {
-            let hit = read_pytest_probe_cache_with_entry(
+            let hit = read_pytest_probe_cache_with_entry_and_canon(
                 &portable_dirs,
                 &keys.portable_key,
                 &keys.venv_root,
                 true,
+                Some(&self.canon_cache),
             )
             .or_else(|| {
-                read_pytest_probe_cache_with_entry(
+                read_pytest_probe_cache_with_entry_and_canon(
                     &local_dirs,
                     &keys.local_key,
                     &keys.venv_root,
                     false,
+                    Some(&self.canon_cache),
                 )
             });
             if let Some((probe, resolved, cache_path)) = hit {
@@ -1076,6 +1229,7 @@ impl PytestAdapter {
             let git_repo_owned = git_repo.cloned();
             let env_owned = env.clone();
             let uv_owned = self.uv.clone();
+            let canon_cache = Arc::clone(&self.canon_cache);
             let probe_for_bg = deferred_direct.as_ref().map(|_| probe.clone());
             self.spawn_cache_write(move || {
                 if let Some(def) = deferred_direct {
@@ -1109,6 +1263,7 @@ impl PytestAdapter {
                             &deps,
                             py_bin.as_ref(),
                             precomputed.as_ref(),
+                            Some(&canon_cache),
                         )
                     && let Some(skey) = stat_key.as_deref()
                     && !stat_dirs.is_empty()
@@ -1637,6 +1792,7 @@ impl PytestAdapter {
                 git_repo,
                 &self.uv,
                 env,
+                Some(&self.canon_cache),
             )
         {
             return Some(dir);
@@ -1931,8 +2087,8 @@ impl PytestAdapter {
             None => self.uv_python_dir(env),
         };
         let canon = |s: &str| {
-            Utf8Path::new(s)
-                .canonicalize_utf8()
+            self.canon_cache
+                .canonicalize_utf8(Utf8Path::new(s))
                 .unwrap_or_else(|_| Utf8PathBuf::from(s))
         };
         let managed = managed_dir
@@ -2397,17 +2553,33 @@ struct PluginPycGuard {
 /// (`__vci_venv_<hash>__`) so fresh `uv sync` clones reuse compiled
 /// `site-packages` bytecode without recompiling `pytest`/`pluggy`/`pygments`
 /// while CPython's per-file `(mtime, size)` `.pyc` validation stays intact.
+#[cfg(test)]
 fn prepare_persistent_pycache(
     candidate: &Utf8Path,
     purge_roots: &[Utf8PathBuf],
     preserve_roots: &[Utf8PathBuf],
     plugin_guard: Option<&PluginPycGuard>,
 ) -> std::io::Result<Utf8PathBuf> {
+    prepare_persistent_pycache_with_canon(
+        candidate,
+        purge_roots,
+        preserve_roots,
+        plugin_guard,
+        None,
+    )
+}
+
+fn prepare_persistent_pycache_with_canon(
+    candidate: &Utf8Path,
+    purge_roots: &[Utf8PathBuf],
+    preserve_roots: &[Utf8PathBuf],
+    plugin_guard: Option<&PluginPycGuard>,
+    canon_cache: Option<&CanonCache>,
+) -> std::io::Result<Utf8PathBuf> {
     std::fs::create_dir_all(candidate)?;
     let _write_probe = tempfile::NamedTempFile::new_in(candidate)?;
-    let pycache = candidate
-        .canonicalize_utf8()
-        .unwrap_or_else(|_| candidate.to_owned());
+    let pycache =
+        canonicalize_utf8_cached(canon_cache, candidate).unwrap_or_else(|_| candidate.to_owned());
     let mut effective_preserve: Vec<Utf8PathBuf> = preserve_roots.to_vec();
     let mut write_plugin_stamp = false;
     if let Some(guard) = plugin_guard {
@@ -2445,9 +2617,8 @@ fn prepare_persistent_pycache(
         let Some(venv_sub) = pycache_subpath(&pycache, venv_root) else {
             continue;
         };
-        let canon = venv_root
-            .canonicalize_utf8()
-            .unwrap_or_else(|_| venv_root.clone());
+        let canon =
+            canonicalize_utf8_cached(canon_cache, venv_root).unwrap_or_else(|_| venv_root.clone());
         let norm = normalize_pycache_path(canon.as_str(), purge_roots);
         let slot_hex = hex::encode(Sha256::digest(norm.as_bytes()));
         let shared_slot = pycache.join(format!("__vci_venv_{}__", &slot_hex[..12]));
@@ -2490,6 +2661,130 @@ impl Drop for BgPycachePrecompile {
         }
     }
 }
+
+/// Validates a 16-byte PEP 552 timestamp `.pyc` header against `(src_mtime, src_size)`.
+#[cfg(unix)]
+fn is_valid_timestamp_pyc_header(hdr: &[u8], src_mtime: u32, src_size: u32) -> bool {
+    hdr.len() >= 16
+        && hdr[0..4] != [0, 0, 0, 0]
+        && u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) == 0
+        && u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) == src_mtime
+        && u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) == src_size
+}
+
+/// Copies a valid shipped `<parent>/__pycache__/<stem>.<cache_tag>.pyc` into
+/// `PYTHONPYCACHEPREFIX` in pure Rust (O_NOFOLLOW read, PEP 552 header check,
+/// atomic `O_CREAT|O_EXCL` 0o600 temp file + rename). Returns `true` if a valid
+/// cached `.pyc` is now present in `pycache` (either already valid or copied).
+#[cfg(unix)]
+fn try_copy_shipped_pyc_to_cache(
+    src: &Utf8Path,
+    pycache: &Utf8Path,
+    cache_tag: &str,
+    cached_dir_exists: &mut HashMap<Utf8PathBuf, bool>,
+    seq: &mut u32,
+) -> bool {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let Ok(src_meta) = std::fs::symlink_metadata(src.as_std_path()) else {
+        return false;
+    };
+    if !src_meta.file_type().is_file() {
+        return false;
+    }
+    let Some(src_mtime) = src_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as u32)
+    else {
+        return false;
+    };
+    let src_size = src_meta.len() as u32;
+    let (Some(parent), Some(fname)) = (src.parent(), src.file_name()) else {
+        return false;
+    };
+    let Some(stem) = fname.strip_suffix(".py") else {
+        return false;
+    };
+    let Some(cached_dir) = pycache_subpath(pycache, parent) else {
+        return false;
+    };
+    let dir_present = *cached_dir_exists
+        .entry(cached_dir.clone())
+        .or_insert_with(|| cached_dir.as_std_path().is_dir());
+    if dir_present && has_cached_pyc_with_meta(src.as_std_path(), &src_meta, pycache, cache_tag) {
+        return true;
+    }
+
+    let pyc_name = format!("{stem}.{cache_tag}.pyc");
+    let shipped = parent.join("__pycache__").join(&pyc_name);
+    let Ok(mut sf) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(shipped.as_std_path())
+    else {
+        return false;
+    };
+    let Ok(smeta) = sf.metadata() else {
+        return false;
+    };
+    let slen = smeta.len();
+    if !smeta.file_type().is_file() || slen <= 16 || slen > 16 * 1024 * 1024 {
+        return false;
+    }
+    let mut data = Vec::with_capacity(slen as usize);
+    if sf.read_to_end(&mut data).is_err()
+        || data.len() as u64 != slen
+        || !is_valid_timestamp_pyc_header(&data, src_mtime, src_size)
+    {
+        return false;
+    }
+
+    if !dir_present {
+        if std::fs::create_dir_all(cached_dir.as_std_path()).is_err() {
+            return false;
+        }
+        cached_dir_exists.insert(cached_dir.clone(), true);
+    }
+
+    let dst = cached_dir.join(&pyc_name);
+    *seq = seq.wrapping_add(1);
+    let tmp = cached_dir.join(format!("{pyc_name}.vci.r.{}.{seq}", std::process::id()));
+    let Ok(mut tf) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp.as_std_path())
+    else {
+        return false;
+    };
+    if tf.write_all(&data).is_err() {
+        drop(tf);
+        let _ = std::fs::remove_file(tmp.as_std_path());
+        return false;
+    }
+    drop(tf);
+    if std::fs::rename(tmp.as_std_path(), dst.as_std_path()).is_err() {
+        let _ = std::fs::remove_file(tmp.as_std_path());
+        return false;
+    }
+    true
+}
+
+/// Stdlib modules imported by CPython itself during interpreter startup (before
+/// `_batch_impl` installs its shipped-pyc finder and during `python -S` startup).
+/// Copying these 5 shipped `.pyc` files synchronously in pure Rust (~0.2 ms)
+/// prevents both `bg_precompile` and `_batch.py` from compiling them from source
+/// with zero extra thread contention.
+#[cfg(unix)]
+const COLD_PYCACHE_STDLIB_BOOTSTRAP_REL: &[&str] = &[
+    "encodings/__init__.py",
+    "encodings/aliases.py",
+    "encodings/utf_8.py",
+    "linecache.py",
+    "importlib/__init__.py",
+];
 
 #[cfg(unix)]
 fn has_cached_pyc_with_meta(
@@ -2542,10 +2837,7 @@ fn has_cached_pyc_with_meta(
     if f.read_exact(&mut hdr).is_err() {
         return false;
     }
-    hdr[0..4] != [0, 0, 0, 0]
-        && u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) == 0
-        && u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) == src_mtime
-        && u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) == src_size
+    is_valid_timestamp_pyc_header(&hdr, src_mtime, src_size)
 }
 
 #[cfg(unix)]
@@ -2748,21 +3040,79 @@ const COLD_PYCACHE_PYGMENTS_REL: &[&str] = &[
 #[cfg(unix)]
 const COLD_PYCACHE_VENV_PACKAGES: &[&str] = &["_pytest", "pytest", "pluggy", "iniconfig", "py.py"];
 
+/// Assigns a compilation priority wave (`0` = earliest, `2` = lowest) for a
+/// relative path under `site-packages` during cold-XDG precompilation:
+/// - Wave 0: early bootstrap modules (`_pytest/config`, `pluggy`, `iniconfig`,
+///   `_pytest/compat`, `_pytest/outcomes`, `_pytest/_io/terminalwriter`, and
+///   45 KB `pygments/lexers/_mapping.py`) so all 3 workers finish them before
+///   `_batch.py` reaches `pytest` / `pygments` imports.
+/// - Wave 1: core pytest plugin/assertion/formatter modules imported next.
+/// - Wave 2: remaining rarely-imported or heavy modules (`_pytest/pytester.py`, etc.).
 #[cfg(unix)]
-const COLD_PYCACHE_PRECOMPILE_SCRIPT: &str = r#"import _frozen_importlib_external as ie, os, stat, sys
+fn cold_pycache_venv_wave(rel: &str) -> u8 {
+    const WAVE0: &[&str] = &[
+        "_pytest/__init__.py",
+        "_pytest/_version.py",
+        "_pytest/config/",
+        "pluggy/",
+        "iniconfig/",
+        "_pytest/compat.py",
+        "_pytest/outcomes.py",
+        "_pytest/warning_types.py",
+        "_pytest/deprecated.py",
+        "_pytest/_io/terminalwriter.py",
+        "pygments/lexers/_mapping.py",
+    ];
+    if WAVE0.iter().any(|p| rel.starts_with(p)) {
+        return 0;
+    }
+    const WAVE1: &[&str] = &[
+        "py.py",
+        "_pytest/_py/",
+        "_pytest/_io/",
+        "_pytest/_code/",
+        "_pytest/assertion/",
+        "_pytest/mark/",
+        "_pytest/hookspec.py",
+        "_pytest/main.py",
+        "_pytest/nodes.py",
+        "_pytest/runner.py",
+        "_pytest/python.py",
+        "_pytest/fixtures.py",
+        "_pytest/terminal.py",
+        "_pytest/stash.py",
+        "_pytest/scope.py",
+        "_pytest/pathlib.py",
+        "_pytest/reports.py",
+        "_pytest/capture.py",
+        "pygments/",
+    ];
+    if WAVE1.iter().any(|p| rel.starts_with(p)) {
+        1
+    } else {
+        2
+    }
+}
+
+#[cfg(unix)]
+const COLD_PYCACHE_PRECOMPILE_SCRIPT: &str = r#"import _frozen_importlib_external as ie, os, sys
 n = max(1, int(sys.argv[1]))
 with open(sys.argv[2], "r", encoding="utf-8") as f:
-    items = [l.split("\t") for l in f.read().splitlines() if l]
-if not items:
+    raw_items = [l.split("\t") for l in f.read().splitlines() if l]
+if not raw_items:
     sys.exit(0)
-n = min(n, len(items))
+n = min(n, len(raw_items))
+waves = {}
+for row in raw_items:
+    w = int(row[4]) if len(row) > 4 else 0
+    waves.setdefault(w, []).append((int(row[0]), row[1], int(row[2]), row[3] == "1"))
 buckets = [[] for _ in range(n)]
-loads = [0] * n
-for sz_s, src, mt_s, sh_s in items:
-    sz = int(sz_s)
-    bi = min(range(n), key=loads.__getitem__)
-    buckets[bi].append((sz, src, int(mt_s), sh_s == "1"))
-    loads[bi] += sz
+for w in sorted(waves):
+    loads = [0] * n
+    for it in sorted(waves[w], key=lambda x: x[0], reverse=True):
+        bi = min(range(n), key=loads.__getitem__)
+        buckets[bi].append(it)
+        loads[bi] += it[0] if it[0] > 0 else 1
 opt = sys.flags.optimize
 to_pyc = ie._code_to_timestamp_pyc
 cfs = ie.cache_from_source
@@ -2773,8 +3123,8 @@ pyc_sfx = f".{tag}{opt_sfx}.pyc" if tag else ""
 pfx = os.path.normpath(os.path.abspath(sys.pycache_prefix)) + os.sep
 o_r = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 o_w = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-s_isreg = stat.S_ISREG
-s_isdir = stat.S_ISDIR
+def s_isreg(m): return (m & 0o170000) == 0o100000
+def s_isdir(m): return (m & 0o170000) == 0o040000
 def valid_hdr(h, mt32, sz32):
     return (
         len(h) == 16
@@ -2790,6 +3140,12 @@ def work(b):
     for sz, src, mt, allow_sh in b:
         tmp = ""
         try:
+            if sz < 0:
+                st = os.lstat(src)
+                if not s_isreg(st.st_mode):
+                    continue
+                sz = st.st_size
+                mt = int(st.st_mtime)
             dst = os.path.normpath(cfs(src))
             if not dst.startswith(pfx):
                 continue
@@ -2934,7 +3290,10 @@ impl PytestAdapter {
             if !raw.is_absolute() {
                 continue;
             }
-            let canon = raw.canonicalize_utf8().unwrap_or_else(|_| raw.clone());
+            let canon = self
+                .canon_cache
+                .canonicalize_utf8(&raw)
+                .unwrap_or_else(|_| raw.clone());
             for v in [raw, canon] {
                 let is_root = working_tree_roots.iter().any(|r| r == &v);
                 if !is_root {
@@ -2950,7 +3309,10 @@ impl PytestAdapter {
             }
             let digest = hash_plugin_py_sources(&pkg)?;
             let mut roots = Vec::new();
-            let canon = pkg.canonicalize_utf8().unwrap_or_else(|_| pkg.clone());
+            let canon = self
+                .canon_cache
+                .canonicalize_utf8(&pkg)
+                .unwrap_or_else(|_| pkg.clone());
             for v in [pkg, canon] {
                 if !working_tree_roots.iter().any(|r| r == &v) {
                     push_unique(&mut roots, v);
@@ -2982,11 +3344,12 @@ impl PytestAdapter {
         }
 
         for cand in candidates {
-            if let Ok(dir) = prepare_persistent_pycache(
+            if let Ok(dir) = prepare_persistent_pycache_with_canon(
                 &cand,
                 &purge_roots,
                 &preserve_roots,
                 plugin_guard.as_ref(),
+                Some(&self.canon_cache),
             ) {
                 return Ok(PycacheDir::Persistent(dir));
             }
@@ -3065,60 +3428,120 @@ impl PytestAdapter {
             return None;
         }
 
-        let mut items: Vec<(u64, String, u64, bool)> = Vec::with_capacity(288);
+        let mut items: Vec<(i64, String, u64, bool, u8)> = Vec::with_capacity(288);
         let mut seen: BTreeSet<String> = BTreeSet::new();
-
-        let mut enqueue = |path: &Path, allow_shipped: bool| {
-            let Ok(meta) = std::fs::symlink_metadata(path) else {
-                return;
-            };
-            if !meta.file_type().is_file() {
-                return;
-            }
-            if has_cached_pyc_with_meta(path, &meta, pycache, cache_tag) {
-                return;
-            }
-            let Some(s) = path.to_str() else {
-                return;
-            };
-            if !seen.insert(s.to_owned()) {
-                return;
-            }
-            let Ok(mtime) = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .ok_or(())
-            else {
-                return;
-            };
-            items.push((meta.len(), s.to_owned(), mtime, allow_shipped));
-        };
-
         if need_stdlib {
+            // Synchronously copy the 7 bootstrap stdlib `.pyc` files (~0.25 ms)
+            // so neither `bg_precompile` nor `_batch.py` compiles `encodings/*`,
+            // `linecache`, `importlib`, or `sqlite3` from source. Any file
+            // without a valid shipped `.pyc` falls through to Wave 3 below.
+            let mut boot_dirs: HashMap<Utf8PathBuf, bool> = HashMap::with_capacity(4);
+            let mut boot_seq: u32 = 0;
+            let mut boot_copied: BTreeSet<&str> = BTreeSet::new();
+            for rel in COLD_PYCACHE_STDLIB_BOOTSTRAP_REL {
+                if try_copy_shipped_pyc_to_cache(
+                    &base_lib_dir.join(rel),
+                    pycache,
+                    cache_tag,
+                    &mut boot_dirs,
+                    &mut boot_seq,
+                ) {
+                    boot_copied.insert(*rel);
+                }
+            }
+            // Defer `lstat` + shipped-copy/compile of the remaining stdlib
+            // entries to Wave 3 inside `bg_precompile` (after Waves 0–2 finish)
+            // so the main thread executes zero stdlib `statx` calls before
+            // spawning `_batch.py`.
             for rel in COLD_PYCACHE_STDLIB_REL {
-                enqueue(base_lib_dir.join(rel).as_std_path(), true);
+                if boot_copied.contains(rel) {
+                    continue;
+                }
+                let full = base_lib_dir.join(rel);
+                let s = full.into_string();
+                if seen.insert(s.clone()) {
+                    items.push((-1, s, 0, true, 3));
+                }
             }
         }
+        // Memoize whether `<pycache>/<parent>` exists so cold XDG runs skip
+        // failing `openat` calls in `has_cached_pyc_with_meta`.
+        let mut cached_dir_exists: HashMap<PathBuf, bool> = HashMap::with_capacity(32);
+
+        let mut enqueue_with_meta =
+            |path: &Path, meta_opt: Option<std::fs::Metadata>, allow_shipped: bool, wave: u8| {
+                let meta = match meta_opt {
+                    Some(m) => m,
+                    None => match std::fs::symlink_metadata(path) {
+                        Ok(m) => m,
+                        Err(_) => return,
+                    },
+                };
+                if !meta.file_type().is_file() {
+                    return;
+                }
+                let dir_cached = path.parent().is_some_and(|parent| {
+                    *cached_dir_exists
+                        .entry(parent.to_path_buf())
+                        .or_insert_with(|| {
+                            Utf8Path::from_path(parent)
+                                .and_then(|u| pycache_subpath(pycache, u))
+                                .is_some_and(|d| d.as_std_path().is_dir())
+                        })
+                });
+                if dir_cached && has_cached_pyc_with_meta(path, &meta, pycache, cache_tag) {
+                    return;
+                }
+                let Some(s) = path.to_str() else {
+                    return;
+                };
+                if !seen.insert(s.to_owned()) {
+                    return;
+                }
+                let Ok(mtime) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .ok_or(())
+                else {
+                    return;
+                };
+                items.push((
+                    i64::try_from(meta.len()).unwrap_or(i64::MAX),
+                    s.to_owned(),
+                    mtime,
+                    allow_shipped,
+                    wave,
+                ));
+            };
+
         if need_plugin && let Some(dir) = plugin_vci_dir.as_deref() {
-            for name in ["_collector.py", "_batch_impl.py", "__init__.py"] {
-                enqueue(dir.join(name).as_std_path(), false);
+            // `_batch.py` loads and caches `_batch_impl.py` immediately at
+            // startup, so put `_batch_impl.py` in Wave 2 (avoiding a duplicate
+            // compile race in Wave 0) while prioritizing `_collector.py` and
+            // `__init__.py` in Wave 1 ahead of forked workers.
+            for name in ["_collector.py", "__init__.py"] {
+                enqueue_with_meta(dir.join(name).as_std_path(), None, false, 1);
             }
+            enqueue_with_meta(dir.join("_batch_impl.py").as_std_path(), None, false, 2);
         }
         if need_pygments {
             for rel in COLD_PYCACHE_PYGMENTS_REL {
-                enqueue(venv.site_packages.join(rel).as_std_path(), true);
+                let wave = cold_pycache_venv_wave(rel);
+                enqueue_with_meta(venv.site_packages.join(rel).as_std_path(), None, true, wave);
             }
         }
         if need_venv {
+            let site_std = venv.site_packages.as_std_path();
             for pkg in COLD_PYCACHE_VENV_PACKAGES {
                 let root = venv.site_packages.join(pkg).into_std_path_buf();
                 let Ok(rmeta) = std::fs::symlink_metadata(&root) else {
                     continue;
                 };
                 if rmeta.file_type().is_file() && pkg.ends_with(".py") {
-                    enqueue(&root, true);
+                    let wave = cold_pycache_venv_wave(pkg);
+                    enqueue_with_meta(&root, Some(rmeta), true, wave);
                     continue;
                 }
                 if !rmeta.file_type().is_dir() {
@@ -3135,6 +3558,30 @@ impl PytestAdapter {
                             continue;
                         }
                         let full = ent.path();
+                        let ft = ent.file_type().ok();
+                        if ft.is_some_and(|t| t.is_symlink()) {
+                            continue;
+                        }
+                        if ft.is_some_and(|t| t.is_dir()) {
+                            stack.push(full);
+                            continue;
+                        }
+                        if ft.is_some_and(|t| t.is_file()) {
+                            if !fname.to_str().is_some_and(|n| n.ends_with(".py")) {
+                                continue;
+                            }
+                            let Ok(emeta) = std::fs::symlink_metadata(&full) else {
+                                continue;
+                            };
+                            let rel = full
+                                .strip_prefix(site_std)
+                                .ok()
+                                .and_then(Path::to_str)
+                                .unwrap_or_default();
+                            let wave = cold_pycache_venv_wave(rel);
+                            enqueue_with_meta(&full, Some(emeta), true, wave);
+                            continue;
+                        }
                         let Ok(emeta) = std::fs::symlink_metadata(&full) else {
                             continue;
                         };
@@ -3143,7 +3590,13 @@ impl PytestAdapter {
                         } else if emeta.file_type().is_file()
                             && fname.to_str().is_some_and(|n| n.ends_with(".py"))
                         {
-                            enqueue(&full, true);
+                            let rel = full
+                                .strip_prefix(site_std)
+                                .ok()
+                                .and_then(Path::to_str)
+                                .unwrap_or_default();
+                            let wave = cold_pycache_venv_wave(rel);
+                            enqueue_with_meta(&full, Some(emeta), true, wave);
                         }
                     }
                 }
@@ -3153,18 +3606,19 @@ impl PytestAdapter {
         if items.len() < 4 {
             return None;
         }
-        // Longest-Processing-Time sort so Python's worker buckets stay balanced.
-        items.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        // Sort by (wave ascending, size descending) so each wave is LPT-packed
+        // across Python's forked workers in import-priority order.
+        items.sort_unstable_by(|a, b| a.4.cmp(&b.4).then_with(|| b.0.cmp(&a.0)));
 
         let mut manifest = tempfile::Builder::new()
             .prefix("vci-pyc-pre-")
             .tempfile()
             .ok()?;
-        let mut buf = String::with_capacity(items.len() * 96);
-        for (sz, src, mt, allow_shipped) in &items {
+        let mut buf = String::with_capacity(items.len() * 100);
+        for (sz, src, mt, allow_shipped, wave) in &items {
             use std::fmt::Write as _;
             let sh = if *allow_shipped { '1' } else { '0' };
-            let _ = writeln!(buf, "{sz}\t{src}\t{mt}\t{sh}");
+            let _ = writeln!(buf, "{sz}\t{src}\t{mt}\t{sh}\t{wave}");
         }
         manifest.write_all(buf.as_bytes()).ok()?;
         manifest.flush().ok()?;
@@ -3381,6 +3835,8 @@ impl PytestAdapter {
             return None;
         }
         let uv_bin = resolve_native_executable(&self.uv, env)?;
+        self.canon_cache
+            .seed_canonical(Path::new(&uv_bin.canonical_path));
 
         let mut stats_ok = cfg!(unix);
         let mut input_stats: OptionalPathStats = Vec::with_capacity(20);
@@ -3390,8 +3846,10 @@ impl PytestAdapter {
         let mut direct_venv_opt_paths: OptionalPathStats = Vec::with_capacity(12);
 
         let pyproject = self.project_dir.join("pyproject.toml");
-        let (pyproject_bytes, pyproject_stat) =
-            read_file_and_non_symlink_stat(pyproject.as_std_path()).ok()?;
+        let loaded_pyproject = self.load_project_pyproject().ok()?;
+        let pyproject_bytes = loaded_pyproject.bytes;
+        let pyproject_stat = loaded_pyproject.stat;
+        let pyproject_table = loaded_pyproject.table;
         if stats_ok {
             if let Some(ref st) = pyproject_stat {
                 input_stats.push((pyproject.to_string(), Some(st.clone())));
@@ -3405,15 +3863,10 @@ impl PytestAdapter {
         {
             uv_config_clean = false;
         }
-        let pyproject_str = std::str::from_utf8(&pyproject_bytes).ok()?;
-        let doc: toml::Value = toml::from_str(pyproject_str).ok()?;
-        if pyproject_has_uv_workspace_or_sources(&doc) {
+        if pyproject_table_has_uv_workspace_or_sources(&pyproject_table) {
             return None;
         }
-        let pyproject_table = match doc {
-            toml::Value::Table(t) => Some(t),
-            _ => None,
-        };
+        let pyproject_table = Some(pyproject_table);
 
         let (stop_root, repo_roots) = self.repo_stop_and_roots_with_git(git_repo, raw_git_repo);
 
@@ -3788,6 +4241,7 @@ impl PytestAdapter {
                 &self.uv,
                 env,
                 require_pytest_script,
+                Some(&self.canon_cache),
             )
         {
             return Some((hit, None, None));
@@ -3806,6 +4260,7 @@ impl PytestAdapter {
                 &self.uv,
                 env,
                 false,
+                Some(&self.canon_cache),
             )
             && pytest_console_script_valid(hit.pytest_script.as_std_path())
         {
@@ -3817,6 +4272,8 @@ impl PytestAdapter {
             Some(b) => b,
             None => {
                 owned_uv_bin = resolve_native_executable(&self.uv, env)?;
+                self.canon_cache
+                    .seed_canonical(Path::new(&owned_uv_bin.canonical_path));
                 &owned_uv_bin
             }
         };
@@ -3832,12 +4289,13 @@ impl PytestAdapter {
         let venv_raw = self.project_dir.join(".venv");
         let venv_lmeta = std::fs::symlink_metadata(venv_raw.as_std_path()).ok()?;
         let (canon_venv, venv_is_real_dir) = if venv_lmeta.file_type().is_dir() {
+            self.canon_cache.seed_canonical(venv_raw.as_std_path());
             (venv_raw, true)
         } else if venv_lmeta.file_type().is_symlink() {
             if !venv_raw.is_dir() {
                 return None;
             }
-            (venv_raw.canonicalize_utf8().ok()?, false)
+            (self.canon_cache.canonicalize_utf8(&venv_raw).ok()?, false)
         } else {
             return None;
         };
@@ -3869,7 +4327,7 @@ impl PytestAdapter {
         let py_ver_str = pyvenv.get("version_info")?;
         let py_ver = parse_py_version_3(py_ver_str)?;
         let home = pyvenv.get("home").filter(|v| !v.is_empty())?;
-        if !python_preference_matches_home(env, home) {
+        if !python_preference_matches_home(env, home, Some(&self.canon_cache)) {
             return None;
         }
         if !python_version_pin_matches(&self.project_dir, py_ver_str, preloaded) {
@@ -3888,6 +4346,8 @@ impl PytestAdapter {
             (b, e, p)
         };
         let (py_bin, py_file) = native_binary_identity_and_file(py_exe.as_std_path())?;
+        self.canon_cache
+            .seed_canonical(Path::new(&py_bin.canonical_path));
 
         if require_pytest_script && !pytest_console_script_valid(pytest_script.as_std_path()) {
             return None;
@@ -4183,7 +4643,10 @@ impl PytestAdapter {
         // Post-check: the interpreter really ran inside this `.venv` and
         // `importlib.metadata` reported the exact distribution set `uv.lock`
         // predicted. Otherwise fall back to `uv run`.
-        let reported_prefix = Utf8Path::new(&probe.prefix).canonicalize_utf8().ok()?;
+        let reported_prefix = self
+            .canon_cache
+            .canonicalize_utf8(Utf8Path::new(&probe.prefix))
+            .ok()?;
         if reported_prefix != venv.canon_venv || probe.dists != venv.expected_dists {
             return None;
         }
@@ -4198,8 +4661,9 @@ impl PytestAdapter {
         {
             let base_dirs = external_roots.xdg_first_dirs(PYTEST_BASE_INTERP_CACHE_BUCKET);
             if !base_dirs.is_empty() {
-                let canon_base_lib = base_lib
-                    .canonicalize_utf8()
+                let canon_base_lib = self
+                    .canon_cache
+                    .canonicalize_utf8(base_lib)
                     .unwrap_or_else(|_| base_lib.clone());
                 let bkey = base_interp_cache_key(&pb.canonical_path, &canon_base_lib);
                 write_base_interp_cache(
@@ -4373,7 +4837,7 @@ impl PytestAdapter {
             if Path::new(&py_bin.canonical_path).parent() == Some(home_path.as_std_path()) {
                 home_path.to_owned()
             } else {
-                let Ok(c) = home_path.canonicalize_utf8() else {
+                let Ok(c) = self.canon_cache.canonicalize_utf8(home_path) else {
                     fallback!("pyvenv_home_canon");
                 };
                 if Path::new(&py_bin.canonical_path).parent() != Some(c.as_std_path()) {
@@ -4394,20 +4858,30 @@ impl PytestAdapter {
         };
         if let Some(bp) = pyvenv.get("base-prefix")
             && bp != base_prefix.as_str()
-            && Utf8Path::new(bp).canonicalize_utf8().ok().as_deref() != Some(base_prefix.as_path())
+            && self
+                .canon_cache
+                .canonicalize_utf8(Utf8Path::new(bp))
+                .ok()
+                .as_deref()
+                != Some(base_prefix.as_path())
         {
             fallback!("pyvenv_base_prefix_mismatch");
         }
         if let Some(bep) = pyvenv.get("base-exec-prefix")
             && bep != base_prefix.as_str()
-            && Utf8Path::new(bep).canonicalize_utf8().ok().as_deref() != Some(base_prefix.as_path())
+            && self
+                .canon_cache
+                .canonicalize_utf8(Utf8Path::new(bep))
+                .ok()
+                .as_deref()
+                != Some(base_prefix.as_path())
         {
             fallback!("pyvenv_base_exec_prefix_mismatch");
         }
         if let Some(be) = pyvenv.get("base-executable")
             && be != &py_bin.canonical_path
         {
-            let Ok(canon_be) = Utf8Path::new(be).canonicalize_utf8() else {
+            let Ok(canon_be) = self.canon_cache.canonicalize_utf8(Utf8Path::new(be)) else {
                 fallback!("pyvenv_base_exec_canon");
             };
             if canon_be.as_str() != py_bin.canonical_path {
@@ -4976,7 +5450,11 @@ fn parse_py_version_3(s: &str) -> Option<(u32, u32, u32)> {
     Some((maj, min, pat))
 }
 
-fn python_preference_matches_home(env: &ChildEnv, home: &str) -> bool {
+fn python_preference_matches_home(
+    env: &ChildEnv,
+    home: &str,
+    canon_cache: Option<&CanonCache>,
+) -> bool {
     let Some(pref) = env_var(env, "UV_PYTHON_PREFERENCE").filter(|v| !v.is_empty()) else {
         return true;
     };
@@ -4987,15 +5465,16 @@ fn python_preference_matches_home(env: &ChildEnv, home: &str) -> bool {
     if pref != "only-managed" {
         return false;
     }
-    let canon_home = std::fs::canonicalize(home).unwrap_or_else(|_| PathBuf::from(home));
+    let canon_home =
+        canonicalize_cached(canon_cache, Path::new(home)).unwrap_or_else(|_| PathBuf::from(home));
     if let Some(install_dir) = env_var(env, "UV_PYTHON_INSTALL_DIR").filter(|v| !v.is_empty()) {
-        let canon_dir =
-            std::fs::canonicalize(&install_dir).unwrap_or_else(|_| PathBuf::from(install_dir));
+        let install_p = PathBuf::from(install_dir);
+        let canon_dir = canonicalize_cached(canon_cache, &install_p).unwrap_or(install_p);
         return canon_home.starts_with(&canon_dir);
     }
     if let Some(xdg_data) = env_var(env, "XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         let d = PathBuf::from(xdg_data).join("uv").join("python");
-        let cd = std::fs::canonicalize(&d).unwrap_or(d);
+        let cd = canonicalize_cached(canon_cache, &d).unwrap_or(d);
         if canon_home.starts_with(&cd) {
             return true;
         }
@@ -5006,7 +5485,7 @@ fn python_preference_matches_home(env: &ChildEnv, home: &str) -> bool {
             .join("share")
             .join("uv")
             .join("python");
-        let cd = std::fs::canonicalize(&d).unwrap_or(d);
+        let cd = canonicalize_cached(canon_cache, &d).unwrap_or(d);
         if canon_home.starts_with(&cd) {
             return true;
         }
@@ -7576,9 +8055,11 @@ fn read_direct_venv_cache(
         uv,
         env,
         require_pytest_script,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_direct_venv_cache_with_git(
     dirs: &[Utf8PathBuf],
     key: &str,
@@ -7587,6 +8068,7 @@ fn read_direct_venv_cache_with_git(
     uv: &OsStr,
     env: &ChildEnv,
     require_pytest_script: bool,
+    canon_cache: Option<&CanonCache>,
 ) -> Option<VerifiedDirectVenv> {
     if !cfg!(unix) {
         return None;
@@ -7598,7 +8080,7 @@ fn read_direct_venv_cache_with_git(
     }
 
     let uv_resolved = resolve_executable_path(uv, env)?;
-    let uv_canon = std::fs::canonicalize(&uv_resolved).ok()?;
+    let uv_canon = canonicalize_cached(canon_cache, &uv_resolved).ok()?;
     if looks_like_shim_path(&uv_resolved, &uv_canon)
         || uv_canon.to_string_lossy() != entry.uv_canonical_path
         || stat_fingerprint(&uv_canon).as_ref() != Some(&entry.uv_stat)
@@ -7606,13 +8088,13 @@ fn read_direct_venv_cache_with_git(
         return None;
     }
 
-    let venv_canon = std::fs::canonicalize(&entry.venv_raw_path).ok()?;
+    let venv_canon = canonicalize_cached(canon_cache, Path::new(&entry.venv_raw_path)).ok()?;
     if venv_canon.to_string_lossy() != entry.canon_venv {
         return None;
     }
 
     let py_exe_path = Path::new(&entry.py_exe);
-    let py_canon = std::fs::canonicalize(py_exe_path).ok()?;
+    let py_canon = canonicalize_cached(canon_cache, py_exe_path).ok()?;
     if looks_like_shim_path(py_exe_path, &py_canon)
         || py_canon.to_string_lossy() != entry.py_exe_canonical_path
         || stat_fingerprint(&py_canon).as_ref() != Some(&entry.py_exe_stat)
@@ -7665,7 +8147,7 @@ fn read_direct_venv_cache_with_git(
 
     if non_empty_env(env, "UV_PYTHON_PREFERENCE")
         && (entry.pyvenv_home.is_empty()
-            || !python_preference_matches_home(env, &entry.pyvenv_home))
+            || !python_preference_matches_home(env, &entry.pyvenv_home, canon_cache))
     {
         return None;
     }
@@ -7920,8 +8402,14 @@ fn pyproject_has_uv_workspace_or_sources(doc: &toml::Value) -> bool {
         .is_some_and(|uv_tbl| uv_tbl.get("workspace").is_some() || uv_tbl.get("sources").is_some())
 }
 
+fn pyproject_table_has_uv_workspace_or_sources(doc: &toml::Table) -> bool {
+    doc.get("tool")
+        .and_then(|t| t.get("uv"))
+        .is_some_and(|uv_tbl| uv_tbl.get("workspace").is_some() || uv_tbl.get("sources").is_some())
+}
+
 struct PreloadedProjectInputs {
-    pyproject: toml::Table,
+    pyproject: Arc<toml::Table>,
     uv_lock_bytes: Option<Vec<u8>>,
     python_version_bytes: Option<Vec<u8>>,
     direct_venv_config_clean: bool,
@@ -8136,6 +8624,7 @@ fn classify_portable_path_prepared(
     preserve_final_symlink: bool,
     known_canonical: bool,
     known_absent: bool,
+    canon_cache: Option<&CanonCache>,
 ) -> Option<PortablePath> {
     let p = Path::new(raw_path);
     if !p.is_absolute() {
@@ -8154,7 +8643,7 @@ fn classify_portable_path_prepared(
             let logical_rel = if let Ok(rel) = p.strip_prefix(venv_std) {
                 Some(rel.to_path_buf())
             } else if let (Some(parent), Some(fname)) = (p.parent(), p.file_name()) {
-                std::fs::canonicalize(parent)
+                canonicalize_cached(canon_cache, parent)
                     .ok()
                     .and_then(|cp| cp.strip_prefix(venv_std).ok().map(|r| r.join(fname)))
             } else {
@@ -8175,7 +8664,7 @@ fn classify_portable_path_prepared(
                     .and_then(resolve_for_containment)
                     .map(Utf8PathBuf::into_std_path_buf)
             } else {
-                std::fs::canonicalize(p).ok().or_else(|| {
+                canonicalize_cached(canon_cache, p).ok().or_else(|| {
                     Utf8Path::from_path(p)
                         .and_then(resolve_for_containment)
                         .map(Utf8PathBuf::into_std_path_buf)
@@ -8207,7 +8696,7 @@ fn classify_portable_path_prepared(
         None if known_absent => Utf8Path::from_path(p)
             .and_then(resolve_for_containment)
             .map(Utf8PathBuf::into_std_path_buf),
-        None => std::fs::canonicalize(p).ok(),
+        None => canonicalize_cached(canon_cache, p).ok(),
     };
     if path_inside_prepared_roots(p, resolved.as_deref(), repo_roots, canon_roots) {
         return None;
@@ -8216,7 +8705,7 @@ fn classify_portable_path_prepared(
         && let Some(parent) = p.parent()
         && path_inside_prepared_roots(
             parent,
-            std::fs::canonicalize(parent).ok().as_deref(),
+            canonicalize_cached(canon_cache, parent).ok().as_deref(),
             repo_roots,
             canon_roots,
         )
@@ -8660,7 +9149,7 @@ fn read_uv_python_dir_cache(
     env: &ChildEnv,
 ) -> Option<String> {
     let git_repo = find_git_repo(project_dir);
-    read_uv_python_dir_cache_with_git(dirs, key, project_dir, git_repo.as_ref(), uv, env)
+    read_uv_python_dir_cache_with_git(dirs, key, project_dir, git_repo.as_ref(), uv, env, None)
 }
 
 fn read_uv_python_dir_cache_with_git(
@@ -8670,6 +9159,7 @@ fn read_uv_python_dir_cache_with_git(
     git_repo: Option<&GitRepo>,
     uv: &OsStr,
     env: &ChildEnv,
+    canon_cache: Option<&CanonCache>,
 ) -> Option<String> {
     if !cfg!(unix) {
         return None;
@@ -8680,7 +9170,7 @@ fn read_uv_python_dir_cache_with_git(
         return None;
     }
     let uv_resolved = resolve_executable_path(uv, env)?;
-    let uv_canon = std::fs::canonicalize(&uv_resolved).ok()?;
+    let uv_canon = canonicalize_cached(canon_cache, &uv_resolved).ok()?;
     if looks_like_shim_path(&uv_resolved, &uv_canon) {
         return None;
     }
@@ -9003,7 +9493,7 @@ fn read_pytest_probe_stat_cache(
     env: &ChildEnv,
 ) -> Option<EnvProbe> {
     let git_repo = find_git_repo(project_dir);
-    read_pytest_probe_stat_cache_with_git(dirs, key, project_dir, git_repo.as_ref(), uv, env)
+    read_pytest_probe_stat_cache_with_git(dirs, key, project_dir, git_repo.as_ref(), uv, env, None)
         .map(|(probe, _)| probe)
 }
 
@@ -9014,6 +9504,7 @@ fn read_pytest_probe_stat_cache_with_git(
     git_repo: Option<&GitRepo>,
     uv: &OsStr,
     env: &ChildEnv,
+    canon_cache: Option<&CanonCache>,
 ) -> Option<(EnvProbe, bool)> {
     if !cfg!(unix) {
         return None;
@@ -9034,7 +9525,7 @@ fn read_pytest_probe_stat_cache_with_git(
     // Verify `uv` resolves to the exact same canonical binary and stat without
     // reading 8 KiB of the binary on every warm plan.
     let uv_resolved = resolve_executable_path(uv, env)?;
-    let uv_canon = std::fs::canonicalize(&uv_resolved).ok()?;
+    let uv_canon = canonicalize_cached(canon_cache, &uv_resolved).ok()?;
     if looks_like_shim_path(&uv_resolved, &uv_canon) {
         return None;
     }
@@ -9077,7 +9568,7 @@ fn read_pytest_probe_stat_cache_with_git(
         return None;
     }
     let py_orig = Path::new(&entry.sys_executable);
-    let py_canon = std::fs::canonicalize(py_orig).ok()?;
+    let py_canon = canonicalize_cached(canon_cache, py_orig).ok()?;
     if looks_like_shim_path(py_orig, &py_canon) {
         return None;
     }
@@ -9183,11 +9674,22 @@ fn pyvenv_cfg_content_digest_bytes(
     Some(hex::encode(h.finalize()))
 }
 
+#[cfg(test)]
 fn read_pytest_probe_cache_with_entry(
     dirs: &[Utf8PathBuf],
     key: &str,
     venv_root: &Utf8Path,
     require_portable: bool,
+) -> Option<(EnvProbe, ResolvedPytestCacheEntry, Utf8PathBuf)> {
+    read_pytest_probe_cache_with_entry_and_canon(dirs, key, venv_root, require_portable, None)
+}
+
+fn read_pytest_probe_cache_with_entry_and_canon(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    venv_root: &Utf8Path,
+    require_portable: bool,
+    canon_cache: Option<&CanonCache>,
 ) -> Option<(EnvProbe, ResolvedPytestCacheEntry, Utf8PathBuf)> {
     let (entry, path): (PytestCacheEntry, Utf8PathBuf) = read_checked_cache_with_path(dirs, key)?;
     if require_portable && !entry.portable {
@@ -9223,12 +9725,14 @@ fn read_pytest_probe_cache_with_entry(
     let exe_path = entry
         .sys_executable
         .resolve_checked(venv_root, venv_is_real_dir)?;
-    let exe_fast_match = std::fs::canonicalize(&exe_path).ok().is_some_and(|canon| {
-        !looks_like_shim_path(&exe_path, &canon)
-            && canon.to_string_lossy() == entry.executable.canonical_path
-            && stat_fingerprint(&canon).as_ref() == Some(&entry.executable.stat)
-            && !stat_is_racy_at(&entry.executable.stat, entry.written_at_sec)
-    });
+    let exe_fast_match = canonicalize_cached(canon_cache, &exe_path)
+        .ok()
+        .is_some_and(|canon| {
+            !looks_like_shim_path(&exe_path, &canon)
+                && canon.to_string_lossy() == entry.executable.canonical_path
+                && stat_fingerprint(&canon).as_ref() == Some(&entry.executable.stat)
+                && !stat_is_racy_at(&entry.executable.stat, entry.written_at_sec)
+        });
     if !exe_fast_match && native_binary_identity_at(&exe_path).as_ref() != Some(&entry.executable) {
         return None;
     }
@@ -9355,7 +9859,7 @@ fn write_pytest_probe_cache(
     portable: bool,
 ) -> Option<(Utf8PathBuf, ResolvedPytestCacheEntry)> {
     write_pytest_probe_cache_with_py_bin(
-        dirs, key, venv_root, repo_roots, probe_line, deps, portable, None, None,
+        dirs, key, venv_root, repo_roots, probe_line, deps, portable, None, None, None,
     )
 }
 
@@ -9370,6 +9874,7 @@ fn write_pytest_probe_cache_with_py_bin(
     portable: bool,
     known_py_bin: Option<&NativeBinaryIdentity>,
     precomputed: Option<&PrecomputedProbeWriteData>,
+    canon_cache: Option<&CanonCache>,
 ) -> Option<(Utf8PathBuf, ResolvedPytestCacheEntry)> {
     if deps.has_zip_path || deps.sys_executable.is_empty() || deps.executable.is_empty() {
         return None;
@@ -9392,7 +9897,7 @@ fn write_pytest_probe_cache_with_py_bin(
     let canon_roots: Vec<PathBuf> = if portable {
         let mut out = Vec::with_capacity(repo_roots.len());
         for r in repo_roots {
-            if let Ok(c) = std::fs::canonicalize(r.as_std_path())
+            if let Ok(c) = canonicalize_cached(canon_cache, r.as_std_path())
                 && !out.contains(&c)
             {
                 out.push(c);
@@ -9442,6 +9947,7 @@ fn write_pytest_probe_cache_with_py_bin(
                 false,
                 is_known_canonical(&raw_prefix),
                 false,
+                canon_cache,
             )?)
         };
         let exec_prefix_path = if raw_exec_prefix.is_empty() {
@@ -9458,6 +9964,7 @@ fn write_pytest_probe_cache_with_py_bin(
                 false,
                 is_known_canonical(&raw_exec_prefix),
                 false,
+                canon_cache,
             )?)
         };
         for field in ["basePrefix", "executable"] {
@@ -9468,7 +9975,7 @@ fn write_pytest_probe_cache_with_py_bin(
                 let canon_opt = if is_known_canonical(s) {
                     Some(PathBuf::from(s))
                 } else {
-                    std::fs::canonicalize(s).ok()
+                    canonicalize_cached(canon_cache, Path::new(s)).ok()
                 };
                 if path_inside_prepared_roots(
                     Path::new(s),
@@ -9508,6 +10015,7 @@ fn write_pytest_probe_cache_with_py_bin(
                     false,
                     is_known_canonical(&deps.pyvenv_cfg),
                     false,
+                    canon_cache,
                 )?
             } else {
                 PortablePath::Abs(deps.pyvenv_cfg.clone())
@@ -9540,6 +10048,7 @@ fn write_pytest_probe_cache_with_py_bin(
             true,
             false,
             false,
+            canon_cache,
         )?
     } else {
         PortablePath::Abs(deps.sys_executable.clone())
@@ -9558,6 +10067,7 @@ fn write_pytest_probe_cache_with_py_bin(
                 false,
                 is_known_canonical(f),
                 false,
+                canon_cache,
             )?
         } else {
             PortablePath::Abs(f.clone())
@@ -9600,6 +10110,7 @@ fn write_pytest_probe_cache_with_py_bin(
                 false,
                 item_known_canonical,
                 item.kind == "absent",
+                canon_cache,
             )?
         } else {
             PortablePath::Abs(item.path.clone())
@@ -9702,9 +10213,11 @@ fn write_pytest_probe_cache_with_fallback(
         deps,
         None,
         None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_pytest_probe_cache_with_fallback_and_py_bin(
     portable_dirs: &[Utf8PathBuf],
     local_dirs: &[Utf8PathBuf],
@@ -9713,6 +10226,7 @@ fn write_pytest_probe_cache_with_fallback_and_py_bin(
     deps: &PytestProbeDeps,
     known_py_bin: Option<&NativeBinaryIdentity>,
     precomputed: Option<&PrecomputedProbeWriteData>,
+    canon_cache: Option<&CanonCache>,
 ) -> Option<(Utf8PathBuf, ResolvedPytestCacheEntry)> {
     if keys.allow_portable
         && !portable_dirs.is_empty()
@@ -9726,6 +10240,7 @@ fn write_pytest_probe_cache_with_fallback_and_py_bin(
             true,
             known_py_bin,
             precomputed,
+            canon_cache,
         )
     {
         return Some(res);
@@ -9741,6 +10256,7 @@ fn write_pytest_probe_cache_with_fallback_and_py_bin(
             false,
             known_py_bin,
             precomputed,
+            canon_cache,
         );
     }
     None
@@ -9772,13 +10288,23 @@ impl Adapter for PytestAdapter {
                 .map(|(_, v)| v.to_string_lossy().into_owned()),
             None => std::env::var_os("PYTEST_ADDOPTS").map(|v| v.to_string_lossy().into_owned()),
         };
-        let files =
-            crate::pytest_list::list(&self.project_dir, addopts.as_deref()).map_err(|detail| {
-                AdapterError::Parse {
-                    what: "pytest's test files".into(),
-                    detail,
-                }
-            })?;
+        let project_pyproject = self.project_dir.join("pyproject.toml");
+        let loader = |p: &Utf8Path| -> Result<Option<Arc<toml::Table>>, String> {
+            if p != project_pyproject.as_path() || stat_non_symlink(p.as_std_path()).is_none() {
+                return Ok(None);
+            }
+            self.load_project_pyproject()
+                .map(|loaded| Some(loaded.table))
+        };
+        let files = crate::pytest_list::list_with_pyproject_loader(
+            &self.project_dir,
+            addopts.as_deref(),
+            Some(&loader),
+        )
+        .map_err(|detail| AdapterError::Parse {
+            what: "pytest's test files".into(),
+            detail,
+        })?;
         Ok(files
             .into_iter()
             .map(|abs| ListedFile {
@@ -14500,5 +15026,150 @@ for src in sys.argv[1:]:
                 .is_none(),
             "bg precompiler must skip again once stale .pyc files are repaired"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canon_cache_memoizes_seeds_ancestors_and_isolates_across_adapters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let dir_a = root.join("dir_a");
+        let dir_b = root.join("dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let link = root.join("cur");
+        std::os::unix::fs::symlink(&dir_a, &link).unwrap();
+
+        // First adapter resolves `link -> dir_a`, seeds ancestors, and does not
+        // cache missing paths.
+        let cache1 = CanonCache::default();
+        assert_eq!(cache1.canonicalize(&link).unwrap(), dir_a);
+        assert!(cache1.canonicalize(&root.join("missing")).is_err());
+        assert_eq!(cache1.canonicalize(&dir_a).unwrap(), dir_a);
+        assert_eq!(cache1.canonicalize(&root).unwrap(), root);
+
+        // Repointing the symlink outside the first adapter is observed cleanly
+        // by a fresh per-adapter `CanonCache` (zero stale cross-run state).
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&dir_b, &link).unwrap();
+        let cache2 = CanonCache::default();
+        assert_eq!(cache2.canonicalize(&link).unwrap(), dir_b);
+        assert!(
+            cache2
+                .canonicalize_utf8(Utf8Path::from_path(&link).unwrap())
+                .unwrap()
+                .as_std_path()
+                == dir_b
+        );
+    }
+
+    #[test]
+    fn pyproject_memo_shares_parsed_table_and_invalidates_on_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(proj.join("tests")).unwrap();
+        std::fs::write(proj.join("tests/test_a.py"), "def test_ok(): pass\n").unwrap();
+        std::fs::write(
+            proj.join("pyproject.toml"),
+            "[project]\nname = \"demo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+        )
+        .unwrap();
+
+        let adapter = PytestAdapter::new(&proj);
+        let canon_proj = proj.canonicalize_utf8().unwrap();
+        // `list_test_files` populates `pyproject_memo`, and `load_project_pyproject`
+        // returns the exact same `Arc<toml::Table>` without re-parsing.
+        let files: Vec<String> = adapter
+            .list_test_files(&None)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.abs.strip_prefix(&canon_proj).unwrap().to_string())
+            .collect();
+        assert_eq!(files, ["tests/test_a.py"]);
+        let first = adapter.load_project_pyproject().unwrap();
+        let second = adapter.load_project_pyproject().unwrap();
+        assert!(Arc::ptr_eq(&first.table, &second.table));
+        assert_eq!(first.table["project"]["name"].as_str(), Some("demo"));
+
+        // Editing `pyproject.toml` invalidates the stat-checked memo fail-closed.
+        std::fs::write(
+            proj.join("pyproject.toml"),
+            "[project]\nname = \"demo-v2\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+        )
+        .unwrap();
+        let third = adapter.load_project_pyproject().unwrap();
+        assert!(!Arc::ptr_eq(&first.table, &third.table));
+        assert_eq!(third.table["project"]["name"].as_str(), Some("demo-v2"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_pycache_bootstrap_copy_and_wave_schedule_fail_closed() {
+        // Wave 0 starts early bootstrap modules + 45 KB pygments lexer map first.
+        assert_eq!(cold_pycache_venv_wave("_pytest/config/__init__.py"), 0);
+        assert_eq!(cold_pycache_venv_wave("pluggy/_hooks.py"), 0);
+        assert_eq!(cold_pycache_venv_wave("iniconfig/__init__.py"), 0);
+        assert_eq!(cold_pycache_venv_wave("pygments/lexers/_mapping.py"), 0);
+        assert_eq!(cold_pycache_venv_wave("_pytest/terminal.py"), 1);
+        assert_eq!(cold_pycache_venv_wave("pygments/formatters/terminal.py"), 1);
+        assert_eq!(cold_pycache_venv_wave("_pytest/pytester.py"), 2);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(tmp.path()).unwrap()).unwrap();
+        let lib = root.join("lib");
+        let shipped_dir = lib.join("__pycache__");
+        let pycache = root.join("xdg-pycache");
+        std::fs::create_dir_all(&shipped_dir).unwrap();
+        std::fs::create_dir_all(&pycache).unwrap();
+
+        let src = lib.join("linecache.py");
+        std::fs::write(&src, b"x = 1\n").unwrap();
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+        let size = meta.len() as u32;
+
+        let tag = "cpython-314";
+        let shipped = shipped_dir.join(format!("linecache.{tag}.pyc"));
+        let mut valid_pyc = Vec::new();
+        valid_pyc.extend_from_slice(&[0x61, 0x0d, 0x0d, 0x0a]); // non-zero magic
+        valid_pyc.extend_from_slice(&0u32.to_le_bytes()); // timestamp mode
+        valid_pyc.extend_from_slice(&mtime.to_le_bytes());
+        valid_pyc.extend_from_slice(&size.to_le_bytes());
+        valid_pyc.extend_from_slice(b"dummy-code-object");
+
+        // 1. Corrupt mtime in shipped `.pyc` fails closed (returns false, writes nothing).
+        let mut bad_pyc = valid_pyc.clone();
+        bad_pyc[8] ^= 0xff;
+        std::fs::write(&shipped, &bad_pyc).unwrap();
+        let mut dirs = HashMap::new();
+        let mut seq = 0u32;
+        assert!(!try_copy_shipped_pyc_to_cache(
+            &src, &pycache, tag, &mut dirs, &mut seq
+        ));
+        assert!(!has_cached_pyc_only(src.as_std_path(), &pycache, tag));
+
+        // 2. Valid shipped `.pyc` copies atomically and passes sentinel check.
+        std::fs::write(&shipped, &valid_pyc).unwrap();
+        assert!(try_copy_shipped_pyc_to_cache(
+            &src, &pycache, tag, &mut dirs, &mut seq
+        ));
+        assert!(has_cached_pyc_only(src.as_std_path(), &pycache, tag));
+
+        // 3. Symlinked shipped `.pyc` fails closed via `O_NOFOLLOW`.
+        let real_outside = root.join("outside.pyc");
+        std::fs::write(&real_outside, &valid_pyc).unwrap();
+        std::fs::remove_file(&shipped).unwrap();
+        std::os::unix::fs::symlink(&real_outside, &shipped).unwrap();
+        let pycache2 = root.join("xdg-pycache-2");
+        std::fs::create_dir_all(&pycache2).unwrap();
+        let mut dirs2 = HashMap::new();
+        assert!(!try_copy_shipped_pyc_to_cache(
+            &src, &pycache2, tag, &mut dirs2, &mut seq
+        ));
     }
 }

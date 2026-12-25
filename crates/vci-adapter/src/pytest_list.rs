@@ -37,11 +37,91 @@
 //! is the only file run. It is never attested (no test ran), so it runs on
 //! every plan.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::pytest::PYTEST_CONFIG_NAMES as CONFIG_NAMES;
+
+/// Optional hook for sharing a pre-parsed `pyproject.toml` TOML table with the
+/// caller (e.g. `PytestAdapter`) so `list_test_files` and `probe_cache_keys`
+/// avoid reading and parsing `pyproject.toml` twice.
+pub(crate) type PyprojectTableLoader<'a> =
+    &'a dyn Fn(&Utf8Path) -> Result<Option<Arc<toml::Table>>, String>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirEntryKind {
+    Dir,
+    File,
+    SymlinkOrUnknown,
+}
+
+#[derive(Clone, Debug)]
+struct CachedDirEntry {
+    name: String,
+    kind: DirEntryKind,
+}
+
+/// Per-listing cache of sorted `read_dir` entries with `d_type` metadata so
+/// `py_glob` and `Walker::walk` never open and scan the same directory twice
+/// and avoid redundant `stat` calls on regular files and directories.
+#[derive(Default)]
+struct ReadDirCache {
+    dirs: HashMap<Utf8PathBuf, Arc<[CachedDirEntry]>>,
+}
+
+impl ReadDirCache {
+    fn entries(&mut self, dir: &Utf8Path) -> Arc<[CachedDirEntry]> {
+        if let Some(cached) = self.dirs.get(dir) {
+            return Arc::clone(cached);
+        }
+        let mut entries: Vec<CachedDirEntry> = match dir.read_dir_utf8() {
+            Ok(rd) => rd
+                .filter_map(Result::ok)
+                .map(|e| {
+                    let kind = match e.file_type() {
+                        Ok(ft) if ft.is_symlink() => DirEntryKind::SymlinkOrUnknown,
+                        Ok(ft) if ft.is_dir() => DirEntryKind::Dir,
+                        Ok(ft) if ft.is_file() => DirEntryKind::File,
+                        _ => DirEntryKind::SymlinkOrUnknown,
+                    };
+                    CachedDirEntry {
+                        name: e.file_name().to_owned(),
+                        kind,
+                    }
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let arc: Arc<[CachedDirEntry]> = entries.into();
+        self.dirs.insert(dir.to_owned(), Arc::clone(&arc));
+        arc
+    }
+}
+
+/// Returns `true` when `path` is inside canonical `project_dir` and every
+/// component from `project_dir` down to `path` is a non-symlink.
+fn is_canonical_under(project_dir: &Utf8Path, path: &Utf8Path) -> bool {
+    let Ok(rel) = path.strip_prefix(project_dir) else {
+        return false;
+    };
+    let mut cur = project_dir.to_owned();
+    for comp in rel.components() {
+        let camino::Utf8Component::Normal(name) = comp else {
+            return false;
+        };
+        cur.push(name);
+        let Ok(meta) = std::fs::symlink_metadata(cur.as_std_path()) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+    }
+    true
+}
 
 /// pytest's default `python_files`.
 pub(crate) const DEFAULT_PYTHON_FILES: &[&str] = &["test_*.py", "*_test.py"];
@@ -282,9 +362,18 @@ struct Opts {
 /// List the test files pytest collects when run without file arguments in
 /// `project_dir` (canonical), `pytest_addopts` being `PYTEST_ADDOPTS`.
 /// Sorted, deduplicated, canonical; every file inside `project_dir`.
+#[cfg(test)]
 pub(crate) fn list(
     project_dir: &Utf8Path,
     pytest_addopts: Option<&str>,
+) -> Result<Vec<Utf8PathBuf>, String> {
+    list_with_pyproject_loader(project_dir, pytest_addopts, None)
+}
+
+pub(crate) fn list_with_pyproject_loader(
+    project_dir: &Utf8Path,
+    pytest_addopts: Option<&str>,
+    pyproject_loader: Option<PyprojectTableLoader<'_>>,
 ) -> Result<Vec<Utf8PathBuf>, String> {
     let env = match pytest_addopts.filter(|s| !s.is_empty()) {
         Some(s) => {
@@ -304,7 +393,7 @@ pub(crate) fn list(
             env.paths.join(" ")
         ));
     }
-    let mut config = locate_config(project_dir)?;
+    let mut config = locate_config(project_dir, pyproject_loader)?;
     apply_overrides(&mut config, &env.overrides);
     let ini = match config.args("addopts")? {
         Some(toks) => parse_opts(&toks, project_dir, "addopts")?,
@@ -334,6 +423,8 @@ pub(crate) fn list(
     });
     let testpaths = config.args("testpaths")?.unwrap_or_default();
 
+    let mut dir_cache = ReadDirCache::default();
+
     // The starting points (`Config._decide_args`).
     let mut args: Vec<Utf8PathBuf> = Vec::new();
     if !opts.paths.is_empty() {
@@ -348,7 +439,7 @@ pub(crate) fn list(
     } else {
         if config.rootdir.as_deref() == Some(project_dir) {
             for t in &testpaths {
-                let mut found = py_glob(project_dir, t);
+                let mut found = py_glob(project_dir, t, &mut dir_cache);
                 found.sort();
                 args.extend(found);
             }
@@ -380,24 +471,32 @@ pub(crate) fn list(
             opts.doctest_glob
         },
         initpaths: args.iter().cloned().collect(),
-        found: BTreeSet::new(),
+        found: BTreeMap::new(),
         walking: Vec::new(),
+        dir_cache: &mut dir_cache,
     };
     for a in &args {
-        if a.is_dir() {
-            w.walk(a)?;
-        } else if a.is_file() {
-            w.file(a, true)?;
+        let a_is_canonical = is_canonical_under(project_dir, a);
+        let meta = if a_is_canonical {
+            std::fs::symlink_metadata(a.as_std_path()).ok()
         } else {
-            return Err(format!("file or directory not found: {a}"));
+            std::fs::metadata(a.as_std_path()).ok()
+        };
+        match meta {
+            Some(m) if m.is_dir() => w.walk(a, a_is_canonical)?,
+            Some(m) if m.is_file() => w.file(a, true, a_is_canonical)?,
+            _ => return Err(format!("file or directory not found: {a}")),
         }
     }
 
     let mut out = BTreeSet::new();
-    for f in w.found {
-        let abs = f
-            .canonicalize_utf8()
-            .map_err(|e| format!("collected file {f}: {e}"))?;
+    for (f, is_canonical) in w.found {
+        let abs = if is_canonical {
+            f
+        } else {
+            f.canonicalize_utf8()
+                .map_err(|e| format!("collected file {f}: {e}"))?
+        };
         if !abs.starts_with(project_dir) {
             return Err(format!(
                 "collected file {abs} is outside the project dir {project_dir}"
@@ -408,7 +507,7 @@ pub(crate) fn list(
     Ok(out.into_iter().collect())
 }
 
-struct Walker {
+struct Walker<'a> {
     python_files: Vec<String>,
     norecursedirs: Vec<String>,
     ignore: Vec<Utf8PathBuf>,
@@ -419,42 +518,50 @@ struct Walker {
     doctest_glob: Vec<String>,
     /// The starting points (pytest's initial paths).
     initpaths: BTreeSet<Utf8PathBuf>,
-    found: BTreeSet<Utf8PathBuf>,
+    /// Collected files -> `true` if already proven canonical (no symlink in any
+    /// component below `project_dir`).
+    found: BTreeMap<Utf8PathBuf, bool>,
     /// Canonical directories being walked (a symlink back up is not walked
     /// again).
     walking: Vec<Utf8PathBuf>,
+    dir_cache: &'a mut ReadDirCache,
 }
 
-impl Walker {
+impl Walker<'_> {
     /// `Dir.collect` / `Package.collect`.
-    fn walk(&mut self, dir: &Utf8Path) -> Result<(), String> {
-        let real = dir.canonicalize_utf8().unwrap_or_else(|_| dir.to_owned());
+    fn walk(&mut self, dir: &Utf8Path, dir_is_canonical: bool) -> Result<(), String> {
+        let real = if dir_is_canonical {
+            dir.to_owned()
+        } else {
+            dir.canonicalize_utf8().unwrap_or_else(|_| dir.to_owned())
+        };
         if self.walking.contains(&real) {
             return Ok(());
         }
         self.walking.push(real);
-        let mut names: Vec<String> = match dir.read_dir_utf8() {
-            Ok(rd) => rd
-                .filter_map(Result::ok)
-                .map(|e| e.file_name().to_owned())
-                .collect(),
-            Err(_) => vec![],
-        };
-        names.sort();
-        for name in names {
-            let path = dir.join(&name);
+        let entries = self.dir_cache.entries(dir);
+        for ent in entries.iter() {
+            let path = dir.join(&ent.name);
             // Like `DirEntry.is_dir()` / `is_file()`: symlinks followed.
-            if path.is_dir() {
+            let (is_dir, is_file, entry_is_canonical) = match ent.kind {
+                DirEntryKind::Dir => (true, false, dir_is_canonical),
+                DirEntryKind::File => (false, true, dir_is_canonical),
+                DirEntryKind::SymlinkOrUnknown => match std::fs::metadata(path.as_std_path()) {
+                    Ok(m) => (m.is_dir(), m.is_file(), false),
+                    Err(_) => (false, false, false),
+                },
+            };
+            if is_dir {
                 if !self.is_initpath_or_parent(&path) && self.ignored(&path, true) {
                     continue;
                 }
-                self.walk(&path)?;
-            } else if path.is_file() {
+                self.walk(&path, entry_is_canonical)?;
+            } else if is_file {
                 let init = self.initpaths.contains(&path);
                 if !init && self.ignored(&path, false) {
                     continue;
                 }
-                self.file(&path, init)?;
+                self.file(&path, init, entry_is_canonical)?;
             }
         }
         self.walking.pop();
@@ -476,7 +583,8 @@ impl Walker {
         if self.ignore_glob.iter().any(|g| fnmatch(g, path.as_str())) {
             return true;
         }
-        if !self.collect_in_virtualenv
+        if is_dir
+            && !self.collect_in_virtualenv
             && (path.join("pyvenv.cfg").is_file() || path.join("conda-meta/history").is_file())
         {
             return true;
@@ -486,7 +594,7 @@ impl Walker {
 
     /// `pytest_collect_file` of the python and doctest plugins: does `path`
     /// yield a collector that can hold tests?
-    fn file(&mut self, path: &Utf8Path, init: bool) -> Result<(), String> {
+    fn file(&mut self, path: &Utf8Path, init: bool, is_canonical: bool) -> Result<(), String> {
         let name = path.file_name().unwrap_or_default();
         let ext = path.extension();
         if ext == Some("py") {
@@ -501,7 +609,10 @@ impl Walker {
                     && contains(&read(path), b">>>")
             };
             if module || doctests() {
-                self.found.insert(path.to_owned());
+                self.found
+                    .entry(path.to_owned())
+                    .and_modify(|c| *c &= is_canonical)
+                    .or_insert(is_canonical);
             }
             return Ok(());
         }
@@ -510,7 +621,10 @@ impl Walker {
                 || self.doctest_glob.iter().any(|g| fnmatch_ex(g, path)));
         if doctest_file {
             if has_doctest_example(&read(path)) {
-                self.found.insert(path.to_owned());
+                self.found
+                    .entry(path.to_owned())
+                    .and_modify(|c| *c &= is_canonical)
+                    .or_insert(is_canonical);
             }
         } else if init {
             return Err(format!("found no collectors for {path}"));
@@ -706,7 +820,10 @@ fn override_(o: &mut Opts, v: &str, what: &str) -> Result<(), String> {
 }
 
 /// `locate_config` of pytest 9 with the project dir as the only argument.
-fn locate_config(dir: &Utf8Path) -> Result<Config, String> {
+fn locate_config(
+    dir: &Utf8Path,
+    pyproject_loader: Option<PyprojectTableLoader<'_>>,
+) -> Result<Config, String> {
     let mut pyproject: Option<Utf8PathBuf> = None;
     for base in dir.ancestors() {
         for name in CONFIG_NAMES {
@@ -717,7 +834,7 @@ fn locate_config(dir: &Utf8Path) -> Result<Config, String> {
             if *name == "pyproject.toml" && pyproject.is_none() {
                 pyproject = Some(p.clone());
             }
-            if let Some(values) = load_config(&p)? {
+            if let Some(values) = load_config(&p, pyproject_loader)? {
                 return Ok(Config {
                     rootdir: Some(base.to_owned()),
                     inipath: Some(p),
@@ -738,8 +855,17 @@ fn locate_config(dir: &Utf8Path) -> Result<Config, String> {
 
 /// `load_config_dict_from_file`: the pytest configuration in `p`, `None`
 /// when it holds none.
-fn load_config(p: &Utf8Path) -> Result<Option<BTreeMap<String, IniValue>>, String> {
+fn load_config(
+    p: &Utf8Path,
+    pyproject_loader: Option<PyprojectTableLoader<'_>>,
+) -> Result<Option<BTreeMap<String, IniValue>>, String> {
     let name = p.file_name().unwrap_or_default();
+    if name == "pyproject.toml"
+        && let Some(loader) = pyproject_loader
+        && let Some(table) = loader(p)?
+    {
+        return load_pyproject_table(p, &table);
+    }
     let text = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
     match p.extension() {
         Some("ini") => {
@@ -771,35 +897,42 @@ fn load_config(p: &Utf8Path) -> Result<Option<BTreeMap<String, IniValue>>, Strin
                 };
                 return Ok(Some(values));
             }
-            let Some(tool) = t
-                .get("tool")
-                .and_then(toml::Value::as_table)
-                .and_then(|t| t.get("pytest"))
-                .and_then(toml::Value::as_table)
-            else {
-                return Ok(None);
-            };
-            let native: BTreeMap<String, IniValue> = tool
-                .iter()
-                .filter(|(k, _)| *k != "ini_options")
-                .map(|(k, v)| (k.clone(), toml_mode(v)))
-                .collect();
-            let ini = tool.get("ini_options");
-            if !native.is_empty() && ini.is_some() {
-                return Err(format!(
-                    "{p}: Cannot use both [tool.pytest] (native TOML types) and [tool.pytest.ini_options] (string-based INI format) simultaneously"
-                ));
-            }
-            if !native.is_empty() {
-                return Ok(Some(native));
-            }
-            Ok(ini.map(|v| match v.as_table() {
-                Some(tbl) => tbl.iter().map(|(k, v)| (k.clone(), ini_mode(v))).collect(),
-                None => BTreeMap::new(),
-            }))
+            load_pyproject_table(p, &t)
         }
         _ => Ok(None),
     }
+}
+
+fn load_pyproject_table(
+    p: &Utf8Path,
+    t: &toml::Table,
+) -> Result<Option<BTreeMap<String, IniValue>>, String> {
+    let Some(tool) = t
+        .get("tool")
+        .and_then(toml::Value::as_table)
+        .and_then(|t| t.get("pytest"))
+        .and_then(toml::Value::as_table)
+    else {
+        return Ok(None);
+    };
+    let native: BTreeMap<String, IniValue> = tool
+        .iter()
+        .filter(|(k, _)| *k != "ini_options")
+        .map(|(k, v)| (k.clone(), toml_mode(v)))
+        .collect();
+    let ini = tool.get("ini_options");
+    if !native.is_empty() && ini.is_some() {
+        return Err(format!(
+            "{p}: Cannot use both [tool.pytest] (native TOML types) and [tool.pytest.ini_options] (string-based INI format) simultaneously"
+        ));
+    }
+    if !native.is_empty() {
+        return Ok(Some(native));
+    }
+    Ok(ini.map(|v| match v.as_table() {
+        Some(tbl) => tbl.iter().map(|(k, v)| (k.clone(), ini_mode(v))).collect(),
+        None => BTreeMap::new(),
+    }))
 }
 
 fn ini_values(section: &BTreeMap<String, String>) -> BTreeMap<String, IniValue> {
@@ -1084,7 +1217,7 @@ pub(crate) fn fnmatch(pattern: &str, name: &str) -> bool {
 /// `glob.glob(pattern, recursive=True)` relative to `cwd`, as absolute
 /// paths: `*`, `?` and `[...]` within a name (names starting with `.` only
 /// when the pattern's name does), `**` for any number of directories.
-fn py_glob(cwd: &Utf8Path, pattern: &str) -> Vec<Utf8PathBuf> {
+fn py_glob(cwd: &Utf8Path, pattern: &str, dir_cache: &mut ReadDirCache) -> Vec<Utf8PathBuf> {
     let has_magic = |s: &str| s.contains(['*', '?', '[']);
     if !has_magic(pattern) {
         let p = absolute(cwd, pattern);
@@ -1100,30 +1233,35 @@ fn py_glob(cwd: &Utf8Path, pattern: &str) -> Vec<Utf8PathBuf> {
     };
     let comps: Vec<&str> = rest.split('/').filter(|c| !c.is_empty()).collect();
     let mut out = Vec::new();
-    glob_rec(&start, &comps, &mut out, &has_magic);
+    let start_is_canonical = is_canonical_under(cwd, &start);
+    glob_rec(
+        &start,
+        start_is_canonical,
+        &comps,
+        &mut out,
+        &has_magic,
+        dir_cache,
+    );
     out.sort();
     out.dedup();
     out
 }
 
-fn sorted_names(dir: &Utf8Path) -> Vec<String> {
-    let mut v: Vec<String> = dir
-        .read_dir_utf8()
-        .map(|rd| {
-            rd.filter_map(Result::ok)
-                .map(|e| e.file_name().to_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    v.sort();
-    v
+fn entry_is_dir(path: &Utf8Path, kind: DirEntryKind) -> bool {
+    match kind {
+        DirEntryKind::Dir => true,
+        DirEntryKind::File => false,
+        DirEntryKind::SymlinkOrUnknown => path.is_dir(),
+    }
 }
 
 fn glob_rec(
     base: &Utf8Path,
+    base_is_canonical: bool,
     comps: &[&str],
     out: &mut Vec<Utf8PathBuf>,
     has_magic: &dyn Fn(&str) -> bool,
+    dir_cache: &mut ReadDirCache,
 ) {
     let Some((c, rest)) = comps.split_first() else {
         out.push(base.to_owned());
@@ -1131,46 +1269,57 @@ fn glob_rec(
     };
     if *c == "**" {
         // `base` itself, then every non-hidden descendant.
-        let mut all = vec![base.to_owned()];
+        let mut all: Vec<(Utf8PathBuf, bool, bool)> =
+            vec![(base.to_owned(), base.is_dir(), base_is_canonical)];
         let mut seen: Vec<Utf8PathBuf> = Vec::new();
-        let mut stack = vec![base.to_owned()];
-        while let Some(d) = stack.pop() {
-            let real = d.canonicalize_utf8().unwrap_or_else(|_| d.clone());
+        let mut stack: Vec<(Utf8PathBuf, bool)> = vec![(base.to_owned(), base_is_canonical)];
+        while let Some((d, d_canon)) = stack.pop() {
+            let real = if d_canon {
+                d.clone()
+            } else {
+                d.canonicalize_utf8().unwrap_or_else(|_| d.clone())
+            };
             if seen.contains(&real) {
                 continue;
             }
             seen.push(real);
-            for n in sorted_names(&d) {
-                if n.starts_with('.') {
+            let entries = dir_cache.entries(&d);
+            for ent in entries.iter() {
+                if ent.name.starts_with('.') {
                     continue;
                 }
-                let p = d.join(&n);
-                if p.is_dir() {
-                    stack.push(p.clone());
+                let p = d.join(&ent.name);
+                let is_dir = entry_is_dir(&p, ent.kind);
+                let child_canon = d_canon && ent.kind != DirEntryKind::SymlinkOrUnknown;
+                if is_dir {
+                    stack.push((p.clone(), child_canon));
                 }
-                all.push(p);
+                all.push((p, is_dir, child_canon));
             }
         }
-        for p in all {
+        for (p, is_dir, p_canon) in all {
             if rest.is_empty() {
-                if p != base || base.is_dir() {
+                if p != base || is_dir {
                     out.push(p);
                 }
-            } else if p.is_dir() {
-                glob_rec(&p, rest, out, has_magic);
+            } else if is_dir {
+                glob_rec(&p, p_canon, rest, out, has_magic, dir_cache);
             }
         }
     } else if has_magic(c) {
-        for n in sorted_names(base) {
-            if n.starts_with('.') && !c.starts_with('.') {
+        let entries = dir_cache.entries(base);
+        for ent in entries.iter() {
+            if ent.name.starts_with('.') && !c.starts_with('.') {
                 continue;
             }
-            if fnmatch(c, &n) {
-                let p = base.join(&n);
+            if fnmatch(c, &ent.name) {
+                let p = base.join(&ent.name);
                 if rest.is_empty() {
                     out.push(p);
-                } else if p.is_dir() {
-                    glob_rec(&p, rest, out, has_magic);
+                } else if entry_is_dir(&p, ent.kind) {
+                    let child_canon =
+                        base_is_canonical && ent.kind != DirEntryKind::SymlinkOrUnknown;
+                    glob_rec(&p, child_canon, rest, out, has_magic, dir_cache);
                 }
             }
         }
@@ -1180,8 +1329,12 @@ fn glob_rec(
             if std::fs::symlink_metadata(&p).is_ok() {
                 out.push(p);
             }
-        } else if p.is_dir() {
-            glob_rec(&p, rest, out, has_magic);
+        } else if let Ok(lmeta) = std::fs::symlink_metadata(&p) {
+            if lmeta.file_type().is_dir() {
+                glob_rec(&p, base_is_canonical, rest, out, has_magic, dir_cache);
+            } else if lmeta.file_type().is_symlink() && p.is_dir() {
+                glob_rec(&p, false, rest, out, has_magic, dir_cache);
+            }
         }
     }
 }
@@ -1652,5 +1805,72 @@ mod tests {
         assert!(parse_ini("[a]\nk=1\nk=2\n").is_err());
         assert!(parse_ini("[a]\n  cont\n").is_err());
         assert!(parse_ini("[a]\nnovalue\n").is_err());
+    }
+
+    #[test]
+    fn read_dir_cache_deduplicates_reads_preserves_order_and_uses_pyproject_loader() {
+        let (_t, d) = project(&[
+            (
+                "pyproject.toml",
+                "[tool.pytest.ini_options]\ntestpaths = [\"tests\", \"tests/sub*\", \"tests\"]\n",
+            ),
+            ("tests/test_b.py", T),
+            ("tests/test_a.py", T),
+            ("tests/sub1/test_c.py", T),
+            ("tests/sub2/test_d.py", T),
+        ]);
+        let canon = d.canonicalize_utf8().unwrap();
+        let mut cache = ReadDirCache::default();
+        let first = cache.entries(&canon.join("tests"));
+        let second = cache.entries(&canon.join("tests"));
+        assert!(Arc::ptr_eq(&first, &second));
+        let names: Vec<&str> = first.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["sub1", "sub2", "test_a.py", "test_b.py"]);
+
+        let loader_hits = std::sync::atomic::AtomicUsize::new(0);
+        let expected_cfg = canon.join("pyproject.toml");
+        let parsed: Arc<toml::Table> = Arc::new(
+            std::fs::read_to_string(expected_cfg.as_std_path())
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        let loader = |path: &Utf8Path| -> Result<Option<Arc<toml::Table>>, String> {
+            if path == expected_cfg {
+                loader_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(Some(Arc::clone(&parsed)));
+            }
+            Ok(None)
+        };
+        let listed_via_loader: Vec<String> =
+            list_with_pyproject_loader(&canon, None, Some(&loader))
+                .unwrap()
+                .into_iter()
+                .map(|p| p.strip_prefix(&canon).unwrap().to_string())
+                .collect();
+        assert_eq!(loader_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            listed_via_loader,
+            [
+                "tests/sub1/test_c.py",
+                "tests/sub2/test_d.py",
+                "tests/test_a.py",
+                "tests/test_b.py",
+            ]
+        );
+    }
+
+    #[test]
+    fn symlink_file_escaping_project_dir_fails_closed() {
+        let (t, d) = project(&[("tests/test_ok.py", T)]);
+        let outside = Utf8Path::from_path(t.path()).unwrap().join("outside");
+        put(&outside, "test_escape.py", T);
+        std::os::unix::fs::symlink(outside.join("test_escape.py"), d.join("tests/test_link.py"))
+            .unwrap();
+        let err = list(&d, None).unwrap_err();
+        assert!(
+            err.contains("outside the project dir"),
+            "unexpected error: {err}"
+        );
     }
 }
