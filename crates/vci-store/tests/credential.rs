@@ -688,24 +688,27 @@ fn the_command_never_reads_vcis_stdin() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    // Buffer the line in the pipe before spawning so a fast child cannot close
+    // its stdin and cause EPIPE on write, while keeping the write end open
+    // until the copy finishes.
+    let (stdin_read, mut stdin_write) = std::io::pipe().unwrap();
+    stdin_write.write_all(b"a line on vci's stdin\n").unwrap();
+    stdin_write.flush().unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "the_command_never_reads_vcis_stdin",
             "--nocapture",
         ])
         .env(STDIN_INNER, dir.path())
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(stdin_read))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(b"a line on vci's stdin\n").unwrap();
-    stdin.flush().unwrap();
     // Kept open until the copy has finished.
     let out = child.wait_with_output().unwrap();
-    drop(stdin);
+    drop(stdin_write);
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
