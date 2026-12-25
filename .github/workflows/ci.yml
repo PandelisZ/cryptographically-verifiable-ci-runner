@@ -3056,14 +3056,15 @@ jobs:
 
           # Partition the 20 libSQL tests in one --list pass into strictly
           # disjoint LPT buckets:
-          # - timeout (3 tests, --test-threads=1): the sleeping fail-open
-          #   timeout test paired with the two fast 2.8 format-3 checks
+          # - timeout (4 tests, --test-threads=1): the sleeping fail-open
+          #   timeout test paired with three fast non-heavy checks (~11-12 s)
           # - heavy (4 tests, --test-threads=4): all 3 supersedes_and_prunes +
           #   remote_reads_newer_candidates start together at t=0 (1 wave)
-          # - mid (6 tests, --test-threads=3): 3 runs_plans_and_explains +
-          #   write-block admin sqld + 2 ci_stores_only_with_push (2 waves of 3)
-          # - fast (7 tests, --test-threads=4, nice -n 5): remaining fast tests
-          #   (2 waves instead of 3) without starving heavy/mid on 4 vCPUs.
+          # - mid (4 tests, --test-threads=2): 3 runs_plans_and_explains +
+          #   write-block admin sqld (2 waves of 2, avoiding sqld write-lock
+          #   contention with heavy at t=0)
+          # - fast (8 tests, --test-threads=4, nice -n 5): remaining 8 fast
+          #   tests (2 waves of 4 instead of 3) without starving heavy/mid.
           python3 - "$bin" "$bucket_dir" "$timeout_test" "$warm_skip" <<'PY'
           import os, subprocess, sys
 
@@ -3073,6 +3074,7 @@ jobs:
           timeout_tail = {
               "a_2_8_binary_fails_open_on_a_format_3_libsql_namespace",
               "a_2_8_binary_fails_open_on_a_format_3_libsql_replica",
+              "a_shared_input_manifest_the_store_refuses_is_not_relied_on",
           }
           heavy = {
               "libsql_remote_supersedes_and_prunes",
@@ -3085,8 +3087,6 @@ jobs:
               "libsql_remote_runs_plans_and_explains",
               "libsql_replica_runs_plans_and_explains",
               "libsql_runs_plans_and_explains",
-              "libsql_remote_ci_stores_only_with_push",
-              "libsql_replica_ci_stores_only_with_push",
           }
           buckets = {"timeout": [timeout_test], "heavy": [], "mid": [], "fast": []}
           for line in out.splitlines():
@@ -3125,7 +3125,7 @@ jobs:
           fi
           p_mid=""
           if [ "${#mid[@]}" -gt 0 ]; then
-            "$bin" --exact "${mid[@]}" --test-threads=3 >"$out_mid" 2>&1 &
+            "$bin" --exact "${mid[@]}" --test-threads=2 >"$out_mid" 2>&1 &
             p_mid=$!
           fi
           p_fast=""
