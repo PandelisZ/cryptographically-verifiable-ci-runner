@@ -3338,6 +3338,62 @@ impl Reader {
         }
     }
 
+    fn manifest_rows_from_stmt(
+        path: &Utf8Path,
+        stmt: &mut rusqlite::Statement<'_>,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<Row>, GitError> {
+        let rows = stmt
+            .query_map(params, |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, bool>(6)?,
+                ))
+            })
+            .map_err(|e| sql_err(path, e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (ty, value, key, v, vt, is_git_ref, is_promised) =
+                r.map_err(|e| sql_err(path, e))?;
+            let Ok(ty) = TargetType::from_str(&ty) else {
+                continue;
+            };
+            let target = if ty == TargetType::Project {
+                Target::project()
+            } else {
+                Target::from_parts(ty, Some(value))
+            };
+            out.push(Row {
+                target,
+                key,
+                value: v,
+                value_type: vt,
+                is_git_ref,
+                is_promised,
+            });
+        }
+        Ok(out)
+    }
+
+    fn has_nonempty_project_target(
+        path: &Utf8Path,
+        db: &rusqlite::Connection,
+        ty: &str,
+    ) -> Result<bool, GitError> {
+        READER_QUERIES.with(|n| n.set(n.get() + 1));
+        db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE target_type = ?1 AND target_value > '' LIMIT 1)",
+        )
+        .map_err(|e| sql_err(path, e))?
+        .query_row([ty], |r| r.get::<_, bool>(0))
+        .map_err(|e| sql_err(path, e))
+    }
+
     /// The stored input manifest with this root (see the module docs), or
     /// `None` when the store has none. A value that cannot be read is
     /// returned with [`StoredManifest::error`] set.
@@ -3347,24 +3403,38 @@ impl Reader {
             return Ok(None);
         }
         let key = manifest_key(root);
-        let ty = TargetType::Project.as_str().to_owned();
+        let ty = TargetType::Project.as_str();
         // With the (empty) project target value the store's index finds the
         // row (2.7.9: without it each lookup scanned every project row, and
-        // a vex plan looks up some 2,000 manifests, 11.6 s); the old query
-        // only when that finds nothing.
-        let mut rows = self.rows(
-            "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised
-             FROM metadata WHERE target_type = ?1 AND target_value = '' AND key = ?2",
-            &[&ty, &key],
-        )?;
-        if rows.is_empty() {
-            rows = self.rows(
-                "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised
-                 FROM metadata WHERE target_type = ?1 AND key = ?2",
-                &[&ty, &key],
-            )?;
-        }
-        let Some(row) = rows.into_iter().find(|r| r.key == key) else {
+        // a vex plan looks up some 2,000 manifests, 11.6 s); check for any
+        // legacy non-empty project target_value via an O(log N) index seek
+        // before running the fallback query. Hold a single RO borrow across
+        // both checks and drop it before any blob read or `learn_present()`.
+        let row = {
+            let Some((path, db)) = self.borrow_db()? else {
+                return Ok(None);
+            };
+            READER_QUERIES.with(|n| n.set(n.get() + 1));
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised
+                     FROM metadata WHERE target_type = ?1 AND target_value = '' AND key = ?2",
+                )
+                .map_err(|e| sql_err(path, e))?;
+            let mut rows = Self::manifest_rows_from_stmt(path, &mut stmt, &[&ty, &key])?;
+            if rows.is_empty() && Self::has_nonempty_project_target(path, &db, ty)? {
+                READER_QUERIES.with(|n| n.set(n.get() + 1));
+                let mut fallback = db
+                    .prepare_cached(
+                        "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised
+                         FROM metadata WHERE target_type = ?1 AND key = ?2",
+                    )
+                    .map_err(|e| sql_err(path, e))?;
+                rows = Self::manifest_rows_from_stmt(path, &mut fallback, &[&ty, &key])?;
+            }
+            rows.into_iter().find(|r| r.key == key)
+        };
+        let Some(row) = row else {
             return Ok(None);
         };
         let mut m = StoredManifest {
@@ -3382,6 +3452,168 @@ impl Reader {
             Err(e) => m.error = Some(e),
         }
         Ok(Some(m))
+    }
+
+    /// Batched equivalent of [`Reader::manifest`] for a slice of manifest
+    /// roots: executes chunked `WHERE key IN (...)` queries inside a single
+    /// shared RO SQLite borrow, drops the DB borrow, then reads all
+    /// `is_git_ref` blobs in one batched `BlobReader::read_blobs` pass.
+    /// Preserves exact ordering, duplicate roots, and fail-closed `error`
+    /// semantics on unreadable/non-string/promised manifests.
+    pub fn manifests_batch(&self, roots: &[&str]) -> Result<Vec<Option<StoredManifest>>, GitError> {
+        let _s = vci_core::span!(debug, "vci.git_meta", op = "reader.manifests_batch");
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        if roots.len() == 1 {
+            return Ok(vec![self.manifest(roots[0])?]);
+        }
+
+        // Deduplicate valid hex roots while preserving deterministic first-seen
+        // order so fallback error/side-effect ordering matches iterating `roots`.
+        let mut unique_roots: Vec<&str> = Vec::with_capacity(roots.len());
+        let mut seen_roots: HashSet<&str> = HashSet::with_capacity(roots.len());
+        for &root in roots {
+            if validate::is_hex_id(root) && seen_roots.insert(root) {
+                unique_roots.push(root);
+            }
+        }
+        if unique_roots.is_empty() {
+            return Ok(vec![None; roots.len()]);
+        }
+
+        let unique_keys: Vec<String> = unique_roots.iter().map(|r| manifest_key(r)).collect();
+        let ty = TargetType::Project.as_str();
+        const SQL_CHUNK: usize = 500;
+
+        // Hold ONE RO connection borrow across all chunks, then drop it before
+        // touching `gix_blobs` or `learn_present()`.
+        let mut rows_by_key: HashMap<String, Row> = HashMap::with_capacity(unique_keys.len());
+        {
+            let Some((path, db)) = self.borrow_db()? else {
+                return Ok(vec![None; roots.len()]);
+            };
+            let mut missing_keys: Vec<&str> = Vec::new();
+            for chunk in unique_keys.chunks(SQL_CHUNK) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised \
+                     FROM metadata WHERE target_type = ?1 AND target_value = '' AND key IN ({placeholders})"
+                );
+                let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
+                params.push(&ty);
+                for k in chunk {
+                    params.push(k);
+                }
+                READER_QUERIES.with(|n| n.set(n.get() + 1));
+                let mut stmt = db.prepare(&sql).map_err(|e| sql_err(path, e))?;
+                for row in Self::manifest_rows_from_stmt(path, &mut stmt, &params)? {
+                    rows_by_key.entry(row.key.clone()).or_insert(row);
+                }
+                for k in chunk {
+                    if !rows_by_key.contains_key(k.as_str()) {
+                        missing_keys.push(k.as_str());
+                    }
+                }
+            }
+
+            if !missing_keys.is_empty() && Self::has_nonempty_project_target(path, &db, ty)? {
+                for chunk in missing_keys.chunks(SQL_CHUNK) {
+                    let placeholders = std::iter::repeat_n("?", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let sql = format!(
+                        "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised \
+                         FROM metadata WHERE target_type = ?1 AND key IN ({placeholders})"
+                    );
+                    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
+                    params.push(&ty);
+                    for k in chunk {
+                        params.push(k);
+                    }
+                    READER_QUERIES.with(|n| n.set(n.get() + 1));
+                    let mut stmt = db.prepare(&sql).map_err(|e| sql_err(path, e))?;
+                    for row in Self::manifest_rows_from_stmt(path, &mut stmt, &params)? {
+                        rows_by_key.entry(row.key.clone()).or_insert(row);
+                    }
+                }
+            }
+        }
+
+        // Batch-read all locally present `is_git_ref` blobs in one ODB pass.
+        let git_ref_oids: BTreeSet<String> = {
+            let present = self.present.borrow();
+            rows_by_key
+                .values()
+                .filter(|row| row.value_type == "string" && !row.is_promised && row.is_git_ref)
+                .map(|row| row.value.trim())
+                .filter(|oid| present.as_ref().is_none_or(|p| p.contains(*oid)))
+                .map(str::to_owned)
+                .collect()
+        };
+        let preloaded_blobs: BTreeMap<String, Vec<u8>> = if !git_ref_oids.is_empty() {
+            let mut slot = self.gix_blobs.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(crate::gix_read::BlobReader::open(&self.root));
+            }
+            slot.as_mut()
+                .and_then(Option::as_mut)
+                .and_then(|reader| reader.read_blobs(&git_ref_oids))
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+
+        // Decode each unique root once in deterministic order; route promised,
+        // missing, or unreadable git-ref blobs through `self.value_bytes(row)`
+        // to preserve exact error strings, `learn_present()`, and `CatFile`
+        // fallback.
+        let mut decoded: HashMap<&str, StoredManifest> = HashMap::with_capacity(rows_by_key.len());
+        for (&root, key) in unique_roots.iter().zip(unique_keys.iter()) {
+            let Some(row) = rows_by_key.remove(key.as_str()) else {
+                continue;
+            };
+            let mut m = StoredManifest {
+                root: root.to_owned(),
+                key: key.clone(),
+                bytes: Vec::new(),
+                error: None,
+            };
+            if row.value_type != "string" {
+                m.error = Some(format!("a {} value, not a string", row.value_type));
+                decoded.insert(root, m);
+                continue;
+            }
+            if !row.is_promised && row.is_git_ref {
+                if let Some(bytes) = preloaded_blobs.get(row.value.trim()) {
+                    m.bytes = unwrap_stored_string(stored_blob_text(bytes)).into_bytes();
+                    decoded.insert(root, m);
+                    continue;
+                }
+            } else if !row.is_promised && !row.is_git_ref {
+                m.bytes = unwrap_stored_string(row.value).into_bytes();
+                decoded.insert(root, m);
+                continue;
+            }
+            match self.value_bytes(row) {
+                Ok(b) => m.bytes = b,
+                Err(e) => m.error = Some(e),
+            }
+            decoded.insert(root, m);
+        }
+
+        let no_dups = unique_roots.len() == roots.len();
+        let mut out = Vec::with_capacity(roots.len());
+        for &root in roots {
+            if no_dups {
+                out.push(decoded.remove(root));
+            } else {
+                out.push(decoded.get(root).cloned());
+            }
+        }
+        Ok(out)
     }
 
     /// The roots of every stored input manifest, sorted (values not read).
@@ -8913,6 +9145,19 @@ impl<'a> AttestStore<'a> {
         Self::covered_commit_on(&db)
     }
 
+    fn has_uncovered_loss_on(db: &rusqlite::Connection) -> rusqlite::Result<bool> {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM vci_cover_gone g \
+             WHERE NOT EXISTS (SELECT 1 FROM metadata m WHERE m.target_type = g.target_type \
+               AND m.target_value = g.target_value AND m.key = g.key) \
+             AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.tombstone_type = 'metadata' \
+               AND t.target_type = g.target_type AND t.target_value = g.target_value \
+               AND t.key = g.key))",
+            [],
+            |r| r.get(0),
+        )
+    }
+
     fn covered_commit_on(db: &rusqlite::Connection) -> Option<String> {
         Self::cover_schema(db).ok()?;
         let local = db
@@ -8923,18 +9168,7 @@ impl<'a> AttestStore<'a> {
             .filter(|o| is_oid(o))?;
         // A key deleted since that has neither a row nor a deletion record
         // now: the store no longer covers the commit.
-        let lost: bool = db
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM vci_cover_gone g \
-                 WHERE NOT EXISTS (SELECT 1 FROM metadata m WHERE m.target_type = g.target_type \
-                   AND m.target_value = g.target_value AND m.key = g.key) \
-                 AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.tombstone_type = 'metadata' \
-                   AND t.target_type = g.target_type AND t.target_value = g.target_value \
-                   AND t.key = g.key))",
-                [],
-                |r| r.get(0),
-            )
-            .ok()?;
+        let lost = Self::has_uncovered_loss_on(db).ok()?;
         if lost {
             let _ = db.execute_batch("DELETE FROM vci_cover; DELETE FROM vci_cover_gone;");
             return None;
@@ -9136,13 +9370,47 @@ impl<'a> AttestStore<'a> {
     /// Record `vci_complete` and/or `vci_cover` in a single SQLite connection
     /// and transaction (avoids multiple opens/commits at the end of a fetch).
     fn record_post_materialize_meta(&self, complete: Option<&str>, covered: Option<&str>) {
+        self.record_post_materialize_meta_opts(complete, covered, true);
+    }
+
+    fn record_post_materialize_meta_opts(
+        &self,
+        complete: Option<&str>,
+        covered: Option<&str>,
+        checkpoint_after: bool,
+    ) {
         if complete.is_none() && covered.is_none() {
             return;
         }
-        let Ok(Some((_, mut db))) = self.db_rw() else {
+        let Ok(Some((path, mut db))) = self.db_rw() else {
             return;
         };
-        Self::record_post_materialize_meta_on(&mut db, complete, covered);
+        let restore_sync = store_sync_mode() == "NORMAL";
+        if restore_sync {
+            let _ = db.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF;");
+        }
+        if !checkpoint_after {
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
+        }
+        if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            && Self::record_post_materialize_meta_in_tx(&tx, complete, covered).is_ok()
+        {
+            let _ = tx.commit();
+        }
+        if checkpoint_after {
+            Self::checkpoint_wal_durable(&path, &db, restore_sync);
+            let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
+        } else if restore_sync {
+            let _ = db.pragma_update(None, "synchronous", "NORMAL");
+        }
+        Self::stash_rw(path, db);
     }
 
     fn record_post_materialize_meta_in_tx(
@@ -9162,36 +9430,14 @@ impl<'a> AttestStore<'a> {
         Ok(())
     }
 
-    fn record_post_materialize_meta_on(
-        db: &mut rusqlite::Connection,
-        complete: Option<&str>,
-        covered: Option<&str>,
-    ) {
-        if complete.is_none() && covered.is_none() {
-            return;
-        }
-        // `vci_complete` and `vci_cover` are rebuildable cache markers: commit
-        // into the checksummed WAL with `wal_autocheckpoint = 0` and
-        // `synchronous = OFF` so we never checkpoint unsynced pages to the main
-        // DB while avoiding a separate WAL fsync cycle.
-        let restore_sync = store_sync_mode() == "NORMAL";
-        if restore_sync {
-            let _ = db.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF;");
-        }
-        if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            && Self::record_post_materialize_meta_in_tx(&tx, complete, covered).is_ok()
-        {
-            let _ = tx.commit();
-        }
-        if restore_sync {
-            let _ = db.pragma_update(None, "synchronous", "NORMAL");
-        }
-    }
-
     /// Record that the store covers `commit` (see
     /// [`AttestStore::covered_commit`]).
     fn set_covered_commit(&self, commit: &str) {
-        self.record_post_materialize_meta(None, Some(commit));
+        self.record_post_materialize_meta_opts(None, Some(commit), true);
+    }
+
+    fn set_covered_commit_opts(&self, commit: &str, checkpoint: bool) {
+        self.record_post_materialize_meta_opts(None, Some(commit), checkpoint);
     }
 
     fn blob_ref_cache_path(&self, kind: &str) -> Option<Utf8PathBuf> {
@@ -10228,10 +10474,25 @@ impl<'a> AttestStore<'a> {
                 "UPDATE sync_state SET last_materialized = MAX(COALESCE(last_materialized, 0), ?1) WHERE id = 1",
                 [serialized_at],
             );
-            if let (Some(prev), Some(now)) = (prev_oid, new_oid) {
-                let mark_complete = carry_complete
-                    && (local_complete_hint == Some(prev) || Self::known_complete_on(&tx, prev));
-                let mark_covered = Self::covered_commit_on(&tx).as_deref() == Some(prev);
+            if let Some(now) = new_oid {
+                let (mark_complete, mark_covered) = match prev_oid {
+                    Some(prev) => (
+                        carry_complete
+                            && (local_complete_hint == Some(prev)
+                                || Self::known_complete_on(&tx, prev)),
+                        Self::covered_commit_on(&tx).as_deref() == Some(prev),
+                    ),
+                    None => {
+                        // Initial root commit built directly from this store's
+                        // rows: covered unless `vci_cover_gone` shows a key
+                        // deleted without a tombstone. Leave `vci_complete`
+                        // unset until a fetch verifies the ODB trees exist
+                        // (loose objects can be lost independently of SQLite).
+                        let lost = Self::cover_schema(&tx).is_ok()
+                            && Self::has_uncovered_loss_on(&tx).unwrap_or(true);
+                        (false, !lost)
+                    }
+                };
                 if mark_complete || mark_covered {
                     let _ = Self::record_post_materialize_meta_in_tx(
                         &tx,
@@ -12749,7 +13010,7 @@ impl<'a> AttestStore<'a> {
         let (n, covered_in_tx) =
             self.cover_local_ref_full(session, remote, local_ref, &local, checkpoint)?;
         if !covered_in_tx {
-            self.set_covered_commit(&local);
+            self.set_covered_commit_opts(&local, checkpoint);
         }
         Ok(n)
     }
@@ -13084,28 +13345,49 @@ impl<'a> AttestStore<'a> {
         // A commit built from a store that covered the previous one (its
         // values from the store's rows, the subtrees it reuses from that
         // commit) is covered too (2.7.5); likewise, an incremental tree built
-        // on a known-complete previous commit is complete. Coalesce
+        // on a known-complete previous commit is complete, and an initial root
+        // commit (`prev == None`) built directly from this store's rows is
+        // both complete (when fast-serialized locally) and covered (unless a
+        // key was deleted without a tombstone). Coalesce
         // `sync_state.last_materialized`, `vci_complete`, and `vci_cover` into
         // ONE SQLite transaction when `local_ref` moved.
-        if let (Some(prev_oid), Some(now)) = (prev.as_deref(), current.as_deref())
-            && now != prev_oid
+        if let Some(now) = current.as_deref()
+            && prev.as_deref() != Some(now)
         {
             if let Some(ts) = fast_serialized_at {
                 self.record_post_serialize_meta(
                     ts,
-                    Some(prev_oid),
+                    prev.as_deref(),
                     Some(now),
                     used_fast,
                     local_complete_hint,
                     checkpoint_after,
                 );
             } else {
-                let mark_complete = used_fast
-                    && (local_complete_hint == Some(prev_oid) || self.known_complete(prev_oid));
-                let mark_covered = self.covered_commit().as_deref() == Some(prev_oid);
-                self.record_post_materialize_meta(
+                let (mark_complete, mark_covered) = match prev.as_deref() {
+                    Some(prev_oid) => (
+                        used_fast
+                            && (local_complete_hint == Some(prev_oid)
+                                || self.known_complete(prev_oid)),
+                        self.covered_commit().as_deref() == Some(prev_oid),
+                    ),
+                    None => {
+                        let lost = self
+                            .db_rw()
+                            .ok()
+                            .flatten()
+                            .and_then(|(_, db)| {
+                                Self::cover_schema(&db).ok()?;
+                                Self::has_uncovered_loss_on(&db).ok()
+                            })
+                            .unwrap_or(true);
+                        (false, !lost)
+                    }
+                };
+                self.record_post_materialize_meta_opts(
                     mark_complete.then_some(now),
                     mark_covered.then_some(now),
+                    checkpoint_after,
                 );
             }
             return Ok((true, current, used_fast));
@@ -15214,7 +15496,12 @@ impl<'a> AttestStore<'a> {
             step("complete the local commit's tree", t_local);
         }
         let t = std::time::Instant::now();
-        let checkpoint_cover = !found || unchanged || raw_tip.is_none();
+        // When `serialize_checked` or `materialize_lazy` follows in this round,
+        // defer the WAL checkpoint on `cover_local_ref` so we do not flush two
+        // 3-fsync SQLite checkpoints back-to-back; `fetch_named_ahead` and
+        // `push_impl` call `truncate_wal_if_nonempty()` before returning.
+        let checkpoint_cover =
+            (!found || unchanged || raw_tip.is_none()) && (store_empty || cold_ff.is_some());
         let mut restored = if local_initial.is_none() || cold_ff.is_some() {
             0
         } else {
@@ -15443,8 +15730,7 @@ impl<'a> AttestStore<'a> {
                     }
                     step("complete the local commit's tree", t_local);
                 }
-                restored =
-                    self.cover_local_ref(&mut session, name, &local_ref, checkpoint_cover)?;
+                restored = self.cover_local_ref(&mut session, name, &local_ref, false)?;
                 if restored > 0 {
                     report.note(format!(
                         "restored {restored} entr{} of {local_ref} into this repository's git-meta store, which did not hold them (a new or replaced .git/git-meta.sqlite)",
@@ -15822,6 +16108,9 @@ impl<'a> AttestStore<'a> {
             local_parent_is_tip && round_local_now.is_some() && tip_now.is_some();
         if let Some(c) = deferred_local_complete.take() {
             self.mark_complete(&c);
+        }
+        if !for_push {
+            self.truncate_wal_if_nonempty();
         }
         Ok(Round {
             found,
@@ -17435,6 +17724,12 @@ impl<'a> AttestStore<'a> {
         }
         tx.commit().map_err(e)?;
         Self::checkpoint_wal_durable(&path, &db, defer_sync);
+        let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+        let _ = db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
+        Self::stash_rw(path, db);
         Ok(!others)
     }
 
