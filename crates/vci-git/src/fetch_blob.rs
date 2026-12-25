@@ -300,7 +300,10 @@ impl Session {
             .await
             .map_err(|_| "tls timed out".to_owned())?
             .map_err(|e| e.to_string())?;
-        let (client, connection) = h2::client::handshake(tls)
+        let (client, connection) = h2::client::Builder::new()
+            .initial_window_size(4 * 1024 * 1024)
+            .initial_connection_window_size(8 * 1024 * 1024)
+            .handshake(tls)
             .await
             .map_err(|e| e.to_string())?;
         let handle = tokio::spawn(async move {

@@ -103,6 +103,23 @@ impl std::fmt::Debug for GitMetaStore {
     }
 }
 
+fn is_format3_attestation_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("vci:attestation:") else {
+        return false;
+    };
+    let mut parts = rest.split(':');
+    let (Some(_), Some(_), Some(_), Some(hint), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    hint.contains('.')
+}
+
 impl GitMetaStore {
     /// The store of `repo`. Nothing is opened or created until it is used.
     pub fn new(repo: Repo) -> Self {
@@ -646,7 +663,11 @@ impl GitMetaStore {
         } else {
             avail_par().min(total).min(8)
         };
-        if sort_by_size
+        let needs_size_sort = sort_by_size
+            && rows.iter().any(|(env, raw)| {
+                matches!(raw, RawValue::Blob(_)) && !is_format3_attestation_key(&env.key)
+            });
+        if needs_size_sort
             && workers > 1
             && total >= SORT_BY_SIZE_MIN_ROWS
             && let Some(odb) = local_odb.as_ref()
@@ -739,7 +760,11 @@ impl GitMetaStore {
         } else {
             avail_par().min(total).min(8)
         };
-        if sort_by_size
+        let needs_size_sort = sort_by_size
+            && rows.iter().any(|(env, raw)| {
+                matches!(raw, RawValue::Blob(_)) && !is_format3_attestation_key(&env.key)
+            });
+        if needs_size_sort
             && workers > 1
             && total >= SORT_BY_SIZE_MIN_ROWS
             && let Some(odb) = base_odb.as_ref()

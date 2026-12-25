@@ -766,3 +766,149 @@ fn is_dirty_prunes_ignored_dirs_and_respects_negations_and_tracked_files() {
     assert!(!git(&root, &["status", "--porcelain"]).is_empty());
     assert!(repo.is_dirty().unwrap());
 }
+
+#[test]
+fn repo_in_process_ref_index_and_ignore_helpers_match_stock_git() {
+    let tmp = TempDir::new().unwrap();
+    let base = utf8(&tmp);
+    let root = base.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "t"]);
+    git(&root, &["config", "user.email", "t@example.com"]);
+
+    let repo = Repo::discover(&root).unwrap();
+
+    // Unborn branch: current_branch matches `git symbolic-ref -q HEAD`.
+    assert_eq!(
+        repo.current_branch().unwrap().as_deref(),
+        Some("refs/heads/main")
+    );
+    assert_eq!(repo.resolve_ref("origin/HEAD").unwrap(), None);
+    assert_eq!(repo.resolve_ref("origin/main").unwrap(), None);
+    assert_eq!(repo.resolve_ref("refs/heads/does-not-exist").unwrap(), None);
+
+    write(
+        &root,
+        ".gitignore",
+        "*.log\ntarget/\nbuild/\nout/*\n!out/keep.txt\n",
+    );
+    write(&root, "sub/.gitignore", "local.tmp\n");
+    write(&root, ".git/info/exclude", "secret.env\n");
+    write(&root, "src/lib.rs", "pub fn a() {}\n");
+    write(&root, "src/with space.txt", "hi\n");
+    write(&root, "sub/code.rs", "pub fn b() {}\n");
+    write(&root, "target/force_tracked.txt", "tracked\n");
+    git(
+        &root,
+        &["add", ".gitignore", "sub/.gitignore", "src", "sub/code.rs"],
+    );
+    git(&root, &["add", "-f", "target/force_tracked.txt"]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        repo.current_branch().unwrap().as_deref(),
+        Some("refs/heads/main")
+    );
+    assert_eq!(
+        repo.resolve_ref("HEAD").unwrap().as_deref(),
+        Some(head.as_str())
+    );
+    assert_eq!(
+        repo.resolve_ref("refs/heads/main").unwrap().as_deref(),
+        Some(head.as_str())
+    );
+    // Annotated tag peels to commit OID.
+    git(&root, &["tag", "-a", "v1", "-m", "tag v1"]);
+    assert_eq!(
+        repo.resolve_ref("v1").unwrap().as_deref(),
+        Some(head.as_str())
+    );
+
+    // Dangling symref resolves to Ok(None).
+    git(
+        &root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    assert_eq!(repo.resolve_ref("origin/HEAD").unwrap(), None);
+
+    // Tracked files match `git ls-files -z` verbatim.
+    let expected_tracked: Vec<String> = {
+        let out = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["ls-files", "-z"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8(s.to_vec()).unwrap())
+            .collect()
+    };
+    assert_eq!(repo.tracked_files().unwrap(), expected_tracked);
+
+    // Create ignored and non-ignored worktree files and verify exact parity
+    // with `git check-ignore --stdin` (without `--no-index`).
+    write(&root, "app.log", "log");
+    write(&root, "secret.env", "k=v");
+    write(&root, "target/debug/bin", "elf");
+    write(&root, "build/obj.o", "obj");
+    write(&root, "out/drop.txt", "drop");
+    write(&root, "out/keep.txt", "keep");
+    write(&root, "sub/local.tmp", "tmp");
+    write(&root, "sub/other.txt", "ok");
+
+    let probe_paths = [
+        "app.log",
+        "secret.env",
+        "target",
+        "target/",
+        "target/debug/bin",
+        "target/force_tracked.txt",
+        "build",
+        "build/",
+        "build/obj.o",
+        "out/drop.txt",
+        "out/keep.txt",
+        "sub/local.tmp",
+        "sub/other.txt",
+        "src/lib.rs",
+        "nonexistent.log",
+        "nonexistent.rs",
+    ];
+    let git_ignored: Vec<String> = {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["check-ignore", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for p in probe_paths {
+            writeln!(stdin, "{p}").unwrap();
+        }
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(repo.check_ignore(&probe_paths).unwrap(), git_ignored);
+    assert!(repo.check_ignore(&[]).unwrap().is_empty());
+
+    // Detached HEAD returns Ok(None).
+    git(&root, &["checkout", "-q", "--detach", "HEAD"]);
+    let detached_repo = Repo::discover(&root).unwrap();
+    assert_eq!(detached_repo.current_branch().unwrap(), None);
+}

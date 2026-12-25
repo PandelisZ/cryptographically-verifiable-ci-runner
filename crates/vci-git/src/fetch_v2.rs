@@ -137,6 +137,7 @@ pub(crate) enum DirectPushOutcome {
 ///
 /// Any unsupported config, large pack, missing object, or unexpected protocol
 /// response returns `None` so the caller falls back cleanly to `git push`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_local_push(
     root: &Utf8Path,
     remote_name: &str,
@@ -145,6 +146,7 @@ pub(crate) fn try_local_push(
     remote_ref: &str,
     expected_old: Option<&str>,
     force_with_lease: bool,
+    sync: bool,
 ) -> Option<DirectPushOutcome> {
     const ZERO_OID: &str = "0000000000000000000000000000000000000000";
     const MAX_PUSH_OBJECTS: usize = 4096;
@@ -169,6 +171,22 @@ pub(crate) fn try_local_push(
         return None;
     }
     let remote_path = resolve_local_remote(root, remote_url)?;
+
+    if let Some(outcome) = gix_read::direct_local_push_pack(
+        root,
+        &remote_path,
+        pushed,
+        remote_ref,
+        expected_old,
+        force_with_lease,
+        sync,
+    ) {
+        return Some(match outcome {
+            gix_read::DirectLocalPush::Pushed => DirectPushOutcome::Pushed,
+            gix_read::DirectLocalPush::UpToDate => DirectPushOutcome::UpToDate,
+            gix_read::DirectLocalPush::Rejected(msg) => DirectPushOutcome::Rejected(msg),
+        });
+    }
 
     let _span = vci_core::span!(info, "vci.git.spawn", subcommand = "receive-pack");
     let mut cmd = Command::new("git");
@@ -2409,7 +2427,10 @@ impl H2Session {
             .await
             .map_err(|_| "tls timed out".to_owned())?
             .map_err(|e| e.to_string())?;
-        let (client, connection) = h2::client::handshake(tls)
+        let (client, connection) = h2::client::Builder::new()
+            .initial_window_size(4 * 1024 * 1024)
+            .initial_connection_window_size(8 * 1024 * 1024)
+            .handshake(tls)
             .await
             .map_err(|e| e.to_string())?;
         let handle = tokio::spawn(async move {
