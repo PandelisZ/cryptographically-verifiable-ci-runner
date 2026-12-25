@@ -73,7 +73,7 @@ src_inputs = git_files([
 src_hash = hash_files(src_inputs)
 
 runner_os = os.environ.get("RUNNER_OS", "Linux")
-restore_key = f"otel-ws-v5-{runner_os}-{rustc_hash}-{lock_hash}-"
+restore_key = f"otel-ws-v6-{runner_os}-{rustc_hash}-{lock_hash}-"
 key = f"{restore_key}{src_hash}"
 print(f"key={key}")
 print(f"restore_key={restore_key}")
@@ -331,11 +331,11 @@ wait_file() {
   local file=$1
   local label=$2
   local i
-  for i in $(seq 1 900); do
+  for i in $(seq 1 4500); do
     if [ -f "$file" ]; then
       return 0
     fi
-    sleep 1
+    sleep 0.2
   done
   echo "ci-otel-build: timed out waiting for $label" >&2
   return 1

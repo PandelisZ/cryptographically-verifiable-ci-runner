@@ -4,10 +4,10 @@
 # workspace crates stay Fresh across commits and actions/checkout.
 #
 # Usage:
-#   scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux]
-#   scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux]
-#   scripts/ci-ws-cache.sh restore-mtimes [--vci-git|--unit-linux]
-#   scripts/ci-ws-cache.sh save-manifest [--with-cred-crypto|--vci-git|--unit-linux]
+#   scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux|--libsql|--sqlite-postgres|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]
+#   scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
+#   scripts/ci-ws-cache.sh restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
+#   scripts/ci-ws-cache.sh save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 set -euo pipefail
 
 cmd=${1:-}
@@ -17,7 +17,7 @@ bins_key() {
   local prefix=${1:-}
   local scope=${2:-}
   if [ -z "$prefix" ]; then
-    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux]" >&2
+    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux|--libsql|--sqlite-postgres|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]" >&2
     exit 2
   fi
 
@@ -25,6 +25,12 @@ bins_key() {
   case "$scope" in
     --cred) mode="cred" ;;
     --unit-linux) mode="unit-linux" ;;
+    --libsql) mode="libsql" ;;
+    --sqlite-postgres) mode="sqlite-postgres" ;;
+    --vci-git-main) mode="vci-git-main" ;;
+    --vci-git-conformance) mode="vci-git-conformance" ;;
+    --vci-git-rewrite) mode="vci-git-rewrite" ;;
+    --vci-git-lazy) mode="vci-git-lazy" ;;
   esac
 
   python3 - "$prefix" "$mode" <<'PY'
@@ -77,19 +83,78 @@ for val in (
     env_h.update(b"\0")
 env_hash = env_h.hexdigest()[:16]
 
+def add_crate_sources(paths, crates):
+    for crate in crates:
+        base = os.path.join("crates", crate)
+        for rel in ("Cargo.toml", "build.rs", "src"):
+            cand = os.path.join(base, rel)
+            if os.path.exists(cand):
+                paths.append(cand)
+
 if mode == "unit-linux":
     paths = [
         "Cargo.toml",
         "Cargo.lock",
         "js/vitest-plugin/src/node-test/list.js",
     ]
-    for crate in ("vci-core", "vci-adapter"):
-        base = os.path.join("crates", crate)
-        for rel in ("Cargo.toml", "build.rs", "src"):
-            cand = os.path.join(base, rel)
-            if os.path.exists(cand):
-                paths.append(cand)
+    add_crate_sources(paths, ("vci-core", "vci-adapter"))
     src_inputs = git_files(paths)
+elif mode == "libsql":
+    paths = ["Cargo.toml", "Cargo.lock"]
+    add_crate_sources(
+        paths,
+        ("vci-core", "vci-store", "vci-store-sqlite", "vci-telemetry", "vci-attest", "vci-store-libsql"),
+    )
+    if os.path.exists("crates/vci-store-libsql/tests"):
+        paths.append("crates/vci-store-libsql/tests")
+    src_inputs = git_files(paths)
+elif mode == "sqlite-postgres":
+    paths = ["Cargo.toml", "Cargo.lock"]
+    add_crate_sources(
+        paths,
+        ("vci-core", "vci-store", "vci-store-sqlite", "vci-store-postgres"),
+    )
+    for crate in ("vci-store", "vci-store-sqlite", "vci-store-postgres"):
+        tdir = os.path.join("crates", crate, "tests")
+        if os.path.exists(tdir):
+            paths.append(tdir)
+    src_inputs = git_files(paths)
+elif mode in ("vci-git-main", "vci-git-conformance", "vci-git-rewrite", "vci-git-lazy"):
+    paths = ["Cargo.toml", "Cargo.lock"]
+    add_crate_sources(paths, ("vci-core", "vci-store", "vci-git"))
+    if os.path.exists("crates/vci-git/tests/common"):
+        paths.append("crates/vci-git/tests/common")
+    split_tests = {
+        "crates/vci-git/tests/conformance.rs",
+        "crates/vci-git/tests/store_lazy.rs",
+        "crates/vci-git/tests/store_drop_cost.rs",
+        "crates/vci-git/tests/store_rewrite_killed.rs",
+        "crates/vci-git/tests/store_rewrite_stale_cache.rs",
+        "crates/vci-git/tests/store_ref_damage.rs",
+        "crates/vci-git/tests/store_history_rewrite.rs",
+        "crates/vci-git/tests/store_robustness.rs",
+    }
+    if mode == "vci-git-conformance":
+        paths.append("crates/vci-git/tests/conformance.rs")
+        src_inputs = git_files(paths)
+    elif mode == "vci-git-lazy":
+        paths.extend([
+            "crates/vci-git/tests/store_lazy.rs",
+            "crates/vci-git/tests/store_drop_cost.rs",
+        ])
+        src_inputs = git_files(paths)
+    elif mode == "vci-git-rewrite":
+        paths.extend([
+            "crates/vci-git/tests/store_rewrite_killed.rs",
+            "crates/vci-git/tests/store_rewrite_stale_cache.rs",
+            "crates/vci-git/tests/store_ref_damage.rs",
+            "crates/vci-git/tests/store_history_rewrite.rs",
+            "crates/vci-git/tests/store_robustness.rs",
+        ])
+        src_inputs = git_files(paths)
+    else:
+        paths.append("crates/vci-git/tests")
+        src_inputs = [f for f in git_files(paths) if f not in split_tests]
 else:
     # Store CLI tests (store_backends, store_credential, store_select, libsql)
     # exclusively exercise adapter = "go" on fixtures/go-abcd and never run
@@ -102,12 +167,7 @@ else:
         "Cargo.toml",
         "Cargo.lock",
     ]
-    for entry in sorted(os.listdir("crates")):
-        base = os.path.join("crates", entry)
-        for rel in ("Cargo.toml", "build.rs", "src"):
-            cand = os.path.join(base, rel)
-            if os.path.exists(cand):
-                paths.append(cand)
+    add_crate_sources(paths, sorted(os.listdir("crates")))
 
     if mode == "cred":
         paths.extend([
@@ -148,7 +208,7 @@ prepare_cache() {
   local prefix=${1:-}
   local scope=${2:-}
   if [ -z "$prefix" ]; then
-    echo "usage: scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux]" >&2
+    echo "usage: scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
     exit 2
   fi
 
@@ -156,6 +216,8 @@ prepare_cache() {
   case "$scope" in
     --vci-git) mode="vci-git" ;;
     --unit-linux) mode="unit-linux" ;;
+    --libsql) mode="libsql" ;;
+    --sqlite-postgres) mode="sqlite-postgres" ;;
   esac
 
   # Remove any stale workspace artifacts restored by Swatinem/rust-cache so
@@ -163,6 +225,7 @@ prepare_cache() {
   # old-hash leftovers.
   if [ "$mode" = "vci-git" ]; then
     rm -rf \
+      target/debug/.vci-ci-git-* \
       target/debug/build/vci-core \
       target/debug/build/vci-store \
       target/debug/build/vci-git \
@@ -190,6 +253,36 @@ prepare_cache() {
       target/debug/deps/vci_adapter-* \
       target/debug/.fingerprint/vci-core-* \
       target/debug/.fingerprint/vci-adapter-* \
+      target/debug/incremental \
+      "$MANIFEST"
+  elif [ "$mode" = "libsql" ]; then
+    rm -rf \
+      target/debug/.vci-ci-libsql-* \
+      target/debug/build/vci-* \
+      target/debug/deps/libvci_* \
+      target/debug/deps/vci_* \
+      target/debug/deps/libsql-* \
+      target/debug/deps/conformance-* \
+      target/debug/deps/format3-* \
+      target/debug/.fingerprint/vci-* \
+      target/debug/incremental \
+      "$MANIFEST"
+  elif [ "$mode" = "sqlite-postgres" ]; then
+    rm -rf \
+      target/debug/.vci-ci-sqlite-pg \
+      target/debug/build/vci-* \
+      target/debug/deps/libvci_* \
+      target/debug/deps/vci_* \
+      target/debug/deps/conformance-* \
+      target/debug/deps/credential-* \
+      target/debug/deps/keys-* \
+      target/debug/deps/pg-* \
+      target/debug/deps/records-* \
+      target/debug/deps/select-* \
+      target/debug/deps/sqlite-* \
+      target/debug/deps/testkit-* \
+      target/debug/deps/token_command-* \
+      target/debug/.fingerprint/vci-* \
       target/debug/incremental \
       "$MANIFEST"
   else
@@ -256,19 +349,15 @@ env_hash = env_h.hexdigest()[:16]
 
 lock_inputs = ["Cargo.toml", "Cargo.lock"]
 if mode == "vci-git":
-    for crate in ("vci-core", "vci-store", "vci-git"):
+    crates = ("vci-core", "vci-store", "vci-git")
+    for crate in crates:
         manifest = os.path.join("crates", crate, "Cargo.toml")
         if os.path.isfile(manifest):
             lock_inputs.append(manifest)
-    src_inputs = git_files([
-        "Cargo.toml",
-        "Cargo.lock",
-        "crates/vci-core",
-        "crates/vci-store",
-        "crates/vci-git",
-    ])
+    src_inputs = git_files(["Cargo.toml", "Cargo.lock", *(os.path.join("crates", c) for c in crates)])
 elif mode == "unit-linux":
-    for crate in ("vci-core", "vci-adapter"):
+    crates = ("vci-core", "vci-adapter")
+    for crate in crates:
         manifest = os.path.join("crates", crate, "Cargo.toml")
         if os.path.isfile(manifest):
             lock_inputs.append(manifest)
@@ -279,6 +368,20 @@ elif mode == "unit-linux":
         "crates/vci-adapter",
         "js/vitest-plugin/src/node-test/list.js",
     ])
+elif mode == "libsql":
+    crates = ("vci-core", "vci-store", "vci-store-sqlite", "vci-telemetry", "vci-attest", "vci-store-libsql")
+    for crate in crates:
+        manifest = os.path.join("crates", crate, "Cargo.toml")
+        if os.path.isfile(manifest):
+            lock_inputs.append(manifest)
+    src_inputs = git_files(["Cargo.toml", "Cargo.lock", *(os.path.join("crates", c) for c in crates)])
+elif mode == "sqlite-postgres":
+    crates = ("vci-core", "vci-store", "vci-store-sqlite", "vci-store-postgres")
+    for crate in crates:
+        manifest = os.path.join("crates", crate, "Cargo.toml")
+        if os.path.isfile(manifest):
+            lock_inputs.append(manifest)
+    src_inputs = git_files(["Cargo.toml", "Cargo.lock", *(os.path.join("crates", c) for c in crates)])
 else:
     for entry in sorted(os.listdir("crates")):
         manifest = os.path.join("crates", entry, "Cargo.toml")
@@ -307,6 +410,8 @@ restore_mtimes() {
   case "${1:-}" in
     --vci-git) mode="vci-git" ;;
     --unit-linux) mode="unit-linux" ;;
+    --libsql) mode="libsql" ;;
+    --sqlite-postgres) mode="sqlite-postgres" ;;
   esac
 
   if [ ! -f "$MANIFEST" ]; then
@@ -350,6 +455,17 @@ if mode == "vci-git":
     git_scope = ["Cargo.toml", "Cargo.lock", "crates/vci-core", "crates/vci-store", "crates/vci-git"]
 elif mode == "unit-linux":
     git_scope = ["Cargo.toml", "Cargo.lock", "crates/vci-core", "crates/vci-adapter", "js/vitest-plugin/src/node-test/list.js"]
+elif mode == "libsql":
+    git_scope = [
+        "Cargo.toml", "Cargo.lock",
+        "crates/vci-core", "crates/vci-store", "crates/vci-store-sqlite",
+        "crates/vci-telemetry", "crates/vci-attest", "crates/vci-store-libsql",
+    ]
+elif mode == "sqlite-postgres":
+    git_scope = [
+        "Cargo.toml", "Cargo.lock",
+        "crates/vci-core", "crates/vci-store", "crates/vci-store-sqlite", "crates/vci-store-postgres",
+    ]
 else:
     git_scope = ["Cargo.toml", "Cargo.lock", "crates", "examples", "js/vitest-plugin/src/node-test/list.js"]
 out = subprocess.check_output([
@@ -414,6 +530,8 @@ save_manifest() {
       --with-cred-crypto) with_cred_crypto=1 ;;
       --vci-git) mode="vci-git" ;;
       --unit-linux) mode="unit-linux" ;;
+      --libsql) mode="libsql" ;;
+      --sqlite-postgres) mode="sqlite-postgres" ;;
     esac
   done
 
@@ -458,6 +576,17 @@ if mode == "vci-git":
     git_scope = ["Cargo.toml", "Cargo.lock", "crates/vci-core", "crates/vci-store", "crates/vci-git"]
 elif mode == "unit-linux":
     git_scope = ["Cargo.toml", "Cargo.lock", "crates/vci-core", "crates/vci-adapter", "js/vitest-plugin/src/node-test/list.js"]
+elif mode == "libsql":
+    git_scope = [
+        "Cargo.toml", "Cargo.lock",
+        "crates/vci-core", "crates/vci-store", "crates/vci-store-sqlite",
+        "crates/vci-telemetry", "crates/vci-attest", "crates/vci-store-libsql",
+    ]
+elif mode == "sqlite-postgres":
+    git_scope = [
+        "Cargo.toml", "Cargo.lock",
+        "crates/vci-core", "crates/vci-store", "crates/vci-store-sqlite", "crates/vci-store-postgres",
+    ]
 else:
     git_scope = ["Cargo.toml", "Cargo.lock", "crates", "examples", "js/vitest-plugin/src/node-test/list.js"]
 out = subprocess.check_output([
@@ -494,6 +623,30 @@ elif mode == "unit-linux":
         glob.glob("target/debug/build/vci-core")
         + glob.glob("target/debug/build/vci-adapter")
     )
+elif mode == "libsql":
+    dep_files = set(
+        glob.glob("target/debug/deps/libvci_*.d")
+        + glob.glob("target/debug/deps/vci_*.d")
+        + glob.glob("target/debug/deps/libsql-*.d")
+        + glob.glob("target/debug/deps/conformance-*.d")
+        + glob.glob("target/debug/deps/format3-*.d")
+    )
+    build_dirs = glob.glob("target/debug/build/vci-*")
+elif mode == "sqlite-postgres":
+    dep_files = set(
+        glob.glob("target/debug/deps/libvci_*.d")
+        + glob.glob("target/debug/deps/vci_*.d")
+        + glob.glob("target/debug/deps/conformance-*.d")
+        + glob.glob("target/debug/deps/credential-*.d")
+        + glob.glob("target/debug/deps/keys-*.d")
+        + glob.glob("target/debug/deps/pg-*.d")
+        + glob.glob("target/debug/deps/records-*.d")
+        + glob.glob("target/debug/deps/select-*.d")
+        + glob.glob("target/debug/deps/sqlite-*.d")
+        + glob.glob("target/debug/deps/testkit-*.d")
+        + glob.glob("target/debug/deps/token_command-*.d")
+    )
+    build_dirs = glob.glob("target/debug/build/vci-*")
 else:
     dep_files = set(
         glob.glob("target/debug/vci.d")
@@ -566,6 +719,36 @@ elif mode == "unit-linux":
         "target/debug/build/vci-adapter",
         "target/debug/.fingerprint/vci-core-*",
         "target/debug/.fingerprint/vci-adapter-*",
+    ]
+elif mode == "libsql":
+    file_pats = [
+        "target/debug/deps/libvci_*",
+        "target/debug/deps/vci_*",
+        "target/debug/deps/libsql-*",
+        "target/debug/deps/conformance-*",
+        "target/debug/deps/format3-*",
+    ]
+    dir_pats = [
+        "target/debug/build/vci-*",
+        "target/debug/.fingerprint/vci-*",
+    ]
+elif mode == "sqlite-postgres":
+    file_pats = [
+        "target/debug/deps/libvci_*",
+        "target/debug/deps/vci_*",
+        "target/debug/deps/conformance-*",
+        "target/debug/deps/credential-*",
+        "target/debug/deps/keys-*",
+        "target/debug/deps/pg-*",
+        "target/debug/deps/records-*",
+        "target/debug/deps/select-*",
+        "target/debug/deps/sqlite-*",
+        "target/debug/deps/testkit-*",
+        "target/debug/deps/token_command-*",
+    ]
+    dir_pats = [
+        "target/debug/build/vci-*",
+        "target/debug/.fingerprint/vci-*",
     ]
 else:
     file_pats = [
@@ -649,7 +832,7 @@ case "$cmd" in
     save_manifest "$@"
     ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux]|prepare-cache <prefix> [--vci-git|--unit-linux]|restore-mtimes [--vci-git|--unit-linux]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux]" >&2
+    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux|--libsql|--sqlite-postgres|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
     exit 2
     ;;
 esac
