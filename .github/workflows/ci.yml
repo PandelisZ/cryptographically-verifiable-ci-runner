@@ -338,71 +338,82 @@ jobs:
       # + cargo compilation.
       - name: Prepare prebuilt vci-git binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-main-bins-v1 --vci-git-main >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-main-bins-v3 --vci-git-main >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
           path: target/debug/.vci-ci-git-main
           key: ${{ steps.bins-key.outputs.key }}
-      - name: Configure minimal rustup profile
-        id: rustup-minimal
+      # Coalesce the minimal stable rustup toolchain and immutable third-party
+      # debug dependencies into a single restore (store-stock-git-toolchain-deps-v1,
+      # shared across all four store-stock-git* jobs) and keep the three library
+      # crates in a slim source-keyed overlay (store-stock-git-ws-v4).
+      - name: Prepare store-stock-git toolchain and cache keys
+        id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          if command -v rustup >/dev/null 2>&1; then
-            rustup set profile minimal
-            out=$(rustup check --no-self-update 2>/dev/null || true)
-            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
-            if printf '%s\n' "$line" | grep -qi 'update available'; then
-              triple=${line%% *}
-              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
-              if [ -n "$triple" ] && [ -n "$target" ]; then
-                rhome=$(rustup show home)
-                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
-                echo "triple=$triple" >> "$GITHUB_OUTPUT"
-                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
-                rustup toolchain uninstall stable >/dev/null 2>&1 || true
-                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
-              else
-                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-              fi
-            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
-              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-            fi
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export CARGO_INCREMENTAL=0
+          export CARGO_TERM_COLOR=always
+          export CARGO_NET_RETRY=10
+          export RUSTUP_MAX_RETRIES=10
+          {
+            echo "CARGO_HOME=$CARGO_HOME"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_TERM_COLOR=always"
+            echo "CARGO_NET_RETRY=10"
+            echo "RUSTUP_MAX_RETRIES=10"
+          } >> "$GITHUB_ENV"
+          rm_out=$(scripts/ci-ws-cache.sh rustup-minimal)
+          printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
+          target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
+          if [ -n "$target" ]; then
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+              --deps-prefix store-stock-git-toolchain-deps-v1 \
+              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+          else
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+              --deps-prefix store-stock-git-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
-        id: rustup-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
+        id: deps-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         with:
           path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      # Keep third-party dependencies in Swatinem/rust-cache (immutable per
-      # Cargo.lock) and cache vci-core/vci-store/vci-git + test binaries in a
-      # single-generation workspace overlay below with content-hashed mtime
-      # restoration so unchanged crates stay Fresh across commits.
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        id: rust-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        with:
-          key: vci-git-v4
-          cache-on-failure: true
-      - name: Prepare vci-git workspace cache key
-        id: ws-key
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v3 --vci-git >> "$GITHUB_OUTPUT"
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
+      - name: Clean stale workspace artifacts on deps-cache fallback
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh clean-ws --vci-git
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -418,16 +429,18 @@ jobs:
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling git store tests
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
+          if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+          fi
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
           test_args=(--lib)
           for f in crates/vci-git/tests/*.rs; do
@@ -438,6 +451,8 @@ jobs:
             test_args+=(--test "$name")
           done
           scripts/ci-bg.sh start stock-git-main-compile -- bash -euo pipefail -c '
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
             shift 2
@@ -462,8 +477,13 @@ jobs:
                 cargo "$@"
               fi
             }
-            run_cargo test --locked --no-run --message-format=json-render-diagnostics -p vci-git "$@" >"$json_out"
-            run_cargo test --locked --doc -p vci-git
+            cgu_args=(
+              --config profile.dev.package.vci-core.codegen-units=64
+              --config profile.dev.package.vci-store.codegen-units=64
+              --config profile.dev.package.vci-git.codegen-units=64
+            )
+            run_cargo test --locked --no-run --message-format=json-render-diagnostics "${cgu_args[@]}" -p vci-git "$@" >"$json_out"
+            run_cargo test --locked --doc "${cgu_args[@]}" -p vci-git
           ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/stock-git-main-compile.json" "${test_args[@]}"
       # Build once per runner OS image and cache a standalone stock git 2.43.7
       # prefix (~7 MB zstd) on the native ubuntu-latest host, overlapping its
@@ -529,6 +549,8 @@ jobs:
           key: ${{ steps.stock-git-key.outputs.key }}
       - name: Wait for git store test compile
         if: steps.bins-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_SAVE_WS_MANIFEST: ${{ steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait stock-git-main-compile
@@ -545,12 +567,14 @@ jobs:
             prefix=$(printf '%s' "$base" | sed -E 's/-[0-9a-f]{16}$//')
             dst="target/debug/.vci-ci-git-main/${prefix}-prebuilt"
             ln -f "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
-            # Test binaries (~102 MB zstd) are cached in store-stock-git-main-bins-v1;
+            # Test binaries (~102 MB zstd) are cached in store-stock-git-main-bins-v3;
             # unlink the build-dir copies before saving ws-cache so only libvci_*
-            # rlibs (~12 MB zstd) are archived there.
+            # rlibs (~6-8 MB zstd) are archived there.
             rm -f "$b" "${b}.d"
           done
-          scripts/ci-ws-cache.sh save-manifest --vci-git
+          if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
+            scripts/ci-ws-cache.sh save-manifest --vci-git
+          fi
           printf '%s\0' target/debug/.vci-ci-git-main/* | xargs -0 -r -P4 strip -s
           rm -f "$json"
       - name: Start git store tests
@@ -564,11 +588,15 @@ jobs:
           esac
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
-          scripts/ci-bg.sh start stock-git-main-tests -- scripts/ci-cargo-test.sh --prebuilt-dir target/debug/.vci-ci-git-main
+          scripts/ci-bg.sh start stock-git-main-tests -- bash -euo pipefail -c '
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            exec scripts/ci-cargo-test.sh --prebuilt-dir target/debug/.vci-ci-git-main
+          '
       # Save both the slim library workspace overlay and the immutable prebuilt
       # test binaries while the test suite runs in the background.
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -583,7 +611,6 @@ jobs:
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -594,6 +621,24 @@ jobs:
           key: ${{ steps.bins-key.outputs.key }}
       - name: Wait for git store tests
         run: scripts/ci-bg.sh wait stock-git-main-tests
+      - name: Prune workspace artifacts before saving store-stock-git deps cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        run: scripts/ci-ws-cache.sh prune-deps --vci-git
+      - uses: actions/cache/save@v4
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
 
   # The vci-git conformance suite (44 tests) on stock Ubuntu 24.04 git 2.43,
   # split out of store-stock-git so it runs uncontended across all 4 vCPUs
@@ -607,67 +652,78 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prepare prebuilt vci-git conformance binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-conf-bins-v1 --vci-git-conformance >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-conf-bins-v3 --vci-git-conformance >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
           path: target/debug/.vci-ci-git-conformance
           key: ${{ steps.bins-key.outputs.key }}
-      - name: Configure minimal rustup profile
-        id: rustup-minimal
+      - name: Prepare store-stock-git toolchain and cache keys
+        id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          if command -v rustup >/dev/null 2>&1; then
-            rustup set profile minimal
-            out=$(rustup check --no-self-update 2>/dev/null || true)
-            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
-            if printf '%s\n' "$line" | grep -qi 'update available'; then
-              triple=${line%% *}
-              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
-              if [ -n "$triple" ] && [ -n "$target" ]; then
-                rhome=$(rustup show home)
-                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
-                echo "triple=$triple" >> "$GITHUB_OUTPUT"
-                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
-                rustup toolchain uninstall stable >/dev/null 2>&1 || true
-                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
-              else
-                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-              fi
-            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
-              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-            fi
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export CARGO_INCREMENTAL=0
+          export CARGO_TERM_COLOR=always
+          export CARGO_NET_RETRY=10
+          export RUSTUP_MAX_RETRIES=10
+          {
+            echo "CARGO_HOME=$CARGO_HOME"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_TERM_COLOR=always"
+            echo "CARGO_NET_RETRY=10"
+            echo "RUSTUP_MAX_RETRIES=10"
+          } >> "$GITHUB_ENV"
+          rm_out=$(scripts/ci-ws-cache.sh rustup-minimal)
+          printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
+          target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
+          if [ -n "$target" ]; then
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+              --deps-prefix store-stock-git-toolchain-deps-v1 \
+              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+          else
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+              --deps-prefix store-stock-git-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
-        id: rustup-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
+        id: deps-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         with:
           path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        id: rust-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        with:
-          shared-key: vci-git-v4-store-stock-git
-          cache-on-failure: true
-      - name: Prepare vci-git workspace cache key
-        id: ws-key
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh prepare-cache store-stock-git-conf-ws-v3 --vci-git >> "$GITHUB_OUTPUT"
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
+      - name: Clean stale workspace artifacts on deps-cache fallback
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh clean-ws --vci-git
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -683,17 +739,22 @@ jobs:
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling git store conformance tests
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
+          set -euo pipefail
+          if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+          fi
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
           scripts/ci-bg.sh start stock-git-conf-compile -- bash -euo pipefail -c '
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
             shift 2
@@ -716,7 +777,11 @@ jobs:
             else
               cargo "$@" >"$json_out"
             fi
-          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/stock-git-conf-compile.json" test --locked --no-run --message-format=json-render-diagnostics -p vci-git --test conformance
+          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/stock-git-conf-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
+            --config profile.dev.package.vci-core.codegen-units=64 \
+            --config profile.dev.package.vci-store.codegen-units=64 \
+            --config profile.dev.package.vci-git.codegen-units=64 \
+            -p vci-git --test conformance
       - name: Compute stock git 2.43 cache key
         id: stock-git-key
         run: |
@@ -790,7 +855,6 @@ jobs:
           mkdir -p target/debug/.vci-ci-git-conformance
           ln "$conf_bin" target/debug/.vci-ci-git-conformance/conformance 2>/dev/null || cp -p "$conf_bin" target/debug/.vci-ci-git-conformance/conformance
           rm -f "$conf_bin" "${conf_bin}.d"
-          scripts/ci-ws-cache.sh save-manifest --vci-git
           strip -s target/debug/.vci-ci-git-conformance/conformance
           rm -f "$json"
       - name: Start git store conformance tests
@@ -805,25 +869,11 @@ jobs:
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           test -x target/debug/.vci-ci-git-conformance/conformance
-          scripts/ci-bg.sh start stock-git-conf-tests -- target/debug/.vci-ci-git-conformance/conformance
-      - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          path: |
-            target/debug/build/vci-core
-            target/debug/build/vci-store
-            target/debug/build/vci-git
-            target/debug/deps/libvci_core*
-            target/debug/deps/libvci_store*
-            target/debug/deps/libvci_git*
-            target/debug/.fingerprint/vci-core-*
-            target/debug/.fingerprint/vci-store-*
-            target/debug/.fingerprint/vci-git-*
-            target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
-          key: ${{ steps.ws-key.outputs.key }}
+          scripts/ci-bg.sh start stock-git-conf-tests -- bash -euo pipefail -c '
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            exec target/debug/.vci-ci-git-conformance/conformance
+          '
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -849,67 +899,78 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prepare prebuilt vci-git rewrite binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-rewrite-bins-v1 --vci-git-rewrite >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-rewrite-bins-v3 --vci-git-rewrite >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
           path: target/debug/.vci-ci-git-rewrite
           key: ${{ steps.bins-key.outputs.key }}
-      - name: Configure minimal rustup profile
-        id: rustup-minimal
+      - name: Prepare store-stock-git toolchain and cache keys
+        id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          if command -v rustup >/dev/null 2>&1; then
-            rustup set profile minimal
-            out=$(rustup check --no-self-update 2>/dev/null || true)
-            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
-            if printf '%s\n' "$line" | grep -qi 'update available'; then
-              triple=${line%% *}
-              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
-              if [ -n "$triple" ] && [ -n "$target" ]; then
-                rhome=$(rustup show home)
-                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
-                echo "triple=$triple" >> "$GITHUB_OUTPUT"
-                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
-                rustup toolchain uninstall stable >/dev/null 2>&1 || true
-                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
-              else
-                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-              fi
-            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
-              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-            fi
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export CARGO_INCREMENTAL=0
+          export CARGO_TERM_COLOR=always
+          export CARGO_NET_RETRY=10
+          export RUSTUP_MAX_RETRIES=10
+          {
+            echo "CARGO_HOME=$CARGO_HOME"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_TERM_COLOR=always"
+            echo "CARGO_NET_RETRY=10"
+            echo "RUSTUP_MAX_RETRIES=10"
+          } >> "$GITHUB_ENV"
+          rm_out=$(scripts/ci-ws-cache.sh rustup-minimal)
+          printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
+          target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
+          if [ -n "$target" ]; then
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+              --deps-prefix store-stock-git-toolchain-deps-v1 \
+              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+          else
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+              --deps-prefix store-stock-git-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
-        id: rustup-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
+        id: deps-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         with:
           path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        id: rust-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        with:
-          shared-key: vci-git-v4-store-stock-git
-          cache-on-failure: true
-      - name: Prepare vci-git workspace cache key
-        id: ws-key
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh prepare-cache store-stock-git-rewrite-ws-v3 --vci-git >> "$GITHUB_OUTPUT"
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
+      - name: Clean stale workspace artifacts on deps-cache fallback
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh clean-ws --vci-git
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -925,17 +986,22 @@ jobs:
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling rewrite git store tests
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
+          set -euo pipefail
+          if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+          fi
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
           scripts/ci-bg.sh start stock-git-rewrite-compile -- bash -euo pipefail -c '
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
             shift 2
@@ -958,7 +1024,11 @@ jobs:
             else
               cargo "$@" >"$json_out"
             fi
-          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/stock-git-rewrite-compile.json" test --locked --no-run --message-format=json-render-diagnostics -p vci-git --test store_rewrite_killed --test store_rewrite_stale_cache --test store_ref_damage --test store_history_rewrite --test store_robustness
+          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/stock-git-rewrite-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
+            --config profile.dev.package.vci-core.codegen-units=64 \
+            --config profile.dev.package.vci-store.codegen-units=64 \
+            --config profile.dev.package.vci-git.codegen-units=64 \
+            -p vci-git --test store_rewrite_killed --test store_rewrite_stale_cache --test store_ref_damage --test store_history_rewrite --test store_robustness
       - name: Compute stock git 2.43 cache key
         id: stock-git-key
         run: |
@@ -1048,7 +1118,6 @@ jobs:
           for b in "$killed_bin" "$stale_bin" "$ref_bin" "$hist_bin" "$robust_bin"; do
             rm -f "$b" "${b}.d"
           done
-          scripts/ci-ws-cache.sh save-manifest --vci-git
           printf '%s\0' "$prebuilt_dir"/* | xargs -0 -r -P4 strip -s
           rm -f "$json"
       - name: Start rewrite git store tests
@@ -1063,6 +1132,8 @@ jobs:
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-bg.sh start stock-git-rewrite-tests -- bash -euo pipefail -c '
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             prebuilt_dir="target/debug/.vci-ci-git-rewrite"
             killed_bin="$prebuilt_dir/store_rewrite_killed"
             stale_bin="$prebuilt_dir/store_rewrite_stale_cache"
@@ -1105,24 +1176,6 @@ jobs:
             exit "$fail"
           '
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          path: |
-            target/debug/build/vci-core
-            target/debug/build/vci-store
-            target/debug/build/vci-git
-            target/debug/deps/libvci_core*
-            target/debug/deps/libvci_store*
-            target/debug/deps/libvci_git*
-            target/debug/.fingerprint/vci-core-*
-            target/debug/.fingerprint/vci-store-*
-            target/debug/.fingerprint/vci-git-*
-            target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
-          key: ${{ steps.ws-key.outputs.key }}
-      - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
@@ -1149,67 +1202,78 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prepare prebuilt vci-git lazy binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-lazy-bins-v1 --vci-git-lazy >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-lazy-bins-v3 --vci-git-lazy >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
           path: target/debug/.vci-ci-git-lazy
           key: ${{ steps.bins-key.outputs.key }}
-      - name: Configure minimal rustup profile
-        id: rustup-minimal
+      - name: Prepare store-stock-git toolchain and cache keys
+        id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          if command -v rustup >/dev/null 2>&1; then
-            rustup set profile minimal
-            out=$(rustup check --no-self-update 2>/dev/null || true)
-            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
-            if printf '%s\n' "$line" | grep -qi 'update available'; then
-              triple=${line%% *}
-              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
-              if [ -n "$triple" ] && [ -n "$target" ]; then
-                rhome=$(rustup show home)
-                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
-                echo "triple=$triple" >> "$GITHUB_OUTPUT"
-                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
-                rustup toolchain uninstall stable >/dev/null 2>&1 || true
-                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
-              else
-                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-              fi
-            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
-              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-            fi
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export CARGO_INCREMENTAL=0
+          export CARGO_TERM_COLOR=always
+          export CARGO_NET_RETRY=10
+          export RUSTUP_MAX_RETRIES=10
+          {
+            echo "CARGO_HOME=$CARGO_HOME"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_TERM_COLOR=always"
+            echo "CARGO_NET_RETRY=10"
+            echo "RUSTUP_MAX_RETRIES=10"
+          } >> "$GITHUB_ENV"
+          rm_out=$(scripts/ci-ws-cache.sh rustup-minimal)
+          printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
+          target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
+          if [ -n "$target" ]; then
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+              --deps-prefix store-stock-git-toolchain-deps-v1 \
+              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+          else
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+              --deps-prefix store-stock-git-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
-        id: rustup-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
+        id: deps-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         with:
           path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        id: rust-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        with:
-          shared-key: vci-git-v4-store-stock-git
-          cache-on-failure: true
-      - name: Prepare vci-git workspace cache key
-        id: ws-key
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh prepare-cache store-stock-git-lazy-ws-v3 --vci-git >> "$GITHUB_OUTPUT"
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
+      - name: Clean stale workspace artifacts on deps-cache fallback
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh clean-ws --vci-git
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -1225,17 +1289,22 @@ jobs:
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling lazy git store tests
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
+          set -euo pipefail
+          if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+          fi
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
           scripts/ci-bg.sh start stock-git-lazy-compile -- bash -euo pipefail -c '
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
             shift 2
@@ -1258,7 +1327,11 @@ jobs:
             else
               cargo "$@" >"$json_out"
             fi
-          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/stock-git-lazy-compile.json" test --locked --no-run --message-format=json-render-diagnostics -p vci-git --test store_lazy --test store_drop_cost
+          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/stock-git-lazy-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
+            --config profile.dev.package.vci-core.codegen-units=64 \
+            --config profile.dev.package.vci-store.codegen-units=64 \
+            --config profile.dev.package.vci-git.codegen-units=64 \
+            -p vci-git --test store_lazy --test store_drop_cost
       - name: Compute stock git 2.43 cache key
         id: stock-git-key
         run: |
@@ -1337,7 +1410,6 @@ jobs:
           ln "$lazy_bin" "$prebuilt_dir/store_lazy" 2>/dev/null || cp -p "$lazy_bin" "$prebuilt_dir/store_lazy"
           ln "$drop_bin" "$prebuilt_dir/store_drop_cost" 2>/dev/null || cp -p "$drop_bin" "$prebuilt_dir/store_drop_cost"
           rm -f "$lazy_bin" "${lazy_bin}.d" "$drop_bin" "${drop_bin}.d"
-          scripts/ci-ws-cache.sh save-manifest --vci-git
           printf '%s\0' "$prebuilt_dir"/* | xargs -0 -r -P4 strip -s
           rm -f "$json"
       - name: Start lazy git store tests
@@ -1352,6 +1424,8 @@ jobs:
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-bg.sh start stock-git-lazy-tests -- bash -euo pipefail -c '
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             prebuilt_dir="target/debug/.vci-ci-git-lazy"
             lazy_bin="$prebuilt_dir/store_lazy"
             drop_bin="$prebuilt_dir/store_drop_cost"
@@ -1369,24 +1443,6 @@ jobs:
             wait "$p_rest" || fail=1
             exit "$fail"
           '
-      - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          path: |
-            target/debug/build/vci-core
-            target/debug/build/vci-store
-            target/debug/build/vci-git
-            target/debug/deps/libvci_core*
-            target/debug/deps/libvci_store*
-            target/debug/deps/libvci_git*
-            target/debug/.fingerprint/vci-core-*
-            target/debug/.fingerprint/vci-store-*
-            target/debug/.fingerprint/vci-git-*
-            target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
-          key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -1832,71 +1888,82 @@ jobs:
       # and skip rustup + rust-cache + ws-cache + cargo compilation.
       - name: Prepare prebuilt libsql binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-libsql-bins-v1 --libsql >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-libsql-bins-v3 --libsql >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
           path: target/debug/.vci-ci-libsql
           key: ${{ steps.bins-key.outputs.key }}
-      - name: Configure minimal rustup profile
-        id: rustup-minimal
+      # Coalesce the minimal stable rustup toolchain and immutable third-party
+      # debug dependencies into a single restore (store-libsql-toolchain-deps-v1)
+      # and keep the 6 workspace library crates in a slim source-keyed overlay
+      # (store-libsql-ws-v4) with content-hashed mtime restoration.
+      - name: Prepare libsql toolchain and cache keys
+        id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          if command -v rustup >/dev/null 2>&1; then
-            rustup set profile minimal
-            out=$(rustup check --no-self-update 2>/dev/null || true)
-            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
-            if printf '%s\n' "$line" | grep -qi 'update available'; then
-              triple=${line%% *}
-              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
-              if [ -n "$triple" ] && [ -n "$target" ]; then
-                rhome=$(rustup show home)
-                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
-                echo "triple=$triple" >> "$GITHUB_OUTPUT"
-                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
-                rustup toolchain uninstall stable >/dev/null 2>&1 || true
-                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
-              else
-                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-              fi
-            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
-              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-            fi
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export CARGO_INCREMENTAL=0
+          export CARGO_TERM_COLOR=always
+          export CARGO_NET_RETRY=10
+          export RUSTUP_MAX_RETRIES=10
+          {
+            echo "CARGO_HOME=$CARGO_HOME"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_TERM_COLOR=always"
+            echo "CARGO_NET_RETRY=10"
+            echo "RUSTUP_MAX_RETRIES=10"
+          } >> "$GITHUB_ENV"
+          rm_out=$(scripts/ci-ws-cache.sh rustup-minimal)
+          printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
+          target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
+          if [ -n "$target" ]; then
+            scripts/ci-ws-cache.sh prepare-cache store-libsql-ws-v4 --libsql \
+              --deps-prefix store-libsql-toolchain-deps-v1 \
+              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+          else
+            scripts/ci-ws-cache.sh prepare-cache store-libsql-ws-v4 --libsql \
+              --deps-prefix store-libsql-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
-        id: rustup-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
+        id: deps-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         with:
           path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      # Keep third-party debug dependencies in Swatinem/rust-cache (immutable
-      # per Cargo.lock) and cache the 6 workspace library crates in a lean
-      # single-generation overlay below with content-hashed mtime restoration
-      # so unchanged crates stay Fresh across commits.
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        id: rust-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        with:
-          key: store-libsql-v2
-          cache-on-failure: true
-      - name: Prepare libsql workspace cache key
-        id: ws-key
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh prepare-cache store-libsql-ws-v3 --libsql >> "$GITHUB_OUTPUT"
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
+      - name: Clean stale workspace artifacts on deps-cache fallback
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh clean-ws --libsql
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -1907,18 +1974,29 @@ jobs:
             target/debug/deps/vci_*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Compile libSQL store tests
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_SAVE_WS_MANIFEST: ${{ steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
+          if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+          fi
+          sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+          ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
           prebuilt_dir="target/debug/.vci-ci-libsql"
-          cargo_args=(--locked -p vci-store-libsql)
+          cargo_args=(
+            --config profile.dev.package.vci-core.codegen-units=64
+            --config profile.dev.package.vci-store.codegen-units=64
+            --config profile.dev.package.vci-store-sqlite.codegen-units=64
+            --config profile.dev.package.vci-store-libsql.codegen-units=64
+            --locked -p vci-store-libsql
+          )
           offline_args=()
           json=$(mktemp)
           err_log=$(mktemp)
@@ -1980,12 +2058,14 @@ jobs:
                 printf 'other\t%s\n' "$dst" >> "$prebuilt_dir/manifest.tsv"
                 ;;
             esac
-            # Test binaries are cached in store-libsql-bins-v1; unlink Cargo's
+            # Test binaries are cached in store-libsql-bins-v3; unlink Cargo's
             # build-dir copies before saving ws-cache so only libvci_* rlibs
             # are archived there and staged copies have link count 1.
             rm -f "$b" "${b}.d"
           done
-          scripts/ci-ws-cache.sh save-manifest --libsql
+          if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
+            scripts/ci-ws-cache.sh save-manifest --libsql
+          fi
           if [ "${#staged_bins[@]}" -gt 0 ]; then
             printf '%s\0' "${staged_bins[@]}" | xargs -0 -r -P4 strip -s
           fi
@@ -1994,6 +2074,8 @@ jobs:
           set -euo pipefail
           scripts/ci-bg.sh wait libsql-sqld
           scripts/ci-bg.sh start stock-git-libsql-tests -- bash -euo pipefail -c '
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             prebuilt_dir="target/debug/.vci-ci-libsql"
             out_timer_long_a=$(mktemp)
             out_timer_long_b=$(mktemp)
@@ -2112,7 +2194,7 @@ jobs:
       # Save both the slim library workspace overlay and the immutable prebuilt
       # test binaries while the libSQL suite runs in the background.
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2122,7 +2204,6 @@ jobs:
             target/debug/deps/vci_*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -2133,6 +2214,24 @@ jobs:
           key: ${{ steps.bins-key.outputs.key }}
       - name: Wait for libSQL store tests
         run: scripts/ci-bg.sh wait stock-git-libsql-tests
+      - name: Prune workspace artifacts before saving libsql deps cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        run: scripts/ci-ws-cache.sh prune-deps --libsql
+      - uses: actions/cache/save@v4
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
 
   # The store crates' rustdoc: vci-store is the contract a backend implements
   # (its rustdoc is authoritative), and every public item is documented.
@@ -2202,7 +2301,7 @@ jobs:
       # deps into a single restore (unit-linux-toolchain-deps-v1).
       - name: Prepare prebuilt unit-linux binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v6 --unit-linux >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v8 --unit-linux >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2231,11 +2330,11 @@ jobs:
           if [ "${{ steps.bins-cache.outputs.cache-hit }}" != "true" ]; then
             target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
             if [ -n "$target" ]; then
-              scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v4 --unit-linux \
+              scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v5 --unit-linux \
                 --deps-prefix unit-linux-toolchain-deps-v1 \
                 --toolchain-target "$target" >> "$GITHUB_OUTPUT"
             else
-              scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v4 --unit-linux \
+              scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v5 --unit-linux \
                 --deps-prefix unit-linux-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
             fi
           fi
@@ -2283,12 +2382,9 @@ jobs:
         with:
           path: |
             target/debug/build/vci-core
-            target/debug/build/vci-adapter
             target/debug/deps/libvci_core*
-            target/debug/deps/libvci_adapter*
             target/debug/deps/vci_core-*
             target/debug/.fingerprint/vci-core-*
-            target/debug/.fingerprint/vci-adapter-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -2304,7 +2400,7 @@ jobs:
           if [ "${{ steps.bins-cache.outputs.cache-hit }}" != "true" ]; then
             scripts/ci-ws-cache.sh restore-mtimes --unit-linux
             scripts/ci-bg.sh start unit-linux-compile -- bash -euo pipefail -c '
-              sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+              sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
               ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
               offline=$1
               json_out=$2
@@ -2408,9 +2504,10 @@ jobs:
             scripts/ci-ws-cache.sh save-manifest --unit-linux
           fi
           rm -f "$json"
-      # Start the seven disjoint unit-test shards in the background at nice -8
-      # immediately after staging/stripping so both cache saves overlap test
-      # execution with zero race on saved paths and without preempting tests.
+      # Start the seven disjoint unit-test shards in the background at nice -14..-9
+      # immediately after staging/stripping so overlapped cache saves (only
+      # bins-cache on vci-adapter-only commits, since unit-linux-ws-v5 keys
+      # strictly on vci-core) never preempt tests.
       - name: Start unit tests of vci-adapter and vci-core
         run: scripts/ci-bg.sh start unit-linux-tests -- scripts/ci-unit-linux-tests.sh
       - uses: actions/cache/save@v4
@@ -2420,12 +2517,9 @@ jobs:
         with:
           path: |
             target/debug/build/vci-core
-            target/debug/build/vci-adapter
             target/debug/deps/libvci_core*
-            target/debug/deps/libvci_adapter*
             target/debug/deps/vci_core-*
             target/debug/.fingerprint/vci-core-*
-            target/debug/.fingerprint/vci-adapter-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
@@ -2720,7 +2814,7 @@ jobs:
       # and skip rustup + rust-cache + ws-cache (~683 MB) + cargo compilation.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v5 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v7 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2728,81 +2822,45 @@ jobs:
             target/debug/vci
             target/debug/.vci-ci-store-backends
           key: ${{ steps.bins-key.outputs.key }}
-      - name: Configure minimal rustup profile
-        id: rustup-minimal
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          if command -v rustup >/dev/null 2>&1; then
-            rustup set profile minimal
-            out=$(rustup check --no-self-update 2>/dev/null || true)
-            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
-            if printf '%s\n' "$line" | grep -qi 'update available'; then
-              triple=${line%% *}
-              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
-              if [ -n "$triple" ] && [ -n "$target" ]; then
-                rhome=$(rustup show home)
-                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
-                echo "triple=$triple" >> "$GITHUB_OUTPUT"
-                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
-                rustup toolchain uninstall stable >/dev/null 2>&1 || true
-                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
-              else
-                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-              fi
-            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
-              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-            fi
-          fi
-      - uses: actions/cache/restore@v4
-        id: rustup-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
-        with:
-          path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-cache.outputs.cache-hit != 'true'
-      - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      # Keep third-party debug dependencies in a direct immutable cache
-      # (store-cli-deps-v1, shared with store-cli-libsql and
-      # store-cli-credential, falling back to legacy Swatinem/rust-cache on
-      # first run) and cache the workspace crates in a slim source-keyed
-      # overlay below with content-hashed mtime restoration.
-      - name: Prepare store-cli dependency and workspace cache keys
+      # Coalesce the minimal stable rustup toolchain and immutable third-party
+      # debug dependencies into a single restore (store-cli-toolchain-deps-v1,
+      # shared with store-cli-libsql and store-cli-credential) and keep the
+      # workspace crates in a slim source-keyed overlay (store-cli-ws-v9).
+      - name: Prepare store-cli toolchain and cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
-          if [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null
-            export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-            export CARGO_INCREMENTAL=0
-            export CARGO_TERM_COLOR=always
-            export CARGO_NET_RETRY=10
-            export RUSTUP_MAX_RETRIES=10
-            {
-              echo "CARGO_HOME=$CARGO_HOME"
-              echo "CARGO_INCREMENTAL=0"
-              echo "CARGO_TERM_COLOR=always"
-              echo "CARGO_NET_RETRY=10"
-              echo "RUSTUP_MAX_RETRIES=10"
-            } >> "$GITHUB_ENV"
+          set -euo pipefail
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export CARGO_INCREMENTAL=0
+          export CARGO_TERM_COLOR=always
+          export CARGO_NET_RETRY=10
+          export RUSTUP_MAX_RETRIES=10
+          {
+            echo "CARGO_HOME=$CARGO_HOME"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_TERM_COLOR=always"
+            echo "CARGO_NET_RETRY=10"
+            echo "RUSTUP_MAX_RETRIES=10"
+          } >> "$GITHUB_ENV"
+          rm_out=$(scripts/ci-ws-cache.sh rustup-minimal)
+          printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
+          target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
+          if [ -n "$target" ]; then
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v9 \
+              --deps-prefix store-cli-toolchain-deps-v1 \
+              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+          else
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v9 \
+              --deps-prefix store-cli-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
-          scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v8 --deps-prefix store-cli-deps-v1 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: deps-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         with:
           path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
@@ -2812,6 +2870,25 @@ jobs:
           key: ${{ steps.ws-key.outputs.deps_key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.deps_restore_key }}
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+      - uses: actions/cache/save@v4
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
         run: scripts/ci-ws-cache.sh clean-ws
@@ -2833,9 +2910,14 @@ jobs:
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
+          set -euo pipefail
+          if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+          fi
           scripts/ci-ws-cache.sh restore-mtimes
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
             shift 2
@@ -2936,7 +3018,9 @@ jobs:
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           GOMAXPROCS: "1"
-        run: scripts/ci-bg.sh start store-cli-tests -- scripts/ci-store-cli-tests.sh
+        run: >-
+          scripts/ci-bg.sh start store-cli-tests -- bash -euo pipefail -c
+          'sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-store-cli-tests.sh'
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -2949,20 +3033,22 @@ jobs:
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
-      # store-cli-libsql owns saving the shared store-cli-bins-v5 cache (it has
+      # store-cli-libsql owns saving the shared store-cli-bins-v7 cache (it has
       # no ws-cache save and finishes compiling first), keeping duplicate zstd
       # compression off store-cli's 22-test critical path.
       - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
         run: scripts/ci-bg.sh wait store-cli-tests
       - name: Prune workspace artifacts before saving store-cli deps cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         run: scripts/ci-ws-cache.sh prune-deps
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
@@ -3001,7 +3087,7 @@ jobs:
       # sources skip rustup + rust-cache + ws-cache (~683 MB) + cargo compile.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v5 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v7 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3009,79 +3095,44 @@ jobs:
             target/debug/vci
             target/debug/.vci-ci-store-backends
           key: ${{ steps.bins-key.outputs.key }}
-      - name: Configure minimal rustup profile
-        id: rustup-minimal
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          if command -v rustup >/dev/null 2>&1; then
-            rustup set profile minimal
-            out=$(rustup check --no-self-update 2>/dev/null || true)
-            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
-            if printf '%s\n' "$line" | grep -qi 'update available'; then
-              triple=${line%% *}
-              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
-              if [ -n "$triple" ] && [ -n "$target" ]; then
-                rhome=$(rustup show home)
-                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
-                echo "triple=$triple" >> "$GITHUB_OUTPUT"
-                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
-                rustup toolchain uninstall stable >/dev/null 2>&1 || true
-                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
-              else
-                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-              fi
-            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
-              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-            fi
-          fi
-      - uses: actions/cache/restore@v4
-        id: rustup-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
-        with:
-          path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-cache.outputs.cache-hit != 'true'
-      - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      # Share store-cli's direct third-party dependency cache so its dependency
-      # fingerprints match the store-cli-ws-v8 workspace overlay saved by
-      # store-cli (both run the identical store_backends compile).
-      - name: Prepare store-cli dependency and workspace cache keys
+      # Share store-cli's coalesced toolchain + third-party dependency cache so
+      # its dependency fingerprints match the store-cli-ws-v9 workspace overlay
+      # saved by store-cli (both run the identical store_backends compile).
+      - name: Prepare store-cli toolchain and cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
-          if [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null
-            export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-            export CARGO_INCREMENTAL=0
-            export CARGO_TERM_COLOR=always
-            export CARGO_NET_RETRY=10
-            export RUSTUP_MAX_RETRIES=10
-            {
-              echo "CARGO_HOME=$CARGO_HOME"
-              echo "CARGO_INCREMENTAL=0"
-              echo "CARGO_TERM_COLOR=always"
-              echo "CARGO_NET_RETRY=10"
-              echo "RUSTUP_MAX_RETRIES=10"
-            } >> "$GITHUB_ENV"
+          set -euo pipefail
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export CARGO_INCREMENTAL=0
+          export CARGO_TERM_COLOR=always
+          export CARGO_NET_RETRY=10
+          export RUSTUP_MAX_RETRIES=10
+          {
+            echo "CARGO_HOME=$CARGO_HOME"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_TERM_COLOR=always"
+            echo "CARGO_NET_RETRY=10"
+            echo "RUSTUP_MAX_RETRIES=10"
+          } >> "$GITHUB_ENV"
+          rm_out=$(scripts/ci-ws-cache.sh rustup-minimal)
+          printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
+          target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
+          if [ -n "$target" ]; then
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v9 \
+              --deps-prefix store-cli-toolchain-deps-v1 \
+              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+          else
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v9 \
+              --deps-prefix store-cli-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
-          scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v8 --deps-prefix store-cli-deps-v1 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: deps-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         with:
           path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
@@ -3091,6 +3142,25 @@ jobs:
           key: ${{ steps.ws-key.outputs.deps_key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.deps_restore_key }}
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+      - uses: actions/cache/save@v4
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
         run: scripts/ci-ws-cache.sh clean-ws
@@ -3112,9 +3182,14 @@ jobs:
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
+          set -euo pipefail
+          if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+          fi
           scripts/ci-ws-cache.sh restore-mtimes
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
             shift 2
@@ -3202,7 +3277,9 @@ jobs:
           VCI_SHARED_SQLD_DIR: ${{ runner.temp }}/vci-shared-sqld
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           GOMAXPROCS: "1"
-        run: scripts/ci-bg.sh start store-cli-libsql-tests -- scripts/ci-store-cli-libsql-tests.sh
+        run: >-
+          scripts/ci-bg.sh start store-cli-libsql-tests -- bash -euo pipefail -c
+          'sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-store-cli-libsql-tests.sh'
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -3243,7 +3320,7 @@ jobs:
       # and libsql token tests only execute target/debug/vci, sqld, and go.
       - name: Prepare prebuilt credential binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v5 --cred >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v7 --cred >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3253,79 +3330,44 @@ jobs:
             target/debug/.vci-ci-cred-credential
             target/debug/.vci-ci-cred-select
           key: ${{ steps.bins-key.outputs.key }}
-      - name: Configure minimal rustup profile
-        id: rustup-minimal
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          if command -v rustup >/dev/null 2>&1; then
-            rustup set profile minimal
-            out=$(rustup check --no-self-update 2>/dev/null || true)
-            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
-            if printf '%s\n' "$line" | grep -qi 'update available'; then
-              triple=${line%% *}
-              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
-              if [ -n "$triple" ] && [ -n "$target" ]; then
-                rhome=$(rustup show home)
-                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
-                echo "triple=$triple" >> "$GITHUB_OUTPUT"
-                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
-                rustup toolchain uninstall stable >/dev/null 2>&1 || true
-                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
-              else
-                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-              fi
-            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
-              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-            fi
-          fi
-      - uses: actions/cache/restore@v4
-        id: rustup-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
-        with:
-          path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-cache.outputs.cache-hit != 'true'
-      - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      # Share store-cli's direct third-party dependency cache (without
-      # workspace crates) and restore the workspace + dev-dep crypto overlay
-      # below so unchanged crates stay Fresh across commits.
-      - name: Prepare credential dependency and workspace cache keys
+      # Share store-cli's coalesced toolchain + third-party dependency cache
+      # (store-cli-toolchain-deps-v1) and restore the workspace + dev-dep crypto
+      # overlay (store-cli-cred-ws-v8) below so unchanged crates stay Fresh.
+      - name: Prepare credential toolchain and cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
-          if [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null
-            export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-            export CARGO_INCREMENTAL=0
-            export CARGO_TERM_COLOR=always
-            export CARGO_NET_RETRY=10
-            export RUSTUP_MAX_RETRIES=10
-            {
-              echo "CARGO_HOME=$CARGO_HOME"
-              echo "CARGO_INCREMENTAL=0"
-              echo "CARGO_TERM_COLOR=always"
-              echo "CARGO_NET_RETRY=10"
-              echo "RUSTUP_MAX_RETRIES=10"
-            } >> "$GITHUB_ENV"
+          set -euo pipefail
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export CARGO_INCREMENTAL=0
+          export CARGO_TERM_COLOR=always
+          export CARGO_NET_RETRY=10
+          export RUSTUP_MAX_RETRIES=10
+          {
+            echo "CARGO_HOME=$CARGO_HOME"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_TERM_COLOR=always"
+            echo "CARGO_NET_RETRY=10"
+            echo "RUSTUP_MAX_RETRIES=10"
+          } >> "$GITHUB_ENV"
+          rm_out=$(scripts/ci-ws-cache.sh rustup-minimal)
+          printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
+          target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
+          if [ -n "$target" ]; then
+            scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v8 \
+              --deps-prefix store-cli-toolchain-deps-v1 \
+              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+          else
+            scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v8 \
+              --deps-prefix store-cli-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
-          scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v7 --deps-prefix store-cli-deps-v1 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: deps-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         with:
           path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
@@ -3335,6 +3377,25 @@ jobs:
           key: ${{ steps.ws-key.outputs.deps_key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.deps_restore_key }}
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+      - uses: actions/cache/save@v4
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
         run: scripts/ci-ws-cache.sh clean-ws
@@ -3367,9 +3428,14 @@ jobs:
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
+          set -euo pipefail
+          if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+          fi
           scripts/ci-ws-cache.sh restore-mtimes
           scripts/ci-bg.sh start credential-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
             shift 2
@@ -3504,7 +3570,9 @@ jobs:
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           CARGO_TEST_CRED_REST_THREADS: "3"
           GOMAXPROCS: "1"
-        run: scripts/ci-bg.sh start credential-tests -- scripts/ci-credential-tests.sh
+        run: >-
+          scripts/ci-bg.sh start credential-tests -- bash -euo pipefail -c
+          'sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-credential-tests.sh'
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit == 'true'
         continue-on-error: true
@@ -3562,44 +3630,154 @@ jobs:
     timeout-minutes: 15
     env:
       VCI_TEST_POSTGRES: require
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
-      - name: Configure minimal rustup profile
-        id: rustup-minimal
+      # Exact-hit prebuilt binary fast path: store-pg-initdb only executes
+      # initdb and its two compiled test binaries (testkit + conformance), so
+      # when vci-core, vci-store, and vci-store-postgres sources are unchanged
+      # we restore the stripped binaries directly and skip toolchain + deps +
+      # ws-cache + cargo compilation.
+      - name: Prepare prebuilt pg-initdb binary cache key
+        id: bins-key
+        run: scripts/ci-ws-cache.sh bins-key store-pg-initdb-bins-v1 --pg-initdb >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bins-cache
+        with:
+          path: target/debug/.vci-ci-pg-initdb
+          key: ${{ steps.bins-key.outputs.key }}
+      # Share store-sqlite-postgres's coalesced toolchain+deps and workspace
+      # caches (read-only; store-sqlite-postgres owns saving both) since
+      # vci-store-postgres is a strict subset with identical features.
+      - name: Prepare pg-initdb toolchain and cache keys
+        id: ws-key
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          if command -v rustup >/dev/null 2>&1; then
-            rustup set profile minimal
-            out=$(rustup check --no-self-update 2>/dev/null || true)
-            line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
-            if printf '%s\n' "$line" | grep -qi 'update available'; then
-              triple=${line%% *}
-              target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
-              if [ -n "$triple" ] && [ -n "$target" ]; then
-                rhome=$(rustup show home)
-                echo "rustup_home=$rhome" >> "$GITHUB_OUTPUT"
-                echo "triple=$triple" >> "$GITHUB_OUTPUT"
-                echo "cache_key=rustup-stable-minimal-${RUNNER_OS}-${RUNNER_ARCH}-${target}" >> "$GITHUB_OUTPUT"
-                rustup toolchain uninstall stable >/dev/null 2>&1 || true
-                rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
-              else
-                rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-              fi
-            elif ! printf '%s\n' "$line" | grep -qi 'up to date'; then
-              rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
-            fi
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export CARGO_INCREMENTAL=0
+          export CARGO_TERM_COLOR=always
+          export CARGO_NET_RETRY=10
+          export RUSTUP_MAX_RETRIES=10
+          {
+            echo "CARGO_HOME=$CARGO_HOME"
+            echo "CARGO_INCREMENTAL=0"
+            echo "CARGO_TERM_COLOR=always"
+            echo "CARGO_NET_RETRY=10"
+            echo "RUSTUP_MAX_RETRIES=10"
+          } >> "$GITHUB_ENV"
+          rm_out=$(scripts/ci-ws-cache.sh rustup-minimal)
+          printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
+          target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
+          if [ -n "$target" ]; then
+            scripts/ci-ws-cache.sh prepare-cache store-sqlite-postgres-ws-v3 --sqlite-postgres \
+              --deps-prefix store-sqlite-postgres-toolchain-deps-v1 \
+              --toolchain-target "$target" >> "$GITHUB_OUTPUT"
+          else
+            scripts/ci-ws-cache.sh prepare-cache store-sqlite-postgres-ws-v3 --sqlite-postgres \
+              --deps-prefix store-sqlite-postgres-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/cache@v4
-        if: steps.rustup-minimal.outputs.cache_key != ''
+      - uses: actions/cache/restore@v4
+        id: deps-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         with:
           path: |
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
-            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
-          key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != ''
         with:
-          cache-on-failure: true
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.rustup-cache.outputs.cache-hit != 'true'
+      - uses: actions/cache/save@v4
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-matched-key == '' && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            ${{ steps.ws-key.outputs.rustup_home }}/toolchains/${{ steps.ws-key.outputs.triple }}
+            ${{ steps.ws-key.outputs.rustup_home }}/update-hashes/${{ steps.ws-key.outputs.triple }}
+          key: ${{ steps.ws-key.outputs.rustup_cache_key }}
+      - name: Clean stale workspace artifacts on deps-cache fallback
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh clean-ws --sqlite-postgres
+      - uses: actions/cache/restore@v4
+        id: ws-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            target/debug/build/vci-*
+            target/debug/deps/libvci_*
+            target/debug/deps/vci_*
+            target/debug/deps/conformance-*
+            target/debug/deps/credential-*
+            target/debug/deps/keys-*
+            target/debug/deps/pg-*
+            target/debug/deps/records-*
+            target/debug/deps/select-*
+            target/debug/deps/sqlite-*
+            target/debug/deps/testkit-*
+            target/debug/deps/token_command-*
+            target/debug/.fingerprint/vci-*
+            target/debug/.vci-ci-src-manifest.tsv
+          key: ${{ steps.ws-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.restore_key }}
+      - name: Start compiling PostgreSQL initdb tests
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+          fi
+          scripts/ci-ws-cache.sh restore-mtimes --sqlite-postgres
+          scripts/ci-bg.sh start pg-initdb-compile -- bash -euo pipefail -c '
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            offline=$1
+            json_out=$2
+            shift 2
+            if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+              err=$(mktemp)
+              rc=0
+              cargo "$@" --offline >"$json_out" 2>"$err" || rc=$?
+              cat "$err" >&2
+              if [ "$rc" -ne 0 ]; then
+                if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
+                  rm -f "$err"
+                  echo "store-pg-initdb: --offline compile missed local registry; retrying online" >&2
+                  cargo "$@" >"$json_out"
+                else
+                  rm -f "$err"
+                  exit "$rc"
+                fi
+              else
+                rm -f "$err"
+              fi
+            else
+              cargo "$@" >"$json_out"
+            fi
+          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/pg-initdb-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
+            --config profile.dev.package.vci-core.codegen-units=64 \
+            --config profile.dev.package.vci-store.codegen-units=64 \
+            --config profile.dev.package.vci-store-postgres.codegen-units=64 \
+            -p vci-store-postgres --test testkit --test conformance
       - name: PostgreSQL's initdb and the en_US.UTF-8 locale
         run: |
           if ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1; then
@@ -3612,10 +3790,80 @@ jobs:
           fi
           locale -a | grep -ix 'en_US.utf8'
           id -u
-      - name: The testkit and the conformance suite on a throwaway cluster
+      - name: Wait for PostgreSQL initdb test compile
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
-          unset VCI_TEST_POSTGRES_URL
-          cargo test --locked -p vci-store-postgres --test testkit --test conformance
+          set -euo pipefail
+          json="${RUNNER_TEMP:-/tmp}/pg-initdb-compile.json"
+          prebuilt_dir="target/debug/.vci-ci-pg-initdb"
+          scripts/ci-bg.sh wait pg-initdb-compile
+          rm -rf "$prebuilt_dir"
+          mkdir -p "$prebuilt_dir"
+          python3 - "$json" "$prebuilt_dir" <<'PY'
+          import json, os, shutil, subprocess, sys
+
+          prebuilt_dir = sys.argv[2]
+          targets = {}
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              for line in f:
+                  try:
+                      obj = json.loads(line)
+                  except ValueError:
+                      continue
+                  if obj.get("reason") != "compiler-artifact":
+                      continue
+                  if not (obj.get("profile") or {}).get("test"):
+                      continue
+                  exe = obj.get("executable")
+                  name = (obj.get("target") or {}).get("name") or ""
+                  if exe and name in ("testkit", "conformance"):
+                      targets[name] = exe
+
+          procs = []
+          for name in ("testkit", "conformance"):
+              src = targets.get(name)
+              if not src or not os.access(src, os.X_OK):
+                  sys.exit(f"store-pg-initdb: missing test binary for {name}")
+              dst = os.path.join(prebuilt_dir, name)
+              procs.append((src, dst, subprocess.Popen(["strip", "-s", "-o", dst, src])))
+          for src, dst, p in procs:
+              if p.wait() != 0:
+                  shutil.copy2(src, dst)
+          PY
+          rm -f "$json"
+      - name: Start testkit and conformance suite on a throwaway cluster
+        run: |
+          set -euo pipefail
+          scripts/ci-bg.sh start pg-initdb-tests -- bash -euo pipefail -c '
+            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            unset VCI_TEST_POSTGRES_URL
+            prebuilt_dir="target/debug/.vci-ci-pg-initdb"
+            test -x "$prebuilt_dir/conformance"
+            test -x "$prebuilt_dir/testkit"
+            out_conf=$(mktemp)
+            out_tk=$(mktemp)
+            trap '\''rm -f "$out_conf" "$out_tk"'\'' EXIT
+            "$prebuilt_dir/conformance" --test-threads=2 >"$out_conf" 2>&1 &
+            p_conf=$!
+            "$prebuilt_dir/testkit" --test-threads=2 >"$out_tk" 2>&1 &
+            p_tk=$!
+            fail=0
+            wait "$p_conf" || fail=1
+            cat "$out_conf"
+            wait "$p_tk" || fail=1
+            cat "$out_tk"
+            exit "$fail"
+          '
+      - uses: actions/cache/save@v4
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: target/debug/.vci-ci-pg-initdb
+          key: ${{ steps.bins-key.outputs.key }}
+      - name: Wait for testkit and conformance suite on a throwaway cluster
+        run: scripts/ci-bg.sh wait pg-initdb-tests
 
   # Proves on a real runner that a commit of the action with no published
   # binary fails at once (scripts/action-binary.sh) instead of compiling vci.
