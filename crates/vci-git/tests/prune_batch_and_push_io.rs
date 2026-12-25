@@ -304,3 +304,152 @@ fn initial_push_sets_vci_cover_and_post_prune_push_preserves_invariants() {
     assert_eq!(remaining.len(), 60);
     assert!(remaining.iter().all(|e| e.storage_key.starts_with("22")));
 }
+
+#[test]
+fn cold_fetch_staged_16k_page_size_interoperates_with_push_prune_and_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (work, bare) = seed_world(tmp.path());
+    let repo = open_repo(&work);
+    let store = AttestStore::new(&repo);
+
+    // Seed 150 units (300 rows >= 256 threshold) so cold fetch builds its staged
+    // SQLite DB with `PRAGMA page_size = 16384`.
+    for i in 1u32..=150 {
+        let mroot = hex64(i);
+        let mbody = format!(r#"{{"v":2,"files":{{"src/f{i}.rs":"{:016x}"}}}}"#, i);
+        store.put_manifest(&mroot, mbody.as_bytes()).unwrap();
+        let sk = format!("33{i:062x}");
+        let env = format!(r#"{{"payload":"e30=","manifest":"{mroot}","v":1}}"#);
+        store
+            .put(&format!("src/f{i}.rs"), SIGNER, &sk, env.as_bytes())
+            .unwrap();
+    }
+    assert_eq!(
+        store.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert_clean_wal_and_fsck(&work, &bare);
+
+    // Cold clone fetches all 300 rows through the staged build path.
+    let cold = tmp.path().join("cold");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            cold.to_str().unwrap(),
+        ],
+    );
+    git(&cold, &["config", "user.name", "cold"]);
+    git(&cold, &["config", "user.email", "cold@example.com"]);
+    let cold_repo = open_repo(&cold);
+    let cold_store = AttestStore::new(&cold_repo);
+    cold_store.fetch(Some("origin")).unwrap();
+    assert_clean_wal_and_fsck(&cold, &bare);
+
+    {
+        let db = rusqlite::Connection::open_with_flags(
+            cold.join(".git/git-meta.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let page_size: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(
+            page_size, 16384,
+            "cold staged fetch with >=256 rows should use 16 KiB SQLite pages"
+        );
+    }
+
+    // Verify full interoperability: read, delete, write new attestation, and push
+    // from the 16 KiB-page SQLite DB back to bare.
+    let fetched = cold_store.list(None).unwrap();
+    assert_eq!(fetched.len(), 150);
+    for entry in fetched.iter().take(30) {
+        cold_store.remove(entry).unwrap();
+    }
+    let extra_mroot = hex64(999);
+    cold_store
+        .put_manifest(&extra_mroot, br#"{"v":2,"files":{"src/extra.rs":"01"}}"#)
+        .unwrap();
+    cold_store
+        .put(
+            "src/extra.rs",
+            SIGNER,
+            &format!("44{:062x}", 999u32),
+            format!(r#"{{"payload":"e30=","manifest":"{extra_mroot}","v":1}}"#).as_bytes(),
+        )
+        .unwrap();
+    assert_eq!(
+        cold_store.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert_clean_wal_and_fsck(&cold, &bare);
+    assert_eq!(cold_store.list(None).unwrap().len(), 121);
+}
+
+#[test]
+fn rebuildable_marker_checkpoint_handles_prior_wal_and_preserves_zero_wal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (work, bare) = seed_world(tmp.path());
+    let repo = open_repo(&work);
+    let store = AttestStore::new(&repo);
+
+    for i in 1u32..=10 {
+        let mroot = hex64(i);
+        store
+            .put_manifest(
+                &mroot,
+                format!(r#"{{"v":2,"files":{{"src/w{i}.rs":"{i:016x}"}}}}"#).as_bytes(),
+            )
+            .unwrap();
+        store
+            .put(
+                &format!("src/w{i}.rs"),
+                SIGNER,
+                &format!("55{i:062x}"),
+                format!(r#"{{"payload":"e30=","manifest":"{mroot}","v":1}}"#).as_bytes(),
+            )
+            .unwrap();
+    }
+
+    // Leave uncheckpointed frames in `-wal` (holding a read-only connection
+    // across the writer's close prevents SQLite's last-connection auto-checkpoint,
+    // and closing a read-only connection never checkpoints either) so
+    // `record_post_serialize_meta` must detect the non-empty WAL and take the
+    // full durable checkpoint path.
+    {
+        let db_ro = rusqlite::Connection::open_with_flags(
+            work.join(".git/git-meta.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let _: i64 = db_ro
+            .query_row("SELECT count(*) FROM metadata", [], |r| r.get(0))
+            .unwrap();
+        {
+            let db = rusqlite::Connection::open(work.join(".git/git-meta.sqlite")).unwrap();
+            db.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO sync_state (id, last_materialized) VALUES (1, NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        drop(db_ro);
+    }
+    let wal_before = std::fs::metadata(work.join(".git/git-meta.sqlite-wal"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert!(
+        wal_before > 0,
+        "test setup must leave non-empty WAL frames before push"
+    );
+
+    assert_eq!(
+        store.push(Some("origin")).unwrap().status,
+        PushStatus::Pushed
+    );
+    assert_clean_wal_and_fsck(&work, &bare);
+    assert_eq!(store.list(None).unwrap().len(), 10);
+}
