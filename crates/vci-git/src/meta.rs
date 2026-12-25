@@ -751,12 +751,12 @@ fn remember_snapshot(root: &Utf8Path, commit: &str, snap: &KeySnapshot) {
     }
 }
 
-fn cached_snapshot(root: &Utf8Path, commit: &str) -> Option<KeySnapshot> {
+fn cached_snapshot(root: &Utf8Path, commit: &str) -> Option<std::sync::Arc<KeySnapshot>> {
     let guard = snapshot_lock();
     let list = guard.get(root)?;
     list.iter()
         .find(|(at, _)| at == commit)
-        .map(|(_, snap)| snap.as_ref().clone())
+        .map(|(_, snap)| std::sync::Arc::clone(snap))
 }
 
 fn cached_snapshot_blob(root: &Utf8Path, target: &Target, key: &str) -> Option<String> {
@@ -840,7 +840,7 @@ struct HydrateCtx {
     local_ref: String,
     /// The local metadata tree's keys and blobs, listed by the first round
     /// that fetches anything.
-    snap: Option<KeySnapshot>,
+    snap: Option<std::sync::Arc<KeySnapshot>>,
 }
 
 /// Attestation store backed by git-meta in a repository.
@@ -1913,6 +1913,22 @@ fn remove_keys_batch(
         return Ok(out);
     }
 
+    let bypass_cover_trigger = items.len() >= 16
+        && db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'vci_cover_gone_rows')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+    if bypass_cover_trigger {
+        // Every row deleted below receives a matching `'metadata'` tombstone in
+        // this same `BEGIN IMMEDIATE` transaction, so no key is lost from
+        // `metadata ∪ tombstones`. Transactional DDL rolls back on any error.
+        db.execute_batch("DROP TRIGGER IF EXISTS vci_cover_gone_rows;")
+            .map_err(write_err)?;
+    }
+
     const CHUNK: usize = 64;
     let mut out = Vec::with_capacity(items.len());
     for (chunk_idx, chunk) in items.chunks(CHUNK).enumerate() {
@@ -2019,6 +2035,13 @@ fn remove_keys_batch(
         for (hit, rowid) in hits.iter().zip(rowids) {
             out.push((hit.0, rowid.map_err(write_err)?));
         }
+    }
+    if bypass_cover_trigger {
+        db.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS vci_cover_gone_rows AFTER DELETE ON metadata
+               BEGIN INSERT INTO vci_cover_gone VALUES (OLD.target_type, OLD.target_value, OLD.key); END;",
+        )
+        .map_err(write_err)?;
     }
     Ok(out)
 }
@@ -3212,6 +3235,44 @@ impl Reader {
             }
         }
         Ok(out)
+    }
+
+    /// The blob id each of `keys` (target type, target value, key) is stored as
+    /// when fetched as a git blob reference, read over this read-only handle.
+    fn value_blob_ids(
+        &self,
+        keys: &BTreeSet<(String, String, String)>,
+    ) -> BTreeMap<(String, String, String), String> {
+        let mut out = BTreeMap::new();
+        if keys.is_empty() {
+            return out;
+        }
+        let Ok(Some((_, db))) = self.borrow_db() else {
+            return out;
+        };
+        let Ok(mut stmt) = db.prepare(
+            "SELECT target_type, target_value, key, value FROM metadata \
+             WHERE is_git_ref = 1 AND is_promised = 0",
+        ) else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        }) else {
+            return out;
+        };
+        for (t, v, k, val) in rows.flatten() {
+            let key = (t, v, k);
+            if keys.contains(&key) && is_oid(val.trim()) {
+                out.insert(key, val.trim().to_owned());
+            }
+        }
+        out
     }
 
     /// Read the local prefetch-completeness stamp `(local_commit, pack_sig)` if present.
@@ -6087,22 +6148,22 @@ impl<'a> AttestStore<'a> {
         let manifests_promised_ro = promised_ro
             .iter()
             .any(|k| k.target_type == TargetType::Project && parse_manifest_key(&k.key).is_some());
-        let wanted_with_promised: BTreeSet<(String, String, String)> = promised_ro
-            .iter()
-            .filter_map(|k| {
-                let (tk, _, _) = parse_key(&k.key)?;
-                let unit = (
-                    k.target_type.as_str().to_owned(),
-                    k.target_value.clone(),
-                    tk.to_owned(),
-                );
-                wanted.contains(&unit).then_some(unit)
-            })
-            .collect();
-        if !manifests_promised_ro && wanted_with_promised.is_empty() {
-            return Ok(Hydration::default());
-        }
         if !manifests_promised_ro {
+            let wanted_with_promised: BTreeSet<(String, String, String)> = promised_ro
+                .iter()
+                .filter_map(|k| {
+                    let (tk, _, _) = parse_key(&k.key)?;
+                    let unit = (
+                        k.target_type.as_str().to_owned(),
+                        k.target_value.clone(),
+                        tk.to_owned(),
+                    );
+                    wanted.contains(&unit).then_some(unit)
+                })
+                .collect();
+            if wanted_with_promised.is_empty() {
+                return Ok(Hydration::default());
+            }
             let chosen_ro = reader.choose_candidates_bulk(&wanted_with_promised, &choose)?;
             let any_chosen_promised = promised_ro.iter().any(|k| {
                 chosen_ro.contains(&(
@@ -6113,6 +6174,45 @@ impl<'a> AttestStore<'a> {
             });
             if !any_chosen_promised {
                 return Ok(Hydration::default());
+            }
+        } else {
+            // Even when older unchosen manifests remain `is_promised = 1`,
+            // hydration is still a guaranteed no-op whenever every chosen
+            // candidate for `wanted` and every manifest / base manifest those
+            // chosen candidates reference is already resolved locally.
+            let chosen_ro = reader.choose_candidates_bulk(&wanted, &choose)?;
+            if chosen_ro.is_empty() {
+                return Ok(Hydration::default());
+            }
+            let any_chosen_promised = promised_ro.iter().any(|k| {
+                chosen_ro.contains(&(
+                    k.target_type.as_str().to_owned(),
+                    k.target_value.clone(),
+                    k.key.clone(),
+                ))
+            });
+            if !any_chosen_promised {
+                let promised_manifests: BTreeSet<&str> = promised_ro
+                    .iter()
+                    .filter(|k| k.target_type == TargetType::Project)
+                    .filter_map(|k| parse_manifest_key(&k.key))
+                    .collect();
+                let roots = self.resolve_chosen_manifest_roots(&reader, &chosen_ro)?;
+                let any_root_promised = roots
+                    .iter()
+                    .any(|r| promised_manifests.contains(r.as_str()));
+                if !any_root_promised {
+                    if roots.is_empty() {
+                        return Ok(Hydration::default());
+                    }
+                    let bases = self.resolve_manifest_bases(&reader, &roots)?;
+                    let any_base_promised = bases
+                        .iter()
+                        .any(|b| promised_manifests.contains(b.as_str()));
+                    if !any_base_promised {
+                        return Ok(Hydration::default());
+                    }
+                }
             }
         }
         drop(reader);
@@ -6200,14 +6300,33 @@ impl<'a> AttestStore<'a> {
         }
         // The manifest each chosen attestation names, remembered by its
         // blob id when read before (2.7.19); only the others are read.
-        let blob_of = self.value_blob_ids(&chosen_keys);
-        part("find the chosen attestations' blobs");
+        let reader = self.reader()?;
+        let roots = self.resolve_chosen_manifest_roots(&reader, &chosen_keys)?;
+        drop(reader);
+        part("read the chosen envelopes' manifest names");
+        if !roots.is_empty() {
+            out.add(self.hydrate_with(&mut ctx, &remote, |k| {
+                k.target_type == TargetType::Project
+                    && parse_manifest_key(&k.key).is_some_and(|r| roots.contains(r))
+            })?);
+            part("fetch the manifests");
+            out.add(self.hydrate_bases_with(&mut ctx, &remote, &roots)?);
+            part("fetch the base manifests");
+        }
+        Ok(out)
+    }
+
+    fn resolve_chosen_manifest_roots(
+        &self,
+        reader: &Reader,
+        chosen_keys: &BTreeSet<(String, String, String)>,
+    ) -> Result<BTreeSet<String>, GitError> {
+        let blob_of = reader.value_blob_ids(chosen_keys);
         let oids: BTreeSet<String> = blob_of.values().cloned().collect();
         let known = self.blob_refs("manifest", &oids);
-        part("look up the manifests they name");
         let mut roots = BTreeSet::new();
         let mut unread: BTreeSet<(String, String, String)> = BTreeSet::new();
-        for k in &chosen_keys {
+        for k in chosen_keys {
             match blob_of.get(k).and_then(|o| known.get(o)) {
                 // "" records an envelope that names no manifest.
                 Some(r) if r.is_empty() => {}
@@ -6221,8 +6340,6 @@ impl<'a> AttestStore<'a> {
         }
         let mut learnt = BTreeMap::new();
         if !unread.is_empty() {
-            let reader = self.reader()?;
-            part("open the reader");
             if vci_core::metrics::on() {
                 vci_core::timing_line!(
                     "hydrate: {} chosen, {} named by a blob read before, {} to read",
@@ -6257,7 +6374,6 @@ impl<'a> AttestStore<'a> {
                 }
                 pending.push((k, row));
             }
-            drop(reader);
             let blobs = self.read_blobs(&unread_oids)?;
             for (k, row) in pending {
                 let raw: Result<String, String> = if row.is_promised {
@@ -6287,38 +6403,23 @@ impl<'a> AttestStore<'a> {
             }
         }
         self.put_blob_refs("manifest", &learnt);
-        part("read the chosen envelopes' manifest names");
-        if !roots.is_empty() {
-            out.add(self.hydrate_with(&mut ctx, &remote, |k| {
-                k.target_type == TargetType::Project
-                    && parse_manifest_key(&k.key).is_some_and(|r| roots.contains(r))
-            })?);
-            part("fetch the manifests");
-            out.add(self.hydrate_bases_with(&mut ctx, &remote, &roots)?);
-            part("fetch the base manifests");
-        }
-        Ok(out)
+        Ok(roots)
     }
 
-    /// Fetch the base manifests (vci 2.1.8: the entries a run's units share,
-    /// stored once and named by each unit's manifest) of the stored
-    /// manifests among `roots` that have one, when not fetched yet.
-    fn hydrate_bases_with(
+    fn resolve_manifest_bases(
         &self,
-        ctx: &mut HydrateCtx,
-        remote: &str,
+        reader: &Reader,
         roots: &BTreeSet<String>,
-    ) -> Result<Hydration, GitError> {
+    ) -> Result<BTreeSet<String>, GitError> {
         // Remembered by the manifest's blob id when read before (2.7.19).
         let project = TargetType::Project.as_str().to_owned();
         let keys: BTreeSet<(String, String, String)> = roots
             .iter()
             .map(|r| (project.clone(), String::new(), manifest_key(r)))
             .collect();
-        let blob_of = self.value_blob_ids(&keys);
+        let blob_of = reader.value_blob_ids(&keys);
         let oids: BTreeSet<String> = blob_of.values().cloned().collect();
         let known = self.blob_refs("base", &oids);
-        let reader = self.reader()?;
         let mut bases = BTreeSet::new();
         let mut learnt = BTreeMap::new();
         for r in roots {
@@ -6341,8 +6442,22 @@ impl<'a> AttestStore<'a> {
                 }
             }
         }
-        drop(reader);
         self.put_blob_refs("base", &learnt);
+        Ok(bases)
+    }
+
+    /// Fetch the base manifests (vci 2.1.8: the entries a run's units share,
+    /// stored once and named by each unit's manifest) of the stored
+    /// manifests among `roots` that have one, when not fetched yet.
+    fn hydrate_bases_with(
+        &self,
+        ctx: &mut HydrateCtx,
+        remote: &str,
+        roots: &BTreeSet<String>,
+    ) -> Result<Hydration, GitError> {
+        let reader = self.reader()?;
+        let bases = self.resolve_manifest_bases(&reader, roots)?;
+        drop(reader);
         if bases.is_empty() {
             return Ok(Hydration::default());
         }
@@ -6764,7 +6879,7 @@ impl<'a> AttestStore<'a> {
                 None => {
                     let snap = self.snapshot_keys(&local)?;
                     remember_snapshot(self.repo.root(), &local, &snap);
-                    snap
+                    std::sync::Arc::new(snap)
                 }
             });
         }
@@ -6820,18 +6935,27 @@ impl<'a> AttestStore<'a> {
                     db.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF;");
             }
             let tx = db.unchecked_transaction().map_err(|e| sql_err(&path, e))?;
-            for (k, oid) in &resolve {
-                let n = tx
-                    .execute(
+            {
+                let mut stmt = tx
+                    .prepare_cached(
                         "UPDATE metadata SET value = ?4, value_type = 'string', is_git_ref = 1, is_promised = 0
                          WHERE target_type = ?1 AND target_value = ?2 AND key = ?3 AND is_promised = 1",
-                        rusqlite::params![k.target_type.as_str(), k.target_value, k.key, oid],
                     )
                     .map_err(|e| sql_err(&path, e))?;
-                if blobs.contains_key(*k) {
-                    out.resolved += n;
-                } else {
-                    beside_out.resolved += n;
+                for (k, oid) in &resolve {
+                    let n = stmt
+                        .execute(rusqlite::params![
+                            k.target_type.as_str(),
+                            k.target_value,
+                            k.key,
+                            oid
+                        ])
+                        .map_err(|e| sql_err(&path, e))?;
+                    if blobs.contains_key(*k) {
+                        out.resolved += n;
+                    } else {
+                        beside_out.resolved += n;
+                    }
                 }
             }
             tx.commit().map_err(|e| sql_err(&path, e))?;
@@ -7694,46 +7818,6 @@ impl<'a> AttestStore<'a> {
     /// [`AttestStore::covered_commit`]).
     fn set_covered_commit(&self, commit: &str) {
         self.record_post_materialize_meta(None, Some(commit));
-    }
-
-    /// The blob id each of `keys` (target type, target value, key) is
-    /// stored as, for those stored as a git blob reference and fetched.
-    fn value_blob_ids(
-        &self,
-        keys: &BTreeSet<(String, String, String)>,
-    ) -> BTreeMap<(String, String, String), String> {
-        let mut out = BTreeMap::new();
-        let Ok(Some((_, db))) = self.db_rw() else {
-            return out;
-        };
-        if keys.is_empty() {
-            return out;
-        }
-        // One scan of the blob-reference rows, filtered here: a lookup per
-        // key cost about 0.2 ms each (2.7.19).
-        let Ok(mut stmt) = db.prepare(
-            "SELECT target_type, target_value, key, value FROM metadata \
-             WHERE is_git_ref = 1 AND is_promised = 0",
-        ) else {
-            return out;
-        };
-        let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        }) else {
-            return out;
-        };
-        for (t, v, k, val) in rows.flatten() {
-            let key = (t, v, k);
-            if keys.contains(&key) && is_oid(val.trim()) {
-                out.insert(key, val.trim().to_owned());
-            }
-        }
-        out
     }
 
     fn blob_ref_cache_path(&self, kind: &str) -> Option<Utf8PathBuf> {
@@ -10723,7 +10807,7 @@ impl<'a> AttestStore<'a> {
         if preloaded.is_none()
             && let Some(snap) = cached_snapshot(self.repo.root(), commit)
         {
-            return Ok((snap, None));
+            return Ok((snap.as_ref().clone(), None));
         }
         let owned_listing: Option<Vec<u8>>;
         let (tree, listing): (String, &[u8]) = match preloaded {
@@ -18584,6 +18668,75 @@ impl<'a> AttestStore<'a> {
             // receive.autogc=false receive-pack` avoid spawning an extra
             // `git gc --auto --quiet` child inside local bare remotes on every
             // metadata push.
+            let remote_url = self.remote_url(&name).ok().flatten();
+            let direct_push = remote_url.as_deref().and_then(|url| {
+                crate::fetch_v2::try_local_push(
+                    self.repo.root(),
+                    &name,
+                    url,
+                    &pushed,
+                    &remote_ref,
+                    tip.as_deref(),
+                    rewrite_now,
+                )
+            });
+            let finish_push = |status: PushStatus, mut report: Report| -> Result<_, GitError> {
+                self.update_ref(&tracking, &pushed, "vci push")?;
+                failpoint("push-after-git-push");
+                let mut moved = pushed == rebased;
+                if pushed != rebased {
+                    match self.cas_ref(
+                        &local_ref,
+                        Some(&pushed),
+                        &rebased,
+                        "vci push --rewrite-history",
+                    ) {
+                        Ok(()) => moved = true,
+                        Err(e) => report.warn(format!(
+                            "published {pushed} as one commit, but {local_ref} could not move to it ({e}); the next fetch merges it"
+                        )),
+                    }
+                }
+                // 2.10: the commit published is the newest tip this store
+                // has: the marker names it (2.7.24 left it on the tip
+                // before the push, which a later fetch's merge with a
+                // rewritten history then took as its base: what this push
+                // published counted as this clone's own additions, and was
+                // published again after another clone deleted it; and the
+                // tip before a rewrite stayed what vex's cache step kept
+                // the tree of, 25 MB more a cache). Not when the local
+                // metadata commit is elsewhere: the marker would skip the
+                // merge that brings it the published commit.
+                if moved {
+                    let marker = self.materialized_marker(&tracking)?;
+                    write_tips(&marker, std::slice::from_ref(&pushed));
+                    let _ = std::fs::remove_file(Self::unmerged_tips_file(&marker));
+                }
+                Ok(done(status, report, rewrite_now))
+            };
+            if let Some(outcome) = direct_push {
+                if timing {
+                    vci_core::timing_line!(
+                        "push: direct receive-pack (attempt {attempt}): {:.2}s",
+                        t.elapsed().as_secs_f64()
+                    );
+                }
+                match outcome {
+                    crate::fetch_v2::DirectPushOutcome::Pushed => {
+                        return finish_push(PushStatus::Pushed, report);
+                    }
+                    crate::fetch_v2::DirectPushOutcome::UpToDate => {
+                        return finish_push(PushStatus::UpToDate, report);
+                    }
+                    crate::fetch_v2::DirectPushOutcome::Rejected(detail) => {
+                        last = detail;
+                        if attempt < PUSH_ATTEMPTS {
+                            backoff(attempt, 20, 1000);
+                        }
+                        continue;
+                    }
+                }
+            }
             let mut git = self.repo.git().args([
                 "-c",
                 "gc.auto=0",
@@ -18595,8 +18748,8 @@ impl<'a> AttestStore<'a> {
                 "--no-verify",
                 "--recurse-submodules=no",
             ]);
-            if let Ok(Some(remote_url)) = self.remote_url(&name)
-                && crate::fetch_v2::is_local_remote_url(self.repo.root(), &remote_url)
+            if let Some(remote_url) = remote_url.as_deref()
+                && crate::fetch_v2::is_local_remote_url(self.repo.root(), remote_url)
                 && matches!(
                     crate::gix_read::config_get(
                         self.repo.root(),
@@ -18625,44 +18778,13 @@ impl<'a> AttestStore<'a> {
                 );
             }
             if out.status.success() {
-                failpoint("push-after-git-push");
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let status = if stdout.lines().any(|l| l.starts_with("=\t")) {
                     PushStatus::UpToDate
                 } else {
                     PushStatus::Pushed
                 };
-                let mut moved = pushed == rebased;
-                if pushed != rebased {
-                    match self.cas_ref(
-                        &local_ref,
-                        Some(&pushed),
-                        &rebased,
-                        "vci push --rewrite-history",
-                    ) {
-                        Ok(()) => moved = true,
-                        Err(e) => report.warn(format!(
-                            "published {pushed} as one commit, but {local_ref} could not move to it ({e}); the next fetch merges it"
-                        )),
-                    }
-                }
-                self.update_ref(&tracking, &pushed, "vci push")?;
-                // 2.10: the commit published is the newest tip this store
-                // has: the marker names it (2.7.24 left it on the tip
-                // before the push, which a later fetch's merge with a
-                // rewritten history then took as its base: what this push
-                // published counted as this clone's own additions, and was
-                // published again after another clone deleted it; and the
-                // tip before a rewrite stayed what vex's cache step kept
-                // the tree of, 25 MB more a cache). Not when the local
-                // metadata commit is elsewhere: the marker would skip the
-                // merge that brings it the published commit.
-                if moved {
-                    let marker = self.materialized_marker(&tracking)?;
-                    write_tips(&marker, std::slice::from_ref(&pushed));
-                    let _ = std::fs::remove_file(Self::unmerged_tips_file(&marker));
-                }
-                return Ok(done(status, report, rewrite_now));
+                return finish_push(status, report);
             }
             let stdout = String::from_utf8_lossy(&out.stdout);
             let rejected: Vec<&str> = stdout.lines().filter(|l| l.starts_with("!\t")).collect();

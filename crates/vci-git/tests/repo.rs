@@ -702,3 +702,67 @@ fn is_dirty_parity_for_filemode_touch_staged_rename_and_fresh_clone() {
     write(&clone_root, "a.txt", "alpha\n");
     assert!(!clone_repo.is_dirty().unwrap());
 }
+
+#[test]
+fn is_dirty_prunes_ignored_dirs_and_respects_negations_and_tracked_files() {
+    let (_t, root) = init_repo();
+    write(
+        &root,
+        ".gitignore",
+        "target/\n!target/keep.txt\nout/*\n!out/keep.txt\n",
+    );
+    git(&root, &["add", ".gitignore"]);
+    git(&root, &["commit", "-q", "-m", "add gitignore"]);
+
+    // 1. Deep ignored directory (`target/vci/...`) stays clean and is never
+    // descended into (verified on Unix by chmod 000 on an ignored child dir).
+    write(&root, "target/vci/debug/incremental/foo.bin", "cache");
+    let repo = Repo::discover(&root).unwrap();
+    assert!(!repo.is_dirty().unwrap());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let locked_dir = root.join("target/vci");
+        let orig = std::fs::metadata(&locked_dir).unwrap().permissions();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let dirty = repo.is_dirty().unwrap();
+        std::fs::set_permissions(&locked_dir, orig).unwrap();
+        assert!(
+            !dirty,
+            "is_dirty must prune ignored target/vci without descending into it"
+        );
+    }
+
+    // 2. Git spec: `!target/keep.txt` cannot re-include a file under an already
+    // excluded directory `target/` — must match `git status --porcelain`.
+    write(&root, "target/keep.txt", "still-ignored");
+    assert_eq!(git(&root, &["status", "--porcelain"]), "");
+    assert!(!repo.is_dirty().unwrap());
+
+    // 3. Negated rule under a non-excluded parent dir (`out/*` + `!out/keep.txt`):
+    // ignored siblings stay clean, while the negated file makes the repo dirty.
+    write(&root, "out/ignored.txt", "no");
+    write(&root, "out/ignored_sub/deep.txt", "no");
+    assert_eq!(git(&root, &["status", "--porcelain"]), "");
+    assert!(!repo.is_dirty().unwrap());
+
+    write(&root, "out/keep.txt", "yes");
+    assert!(!git(&root, &["status", "--porcelain"]).is_empty());
+    assert!(repo.is_dirty().unwrap());
+    std::fs::remove_file(root.join("out/keep.txt")).unwrap();
+    assert!(!repo.is_dirty().unwrap());
+
+    // 4. Force-tracked file inside an ignored directory: clean when unmodified,
+    // dirty when modified, while untracked ignored siblings stay pruned.
+    write(&root, "target/sub/tracked.txt", "v1\n");
+    git(&root, &["add", "-f", "target/sub/tracked.txt"]);
+    git(&root, &["commit", "-q", "-m", "force track inside ignored"]);
+    write(&root, "target/sub/ignored_sibling/extra.bin", "ignored");
+    assert_eq!(git(&root, &["status", "--porcelain"]), "");
+    assert!(!repo.is_dirty().unwrap());
+
+    write(&root, "target/sub/tracked.txt", "v2\n");
+    assert!(!git(&root, &["status", "--porcelain"]).is_empty());
+    assert!(repo.is_dirty().unwrap());
+}

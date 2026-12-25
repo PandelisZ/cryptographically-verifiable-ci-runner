@@ -3374,7 +3374,8 @@ fn repo_id_fast_cache_hit_with_xdg(
     let head_trimmed = head_raw.trim_end_matches(['\r', '\n']);
     let head_id = if head_trimmed.len() == 40 {
         gix::ObjectId::from_hex(head_trimmed.as_bytes()).ok()?
-    } else if let Some(rest) = head_trimmed.strip_prefix("ref:") {
+    } else {
+        let rest = head_trimmed.strip_prefix("ref:")?;
         let refname = rest.trim();
         let allowed = if git_dir == common_dir {
             refname.starts_with("refs/")
@@ -3412,8 +3413,6 @@ fn repo_id_fast_cache_hit_with_xdg(
             }
             Err(_) => return None,
         }
-    } else {
-        return None;
     };
 
     if let Some((cached_head, cached_root)) = *mem_cache.lock().unwrap_or_else(|e| e.into_inner())
@@ -5062,13 +5061,14 @@ fn check_untracked_candidates(
     repo: &gix::Repository,
     workdir: &Path,
     index: &gix::index::State,
-    candidates: Vec<(Vec<u8>, bool)>,
+    mut candidates: Vec<(Vec<u8>, bool)>,
 ) -> Option<bool> {
     use gix::index::entry::Mode;
 
     if candidates.is_empty() {
         return Some(false);
     }
+    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut excludes = repo
         .excludes(
             index,
@@ -6549,10 +6549,9 @@ fn persist_pack_file(
     }
 }
 
-fn write_pack_v2(objects_dir: &Path, objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option<()> {
-    if objects.is_empty() {
-        return Some(());
-    }
+type EncodedPackV2 = (Vec<u8>, Vec<(gix::ObjectId, u32, u32)>, gix::ObjectId);
+
+pub(crate) fn encode_pack_v2(objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option<EncodedPackV2> {
     let count = u32::try_from(objects.len()).ok()?;
     let est_size: usize = objects.iter().map(|(_, _, d)| d.len()).sum();
     let mut pack = Vec::with_capacity((est_size / 2).max(4096));
@@ -6594,7 +6593,14 @@ fn write_pack_v2(objects_dir: &Path, objects: &[(Kind, gix::ObjectId, &[u8])]) -
     pack_hasher.update(&pack);
     let pack_checksum = pack_hasher.try_finalize().ok()?;
     pack.extend_from_slice(pack_checksum.as_bytes());
+    Some((pack, entries, pack_checksum))
+}
 
+fn write_pack_v2(objects_dir: &Path, objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option<()> {
+    if objects.is_empty() {
+        return Some(());
+    }
+    let (pack, mut entries, pack_checksum) = encode_pack_v2(objects)?;
     let idx = build_pack_idx_v2(&mut entries, pack_checksum)?;
 
     let pack_dir = objects_dir.join("pack");
@@ -6613,6 +6619,655 @@ fn write_pack_v2(objects_dir: &Path, objects: &[(Kind, gix::ObjectId, &[u8])]) -
         false,
     )?;
     Some(())
+}
+
+/// Check whether `ancestor` is an ancestor of `descendant` in `root`'s local
+/// ODB without spawning `git merge-base --is-ancestor`. Returns `None` when
+/// any commit is missing or the walk exceeds `max_steps` so the caller can
+/// fall back to `git`.
+pub(crate) fn is_commit_ancestor(
+    root: &Utf8Path,
+    ancestor: &str,
+    descendant: &str,
+    max_steps: usize,
+) -> Option<bool> {
+    let anc = gix::ObjectId::from_hex(ancestor.as_bytes()).ok()?;
+    let desc = gix::ObjectId::from_hex(descendant.as_bytes()).ok()?;
+    if anc == desc {
+        return Some(true);
+    }
+    let odb = open_isolated_odb(root.as_std_path())?;
+    let mut visited: HashSet<gix::ObjectId> = HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut buf = Vec::new();
+    visited.insert(desc);
+    queue.push_back(desc);
+    while let Some(cur) = queue.pop_front() {
+        if visited.len() > max_steps {
+            return None;
+        }
+        buf.clear();
+        let data = odb.try_find(&cur, &mut buf).ok()??;
+        if data.kind != Kind::Commit {
+            return None;
+        }
+        let commit = gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+        for parent in commit.parents() {
+            if parent == anc {
+                return Some(true);
+            }
+            if visited.insert(parent) {
+                queue.push_back(parent);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Build an uncompressed self-contained packfile v2 containing the commits,
+/// trees, and blobs needed to push `pushed` to a remote that already advertises
+/// `exclude_commits` (with `advertised_old` first when updating an existing ref).
+///
+/// Only changed subtrees and blobs are read, so promised blobs in untouched
+/// subtrees are never touched. Returns `None` if any required object is missing
+/// locally or the pack exceeds `max_objects` / `max_bytes`, letting the caller
+/// fall back cleanly to `git push`.
+pub(crate) fn build_push_pack(
+    root: &Utf8Path,
+    pushed: &str,
+    exclude_commits: &[&str],
+    max_objects: usize,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let pushed_id = gix::ObjectId::from_hex(pushed.as_bytes()).ok()?;
+    let odb = open_isolated_odb(root.as_std_path())?;
+    let mut exclude_set: HashSet<gix::ObjectId> = HashSet::with_capacity(exclude_commits.len());
+    let mut primary_base_tree: Option<gix::ObjectId> = None;
+    let mut scratch = Vec::new();
+    for (idx, hex) in exclude_commits.iter().enumerate() {
+        if *hex == ZERO_OID {
+            continue;
+        }
+        let Ok(oid) = gix::ObjectId::from_hex(hex.as_bytes()) else {
+            continue;
+        };
+        exclude_set.insert(oid);
+        if idx == 0 {
+            scratch.clear();
+            if let Ok(Some(d)) = odb.try_find(&oid, &mut scratch)
+                && d.kind == Kind::Commit
+                && let Ok(c) = gix::objs::CommitRef::from_bytes(d.data, gix::hash::Kind::Sha1)
+            {
+                primary_base_tree = Some(c.tree());
+            }
+        }
+    }
+
+    if exclude_set.contains(&pushed_id) {
+        return None;
+    }
+
+    let mut objects: HashMap<gix::ObjectId, (Kind, Vec<u8>)> = HashMap::new();
+    let mut order: Vec<gix::ObjectId> = Vec::new();
+    let mut total_bytes: usize = 0;
+
+    let mut add_obj = |oid: gix::ObjectId, kind: Kind, data: &[u8]| -> Option<()> {
+        if objects.contains_key(&oid) {
+            return Some(());
+        }
+        if objects.len() >= max_objects || total_bytes.saturating_add(data.len()) > max_bytes {
+            return None;
+        }
+        total_bytes += data.len();
+        objects.insert(oid, (kind, data.to_vec()));
+        order.push(oid);
+        Some(())
+    };
+
+    // Walk new commits `pushed \ exclude_set` (bounded to avoid huge walks).
+    let mut commit_tree_pairs: Vec<(gix::ObjectId, Option<gix::ObjectId>)> = Vec::new();
+    let mut visited_commits: HashSet<gix::ObjectId> = HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited_commits.insert(pushed_id);
+    queue.push_back(pushed_id);
+    while let Some(cid) = queue.pop_front() {
+        if visited_commits.len() > 256 {
+            return None;
+        }
+        scratch.clear();
+        let data = odb.try_find(&cid, &mut scratch).ok()??;
+        if data.kind != Kind::Commit {
+            return None;
+        }
+        let raw = data.data.to_vec();
+        let commit = gix::objs::CommitRef::from_bytes(&raw, gix::hash::Kind::Sha1).ok()?;
+        let c_tree = commit.tree();
+        let parents: Vec<gix::ObjectId> = commit.parents().collect();
+        add_obj(cid, Kind::Commit, &raw)?;
+
+        // Choose a base tree to diff `c_tree` against so unchanged subtrees
+        // (which may contain promised blobs) are skipped completely.
+        let mut base_tree = None;
+        if let Some(&first_parent) = parents.first() {
+            scratch.clear();
+            if let Ok(Some(pd)) = odb.try_find(&first_parent, &mut scratch)
+                && pd.kind == Kind::Commit
+                && let Ok(pc) = gix::objs::CommitRef::from_bytes(pd.data, gix::hash::Kind::Sha1)
+            {
+                base_tree = Some(pc.tree());
+            }
+        } else if cid == pushed_id {
+            // Orphan rewrite commit (`--rewrite-history`): diff against
+            // `advertised_old`'s tree, which the remote already has.
+            base_tree = primary_base_tree;
+        }
+        commit_tree_pairs.push((c_tree, base_tree));
+
+        for p in parents {
+            if !exclude_set.contains(&p) && visited_commits.insert(p) {
+                queue.push_back(p);
+            }
+        }
+    }
+
+    // Collect new/changed trees and blobs via recursive tree diff.
+    struct Collector<'a> {
+        odb: &'a gix::OdbHandleArc,
+        objects: HashMap<gix::ObjectId, (Kind, Vec<u8>)>,
+        order: Vec<gix::ObjectId>,
+        total_bytes: usize,
+        max_objects: usize,
+        max_bytes: usize,
+    }
+    impl Collector<'_> {
+        fn insert(&mut self, oid: gix::ObjectId, kind: Kind, data: Vec<u8>) -> Option<()> {
+            if self.objects.contains_key(&oid) {
+                return Some(());
+            }
+            if self.objects.len() >= self.max_objects
+                || self.total_bytes.saturating_add(data.len()) > self.max_bytes
+            {
+                return None;
+            }
+            self.total_bytes += data.len();
+            self.objects.insert(oid, (kind, data));
+            self.order.push(oid);
+            Some(())
+        }
+
+        fn diff_tree(
+            &mut self,
+            new_tree: gix::ObjectId,
+            base_tree: Option<gix::ObjectId>,
+        ) -> Option<()> {
+            if base_tree == Some(new_tree) || self.objects.contains_key(&new_tree) {
+                return Some(());
+            }
+            let mut new_buf = Vec::new();
+            let nd = self.odb.try_find(&new_tree, &mut new_buf).ok()??;
+            if nd.kind != Kind::Tree {
+                return None;
+            }
+            let new_raw = nd.data.to_vec();
+            let base_raw: Option<Vec<u8>> = match base_tree {
+                Some(bt) => {
+                    let mut bbuf = Vec::new();
+                    let bd = self.odb.try_find(&bt, &mut bbuf).ok()??;
+                    if bd.kind != Kind::Tree {
+                        return None;
+                    }
+                    Some(bd.data.to_vec())
+                }
+                None => None,
+            };
+            self.insert(new_tree, Kind::Tree, new_raw.clone())?;
+
+            let mut base_map: HashMap<&[u8], (bool, gix::ObjectId)> = HashMap::new();
+            if let Some(ref braw) = base_raw {
+                let btree = gix::objs::TreeRef::from_bytes(braw, gix::hash::Kind::Sha1).ok()?;
+                base_map.reserve(btree.entries.len());
+                for e in btree.entries {
+                    base_map.insert(e.filename.as_bytes(), (e.mode.is_tree(), e.oid.to_owned()));
+                }
+            }
+
+            let ntree = gix::objs::TreeRef::from_bytes(&new_raw, gix::hash::Kind::Sha1).ok()?;
+            for entry in ntree.entries {
+                let child_oid = entry.oid.to_owned();
+                if let Some(&(was_tree, base_oid)) = base_map.get(entry.filename.as_bytes())
+                    && base_oid == child_oid
+                    && was_tree == entry.mode.is_tree()
+                {
+                    continue;
+                }
+                if entry.mode.is_tree() {
+                    let base_sub = base_map
+                        .get(entry.filename.as_bytes())
+                        .and_then(|&(was_tree, oid)| was_tree.then_some(oid));
+                    self.diff_tree(child_oid, base_sub)?;
+                } else if !entry.mode.is_commit() && !self.objects.contains_key(&child_oid) {
+                    let mut bbuf = Vec::new();
+                    let bd = self.odb.try_find(&child_oid, &mut bbuf).ok()??;
+                    if bd.kind != Kind::Blob {
+                        return None;
+                    }
+                    self.insert(child_oid, Kind::Blob, bd.data.to_vec())?;
+                }
+            }
+            Some(())
+        }
+    }
+
+    let mut collector = Collector {
+        odb: &odb,
+        objects,
+        order,
+        total_bytes,
+        max_objects,
+        max_bytes,
+    };
+    for (new_tree, base_tree) in commit_tree_pairs {
+        collector.diff_tree(new_tree, base_tree)?;
+    }
+    if collector.order.is_empty() {
+        return None;
+    }
+    let slice: Vec<(Kind, gix::ObjectId, &[u8])> = collector
+        .order
+        .iter()
+        .map(|oid| {
+            let (kind, bytes) = &collector.objects[oid];
+            (*kind, *oid, bytes.as_slice())
+        })
+        .collect();
+    let (pack, _, _) = encode_pack_v2(&slice)?;
+    Some(pack)
+}
+
+/// Outcome of a direct in-process local filesystem fetch from a partial-clone
+/// remote (avoiding `git upload-pack` + `git pack-objects` subprocesses).
+pub(crate) enum DirectLocalFetch {
+    MissingRef,
+    UpToDate {
+        tip: String,
+    },
+    Fetched {
+        tip: String,
+        tree_listing: Option<(String, Vec<u8>)>,
+        tombstone_blobs: HashMap<String, Vec<u8>>,
+    },
+}
+
+/// Fetch `remote_ref` directly from a local filesystem git repository via `gix`
+/// into a single pre-indexed `.promisor` v2 pack in `root`.
+///
+/// Strictly enforces remote partial-clone configuration (`uploadpack.allowFilter`,
+/// `uploadpackfilter.tree.allow`, no `hideRefs`/`packObjectsHook`, SHA-1, no
+/// shallow/alternates) and object/byte bounds; any mismatch returns `None` so
+/// the caller falls back cleanly to `git upload-pack`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn direct_local_fetch_pack(
+    root: &Utf8Path,
+    remote_path: &Path,
+    remote_ref: &str,
+    have_commits: &[&str],
+    fetch_tombstones: bool,
+    sync: bool,
+    ensure_promisor: &mut dyn FnMut() -> Result<(), crate::GitError>,
+) -> Option<DirectLocalFetch> {
+    const MAX_COMMITS: usize = 4096;
+    const MAX_OBJECTS: usize = 16_384;
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+    if has_scrubbed_git_env() {
+        return None;
+    }
+    let remote_repo = gix::open_opts(remote_path, full_config_open_options()).ok()?;
+    if remote_repo.object_hash() != gix::hash::Kind::Sha1 {
+        return None;
+    }
+    if remote_repo.common_dir().join("shallow").exists()
+        || remote_repo
+            .common_dir()
+            .join("objects")
+            .join("info")
+            .join("alternates")
+            .exists()
+    {
+        return None;
+    }
+    {
+        let cfg = remote_repo.config_snapshot();
+        if cfg.boolean("uploadpack.allowFilter") != Some(true) {
+            return None;
+        }
+        if cfg.boolean("uploadpackfilter.tree.allow") == Some(false) {
+            return None;
+        }
+        if cfg.string("uploadpack.hideRefs").is_some()
+            || cfg.string("transfer.hideRefs").is_some()
+            || cfg.string("uploadpack.packObjectsHook").is_some()
+        {
+            return None;
+        }
+    }
+
+    let tip_id = match remote_repo.try_find_reference(remote_ref).ok()? {
+        None => return Some(DirectLocalFetch::MissingRef),
+        Some(r) => match r.target() {
+            gix::refs::TargetRef::Object(id) => id.to_owned(),
+            gix::refs::TargetRef::Symbolic(_) => return None,
+        },
+    };
+    let tip_hex = tip_id.to_hex().to_string();
+    if have_commits.iter().any(|&h| h == tip_hex) {
+        return Some(DirectLocalFetch::UpToDate { tip: tip_hex });
+    }
+
+    let mut remote_odb = remote_repo.objects.clone().into_arc().ok()?;
+    remote_odb.refresh_never();
+    let local_odb = open_isolated_odb(root.as_std_path())?;
+    let mut have_set: HashSet<gix::ObjectId> = HashSet::with_capacity(have_commits.len());
+    for h in have_commits {
+        if let Ok(oid) = gix::ObjectId::from_hex(h.as_bytes()) {
+            have_set.insert(oid);
+        }
+    }
+
+    let mut objects: HashMap<gix::ObjectId, (Kind, Vec<u8>)> = HashMap::new();
+    let mut order: Vec<gix::ObjectId> = Vec::new();
+    let mut total_bytes: usize = 0;
+
+    let mut add_if_missing_locally =
+        |oid: gix::ObjectId, kind: Kind, data: Vec<u8>| -> Option<()> {
+            if objects.contains_key(&oid) {
+                return Some(());
+            }
+            if local_odb.try_header(&oid).ok().flatten().is_some() {
+                return Some(());
+            }
+            if objects.len() >= MAX_OBJECTS || total_bytes.saturating_add(data.len()) > MAX_BYTES {
+                return None;
+            }
+            total_bytes += data.len();
+            objects.insert(oid, (kind, data));
+            order.push(oid);
+            Some(())
+        };
+
+    // Walk commit chain from `tip_id`, stopping at `have_set`.
+    let mut hit_have = false;
+    let mut visited_commits: HashSet<gix::ObjectId> = HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut tip_tree_id: Option<gix::ObjectId> = None;
+    let mut inc_commit_trees: Vec<(gix::ObjectId, Option<gix::ObjectId>)> = Vec::new();
+    let mut buf = Vec::new();
+
+    visited_commits.insert(tip_id);
+    queue.push_back(tip_id);
+    while let Some(cid) = queue.pop_front() {
+        if visited_commits.len() > MAX_COMMITS {
+            return None;
+        }
+        buf.clear();
+        let data = remote_odb.try_find(&cid, &mut buf).ok()??;
+        if data.kind != Kind::Commit {
+            return None;
+        }
+        let raw = data.data.to_vec();
+        let (c_tree, parents) = {
+            let commit = gix::objs::CommitRef::from_bytes(&raw, gix::hash::Kind::Sha1).ok()?;
+            (commit.tree(), commit.parents().collect::<Vec<_>>())
+        };
+        if cid == tip_id {
+            tip_tree_id = Some(c_tree);
+        }
+        let first_parent_tree = if let Some(&p0) = parents.first() {
+            buf.clear();
+            remote_odb
+                .try_find(&p0, &mut buf)
+                .ok()
+                .flatten()
+                .filter(|d| d.kind == Kind::Commit)
+                .and_then(|d| gix::objs::CommitRef::from_bytes(d.data, gix::hash::Kind::Sha1).ok())
+                .map(|c| c.tree())
+        } else {
+            None
+        };
+        inc_commit_trees.push((c_tree, first_parent_tree));
+        add_if_missing_locally(cid, Kind::Commit, raw)?;
+
+        for p in parents {
+            if have_set.contains(&p) {
+                hit_have = true;
+                continue;
+            }
+            if visited_commits.insert(p) {
+                queue.push_back(p);
+            }
+        }
+    }
+
+    let tip_tree_id = tip_tree_id?;
+    let mut tombstone_oids: BTreeSet<gix::ObjectId> = BTreeSet::new();
+
+    let tree_listing: Option<(String, Vec<u8>)> = if hit_have {
+        // Incremental: pack trees changed by `new_commits` that are not already
+        // in `local_odb`, and collect any tombstone blobs inside those trees.
+        struct IncWalker<'a> {
+            remote_odb: &'a gix::OdbHandleArc,
+            local_odb: &'a gix::OdbHandleArc,
+            objects: &'a mut HashMap<gix::ObjectId, (Kind, Vec<u8>)>,
+            order: &'a mut Vec<gix::ObjectId>,
+            total_bytes: &'a mut usize,
+            tombstone_oids: &'a mut BTreeSet<gix::ObjectId>,
+        }
+        impl IncWalker<'_> {
+            fn walk(
+                &mut self,
+                tree_id: gix::ObjectId,
+                base_tree: Option<gix::ObjectId>,
+                under_tombstones: bool,
+            ) -> Option<()> {
+                if base_tree == Some(tree_id)
+                    || self.objects.contains_key(&tree_id)
+                    || self.local_odb.try_header(&tree_id).ok().flatten().is_some()
+                {
+                    return Some(());
+                }
+                let mut tbuf = Vec::new();
+                let td = self.remote_odb.try_find(&tree_id, &mut tbuf).ok()??;
+                if td.kind != Kind::Tree {
+                    return None;
+                }
+                let raw = td.data.to_vec();
+                if self.objects.len() >= MAX_OBJECTS
+                    || self.total_bytes.saturating_add(raw.len()) > MAX_BYTES
+                {
+                    return None;
+                }
+                *self.total_bytes += raw.len();
+                self.objects.insert(tree_id, (Kind::Tree, raw.clone()));
+                self.order.push(tree_id);
+
+                let base_raw: Option<Vec<u8>> = match base_tree {
+                    Some(bt) => {
+                        let mut bbuf = Vec::new();
+                        self.remote_odb
+                            .try_find(&bt, &mut bbuf)
+                            .ok()
+                            .flatten()
+                            .filter(|d| d.kind == Kind::Tree)
+                            .map(|d| d.data.to_vec())
+                    }
+                    None => None,
+                };
+                let mut base_map: HashMap<&[u8], (bool, gix::ObjectId)> = HashMap::new();
+                if let Some(ref braw) = base_raw
+                    && let Ok(btree) = gix::objs::TreeRef::from_bytes(braw, gix::hash::Kind::Sha1)
+                {
+                    base_map.reserve(btree.entries.len());
+                    for e in btree.entries {
+                        base_map
+                            .insert(e.filename.as_bytes(), (e.mode.is_tree(), e.oid.to_owned()));
+                    }
+                }
+
+                let tree = gix::objs::TreeRef::from_bytes(&raw, gix::hash::Kind::Sha1).ok()?;
+                for entry in tree.entries {
+                    let child_oid = entry.oid.to_owned();
+                    if let Some(&(was_tree, base_oid)) = base_map.get(entry.filename.as_bytes())
+                        && base_oid == child_oid
+                        && was_tree == entry.mode.is_tree()
+                    {
+                        continue;
+                    }
+                    if entry.mode.is_tree() {
+                        let next_tomb =
+                            under_tombstones || entry.filename.as_bytes() == b"__tombstones";
+                        let base_sub = base_map
+                            .get(entry.filename.as_bytes())
+                            .and_then(|&(was_tree, oid)| was_tree.then_some(oid));
+                        self.walk(child_oid, base_sub, next_tomb)?;
+                    } else if under_tombstones && !entry.mode.is_commit() {
+                        self.tombstone_oids.insert(child_oid);
+                    }
+                }
+                Some(())
+            }
+        }
+        let mut walker = IncWalker {
+            remote_odb: &remote_odb,
+            local_odb: &local_odb,
+            objects: &mut objects,
+            order: &mut order,
+            total_bytes: &mut total_bytes,
+            tombstone_oids: &mut tombstone_oids,
+        };
+        for (c_tree, base_tree) in inc_commit_trees {
+            walker.walk(c_tree, base_tree, false)?;
+        }
+        None
+    } else {
+        // Cold (or rewritten remote history): walk `tip`'s complete tree in one
+        // pass, packing any trees missing locally while producing `(tip_tree_oid,
+        // ls_tree_z)` and collecting every tombstone blob OID.
+        struct ColdWalker<'a> {
+            remote_odb: &'a gix::OdbHandleArc,
+            local_odb: &'a gix::OdbHandleArc,
+            objects: &'a mut HashMap<gix::ObjectId, (Kind, Vec<u8>)>,
+            order: &'a mut Vec<gix::ObjectId>,
+            total_bytes: &'a mut usize,
+            tombstone_oids: &'a mut BTreeSet<gix::ObjectId>,
+            prefix: Vec<u8>,
+            listing: Vec<u8>,
+        }
+        impl ColdWalker<'_> {
+            fn walk(&mut self, tree_id: gix::ObjectId, under_tombstones: bool) -> Option<()> {
+                let mut tbuf = Vec::new();
+                let td = self.remote_odb.try_find(&tree_id, &mut tbuf).ok()??;
+                if td.kind != Kind::Tree {
+                    return None;
+                }
+                let raw = td.data.to_vec();
+                if !self.objects.contains_key(&tree_id)
+                    && self.local_odb.try_header(&tree_id).ok().flatten().is_none()
+                {
+                    if self.objects.len() >= MAX_OBJECTS
+                        || self.total_bytes.saturating_add(raw.len()) > MAX_BYTES
+                    {
+                        return None;
+                    }
+                    *self.total_bytes += raw.len();
+                    self.objects.insert(tree_id, (Kind::Tree, raw.clone()));
+                    self.order.push(tree_id);
+                }
+
+                let tree = gix::objs::TreeRef::from_bytes(&raw, gix::hash::Kind::Sha1).ok()?;
+                let base_len = self.prefix.len();
+                for entry in tree.entries {
+                    self.prefix.truncate(base_len);
+                    if base_len > 0 {
+                        self.prefix.push(b'/');
+                    }
+                    self.prefix.extend_from_slice(entry.filename.as_ref());
+                    if entry.mode.is_tree() {
+                        let next_tomb =
+                            under_tombstones || entry.filename.as_bytes() == b"__tombstones";
+                        self.walk(entry.oid.to_owned(), next_tomb)?;
+                    } else {
+                        let hex = entry.oid.to_hex().to_string();
+                        self.listing.extend_from_slice(format_mode(entry.mode));
+                        self.listing.push(b' ');
+                        self.listing.extend_from_slice(format_kind(entry.mode));
+                        self.listing.push(b' ');
+                        self.listing.extend_from_slice(hex.as_bytes());
+                        self.listing.push(b'\t');
+                        self.listing.extend_from_slice(&self.prefix);
+                        self.listing.push(0);
+                        if under_tombstones && !entry.mode.is_commit() {
+                            self.tombstone_oids.insert(entry.oid.to_owned());
+                        }
+                    }
+                }
+                self.prefix.truncate(base_len);
+                Some(())
+            }
+        }
+        let mut walker = ColdWalker {
+            remote_odb: &remote_odb,
+            local_odb: &local_odb,
+            objects: &mut objects,
+            order: &mut order,
+            total_bytes: &mut total_bytes,
+            tombstone_oids: &mut tombstone_oids,
+            prefix: Vec::with_capacity(128),
+            listing: Vec::with_capacity(64 * 1024),
+        };
+        walker.walk(tip_tree_id, false)?;
+        Some((tip_tree_id.to_hex().to_string(), walker.listing))
+    };
+
+    let mut tombstone_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    if fetch_tombstones && !tombstone_oids.is_empty() {
+        for oid in tombstone_oids {
+            if objects.contains_key(&oid) || local_odb.try_header(&oid).ok().flatten().is_some() {
+                continue;
+            }
+            buf.clear();
+            let bd = remote_odb.try_find(&oid, &mut buf).ok()??;
+            if bd.kind != Kind::Blob {
+                return None;
+            }
+            let bytes = bd.data.to_vec();
+            if objects.len() >= MAX_OBJECTS || total_bytes.saturating_add(bytes.len()) > MAX_BYTES {
+                return None;
+            }
+            total_bytes += bytes.len();
+            tombstone_blobs.insert(oid.to_hex().to_string(), bytes.clone());
+            objects.insert(oid, (Kind::Blob, bytes));
+            order.push(oid);
+        }
+    }
+
+    ensure_promisor().ok()?;
+    if !order.is_empty() {
+        let slice: Vec<(Kind, gix::ObjectId, &[u8])> = order
+            .iter()
+            .map(|oid| {
+                let (kind, bytes) = &objects[oid];
+                (*kind, *oid, bytes.as_slice())
+            })
+            .collect();
+        let (pack, mut entries, pack_checksum) = encode_pack_v2(&slice)?;
+        persist_preindexed_pack(root, &pack, &mut entries, pack_checksum, true, sync)?;
+    }
+
+    Some(DirectLocalFetch::Fetched {
+        tip: tip_hex,
+        tree_listing,
+        tombstone_blobs,
+    })
 }
 
 /// Index and persist a self-contained packfile v2 directly in-process (writing

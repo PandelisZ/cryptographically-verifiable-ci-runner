@@ -114,7 +114,7 @@ mod tests {
         for oid in oids {
             out.extend_from_slice(oid);
         }
-        out.extend(std::iter::repeat(0u8).take(n * 8));
+        out.extend(std::iter::repeat_n(0u8, n * 8));
         out.extend_from_slice(&[0u8; 40]);
         out
     }
