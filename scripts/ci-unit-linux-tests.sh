@@ -77,9 +77,10 @@ if command -v go >/dev/null 2>&1; then
 fi
 
 # Outrank concurrent actions/cache/save@v4 tar/zstd workers (nice 0) across all
-# seven disjoint test buckets so overlapped ws-cache and bins-cache saves use
-# subprocess I/O-wait slack instead of preempting nice +2..+5 test buckets.
-sudo -n renice -n -8 -p $$ >/dev/null 2>&1 || true
+# seven disjoint test buckets (nice -14..-9 vs nice 0 zstdmt, 7.4x-22.7x CFS
+# weight) so overlapped bins-cache/ws-cache saves use subprocess I/O-wait slack
+# instead of preempting test buckets.
+sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
 ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
 
 # Prioritize the two longest buckets (golang::tests::go_deps_ and
