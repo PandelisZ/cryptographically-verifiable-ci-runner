@@ -1422,7 +1422,10 @@ fn empty_repo_batch_lazy_init_zero_write_noop_and_v6_schema_parity() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(trigger_count, 3, "all 3 vci_cover triggers must exist");
+    assert_eq!(
+        trigger_count, 6,
+        "all 3 vci_cover and 3 vci_gc_clean triggers must exist"
+    );
     drop(db);
 
     // Push + fresh clone fetch verifies full git-meta wire compatibility.
