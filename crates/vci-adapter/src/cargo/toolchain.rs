@@ -199,6 +199,11 @@ mod linux_x86_64 {
     const SMALL_DYNSTR_BYTES: u64 = 4096;
     const MAX_DYNSTR_ENTRY_BYTES: usize = 512;
     const MAX_CARGO_RODATA_BYTES: u64 = 32 * 1024 * 1024;
+    const CARGO_RODATA_FULL_THRESHOLD: u64 = 512 * 1024;
+    const CARGO_RODATA_BAND_START_PCT: u64 = 18;
+    const CARGO_RODATA_BAND_END_PCT: u64 = 35;
+    const CARGO_RODATA_BAND_MAX_BYTES: u64 = 640 * 1024;
+    const CARGO_RODATA_PAGE_SIZE: u64 = 4096;
     const DRIVER_RODATA_SCAN_BYTES: usize = 512 * 1024;
     const RODATA_CHUNK_BYTES: usize = 1024 * 1024;
 
@@ -1008,14 +1013,94 @@ mod linux_x86_64 {
         true
     }
 
-    /// Scan `cargo`'s `.rodata` in bounded 1 MiB chunks (with 39-byte carry
-    /// overlap so every 40-byte window is visited without re-reading bytes) for
-    /// a unique 40-hex lowercase commit hash starting with `short_hash`.
-    fn find_unique_cargo_commit_hash(
+    /// Compute the page-aligned `(rel_offset, len)` primary band inside
+    /// `cargo`'s `.rodata` where the `cargo` crate's embedded 40-hex commit
+    /// hash lives (~24–30% into `.rodata` across official Rust 1.83–1.101
+    /// builds). Small sections (`<= CARGO_RODATA_FULL_THRESHOLD`) are scanned
+    /// in full in one read.
+    fn cargo_rodata_primary_band(rodata_size: u64) -> Option<(u64, usize)> {
+        if !(40..=MAX_CARGO_RODATA_BYTES).contains(&rodata_size) {
+            return None;
+        }
+        if rodata_size <= CARGO_RODATA_FULL_THRESHOLD {
+            return Some((0, usize::try_from(rodata_size).ok()?));
+        }
+        let raw_start = (rodata_size * CARGO_RODATA_BAND_START_PCT) / 100;
+        let raw_end = (rodata_size * CARGO_RODATA_BAND_END_PCT) / 100;
+        let mut start = raw_start & !(CARGO_RODATA_PAGE_SIZE - 1);
+        let mut end =
+            (raw_end.saturating_add(CARGO_RODATA_PAGE_SIZE - 1)) & !(CARGO_RODATA_PAGE_SIZE - 1);
+        end = end.min(rodata_size);
+        if end.saturating_sub(start) > CARGO_RODATA_BAND_MAX_BYTES {
+            let mid = (raw_start + raw_end) / 2;
+            start =
+                mid.saturating_sub(CARGO_RODATA_BAND_MAX_BYTES / 2) & !(CARGO_RODATA_PAGE_SIZE - 1);
+            end = (start + CARGO_RODATA_BAND_MAX_BYTES).min(rodata_size);
+        }
+        if end.saturating_sub(start) < 40 {
+            return Some((
+                0,
+                usize::try_from(rodata_size.min(CARGO_RODATA_BAND_MAX_BYTES)).ok()?,
+            ));
+        }
+        Some((start, usize::try_from(end - start).ok()?))
+    }
+
+    /// Scan `rodata[range_start..range_end]` in bounded `RODATA_CHUNK_BYTES`
+    /// chunks with a 39-byte carry overlap so every 40-byte window in the
+    /// range is visited without re-reading bytes. Returns `Some(true)` if the
+    /// range is consistent, `Some(false)` if two distinct 40-hex candidates
+    /// were observed (fail closed), or `None` on bounds/I/O error.
+    fn scan_cargo_rodata_range(
+        elf: &Elf64,
+        rodata: Shdr,
+        range_start: u64,
+        range_end: u64,
+        needle: &[u8; 9],
+        found: &mut Option<[u8; 40]>,
+    ) -> Option<bool> {
+        if range_end <= range_start || range_end - range_start < 40 {
+            return Some(true);
+        }
+        const CARRY: usize = 39;
+        let total = range_end - range_start;
+        let alloc_len = usize::try_from(total.min(RODATA_CHUNK_BYTES as u64)).ok()? + CARRY;
+        let mut buf = vec![0u8; alloc_len];
+        let mut carry = 0usize;
+        let mut pos = range_start;
+
+        while pos < range_end {
+            let to_read = usize::try_from((range_end - pos).min(RODATA_CHUNK_BYTES as u64)).ok()?;
+            pread_exact(
+                &elf.file,
+                rodata.offset.checked_add(pos)?,
+                &mut buf[carry..carry + to_read],
+            )?;
+            let valid_len = carry + to_read;
+            if !scan_cargo_commit_hash_slice(&buf[..valid_len], needle, found) {
+                return Some(false);
+            }
+            pos += to_read as u64;
+            if pos < range_end {
+                let keep = valid_len.min(CARRY);
+                buf.copy_within(valid_len - keep..valid_len, 0);
+                carry = keep;
+            }
+        }
+        Some(true)
+    }
+
+    /// Scan `cargo`'s `.rodata` for a unique 40-hex lowercase commit hash
+    /// starting with `short_hash`, trying the targeted primary band first
+    /// (~17% of `.rodata`, mirroring `DRIVER_RODATA_SCAN_BYTES`) and falling
+    /// back fail-closed to scanning the remaining prefix and suffix in bounded
+    /// 1 MiB chunks with 39-byte boundary overlap if the primary band misses.
+    fn find_unique_cargo_commit_hash_with_band(
         elf: &Elf64,
         rodata: Shdr,
         short_hash: &str,
-    ) -> Option<String> {
+        pre_read_band: Option<(u64, &[u8])>,
+    ) -> Option<(String, bool)> {
         if rodata.size < 40
             || rodata.size > MAX_CARGO_RODATA_BYTES
             || rodata.offset.checked_add(rodata.size)? > elf.file_len
@@ -1023,36 +1108,67 @@ mod linux_x86_64 {
             return None;
         }
         let needle: &[u8; 9] = short_hash.as_bytes().try_into().ok()?;
+        let (band_start, band_len) = match pre_read_band {
+            Some((s, b)) => (s, b.len()),
+            None => cargo_rodata_primary_band(rodata.size)?,
+        };
+        let band_end = band_start.checked_add(band_len as u64)?;
+        if band_end > rodata.size {
+            return None;
+        }
 
         let mut found: Option<[u8; 40]> = None;
-        const CARRY: usize = 39;
-        let alloc_len = usize::try_from(rodata.size.min(RODATA_CHUNK_BYTES as u64)).ok()? + CARRY;
-        let mut buf = vec![0u8; alloc_len];
-        let mut carry = 0usize;
-        let mut pos: u64 = 0;
+        match pre_read_band {
+            Some((_, band_buf)) => {
+                if !scan_cargo_commit_hash_slice(band_buf, needle, &mut found) {
+                    return None;
+                }
+            }
+            None => {
+                if !scan_cargo_rodata_range(elf, rodata, band_start, band_end, needle, &mut found)?
+                {
+                    return None;
+                }
+            }
+        }
 
-        while pos < rodata.size {
-            let to_read =
-                usize::try_from((rodata.size - pos).min(RODATA_CHUNK_BYTES as u64)).ok()?;
-            pread_exact(
-                &elf.file,
-                rodata.offset.checked_add(pos)?,
-                &mut buf[carry..carry + to_read],
-            )?;
-            let valid_len = carry + to_read;
-            if !scan_cargo_commit_hash_slice(&buf[..valid_len], needle, &mut found) {
+        if let Some(bytes) = found {
+            return std::str::from_utf8(&bytes)
+                .ok()
+                .map(|s| (s.to_owned(), true));
+        }
+
+        // Primary band missed: fail-closed full-section fallback over the
+        // uninspected prefix and suffix with 39-byte boundary overlap so a
+        // 40-byte hash straddling either band edge cannot be missed.
+        const CARRY: u64 = 39;
+        if band_start > 0 {
+            let prefix_end = band_start.saturating_add(CARRY).min(rodata.size);
+            if !scan_cargo_rodata_range(elf, rodata, 0, prefix_end, needle, &mut found)? {
                 return None;
             }
-            pos += to_read as u64;
-            if pos < rodata.size {
-                let keep = valid_len.min(CARRY);
-                buf.copy_within(valid_len - keep..valid_len, 0);
-                carry = keep;
+        }
+        if band_end < rodata.size {
+            let suffix_start = band_end.saturating_sub(CARRY);
+            if !scan_cargo_rodata_range(elf, rodata, suffix_start, rodata.size, needle, &mut found)?
+            {
+                return None;
             }
         }
 
         let bytes = found?;
-        std::str::from_utf8(&bytes).ok().map(str::to_owned)
+        std::str::from_utf8(&bytes)
+            .ok()
+            .map(|s| (s.to_owned(), false))
+    }
+
+    #[cfg(test)]
+    fn find_unique_cargo_commit_hash(
+        elf: &Elf64,
+        rodata: Shdr,
+        short_hash: &str,
+    ) -> Option<String> {
+        find_unique_cargo_commit_hash_with_band(elf, rodata, short_hash, None).map(|(h, _)| h)
     }
 
     /// Scan a `.bolt.org.rodata` / `.rodata` buffer for a unique
@@ -1321,14 +1437,21 @@ mod linux_x86_64 {
             let cargo_handle = sc.spawn(|| -> Option<(String, StatFingerprint)> {
                 let cargo_elf = Elf64::open(cargo_path.as_std_path())?;
                 let rodata = cargo_elf.find_section_by_name(".rodata")?;
-                fadvise_willneed(&cargo_elf.file, rodata.offset, rodata.size);
+                let (band_start, band_len) = cargo_rodata_primary_band(rodata.size)?;
+                let band_off = rodata.offset.checked_add(band_start)?;
+                fadvise_willneed(&cargo_elf.file, band_off, band_len as u64);
                 let cargo_comment = cargo_elf.read_comment()?;
+                let band_buf = pread_vec(&cargo_elf.file, cargo_elf.file_len, band_off, band_len)?;
                 let m = latch.wait()?;
                 if !bytes_contain(&cargo_comment, m.rustc_stamp.as_bytes()) {
                     return None;
                 }
-                let cargo_commit_hash =
-                    find_unique_cargo_commit_hash(&cargo_elf, rodata, &m.cshort)?;
+                let (cargo_commit_hash, _) = find_unique_cargo_commit_hash_with_band(
+                    &cargo_elf,
+                    rodata,
+                    &m.cshort,
+                    Some((band_start, &band_buf)),
+                )?;
                 Some((cargo_commit_hash, cargo_elf.stat))
             });
 
@@ -1901,6 +2024,135 @@ mod linux_x86_64 {
                     Some(std::str::from_utf8(h1).unwrap()),
                     "straddle offset_before_boundary={offset_before_boundary}"
                 );
+            }
+        }
+
+        #[test]
+        fn cargo_rodata_band_scan_hit_fallback_boundaries_and_uniqueness() {
+            let short = "f2d3ce0bd";
+            let h1 = b"f2d3ce0bd1111111111111111111111111111111";
+            let h2 = b"f2d3ce0bd2222222222222222222222222222222";
+            let h1_str = std::str::from_utf8(h1).unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let fake_path = tmp.path().join("fake-cargo-band");
+
+            let run_case = |data: &[u8]| -> Option<(String, bool)> {
+                std::fs::write(&fake_path, data).unwrap();
+                let (file, stat) = open_regular_file_no_symlink(&fake_path).unwrap();
+                let elf = Elf64 {
+                    file,
+                    file_len: data.len() as u64,
+                    stat,
+                    phoff: 0,
+                    phentsize: 0,
+                    phnum: 0,
+                    shdrs: Vec::new(),
+                    shstrtab: Vec::new(),
+                };
+                let rodata = Shdr {
+                    name_off: 0,
+                    sh_type: 1,
+                    offset: 0,
+                    size: data.len() as u64,
+                    link: 0,
+                    entsize: 0,
+                };
+                find_unique_cargo_commit_hash_with_band(&elf, rodata, short, None)
+            };
+
+            let total_len = 2 * 1024 * 1024 + 256 * 1024; // 2.25 MiB (like real cargo)
+            let (band_start_u64, band_len) = cargo_rodata_primary_band(total_len as u64).unwrap();
+            let band_start = band_start_u64 as usize;
+            let band_end = band_start + band_len;
+            assert!(band_start > 100_000);
+            assert!(band_len < total_len / 4);
+            assert!(band_end + RODATA_CHUNK_BYTES + 128 < total_len);
+
+            // 1. Unique hash inside primary band -> fast-path band hit.
+            let mut data = vec![b'.'; total_len];
+            let mid = band_start + band_len / 2;
+            data[mid..mid + 40].copy_from_slice(h1);
+            assert_eq!(run_case(&data), Some((h1_str.to_owned(), true)));
+
+            // Duplicate identical hash inside primary band -> still unique band hit.
+            data[band_start + 16..band_start + 56].copy_from_slice(h1);
+            assert_eq!(run_case(&data), Some((h1_str.to_owned(), true)));
+
+            // 2. Two distinct hashes inside primary band -> fail closed immediately.
+            data[band_end - 80..band_end - 40].copy_from_slice(h2);
+            assert_eq!(run_case(&data), None);
+
+            // 3. Band miss -> prefix fallback hit.
+            let mut prefix_only = vec![b'.'; total_len];
+            prefix_only[1234..1274].copy_from_slice(h1);
+            assert_eq!(run_case(&prefix_only), Some((h1_str.to_owned(), false)));
+
+            // 4. Band miss -> suffix fallback hit (including straddling a 1 MiB chunk boundary).
+            let mut suffix_only = vec![b'.'; total_len];
+            let suffix_start = band_end - 39;
+            let chunk_edge = suffix_start + RODATA_CHUNK_BYTES - 17;
+            suffix_only[chunk_edge..chunk_edge + 40].copy_from_slice(h1);
+            assert_eq!(run_case(&suffix_only), Some((h1_str.to_owned(), false)));
+
+            // 5. Hash straddling `band_start` and `band_end` boundaries -> caught by 39-byte overlap.
+            for straddle in [band_start - 15, band_end - 15] {
+                let mut s = vec![b'.'; total_len];
+                s[straddle..straddle + 40].copy_from_slice(h1);
+                assert_eq!(
+                    run_case(&s),
+                    Some((h1_str.to_owned(), false)),
+                    "straddle at {straddle}"
+                );
+            }
+
+            // 6. Cross-region fallback ambiguity (h1 in prefix, h2 in suffix) -> fail closed.
+            let mut cross_ambig = vec![b'.'; total_len];
+            cross_ambig[512..552].copy_from_slice(h1);
+            cross_ambig[total_len - 512..total_len - 472].copy_from_slice(h2);
+            assert_eq!(run_case(&cross_ambig), None);
+
+            // 7. Live installed rustup `cargo` binary hits the primary band directly.
+            let rustup_home = std::env::var_os("RUSTUP_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".rustup"))
+                });
+            if let Some(tc_root) = rustup_home.map(|h| h.join("toolchains"))
+                && let Ok(rd) = std::fs::read_dir(&tc_root)
+            {
+                let host = "x86_64-unknown-linux-gnu";
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if !name.ends_with(&format!("-{host}")) {
+                        continue;
+                    }
+                    let cargo_bin = ent.path().join("bin/cargo");
+                    if !cargo_bin.is_file() {
+                        continue;
+                    }
+                    let out = Command::new(&cargo_bin).arg("-vV").output().unwrap();
+                    if !out.status.success() {
+                        continue;
+                    }
+                    let vv = String::from_utf8(out.stdout).unwrap();
+                    let kv = super::super::super::parse_vv_kv(&vv);
+                    let Some(commit) = kv.get("commit-hash") else {
+                        continue;
+                    };
+                    if commit.len() != 40 {
+                        continue;
+                    }
+                    let elf = Elf64::open(&cargo_bin).unwrap();
+                    let rodata = elf.find_section_by_name(".rodata").unwrap();
+                    let (got, band_hit) =
+                        find_unique_cargo_commit_hash_with_band(&elf, rodata, &commit[..9], None)
+                            .unwrap_or_else(|| panic!("expected commit hash in {cargo_bin:?}"));
+                    assert_eq!(&got, commit);
+                    assert!(
+                        band_hit,
+                        "expected primary .rodata band hit for {name} ({cargo_bin:?})"
+                    );
+                }
             }
         }
 
