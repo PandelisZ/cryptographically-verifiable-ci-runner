@@ -1075,6 +1075,7 @@ pub(crate) struct PooledRo {
     path: Utf8PathBuf,
     file_id: Option<(u64, u64)>,
     has_all_four: bool,
+    from_rw: bool,
     conn: Option<rusqlite::Connection>,
 }
 
@@ -1091,6 +1092,19 @@ impl Drop for PooledRo {
         let Some(conn) = self.conn.take() else {
             return;
         };
+        if self.from_rw {
+            SHARED_RW.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(CachedRwConn {
+                        path: self.path.clone(),
+                        file_id: self.file_id,
+                        conn,
+                    });
+                }
+            });
+            return;
+        }
         let returned_to_scope = RO_SCOPE.with(|s| {
             let mut s = s.borrow_mut();
             if let Some(state) = s.as_mut()
@@ -1168,12 +1182,19 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
             path: path.to_owned(),
             file_id,
             has_all_four,
+            from_rw: false,
             conn: Some(conn),
         }));
     }
     let meta = match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             SHARED_RO.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.as_ref().is_some_and(|c| c.path == path) {
+                    *slot = None;
+                }
+            });
+            SHARED_RW.with(|cell| {
                 let mut slot = cell.borrow_mut();
                 if slot.as_ref().is_some_and(|c| c.path == path) {
                     *slot = None;
@@ -1189,11 +1210,42 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
                     *slot = None;
                 }
             });
+            SHARED_RW.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.as_ref().is_some_and(|c| c.path == path) {
+                    *slot = None;
+                }
+            });
             return Ok(None);
         }
         Ok(m) => m,
     };
     let file_id = sqlite_file_id_from_meta(&meta);
+    // Prefer an already-open RW connection cached on this thread (e.g. stashed
+    // by `BatchGuard::finish_without_checkpoint`, `record_post_serialize_meta`,
+    // or `push_impl`) so read-only queries share the exact same SQLite handle
+    // without opening a second fd or pinning WAL checkpoints.
+    let from_shared_rw = SHARED_RW.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let matches = slot
+            .as_ref()
+            .is_some_and(|c| c.path == path && c.file_id == file_id);
+        if matches { slot.take() } else { None }
+    });
+    if let Some(CachedRwConn {
+        path,
+        file_id,
+        conn,
+    }) = from_shared_rw
+    {
+        return Ok(Some(PooledRo {
+            path,
+            file_id,
+            has_all_four: true,
+            from_rw: true,
+            conn: Some(conn),
+        }));
+    }
     let from_shared = SHARED_RO.with(|cell| {
         let mut slot = cell.borrow_mut();
         let matches = slot
@@ -1219,19 +1271,11 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
             path,
             file_id,
             has_all_four,
+            from_rw: false,
             conn: Some(conn),
         }));
     }
     use rusqlite::OpenFlags;
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_URI;
-    let try_open = |spec: &str| -> rusqlite::Result<(rusqlite::Connection, bool, bool)> {
-        let c = rusqlite::Connection::open_with_flags(spec, flags)?;
-        c.busy_timeout(Duration::from_secs(5))?;
-        let (has_meta, has_all_four) = sqlite_ro_tables(&c)?;
-        Ok((c, has_meta, has_all_four))
-    };
     let uri = |immutable: bool| {
         let mut p = String::from("file:");
         for ch in path.as_str().chars() {
@@ -1247,13 +1291,43 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
         }
         p
     };
-    let (conn, has_meta, has_all_four) = match try_open(&uri(false)) {
-        Ok(o) => o,
-        Err(first) => try_open(&uri(true)).map_err(|second| {
-            GitError::Store(format!(
-                "cannot open {path} read-only: {first} (and as an immutable file: {second})"
-            ))
-        })?,
+    let rw_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let try_open_rw = |spec: &str| -> rusqlite::Result<(rusqlite::Connection, bool, bool)> {
+        let c = rusqlite::Connection::open_with_flags(spec, rw_flags)?;
+        let _ = c.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
+        c.busy_timeout(Duration::from_secs(5))?;
+        c.pragma_update(None, "query_only", true)?;
+        let (has_meta, has_all_four) = sqlite_ro_tables(&c)?;
+        Ok((c, has_meta, has_all_four))
+    };
+    let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let try_open_ro = |spec: &str| -> rusqlite::Result<(rusqlite::Connection, bool, bool)> {
+        let c = rusqlite::Connection::open_with_flags(spec, ro_flags)?;
+        c.busy_timeout(Duration::from_secs(5))?;
+        let (has_meta, has_all_four) = sqlite_ro_tables(&c)?;
+        Ok((c, has_meta, has_all_four))
+    };
+    let base_uri = uri(false);
+    let (conn, has_meta, has_all_four, opened_rw) = match try_open_rw(&base_uri) {
+        Ok((c, has_meta, has_all_four)) => (c, has_meta, has_all_four, true),
+        Err(_) => match try_open_ro(&base_uri) {
+            Ok((c, has_meta, has_all_four)) => (c, has_meta, has_all_four, false),
+            Err(first) => {
+                let (c, has_meta, has_all_four) = try_open_ro(&uri(true)).map_err(|second| {
+                    GitError::Store(format!(
+                        "cannot open {path} read-only: {first} (and as an immutable file: {second})"
+                    ))
+                })?;
+                (c, has_meta, has_all_four, false)
+            }
+        },
     };
     if !has_meta || (require_all_four && !has_all_four) {
         return Ok(None);
@@ -1262,6 +1336,7 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
         path: path.to_owned(),
         file_id,
         has_all_four,
+        from_rw: opened_rw && has_all_four,
         conn: Some(conn),
     }))
 }
@@ -1466,6 +1541,14 @@ impl BatchGuard {
                 BatchCompactOutcome::NeedsStoreCompact(None)
             }
         };
+        if matches!(outcome, BatchCompactOutcome::Done(_)) {
+            let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
+            AttestStore::stash_rw(path, db);
+        }
         Ok((warnings, outcome))
     }
 
@@ -1500,6 +1583,11 @@ impl BatchGuard {
             return Err(GitError::Store(why));
         }
         if !open {
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
+            AttestStore::stash_rw(path, db);
             return Ok(Vec::new());
         }
         let _s = vci_core::span!(
@@ -1532,16 +1620,25 @@ impl BatchGuard {
             // stayed, and the next vci to open the store read all of it first.
             AttestStore::clear_ro_scope();
             AttestStore::checkpoint_wal_durable(&path, &db, sync_deferred);
+            let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
+            AttestStore::stash_rw(path, db);
         } else {
             if sync_deferred {
                 let _ = db.pragma_update(None, "synchronous", "NORMAL");
             }
             // Prevent SQLite from running an implicit close-checkpoint when
-            // `db` drops as the last open connection.
+            // `db` drops as the last open connection, and stash `db` so an
+            // immediately following `push_impl` shares the same handle.
+            AttestStore::clear_ro_scope();
             let _ = db.set_db_config(
                 rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
                 true,
             );
+            AttestStore::stash_rw(path, db);
         }
         Ok(warnings)
     }
@@ -4184,32 +4281,22 @@ impl<'a> AttestStore<'a> {
             }
             None => {}
         }
-        let mut db = self.db_rw_keeping_ro()?;
-        if db.as_ref().is_some_and(|(_, c)| !Self::db_schema_ready(c)) {
-            db = None;
-        }
         let email = self.config_email();
-        let (db, lazy_init, needs_schema_init, session_lock) = if db.is_some() {
-            (db, false, false, None)
-        } else if !self.has_store_file() {
-            // Empty repository: defer creating `git-meta.sqlite` until the
-            // first write inside `in_batch`, where `open_db_rw_for_bulk`
-            // creates the v6 schema and writes all batch rows in ONE
-            // transaction + ONE durable checkpoint (3 fsyncs, no Session::open).
-            (None, true, false, None)
-        } else {
-            let (path, conn, needs_schema_init, lock) = self.open_db_rw_for_bulk()?;
-            (Some((path, conn)), false, needs_schema_init, lock)
-        };
+        // Defer taking/opening the RW SQLite connection until the first write
+        // inside `in_batch`. Read-only queries run between `batch()` and the
+        // first write (e.g. `collect_objects`'s `gc_keys` scan inside
+        // `drop_superseded`'s `gc_batch`) can then reuse `SHARED_RW` directly
+        // without opening a second SQLite handle, and zero-write batches cost
+        // zero SQLite work.
         BATCH.with(|b| {
             *b.borrow_mut() = Some(BatchConns {
                 root: root.clone(),
                 email,
                 session: None,
-                db,
-                lazy_init,
-                needs_schema_init,
-                session_lock,
+                db: None,
+                lazy_init: true,
+                needs_schema_init: false,
+                session_lock: None,
                 depth: 1,
                 open: false,
                 sync_deferred: false,
@@ -6869,6 +6956,7 @@ impl<'a> AttestStore<'a> {
     }
 
     fn stash_rw(path: Utf8PathBuf, conn: rusqlite::Connection) {
+        let _ = conn.pragma_update(None, "query_only", true);
         let file_id = std::fs::metadata(&path)
             .ok()
             .and_then(|m| sqlite_file_id_from_meta(&m));
@@ -6901,6 +6989,11 @@ impl<'a> AttestStore<'a> {
             return;
         };
         Self::checkpoint_wal_durable(&path, &db, false);
+        let _ = db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
+        Self::stash_rw(path, db);
     }
 
     /// Whether `db` has finished `git-meta-lib`'s schema migrations (current
@@ -7083,9 +7176,33 @@ impl<'a> AttestStore<'a> {
         GitError,
     > {
         Self::clear_ro_scope();
-        Self::clear_rw_cache();
         let path = self.db_path()?;
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 8192) {
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() > 8192
+        {
+            let file_id = sqlite_file_id_from_meta(&meta);
+            let cached = SHARED_RW.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                let matches = slot
+                    .as_ref()
+                    .is_some_and(|c| c.path == path && c.file_id == file_id);
+                if matches { slot.take() } else { None }
+            });
+            if let Some(CachedRwConn { path, conn, .. }) = cached {
+                let _ = conn.set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    false,
+                );
+                conn.pragma_update(None, "query_only", false)
+                    .map_err(|e| sql_err(&path, e))?;
+                let sync = store_sync_mode();
+                conn.pragma_update(None, "synchronous", sync)
+                    .map_err(|e| sql_err(&path, e))?;
+                if Self::db_schema_ready(&conn) {
+                    return Ok((path, conn, false, None, None));
+                }
+            }
+            Self::clear_rw_cache();
             let db = rusqlite::Connection::open(&path).map_err(|e| sql_err(&path, e))?;
             db.busy_timeout(Duration::from_secs(5))
                 .map_err(|e| sql_err(&path, e))?;
@@ -7104,6 +7221,8 @@ impl<'a> AttestStore<'a> {
                     return Ok((path, db, false, None, None));
                 }
             }
+        } else {
+            Self::clear_rw_cache();
         }
 
         let lock = self.lock_file(self.store_dir()?.join(SESSION_LOCK))?;
@@ -7202,6 +7321,12 @@ impl<'a> AttestStore<'a> {
             if matches { slot.take() } else { None }
         });
         if let Some(CachedRwConn { path, conn, .. }) = cached {
+            let _ = conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                false,
+            );
+            conn.pragma_update(None, "query_only", false)
+                .map_err(|e| sql_err(&path, e))?;
             let sync = store_sync_mode();
             conn.pragma_update(None, "synchronous", sync)
                 .map_err(|e| sql_err(&path, e))?;
@@ -8661,9 +8786,15 @@ impl<'a> AttestStore<'a> {
         }
         if checkpoint_after {
             Self::checkpoint_wal_durable(&path, &db, restore_sync);
+            let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
         } else if restore_sync {
             let _ = db.pragma_update(None, "synchronous", "NORMAL");
         }
+        Self::stash_rw(path, db);
     }
 
     /// Point the store's rows for `entries` (key -> blob id in `commit`'s
@@ -9597,6 +9728,25 @@ impl<'a> AttestStore<'a> {
     /// Configure [`NO_LAZY_FETCH_REMOTE`] as the repository's promisor
     /// remote unless it is (see the module docs).
     fn ensure_no_lazy_fetch_remote(&self) -> Result<(), GitError> {
+        let section = format!("remote.{NO_LAZY_FETCH_REMOTE}");
+        if let Some(val) =
+            crate::gix_read::config_get(self.repo.root(), &format!("{section}.promisor"))
+        {
+            if val.as_deref() == Some("true") {
+                return Ok(());
+            }
+            self.config_set_entries(&[
+                ("remote", Some(NO_LAZY_FETCH_REMOTE), "skipFetchAll", "true"),
+                (
+                    "remote",
+                    Some(NO_LAZY_FETCH_REMOTE),
+                    "skipDefaultUpdate",
+                    "true",
+                ),
+                ("remote", Some(NO_LAZY_FETCH_REMOTE), "promisor", "true"),
+            ])?;
+            return Ok(());
+        }
         let root = self.repo.root().to_owned();
         let stamp = config_stamp(self.repo);
         if let Some(stamp) = stamp.as_ref()
@@ -9610,7 +9760,6 @@ impl<'a> AttestStore<'a> {
         {
             return Ok(());
         }
-        let section = format!("remote.{NO_LAZY_FETCH_REMOTE}");
         if self.config_get(&format!("{section}.promisor"))?.as_deref() == Some("true") {
             if let Some(before) = stamp
                 && config_stamp(self.repo).as_ref() == Some(&before)
@@ -10064,6 +10213,11 @@ impl<'a> AttestStore<'a> {
 
     /// The metadata namespace (`meta.namespace`, default `meta`).
     fn namespace(&self) -> Result<String, GitError> {
+        if let Some(val) = crate::gix_read::config_get(self.repo.root(), "meta.namespace") {
+            return Ok(val
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "meta".to_owned()));
+        }
         let root = self.repo.root().to_owned();
         let stamp = config_stamp(self.repo);
         if let Some(stamp) = stamp.as_ref()
@@ -10157,6 +10311,9 @@ impl<'a> AttestStore<'a> {
 
     /// `(name, url, meta, side)` for every configured remote.
     fn remotes(&self) -> Result<Vec<(String, String, bool, bool)>, GitError> {
+        if let Some(remotes) = crate::gix_read::remotes_config(self.repo.root()) {
+            return Ok(remotes);
+        }
         let root = self.repo.root().to_owned();
         let stamp = config_stamp(self.repo);
         if let Some(stamp) = stamp.as_ref()
@@ -10336,6 +10493,20 @@ impl<'a> AttestStore<'a> {
         ];
         if side {
             entries.push(("remote", Some(name.as_str()), "metaside", "true"));
+        }
+        if self
+            .config_get(&format!("remote.{NO_LAZY_FETCH_REMOTE}.promisor"))?
+            .as_deref()
+            != Some("true")
+        {
+            entries.push(("remote", Some(NO_LAZY_FETCH_REMOTE), "skipFetchAll", "true"));
+            entries.push((
+                "remote",
+                Some(NO_LAZY_FETCH_REMOTE),
+                "skipDefaultUpdate",
+                "true",
+            ));
+            entries.push(("remote", Some(NO_LAZY_FETCH_REMOTE), "promisor", "true"));
         }
         self.config_set_entries(&entries)?;
         Ok(name)

@@ -36,7 +36,6 @@ use crate::gix_read;
 const AGENT: &str = "git/2.43.0";
 const TOMBSTONE_CHUNK: usize = 4096;
 const BLOB_FETCH_CHUNK: usize = 4000;
-const LOCAL_PIPELINE_REQ_MAX: usize = 32 * 1024;
 const MAX_IN_MEMORY_PACK_OBJ_BYTES: u64 = 64 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -1778,82 +1777,96 @@ fn local_cold_fetch(
         }
 
         if caps.filter && caps.shallow {
-            // 2 & 3. Pipeline tip+tree (`deepen 1, blob:none`) and ancestor
-            // commits (`tree:0`) onto `upload-pack`'s stdin together (~300 B,
-            // well under the OS pipe buffer) so `upload-pack` starts the
-            // second pack immediately after the first. Both responses are read
-            // BEFORE touching config or indexing `tip_pack`: if the server
-            // refuses tree filters (`uploadpackfilter.tree.allow = false`),
-            // returning `None` leaves the repo untouched for the fallback
-            // `git fetch`.
+            // 2. Fetch tip commit + tip trees (`deepen 1, blob:none`) first,
+            // then decode `tip_pack` once in memory to learn whether `tip` has
+            // parents, capture the complete `ls-tree -r -z` listing, and learn
+            // every missing tombstone blob OID before issuing the second pack
+            // command:
+            // - Single-commit history (`!info.has_parents`): skip `tree:0`
+            //   completely, fetching only missing tombstones (if any).
+            // - Multi-commit history with missing tombstones: combine ancestor
+            //   commits (`tree:0`) and explicit tombstone blob `want`s into ONE
+            //   `pack-objects` pass (`want <tip>` + `want <tomb>...` + `filter
+            //   tree:0`), eliminating the third `pack-objects` spawn while
+            //   returning the exact same object set.
+            // Both responses are read BEFORE touching config or indexing
+            // `tip_pack`: if the server refuses tree filters
+            // (`uploadpackfilter.tree.allow = false`), returning `None` leaves
+            // the repo untouched for the fallback `git fetch`.
             let tip_req = fetch_request(&caps, &[tip.as_str()], Some(1), Some("blob:none"));
-            let commits_req = fetch_request(&caps, &[tip.as_str()], None, Some("tree:0"));
             stdin.write_all(&tip_req).ok()?;
-            stdin.write_all(&commits_req).ok()?;
             stdin.flush().ok()?;
             let tip_pack = read_fetch_pack_stream(&mut reader)?;
-            let commits_pack = read_fetch_pack_stream(&mut reader)?;
 
-            // Decode `tip_pack` once in memory to learn whether `tip` has
-            // parents, capture the complete `ls-tree -r -z` listing (avoiding a
-            // second ODB tree walk in `fetch.complete_tip_tree`), and pipeline
-            // missing tombstone blobs onto `upload-pack`'s stdin so the remote
-            // builds the tombstone pack concurrently with local `index-pack`.
             let tip_info = inspect_tip_pack(&tip_pack, &tip);
-            let mut pipelined_tombstones = false;
             let mut tombstones_already_known = false;
-            if fetch_tombstones
-                && let Some(info) = &tip_info
-                && let Some(missing) = missing_tombstone_oids_from_set(root, &info.tombstones)
-            {
-                if missing.is_empty() {
+            let mut inline_tomb_wants: Vec<String> = Vec::new();
+            if fetch_tombstones && let Some(info) = &tip_info {
+                if info.tombstones.is_empty() {
                     tombstones_already_known = true;
-                } else if missing.len() <= TOMBSTONE_CHUNK {
-                    let wants: Vec<&str> = missing.iter().map(String::as_str).collect();
-                    let tomb_req = fetch_request_blobs(&caps, &wants);
-                    if tomb_req.len() <= LOCAL_PIPELINE_REQ_MAX
-                        && stdin.write_all(&tomb_req).is_ok()
-                        && stdin.flush().is_ok()
-                    {
-                        pipelined_tombstones = true;
+                } else if have_commits.is_empty() && info.tombstones.len() <= TOMBSTONE_CHUNK {
+                    // Cold fetch with no prior metadata commits: avoid opening
+                    // the code repository's pack indexes before issuing the
+                    // combined `tree:0` + tombstone request; the small JSON
+                    // tombstone blobs are folded into the second pack at zero
+                    // extra round trips.
+                    inline_tomb_wants = info.tombstones.iter().cloned().collect();
+                } else if let Some(missing) =
+                    missing_tombstone_oids_from_set(root, &info.tombstones)
+                {
+                    if missing.is_empty() {
                         tombstones_already_known = true;
+                    } else if missing.len() <= TOMBSTONE_CHUNK {
+                        inline_tomb_wants = missing;
                     }
+                }
+            }
+
+            let need_commits = tip_info.as_ref().is_none_or(|i| i.has_parents);
+            let mut second_pack: Option<Vec<u8>> = None;
+            let mut second_is_commits_or_combined = false;
+            let mut tombstones_fetched = false;
+
+            if need_commits {
+                let req = if !inline_tomb_wants.is_empty() {
+                    let mut wants: Vec<&str> = Vec::with_capacity(1 + inline_tomb_wants.len());
+                    wants.push(tip.as_str());
+                    wants.extend(inline_tomb_wants.iter().map(String::as_str));
+                    tombstones_fetched = true;
+                    tombstones_already_known = true;
+                    fetch_request_with_haves(
+                        caps.object_format_sha1,
+                        &wants,
+                        &[],
+                        None,
+                        Some("tree:0"),
+                        false,
+                    )
+                } else {
+                    fetch_request(&caps, &[tip.as_str()], None, Some("tree:0"))
+                };
+                stdin.write_all(&req).ok()?;
+                stdin.flush().ok()?;
+                second_pack = Some(read_fetch_pack_stream(&mut reader)?);
+                second_is_commits_or_combined = true;
+            } else if !inline_tomb_wants.is_empty() {
+                let wants: Vec<&str> = inline_tomb_wants.iter().map(String::as_str).collect();
+                let tomb_req = fetch_request_blobs(&caps, &wants);
+                if stdin.write_all(&tomb_req).is_ok()
+                    && stdin.flush().is_ok()
+                    && let Some(tp) = read_fetch_pack_stream(&mut reader)
+                {
+                    second_pack = Some(tp);
+                    tombstones_fetched = true;
+                    tombstones_already_known = true;
                 }
             }
 
             ensure_promisor().ok()?;
 
-            // Merge `tip_pack` + `commits_pack` while `upload-pack` builds any
-            // pipelined `tomb_pack` concurrently, carrying pre-computed `.idx`
-            // entries and decoded tombstone blobs so `.pack`+`.idx` persist in
-            // one pass with zero re-decompression.
-            let mut merger = tip_info.as_ref().and_then(|info| {
-                if !info.has_parents && !pipelined_tombstones {
-                    return None;
-                }
-                let mut m = ColdPackMerger::from_tip_pack_preindexed(
-                    &tip_pack,
-                    &info.oid_to_offset,
-                    &info.idx_entries,
-                    info.has_blobs,
-                    &info.decoded_blobs,
-                    commits_pack.len(),
-                )?;
-                if info.has_parents {
-                    m.append_dedup_inner(&commits_pack, fetch_tombstones)?;
-                }
-                Some(m)
-            });
-
-            let tomb_pack = if pipelined_tombstones {
-                read_fetch_pack_stream(&mut reader)
-            } else {
-                None
-            };
-
             let mut tombstone_blobs: HashMap<String, Vec<u8>> = HashMap::new();
             let merged_indexed = if let Some(info) = &tip_info {
-                if !info.has_parents && tomb_pack.is_none() {
+                if second_pack.is_none() {
                     let pre = PreindexedPack {
                         pack: tip_pack.clone(),
                         idx_entries: info.idx_entries.clone(),
@@ -1868,28 +1881,33 @@ fn local_cold_fetch(
                         None => Some(false),
                     }
                 } else {
-                    merger
-                        .take()
-                        .and_then(|mut m| {
-                            if let Some(tp) = &tomb_pack {
-                                if !m.has_blobs {
-                                    m.append_disjoint_and_collect(tp, fetch_tombstones)?;
-                                } else {
-                                    m.append_dedup_inner(tp, fetch_tombstones)?;
-                                }
-                            }
-                            m.finalize_preindexed()
-                        })
-                        .map(|pre| {
-                            if let Some(blobs) =
-                                persist_preindexed_or_index(root, pre, true, sync, index_pack)
-                            {
-                                tombstone_blobs = blobs;
-                                true
-                            } else {
-                                false
-                            }
-                        })
+                    let second = second_pack.as_deref().unwrap_or(&[]);
+                    ColdPackMerger::from_tip_pack_preindexed(
+                        &tip_pack,
+                        &info.oid_to_offset,
+                        &info.idx_entries,
+                        info.has_blobs,
+                        &info.decoded_blobs,
+                        second.len(),
+                    )
+                    .and_then(|mut m| {
+                        if !second_is_commits_or_combined && !m.has_blobs {
+                            m.append_disjoint_and_collect(second, fetch_tombstones)?;
+                        } else {
+                            m.append_dedup_inner(second, fetch_tombstones)?;
+                        }
+                        m.finalize_preindexed()
+                    })
+                    .map(|pre| {
+                        if let Some(blobs) =
+                            persist_preindexed_or_index(root, pre, true, sync, index_pack)
+                        {
+                            tombstone_blobs = blobs;
+                            true
+                        } else {
+                            false
+                        }
+                    })
                 }
             } else {
                 None
@@ -1899,38 +1917,37 @@ fn local_cold_fetch(
                 None => std::thread::scope(|scope| {
                     let tip_handle =
                         scope.spawn(|| index_non_empty_pack(&tip_pack, true, index_pack));
-                    let commits_handle =
-                        tip_info.as_ref().is_some_and(|i| i.has_parents).then(|| {
-                            scope.spawn(|| index_non_empty_pack(&commits_pack, true, index_pack))
-                        });
-                    if let Some(tp) = &tomb_pack {
-                        let _ = index_tomb_pack_collecting_blobs(
+                    let second_ok = match second_pack.as_deref() {
+                        Some(sp) if tombstones_fetched => index_tomb_pack_collecting_blobs(
                             root,
-                            tp,
+                            sp,
                             sync,
                             index_pack,
                             &mut tombstone_blobs,
-                        );
-                    }
-                    let tip_ok = tip_handle.join().ok().flatten().is_some();
-                    let commits_ok = match commits_handle {
-                        Some(h) => h.join().ok().flatten().is_some(),
-                        None => true,
+                        )
+                        .is_some(),
+                        Some(sp) if tip_info.as_ref().is_some_and(|i| i.has_parents) => {
+                            index_non_empty_pack(sp, true, index_pack).is_some()
+                        }
+                        _ => true,
                     };
-                    tip_ok && commits_ok
+                    let tip_ok = tip_handle.join().ok().flatten().is_some();
+                    tip_ok && second_ok
                 }),
             };
             if !indexed {
                 return None;
             }
-            if tip_info.is_none() {
+            if tip_info.is_none()
+                && let Some(commits_pack) = second_pack.as_deref()
+            {
                 let info = gix_read::commit_info(root, &tip)??;
                 if !info.parents.is_empty() {
-                    index_non_empty_pack(&commits_pack, true, index_pack)?;
+                    index_non_empty_pack(commits_pack, true, index_pack)?;
                 }
             }
 
-            if !pipelined_tombstones
+            if !tombstones_fetched
                 && fetch_tombstones
                 && !tombstones_already_known
                 && let Some(missing) = missing_tombstone_oids(root, &tip)
