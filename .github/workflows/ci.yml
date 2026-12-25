@@ -1975,24 +1975,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
-      # Exact-hit prebuilt binary fast path: when vci-core and vci-adapter
-      # sources are unchanged we restore the two test binaries directly (~9 MB
-      # zstd) and skip rustup update + rust-cache + ws-cache + cargo
-      # compilation; vci-adapter's cargo unit tests use the runner's
-      # preinstalled stable rustc/cargo directly.
-      - name: Prepare prebuilt unit-linux binary cache key
-        id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v1 --unit-linux >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
-        id: bins-cache
-        with:
-          path: |
-            target/debug/.vci-ci-unit-adapter
-            target/debug/.vci-ci-unit-core
-          key: ${{ steps.bins-key.outputs.key }}
       - name: Configure minimal rustup profile
         id: rustup-minimal
-        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           if command -v rustup >/dev/null 2>&1; then
@@ -2017,14 +2001,28 @@ jobs:
             fi
           fi
       - uses: actions/cache@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
+        if: steps.rustup-minimal.outputs.cache_key != ''
         with:
           path: |
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+      # Exact-hit prebuilt binary fast path: unit-linux still needs the pinned
+      # stable rustup toolchain above (cargo::toolchain unit tests inspect its
+      # sysroot layout directly), but when vci-core and vci-adapter sources are
+      # unchanged we restore the two test binaries directly (~9 MB zstd) and
+      # skip rust-cache + ws-cache + cargo compilation.
+      - name: Prepare prebuilt unit-linux binary cache key
+        id: bins-key
+        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v1 --unit-linux >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bins-cache
+        with:
+          path: |
+            target/debug/.vci-ci-unit-adapter
+            target/debug/.vci-ci-unit-core
+          key: ${{ steps.bins-key.outputs.key }}
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -2178,9 +2176,9 @@ jobs:
           # behind cargo unit tests.
           "$adapter_bin" nodetest:: --test-threads=4 >"$out_nodetest" 2>&1 &
           p_nodetest=$!
-          "$adapter_bin" golang:: --skip nodetest:: --test-threads=4 >"$out_golang" 2>&1 &
+          "$adapter_bin" golang:: --skip nodetest:: --test-threads=3 >"$out_golang" 2>&1 &
           p_golang=$!
-          "$adapter_bin" --skip nodetest:: --skip golang:: --test-threads=4 >"$out_adapter_rest" 2>&1 &
+          "$adapter_bin" --skip nodetest:: --skip golang:: --test-threads=2 >"$out_adapter_rest" 2>&1 &
           p_adapter_rest=$!
           "$core_bin" --test-threads=2 >"$out_core" 2>&1 &
           p_core=$!
