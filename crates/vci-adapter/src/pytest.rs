@@ -600,6 +600,16 @@ pub struct PytestAdapter {
     /// `uv.toml`/`pyproject.toml` from `project_dir` through `stop_root` contain
     /// no `uv` config or `python-install-dir` override.
     uv_config_clean_to_stop: Mutex<Option<(String, Utf8PathBuf)>>,
+    /// Best-effort background cache-write threads joined on `Drop` so cold
+    /// probes return immediately without leaking temporary files or dropping
+    /// cache updates before process exit.
+    pending_cache_writes: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for PytestAdapter {
+    fn drop(&mut self) {
+        self.join_pending_cache_writes();
+    }
 }
 
 fn utf8_tmp(t: &tempfile::TempDir) -> Result<Utf8PathBuf, AdapterError> {
@@ -711,7 +721,45 @@ impl PytestAdapter {
             uv_python_dir_memo: Mutex::new(None),
             probe_verified_venv: Mutex::new(None),
             uv_config_clean_to_stop: Mutex::new(None),
+            pending_cache_writes: Mutex::new(Vec::new()),
         }
+    }
+
+    fn spawn_cache_write(&self, work: impl FnOnce() + Send + 'static) {
+        match std::thread::Builder::new()
+            .name("vci-pytest-cache".into())
+            .spawn(work)
+        {
+            Ok(handle) => {
+                if let Ok(mut pending) = self.pending_cache_writes.lock() {
+                    pending.push(handle);
+                } else {
+                    let _ = handle.join();
+                }
+            }
+            Err(_) => {
+                // Thread spawn failed (e.g. OS thread limit): best-effort cache
+                // persistence is skipped rather than failing the probe.
+            }
+        }
+    }
+
+    fn join_pending_cache_writes(&self) {
+        let handles = {
+            let mut guard = self
+                .pending_cache_writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_pending_cache_writes(&self) {
+        self.join_pending_cache_writes();
     }
 
     fn uv_config_env_key(env: &ChildEnv) -> String {
@@ -944,98 +992,134 @@ impl PytestAdapter {
             Option<NativeBinaryIdentity>,
             Option<PrecomputedProbeWriteData>,
         );
-        let (probe_res, managed_dir) = std::thread::scope(|s| {
-            let uv_dir_handle = s.spawn(|| self.uv_python_dir_with_uv_bin(env, known_uv_bin));
-            let res: Result<ColdProbeOutcome, AdapterError> =
-                if let Some((probe, line, deps, py_bin, precomputed)) = self
-                    .try_direct_venv_probe_full(
-                        env,
-                        known_uv_bin,
-                        preloaded_inputs,
-                        &external_roots,
-                    )
-                {
-                    Ok((probe, line, Some(deps), py_bin, Some(precomputed)))
-                } else {
-                    let tmp = match tempfile::Builder::new().prefix("vci-probe-").tempdir() {
-                        Ok(t) => t,
-                        Err(e) => return (Err(e.into()), uv_dir_handle.join().ok().flatten()),
-                    };
-                    let script = match utf8_tmp(&tmp) {
-                        Ok(p) => p.join("vci_probe.py"),
-                        Err(e) => return (Err(e), uv_dir_handle.join().ok().flatten()),
-                    };
-                    if let Err(e) = std::fs::write(&script, PROBE_SCRIPT) {
-                        return (Err(e.into()), uv_dir_handle.join().ok().flatten());
-                    }
-                    let mut cmd = self.probe_cmd(env, &script);
-                    let _s =
-                        vci_core::span!(info, "vci.adapter.tool", tool = "uv run python (probe)");
-                    match cmd.output().map_err(|e| self.not_installed(e)) {
-                        Err(e) => Err(e),
-                        Ok(out) if !out.status.success() => Err(AdapterError::Command {
-                            cmd: describe(&cmd),
-                            status: out.status.to_string(),
-                            stderr: String::from_utf8_lossy(&out.stderr).trim_end().to_owned(),
+        let run_cold_probe = || -> Result<ColdProbeOutcome, AdapterError> {
+            if let Some((probe, line, deps, py_bin, precomputed)) = self.try_direct_venv_probe_full(
+                env,
+                known_uv_bin,
+                preloaded_inputs,
+                &external_roots,
+            ) {
+                return Ok((probe, line, Some(deps), py_bin, Some(precomputed)));
+            }
+            let tmp = tempfile::Builder::new().prefix("vci-probe-").tempdir()?;
+            let script = utf8_tmp(&tmp)?.join("vci_probe.py");
+            std::fs::write(&script, PROBE_SCRIPT)?;
+            let mut cmd = self.probe_cmd(env, &script);
+            let _s = vci_core::span!(info, "vci.adapter.tool", tool = "uv run python (probe)");
+            match cmd.output().map_err(|e| self.not_installed(e)) {
+                Err(e) => Err(e),
+                Ok(out) if !out.status.success() => Err(AdapterError::Command {
+                    cmd: describe(&cmd),
+                    status: out.status.to_string(),
+                    stderr: String::from_utf8_lossy(&out.stderr).trim_end().to_owned(),
+                }),
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let line_opt = stdout
+                        .lines()
+                        .rev()
+                        .find_map(|l| l.strip_prefix("VCI-PROBE "))
+                        .map(str::to_owned);
+                    match line_opt {
+                        None => Err(AdapterError::Parse {
+                            what: "python environment probe".into(),
+                            detail: format!("no VCI-PROBE line in {stdout:?}"),
                         }),
-                        Ok(out) => {
-                            let stdout = String::from_utf8_lossy(&out.stdout);
-                            let line_opt = stdout
+                        Some(line) => {
+                            let deps = stdout
                                 .lines()
                                 .rev()
-                                .find_map(|l| l.strip_prefix("VCI-PROBE "))
-                                .map(str::to_owned);
-                            match line_opt {
-                                None => Err(AdapterError::Parse {
-                                    what: "python environment probe".into(),
-                                    detail: format!("no VCI-PROBE line in {stdout:?}"),
-                                }),
-                                Some(line) => {
-                                    let deps = stdout
-                                        .lines()
-                                        .rev()
-                                        .find_map(|l| l.strip_prefix("VCI-PROBE-DEPS "))
-                                        .and_then(|d| {
-                                            serde_json::from_str::<PytestProbeDeps>(d).ok()
-                                        });
-                                    parse_probe(&line).map(|p| (p, line, deps, None, None))
-                                }
-                            }
+                                .find_map(|l| l.strip_prefix("VCI-PROBE-DEPS "))
+                                .and_then(|d| serde_json::from_str::<PytestProbeDeps>(d).ok());
+                            parse_probe(&line).map(|p| (p, line, deps, None, None))
                         }
                     }
-                };
-            let managed = uv_dir_handle.join().ok().flatten();
-            (res, managed)
-        });
+                }
+            }
+        };
+        // Avoid spawning a worker thread when the pure-Rust `uv python dir`
+        // fast path resolves inline (~0.02 ms); only overlap on a scoped
+        // thread when we would otherwise shell out to `uv python dir`.
+        let (probe_res, managed_dir) = if let Some(fast_managed) =
+            self.fast_path_uv_python_dir(env, known_uv_bin)
+        {
+            (run_cold_probe(), Some(fast_managed))
+        } else {
+            std::thread::scope(|s| {
+                let uv_dir_handle = s.spawn(|| self.uv_python_dir_with_uv_bin(env, known_uv_bin));
+                let res = run_cold_probe();
+                let managed = uv_dir_handle.join().ok().flatten();
+                (res, managed)
+            })
+        };
         self.store_uv_python_dir_memo(env, managed_dir);
 
-        let (probe, line, deps_opt, py_bin, precomputed) = probe_res?;
-        if let Some(ref keys) = cache_keys
+        let (probe, line, deps_opt, py_bin, mut precomputed) = probe_res?;
+        let deferred_direct = precomputed
+            .as_mut()
+            .and_then(|p| p.deferred_direct_venv.take());
+        let has_probe_cache_write = cache_keys.is_some()
             && (!portable_dirs.is_empty() || !local_dirs.is_empty())
-            && let Some(ref deps) = deps_opt
-            && let Some((cache_path, resolved)) = write_pytest_probe_cache_with_fallback_and_py_bin(
-                &portable_dirs,
-                &local_dirs,
-                keys,
-                &line,
-                deps,
-                py_bin.as_ref(),
-                precomputed.as_ref(),
-            )
-            && let Some(skey) = stat_key.as_deref()
-            && !stat_dirs.is_empty()
-        {
-            self.write_pytest_probe_stat_cache_from_entry(
-                &stat_dirs,
-                skey,
-                env,
-                &cache_path,
-                &resolved,
-                Some(&keys.uv_bin),
-                git_repo,
-                keys.input_stats.as_ref(),
-                keys.uv_config_clean,
-            );
+            && deps_opt.is_some();
+        if let Some(def) = deferred_direct {
+            let project_dir = self.project_dir.clone();
+            let git_repo_owned = git_repo.cloned();
+            let env_owned = env.clone();
+            let probe_for_bg = probe.clone();
+            self.spawn_cache_write(move || {
+                if let Some(base_write) = def.base_interp_write {
+                    write_base_interp_cache(
+                        &base_write.base_dirs,
+                        &base_write.bkey,
+                        &probe_for_bg,
+                        &base_write.deps,
+                        &base_write.py_bin,
+                        &def.venv.canon_venv,
+                        Some(&base_write.dir_fps),
+                    );
+                }
+                if let Some(task) = def.direct_venv_task {
+                    task.execute(&project_dir, git_repo_owned.as_ref(), &env_owned, &def.venv);
+                }
+            });
+        }
+        if has_probe_cache_write {
+            let project_dir = self.project_dir.clone();
+            let git_repo_owned = git_repo.cloned();
+            let env_owned = env.clone();
+            let uv_owned = self.uv.clone();
+            self.spawn_cache_write(move || {
+                if let Some(keys) = cache_keys
+                    && (!portable_dirs.is_empty() || !local_dirs.is_empty())
+                    && let Some(deps) = deps_opt
+                    && let Some((cache_path, resolved)) =
+                        write_pytest_probe_cache_with_fallback_and_py_bin(
+                            &portable_dirs,
+                            &local_dirs,
+                            &keys,
+                            &line,
+                            &deps,
+                            py_bin.as_ref(),
+                            precomputed.as_ref(),
+                        )
+                    && let Some(skey) = stat_key.as_deref()
+                    && !stat_dirs.is_empty()
+                {
+                    write_pytest_probe_stat_cache_entry_for_project(
+                        &project_dir,
+                        &uv_owned,
+                        &stat_dirs,
+                        skey,
+                        &env_owned,
+                        &cache_path,
+                        &resolved,
+                        Some(&keys.uv_bin),
+                        git_repo_owned.as_ref(),
+                        keys.input_stats.as_ref(),
+                        keys.uv_config_clean,
+                    );
+                }
+            });
         }
         Ok(probe)
     }
@@ -2750,110 +2834,27 @@ impl PytestAdapter {
         known_input_stats: Option<&(String, OptionalPathStats)>,
         uv_config_clean: bool,
     ) {
-        if !cfg!(unix) {
-            return;
-        }
-        let owned_uv_bin;
-        let uv_bin = match uv_bin {
-            Some(b) => b,
+        let owned_input_stats;
+        let resolved_input_stats = match known_input_stats {
+            Some(pair) => Some(pair),
             None => {
-                let Some(b) = resolve_native_executable(&self.uv, env) else {
-                    return;
-                };
-                owned_uv_bin = b;
-                &owned_uv_bin
+                owned_input_stats = self.collect_probe_input_stats_with_git(env, git_repo);
+                owned_input_stats.as_ref()
             }
         };
-        let (stop_root, input_stats) = match known_input_stats {
-            Some((sr, stats)) => (sr.clone(), stats.clone()),
-            None => {
-                let Some(pair) = self.collect_probe_input_stats_with_git(env, git_repo) else {
-                    return;
-                };
-                pair
-            }
-        };
-        let Some(content_cache_stat) = stat_fingerprint(content_cache_path.as_std_path()) else {
-            return;
-        };
-        let pyvenv_cfg_stat = if entry.pyvenv_cfg_path.is_empty() {
-            None
-        } else if let Some(ref st) = entry.pyvenv_cfg_stat {
-            Some(st.clone())
-        } else {
-            let Some(st) = stat_non_symlink(Path::new(&entry.pyvenv_cfg_path)) else {
-                return;
-            };
-            Some(st)
-        };
-        let sys_path_stats = if let Some(ref stats) = entry.sys_path_stats {
-            stats.clone()
-        } else {
-            let mut stats = Vec::with_capacity(entry.sys_path_checks.len());
-            for (path, is_dir) in &entry.sys_path_checks {
-                if !is_dir {
-                    stats.push(PytestSysPathStatCheck {
-                        path: path.clone(),
-                        dir_stat: None,
-                        child_stats: Vec::new(),
-                    });
-                } else {
-                    let Some(sc) = dir_dist_stat_check(Path::new(path)) else {
-                        return;
-                    };
-                    stats.push(sc);
-                }
-            }
-            stats
-        };
-
-        let Some(now) = current_unix_time() else {
-            return;
-        };
-        if !stat_is_stable_for_cache(&uv_bin.stat, now)
-            || !stat_is_stable_for_cache(&entry.executable.stat, now)
-            || pyvenv_cfg_stat
-                .as_ref()
-                .is_some_and(|st| !stat_is_stable_for_cache(st, now))
-            || input_stats
-                .iter()
-                .filter_map(|(_, st)| st.as_ref())
-                .any(|st| !stat_is_stable_for_cache(st, now))
-            || entry
-                .ext_files
-                .iter()
-                .any(|(_, st)| !stat_is_stable_for_cache(st, now))
-            || sys_path_stats.iter().any(|sc| {
-                sc.dir_stat
-                    .as_ref()
-                    .is_some_and(|st| !stat_is_stable_for_cache(st, now))
-                    || sc
-                        .child_stats
-                        .iter()
-                        .any(|(_, st)| !stat_is_stable_for_cache(st, now))
-            })
-        {
-            return;
-        }
-
-        let stat_entry = PytestStatCacheEntry {
-            stop_root,
-            content_cache_path: content_cache_path.to_string(),
-            content_cache_stat,
-            uv_canonical_path: uv_bin.canonical_path.clone(),
-            uv_stat: uv_bin.stat.clone(),
-            input_stats,
-            pyvenv_cfg_path: entry.pyvenv_cfg_path.clone(),
-            pyvenv_cfg_stat,
-            sys_executable: entry.sys_executable.clone(),
-            executable_canonical_path: entry.executable.canonical_path.clone(),
-            executable_stat: entry.executable.stat.clone(),
-            ext_files: entry.ext_files.clone(),
-            sys_path_stats,
-            probe_line: entry.probe_line.clone(),
+        write_pytest_probe_stat_cache_entry_for_project(
+            &self.project_dir,
+            &self.uv,
+            stat_dirs,
+            stat_key,
+            env,
+            content_cache_path,
+            entry,
+            uv_bin,
+            git_repo,
+            resolved_input_stats,
             uv_config_clean,
-        };
-        write_checked_cache(stat_dirs, stat_key, &stat_entry);
+        );
     }
 
     fn probe_cache_keys_with_git(
@@ -3736,11 +3737,13 @@ impl PytestAdapter {
             p.to_owned()
         };
         if let Some(bp) = pyvenv.get("base-prefix")
+            && bp != base_prefix.as_str()
             && Utf8Path::new(bp).canonicalize_utf8().ok().as_deref() != Some(base_prefix.as_path())
         {
             fallback!("pyvenv_base_prefix_mismatch");
         }
         if let Some(bep) = pyvenv.get("base-exec-prefix")
+            && bep != base_prefix.as_str()
             && Utf8Path::new(bep).canonicalize_utf8().ok().as_deref() != Some(base_prefix.as_path())
         {
             fallback!("pyvenv_base_exec_prefix_mismatch");
@@ -3757,7 +3760,9 @@ impl PytestAdapter {
         if Path::new(&py_bin.canonical_path).parent() != Some(canon_home.as_std_path()) {
             fallback!("py_bin_outside_home");
         }
-        if let Some(be) = pyvenv.get("base-executable") {
+        if let Some(be) = pyvenv.get("base-executable")
+            && be != &py_bin.canonical_path
+        {
             let Ok(canon_be) = Utf8Path::new(be).canonicalize_utf8() else {
                 fallback!("pyvenv_base_exec_canon");
             };
@@ -3901,30 +3906,22 @@ impl PytestAdapter {
         };
 
         let taken_task = write_task.take();
-        if (!from_cache && !base_dirs.is_empty()) || taken_task.is_some() {
-            let git_repo = self.git_repo();
-            std::thread::scope(|s| {
-                let h_base = (!from_cache && !base_dirs.is_empty()).then(|| {
-                    s.spawn(|| {
-                        write_base_interp_cache(
-                            &base_dirs,
-                            &bkey,
-                            &probe,
-                            &deps,
-                            &py_bin,
-                            &venv.canon_venv,
-                            Some(&precomputed_fps),
-                        );
-                    })
-                });
-                if let Some(task) = taken_task {
-                    task.execute(&self.project_dir, git_repo, env, venv);
-                }
-                if let Some(h) = h_base {
-                    let _ = h.join();
+        let base_interp_write =
+            (!from_cache && !base_dirs.is_empty()).then(|| DeferredBaseInterpCacheWrite {
+                base_dirs,
+                bkey,
+                deps: deps.clone(),
+                py_bin: py_bin.clone(),
+                dir_fps: precomputed_fps.clone(),
+            });
+        let deferred_direct_venv =
+            (base_interp_write.is_some() || taken_task.is_some()).then(|| {
+                DeferredDirectVenvCacheWrites {
+                    venv: venv.clone(),
+                    base_interp_write,
+                    direct_venv_task: taken_task,
                 }
             });
-        }
         if let Some(key) = direct_venv_cache_key(&self.project_dir, &self.uv, env, false)
             && let Ok(mut guard) = self.probe_verified_venv.lock()
         {
@@ -3937,6 +3934,7 @@ impl PytestAdapter {
                 pyvenv_cfg_stat,
             )),
             dir_fps: precomputed_fps,
+            deferred_direct_venv,
         };
         Some((probe, line, deps, Some(py_bin), precomputed))
     }
@@ -4977,10 +4975,25 @@ struct PrecomputedDirFingerprint {
     portable_layout_clean: bool,
 }
 
+struct DeferredBaseInterpCacheWrite {
+    base_dirs: Vec<Utf8PathBuf>,
+    bkey: String,
+    deps: PytestProbeDeps,
+    py_bin: NativeBinaryIdentity,
+    dir_fps: BTreeMap<String, PrecomputedDirFingerprint>,
+}
+
+struct DeferredDirectVenvCacheWrites {
+    venv: VerifiedDirectVenv,
+    base_interp_write: Option<DeferredBaseInterpCacheWrite>,
+    direct_venv_task: Option<DirectVenvCacheWriteTask>,
+}
+
 #[derive(Default)]
 struct PrecomputedProbeWriteData {
     pyvenv_cfg: Option<(String, Vec<u8>, Option<StatFingerprint>)>,
     dir_fps: BTreeMap<String, PrecomputedDirFingerprint>,
+    deferred_direct_venv: Option<DeferredDirectVenvCacheWrites>,
 }
 
 struct ScannedSitePackages {
@@ -5684,6 +5697,120 @@ fn read_section_bytes_at(
     Some(buf)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn write_pytest_probe_stat_cache_entry_for_project(
+    _project_dir: &Utf8Path,
+    uv: &OsStr,
+    stat_dirs: &[Utf8PathBuf],
+    stat_key: &str,
+    env: &ChildEnv,
+    content_cache_path: &Utf8Path,
+    entry: &ResolvedPytestCacheEntry,
+    uv_bin: Option<&NativeBinaryIdentity>,
+    _git_repo: Option<&GitRepo>,
+    known_input_stats: Option<&(String, OptionalPathStats)>,
+    uv_config_clean: bool,
+) {
+    if !cfg!(unix) {
+        return;
+    }
+    let owned_uv_bin;
+    let uv_bin = match uv_bin {
+        Some(b) => b,
+        None => {
+            let Some(b) = resolve_native_executable(uv, env) else {
+                return;
+            };
+            owned_uv_bin = b;
+            &owned_uv_bin
+        }
+    };
+    let Some((stop_root, input_stats)) = known_input_stats.cloned() else {
+        return;
+    };
+    let Some(content_cache_stat) = stat_fingerprint(content_cache_path.as_std_path()) else {
+        return;
+    };
+    let pyvenv_cfg_stat = if entry.pyvenv_cfg_path.is_empty() {
+        None
+    } else if let Some(ref st) = entry.pyvenv_cfg_stat {
+        Some(st.clone())
+    } else {
+        let Some(st) = stat_non_symlink(Path::new(&entry.pyvenv_cfg_path)) else {
+            return;
+        };
+        Some(st)
+    };
+    let sys_path_stats = if let Some(ref stats) = entry.sys_path_stats {
+        stats.clone()
+    } else {
+        let mut stats = Vec::with_capacity(entry.sys_path_checks.len());
+        for (path, is_dir) in &entry.sys_path_checks {
+            if !is_dir {
+                stats.push(PytestSysPathStatCheck {
+                    path: path.clone(),
+                    dir_stat: None,
+                    child_stats: Vec::new(),
+                });
+            } else {
+                let Some(sc) = dir_dist_stat_check(Path::new(path)) else {
+                    return;
+                };
+                stats.push(sc);
+            }
+        }
+        stats
+    };
+
+    let Some(now) = current_unix_time() else {
+        return;
+    };
+    if !stat_is_stable_for_cache(&uv_bin.stat, now)
+        || !stat_is_stable_for_cache(&entry.executable.stat, now)
+        || pyvenv_cfg_stat
+            .as_ref()
+            .is_some_and(|st| !stat_is_stable_for_cache(st, now))
+        || input_stats
+            .iter()
+            .filter_map(|(_, st)| st.as_ref())
+            .any(|st| !stat_is_stable_for_cache(st, now))
+        || entry
+            .ext_files
+            .iter()
+            .any(|(_, st)| !stat_is_stable_for_cache(st, now))
+        || sys_path_stats.iter().any(|sc| {
+            sc.dir_stat
+                .as_ref()
+                .is_some_and(|st| !stat_is_stable_for_cache(st, now))
+                || sc
+                    .child_stats
+                    .iter()
+                    .any(|(_, st)| !stat_is_stable_for_cache(st, now))
+        })
+    {
+        return;
+    }
+
+    let stat_entry = PytestStatCacheEntry {
+        stop_root,
+        content_cache_path: content_cache_path.to_string(),
+        content_cache_stat,
+        uv_canonical_path: uv_bin.canonical_path.clone(),
+        uv_stat: uv_bin.stat.clone(),
+        input_stats,
+        pyvenv_cfg_path: entry.pyvenv_cfg_path.clone(),
+        pyvenv_cfg_stat,
+        sys_executable: entry.sys_executable.clone(),
+        executable_canonical_path: entry.executable.canonical_path.clone(),
+        executable_stat: entry.executable.stat.clone(),
+        ext_files: entry.ext_files.clone(),
+        sys_path_stats,
+        probe_line: entry.probe_line.clone(),
+        uv_config_clean,
+    };
+    write_checked_cache(stat_dirs, stat_key, &stat_entry);
+}
+
 #[cfg(target_os = "linux")]
 fn extract_elf64_static_builtin_libs_from_file(
     file: &std::fs::File,
@@ -5692,14 +5819,354 @@ fn extract_elf64_static_builtin_libs_from_file(
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::FileExt as _;
 
+    const EM_X86_64: u16 = 62;
+    const EM_AARCH64: u16 = 183;
+    const SHT_NOBITS: u32 = 8;
+    const SHF_WRITE: u64 = 0x1;
+    const SHF_ALLOC: u64 = 0x2;
+    const SHF_EXECINSTR: u64 = 0x4;
+    const MAX_GNU_HASH_CHAIN: usize = 1024;
+
     #[derive(Clone, Copy)]
     struct Shdr64 {
         sh_name: u32,
         sh_type: u32,
+        sh_flags: u64,
         sh_addr: u64,
         sh_offset: u64,
         sh_size: u64,
         sh_entsize: u64,
+    }
+
+    fn gnu_hash(name: &[u8]) -> u32 {
+        let mut h: u32 = 5381;
+        for &b in name {
+            h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+        }
+        h
+    }
+
+    fn lookup_dynsym_gnu_hash(
+        file: &std::fs::File,
+        gnuhash_bytes: &[u8],
+        sh_dynsym: Shdr64,
+        dynstr_bytes: &[u8],
+        sections_len: usize,
+        name: &[u8],
+    ) -> Option<(u8, u16, u64, u64)> {
+        if gnuhash_bytes.len() < 16 || sh_dynsym.sh_entsize != 24 {
+            return None;
+        }
+        let nbuckets =
+            usize::try_from(u32::from_le_bytes(gnuhash_bytes[0..4].try_into().ok()?)).ok()?;
+        let symoffset = u32::from_le_bytes(gnuhash_bytes[4..8].try_into().ok()?);
+        let bloom_size =
+            usize::try_from(u32::from_le_bytes(gnuhash_bytes[8..12].try_into().ok()?)).ok()?;
+        if nbuckets == 0 || bloom_size == 0 {
+            return None;
+        }
+        let buckets_rel = 16usize.checked_add(bloom_size.checked_mul(8)?)?;
+        let chains_rel = buckets_rel.checked_add(nbuckets.checked_mul(4)?)?;
+        if chains_rel > gnuhash_bytes.len() {
+            return None;
+        }
+        let h = gnu_hash(name);
+        let bucket_idx = (h as usize) % nbuckets;
+        let b_off = buckets_rel.checked_add(bucket_idx.checked_mul(4)?)?;
+        let mut sym_idx = u32::from_le_bytes(gnuhash_bytes.get(b_off..b_off + 4)?.try_into().ok()?);
+        if sym_idx < symoffset {
+            return None;
+        }
+        let max_syms = sh_dynsym.sh_size / 24;
+        for _ in 0..MAX_GNU_HASH_CHAIN {
+            let chain_idx = usize::try_from(sym_idx.checked_sub(symoffset)?).ok()?;
+            let c_off = chains_rel.checked_add(chain_idx.checked_mul(4)?)?;
+            let ch = u32::from_le_bytes(gnuhash_bytes.get(c_off..c_off + 4)?.try_into().ok()?);
+            if (ch | 1) == (h | 1) && u64::from(sym_idx) < max_syms {
+                let mut sym = [0u8; 24];
+                file.read_exact_at(
+                    &mut sym,
+                    sh_dynsym
+                        .sh_offset
+                        .checked_add(u64::from(sym_idx).checked_mul(24)?)?,
+                )
+                .ok()?;
+                let st_name = u32::from_le_bytes(sym[0..4].try_into().ok()?) as usize;
+                if let Some(cand) = read_cstr_at(dynstr_bytes, st_name)
+                    && cand.as_bytes() == name
+                {
+                    let st_info = sym[4];
+                    let st_shndx = u16::from_le_bytes(sym[6..8].try_into().ok()?);
+                    let st_value = u64::from_le_bytes(sym[8..16].try_into().ok()?);
+                    let st_size = u64::from_le_bytes(sym[16..24].try_into().ok()?);
+                    if st_shndx != 0 && usize::from(st_shndx) < sections_len {
+                        return Some((st_info & 0x0f, st_shndx, st_value, st_size));
+                    }
+                    return None;
+                }
+            }
+            if (ch & 1) != 0 {
+                return None;
+            }
+            sym_idx = sym_idx.checked_add(1)?;
+        }
+        None
+    }
+
+    fn vaddr_to_off_with_flags(
+        sections: &[Shdr64],
+        vaddr: u64,
+        min_len: u64,
+        require_flags: u64,
+        forbid_flags: u64,
+    ) -> Option<u64> {
+        let end = vaddr.checked_add(min_len)?;
+        for sh in sections {
+            if sh.sh_type == SHT_NOBITS
+                || sh.sh_addr == 0
+                || (sh.sh_flags & require_flags) != require_flags
+                || (sh.sh_flags & forbid_flags) != 0
+            {
+                continue;
+            }
+            let Some(sec_end) = sh.sh_addr.checked_add(sh.sh_size) else {
+                continue;
+            };
+            if vaddr >= sh.sh_addr && end <= sec_end {
+                return sh.sh_offset.checked_add(vaddr - sh.sh_addr);
+            }
+        }
+        None
+    }
+
+    // Fail-closed direct decode of `OpenSSL_version(OPENSSL_VERSION = 0)` on
+    // Linux x86_64/aarch64 ELF64 builds. Avoids scanning 4+ MiB of `.rodata`/
+    // `.bolt.org.rodata` when the compiler emits a standard jump-table or
+    // direct `t == 0` branch; returns `None` on any unrecognized sequence so
+    // the caller falls back cleanly to the chunked `.rodata` scan.
+    fn decode_openssl_version_from_func(
+        file: &std::fs::File,
+        sections: &[Shdr64],
+        e_machine: u16,
+        fn_shndx: u16,
+        fn_vaddr: u64,
+        fn_size: u64,
+    ) -> Option<String> {
+        let sec = sections[usize::from(fn_shndx)];
+        if sec.sh_type == SHT_NOBITS
+            || (sec.sh_flags & SHF_EXECINSTR) == 0
+            || fn_vaddr < sec.sh_addr
+        {
+            return None;
+        }
+        let delta = fn_vaddr.checked_sub(sec.sh_addr)?;
+        let avail = sec.sh_size.checked_sub(delta)?;
+        let take = fn_size.min(128).min(avail);
+        if take < 8 {
+            return None;
+        }
+        let code = read_section_bytes_at(file, sec.sh_offset.checked_add(delta)?, take, 128)?;
+
+        let decode_x86_64_case0_ret = |case_vaddr: u64| -> Option<u64> {
+            let mut insns = [0u8; 16];
+            let slice: &[u8] = if case_vaddr >= fn_vaddr
+                && let Ok(rel) = usize::try_from(case_vaddr - fn_vaddr)
+                && rel + 8 <= code.len()
+            {
+                &code[rel..code.len().min(rel + 16)]
+            } else {
+                let off =
+                    vaddr_to_off_with_flags(sections, case_vaddr, 8, SHF_ALLOC | SHF_EXECINSTR, 0)?;
+                let n = 16usize
+                    .min(usize::try_from(sec.sh_size).unwrap_or(16))
+                    .max(8);
+                file.read_exact_at(&mut insns[..n], off).ok()?;
+                &insns[..n]
+            };
+            // Skip optional `endbr64` (f3 0f 1e fa).
+            let mut p = 0usize;
+            if slice.len() >= 4 && slice[0..4] == [0xf3, 0x0f, 0x1e, 0xfa] {
+                p = 4;
+            }
+            // `lea disp32(%rip), %rax; ret` (48 8d 05 <disp32> c3)
+            if p + 8 <= slice.len()
+                && slice[p] == 0x48
+                && slice[p + 1] == 0x8d
+                && slice[p + 2] == 0x05
+                && slice[p + 7] == 0xc3
+            {
+                let disp = i32::from_le_bytes(slice[p + 3..p + 7].try_into().ok()?);
+                return case_vaddr
+                    .checked_add((p + 7) as u64)?
+                    .checked_add_signed(i64::from(disp));
+            }
+            // `mov $imm32, %eax; ret` (b8 <imm32> c3)
+            if p + 6 <= slice.len() && slice[p] == 0xb8 && slice[p + 5] == 0xc3 {
+                return Some(u64::from(u32::from_le_bytes(
+                    slice[p + 1..p + 5].try_into().ok()?,
+                )));
+            }
+            None
+        };
+
+        let decode_aarch64_case0_ret = |case_vaddr: u64| -> Option<u64> {
+            let off =
+                vaddr_to_off_with_flags(sections, case_vaddr, 12, SHF_ALLOC | SHF_EXECINSTR, 0)?;
+            let mut raw = [0u8; 16];
+            file.read_exact_at(&mut raw, off).ok()?;
+            let insns: [u32; 4] = [
+                u32::from_le_bytes(raw[0..4].try_into().ok()?),
+                u32::from_le_bytes(raw[4..8].try_into().ok()?),
+                u32::from_le_bytes(raw[8..12].try_into().ok()?),
+                u32::from_le_bytes(raw[12..16].try_into().ok()?),
+            ];
+            let mut idx = 0usize;
+            // Skip optional `bti c` / `bti jc` (d503245f / d50324df).
+            if insns[0] == 0xd503_245f || insns[0] == 0xd503_24df {
+                idx = 1;
+            }
+            if idx + 2 >= 4 {
+                return None;
+            }
+            let i0 = insns[idx];
+            let i1 = insns[idx + 1];
+            let i2 = insns[idx + 2];
+            // `adrp x0, page; add x0, x0, #imm12; ret`
+            if (i0 & 0x9f00_001f) == 0x9000_0000
+                && (i1 & 0xff80_03ff) == 0x9100_0000
+                && i2 == 0xd65f_03c0
+            {
+                let pc = case_vaddr.checked_add((idx * 4) as u64)?;
+                let immlo = u64::from((i0 >> 29) & 0x3);
+                let immhi = u64::from((i0 >> 5) & 0x7ffff);
+                let imm21 = ((immhi << 2) | immlo) as i64;
+                let signed_pages = (imm21 << 43) >> 43;
+                let page = (pc & !0xfff).wrapping_add_signed(signed_pages << 12);
+                let imm12 = u64::from((i1 >> 10) & 0xfff);
+                let shift = if ((i1 >> 22) & 1) != 0 { 12 } else { 0 };
+                return Some(page.wrapping_add(imm12 << shift));
+            }
+            None
+        };
+
+        let str_vaddr = match e_machine {
+            EM_X86_64 => {
+                let mut i = 0usize;
+                if code.len() >= 4 && code[0..4] == [0xf3, 0x0f, 0x1e, 0xfa] {
+                    i = 4;
+                }
+                // Pattern 1: `cmp $imm8, %edi; ja ...; [mov %edi, %eXX]; lea tbl(%rip), %reg; movslq (%reg,%idx,4), %dst; add %reg, %dst; jmp *%dst`
+                if i + 5 <= code.len() && code[i] == 0x83 && code[i + 1] == 0xff {
+                    i += 3;
+                    if i + 6 <= code.len() && code[i] == 0x0f && code[i + 1] == 0x87 {
+                        i += 6;
+                    } else if i + 2 <= code.len() && code[i] == 0x77 {
+                        i += 2;
+                    } else {
+                        return None;
+                    }
+                    // Optional zero-extension / register move of `%edi` (`mov %edi, %eax` = 89 f8, etc.)
+                    if i + 2 <= code.len() && code[i] == 0x89 && (code[i + 1] & 0xf8) == 0xf8 {
+                        i += 2;
+                    }
+                    // `lea disp32(%rip), %reg` (48/4c 8d <mod=00 rm=101> <disp32>)
+                    if i + 7 > code.len()
+                        || (code[i] != 0x48 && code[i] != 0x4c)
+                        || code[i + 1] != 0x8d
+                        || (code[i + 2] & 0xc7) != 0x05
+                    {
+                        return None;
+                    }
+                    let disp = i32::from_le_bytes(code[i + 3..i + 7].try_into().ok()?);
+                    let table_vaddr = fn_vaddr
+                        .checked_add((i + 7) as u64)?
+                        .checked_add_signed(i64::from(disp))?;
+                    i += 7;
+                    // Verify `movslq (%base, %idx, 4), %dst` (`48/49/4c/4d 63 <mod=00 rm=100> <sib scale=2>`)
+                    // followed by `add` (`48/49/4c/4d 01|03`) and `jmp *%dst` (`[41] ff e0..e7`).
+                    if i + 4 > code.len()
+                        || !matches!(code[i], 0x48 | 0x49 | 0x4c | 0x4d)
+                        || code[i + 1] != 0x63
+                        || (code[i + 2] & 0xc7) != 0x04
+                        || (code[i + 3] & 0xc0) != 0x80
+                    {
+                        return None;
+                    }
+                    i += 4;
+                    if i + 3 > code.len()
+                        || !matches!(code[i], 0x48 | 0x49 | 0x4c | 0x4d)
+                        || !matches!(code[i + 1], 0x01 | 0x03)
+                    {
+                        return None;
+                    }
+                    i += 3;
+                    let has_jmp = (i + 2 <= code.len()
+                        && code[i] == 0xff
+                        && (0xe0..=0xe7).contains(&code[i + 1]))
+                        || (i + 3 <= code.len()
+                            && code[i] == 0x41
+                            && code[i + 1] == 0xff
+                            && (0xe0..=0xe7).contains(&code[i + 2]));
+                    if !has_jmp {
+                        return None;
+                    }
+                    let tbl_off =
+                        vaddr_to_off_with_flags(sections, table_vaddr, 4, SHF_ALLOC, SHF_WRITE)?;
+                    let mut entry0 = [0u8; 4];
+                    file.read_exact_at(&mut entry0, tbl_off).ok()?;
+                    let rel0 = i32::from_le_bytes(entry0);
+                    let case0_vaddr = table_vaddr.checked_add_signed(i64::from(rel0))?;
+                    decode_x86_64_case0_ret(case0_vaddr)?
+                } else if i + 4 <= code.len() && code[i] == 0x85 && code[i + 1] == 0xff {
+                    // Pattern 2: `test %edi, %edi; jne ...; lea/mov ...; ret`
+                    i += 2;
+                    if i + 6 <= code.len() && code[i] == 0x0f && code[i + 1] == 0x85 {
+                        i += 6;
+                    } else if i + 2 <= code.len() && code[i] == 0x75 {
+                        i += 2;
+                    } else {
+                        return None;
+                    }
+                    decode_x86_64_case0_ret(fn_vaddr.checked_add(i as u64)?)?
+                } else {
+                    return None;
+                }
+            }
+            EM_AARCH64 => {
+                let words: Vec<u32> = code
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect();
+                let mut i = 0usize;
+                if !words.is_empty() && (words[0] == 0xd503_245f || words[0] == 0xd503_24df) {
+                    i = 1;
+                }
+                if i + 1 < words.len() && (words[i] & 0xff00_001f) == 0x3500_0000 {
+                    // `cbnz w0, ...` -> fallthrough is case 0
+                    decode_aarch64_case0_ret(fn_vaddr.checked_add(((i + 1) * 4) as u64)?)?
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+
+        let ro_off =
+            vaddr_to_off_with_flags(sections, str_vaddr, 8, SHF_ALLOC, SHF_WRITE | SHF_EXECINSTR)?;
+        let mut sbuf = [0u8; 80];
+        let mut got = 0usize;
+        while got < sbuf.len() {
+            match file.read_at(&mut sbuf[got..], ro_off + got as u64) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(_) => return None,
+            }
+        }
+        let nul = find_byte(&sbuf[..got], 0)?;
+        let cand = std::str::from_utf8(&sbuf[..nul]).ok()?;
+        is_valid_openssl_version_text(cand).then(|| cand.to_owned())
     }
 
     let mut ehdr = [0u8; 64];
@@ -5707,6 +6174,7 @@ fn extract_elf64_static_builtin_libs_from_file(
     if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
         return None;
     }
+    let e_machine = u16::from_le_bytes(ehdr[18..20].try_into().ok()?);
     let e_shoff = u64::from_le_bytes(ehdr[40..48].try_into().ok()?);
     let e_shentsize = u16::from_le_bytes(ehdr[58..60].try_into().ok()?);
     let e_shnum = u16::from_le_bytes(ehdr[60..62].try_into().ok()?);
@@ -5722,6 +6190,7 @@ fn extract_elf64_static_builtin_libs_from_file(
         sections.push(Shdr64 {
             sh_name: u32::from_le_bytes(chunk[0..4].try_into().ok()?),
             sh_type: u32::from_le_bytes(chunk[4..8].try_into().ok()?),
+            sh_flags: u64::from_le_bytes(chunk[8..16].try_into().ok()?),
             sh_addr: u64::from_le_bytes(chunk[16..24].try_into().ok()?),
             sh_offset: u64::from_le_bytes(chunk[24..32].try_into().ok()?),
             sh_size: u64::from_le_bytes(chunk[32..40].try_into().ok()?),
@@ -5739,6 +6208,7 @@ fn extract_elf64_static_builtin_libs_from_file(
     let mut sec_dynamic: Option<Shdr64> = None;
     let mut sec_dynstr: Option<Shdr64> = None;
     let mut sec_dynsym: Option<Shdr64> = None;
+    let mut sec_gnuhash: Option<Shdr64> = None;
     let mut sec_symtab: Option<Shdr64> = None;
     let mut sec_strtab: Option<Shdr64> = None;
     let mut rodata_secs: Vec<Shdr64> = Vec::new();
@@ -5750,6 +6220,7 @@ fn extract_elf64_static_builtin_libs_from_file(
             ".dynamic" => sec_dynamic = Some(*sh),
             ".dynstr" => sec_dynstr = Some(*sh),
             ".dynsym" => sec_dynsym = Some(*sh),
+            ".gnu.hash" => sec_gnuhash = Some(*sh),
             ".symtab" => sec_symtab = Some(*sh),
             ".strtab" => sec_strtab = Some(*sh),
             ".rodata" | ".bolt.org.rodata" => rodata_secs.push(*sh),
@@ -5767,7 +6238,7 @@ fn extract_elf64_static_builtin_libs_from_file(
         return None;
     }
 
-    // 1. Validate `.dynamic` + `.dynsym` (tiny, ~100 KB total) before larger reads.
+    // 1. Validate `.dynamic` + `.dynsym` (tiny, ~45 KB total with `.gnu.hash`).
     let dyn_bytes = read_section_bytes_at(file, sh_dyn.sh_offset, sh_dyn.sh_size, 2 * 1024 * 1024)?;
     let dynstr_bytes = read_section_bytes_at(
         file,
@@ -5807,40 +6278,80 @@ fn extract_elf64_static_builtin_libs_from_file(
         return None;
     }
 
-    let dynsym_bytes = read_section_bytes_at(
-        file,
-        sh_dynsym.sh_offset,
-        sh_dynsym.sh_size,
-        16 * 1024 * 1024,
-    )?;
     let mut has_init_sqlite3 = false;
     let mut has_init_ssl = false;
     let mut py_version_loc: Option<(u16, u64)> = None;
-    for chunk in dynsym_bytes.as_chunks::<24>().0 {
-        let st_info = chunk[4];
-        let st_shndx = u16::from_le_bytes(chunk[6..8].try_into().ok()?);
-        if st_shndx == 0 || usize::from(st_shndx) >= sections.len() {
-            continue;
+    if let Some(sh_gnuhash) = sec_gnuhash
+        && let Some(gnuhash_bytes) =
+            read_section_bytes_at(file, sh_gnuhash.sh_offset, sh_gnuhash.sh_size, 512 * 1024)
+    {
+        if let Some((st_type, _, _, _)) = lookup_dynsym_gnu_hash(
+            file,
+            &gnuhash_bytes,
+            sh_dynsym,
+            &dynstr_bytes,
+            sections.len(),
+            b"PyInit__sqlite3",
+        ) && st_type == 2
+        {
+            has_init_sqlite3 = true;
         }
-        let st_type = st_info & 0x0f;
-        if st_type != 1 && st_type != 2 {
-            continue;
+        if let Some((st_type, _, _, _)) = lookup_dynsym_gnu_hash(
+            file,
+            &gnuhash_bytes,
+            sh_dynsym,
+            &dynstr_bytes,
+            sections.len(),
+            b"PyInit__ssl",
+        ) && st_type == 2
+        {
+            has_init_ssl = true;
         }
-        let st_name = u32::from_le_bytes(chunk[0..4].try_into().ok()?) as usize;
-        let Some(name) = read_cstr_at(&dynstr_bytes, st_name) else {
-            continue;
-        };
-        match name {
-            "PyInit__sqlite3" if st_type == 2 => has_init_sqlite3 = true,
-            "PyInit__ssl" if st_type == 2 => has_init_ssl = true,
-            "Py_Version" if st_type == 1 => {
-                let st_value = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
-                let st_size = u64::from_le_bytes(chunk[16..24].try_into().ok()?);
-                if st_size >= 4 {
-                    py_version_loc = Some((st_shndx, st_value));
-                }
+        if let Some((st_type, st_shndx, st_value, st_size)) = lookup_dynsym_gnu_hash(
+            file,
+            &gnuhash_bytes,
+            sh_dynsym,
+            &dynstr_bytes,
+            sections.len(),
+            b"Py_Version",
+        ) && st_type == 1
+            && st_size >= 4
+        {
+            py_version_loc = Some((st_shndx, st_value));
+        }
+    } else {
+        let dynsym_bytes = read_section_bytes_at(
+            file,
+            sh_dynsym.sh_offset,
+            sh_dynsym.sh_size,
+            16 * 1024 * 1024,
+        )?;
+        for chunk in dynsym_bytes.as_chunks::<24>().0 {
+            let st_info = chunk[4];
+            let st_shndx = u16::from_le_bytes(chunk[6..8].try_into().ok()?);
+            if st_shndx == 0 || usize::from(st_shndx) >= sections.len() {
+                continue;
             }
-            _ => {}
+            let st_type = st_info & 0x0f;
+            if st_type != 1 && st_type != 2 {
+                continue;
+            }
+            let st_name = u32::from_le_bytes(chunk[0..4].try_into().ok()?) as usize;
+            let Some(name) = read_cstr_at(&dynstr_bytes, st_name) else {
+                continue;
+            };
+            match name {
+                "PyInit__sqlite3" if st_type == 2 => has_init_sqlite3 = true,
+                "PyInit__ssl" if st_type == 2 => has_init_ssl = true,
+                "Py_Version" if st_type == 1 => {
+                    let st_value = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
+                    let st_size = u64::from_le_bytes(chunk[16..24].try_into().ok()?);
+                    if st_size >= 4 {
+                        py_version_loc = Some((st_shndx, st_value));
+                    }
+                }
+                _ => {}
+            }
         }
     }
     if !has_init_sqlite3 || !has_init_ssl {
@@ -5848,7 +6359,7 @@ fn extract_elf64_static_builtin_libs_from_file(
     }
     let (pv_shndx, pv_addr) = py_version_loc?;
     let pv_sec = sections[usize::from(pv_shndx)];
-    if pv_sec.sh_type == 8 || pv_addr < pv_sec.sh_addr {
+    if pv_sec.sh_type == SHT_NOBITS || pv_addr < pv_sec.sh_addr {
         return None;
     }
     let pv_off = pv_sec
@@ -5871,8 +6382,9 @@ fn extract_elf64_static_builtin_libs_from_file(
         return None;
     }
 
-    // Trigger asynchronous kernel readahead for the scanned sections so cold
-    // page-cache CI runs overlap disk I/O with scanning.
+    // Trigger asynchronous kernel readahead for `.strtab` and `.symtab` only;
+    // `.rodata`/`.bolt.org.rodata` (4+ MiB) is skipped when direct
+    // `OpenSSL_version(0)` decoding succeeds.
     let fd = file.as_raw_fd();
     let advise_willneed = |sh: Shdr64| {
         if sh.sh_size > 0
@@ -5889,22 +6401,19 @@ fn extract_elf64_static_builtin_libs_from_file(
     };
     advise_willneed(sh_strtab);
     advise_willneed(sh_symtab);
-    for &rsh in &rodata_secs {
-        advise_willneed(rsh);
-    }
 
-    // 2. Stream `.strtab`/`.symtab` (`sqlite3_version`) and `.rodata`/`.bolt.org.rodata`
-    //    (`OPENSSL_VERSION_TEXT`) through a single reusable 512 KiB buffer with
-    //    vectorized `memchr` scanning — cuts `pread64` count ~5.5x without
-    //    multi-MB `mmap`/`munmap` allocations, cross-core TLB shootdowns, or
-    //    extra thread contention during parallel multi-project `vci plan`.
-    const CHUNK: usize = 512 * 1024;
+    // 2. Stream `.strtab` and `.symtab` through a single reusable 1 MiB
+    //    buffer to locate both `sqlite3_version` and `OpenSSL_version` in one
+    //    pass, avoiding the 4+ MiB `.bolt.org.rodata`/`.rodata` linear scan.
+    const CHUNK: usize = 1024 * 1024;
     let mut buf = vec![0u8; CHUNK + 128];
 
-    // 2a. Find the exact `.strtab` offset(s) of `"sqlite3_version"` by searching
-    //     for `'q'` (index 1, ~100x rarer than `'s'` in C/Python symbol tables).
+    // 2a. Find the exact `.strtab` offset(s) of `"sqlite3_version"` (searching
+    //     `'q'`) and `"OpenSSL_version"` (searching `'O'`) in a single pass.
     const SQLITE_SYM: &[u8] = b"sqlite3_version";
+    const OPENSSL_SYM: &[u8] = b"OpenSSL_version";
     let mut sqlite_name_offs: Vec<u32> = Vec::new();
+    let mut openssl_name_offs: Vec<u32> = Vec::new();
     {
         const OVERLAP: usize = 32;
         let mut off = 0u64;
@@ -5941,6 +6450,30 @@ fn extract_elf64_static_builtin_libs_from_file(
                     }
                 }
             }
+            let mut j = 0usize;
+            while j + OPENSSL_SYM.len() < slice.len() {
+                let Some(rel) = find_byte(&slice[j..], b'O') else {
+                    break;
+                };
+                let pos = j + rel;
+                j = pos + 1;
+                if pos + OPENSSL_SYM.len() >= slice.len() {
+                    break;
+                }
+                let at_start = pos == 0 && base_strtab_off == 0;
+                let prev_nul = pos > 0 && slice[pos - 1] == 0;
+                if (at_start || prev_nul)
+                    && slice[pos..pos + OPENSSL_SYM.len()] == *OPENSSL_SYM
+                    && slice[pos + OPENSSL_SYM.len()] == 0
+                {
+                    let abs_off = base_strtab_off + pos as u64;
+                    if let Ok(u) = u32::try_from(abs_off)
+                        && !openssl_name_offs.contains(&u)
+                    {
+                        openssl_name_offs.push(u);
+                    }
+                }
+            }
             off += take as u64;
             if off < sh_strtab.sh_size {
                 let keep = total.min(OVERLAP);
@@ -5953,11 +6486,16 @@ fn extract_elf64_static_builtin_libs_from_file(
         return None;
     }
 
-    // 2b. Stream `.symtab` in 24-byte-aligned 512 KiB chunks matching `st_name`.
+    // 2b. Stream `.symtab` in 24-byte-aligned 512 KiB chunks matching both
+    //     `sqlite3_version` (`STT_OBJECT`) and `OpenSSL_version` (`STT_FUNC`).
     const SYM_CHUNK: usize = (CHUNK / 24) * 24;
     let mut sqlite_loc: Option<(u16, u64, u64)> = None;
+    let mut openssl_fn_loc: Option<(u16, u64, u64)> = None;
+    let mut openssl_fn_ambiguous = false;
     {
-        let single_target = (sqlite_name_offs.len() == 1).then_some(sqlite_name_offs[0]);
+        let single_sq = (sqlite_name_offs.len() == 1).then_some(sqlite_name_offs[0]);
+        let single_ssl = (openssl_name_offs.len() == 1).then_some(openssl_name_offs[0]);
+        let has_ssl_targets = !openssl_name_offs.is_empty();
         let mut off = 0u64;
         while off < sh_symtab.sh_size {
             let take = ((sh_symtab.sh_size - off) as usize).min(SYM_CHUNK);
@@ -5965,37 +6503,57 @@ fn extract_elf64_static_builtin_libs_from_file(
                 .ok()?;
             for chunk in buf[..take].as_chunks::<24>().0 {
                 let st_name = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let name_matches = match single_target {
+                let sq_match = match single_sq {
                     Some(t) => st_name == t,
                     None => sqlite_name_offs.contains(&st_name),
                 };
-                if !name_matches {
+                if sq_match {
+                    let st_info = chunk[4];
+                    if (st_info & 0x0f) == 1 {
+                        let st_size = u64::from_le_bytes(chunk[16..24].try_into().ok()?);
+                        let st_shndx = u16::from_le_bytes([chunk[6], chunk[7]]);
+                        if (4..=32).contains(&st_size)
+                            && st_shndx != 0
+                            && usize::from(st_shndx) < sections.len()
+                        {
+                            let st_value = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
+                            if sqlite_loc.is_some() {
+                                return None;
+                            }
+                            sqlite_loc = Some((st_shndx, st_value, st_size));
+                        }
+                    }
                     continue;
                 }
-                let st_info = chunk[4];
-                if (st_info & 0x0f) != 1 {
+                if !has_ssl_targets {
                     continue;
                 }
-                let st_size = u64::from_le_bytes(chunk[16..24].try_into().ok()?);
-                if !(4..=32).contains(&st_size) {
-                    continue;
+                let ssl_match = match single_ssl {
+                    Some(t) => st_name == t,
+                    None => openssl_name_offs.contains(&st_name),
+                };
+                if ssl_match {
+                    let st_info = chunk[4];
+                    if (st_info & 0x0f) == 2 {
+                        let st_size = u64::from_le_bytes(chunk[16..24].try_into().ok()?);
+                        let st_shndx = u16::from_le_bytes([chunk[6], chunk[7]]);
+                        if st_size >= 8 && st_shndx != 0 && usize::from(st_shndx) < sections.len() {
+                            let st_value = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
+                            if openssl_fn_loc.is_some() {
+                                openssl_fn_ambiguous = true;
+                            } else {
+                                openssl_fn_loc = Some((st_shndx, st_value, st_size));
+                            }
+                        }
+                    }
                 }
-                let st_shndx = u16::from_le_bytes([chunk[6], chunk[7]]);
-                if st_shndx == 0 || usize::from(st_shndx) >= sections.len() {
-                    continue;
-                }
-                let st_value = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
-                if sqlite_loc.is_some() {
-                    return None;
-                }
-                sqlite_loc = Some((st_shndx, st_value, st_size));
             }
             off += take as u64;
         }
     }
     let (sq_shndx, sq_addr, sq_size) = sqlite_loc?;
     let sq_sec = sections[usize::from(sq_shndx)];
-    if sq_sec.sh_type == 8 || sq_addr < sq_sec.sh_addr {
+    if sq_sec.sh_type == SHT_NOBITS || sq_addr < sq_sec.sh_addr {
         return None;
     }
     let sq_off = sq_sec
@@ -6008,9 +6566,23 @@ fn extract_elf64_static_builtin_libs_from_file(
         return None;
     }
 
-    // 2c. Stream `.rodata` / `.bolt.org.rodata` in 512 KiB chunks with 96-byte
-    //     overlap using `memchr('O')` + single-word `u64` prefix match to find
-    //     the unique `OPENSSL_VERSION_TEXT`.
+    // 2c. Fast path: directly decode `OpenSSL_version(0)` (~128 B + 80 B reads)
+    //     to avoid reading 4+ MiB of `.bolt.org.rodata` / `.rodata`.
+    if !openssl_fn_ambiguous
+        && let Some((fn_shndx, fn_vaddr, fn_size)) = openssl_fn_loc
+        && let Some(openssl_ver) = decode_openssl_version_from_func(
+            file, &sections, e_machine, fn_shndx, fn_vaddr, fn_size,
+        )
+    {
+        return Some(format!("sqlite={sqlite_ver};openssl={openssl_ver}"));
+    }
+
+    // 2d. Fallback: stream `.rodata` / `.bolt.org.rodata` in 512 KiB chunks
+    //     with 96-byte overlap using `memchr('O')` + single-word `u64` prefix
+    //     match to find the unique `OPENSSL_VERSION_TEXT`.
+    for &rsh in &rodata_secs {
+        advise_willneed(rsh);
+    }
     let mut openssl_ver: Option<String> = None;
     const NEEDLE_U64: u64 = u64::from_ne_bytes(*b"OpenSSL ");
     const RO_OVERLAP: usize = 96;
@@ -8548,6 +9120,8 @@ fn write_pytest_probe_cache_with_py_bin(
         };
         let exec_prefix_path = if raw_exec_prefix.is_empty() {
             None
+        } else if raw_exec_prefix == raw_prefix {
+            prefix_path.clone()
         } else {
             Some(classify_portable_path_prepared(
                 &raw_exec_prefix,
@@ -8561,6 +9135,7 @@ fn write_pytest_probe_cache_with_py_bin(
         for field in ["basePrefix", "executable"] {
             if let Some(s) = obj.get(field).and_then(Value::as_str)
                 && !s.is_empty()
+                && !(field == "executable" && s == executable.canonical_path)
                 && path_inside_prepared_roots(
                     Path::new(s),
                     std::fs::canonicalize(s).ok().as_deref(),
@@ -12578,5 +13153,292 @@ mod tests {
         assert_eq!(sp_got.dir_stat, sp_ref.dir_stat);
         assert_eq!(sp_got.child_stats, sp_ref.child_stats);
         assert_eq!(scanned.dir_fp.direct_url_bytes.len(), 1);
+    }
+
+    #[test]
+    fn pending_cache_writes_flush_and_drop_join_deterministically() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let t = tempfile::tempdir().unwrap();
+        let proj = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let done = Arc::new(AtomicUsize::new(0));
+
+        // 1. Explicit `flush_pending_cache_writes` joins background tasks deterministically.
+        let adapter = PytestAdapter::new(&proj);
+        let d1 = Arc::clone(&done);
+        adapter.spawn_cache_write(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            d1.fetch_add(1, Ordering::SeqCst);
+        });
+        adapter.flush_pending_cache_writes();
+        assert_eq!(done.load(Ordering::SeqCst), 1);
+
+        // 2. Dropping `PytestAdapter` joins any remaining background tasks before returning.
+        let d2 = Arc::clone(&done);
+        adapter.spawn_cache_write(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            d2.fetch_add(1, Ordering::SeqCst);
+        });
+        drop(adapter);
+        assert_eq!(done.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn elf64_openssl_version_direct_decode_and_rodata_fallback() {
+        #[derive(Clone, Copy)]
+        enum OpenSslMode {
+            X86JumpTable,
+            X86DirectBranch,
+            Aarch64DirectBranch,
+            UnrecognizedFallback,
+        }
+
+        fn build_synthetic_py_elf(mode: OpenSslMode) -> Vec<u8> {
+            fn gnu_hash(name: &[u8]) -> u32 {
+                let mut h: u32 = 5381;
+                for &b in name {
+                    h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+                }
+                h
+            }
+            const TEXT_VA: u64 = 0x1000;
+            const RODATA_VA: u64 = 0x2000;
+            let e_machine: u16 = match mode {
+                OpenSslMode::Aarch64DirectBranch => 183,
+                _ => 62,
+            };
+
+            let py_ver_u32: u32 = (3 << 24) | (14 << 16) | (4 << 8) | 0xf0;
+            let mut rodata = Vec::new();
+            let pv_off = rodata.len() as u64;
+            rodata.extend_from_slice(&py_ver_u32.to_le_bytes());
+            let sq_off = rodata.len() as u64;
+            rodata.extend_from_slice(b"3.49.1\0");
+            let ssl_off = rodata.len() as u64;
+            rodata.extend_from_slice(b"OpenSSL 3.5.6 7 Apr 2026\0");
+            let ssl_va = RODATA_VA + ssl_off;
+            let tbl_off = rodata.len() as u64;
+            // Placeholder for jump-table entry 0 (patched once text layout is known).
+            rodata.extend_from_slice(&0i32.to_le_bytes());
+            let tbl_va = RODATA_VA + tbl_off;
+
+            let mut text = Vec::new();
+            let openssl_fn_off = text.len() as u64;
+            match mode {
+                OpenSslMode::X86JumpTable => {
+                    // `cmp $0xa, %edi; ja +0x20; mov %edi, %eax; lea tbl(%rip), %rcx; movslq (%rcx,%rax,4), %rax; add %rcx, %rax; jmp *%rax`
+                    text.extend_from_slice(&[0x83, 0xff, 0x0a, 0x77, 0x20, 0x89, 0xf8]);
+                    let lea_next_va = TEXT_VA + text.len() as u64 + 7;
+                    let tbl_disp = (tbl_va as i64 - lea_next_va as i64) as i32;
+                    text.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+                    text.extend_from_slice(&tbl_disp.to_le_bytes());
+                    text.extend_from_slice(&[0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0]);
+                    let case0_va = TEXT_VA + text.len() as u64;
+                    let rel0 = (case0_va as i64 - tbl_va as i64) as i32;
+                    rodata[tbl_off as usize..tbl_off as usize + 4]
+                        .copy_from_slice(&rel0.to_le_bytes());
+                    let s_disp = (ssl_va as i64 - (case0_va + 7) as i64) as i32;
+                    text.extend_from_slice(&[0x48, 0x8d, 0x05]);
+                    text.extend_from_slice(&s_disp.to_le_bytes());
+                    text.push(0xc3);
+                }
+                OpenSslMode::X86DirectBranch => {
+                    // `test %edi, %edi; jne +0x10; lea ssl(%rip), %rax; ret`
+                    text.extend_from_slice(&[0x85, 0xff, 0x75, 0x10]);
+                    let lea_next_va = TEXT_VA + text.len() as u64 + 7;
+                    let s_disp = (ssl_va as i64 - lea_next_va as i64) as i32;
+                    text.extend_from_slice(&[0x48, 0x8d, 0x05]);
+                    text.extend_from_slice(&s_disp.to_le_bytes());
+                    text.push(0xc3);
+                }
+                OpenSslMode::Aarch64DirectBranch => {
+                    // `cbnz w0, +0x10; adrp x0, page; add x0, x0, #lo12; ret`
+                    text.extend_from_slice(&0x3500_0080u32.to_le_bytes());
+                    let adrp_pc = TEXT_VA + text.len() as u64;
+                    let delta_pages = ((ssl_va & !0xfff) as i64 - (adrp_pc & !0xfff) as i64) >> 12;
+                    let imm = (delta_pages as u64) & 0x1fffff;
+                    let adrp = 0x9000_0000u32
+                        | (((imm & 0x3) as u32) << 29)
+                        | ((((imm >> 2) & 0x7ffff) as u32) << 5);
+                    let add = 0x9100_0000u32 | (((ssl_va & 0xfff) as u32) << 10);
+                    text.extend_from_slice(&adrp.to_le_bytes());
+                    text.extend_from_slice(&add.to_le_bytes());
+                    text.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+                }
+                OpenSslMode::UnrecognizedFallback => {
+                    text.extend_from_slice(&[0x90; 16]);
+                }
+            }
+            let openssl_fn_sz = text.len() as u64 - openssl_fn_off;
+
+            // .dynstr + .dynamic (`DT_NEEDED = libc.so.6`) + .dynsym + .gnu.hash
+            let mut dynstr = vec![0u8];
+            let mut add_dstr = |s: &[u8]| -> u32 {
+                let off = dynstr.len() as u32;
+                dynstr.extend_from_slice(s);
+                dynstr.push(0);
+                off
+            };
+            let libc_off = add_dstr(b"libc.so.6");
+            let dyn_syms: &[(&[u8], u8, u16, u64, u64)] = &[
+                (b"PyInit__sqlite3", (1 << 4) | 2, 1, TEXT_VA, 4),
+                (b"PyInit__ssl", (1 << 4) | 2, 1, TEXT_VA, 4),
+                (b"Py_Version", (1 << 4) | 1, 2, RODATA_VA + pv_off, 4),
+            ];
+            let mut dynsym = vec![0u8; 24];
+            let mut chains = Vec::new();
+            for (idx, (name, info, shndx, va, sz)) in dyn_syms.iter().enumerate() {
+                let noff = add_dstr(name);
+                dynsym.extend_from_slice(&noff.to_le_bytes());
+                dynsym.push(*info);
+                dynsym.push(0);
+                dynsym.extend_from_slice(&shndx.to_le_bytes());
+                dynsym.extend_from_slice(&va.to_le_bytes());
+                dynsym.extend_from_slice(&sz.to_le_bytes());
+                let mut h = gnu_hash(name) & !1;
+                if idx + 1 == dyn_syms.len() {
+                    h |= 1;
+                }
+                chains.push(h);
+            }
+            let mut gnuhash = Vec::new();
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&(!0u64).to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            for h in chains {
+                gnuhash.extend_from_slice(&h.to_le_bytes());
+            }
+
+            let mut dynamic = Vec::new();
+            dynamic.extend_from_slice(&1i64.to_le_bytes()); // DT_NEEDED
+            dynamic.extend_from_slice(&u64::from(libc_off).to_le_bytes());
+            dynamic.extend_from_slice(&0i64.to_le_bytes()); // DT_NULL
+            dynamic.extend_from_slice(&0u64.to_le_bytes());
+
+            // .strtab + .symtab (`sqlite3_version` + `OpenSSL_version`)
+            let mut strtab = vec![0u8];
+            let sq_name_off = strtab.len() as u32;
+            strtab.extend_from_slice(b"sqlite3_version\0");
+            let ssl_name_off = strtab.len() as u32;
+            strtab.extend_from_slice(b"OpenSSL_version\0");
+
+            let mut symtab = vec![0u8; 24];
+            symtab.extend_from_slice(&sq_name_off.to_le_bytes());
+            symtab.push(1); // STT_OBJECT
+            symtab.push(0);
+            symtab.extend_from_slice(&2u16.to_le_bytes()); // .rodata
+            symtab.extend_from_slice(&(RODATA_VA + sq_off).to_le_bytes());
+            symtab.extend_from_slice(&7u64.to_le_bytes());
+
+            symtab.extend_from_slice(&ssl_name_off.to_le_bytes());
+            symtab.push(2); // STT_FUNC
+            symtab.push(0);
+            symtab.extend_from_slice(&1u16.to_le_bytes()); // .text
+            symtab.extend_from_slice(&(TEXT_VA + openssl_fn_off).to_le_bytes());
+            symtab.extend_from_slice(&openssl_fn_sz.to_le_bytes());
+
+            let mut shstrtab = vec![0u8];
+            let mut add_sh = |s: &[u8]| -> u32 {
+                let off = shstrtab.len() as u32;
+                shstrtab.extend_from_slice(s);
+                shstrtab.push(0);
+                off
+            };
+            let n_text = add_sh(b".text");
+            let n_rodata = add_sh(b".rodata");
+            let n_dyn = add_sh(b".dynamic");
+            let n_dynstr = add_sh(b".dynstr");
+            let n_dynsym = add_sh(b".dynsym");
+            let n_gnuhash = add_sh(b".gnu.hash");
+            let n_symtab = add_sh(b".symtab");
+            let n_strtab = add_sh(b".strtab");
+            let n_shstr = add_sh(b".shstrtab");
+
+            let mut img = vec![0u8; 64];
+            let mut append = |data: &[u8]| -> (u64, u64) {
+                while img.len() % 8 != 0 {
+                    img.push(0);
+                }
+                let off = img.len() as u64;
+                img.extend_from_slice(data);
+                (off, data.len() as u64)
+            };
+            let (t_off, t_sz) = append(&text);
+            let (r_off, r_sz) = append(&rodata);
+            let (dn_off, dn_sz) = append(&dynamic);
+            let (ds_off, ds_sz) = append(&dynstr);
+            let (dy_off, dy_sz) = append(&dynsym);
+            let (gh_off, gh_sz) = append(&gnuhash);
+            let (sy_off, sy_sz) = append(&symtab);
+            let (st_off, st_sz) = append(&strtab);
+            let (sh_off, sh_sz) = append(&shstrtab);
+            while img.len() % 8 != 0 {
+                img.push(0);
+            }
+            let e_shoff = img.len() as u64;
+            let push_shdr = |buf: &mut Vec<u8>,
+                             name: u32,
+                             stype: u32,
+                             flags: u64,
+                             addr: u64,
+                             off: u64,
+                             size: u64,
+                             entsize: u64| {
+                buf.extend_from_slice(&name.to_le_bytes());
+                buf.extend_from_slice(&stype.to_le_bytes());
+                buf.extend_from_slice(&flags.to_le_bytes());
+                buf.extend_from_slice(&addr.to_le_bytes());
+                buf.extend_from_slice(&off.to_le_bytes());
+                buf.extend_from_slice(&size.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&8u64.to_le_bytes());
+                buf.extend_from_slice(&entsize.to_le_bytes());
+            };
+            push_shdr(&mut img, 0, 0, 0, 0, 0, 0, 0);
+            push_shdr(&mut img, n_text, 1, 0x6, TEXT_VA, t_off, t_sz, 0);
+            push_shdr(&mut img, n_rodata, 1, 0x2, RODATA_VA, r_off, r_sz, 0);
+            push_shdr(&mut img, n_dyn, 6, 0x3, 0, dn_off, dn_sz, 16);
+            push_shdr(&mut img, n_dynstr, 3, 0x2, 0, ds_off, ds_sz, 0);
+            push_shdr(&mut img, n_dynsym, 11, 0x2, 0, dy_off, dy_sz, 24);
+            push_shdr(&mut img, n_gnuhash, 0x6fff_fff6, 0x2, 0, gh_off, gh_sz, 0);
+            push_shdr(&mut img, n_symtab, 2, 0, 0, sy_off, sy_sz, 24);
+            push_shdr(&mut img, n_strtab, 3, 0, 0, st_off, st_sz, 0);
+            push_shdr(&mut img, n_shstr, 3, 0, 0, sh_off, sh_sz, 0);
+
+            img[0..4].copy_from_slice(b"\x7fELF");
+            img[4] = 2;
+            img[5] = 1;
+            img[6] = 1;
+            img[16..18].copy_from_slice(&3u16.to_le_bytes());
+            img[18..20].copy_from_slice(&e_machine.to_le_bytes());
+            img[20..24].copy_from_slice(&1u32.to_le_bytes());
+            img[40..48].copy_from_slice(&e_shoff.to_le_bytes());
+            img[52..54].copy_from_slice(&64u16.to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&10u16.to_le_bytes());
+            img[62..64].copy_from_slice(&9u16.to_le_bytes());
+            img
+        }
+
+        let t = tempfile::tempdir().unwrap();
+        for mode in [
+            OpenSslMode::X86JumpTable,
+            OpenSslMode::X86DirectBranch,
+            OpenSslMode::Aarch64DirectBranch,
+            OpenSslMode::UnrecognizedFallback,
+        ] {
+            let p = t.path().join("fake-py");
+            std::fs::write(&p, build_synthetic_py_elf(mode)).unwrap();
+            let f = std::fs::File::open(&p).unwrap();
+            let libs = extract_elf64_static_builtin_libs_from_file(&f, (3, 14, 4))
+                .expect("synthetic python ELF64 must extract sqlite and openssl");
+            assert_eq!(libs, "sqlite=3.49.1;openssl=OpenSSL 3.5.6 7 Apr 2026");
+        }
     }
 }
