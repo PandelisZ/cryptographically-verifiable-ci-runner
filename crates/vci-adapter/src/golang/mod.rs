@@ -35,6 +35,7 @@
 //! private subdirectory under `$TMPDIR`, so packages never collide and files
 //! created via `t.TempDir()` are isolated per package.
 
+pub(crate) mod direct_env;
 pub(crate) mod dirhash;
 pub(crate) mod golist;
 pub(crate) mod hooks;
@@ -247,6 +248,28 @@ struct GoEnv {
 
 type ModulesFlightSlot = Arc<OnceLock<Result<InstalledExternals, String>>>;
 
+#[derive(Debug, Clone)]
+struct DirectModulesCache {
+    go_mod_sha256: [u8; 32],
+    go_sum_stat: Option<StatFingerprint>,
+    gomodcache: String,
+    modules: InstalledExternals,
+}
+
+#[derive(Debug, Clone)]
+struct CachedGoBinId {
+    path_env: Option<OsString>,
+    id: NativeBinaryIdentity,
+}
+
+#[derive(Debug, Clone)]
+struct CachedCacheBaseDirs {
+    xdg_cache_home: Option<OsString>,
+    user_home: Option<OsString>,
+    portable_bases: Vec<Utf8PathBuf>,
+    non_portable_bases: Vec<Utf8PathBuf>,
+}
+
 /// The Go adapter.
 #[derive(Debug)]
 pub struct GoAdapter {
@@ -256,7 +279,11 @@ pub struct GoAdapter {
     repo_root: Utf8PathBuf,
     go: OsString,
     probe: OnceLock<Result<GoEnv, String>>,
+    goroot_env_sha256: Mutex<Option<(String, Option<String>)>>,
+    go_bin_id_cache: Mutex<Option<CachedGoBinId>>,
+    cache_base_dirs: Mutex<Option<CachedCacheBaseDirs>>,
     goroot_check: Mutex<Option<(String, GoRootCheck)>>,
+    direct_modules_mem: Mutex<Option<DirectModulesCache>>,
     modules_mem: Mutex<Option<(String, InstalledExternals)>>,
     modules_flight: Mutex<BTreeMap<String, ModulesFlightSlot>>,
     #[cfg(test)]
@@ -342,12 +369,48 @@ impl GoAdapter {
             repo_root,
             go,
             probe: OnceLock::new(),
+            goroot_env_sha256: Mutex::new(None),
+            go_bin_id_cache: Mutex::new(None),
+            cache_base_dirs: Mutex::new(None),
             goroot_check: Mutex::new(None),
+            direct_modules_mem: Mutex::new(None),
             modules_mem: Mutex::new(None),
             modules_flight: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             spawns: AtomicUsize::new(0),
         }
+    }
+
+    fn resolve_go_bin_id_cached(&self, env: &ChildEnv) -> Option<NativeBinaryIdentity> {
+        let go_str = self.go.to_string_lossy();
+        let path_key = if go_str.contains('/') || go_str.contains('\\') {
+            None
+        } else {
+            env_var_pub(env, "PATH")
+        };
+        {
+            let guard = self
+                .go_bin_id_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.path_env == path_key
+                && stat_fingerprint_no_follow(Path::new(&cached.id.canonical_path)).as_ref()
+                    == Some(&cached.id.stat)
+            {
+                return Some(cached.id.clone());
+            }
+        }
+        let id = resolve_native_executable(&self.go, env)?;
+        let mut guard = self
+            .go_bin_id_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = Some(CachedGoBinId {
+            path_env: path_key,
+            id: id.clone(),
+        });
+        Some(id)
     }
 
     fn capture_goroot_check_cached(&self, goroot: &str) -> Option<GoRootCheck> {
@@ -367,7 +430,30 @@ impl GoAdapter {
                 return Some(cached.clone());
             }
         }
-        let check = capture_goroot_check_with_id_hint(goroot, go_id_hint)?;
+        let cached_id = if go_id_hint.is_none() {
+            let guard = self
+                .go_bin_id_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.as_ref().map(|c| c.id.clone())
+        } else {
+            None
+        };
+        let env_sha_hint = {
+            let guard = self
+                .goroot_env_sha256
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .filter(|(r, _)| r == goroot)
+                .map(|(_, sha)| sha.clone())
+        };
+        let check = capture_goroot_check_with_hints(
+            goroot,
+            go_id_hint.or(cached_id.as_ref()),
+            env_sha_hint.as_ref().map(|o| o.as_deref()),
+        )?;
         let mut guard = self.goroot_check.lock().unwrap_or_else(|p| p.into_inner());
         *guard = Some((goroot.to_owned(), check.clone()));
         Some(check)
@@ -434,7 +520,7 @@ impl GoAdapter {
     }
 
     fn probe(&self, env: &ChildEnv) -> Result<GoEnv, AdapterError> {
-        self.probe_with_key(env, None)
+        self.probe_with_hints(env, None, None, None)
     }
 
     fn probe_with_key(
@@ -442,10 +528,25 @@ impl GoAdapter {
         env: &ChildEnv,
         precomputed_key: Option<GoCacheKey>,
     ) -> Result<GoEnv, AdapterError> {
+        self.probe_with_hints(env, precomputed_key, None, None)
+    }
+
+    fn probe_with_hints(
+        &self,
+        env: &ChildEnv,
+        precomputed_key: Option<GoCacheKey>,
+        preloaded_go_mod: Option<&[u8]>,
+        prechecked_ancestor_go_work: Option<bool>,
+    ) -> Result<GoEnv, AdapterError> {
         self.probe
             .get_or_init(|| {
-                self.run_probe_with_key(env, precomputed_key)
-                    .map_err(|e| e.to_string())
+                self.run_probe_with_hints(
+                    env,
+                    precomputed_key,
+                    preloaded_go_mod,
+                    prechecked_ancestor_go_work,
+                )
+                .map_err(|e| e.to_string())
             })
             .clone()
             .map_err(|e| AdapterError::Parse {
@@ -454,11 +555,45 @@ impl GoAdapter {
             })
     }
 
-    fn run_probe_with_key(
+    fn try_direct_go_env_probe(
+        &self,
+        env: &ChildEnv,
+        preloaded_go_mod: Option<&[u8]>,
+        prechecked_ancestor_go_work: Option<bool>,
+    ) -> Option<GoEnv> {
+        let _s = vci_core::span!(info, "vci.adapter.go_direct_env");
+        let direct = direct_env::try_direct_go_env(
+            &self.go,
+            &self.project_dir,
+            self.project_dir_is_canonical,
+            env,
+            preloaded_go_mod,
+            prechecked_ancestor_go_work,
+        )
+        .ok()?;
+        {
+            let mut guard = self
+                .goroot_env_sha256
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *guard = Some((direct.goroot, direct.goroot_go_env_sha256));
+        }
+        self.build_go_env_from_vars(direct.vars, true).ok()
+    }
+
+    fn run_probe_with_hints(
         &self,
         env: &ChildEnv,
         precomputed_key: Option<GoCacheKey>,
+        preloaded_go_mod: Option<&[u8]>,
+        prechecked_ancestor_go_work: Option<bool>,
     ) -> Result<GoEnv, AdapterError> {
+        if let Some(direct) =
+            self.try_direct_go_env_probe(env, preloaded_go_mod, prechecked_ancestor_go_work)
+        {
+            return Ok(direct);
+        }
+
         let cache_key = precomputed_key.or_else(|| self.go_cache_key(GO_PROBE_CACHE_TAG, env));
         if let Some(key) = &cache_key
             && let Some(cached) = self.read_probe_cache(key, env)
@@ -474,6 +609,18 @@ impl GoAdapter {
                 what: "go env -json".into(),
                 detail: e.to_string(),
             })?;
+        let go_env_val = self.build_go_env_from_vars(v, false)?;
+        if let Some(key) = &cache_key {
+            self.write_probe_cache(key, env, &go_env_val);
+        }
+        Ok(go_env_val)
+    }
+
+    fn build_go_env_from_vars(
+        &self,
+        v: BTreeMap<String, String>,
+        from_direct: bool,
+    ) -> Result<GoEnv, AdapterError> {
         let get = |k: &str| v.get(k).cloned().unwrap_or_default();
         let bad = |d: String| AdapterError::Parse {
             what: "go env".into(),
@@ -493,8 +640,11 @@ impl GoAdapter {
         }
         let gomod = get("GOMOD");
         let want = self.project_dir.join("go.mod");
-        let same =
-            Utf8Path::new(&gomod).canonicalize_utf8().ok().as_deref() == Some(want.as_path());
+        let same = if from_direct && self.project_dir_is_canonical && gomod == want.as_str() {
+            true
+        } else {
+            Utf8Path::new(&gomod).canonicalize_utf8().ok().as_deref() == Some(want.as_path())
+        };
         if !same {
             return Err(bad(format!(
                 "the project dir {} is not the root of a Go module (go env GOMOD = {gomod:?})",
@@ -516,7 +666,7 @@ impl GoAdapter {
         let go_arch_level = arch_level_var(&get("GOARCH"))
             .map(|k| format!("{k}={}", get(k)))
             .unwrap_or_default();
-        let go_env_val = GoEnv {
+        Ok(GoEnv {
             versions: ToolVersions {
                 runner: get("GOVERSION"),
                 go_env,
@@ -525,11 +675,7 @@ impl GoAdapter {
                 ..Default::default()
             },
             vars: v,
-        };
-        if let Some(key) = &cache_key {
-            self.write_probe_cache(key, env, &go_env_val);
-        }
-        Ok(go_env_val)
+        })
     }
 
     /// `go list -e -deps -test -json=<DEPS_FIELDS> <patterns>`.
@@ -1094,7 +1240,6 @@ struct GoCacheParts {
     hasher: Sha256,
     portable: bool,
     repo_root: Utf8PathBuf,
-    go_id: NativeBinaryIdentity,
     go_mod_bytes: Vec<u8>,
     has_ancestor_go_work: bool,
     vendor_present: bool,
@@ -1432,9 +1577,10 @@ fn stat_fingerprint_no_follow(path: &Path) -> Option<StatFingerprint> {
     }
 }
 
-fn capture_goroot_check_with_id_hint(
+fn capture_goroot_check_with_hints(
     goroot: &str,
     go_id_hint: Option<&NativeBinaryIdentity>,
+    go_env_sha256_hint: Option<Option<&str>>,
 ) -> Option<GoRootCheck> {
     if goroot.is_empty() {
         return None;
@@ -1443,18 +1589,24 @@ fn capture_goroot_check_with_id_hint(
     let go_bin_path = root.join("bin").join(go_exe_name());
     let go_bin = match go_id_hint {
         Some(hint)
-            if std::fs::canonicalize(&go_bin_path).ok().as_deref()
-                == Some(Path::new(&hint.canonical_path)) =>
+            if Path::new(&hint.canonical_path) == go_bin_path
+                || std::fs::canonicalize(&go_bin_path).ok().as_deref()
+                    == Some(Path::new(&hint.canonical_path)) =>
         {
             hint.clone()
         }
         _ => native_binary_identity_at(&go_bin_path)?,
     };
-    let go_env_path = root.join("go.env");
-    let go_env_sha256 = if go_env_path.exists() {
-        Some(sha256_file_hex(&go_env_path)?)
-    } else {
-        None
+    let go_env_sha256 = match go_env_sha256_hint {
+        Some(sha) => sha.map(str::to_owned),
+        None => {
+            let go_env_path = root.join("go.env");
+            if go_env_path.exists() {
+                Some(sha256_file_hex(&go_env_path)?)
+            } else {
+                None
+            }
+        }
     };
     Some(GoRootCheck {
         goroot: goroot.to_owned(),
@@ -1550,22 +1702,32 @@ fn repo_root_of(dir: &Utf8Path) -> Utf8PathBuf {
         .to_owned()
 }
 
+fn is_inside_clone_canonical(
+    canon_path: &Path,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+) -> bool {
+    [
+        project_dir.as_std_path(),
+        raw_project_dir.as_std_path(),
+        repo_root.as_std_path(),
+    ]
+    .iter()
+    .any(|r| canon_path.starts_with(r))
+}
+
 fn is_inside_clone(
     path: &Path,
     project_dir: &Utf8Path,
     raw_project_dir: &Utf8Path,
     repo_root: &Utf8Path,
 ) -> bool {
-    let roots = [
-        project_dir.as_std_path(),
-        raw_project_dir.as_std_path(),
-        repo_root.as_std_path(),
-    ];
-    if roots.iter().any(|r| path.starts_with(r)) {
+    if is_inside_clone_canonical(path, project_dir, raw_project_dir, repo_root) {
         return true;
     }
     if let Ok(canon) = std::fs::canonicalize(path)
-        && roots.iter().any(|r| canon.starts_with(r))
+        && is_inside_clone_canonical(&canon, project_dir, raw_project_dir, repo_root)
     {
         return true;
     }
@@ -1599,18 +1761,7 @@ fn is_clean_rel_path(rel: &Utf8Path) -> bool {
     has_component
 }
 
-/// XDG-first cache directories for portable Go adapter caches:
-/// 1. Explicit `$XDG_CACHE_HOME/vci/<bucket>` (when set and outside working tree),
-///    OR `$HOME/.cache/vci/<bucket>` (`$LOCALAPPDATA/vci/<bucket>` on Windows)
-///    when `XDG_CACHE_HOME` is unset or inside the working tree.
-/// 2. `<git-common-dir>/vci/<bucket>` fallback.
-fn go_xdg_cache_dirs(
-    project_dir: &Utf8Path,
-    raw_project_dir: &Utf8Path,
-    env: &ChildEnv,
-    bucket: &str,
-) -> Vec<Utf8PathBuf> {
-    let mut dirs = probe_cache_dirs(project_dir, raw_project_dir, env, bucket);
+fn reorder_xdg_first(mut dirs: Vec<Utf8PathBuf>, env: &ChildEnv, bucket: &str) -> Vec<Utf8PathBuf> {
     let explicit_xdg_dir = env_var_pub(env, "XDG_CACHE_HOME").and_then(|v| {
         let p = PathBuf::from(v);
         if p.is_absolute() {
@@ -1650,6 +1801,22 @@ fn go_xdg_cache_dirs(
         dirs.insert(0, user_cache);
     }
     dirs
+}
+
+/// XDG-first cache directories for portable Go adapter caches:
+/// 1. Explicit `$XDG_CACHE_HOME/vci/<bucket>` (when set and outside working tree),
+///    OR `$HOME/.cache/vci/<bucket>` (`$LOCALAPPDATA/vci/<bucket>` on Windows)
+///    when `XDG_CACHE_HOME` is unset or inside the working tree.
+/// 2. `<git-common-dir>/vci/<bucket>` fallback.
+#[cfg(test)]
+fn go_xdg_cache_dirs(
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    env: &ChildEnv,
+    bucket: &str,
+) -> Vec<Utf8PathBuf> {
+    let dirs = probe_cache_dirs(project_dir, raw_project_dir, env, bucket);
+    reorder_xdg_first(dirs, env, bucket)
 }
 
 fn goflags_sets_modfile(goflags: &str) -> bool {
@@ -2157,11 +2324,47 @@ fn go_deps_tree_digest(root: &Utf8Path) -> Option<String> {
 
 impl GoAdapter {
     fn cache_dirs_for(&self, env: &ChildEnv, bucket: &str, portable: bool) -> Vec<Utf8PathBuf> {
-        if portable {
-            go_xdg_cache_dirs(&self.project_dir, &self.raw_project_dir, env, bucket)
-        } else {
-            probe_cache_dirs(&self.project_dir, &self.raw_project_dir, env, bucket)
+        let xdg_cache_home = env_var_pub(env, "XDG_CACHE_HOME");
+        #[cfg(windows)]
+        let user_home = env_var_pub(env, "LOCALAPPDATA");
+        #[cfg(not(windows))]
+        let user_home = env_var_pub(env, "HOME");
+        {
+            let guard = self
+                .cache_base_dirs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.xdg_cache_home == xdg_cache_home
+                && cached.user_home == user_home
+            {
+                let bases = if portable {
+                    &cached.portable_bases
+                } else {
+                    &cached.non_portable_bases
+                };
+                return bases.iter().map(|b| b.join(bucket)).collect();
+            }
         }
+        let non_portable_bases =
+            probe_cache_dirs(&self.project_dir, &self.raw_project_dir, env, "");
+        let portable_bases = reorder_xdg_first(non_portable_bases.clone(), env, "");
+        let out = if portable {
+            portable_bases.iter().map(|b| b.join(bucket)).collect()
+        } else {
+            non_portable_bases.iter().map(|b| b.join(bucket)).collect()
+        };
+        let mut guard = self
+            .cache_base_dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = Some(CachedCacheBaseDirs {
+            xdg_cache_home,
+            user_home,
+            portable_bases,
+            non_portable_bases,
+        });
+        out
     }
 
     fn go_cache_key(&self, tag: &str, env: &ChildEnv) -> Option<GoCacheKey> {
@@ -2185,7 +2388,7 @@ impl GoAdapter {
                 return None;
             }
         }
-        let go_id = resolve_native_executable(&self.go, env)?;
+        let go_id = self.resolve_go_bin_id_cached(env)?;
         let repo_root = self.repo_root.clone();
 
         let go_mod_path = self.project_dir.join("go.mod");
@@ -2197,7 +2400,7 @@ impl GoAdapter {
 
         let mut portable = self.project_dir.is_absolute()
             && self.project_dir_is_canonical
-            && !is_inside_clone(
+            && !is_inside_clone_canonical(
                 Path::new(&go_id.canonical_path),
                 &self.project_dir,
                 &self.raw_project_dir,
@@ -2315,15 +2518,31 @@ impl GoAdapter {
             }
         }
         if let Some(goenv_path) = user_go_env_path(env) {
-            if is_inside_clone(
-                &goenv_path,
-                &self.project_dir,
-                &self.raw_project_dir,
-                &repo_root,
-            ) {
-                portable = false;
+            match std::fs::read(&goenv_path) {
+                Ok(bytes) => {
+                    if is_inside_clone(
+                        &goenv_path,
+                        &self.project_dir,
+                        &self.raw_project_dir,
+                        &repo_root,
+                    ) {
+                        portable = false;
+                    }
+                    hash_opt_bytes(&mut h, "user-go-env", Some(&bytes));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if is_inside_clone_canonical(
+                        &goenv_path,
+                        &self.project_dir,
+                        &self.raw_project_dir,
+                        &repo_root,
+                    ) {
+                        portable = false;
+                    }
+                    hash_opt_bytes(&mut h, "user-go-env", None);
+                }
+                Err(_) => return None,
             }
-            hash_optional_file(&mut h, "user-go-env", &goenv_path).ok()?;
         } else {
             h.update(b"user-go-env=off\0");
         }
@@ -2357,7 +2576,6 @@ impl GoAdapter {
             hasher: h,
             portable,
             repo_root,
-            go_id,
             go_mod_bytes,
             has_ancestor_go_work,
             vendor_present,
@@ -3803,13 +4021,8 @@ impl GoAdapter {
         }
         let repo_root = &self.repo_root;
         let gomodcache_path = (!gomodcache.is_empty()).then(|| Path::new(gomodcache));
-        for dir in go_xdg_cache_dirs(
-            &self.project_dir,
-            &self.raw_project_dir,
-            env,
-            GO_OVERLAY_CACHE_BUCKET,
-        ) {
-            if is_inside_clone(
+        for dir in self.cache_dirs_for(env, GO_OVERLAY_CACHE_BUCKET, true) {
+            if is_inside_clone_canonical(
                 dir.as_std_path(),
                 &self.project_dir,
                 &self.raw_project_dir,
@@ -3820,14 +4033,30 @@ impl GoAdapter {
             if gomodcache_path.is_some_and(|gmc| dir.as_std_path().starts_with(gmc)) {
                 continue;
             }
-            if let Some(gmc_c) = gomodcache_canon
-                && std::fs::canonicalize(&dir)
-                    .ok()
-                    .is_some_and(|c| c.starts_with(gmc_c))
-            {
+            let canon = match dir.canonicalize_utf8() {
+                Ok(c) => c,
+                Err(_) => {
+                    if std::fs::create_dir_all(&dir).is_err() {
+                        continue;
+                    }
+                    let Ok(c) = dir.canonicalize_utf8() else {
+                        continue;
+                    };
+                    c
+                }
+            };
+            if is_inside_clone_canonical(
+                canon.as_std_path(),
+                &self.project_dir,
+                &self.raw_project_dir,
+                repo_root,
+            ) {
                 continue;
             }
-            return Some(dir);
+            if gomodcache_canon.is_some_and(|gmc_c| canon.as_std_path().starts_with(gmc_c)) {
+                continue;
+            }
+            return Some(canon);
         }
         None
     }
@@ -3844,27 +4073,7 @@ impl GoAdapter {
         let gomodcache_canon = (!gomodcache.is_empty())
             .then(|| std::fs::canonicalize(gomodcache).ok())
             .flatten();
-        let raw_cache_dir = self.overlay_cache_dir(env, gomodcache, gomodcache_canon.as_deref())?;
-        let cache_dir = match raw_cache_dir.canonicalize_utf8() {
-            Ok(c) => c,
-            Err(_) => {
-                std::fs::create_dir_all(&raw_cache_dir).ok()?;
-                raw_cache_dir.canonicalize_utf8().ok()?
-            }
-        };
-        if is_inside_clone(
-            cache_dir.as_std_path(),
-            &self.project_dir,
-            &self.raw_project_dir,
-            &self.repo_root,
-        ) {
-            return None;
-        }
-        if let Some(ref gmc) = gomodcache_canon
-            && cache_dir.as_std_path().starts_with(gmc)
-        {
-            return None;
-        }
+        let cache_dir = self.overlay_cache_dir(env, gomodcache, gomodcache_canon.as_deref())?;
         let final_dir = cache_dir.join(&key);
         if verify_cached_overlay(&final_dir, &key, goroot) {
             return Some(PreparedOverlay {
@@ -3980,7 +4189,6 @@ impl GoAdapter {
         })
     }
 
-    #[cfg(test)]
     fn prepare_overlay(
         &self,
         goroot: &str,
@@ -4075,6 +4283,142 @@ impl GoAdapter {
     }
 }
 
+const DIRECT_GOMOD_NO_CACHE_MAX_REQUIRES: usize = 16;
+
+fn fast_list_env_ok_no_bin_check(
+    project_dir: &Utf8Path,
+    project_dir_is_canonical: bool,
+    env: &ChildEnv,
+) -> Result<(), &'static str> {
+    if !project_dir.is_absolute() || !project_dir_is_canonical {
+        return Err("non-canonical project_dir");
+    }
+    if let Some(gf) = env_var_pub(env, "GOFLAGS")
+        && !gf.to_string_lossy().trim().is_empty()
+    {
+        return Err("non-empty GOFLAGS");
+    }
+    if let Some(ge) = env_var_pub(env, "GOEXPERIMENT")
+        && !ge.to_string_lossy().trim().is_empty()
+    {
+        return Err("non-empty GOEXPERIMENT");
+    }
+    let gowork_off = match env_var_pub(env, "GOWORK") {
+        None => false,
+        Some(v) => {
+            let s = v.to_string_lossy();
+            if s.is_empty() {
+                false
+            } else if s == "off" {
+                true
+            } else {
+                return Err("non-empty GOWORK");
+            }
+        }
+    };
+    if !gowork_off {
+        for ancestor in project_dir.ancestors() {
+            match std::fs::symlink_metadata(ancestor.join("go.work")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return Err("ancestor go.work present"),
+            }
+        }
+    }
+    match std::fs::symlink_metadata(project_dir.join("vendor")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err("vendor dir present"),
+    }
+}
+
+impl GoAdapter {
+    fn try_direct_installed_externals(
+        &self,
+        go_mod_bytes: &[u8],
+        parsed: &golist::DirectGoMod,
+        go: &GoEnv,
+    ) -> Option<InstalledExternals> {
+        if parsed.requires.len() > DIRECT_GOMOD_NO_CACHE_MAX_REQUIRES {
+            return None;
+        }
+        let go_mod_sha256: [u8; 32] = Sha256::digest(go_mod_bytes).into();
+        let go_sum_stat = if parsed.requires.is_empty() {
+            None
+        } else {
+            let sum_path = self.project_dir.join("go.sum");
+            let meta = std::fs::symlink_metadata(&sum_path).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            Some(stat_fingerprint_no_follow(sum_path.as_std_path())?)
+        };
+        let gomodcache = go.vars.get("GOMODCACHE").map(String::as_str).unwrap_or("");
+        {
+            let guard = self
+                .direct_modules_mem
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.go_mod_sha256 == go_mod_sha256
+                && cached.go_sum_stat == go_sum_stat
+                && cached.gomodcache == gomodcache
+            {
+                return Some(cached.modules.clone());
+            }
+        }
+        let mods = self.resolve_direct_gomod(parsed, go).ok()?;
+        let mut guard = self
+            .direct_modules_mem
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = Some(DirectModulesCache {
+            go_mod_sha256,
+            go_sum_stat,
+            gomodcache: gomodcache.to_owned(),
+            modules: mods.clone(),
+        });
+        Some(mods)
+    }
+
+    fn try_direct_probe_no_spawn(
+        &self,
+        env: &ChildEnv,
+        preloaded_go_mod: Option<&[u8]>,
+        prechecked_ancestor_go_work: Option<bool>,
+    ) -> Option<GoEnv> {
+        if let Some(res) = self.probe.get() {
+            return res.as_ref().ok().cloned();
+        }
+        let direct =
+            self.try_direct_go_env_probe(env, preloaded_go_mod, prechecked_ancestor_go_work)?;
+        let _ = self.probe.set(Ok(direct.clone()));
+        Some(direct)
+    }
+
+    fn try_direct_externals_no_spawn(&self, env: &ChildEnv) -> Option<InstalledExternals> {
+        fast_list_env_ok_no_bin_check(&self.project_dir, self.project_dir_is_canonical, env)
+            .ok()?;
+        let go_mod_path = self.project_dir.join("go.mod");
+        let meta = std::fs::symlink_metadata(&go_mod_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let go_mod_bytes = std::fs::read(&go_mod_path).ok()?;
+        let go_mod_text = std::str::from_utf8(&go_mod_bytes).ok()?;
+        let parsed = golist::parse_direct_gomod(go_mod_text, false).ok()?;
+        if parsed.requires.len() > DIRECT_GOMOD_NO_CACHE_MAX_REQUIRES {
+            return None;
+        }
+        if !parsed.requires.is_empty() {
+            let root_ver = parsed.go_version?;
+            if root_ver < (1, 17, None) {
+                return None;
+            }
+        }
+        let go = self.try_direct_probe_no_spawn(env, Some(&go_mod_bytes), Some(false))?;
+        self.try_direct_installed_externals(&go_mod_bytes, &parsed, &go)
+    }
+}
+
 impl Adapter for GoAdapter {
     fn name(&self) -> &'static str {
         "go"
@@ -4091,6 +4435,54 @@ impl Adapter for GoAdapter {
     /// condition. Any error (a broken package, no module) is an error, so
     /// `vci plan` runs everything.
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
+        let mut pre_fast_dirs: Option<Vec<Utf8PathBuf>> = None;
+        if fast_list_env_ok_no_bin_check(&self.project_dir, self.project_dir_is_canonical, env)
+            .is_ok()
+            && let go_mod_path = self.project_dir.join("go.mod")
+            && let Ok(meta) = std::fs::symlink_metadata(&go_mod_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && let Ok(go_mod_bytes) = std::fs::read(&go_mod_path)
+            && let Some(direct_go) =
+                self.try_direct_probe_no_spawn(env, Some(&go_mod_bytes), Some(false))
+            && fast_list_probed_ok(&direct_go).is_ok()
+        {
+            let fast_dirs = {
+                let _s = vci_core::span!(info, "vci.adapter.go_fast_list");
+                golist::scan_module_test_dirs_with_gomod(
+                    &self.project_dir,
+                    Some(&go_mod_bytes),
+                    Some(false),
+                    GO_LIST_MAX_DIRS,
+                    GO_LIST_MAX_GO_FILES,
+                    GO_LIST_MAX_GO_BYTES,
+                )
+                .ok()
+            };
+            if let Some(dirs) = fast_dirs {
+                let direct_mods_ok = std::str::from_utf8(&go_mod_bytes)
+                    .ok()
+                    .and_then(|s| golist::parse_direct_gomod(s, false).ok())
+                    .filter(|p| {
+                        p.requires.is_empty() || p.go_version.is_some_and(|v| v >= (1, 17, None))
+                    })
+                    .and_then(|p| {
+                        self.try_direct_installed_externals(&go_mod_bytes, &p, &direct_go)
+                    })
+                    .is_some();
+                if direct_mods_ok {
+                    return Ok(dirs
+                        .into_iter()
+                        .map(|abs| ListedFile {
+                            abs,
+                            project: String::new(),
+                        })
+                        .collect());
+                }
+                pre_fast_dirs = Some(dirs);
+            }
+        }
+
         let cache_parts = self.go_cache_key_parts(env);
         let list_key = cache_parts
             .as_ref()
@@ -4125,14 +4517,15 @@ impl Adapter for GoAdapter {
                 true
             }
         });
-        let env_fast_ok = fast_list_env_ok_with_parts(
-            &self.go,
-            &self.project_dir,
-            self.project_dir_is_canonical,
-            env,
-            cache_parts.as_ref(),
-        )
-        .is_ok();
+        let env_fast_ok = pre_fast_dirs.is_some()
+            || fast_list_env_ok_with_parts(
+                &self.go,
+                &self.project_dir,
+                self.project_dir_is_canonical,
+                env,
+                cache_parts.as_ref(),
+            )
+            .is_ok();
 
         let tctx = vci_core::trace::capture();
         let (files_res, probed) = std::thread::scope(|sc| {
@@ -4156,7 +4549,9 @@ impl Adapter for GoAdapter {
                 })
             });
 
-            let fast_dirs = if env_fast_ok {
+            let fast_dirs = if let Some(dirs) = pre_fast_dirs {
+                Some(dirs)
+            } else if env_fast_ok {
                 let _s = vci_core::span!(info, "vci.adapter.go_fast_list");
                 golist::scan_module_test_dirs_with_gomod(
                     &self.project_dir,
@@ -4247,6 +4642,9 @@ impl Adapter for GoAdapter {
         &self,
         env: &ChildEnv,
     ) -> Result<Option<InstalledExternals>, AdapterError> {
+        if let Some(direct) = self.try_direct_externals_no_spawn(env) {
+            return Ok(Some(direct));
+        }
         let cache_parts = self.go_cache_key_parts(env);
         let mod_key = cache_parts
             .as_ref()
@@ -4285,11 +4683,7 @@ impl Adapter for GoAdapter {
     /// all requested packages, with per-package log files under one temp dir
     /// (`VCI_GO_TESTLOG=<dir>/`) and per-package private `TMPDIR` subdirs.
     fn run_collect(&self, files: &[String], env: &ChildEnv) -> Result<RunOutput, AdapterError> {
-        let cache_parts = self.go_cache_key_parts(env);
-        let probe_key = cache_parts
-            .as_ref()
-            .map(|p| p.finish_tagged(self, GO_PROBE_CACHE_TAG));
-        let go = self.probe_with_key(env, probe_key)?;
+        let go = self.probe(env)?;
         let goflags = go.vars.get("GOFLAGS").cloned().unwrap_or_default();
         if let Some(why) = unsupported_goflag(&goflags) {
             return Err(AdapterError::NotFound(format!(
@@ -4307,12 +4701,7 @@ impl Adapter for GoAdapter {
             });
         }
         let gomodcache = go.vars.get("GOMODCACHE").map(String::as_str).unwrap_or("");
-        let prepared_overlay = self.prepare_overlay_with_hint(
-            &goroot,
-            gomodcache,
-            env,
-            cache_parts.as_ref().map(|p| &p.go_id),
-        )?;
+        let prepared_overlay = self.prepare_overlay(&goroot, gomodcache, env)?;
         let overlay = &prepared_overlay.overlay_json;
         let hooks = &prepared_overlay.hooks;
 
@@ -4350,7 +4739,6 @@ impl Adapter for GoAdapter {
             .env(TESTLOG_ENV, &logdir_env);
 
         let sorted_patterns = canonical_deps_patterns(&unique_patterns);
-        let deps_key = cache_parts.as_ref().map(|p| p.finish_deps(self, &go));
 
         let tctx = vci_core::trace::capture();
         let (out, per_pkg) = std::thread::scope(|sc| {
@@ -4358,10 +4746,13 @@ impl Adapter for GoAdapter {
             let sorted_patterns_ref = &sorted_patterns;
             let patterns_ref = &patterns;
             let go_ref = &go;
-            let deps_key_ref = &deps_key;
             let tctx_ref = &tctx;
             let analysis_handle = sc.spawn(move || {
                 let _e = tctx_ref.enter();
+                let deps_key = self
+                    .go_cache_key_parts(env)
+                    .map(|p| p.finish_deps(self, go_ref));
+                let deps_key_ref = &deps_key;
                 let pre_tree_digest = deps_key_ref
                     .as_ref()
                     .and_then(|_| go_deps_tree_digest(&self.project_dir));
@@ -4799,29 +5190,45 @@ mod tests {
         }
         let env: ChildEnv = Some(base_vars.clone());
 
+        // Clean module hits direct probe + direct go.mod + fast-path list with 0 spawns even cold.
+        let a_direct = GoAdapter::new(&mod_dir);
+        let tv_direct = a_direct.tool_versions_with_env(&env).unwrap();
+        let ext_direct = a_direct.installed_externals(&env).unwrap();
+        let list_direct = a_direct.list_test_files(&env).unwrap();
+        assert_eq!(list_direct.len(), 1);
+        assert_eq!(a_direct.spawns.load(Ordering::Relaxed), 0);
+
+        // Non-direct portable env (GOFLAGS=-trimpath) exercises all 3 disk caches end-to-end.
+        let mut cached_vars = base_vars.clone();
+        cached_vars.push(("GOFLAGS".into(), "-trimpath".into()));
+        let cached_env: ChildEnv = Some(cached_vars.clone());
+
         // Cold run populates all 3 Go caches.
         let a1 = GoAdapter::new(&mod_dir);
-        let tv1 = a1.tool_versions_with_env(&env).unwrap();
-        let ext1 = a1.installed_externals(&env).unwrap();
-        let list1 = a1.list_test_files(&env).unwrap();
+        let tv1 = a1.tool_versions_with_env(&cached_env).unwrap();
+        let ext1 = a1.installed_externals(&cached_env).unwrap();
+        let list1 = a1.list_test_files(&cached_env).unwrap();
         assert_eq!(list1.len(), 1);
+        assert_eq!(ext1, ext_direct);
+        assert_eq!(list1, list_direct);
+        assert_eq!(tv1.runner, tv_direct.runner);
 
         // Warm checks hit all 3 caches with identical results.
         let a2 = GoAdapter::new(&mod_dir);
-        let kp = a2.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap();
-        let km = a2.go_cache_key(GO_MODULES_CACHE_TAG, &env).unwrap();
-        let kl = a2.go_cache_key(GO_LIST_CACHE_TAG, &env).unwrap();
+        let kp = a2.go_cache_key(GO_PROBE_CACHE_TAG, &cached_env).unwrap();
+        let km = a2.go_cache_key(GO_MODULES_CACHE_TAG, &cached_env).unwrap();
+        let kl = a2.go_cache_key(GO_LIST_CACHE_TAG, &cached_env).unwrap();
         assert!(kp.portable && km.portable && kl.portable);
-        assert!(a2.read_probe_cache(&kp, &env).is_some());
-        assert!(a2.read_modules_cache(&km, &env).is_some());
-        assert!(a2.read_list_cache(&kl, &env).is_some());
-        assert_eq!(a2.tool_versions_with_env(&env).unwrap(), tv1);
-        assert_eq!(a2.installed_externals(&env).unwrap(), ext1);
-        assert_eq!(a2.list_test_files(&env).unwrap(), list1);
+        assert!(a2.read_probe_cache(&kp, &cached_env).is_some());
+        assert!(a2.read_modules_cache(&km, &cached_env).is_some());
+        assert!(a2.read_list_cache(&kl, &cached_env).is_some());
+        assert_eq!(a2.tool_versions_with_env(&cached_env).unwrap(), tv1);
+        assert_eq!(a2.installed_externals(&cached_env).unwrap(), ext1);
+        assert_eq!(a2.list_test_files(&cached_env).unwrap(), list1);
         assert_eq!(a2.spawns.load(Ordering::Relaxed), 0);
 
         // Opt-out disables all 3 caches.
-        let mut disabled_vars = base_vars.clone();
+        let mut disabled_vars = cached_vars.clone();
         disabled_vars.push(("VCI_GO_PROBE_CACHE".into(), "0".into()));
         let disabled_env: ChildEnv = Some(disabled_vars);
         assert!(a2.go_cache_key(GO_PROBE_CACHE_TAG, &disabled_env).is_none());
@@ -4841,8 +5248,8 @@ mod tests {
             "package b\n\nimport \"testing\"\n\nfunc TestB(t *testing.T) {}\n",
         )
         .unwrap();
-        assert!(a2.read_list_cache(&kl, &env).is_none());
-        let list2 = a2.list_test_files(&env).unwrap();
+        assert!(a2.read_list_cache(&kl, &cached_env).is_none());
+        let list2 = a2.list_test_files(&cached_env).unwrap();
         assert_eq!(list2.len(), 2, "{list2:?}");
 
         // Editing go.mod invalidates the base key.
@@ -4851,7 +5258,10 @@ mod tests {
             "module example.com/testmod\n\ngo 1.23\n",
         )
         .unwrap();
-        assert_ne!(kp, a2.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap());
+        assert_ne!(
+            kp,
+            a2.go_cache_key(GO_PROBE_CACHE_TAG, &cached_env).unwrap()
+        );
     }
 
     #[test]
@@ -5007,6 +5417,23 @@ replace ( example.com/inline => ./inline )
         }
         let env: ChildEnv = Some(base_vars.clone());
 
+        // Clean module hits direct probe + direct go.mod + fast-path list with 0 spawns even cold.
+        let direct_a = GoAdapter::new(&clone_a);
+        let direct_tv = direct_a.tool_versions_with_env(&env).unwrap();
+        let direct_ext = direct_a.installed_externals(&env).unwrap();
+        let direct_list = direct_a.list_test_files(&env).unwrap();
+        assert_eq!(
+            direct_a.spawns.load(Ordering::Relaxed),
+            0,
+            "clean module resolves env, modules, and test list directly with 0 go spawns"
+        );
+        assert_eq!(direct_list.len(), 2);
+
+        // Portable non-direct env (GOFLAGS=-trimpath) exercises cross-clone XDG disk caches.
+        let mut cached_vars = base_vars.clone();
+        cached_vars.push(("GOFLAGS".into(), "-trimpath".into()));
+        let env: ChildEnv = Some(cached_vars);
+
         // Cold run on clone_a populates all 3 portable XDG caches.
         let a = GoAdapter::new(&clone_a);
         let kp_a = a.go_cache_key(GO_PROBE_CACHE_TAG, &env).unwrap();
@@ -5017,11 +5444,9 @@ replace ( example.com/inline => ./inline )
         let tv_a = a.tool_versions_with_env(&env).unwrap();
         let ext_a = a.installed_externals(&env).unwrap();
         let list_a = a.list_test_files(&env).unwrap();
-        assert_eq!(
-            a.spawns.load(Ordering::Relaxed),
-            1,
-            "clean module resolves modules directly from go.mod and lists via fast-path (only 1 `go env` spawn)"
-        );
+        assert_eq!(ext_a, direct_ext);
+        assert_eq!(list_a, direct_list);
+        assert_eq!(tv_a.runner, direct_tv.runner);
         assert_eq!(list_a.len(), 2);
 
         // Verify portable XDG cache entries exist and contain zero clone_a paths.
@@ -5092,7 +5517,11 @@ replace ( example.com/inline => ./inline )
             repo_root: repo_root_of(&clone_a),
             go: poison_go.clone().into_os_string(),
             probe: OnceLock::new(),
+            goroot_env_sha256: Mutex::new(None),
+            go_bin_id_cache: Mutex::new(None),
+            cache_base_dirs: Mutex::new(None),
             goroot_check: Mutex::new(None),
+            direct_modules_mem: Mutex::new(None),
             modules_mem: Mutex::new(None),
             modules_flight: Mutex::new(BTreeMap::new()),
             spawns: AtomicUsize::new(0),
@@ -5104,7 +5533,11 @@ replace ( example.com/inline => ./inline )
             repo_root: repo_root_of(&clone_b),
             go: poison_go.into_os_string(),
             probe: OnceLock::new(),
+            goroot_env_sha256: Mutex::new(None),
+            go_bin_id_cache: Mutex::new(None),
+            cache_base_dirs: Mutex::new(None),
             goroot_check: Mutex::new(None),
+            direct_modules_mem: Mutex::new(None),
             modules_mem: Mutex::new(None),
             modules_flight: Mutex::new(BTreeMap::new()),
             spawns: AtomicUsize::new(0),
@@ -5139,12 +5572,12 @@ replace ( example.com/inline => ./inline )
         assert_eq!(pb.spawns.load(Ordering::Relaxed), 0);
 
         // Without XDG_CACHE_HOME, $HOME/.cache/vci/ is preferred over .git/vci/ so fresh clones hit.
-        let env_no_xdg: ChildEnv = Some(
-            base_vars
-                .into_iter()
-                .filter(|(k, _)| k != "XDG_CACHE_HOME")
-                .collect(),
-        );
+        let mut no_xdg_vars: Vec<(OsString, OsString)> = base_vars
+            .into_iter()
+            .filter(|(k, _)| k != "XDG_CACHE_HOME")
+            .collect();
+        no_xdg_vars.push(("GOFLAGS".into(), "-trimpath".into()));
+        let env_no_xdg: ChildEnv = Some(no_xdg_vars);
         let a_home = GoAdapter::new(&clone_a);
         let _ = a_home.tool_versions_with_env(&env_no_xdg).unwrap();
         let _ = a_home.installed_externals(&env_no_xdg).unwrap();
@@ -5505,12 +5938,12 @@ replace ( example.com/inline => ./inline )
             .map(|s| s.to_string())
             .collect();
 
-        // Cold run on clone_a writes go-probe-v2 and go-deps-v1.
+        // Cold run on clone_a resolves probe directly (0 go env spawns) and writes go-deps-v1.
         let a1 = GoAdapter::new(&clone_a);
         let out_a1 = a1.run_collect(&units, &env).unwrap();
         assert_eq!(out_a1.exit_code, Some(0));
         assert!(out_a1.files.iter().all(|o| o.taints.is_empty()));
-        assert_eq!(a1.spawns.load(Ordering::Relaxed), 2); // go env + go list -e -deps
+        assert_eq!(a1.spawns.load(Ordering::Relaxed), 1); // only go list -e -deps (0 go env)
 
         let go_a = a1.probe(&env).unwrap();
         let key_a = a1.go_deps_cache_key(&env, &go_a).unwrap();
@@ -6016,15 +6449,15 @@ replace ( example.com/inline => ./inline )
         assert_eq!(files.len(), 1);
         let spawns_after_list = a1.spawns.load(Ordering::Relaxed);
         assert_eq!(
-            spawns_after_list, 1,
-            "clean module uses fast-path list (0 go list ./... spawns) + direct go.mod (0 go list -m spawns)"
+            spawns_after_list, 0,
+            "clean module resolves env directly + fast-path list + direct go.mod with 0 go spawns"
         );
         let _tv = a1.tool_versions_with_env(&env1).unwrap();
         let _ext = a1.installed_externals(&env1).unwrap();
         assert_eq!(
             a1.spawns.load(Ordering::Relaxed),
-            1,
-            "tool_versions and installed_externals must hit prefetched probe/modules with 0 extra spawns"
+            0,
+            "tool_versions and installed_externals must hit prefetched direct probe/modules with 0 spawns"
         );
 
         // Concurrent plan-like order: list_test_files alongside tool_versions -> installed_externals.
@@ -6041,12 +6474,12 @@ replace ( example.com/inline => ./inline )
         });
         assert_eq!(
             a2.spawns.load(Ordering::Relaxed),
-            1,
-            "concurrent list_test_files + resolve must single-flight to strictly 1 go spawn on clean module"
+            0,
+            "concurrent list_test_files + resolve must resolve cleanly with 0 go spawns"
         );
 
-        // When direct go.mod bails out (e.g. `exclude` directive), concurrent probe + `go list -m`
-        // overlap still single-flights to strictly 2 spawns.
+        // When direct go.mod bails out (e.g. `exclude` directive), direct probe still avoids
+        // `go env` and concurrent `go list -m` single-flights to strictly 1 spawn.
         let xdg3 = root.join("xdg3");
         std::fs::create_dir_all(&xdg3).unwrap();
         std::fs::write(
@@ -6067,8 +6500,8 @@ replace ( example.com/inline => ./inline )
         });
         assert_eq!(
             a3.spawns.load(Ordering::Relaxed),
-            2,
-            "non-direct-eligible module must still overlap probe + go list -m in strictly 2 spawns"
+            1,
+            "exclude module must resolve direct go env (0 spawns) + single-flight go list -m (1 spawn)"
         );
     }
 
@@ -6200,8 +6633,8 @@ replace ( example.com/inline => ./inline )
         let fast = adapter.list_test_files(&env).unwrap();
         assert_eq!(
             adapter.spawns.load(Ordering::Relaxed),
-            1,
-            "cold fast-path list on clean module must spawn only go env (0 go list -m, 0 go list ./...)"
+            0,
+            "cold fast-path list on clean module must resolve with 0 go spawns (direct env + direct go.mod + fast list)"
         );
         let live = adapter.run_live_go_list(&env).unwrap();
         assert_eq!(fast, live, "fast-path must match live go list exactly");
@@ -6263,7 +6696,7 @@ replace ( example.com/inline => ./inline )
             let pre_cached = cached_mod_dir.join("v0.20.0.mod").is_file()
                 && cached_mod_dir.join("v0.20.0.info").is_file();
             let dfast = da.list_test_files(&denv).unwrap();
-            let expected_spawns = if pre_cached { 1 } else { 2 };
+            let expected_spawns = if pre_cached { 0 } else { 1 };
             assert_eq!(da.spawns.load(Ordering::Relaxed), expected_spawns);
             let dlive = da.run_live_go_list(&denv).unwrap();
             assert_eq!(
@@ -6346,7 +6779,7 @@ replace ( example.com/inline => ./inline )
                     (Ok(a), Ok(b)) => {
                         assert_eq!(a, b, "{label}: fallback result must match live go list");
                         assert!(
-                            spawns >= 2,
+                            spawns >= 1,
                             "{label}: expected fallback to spawn live go list (got {spawns} spawns)"
                         );
                     }
@@ -7253,8 +7686,8 @@ replace ( example.com/inline => ./inline )
                 format!("{path} {version}/go.mod {h1}\n")
             };
 
-        // 1. Clean 0-require module (no go.sum needed): hits direct go.mod with 1 spawn (`go env`),
-        //    0 `go list -m`, and matches live `go list -m -json all` byte-for-byte.
+        // 1. Clean 0-require module (no go.sum needed): hits direct env + direct go.mod with 0 spawns
+        //    and matches live `go list -m -json all` byte-for-byte.
         {
             let proj = root.join("zero-req");
             let xdg = root.join("xdg-zero-req");
@@ -7271,8 +7704,8 @@ replace ( example.com/inline => ./inline )
             let direct = a.installed_externals(&env).unwrap().unwrap();
             assert_eq!(
                 a.spawns.load(Ordering::Relaxed),
-                1,
-                "zero-require module must resolve via direct go.mod with only 1 go env spawn"
+                0,
+                "zero-require module must resolve via direct env + direct go.mod with 0 go spawns"
             );
             let live = a.run_live_go_list_modules(&env).unwrap();
             assert_eq!(direct, live);
@@ -7280,7 +7713,7 @@ replace ( example.com/inline => ./inline )
 
         // 2. Real demo/go-app (with `require golang.org/x/sync v0.20.0` + `go.sum`):
         //    prime GOMODCACHE via live `go list -m`, then verify a fresh cold-XDG adapter
-        //    resolves directly with strictly 1 spawn (`go env`) and matches live byte-for-byte.
+        //    resolves directly with strictly 0 spawns and matches live byte-for-byte.
         {
             let demo = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
@@ -7303,13 +7736,13 @@ replace ( example.com/inline => ./inline )
             assert_eq!(direct, live, "demo/go-app direct go.mod must match live");
             assert_eq!(
                 a.spawns.load(Ordering::Relaxed),
-                1,
-                "demo/go-app with primed GOMODCACHE must resolve via direct go.mod in 1 spawn"
+                0,
+                "demo/go-app with primed GOMODCACHE must resolve via direct env + direct go.mod in 0 spawns"
             );
         }
 
         // 3. Synthetic multi-dep transitive graph with uppercase module path escaping + indirect dep:
-        //    matches live `go list -m -json all` with strictly 1 spawn (`go env`).
+        //    matches live `go list -m -json all` with strictly 0 spawns.
         {
             let proj = root.join("multi-dep");
             let xdg = root.join("xdg-multi-dep");
@@ -7350,15 +7783,15 @@ replace ( example.com/inline => ./inline )
             let direct = a.installed_externals(&env).unwrap().unwrap();
             assert_eq!(
                 a.spawns.load(Ordering::Relaxed),
-                1,
-                "transitive clean module with uppercase escaping must hit direct go.mod in 1 spawn"
+                0,
+                "transitive clean module with uppercase escaping must hit direct env + direct go.mod in 0 spawns"
             );
             let live = a.run_live_go_list_modules(&env).unwrap();
             assert_eq!(direct, live);
         }
 
         // Helper: verify direct go.mod bails out fail-closed and `installed_externals` matches live
-        // (either Ok == Ok with >= 2 spawns, or Err == Err).
+        // (either Ok == Ok with >= 1 spawn, or Err == Err).
         let assert_bailout = |label: &str,
                               proj: &Utf8Path,
                               xdg: &Utf8Path,
@@ -7372,13 +7805,13 @@ replace ( example.com/inline => ./inline )
                 (Ok(Some(ext)), Ok(live_ext)) => {
                     assert_eq!(ext, live_ext, "{label}: fallback must match live");
                     assert!(
-                        spawns >= 2,
+                        spawns >= 1,
                         "{label}: expected direct go.mod bailout to spawn go list -m (got {spawns} spawns)"
                     );
                 }
                 (Err(_), Err(_)) => {
                     assert!(
-                        spawns >= 2,
+                        spawns >= 1,
                         "{label}: expected error bailout to spawn go list -m (got {spawns} spawns)"
                     );
                 }
@@ -7688,7 +8121,7 @@ replace ( example.com/inline => ./inline )
             .get("GOMODCACHE")
             .map(String::as_str)
             .unwrap_or("");
-        let go_id = a.go_cache_key_parts(&env).unwrap().go_id;
+        let go_id = a.resolve_go_bin_id_cached(&env).unwrap();
         let goroot_check = a
             .capture_goroot_check_with_hint(goroot, Some(&go_id))
             .unwrap();
@@ -7812,6 +8245,388 @@ replace ( example.com/inline => ./inline )
                     OverlayVerifyOutcome::Miss
                 ),
                 "symlinked overlay.json must fail verification"
+            );
+        }
+    }
+
+    #[test]
+    fn go_direct_env_matches_live_go_env_field_for_field_and_fails_closed() {
+        if Command::new("go").arg("version").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = utf8_tmp(&tmp).unwrap();
+        let proj = root.join("proj");
+        let home = root.join("home");
+        let xdg_cache = root.join("xdg-cache");
+        let xdg_cfg = root.join("xdg-cfg");
+        std::fs::create_dir_all(proj.join("a")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&xdg_cache).unwrap();
+        std::fs::create_dir_all(&xdg_cfg).unwrap();
+        std::fs::write(
+            proj.join("go.mod"),
+            "module example.com/directenv\n\ngo 1.22\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("a/a_test.go"),
+            "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+        )
+        .unwrap();
+
+        let make_env = |extra: &[(&str, &str)]| -> ChildEnv {
+            let mut vars: Vec<(OsString, OsString)> = vec![
+                ("HOME".into(), home.as_str().into()),
+                ("XDG_CACHE_HOME".into(), xdg_cache.as_str().into()),
+                ("XDG_CONFIG_HOME".into(), xdg_cfg.as_str().into()),
+            ];
+            for k in ["PATH", "GOCACHE"] {
+                if let Some(v) = std::env::var_os(k) {
+                    vars.push((k.into(), v));
+                }
+            }
+            for (k, v) in extra {
+                vars.retain(|(ek, _)| ek != *k);
+                vars.push(((*k).into(), (*v).into()));
+            }
+            Some(vars)
+        };
+
+        let live_go_env = |dir: &Utf8Path, env: &ChildEnv| -> Result<GoEnv, AdapterError> {
+            let a = GoAdapter::new(dir);
+            let mut cmd = a.go_probe_cmd(env);
+            cmd.args(["env", "-json"]).args(GO_ENV_VARS);
+            let out = a.output(&mut cmd)?;
+            let v: BTreeMap<String, String> =
+                serde_json::from_slice(&out.stdout).expect("live go env -json");
+            a.build_go_env_from_vars(v, false)
+        };
+
+        // 1. Exact field-for-field identity across all 23 GO_ENV_VARS + ToolVersions
+        //    under default $HOME/go/pkg/mod, explicit GOPATH, explicit GOMODCACHE,
+        //    GOENV=off, GOTOOLCHAIN=auto/local, GO111MODULE=on, and empty default go/env.
+        let custom_gopath = root.join("custom-gopath");
+        let custom_modcache = root.join("custom-modcache");
+        let empty_default_goenv = xdg_cfg.join("go/env");
+        std::fs::create_dir_all(empty_default_goenv.parent().unwrap()).unwrap();
+        std::fs::write(&empty_default_goenv, "").unwrap();
+
+        let direct_cases: &[(&str, &[(&str, &str)])] = &[
+            ("default_home_empty_goenv", &[]),
+            ("explicit_gopath", &[("GOPATH", custom_gopath.as_str())]),
+            (
+                "explicit_gopath_trailing_slash",
+                &[("GOPATH", &format!("{custom_gopath}/"))],
+            ),
+            (
+                "explicit_gomodcache",
+                &[("GOMODCACHE", custom_modcache.as_str())],
+            ),
+            ("goenv_off", &[("GOENV", "off")]),
+            ("gotoolchain_auto", &[("GOTOOLCHAIN", "auto")]),
+            ("gotoolchain_local", &[("GOTOOLCHAIN", "local")]),
+            ("go111module_on", &[("GO111MODULE", "on")]),
+            ("cgo_enabled_0", &[("CGO_ENABLED", "0")]),
+            ("cgo_enabled_1", &[("CGO_ENABLED", "1")]),
+        ];
+
+        for (label, extra) in direct_cases {
+            let env = make_env(extra);
+            let a = GoAdapter::new(&proj);
+            let direct_raw = direct_env::try_direct_go_env(
+                &a.go,
+                &a.project_dir,
+                a.project_dir_is_canonical,
+                &env,
+                None,
+                None,
+            );
+            assert!(
+                direct_raw.is_ok(),
+                "{label}: expected try_direct_go_env Ok, got {direct_raw:?}"
+            );
+            let probed = a.probe(&env).unwrap();
+            assert_eq!(
+                a.spawns.load(Ordering::Relaxed),
+                0,
+                "{label}: direct probe must incur 0 go spawns"
+            );
+            let live = live_go_env(&proj, &env).unwrap();
+            assert_eq!(
+                probed.vars, live.vars,
+                "{label}: GO_ENV_VARS must match live go env -json field-for-field"
+            );
+            assert_eq!(
+                probed.versions, live.versions,
+                "{label}: ToolVersions must match live go env -json exactly"
+            );
+        }
+
+        // Remove empty default go/env so remaining tests start clean.
+        std::fs::remove_file(&empty_default_goenv).unwrap();
+
+        // 2. Real demo/go-app exact field-for-field identity (when host Go >= demo go.mod version).
+        let demo = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("demo/go-app");
+        if demo.join("go.mod").is_file() {
+            let env = make_env(&[]);
+            let a = GoAdapter::new(&demo);
+            let live = live_go_env(&demo, &env).unwrap();
+            let probed = a.probe(&env).unwrap();
+            assert_eq!(probed.vars, live.vars, "demo/go-app vars mismatch");
+            assert_eq!(
+                probed.versions, live.versions,
+                "demo/go-app versions mismatch"
+            );
+            if direct_env::try_direct_go_env(
+                &a.go,
+                &a.project_dir,
+                a.project_dir_is_canonical,
+                &env,
+                None,
+                None,
+            )
+            .is_ok()
+            {
+                assert_eq!(a.spawns.load(Ordering::Relaxed), 0);
+            }
+        }
+
+        // 3. Fail-closed bailout on override env vars (matching live go env on fallback).
+        let goroot = live_go_env(&proj, &make_env(&[]))
+            .unwrap()
+            .vars
+            .get("GOROOT")
+            .cloned()
+            .unwrap();
+        let explicit_goenv_file = root.join("explicit.goenv");
+        std::fs::write(&explicit_goenv_file, "GOFLAGS=-trimpath\n").unwrap();
+        let nonexistent_goenv = root.join("nonexistent.goenv");
+
+        type EnvBailoutCase<'a> = (&'a str, &'a [(&'a str, &'a str)], bool);
+        let env_bailout_cases: &[EnvBailoutCase<'_>] = &[
+            (
+                "explicit_goenv_nonempty",
+                &[("GOENV", explicit_goenv_file.as_str())],
+                true,
+            ),
+            (
+                "explicit_goenv_missing",
+                &[("GOENV", nonexistent_goenv.as_str())],
+                true,
+            ),
+            ("goflags", &[("GOFLAGS", "-trimpath")], true),
+            ("gowork_off", &[("GOWORK", "off")], true),
+            ("goroot", &[("GOROOT", goroot.as_str())], true),
+            ("cgo_enabled_nonbinary", &[("CGO_ENABLED", "true")], true),
+            ("cgo_cflags", &[("CGO_CFLAGS", "-O2")], true),
+            ("cgo_cppflags", &[("CGO_CPPFLAGS", "-DFOO=1")], true),
+            ("cgo_cxxflags", &[("CGO_CXXFLAGS", "-O2")], true),
+            ("cgo_fflags", &[("CGO_FFLAGS", "-O2")], true),
+            ("cgo_ldflags", &[("CGO_LDFLAGS", "-lm")], true),
+            ("cc", &[("CC", "gcc")], true),
+            ("cxx", &[("CXX", "g++")], true),
+            ("goexperiment", &[("GOEXPERIMENT", "fieldtrack")], true),
+            ("gofips140", &[("GOFIPS140", "off")], true),
+            ("godebug", &[("GODEBUG", "http2debug=1")], true),
+            ("goprivate", &[("GOPRIVATE", "example.com/*")], true),
+            ("goamd64", &[("GOAMD64", "v2")], true),
+            ("go111module_off", &[("GO111MODULE", "off")], false),
+            ("goos_cross", &[("GOOS", "plan9")], false),
+            ("goarch_cross", &[("GOARCH", "wasm")], false),
+            ("gotoolchain_pinned", &[("GOTOOLCHAIN", "go1.99.0")], false),
+        ];
+
+        for (label, extra, expect_probe_ok) in env_bailout_cases {
+            let env = make_env(extra);
+            let a = GoAdapter::new(&proj);
+            assert!(
+                direct_env::try_direct_go_env(
+                    &a.go,
+                    &a.project_dir,
+                    a.project_dir_is_canonical,
+                    &env,
+                    None,
+                    None,
+                )
+                .is_err(),
+                "{label}: try_direct_go_env must bail out fail-closed"
+            );
+            if *expect_probe_ok {
+                let mut disabled_env = env.clone().unwrap();
+                disabled_env.push(("VCI_GO_PROBE_CACHE".into(), "0".into()));
+                let fallback_env = Some(disabled_env);
+                let probed = a.probe(&fallback_env).unwrap();
+                assert_eq!(
+                    a.spawns.load(Ordering::Relaxed),
+                    1,
+                    "{label}: fallback must spawn live go env -json"
+                );
+                let live = live_go_env(&proj, &fallback_env).unwrap();
+                assert_eq!(probed.vars, live.vars, "{label}: fallback vars mismatch");
+                assert_eq!(
+                    probed.versions, live.versions,
+                    "{label}: fallback versions mismatch"
+                );
+            }
+        }
+
+        // 4. Non-empty default user go/env file bails out fail-closed.
+        {
+            std::fs::write(&empty_default_goenv, "GOFLAGS=-trimpath\n").unwrap();
+            let env = make_env(&[("VCI_GO_PROBE_CACHE", "0")]);
+            let a = GoAdapter::new(&proj);
+            assert!(
+                direct_env::try_direct_go_env(
+                    &a.go,
+                    &a.project_dir,
+                    a.project_dir_is_canonical,
+                    &env,
+                    None,
+                    None,
+                )
+                .is_err(),
+                "non-empty default user go/env must bail out"
+            );
+            let probed = a.probe(&env).unwrap();
+            assert_eq!(a.spawns.load(Ordering::Relaxed), 1);
+            let live = live_go_env(&proj, &env).unwrap();
+            assert_eq!(probed.vars, live.vars);
+            assert_eq!(probed.versions, live.versions);
+            std::fs::remove_file(&empty_default_goenv).unwrap();
+        }
+
+        // 5. go.work file in project dir and ancestor dir bails out fail-closed.
+        {
+            let ws_root = root.join("ws");
+            let ws_mod = ws_root.join("sub");
+            std::fs::create_dir_all(ws_mod.join("a")).unwrap();
+            std::fs::write(ws_root.join("go.work"), "go 1.22\n\nuse ./sub\n").unwrap();
+            std::fs::write(ws_mod.join("go.mod"), "module example.com/sub\n\ngo 1.22\n").unwrap();
+            std::fs::write(ws_mod.join("a/a.go"), "package a\n").unwrap();
+            let env = make_env(&[("VCI_GO_PROBE_CACHE", "0")]);
+            let a = GoAdapter::new(&ws_mod);
+            assert!(
+                direct_env::try_direct_go_env(
+                    &a.go,
+                    &a.project_dir,
+                    a.project_dir_is_canonical,
+                    &env,
+                    None,
+                    None,
+                )
+                .is_err(),
+                "ancestor go.work must bail out"
+            );
+            let probed = a.probe(&env).unwrap();
+            assert_eq!(a.spawns.load(Ordering::Relaxed), 1);
+            let live = live_go_env(&ws_mod, &env).unwrap();
+            assert_eq!(probed.vars, live.vars);
+            assert_eq!(probed.versions, live.versions);
+        }
+
+        // 6. go.mod with toolchain directive or newer go version bails out fail-closed.
+        for (label, gomod) in [
+            (
+                "toolchain_directive",
+                "module example.com/tc\n\ngo 1.22\n\ntoolchain go1.99.0\n",
+            ),
+            (
+                "newer_go_version",
+                "module example.com/newer\n\ngo 1.99.0\n",
+            ),
+        ] {
+            let dir = root.join(label);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("go.mod"), gomod).unwrap();
+            let a = GoAdapter::new(&dir);
+            let env = make_env(&[]);
+            assert!(
+                direct_env::try_direct_go_env(
+                    &a.go,
+                    &a.project_dir,
+                    a.project_dir_is_canonical,
+                    &env,
+                    None,
+                    None,
+                )
+                .is_err(),
+                "{label}: try_direct_go_env must bail out"
+            );
+        }
+
+        // 7. Missing go.mod bails out fail-closed.
+        {
+            let nomod = root.join("nomod");
+            std::fs::create_dir_all(&nomod).unwrap();
+            let a = GoAdapter::new(&nomod);
+            let env = make_env(&[]);
+            assert!(
+                direct_env::try_direct_go_env(
+                    &a.go,
+                    &a.project_dir,
+                    a.project_dir_is_canonical,
+                    &env,
+                    None,
+                    None,
+                )
+                .is_err()
+            );
+        }
+
+        // 8. Wrapper script around `go` (non-ELF shim) and missing GOROOT/VERSION bail out fail-closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let wrap_dir = root.join("wrap/bin");
+            std::fs::create_dir_all(&wrap_dir).unwrap();
+            let real_go = Path::new(&goroot).join("bin/go");
+            let wrap = wrap_dir.join("go");
+            std::fs::write(
+                &wrap,
+                format!("#!/bin/sh\nexec {} \"$@\"\n", real_go.display()),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&wrap).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&wrap, perms).unwrap();
+            let env = make_env(&[("VCI_GO_PROBE_CACHE", "0")]);
+            assert!(
+                direct_env::try_direct_go_env(wrap.as_os_str(), &proj, true, &env, None, None,)
+                    .is_err(),
+                "shell script wrapper must fail closed"
+            );
+
+            // Fake GOROOT with real go binary copied into bin/go but missing VERSION.
+            let fake_goroot = root.join("fake-goroot");
+            std::fs::create_dir_all(fake_goroot.join("bin")).unwrap();
+            std::fs::create_dir_all(fake_goroot.join("pkg/tool").join(format!(
+                "{}_{}",
+                std::env::consts::OS,
+                match std::env::consts::ARCH {
+                    "x86_64" => "amd64",
+                    "aarch64" => "arm64",
+                    other => other,
+                }
+            )))
+            .unwrap();
+            let fake_go = fake_goroot.join("bin/go");
+            std::fs::copy(&real_go, &fake_go).unwrap();
+            assert!(
+                direct_env::try_direct_go_env(fake_go.as_os_str(), &proj, true, &env, None, None,)
+                    .is_err(),
+                "missing GOROOT/VERSION must fail closed"
+            );
+            std::fs::write(fake_goroot.join("VERSION"), "not-a-go-version\n").unwrap();
+            assert!(
+                direct_env::try_direct_go_env(fake_go.as_os_str(), &proj, true, &env, None, None,)
+                    .is_err(),
+                "unexpected GOROOT/VERSION must fail closed"
             );
         }
     }

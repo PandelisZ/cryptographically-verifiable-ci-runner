@@ -1,0 +1,955 @@
+//! Fail-closed pure-Rust resolver for `go env -json <GO_ENV_VARS>`.
+//!
+//! Resolves the `go` binary on `$PATH` (or `$VCI_GO`), verifies its native
+//! executable header matches the host architecture, locates `<goroot>` via
+//! `<goroot>/bin/go`, and reads `<goroot>/VERSION`,
+//! `<goroot>/src/internal/buildcfg/zbootstrap.go`,
+//! `<goroot>/src/cmd/go/internal/cfg/zdefaultcc.go`, and `<goroot>/go.env`.
+//!
+//! Any non-default env override, non-empty `GOENV` / user `go/env` file,
+//! `go.work` file, `toolchain` directive or newer `go` version in `go.mod`,
+//! symlinked `go.mod` / `VERSION`, non-standard `zbootstrap.go` / `zdefaultcc.go`
+//! / `go.env`, or unsupported platform bails out cleanly so the caller falls
+//! back to live `go env -json`.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use camino::{Utf8Path, Utf8PathBuf};
+use sha2::{Digest as _, Sha256};
+
+use crate::ChildEnv;
+
+use super::{GO_ENV_VARS, golist, lex_gomod_line, user_go_env_path};
+
+#[derive(Debug, Clone)]
+pub(crate) struct DirectGoEnv {
+    pub vars: BTreeMap<String, String>,
+    pub goroot: String,
+    pub goroot_go_env_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ZBootstrap {
+    pub version: Option<String>,
+    pub default_goos: Option<String>,
+    pub default_goarch: Option<String>,
+    pub default_goexperiment: Option<String>,
+    pub default_gofips140: Option<String>,
+    pub default_cgo_enabled: Option<String>,
+    pub default_goamd64: Option<String>,
+    pub default_goarm64: Option<String>,
+    pub default_go386: Option<String>,
+    pub default_goriscv64: Option<String>,
+}
+
+fn host_go_os() -> Option<&'static str> {
+    match std::env::consts::OS {
+        "linux" => Some("linux"),
+        "macos" => Some("darwin"),
+        "freebsd" => Some("freebsd"),
+        "openbsd" => Some("openbsd"),
+        "netbsd" => Some("netbsd"),
+        _ => None,
+    }
+}
+
+fn host_go_arch() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some("amd64"),
+        "aarch64" => Some("arm64"),
+        "x86" => Some("386"),
+        "riscv64" => Some("riscv64"),
+        _ => None,
+    }
+}
+
+fn is_shim_component(c: &str) -> bool {
+    matches!(
+        c,
+        "shims"
+            | ".asdf"
+            | "asdf"
+            | ".mise"
+            | "mise"
+            | "rtx"
+            | ".goenv"
+            | "goenv"
+            | "anyenv"
+            | "rbenv"
+            | "pyenv"
+            | "nodenv"
+    )
+}
+
+fn looks_like_go_shim(path: &Path) -> bool {
+    path.components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .any(is_shim_component)
+}
+
+fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn resolve_executable_in_path(
+    program: &OsStr,
+    path_env: Option<&OsStr>,
+) -> Result<PathBuf, &'static str> {
+    let p = Path::new(program);
+    let ps = program.to_string_lossy();
+    if ps.contains('/') || ps.contains('\\') {
+        if !p.is_absolute() {
+            return Err("relative go binary path");
+        }
+        if !is_executable_regular_file(p) {
+            return Err("go binary not executable");
+        }
+        return Ok(p.to_path_buf());
+    }
+    let path_env = path_env.ok_or("PATH unset")?;
+    if path_env.is_empty() {
+        return Err("PATH empty");
+    }
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return Err("empty or relative PATH entry");
+        }
+        let cand = dir.join(p);
+        if is_executable_regular_file(&cand) {
+            return Ok(cand);
+        }
+    }
+    Err("go binary not found on PATH")
+}
+
+fn find_cc_on_path(cc: &str, path_env: Option<&OsStr>) -> Result<bool, &'static str> {
+    let Some(path_env) = path_env else {
+        return Ok(false);
+    };
+    if path_env.is_empty() {
+        return Ok(false);
+    }
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return Err("empty or relative PATH entry");
+        }
+        if is_executable_regular_file(&dir.join(cc)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Verify that `bin` is a native executable matching `(host_goos, host_goarch)`.
+/// Rejects shell scripts, fat/universal binaries, and cross-arch (e.g. Rosetta) binaries.
+fn verify_native_go_binary_arch(
+    bin: &Path,
+    host_goos: &str,
+    host_goarch: &str,
+) -> Result<(), &'static str> {
+    let mut f = std::fs::File::open(bin).map_err(|_| "cannot open go binary")?;
+    let mut hdr = [0u8; 20];
+    f.read_exact(&mut hdr)
+        .map_err(|_| "go binary shorter than header")?;
+
+    if host_goos == "darwin" {
+        let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        if magic != 0xFEED_FACF {
+            return Err("go binary is not 64-bit LE Mach-O");
+        }
+        let cputype = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let expected = match host_goarch {
+            "amd64" => 0x0100_0007u32,
+            "arm64" => 0x0100_000Cu32,
+            _ => return Err("unsupported darwin arch"),
+        };
+        if cputype != expected {
+            return Err("go Mach-O cputype mismatch");
+        }
+        return Ok(());
+    }
+
+    // ELF (Linux / FreeBSD / OpenBSD / NetBSD)
+    if &hdr[0..4] != b"\x7fELF" {
+        return Err("go binary is not ELF");
+    }
+    let expected_class = match host_goarch {
+        "386" => 1u8,
+        "amd64" | "arm64" | "riscv64" => 2u8,
+        _ => return Err("unsupported ELF arch"),
+    };
+    if hdr[4] != expected_class || hdr[5] != 1 {
+        return Err("go ELF class/endianness mismatch");
+    }
+    let e_machine = u16::from_le_bytes([hdr[18], hdr[19]]);
+    let expected_machine = match host_goarch {
+        "amd64" => 0x003Eu16,
+        "arm64" => 0x00B7u16,
+        "386" => 0x0003u16,
+        "riscv64" => 0x00F3u16,
+        _ => return Err("unsupported ELF machine"),
+    };
+    if e_machine != expected_machine {
+        return Err("go ELF e_machine mismatch");
+    }
+    Ok(())
+}
+
+fn read_regular_non_symlink_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "stat failed")?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("not a regular non-symlink file");
+    }
+    std::fs::read(path).map_err(|_| "read failed")
+}
+
+fn parse_go_const_rhs(rhs: &str) -> Result<String, &'static str> {
+    let rhs = rhs.trim();
+    if let Some(inner) = rhs.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+        if inner.contains('`') {
+            return Err("invalid raw string in zbootstrap.go");
+        }
+        return Ok(inner.to_owned());
+    }
+    if let Some(inner) = rhs.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        if inner.contains(['"', '\\']) {
+            return Err("escaped string in zbootstrap.go");
+        }
+        return Ok(inner.to_owned());
+    }
+    Ok(rhs.to_owned())
+}
+
+pub(crate) fn parse_zbootstrap_go(text: &str) -> Result<ZBootstrap, &'static str> {
+    let mut out = ZBootstrap::default();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("const ") else {
+            continue;
+        };
+        let Some((name, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let val = parse_go_const_rhs(rhs)?;
+        match name {
+            "version" => out.version = Some(val),
+            "defaultGOOS" => out.default_goos = Some(val),
+            "defaultGOARCH" => out.default_goarch = Some(val),
+            "defaultGOEXPERIMENT" | "DefaultGOEXPERIMENT" => out.default_goexperiment = Some(val),
+            "DefaultGOFIPS140" | "defaultGOFIPS140" => out.default_gofips140 = Some(val),
+            "DefaultCGO_ENABLED" | "defaultCGO_ENABLED" => out.default_cgo_enabled = Some(val),
+            "DefaultGOAMD64" | "defaultGOAMD64" => out.default_goamd64 = Some(val),
+            "DefaultGOARM64" | "defaultGOARM64" => out.default_goarm64 = Some(val),
+            "DefaultGO386" | "defaultGO386" => out.default_go386 = Some(val),
+            "DefaultGORISCV64" | "defaultGORISCV64" => out.default_goriscv64 = Some(val),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Strictly parse `<goroot>/src/cmd/go/internal/cfg/zdefaultcc.go` to confirm
+/// no per-target `CC` override was compiled in and derive the default `CC`.
+pub(crate) fn parse_zdefaultcc_default_cc(
+    text: &str,
+    goos: &str,
+) -> Result<&'static str, &'static str> {
+    let sig = "func DefaultCC(goos, goarch string) string {";
+    let start = text.find(sig).ok_or("zdefaultcc missing DefaultCC")?;
+    let body_start = start + sig.len();
+    let tail = &text[body_start..];
+    let body_end = tail
+        .find("\n}")
+        .ok_or("zdefaultcc unterminated DefaultCC")?;
+    let body = &tail[..body_end];
+
+    let target_switch = "switch goos+`/`+goarch {";
+    let ts_pos = body
+        .find(target_switch)
+        .ok_or("zdefaultcc unexpected target switch")?;
+    let after_ts = &body[ts_pos + target_switch.len()..];
+    let ts_close = after_ts
+        .find('}')
+        .ok_or("zdefaultcc unclosed target switch")?;
+    if !after_ts[..ts_close].trim().is_empty() {
+        return Err("zdefaultcc has per-target CC override");
+    }
+
+    let rest = &after_ts[ts_close + 1..];
+    let has_std_clang = rest.contains("case \"darwin\", \"ios\", \"freebsd\", \"openbsd\":")
+        && rest.contains("return \"clang\"");
+    let has_std_gcc = rest.contains("return \"gcc\"");
+    if !has_std_clang || !has_std_gcc {
+        return Err("zdefaultcc non-standard DefaultCC body");
+    }
+    // Reject any unexpected extra `case ` branches inside DefaultCC.
+    if rest.matches("case ").count() != 1 {
+        return Err("zdefaultcc unexpected case count");
+    }
+    match goos {
+        "darwin" | "ios" | "freebsd" | "openbsd" => Ok("clang"),
+        "linux" | "netbsd" => Ok("gcc"),
+        _ => Err("zdefaultcc unsupported goos"),
+    }
+}
+
+/// Validate `<goroot>/go.env` contains no settings that alter `GO_ENV_VARS` or
+/// force a toolchain switch.
+pub(crate) fn validate_goroot_go_env(
+    bytes: &[u8],
+    gotoolchain_env_set: bool,
+) -> Result<(), &'static str> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "non-utf8 GOROOT/go.env")?;
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let Some(eq) = line.find('=') else {
+            continue;
+        };
+        let first = line.as_bytes()[0];
+        if !first.is_ascii_uppercase() {
+            continue;
+        }
+        let key = &line[..eq];
+        let val = &line[eq + 1..];
+        if key == "GOTOOLCHAIN" {
+            if !gotoolchain_env_set && !matches!(val, "" | "auto" | "local") {
+                return Err("GOROOT/go.env sets non-default GOTOOLCHAIN");
+            }
+            continue;
+        }
+        if matches!(
+            key,
+            "GOPROXY"
+                | "GOSUMDB"
+                | "GONOPROXY"
+                | "GONOSUMDB"
+                | "GOPRIVATE"
+                | "GOINSECURE"
+                | "GOVCS"
+                | "GOAUTH"
+                | "GOTELEMETRY"
+                | "GOTELEMETRYDIR"
+        ) {
+            continue;
+        }
+        return Err("GOROOT/go.env overrides env var");
+    }
+    Ok(())
+}
+
+/// Validate `go.mod` for direct `go env` probing: requires at least one clean
+/// `module` directive, no `toolchain` directive, and any `go` directive <=
+/// `local_ver` so `GOTOOLCHAIN=auto` will not switch toolchains.
+pub(crate) fn check_gomod_for_direct_env(
+    content: &str,
+    local_ver: (u32, u32, Option<u32>),
+) -> Result<(), &'static str> {
+    if content.as_bytes().contains(&0) || content.starts_with('\u{FEFF}') {
+        return Err("go.mod binary or BOM");
+    }
+    let mut has_module = false;
+    let mut has_go = false;
+    let mut in_block = false;
+    for line in content.lines() {
+        let tokens = lex_gomod_line(line).map_err(|_| "go.mod lex error")?;
+        if tokens.is_empty() {
+            continue;
+        }
+        if in_block {
+            if tokens.first().map(String::as_str) == Some(")")
+                || tokens.last().map(String::as_str) == Some(")")
+            {
+                in_block = false;
+            }
+            continue;
+        }
+        match tokens[0].as_str() {
+            "module" => {
+                if tokens.len() != 2 || has_module {
+                    return Err("go.mod invalid module directive");
+                }
+                has_module = true;
+            }
+            "toolchain" => return Err("go.mod has toolchain directive"),
+            "go" => {
+                if tokens.len() != 2 || has_go {
+                    return Err("go.mod invalid go directive");
+                }
+                let ver =
+                    golist::parse_go_version(&tokens[1]).ok_or("go.mod non-trivial go version")?;
+                if ver > local_ver {
+                    return Err("go.mod requires newer go toolchain");
+                }
+                has_go = true;
+            }
+            _ => {
+                if tokens.last().map(String::as_str) == Some("(") {
+                    in_block = true;
+                }
+            }
+        }
+    }
+    if in_block {
+        return Err("go.mod unclosed block");
+    }
+    if !has_module {
+        return Err("go.mod missing module directive");
+    }
+    Ok(())
+}
+
+/// Clean an absolute Unix path without `.` or `..` components, matching Go's
+/// `filepath.Clean` on simple paths; rejects relative paths, `.`/`..`, or
+/// non-UTF-8 inputs fail-closed.
+fn clean_simple_abs_unix_path(raw: &OsStr) -> Result<String, &'static str> {
+    let s = raw.to_str().ok_or("non-utf8 path")?;
+    if !s.starts_with('/') {
+        return Err("path is not absolute");
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in s.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return Err("path contains dot segment");
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        Ok("/".to_owned())
+    } else {
+        Ok(format!("/{}", parts.join("/")))
+    }
+}
+
+fn join_clean_unix_path(base: &str, suffix: &str) -> String {
+    if base == "/" {
+        format!("/{suffix}")
+    } else {
+        format!("{base}/{suffix}")
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_goroot_dir(path: &Path) -> bool {
+    std::fs::metadata(path.join("pkg").join("tool")).is_ok_and(|m| m.is_dir())
+}
+
+struct ScannedEnv {
+    path: Option<OsString>,
+    home: Option<OsString>,
+    gopath: Option<OsString>,
+    gomodcache: Option<OsString>,
+    cgo_enabled_override: Option<&'static str>,
+    goenv_off: bool,
+    gotoolchain_set: bool,
+}
+
+fn scan_env_for_direct_probe(env: &ChildEnv) -> Result<ScannedEnv, &'static str> {
+    let mut out = ScannedEnv {
+        path: None,
+        home: None,
+        gopath: None,
+        gomodcache: None,
+        cgo_enabled_override: None,
+        goenv_off: false,
+        gotoolchain_set: false,
+    };
+
+    let mut visit = |k: &OsStr, v: &OsStr| -> Result<(), &'static str> {
+        let Some(ks) = k.to_str() else {
+            return Ok(());
+        };
+        if v.is_empty() {
+            return Ok(());
+        }
+        if ks == "CGO_ENABLED" {
+            if v == OsStr::new("0") {
+                out.cgo_enabled_override = Some("0");
+                return Ok(());
+            }
+            if v == OsStr::new("1") {
+                out.cgo_enabled_override = Some("1");
+                return Ok(());
+            }
+            return Err("non-binary CGO_ENABLED");
+        }
+        if ks.starts_with("CGO_") {
+            return Err("CGO_* env var set");
+        }
+        match ks {
+            "GOOS"
+            | "GOARCH"
+            | "GOROOT"
+            | "GOWORK"
+            | "GOFLAGS"
+            | "GOEXPERIMENT"
+            | "GOFIPS140"
+            | "GODEBUG"
+            | "GOAMD64"
+            | "GOARM64"
+            | "GOARM"
+            | "GO386"
+            | "GOPPC64"
+            | "GORISCV64"
+            | "GOMIPS"
+            | "GOMIPS64"
+            | "GOWASM"
+            | "CC"
+            | "CXX"
+            | "GOPRIVATE"
+            | "GOTOOLCHAIN_INTERNAL_SWITCH_VERSION"
+            | "GOTOOLCHAIN_INTERNAL_SWITCH_COUNT"
+            | "TESTGO_GOHOSTOS"
+            | "TESTGO_GOHOSTARCH" => return Err("override env var set"),
+            "GO111MODULE" => {
+                if v != OsStr::new("on") {
+                    return Err("non-default GO111MODULE");
+                }
+            }
+            "GOTOOLCHAIN" => {
+                if v == OsStr::new("auto") || v == OsStr::new("local") {
+                    out.gotoolchain_set = true;
+                } else {
+                    return Err("non-auto/local GOTOOLCHAIN");
+                }
+            }
+            "GOENV" => {
+                if v == OsStr::new("off") {
+                    out.goenv_off = true;
+                } else {
+                    return Err("explicit GOENV set");
+                }
+            }
+            "XDG_CONFIG_HOME" => {
+                if !Path::new(v).is_absolute() {
+                    return Err("relative XDG_CONFIG_HOME");
+                }
+            }
+            "PATH" => out.path = Some(v.to_os_string()),
+            "HOME" => out.home = Some(v.to_os_string()),
+            "GOPATH" => out.gopath = Some(v.to_os_string()),
+            "GOMODCACHE" => out.gomodcache = Some(v.to_os_string()),
+            _ => {}
+        }
+        Ok(())
+    };
+
+    match env {
+        Some(vars) => {
+            for (k, v) in vars {
+                visit(k, v)?;
+            }
+        }
+        None => {
+            for (k, v) in std::env::vars_os() {
+                visit(&k, &v)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Fail-closed pure-Rust `go env -json <GO_ENV_VARS>` resolver.
+pub(crate) fn try_direct_go_env(
+    go_bin: &OsStr,
+    project_dir: &Utf8Path,
+    project_dir_is_canonical: bool,
+    env: &ChildEnv,
+    preloaded_go_mod: Option<&[u8]>,
+    prechecked_ancestor_go_work: Option<bool>,
+) -> Result<DirectGoEnv, &'static str> {
+    if !cfg!(unix) {
+        return Err("non-unix host");
+    }
+    let host_goos = host_go_os().ok_or("unsupported host OS")?;
+    let host_goarch = host_go_arch().ok_or("unsupported host ARCH")?;
+
+    if !project_dir.is_absolute() || !project_dir_is_canonical {
+        return Err("non-canonical project_dir");
+    }
+
+    let scanned = scan_env_for_direct_probe(env)?;
+
+    // Check default user go/env file unless GOENV=off.
+    if !scanned.goenv_off {
+        let goenv_path = user_go_env_path(env).ok_or("cannot resolve default user go/env")?;
+        match std::fs::symlink_metadata(&goenv_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() && meta.len() == 0 => {}
+            _ => return Err("default user go/env exists and is non-empty or irregular"),
+        }
+    }
+
+    // Check no ancestor go.work exists.
+    match prechecked_ancestor_go_work {
+        Some(true) => return Err("ancestor go.work present"),
+        Some(false) => {}
+        None => {
+            for ancestor in project_dir.ancestors() {
+                match std::fs::symlink_metadata(ancestor.join("go.work")) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    _ => return Err("ancestor go.work present"),
+                }
+            }
+        }
+    }
+
+    // Read go.mod (regular non-symlink file in project_dir).
+    let gomod_path = project_dir.join("go.mod");
+    let owned_gomod;
+    let gomod_bytes = match preloaded_go_mod {
+        Some(b) => b,
+        None => {
+            owned_gomod = read_regular_non_symlink_bytes(gomod_path.as_std_path())?;
+            owned_gomod.as_slice()
+        }
+    };
+    let gomod_text = std::str::from_utf8(gomod_bytes).map_err(|_| "non-utf8 go.mod")?;
+
+    // Resolve <go_bin> -> canonical <goroot>/bin/go.
+    let resolved_bin = resolve_executable_in_path(go_bin, scanned.path.as_deref())?;
+    if looks_like_go_shim(&resolved_bin) {
+        return Err("go binary looks like a shim");
+    }
+    let canon_bin = std::fs::canonicalize(&resolved_bin).map_err(|_| "canonicalize go failed")?;
+    if looks_like_go_shim(&canon_bin) {
+        return Err("canonical go binary looks like a shim");
+    }
+    if canon_bin.file_name() != Some(OsStr::new("go")) {
+        return Err("canonical go binary is not named go");
+    }
+    let bin_dir = canon_bin.parent().ok_or("go binary missing parent")?;
+    if bin_dir.file_name() != Some(OsStr::new("bin")) {
+        return Err("go binary not inside bin/");
+    }
+    let goroot_std = bin_dir.parent().ok_or("go bin/ missing goroot parent")?;
+    let goroot_utf8 =
+        Utf8PathBuf::from_path_buf(goroot_std.to_path_buf()).map_err(|_| "non-utf8 GOROOT")?;
+    if !goroot_utf8.is_absolute() {
+        return Err("relative GOROOT");
+    }
+
+    // On non-Linux (e.g. macOS), os.Executable() does not resolve symlinks before
+    // cmd/go's findGOROOT checks `../..`. Bail out if the unresolved path also
+    // looks like a differently-spelled GOROOT.
+    #[cfg(not(target_os = "linux"))]
+    if resolved_bin != canon_bin
+        && let Some(raw_root) = resolved_bin.parent().and_then(Path::parent)
+        && raw_root != goroot_std
+        && is_goroot_dir(raw_root)
+    {
+        return Err("non-canonical GOROOT symlink on non-Linux");
+    }
+
+    // Guard against /usr/local/go being a symlink to goroot (cmd/go prefers
+    // runtime.GOROOT() spelling when isSameDir holds).
+    if goroot_utf8.as_str() != "/usr/local/go"
+        && let Ok(m) = std::fs::symlink_metadata("/usr/local/go")
+        && m.file_type().is_symlink()
+        && std::fs::canonicalize("/usr/local/go").ok().as_deref() == Some(goroot_std)
+    {
+        return Err("/usr/local/go symlink aliases GOROOT");
+    }
+
+    verify_native_go_binary_arch(&canon_bin, host_goos, host_goarch)?;
+
+    let tool_dir = goroot_std
+        .join("pkg")
+        .join("tool")
+        .join(format!("{host_goos}_{host_goarch}"));
+    if !std::fs::metadata(&tool_dir).is_ok_and(|m| m.is_dir()) {
+        return Err("missing GOROOT/pkg/tool/<os>_<arch>");
+    }
+
+    // Read <goroot>/VERSION and verify strictly against go.mod and zbootstrap.go.
+    let version_bytes = read_regular_non_symlink_bytes(&goroot_std.join("VERSION"))?;
+    let version_text = std::str::from_utf8(&version_bytes).map_err(|_| "non-utf8 VERSION")?;
+    let goversion = version_text
+        .lines()
+        .next()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty())
+        .ok_or("empty VERSION")?;
+    let local_ver =
+        golist::parse_runner_go_version(goversion).ok_or("non-trivial GOVERSION in VERSION")?;
+
+    check_gomod_for_direct_env(gomod_text, local_ver)?;
+
+    // Read and cross-check <goroot>/src/internal/buildcfg/zbootstrap.go.
+    let zb_bytes = read_regular_non_symlink_bytes(
+        &goroot_std
+            .join("src")
+            .join("internal")
+            .join("buildcfg")
+            .join("zbootstrap.go"),
+    )?;
+    let zb_text = std::str::from_utf8(&zb_bytes).map_err(|_| "non-utf8 zbootstrap.go")?;
+    let zb = parse_zbootstrap_go(zb_text)?;
+
+    if zb.version.as_deref() != Some(goversion) {
+        return Err("zbootstrap.go version mismatch with VERSION");
+    }
+    if zb.default_goos.as_deref() != Some("runtime.GOOS")
+        || zb.default_goarch.as_deref() != Some("runtime.GOARCH")
+    {
+        return Err("zbootstrap.go non-default GOOS/GOARCH");
+    }
+    if zb.default_goexperiment.as_deref() != Some("") {
+        return Err("zbootstrap.go non-empty defaultGOEXPERIMENT");
+    }
+
+    let gofips140 = match zb.default_gofips140 {
+        Some(v) => v,
+        None if local_ver < (1, 24, None) => String::new(),
+        None => return Err("zbootstrap.go missing DefaultGOFIPS140 on Go >= 1.24"),
+    };
+
+    let arch_val = match host_goarch {
+        "amd64" => zb
+            .default_goamd64
+            .ok_or("zbootstrap.go missing DefaultGOAMD64")?,
+        "386" => zb
+            .default_go386
+            .ok_or("zbootstrap.go missing DefaultGO386")?,
+        "arm64" => match zb.default_goarm64 {
+            Some(v) => v,
+            None if local_ver < (1, 23, None) => String::new(),
+            None => return Err("zbootstrap.go missing DefaultGOARM64 on Go >= 1.23"),
+        },
+        "riscv64" => match zb.default_goriscv64 {
+            Some(v) => v,
+            None if local_ver < (1, 23, None) => String::new(),
+            None => return Err("zbootstrap.go missing DefaultGORISCV64 on Go >= 1.23"),
+        },
+        _ => return Err("unsupported host_goarch"),
+    };
+
+    // Read & validate <goroot>/go.env (and keep its SHA-256 for GoRootCheck).
+    let go_env_path = goroot_std.join("go.env");
+    let goroot_go_env_sha256 = match std::fs::symlink_metadata(&go_env_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            let bytes = std::fs::read(&go_env_path).map_err(|_| "cannot read GOROOT/go.env")?;
+            validate_goroot_go_env(&bytes, scanned.gotoolchain_set)?;
+            Some(hex::encode(Sha256::digest(&bytes)))
+        }
+        _ => return Err("GOROOT/go.env is irregular or symlink"),
+    };
+
+    // Derive CGO_ENABLED (cmd/go/internal/cfg/cfg.go: explicit "0"/"1" overrides default).
+    let cgo_enabled = if let Some(explicit) = scanned.cgo_enabled_override {
+        explicit
+    } else {
+        match zb.default_cgo_enabled.as_deref() {
+            Some("1") => "1",
+            Some("0") => "0",
+            None | Some("") => {
+                let zcc_bytes = read_regular_non_symlink_bytes(
+                    &goroot_std
+                        .join("src")
+                        .join("cmd")
+                        .join("go")
+                        .join("internal")
+                        .join("cfg")
+                        .join("zdefaultcc.go"),
+                )?;
+                let zcc_text =
+                    std::str::from_utf8(&zcc_bytes).map_err(|_| "non-utf8 zdefaultcc.go")?;
+                let cc = parse_zdefaultcc_default_cc(zcc_text, host_goos)?;
+                if find_cc_on_path(cc, scanned.path.as_deref())? {
+                    "1"
+                } else {
+                    "0"
+                }
+            }
+            Some(_) => return Err("zbootstrap.go unexpected DefaultCGO_ENABLED"),
+        }
+    };
+
+    // Derive GOMODCACHE.
+    let gomodcache = if let Some(gmc) = scanned.gomodcache {
+        let s = gmc.to_str().ok_or("non-utf8 GOMODCACHE")?;
+        if !s.starts_with('/') {
+            return Err("relative GOMODCACHE");
+        }
+        s.to_owned()
+    } else if let Some(gp) = scanned.gopath {
+        let s = gp.to_str().ok_or("non-utf8 GOPATH")?;
+        if s.contains(':') {
+            return Err("multi-entry GOPATH");
+        }
+        let clean = clean_simple_abs_unix_path(&gp)?;
+        join_clean_unix_path(&clean, "pkg/mod")
+    } else {
+        let home = scanned.home.as_deref().ok_or("HOME unset")?;
+        let clean_home = clean_simple_abs_unix_path(home)?;
+        let def_gopath = join_clean_unix_path(&clean_home, "go");
+        if def_gopath == goroot_utf8.as_str() {
+            return Err("default GOPATH equals GOROOT");
+        }
+        join_clean_unix_path(&def_gopath, "pkg/mod")
+    };
+
+    let goroot = goroot_utf8.into_string();
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    for &k in GO_ENV_VARS {
+        vars.insert(k.to_owned(), String::new());
+    }
+    vars.insert("GOVERSION".into(), goversion.to_owned());
+    vars.insert("GOOS".into(), host_goos.to_owned());
+    vars.insert("GOARCH".into(), host_goarch.to_owned());
+    vars.insert("GOHOSTOS".into(), host_goos.to_owned());
+    vars.insert("GOHOSTARCH".into(), host_goarch.to_owned());
+    vars.insert("GOROOT".into(), goroot.clone());
+    vars.insert("GOMOD".into(), gomod_path.into_string());
+    vars.insert("GOMODCACHE".into(), gomodcache);
+    vars.insert("CGO_ENABLED".into(), cgo_enabled.to_owned());
+    vars.insert("GOFIPS140".into(), gofips140);
+    if let Some(arch_key) = super::arch_level_var(host_goarch) {
+        vars.insert(arch_key.to_owned(), arch_val);
+    }
+
+    Ok(DirectGoEnv {
+        vars,
+        goroot,
+        goroot_go_env_sha256,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_zbootstrap_across_go_versions() {
+        let go122 = r#"// Code generated by go tool dist; DO NOT EDIT.
+package buildcfg
+import "runtime"
+const defaultGO386 = `softfloat`
+const defaultGOAMD64 = `v1`
+const defaultGOARM = `7`
+const defaultGOEXPERIMENT = ``
+const version = `go1.22.2`
+const defaultGOOS = runtime.GOOS
+const defaultGOARCH = runtime.GOARCH
+"#;
+        let z22 = parse_zbootstrap_go(go122).unwrap();
+        assert_eq!(z22.version.as_deref(), Some("go1.22.2"));
+        assert_eq!(z22.default_goamd64.as_deref(), Some("v1"));
+        assert_eq!(z22.default_go386.as_deref(), Some("softfloat"));
+        assert_eq!(z22.default_gofips140, None);
+        assert_eq!(z22.default_cgo_enabled, None);
+
+        let go126 = r#"// Code generated by go tool dist; DO NOT EDIT.
+package buildcfg
+import "runtime"
+const DefaultGO386 = `sse2`
+const DefaultGOAMD64 = `v1`
+const DefaultGOARM64 = `v8.0`
+const DefaultGORISCV64 = `rva20u64`
+const defaultGOEXPERIMENT = ``
+const version = `go1.26.11`
+const defaultGOOS = runtime.GOOS
+const defaultGOARCH = runtime.GOARCH
+const DefaultGOFIPS140 = `off`
+const DefaultCGO_ENABLED = ""
+"#;
+        let z26 = parse_zbootstrap_go(go126).unwrap();
+        assert_eq!(z26.version.as_deref(), Some("go1.26.11"));
+        assert_eq!(z26.default_goamd64.as_deref(), Some("v1"));
+        assert_eq!(z26.default_goarm64.as_deref(), Some("v8.0"));
+        assert_eq!(z26.default_gofips140.as_deref(), Some("off"));
+        assert_eq!(z26.default_cgo_enabled.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn parses_zdefaultcc_and_rejects_custom_overrides() {
+        let std_zcc = r#"// Code generated by go tool dist; DO NOT EDIT.
+package cfg
+const DefaultPkgConfig = `pkg-config`
+func DefaultCC(goos, goarch string) string {
+	switch goos+`/`+goarch {
+	}
+	switch goos {
+	case "darwin", "ios", "freebsd", "openbsd":
+		return "clang"
+	}
+	return "gcc"
+}
+"#;
+        assert_eq!(
+            parse_zdefaultcc_default_cc(std_zcc, "linux").unwrap(),
+            "gcc"
+        );
+        assert_eq!(
+            parse_zdefaultcc_default_cc(std_zcc, "darwin").unwrap(),
+            "clang"
+        );
+
+        let custom_zcc = std_zcc.replace(
+            "switch goos+`/`+goarch {\n\t}",
+            "switch goos+`/`+goarch {\n\tcase \"linux/amd64\":\n\t\treturn \"musl-gcc\"\n\t}",
+        );
+        assert!(parse_zdefaultcc_default_cc(&custom_zcc, "linux").is_err());
+    }
+
+    #[test]
+    fn validates_goroot_go_env_fail_closed() {
+        let std_env = b"# comment\nGOPROXY=https://proxy.golang.org,direct\nGOSUMDB=sum.golang.org\nGOTOOLCHAIN=auto\n";
+        assert!(validate_goroot_go_env(std_env, false).is_ok());
+
+        assert!(validate_goroot_go_env(b"GOTOOLCHAIN=go1.26.0\n", false).is_err());
+        assert!(validate_goroot_go_env(b"GOTOOLCHAIN=go1.26.0\n", true).is_ok());
+        assert!(validate_goroot_go_env(b"CGO_ENABLED=0\n", false).is_err());
+        assert!(validate_goroot_go_env(b"GOFLAGS=-mod=readonly\n", false).is_err());
+        assert!(validate_goroot_go_env(b"GOFIPS140=v1.0.0\n", false).is_err());
+    }
+
+    #[test]
+    fn checks_gomod_versions_and_toolchain_directives() {
+        let v26 = (1, 26, Some(11));
+        assert!(check_gomod_for_direct_env("module example.com/a\ngo 1.25.0\n", v26).is_ok());
+        assert!(check_gomod_for_direct_env("module example.com/a\ngo 1.26.11\n", v26).is_ok());
+        assert!(check_gomod_for_direct_env("module example.com/a\n", v26).is_ok());
+        assert!(
+            check_gomod_for_direct_env("module example.com/a\ngo 1.25.0\nreplace x => ./x\n", v26)
+                .is_ok()
+        );
+        // Newer go version -> bail out (GOTOOLCHAIN=auto would switch).
+        assert!(check_gomod_for_direct_env("module example.com/a\ngo 1.27.0\n", v26).is_err());
+        assert!(
+            check_gomod_for_direct_env("module example.com/a\ngo 1.25.0\n", (1, 22, Some(2)))
+                .is_err()
+        );
+        // toolchain directive -> bail out.
+        assert!(
+            check_gomod_for_direct_env(
+                "module example.com/a\ngo 1.25.0\ntoolchain go1.25.5\n",
+                v26
+            )
+            .is_err()
+        );
+        // Missing module directive -> bail out.
+        assert!(check_gomod_for_direct_env("go 1.25.0\n", v26).is_err());
+    }
+}
