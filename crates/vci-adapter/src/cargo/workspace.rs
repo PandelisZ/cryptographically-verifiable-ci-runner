@@ -225,13 +225,17 @@ pub(crate) fn try_load_direct_workspace(
 
         let mut packages: Vec<Package> = Vec::with_capacity(member_dirs.len());
         let mut workspace_members: Vec<String> = Vec::with_capacity(member_dirs.len());
+        let mut member_manifest_bytes: std::collections::BTreeMap<
+            Utf8PathBuf,
+            std::sync::Arc<Vec<u8>>,
+        > = std::collections::BTreeMap::new();
         let mut seen_ids: BTreeSet<String> = BTreeSet::new();
 
         for dir in &member_dirs {
             if !is_clean_portable_ws_root(dir) {
                 return None;
             }
-            let pkg = parse_member_package(
+            let (pkg, raw_bytes) = parse_member_package(
                 root,
                 dir,
                 if dir == root { Some(&root_table) } else { None },
@@ -242,6 +246,9 @@ pub(crate) fn try_load_direct_workspace(
             )?;
             if !seen_ids.insert(pkg.id.clone()) {
                 return None;
+            }
+            if let Some(bytes) = raw_bytes {
+                member_manifest_bytes.insert(dir.join("Cargo.toml"), std::sync::Arc::new(bytes));
             }
             workspace_members.push(pkg.id.clone());
             packages.push(pkg);
@@ -258,6 +265,8 @@ pub(crate) fn try_load_direct_workspace(
             root: root.clone(),
             target_dir,
             root_manifest_bytes: Some(std::sync::Arc::new(root_text.into_bytes())),
+            member_manifest_bytes,
+            members_canonical: true,
         })
     }
 }
@@ -318,13 +327,12 @@ fn resolve_workspace_members(
                 // Support only trailing single-level `prefix/*` or `*`.
                 let base_rel = if pat == "*" {
                     ""
-                } else if let Some(prefix) = pat.strip_suffix("/*") {
+                } else {
+                    let prefix = pat.strip_suffix("/*")?;
                     if prefix.contains('*') {
                         return None;
                     }
                     prefix
-                } else {
-                    return None;
                 };
                 let base_dir = if base_rel.is_empty() {
                     root.to_owned()
@@ -415,17 +423,22 @@ fn parse_member_package(
     ws_deps: Option<&toml::Table>,
     member_dirs: &BTreeSet<Utf8PathBuf>,
     is_standalone: bool,
-) -> Option<Package> {
+) -> Option<(Package, Option<Vec<u8>>)> {
     let manifest_path = pkg_dir.join("Cargo.toml");
     let owned_table: toml::Table;
+    let raw_bytes: Option<Vec<u8>>;
     let tbl = match parsed_root {
-        Some(t) => t,
+        Some(t) => {
+            raw_bytes = None;
+            t
+        }
         None => {
             if !is_regular_file_no_symlink(manifest_path.as_std_path()) {
                 return None;
             }
             let text = std::fs::read_to_string(manifest_path.as_std_path()).ok()?;
             owned_table = toml::from_str(&text).ok()?;
+            raw_bytes = Some(text.into_bytes());
             &owned_table
         }
     };
@@ -477,23 +490,26 @@ fn parse_member_package(
         return None;
     }
 
-    Some(Package {
-        id,
-        name,
-        version,
-        manifest_path: manifest_path.to_string(),
-        targets,
-        features,
-        dependencies,
-        authors,
-        description,
-        homepage,
-        repository,
-        license,
-        license_file,
-        rust_version,
-        readme,
-    })
+    Some((
+        Package {
+            id,
+            name,
+            version,
+            manifest_path: manifest_path.to_string(),
+            targets,
+            features,
+            dependencies,
+            authors,
+            description,
+            homepage,
+            repository,
+            license,
+            license_file,
+            rust_version,
+            readme,
+        },
+        raw_bytes,
+    ))
 }
 
 fn package_id(pkg_dir: &Utf8Path, name: &str, version: &str) -> Option<String> {

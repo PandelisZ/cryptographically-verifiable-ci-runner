@@ -1255,10 +1255,7 @@ impl OverlapCtx {
                 return false;
             }
         }
-        if !graph.reach.is_disjoint(&self.warm_up_reach) && !cargo_mtime_unchanged {
-            return false;
-        }
-        true
+        graph.reach.is_disjoint(&self.warm_up_reach) || cargo_mtime_unchanged
     }
 }
 
@@ -2315,9 +2312,12 @@ impl CargoAdapter {
                 );
             } else {
                 let (rustc_used_val, used_sysroot) = if collect {
-                    rustc_info(&ctx.target_dir)
+                    rustc_info(&ctx.target_dir, Some(&ctx.probe.sysroot))
                 } else {
-                    (None, rustc_sysroot(&ctx.target_dir))
+                    (
+                        None,
+                        rustc_sysroot(&ctx.target_dir, Some(&ctx.probe.sysroot)),
+                    )
                 };
                 let sysroot_matches = used_sysroot
                     .as_deref()
@@ -2620,7 +2620,7 @@ impl CargoAdapter {
                 // The rustc cargo actually built with; `vci run` refuses the
                 // unit if it is not the one probed (and recorded in the
                 // toolchain).
-                let (used, sys) = rustc_info(&ctx.target_dir);
+                let (used, sys) = rustc_info(&ctx.target_dir, Some(&ctx.probe.sysroot));
                 used_sysroot = sys;
                 if let Some(used_ver) = &used {
                     p.o.runner_version = used_ver.clone();
@@ -2658,7 +2658,8 @@ impl CargoAdapter {
                     elapsed,
                 }
             } else {
-                let sys = used_sysroot.or_else(|| rustc_sysroot(&ctx.target_dir));
+                let sys = used_sysroot
+                    .or_else(|| rustc_sysroot(&ctx.target_dir, Some(&ctx.probe.sysroot)));
                 match self.exec_spec(&pkg_rel, &kind, &arts, &runs, env, ctx, sys.as_deref()) {
                     Ok(spec) => Step::Exec(spec),
                     Err(e) => {

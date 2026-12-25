@@ -448,4 +448,45 @@ fn cold_probe_direct_inspection_matches_forced_subprocess_and_falls_back_cleanly
             .iter()
             .any(|c| c == "vci_direct_inspect_fallback_test")
     );
+
+    // 4. Verify byte-for-byte parity across every installed rustup toolchain
+    //    (both `stable-<host>` and numeric `<X.Y.Z>-<host>`).
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".rustup")));
+    if let Some(tc_root) = rustup_home.map(|h| h.join("toolchains"))
+        && let Ok(rd) = std::fs::read_dir(&tc_root)
+    {
+        for ent in rd.flatten() {
+            let tc_name = ent.file_name().to_string_lossy().into_owned();
+            if !ent.path().join("bin/rustc").is_file() || !ent.path().join("bin/cargo").is_file() {
+                continue;
+            }
+            let xdg_tc_a = root.join(format!("xdg-tc-a-{tc_name}"));
+            let xdg_tc_b = root.join(format!("xdg-tc-b-{tc_name}"));
+            std::fs::create_dir_all(&xdg_tc_a).unwrap();
+            std::fs::create_dir_all(&xdg_tc_b).unwrap();
+            let env_tc_direct = base_env(&[
+                ("XDG_CACHE_HOME", xdg_tc_a.as_str()),
+                ("VCI_CARGO_PROBE_CACHE", "0"),
+                ("RUSTUP_TOOLCHAIN", tc_name.as_str()),
+            ]);
+            let env_tc_live = base_env(&[
+                ("XDG_CACHE_HOME", xdg_tc_b.as_str()),
+                ("VCI_CARGO_PROBE_CACHE", "0"),
+                ("RUSTUP_TOOLCHAIN", tc_name.as_str()),
+                ("CARGO", "cargo"),
+            ]);
+            let direct_v = CargoAdapter::new(&ws)
+                .tool_versions_with_env(&env_tc_direct)
+                .unwrap();
+            let live_v = CargoAdapter::new(&ws)
+                .tool_versions_with_env(&env_tc_live)
+                .unwrap();
+            assert_eq!(
+                direct_v, live_v,
+                "zero-spawn direct probe must match live rustc/cargo for toolchain {tc_name}"
+            );
+        }
+    }
 }

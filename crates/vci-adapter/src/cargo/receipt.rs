@@ -507,8 +507,9 @@ struct VerifyCache {
 }
 
 impl VerifyCache {
-    fn new(target_dir: &Utf8Path) -> Self {
-        let (rustc_info_bytes, rustc_used, used_sysroot) = rustc_info_with_bytes(target_dir);
+    fn new(target_dir: &Utf8Path, known_sysroot: Option<&Utf8Path>) -> Self {
+        let (rustc_info_bytes, rustc_used, used_sysroot) =
+            rustc_info_with_bytes(target_dir, known_sysroot);
         Self {
             rustc_info_bytes,
             rustc_used,
@@ -1785,7 +1786,7 @@ pub(crate) fn plan_receipts(
     if !dirs[0].is_dir() {
         return None;
     }
-    let mut cache = VerifyCache::new(&ctx.target_dir);
+    let mut cache = VerifyCache::new(&ctx.target_dir, Some(&ctx.probe.sysroot));
     let env_keys = build_env_keys_with_sysroot(
         adapter,
         env,
@@ -2212,7 +2213,8 @@ pub(crate) fn write_fresh_receipts(
     if fresh_batches.is_empty() || clean_pkg_dirs.is_empty() {
         return;
     }
-    let (rustc_info_bytes, _, used_sysroot) = rustc_info_with_bytes(&ctx.target_dir);
+    let (rustc_info_bytes, _, used_sysroot) =
+        rustc_info_with_bytes(&ctx.target_dir, Some(&ctx.probe.sysroot));
     let Some(env_keys) = build_env_keys_with_sysroot(
         adapter,
         env,
@@ -3365,7 +3367,7 @@ fn checks_c() {
         // 4) Forged/tampered receipt on disk with `xdg_agnostic: true` written under the
         //    XDG-free key for `xdg_build` or `reads_xdg` MUST still be rejected by
         //    `verify_receipt` (live fail-closed re-verification).
-        let mut vcache = VerifyCache::new(&ctx2.target_dir);
+        let mut vcache = VerifyCache::new(&ctx2.target_dir, Some(&ctx2.probe.sysroot));
         let env_keys = build_env_keys_with_sysroot(
             &a2,
             &env1,
