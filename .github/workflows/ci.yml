@@ -1830,7 +1830,8 @@ jobs:
           offline_args=()
           json=""
           err_log=""
-          out_timer_long=$(mktemp)
+          out_timer_long_a=$(mktemp)
+          out_timer_long_b=$(mktemp)
           out_timer_mid=$(mktemp)
           out_libsql=$(mktemp)
           out_conf=$(mktemp)
@@ -1838,7 +1839,7 @@ jobs:
           out_quiet=$(mktemp)
           out_others=()
           cleanup() {
-            rm -f "$json" "$err_log" "$out_timer_long" "$out_timer_mid" "$out_libsql" "$out_conf" "$out_doc" "$out_quiet" "${out_others[@]}"
+            rm -f "$json" "$err_log" "$out_timer_long_a" "$out_timer_long_b" "$out_timer_mid" "$out_libsql" "$out_conf" "$out_doc" "$out_quiet" "${out_others[@]}"
           }
           trap cleanup EXIT
 
@@ -1917,10 +1918,12 @@ jobs:
             a_write_sends_its_transactions_without_a_pause
             a_write_sizes_its_transactions_from_their_commit_times
           )
-          timer_long=(
-            a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds
+          timer_long_a=(
             a_process_that_keeps_storing_writes_past_six_timeouts
             a_read_of_values_on_a_slow_link_is_bounded_and_not_sent_at_once
+            a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds
+          )
+          timer_long_b=(
             a_process_writes_for_a_bounded_time_in_all
             a_write_out_of_time_is_sent_again_past_the_time_bound
             writes_out_of_time_are_sent_again_within_a_bounded_time
@@ -1945,22 +1948,23 @@ jobs:
             a_handles_threads_write_one_transaction_at_a_time
           )
           skip_args=()
-          for t in "${quiet_tests[@]}" "${timer_long[@]}" "${timer_mid[@]}"; do
+          for t in "${quiet_tests[@]}" "${timer_long_a[@]}" "${timer_long_b[@]}" "${timer_mid[@]}"; do
             skip_args+=(--skip "$t")
           done
-          # Run the 7 longest timer-bound tests (1 thread each from t=0), the
-          # 16 mid-length timer-bound tests (7 threads), the remaining fast
-          # libsql tests (3 threads), the 132-test conformance binary (4
-          # threads), the smaller binaries in parallel (1 thread each), and
-          # doctests (on compile miss) concurrently from t=0 (23 sqld workers
-          # total so write-budget tests never starve on a 4-vCPU runner). Once
-          # the CPU-heavy suites finish (~14-15 s), run both quiet timing tests
-          # concurrently while timer_long finishes (~18-19 s).
-          "$libsql_bin" --exact "${timer_long[@]}" --test-threads=7 >"$out_timer_long" 2>&1 &
-          p_timer_long=$!
-          "$libsql_bin" --exact "${timer_mid[@]}" --test-threads=7 >"$out_timer_mid" 2>&1 &
+          # Split the 7 longest timer-bound tests across two normal-priority
+          # processes from t=0 (3 + 4 threads) alongside the 132-test
+          # conformance binary (4 threads), while running timer_mid, the
+          # remaining fast libsql tests, and the smaller binaries at nice -n 5
+          # so timer-bound tests wake promptly on 4 vCPUs without losing
+          # throughput. Once the CPU-heavy suites finish, run both quiet timing
+          # tests concurrently while timer_long_a finishes.
+          "$libsql_bin" --exact "${timer_long_a[@]}" --test-threads=3 >"$out_timer_long_a" 2>&1 &
+          p_timer_long_a=$!
+          "$libsql_bin" --exact "${timer_long_b[@]}" --test-threads=4 >"$out_timer_long_b" 2>&1 &
+          p_timer_long_b=$!
+          nice -n 5 "$libsql_bin" --exact "${timer_mid[@]}" --test-threads=7 >"$out_timer_mid" 2>&1 &
           p_timer_mid=$!
-          "$libsql_bin" "${skip_args[@]}" --test-threads=3 >"$out_libsql" 2>&1 &
+          nice -n 5 "$libsql_bin" "${skip_args[@]}" --test-threads=3 >"$out_libsql" 2>&1 &
           p_libsql=$!
           p_conf=""
           if [ -n "$conf_bin" ]; then
@@ -1971,7 +1975,7 @@ jobs:
           for b in "${other_bins[@]}"; do
             out_b=$(mktemp)
             out_others+=("$out_b")
-            "$b" --test-threads=1 >"$out_b" 2>&1 &
+            nice -n 5 "$b" --test-threads=1 >"$out_b" 2>&1 &
             p_others+=($!)
           done
           p_doc=""
@@ -1996,8 +2000,10 @@ jobs:
           fi
           "$libsql_bin" --exact "${quiet_tests[@]}" --test-threads=2 >"$out_quiet" 2>&1 &
           p_quiet=$!
-          wait "$p_timer_long" || fail=1
-          cat "$out_timer_long"
+          wait "$p_timer_long_a" || fail=1
+          cat "$out_timer_long_a"
+          wait "$p_timer_long_b" || fail=1
+          cat "$out_timer_long_b"
           wait "$p_timer_mid" || fail=1
           cat "$out_timer_mid"
           wait "$p_quiet" || fail=1
@@ -2217,25 +2223,14 @@ jobs:
           key: ${{ steps.go-overlay-key.outputs.key }}
           restore-keys: |
             ${{ steps.go-overlay-key.outputs.restore_key }}
-      - name: Unit tests of vci-adapter and vci-core
-        env:
-          VCI_PREBUILT_BINS: ${{ steps.bins-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+      - name: Wait for unit test compile
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           json="${RUNNER_TEMP:-/tmp}/unit-linux-compile.json"
-          out_nodetest=$(mktemp)
-          out_golang=$(mktemp)
-          out_adapter_rest=$(mktemp)
-          out_core=$(mktemp)
-          trap 'rm -f "$json" "$out_nodetest" "$out_golang" "$out_adapter_rest" "$out_core"' EXIT
-          if [ "${VCI_PREBUILT_BINS:-0}" = "1" ] && [ -x target/debug/.vci-ci-unit-adapter ] && [ -x target/debug/.vci-ci-unit-core ]; then
-            adapter_bin="target/debug/.vci-ci-unit-adapter"
-            core_bin="target/debug/.vci-ci-unit-core"
-          else
-            scripts/ci-bg.sh wait unit-linux-compile
-            scripts/ci-ws-cache.sh save-manifest --unit-linux
-            python3 - "$json" <<'PY'
+          scripts/ci-bg.sh wait unit-linux-compile
+          scripts/ci-ws-cache.sh save-manifest --unit-linux
+          python3 - "$json" <<'PY'
           import json, os, shutil, sys
 
           targets = {}
@@ -2265,55 +2260,16 @@ jobs:
               except OSError:
                   shutil.copy2(src, dst)
           PY
-            adapter_bin="target/debug/.vci-ci-unit-adapter"
-            core_bin="target/debug/.vci-ci-unit-core"
-          fi
-          test -x "$adapter_bin"
-          test -x "$core_bin"
-
-          # Mirror rustup's toolchain proxy exports so unit tests that override
-          # HOME to a TempDir can still invoke cargo/rustc.
-          if [ -z "${RUSTUP_HOME:-}" ] && [ -d "${HOME:-}/.rustup" ]; then
-            export RUSTUP_HOME="$HOME/.rustup"
-          fi
-          if [ -z "${CARGO_HOME:-}" ] && [ -d "${HOME:-}/.cargo" ]; then
-            export CARGO_HOME="$HOME/.cargo"
-          fi
-          if [ -z "${RUSTUP_TOOLCHAIN:-}" ] && command -v rustup >/dev/null 2>&1; then
-            active_tc=$(rustup show active-toolchain 2>/dev/null | awk '{print $1}' || true)
-            if [ -n "$active_tc" ]; then
-              export RUSTUP_TOOLCHAIN="$active_tc"
-            fi
-          fi
-
-          # Partition vci-adapter mathematically across three disjoint filter
-          # sets alongside vci-core so late-alphabetical nodetest sleep/retry
-          # tests and golang subprocess tests start at t=0 rather than trailing
-          # behind cargo unit tests.
-          "$adapter_bin" nodetest:: --test-threads=4 >"$out_nodetest" 2>&1 &
-          p_nodetest=$!
-          "$adapter_bin" golang:: --skip nodetest:: --test-threads=2 >"$out_golang" 2>&1 &
-          p_golang=$!
-          "$adapter_bin" --skip nodetest:: --skip golang:: --test-threads=3 >"$out_adapter_rest" 2>&1 &
-          p_adapter_rest=$!
-          "$core_bin" --test-threads=2 >"$out_core" 2>&1 &
-          p_core=$!
-
-          fail=0
-          wait "$p_core" || fail=1
-          cat "$out_core"
-          wait "$p_nodetest" || fail=1
-          cat "$out_nodetest"
-          wait "$p_golang" || fail=1
-          cat "$out_golang"
-          wait "$p_adapter_rest" || fail=1
-          cat "$out_adapter_rest"
-          exit "$fail"
+          rm -f "$json"
+      # Start the four disjoint unit-test shards in the background so the
+      # workspace cache save overlaps test execution on bins-miss.
+      - name: Start unit tests of vci-adapter and vci-core
+        run: scripts/ci-bg.sh start unit-linux-tests -- scripts/ci-unit-linux-tests.sh
       # Only save the workspace overlay when rust-cache was a hit so workspace
       # fingerprints match the cached third-party dependency mtimes rather than
       # an ephemeral cold build.
       - uses: actions/cache/save@v4
-        if: success() && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2329,6 +2285,8 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
+      - name: Wait for unit tests of vci-adapter and vci-core
+        run: scripts/ci-bg.sh wait unit-linux-tests
       - uses: actions/cache/save@v4
         if: success() && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -2707,20 +2665,17 @@ jobs:
       - name: Prepare store-cli workspace cache key
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v6 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v7 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
-            target/debug/vci
-            target/debug/vci.d
             target/debug/build/vci-*
             target/debug/build/curve25519-dalek
             target/debug/build/ed25519
             target/debug/build/ed25519-dalek
             target/debug/build/ssh-key
-            target/debug/deps/vci-*
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
             target/debug/deps/store_backends-*
@@ -2791,6 +2746,12 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait store-cli-compile
+          test -x target/debug/vci
+          # target/debug/vci is a hardlink to out/vci (~116 MiB uncompressed /
+          # ~26 MB compressed) and is cached separately in store-cli-bins-v3;
+          # unlink out/vci before saving store-cli-ws-v7 so workspace cache
+          # save/restore skips the redundant binary (~40% smaller).
+          rm -f target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d
           scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
           json="${RUNNER_TEMP:-/tmp}/store-cli-compile.json"
           bin=$(grep '"reason":"compiler-artifact"' "$json" \
@@ -2819,14 +2780,11 @@ jobs:
         timeout-minutes: 2
         with:
           path: |
-            target/debug/vci
-            target/debug/vci.d
             target/debug/build/vci-*
             target/debug/build/curve25519-dalek
             target/debug/build/ed25519
             target/debug/build/ed25519-dalek
             target/debug/build/ssh-key
-            target/debug/deps/vci-*
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
             target/debug/deps/store_backends-*
@@ -2934,7 +2892,7 @@ jobs:
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       # Share store-cli's third-party dependency cache so its dependency
-      # fingerprints match the store-cli-ws-v6 workspace overlay saved by
+      # fingerprints match the store-cli-ws-v7 workspace overlay saved by
       # store-cli (both run the identical store_backends compile).
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
@@ -2945,20 +2903,17 @@ jobs:
       - name: Prepare store-cli workspace cache key
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v6 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v7 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
-            target/debug/vci
-            target/debug/vci.d
             target/debug/build/vci-*
             target/debug/build/curve25519-dalek
             target/debug/build/ed25519
             target/debug/build/ed25519-dalek
             target/debug/build/ssh-key
-            target/debug/deps/vci-*
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
             target/debug/deps/store_backends-*
@@ -3101,19 +3056,26 @@ jobs:
 
           # Partition the 20 libSQL tests in one --list pass into strictly
           # disjoint LPT buckets:
-          # - timeout (1 test, mostly sleeping): solo so it never delays another test
+          # - timeout (4 tests, --test-threads=1): the sleeping fail-open
+          #   timeout test paired with three fast non-heavy checks (~11-12 s)
           # - heavy (4 tests, --test-threads=4): all 3 supersedes_and_prunes +
           #   remote_reads_newer_candidates start together at t=0 (1 wave)
-          # - mid (4 tests, --test-threads=2): 3 runs_plans_and_explains + write-block
-          #   admin sqld (2 waves instead of 3)
-          # - fast (11 tests, --test-threads=2, nice -n 5): remaining fast tests
-          #   without starving heavy/mid on 4 vCPUs.
+          # - mid (4 tests, --test-threads=2): 3 runs_plans_and_explains +
+          #   write-block admin sqld (2 waves of 2, avoiding sqld write-lock
+          #   contention with heavy at t=0)
+          # - fast (8 tests, --test-threads=4, nice -n 5): remaining 8 fast
+          #   tests (2 waves of 4 instead of 3) without starving heavy/mid.
           python3 - "$bin" "$bucket_dir" "$timeout_test" "$warm_skip" <<'PY'
           import os, subprocess, sys
 
           exe, bucket_dir, timeout_test, warm_skip = sys.argv[1:5]
           out = subprocess.check_output([exe, "--list"], text=True)
           libsql_extra = {"a_shared_input_manifest_the_store_refuses_is_not_relied_on"}
+          timeout_tail = {
+              "a_2_8_binary_fails_open_on_a_format_3_libsql_namespace",
+              "a_2_8_binary_fails_open_on_a_format_3_libsql_replica",
+              "a_shared_input_manifest_the_store_refuses_is_not_relied_on",
+          }
           heavy = {
               "libsql_remote_supersedes_and_prunes",
               "libsql_replica_supersedes_and_prunes",
@@ -3135,7 +3097,9 @@ jobs:
                   continue
               if name == timeout_test or (warm_skip and name == warm_skip):
                   continue
-              if name in heavy:
+              if name in timeout_tail:
+                  buckets["timeout"].append(name)
+              elif name in heavy:
                   buckets["heavy"].append(name)
               elif name in mid:
                   buckets["mid"].append(name)
@@ -3281,20 +3245,17 @@ jobs:
       - name: Prepare credential workspace cache key
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v5 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v6 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
-            target/debug/vci
-            target/debug/vci.d
             target/debug/build/vci-*
             target/debug/build/curve25519-dalek
             target/debug/build/ed25519
             target/debug/build/ed25519-dalek
             target/debug/build/ssh-key
-            target/debug/deps/vci-*
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
             target/debug/deps/store_credential-*
@@ -3363,6 +3324,11 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait credential-compile
+          test -x target/debug/vci
+          # target/debug/vci is a hardlink to out/vci (~116 MiB uncompressed /
+          # ~26 MB compressed) and is cached separately in store-cli-cred-bins-v3;
+          # unlink out/vci before saving store-cli-cred-ws-v6.
+          rm -f target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d
           scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
           json="${RUNNER_TEMP:-/tmp}/credential-compile.json"
           python3 - "$json" <<'PY'
@@ -3410,7 +3376,7 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          CARGO_TEST_CRED_REST_THREADS: "8"
+          CARGO_TEST_CRED_REST_THREADS: "4"
           GOMAXPROCS: "1"
         run: scripts/ci-bg.sh start credential-tests -- scripts/ci-credential-tests.sh
       - uses: actions/cache/save@v4
@@ -3419,14 +3385,11 @@ jobs:
         timeout-minutes: 2
         with:
           path: |
-            target/debug/vci
-            target/debug/vci.d
             target/debug/build/vci-*
             target/debug/build/curve25519-dalek
             target/debug/build/ed25519
             target/debug/build/ed25519-dalek
             target/debug/build/ssh-key
-            target/debug/deps/vci-*
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
             target/debug/deps/store_credential-*

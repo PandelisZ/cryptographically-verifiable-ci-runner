@@ -752,9 +752,6 @@ elif mode == "sqlite-postgres":
     ]
 else:
     file_pats = [
-        "target/debug/vci",
-        "target/debug/vci.d",
-        "target/debug/deps/vci-*",
         "target/debug/deps/vci_*",
         "target/debug/deps/libvci_*",
         "target/debug/deps/conformance-*",
