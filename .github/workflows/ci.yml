@@ -1973,24 +1973,25 @@ jobs:
             for t in "${quiet_tests[@]}" "${timer_long_a[@]}" "${timer_long_b[@]}" "${timer_mid[@]}"; do
               skip_args+=(--skip "$t")
             done
-            # Split the 7 longest timer-bound tests across two normal-priority
-            # processes from t=0 (3 + 4 threads) alongside the 132-test
-            # conformance binary (4 threads), while running timer_mid, the
-            # remaining fast libsql tests, and the smaller binaries at nice -n 5
-            # so timer-bound tests wake promptly on 4 vCPUs without losing
-            # throughput. Once the CPU-heavy suites finish, run both quiet timing
-            # tests concurrently while timer_long_a finishes.
+            # Run timer_long_a at normal priority from t=0 alongside the
+            # remaining suites at nice -n 5 so timer-bound tests wake promptly
+            # on 4 vCPUs without losing throughput. Stagger timer_long_b (4
+            # tests with tight 1-1.2 s request timeouts, ~10 s total) by 3 s so
+            # its initial sqld startup and table creation avoid both the t=0
+            # sqld fork storm and overlapped cache-save compression while still
+            # finishing ~9 s ahead of timer_long_a. Once the CPU-heavy suites
+            # finish, run both quiet timing tests concurrently.
             "$libsql_bin" --exact "${timer_long_a[@]}" --test-threads=3 >"$out_timer_long_a" 2>&1 &
             p_timer_long_a=$!
-            "$libsql_bin" --exact "${timer_long_b[@]}" --test-threads=4 >"$out_timer_long_b" 2>&1 &
+            (sleep 3; exec "$libsql_bin" --exact "${timer_long_b[@]}" --test-threads=4) >"$out_timer_long_b" 2>&1 &
             p_timer_long_b=$!
-            nice -n 5 "$libsql_bin" --exact "${timer_mid[@]}" --test-threads=7 >"$out_timer_mid" 2>&1 &
+            nice -n 5 "$libsql_bin" --exact "${timer_mid[@]}" --test-threads=5 >"$out_timer_mid" 2>&1 &
             p_timer_mid=$!
             nice -n 5 "$libsql_bin" "${skip_args[@]}" --test-threads=3 >"$out_libsql" 2>&1 &
             p_libsql=$!
             p_conf=""
             if [ -n "$conf_bin" ]; then
-              "$conf_bin" --test-threads=4 >"$out_conf" 2>&1 &
+              nice -n 5 "$conf_bin" --test-threads=4 >"$out_conf" 2>&1 &
               p_conf=$!
             fi
             p_others=()
