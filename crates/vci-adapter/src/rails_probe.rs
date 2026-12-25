@@ -4577,14 +4577,11 @@ fn cached_rails_external_cache_roots(
             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         if let FlightState::Ready(hit) = &*st {
-            let hit = Arc::clone(hit);
-            drop(st);
-            if hit.still_valid() {
-                return hit;
-            }
-        } else {
-            drop(st);
+            // The owner just resolved and validated `hit` moments ago on this
+            // exact flight; return it directly without a redundant `statx`.
+            return Arc::clone(hit);
         }
+        drop(st);
         return Arc::new(RailsExternalCacheRoots::resolve(
             project_dir,
             raw_project_dir,
@@ -5979,64 +5976,10 @@ struct BaseRubyResolved {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-enum BaseRubyFlightState {
-    InFlight,
-    Ready(Arc<BaseRubyResolved>),
-    Failed,
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-type BaseRubyFlightKey = (String, String);
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn stat_fingerprint_hash_key(st: &StatFingerprint) -> String {
     let mut h = Sha256::new();
     st.hash_into(&mut h);
     hex::encode(h.finalize())
-}
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-type BaseRubyFlightSlot = Arc<(Mutex<BaseRubyFlightState>, Condvar)>;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-type BaseRubyFlightMap = Mutex<HashMap<BaseRubyFlightKey, BaseRubyFlightSlot>>;
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn base_ruby_flight_map() -> &'static BaseRubyFlightMap {
-    static MAP: OnceLock<BaseRubyFlightMap> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-struct BaseRubyFlightGuard {
-    slot: BaseRubyFlightSlot,
-    completed: bool,
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl BaseRubyFlightGuard {
-    fn complete(mut self, resolved: Option<Arc<BaseRubyResolved>>) {
-        let (lock, cv) = &*self.slot;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *st = match resolved {
-            Some(r) => BaseRubyFlightState::Ready(r),
-            None => BaseRubyFlightState::Failed,
-        };
-        cv.notify_all();
-        self.completed = true;
-    }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl Drop for BaseRubyFlightGuard {
-    fn drop(&mut self) {
-        if !self.completed {
-            let (lock, cv) = &*self.slot;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*st, BaseRubyFlightState::InFlight) {
-                *st = BaseRubyFlightState::Failed;
-                cv.notify_all();
-            }
-        }
-    }
 }
 
 #[cfg_attr(
@@ -6196,6 +6139,35 @@ fn native_direct_probe_disabled(env: &ChildEnv) -> bool {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod native_ruby_elf {
     use super::*;
+
+    /// Hashable value key covering every field of [`StatFingerprint`] so
+    /// in-process ELF singleflight caches stay strictly scoped to this module.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct StatCacheKey {
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime_sec: i64,
+        mtime_nsec: u32,
+        ctime_sec: i64,
+        ctime_nsec: u32,
+        mode: u32,
+    }
+
+    impl From<&StatFingerprint> for StatCacheKey {
+        fn from(st: &StatFingerprint) -> Self {
+            Self {
+                dev: st.dev,
+                ino: st.ino,
+                size: st.size,
+                mtime_sec: st.mtime_sec,
+                mtime_nsec: st.mtime_nsec,
+                ctime_sec: st.ctime_sec,
+                ctime_nsec: st.ctime_nsec,
+                mode: st.mode,
+            }
+        }
+    }
 
     const PT_LOAD: u32 = 1;
     const PT_DYNAMIC: u32 = 2;
@@ -6801,11 +6773,13 @@ mod native_ruby_elf {
             if file_len < 64 {
                 return None;
             }
-            // Read the first 4 KiB (one page) in one `pread` so the ELF header,
-            // program headers, and small DSO headers/string tables are parsed
-            // without extra `pread64` syscalls or extra page copies.
-            let mut head_buf = [0u8; 4096];
-            let head_len = file_len.min(head_buf.len());
+            // Read the first 4 KiB (one page) for `None`/`Lookup`, or 8 KiB
+            // for `Full` (`sqlite3_native.so`, whose `.gnu.hash`+`.dynsym`+
+            // `.dynstr` span ends around 7.6 KiB) so the entire dynamic symbol
+            // table is satisfied from the head buffer with one fewer `pread64`.
+            let mut head_buf = [0u8; 8192];
+            let head_cap = if mode == DynsymMode::Full { 8192 } else { 4096 };
+            let head_len = file_len.min(head_cap);
             read_exact_at_buf(&file, 0, &mut head_buf[..head_len])?;
             let head = &head_buf[..head_len];
             let ehdr = &head[..64];
@@ -7661,41 +7635,14 @@ mod native_ruby_elf {
             }
             let off = self.vaddr_to_offset(init.st_value, sz)?;
             let code = read_exact_at(&self.file, off as u64, sz)?;
-            let mut lea_cands: Vec<(usize, u64, usize)> = Vec::new();
+            // Filter `lea rsi, [rip + disp]` sites by the exact x86-64
+            // `sqlite3_libversion()` -> `rb_str_new2` -> `rb_define_const`
+            // preamble in memory before touching `.rodata`, so we read only the
+            // ~64 B target string instead of spanning ~2.4 KiB of unrelated
+            // Ruby method names.
+            let mut lea_cands: Vec<(u64, u64, usize)> = Vec::new();
             for pos in 16..code.len().saturating_sub(7) {
                 if &code[pos..pos + 3] != b"\x48\x8d\x35" {
-                    continue;
-                }
-                let disp = read_i32_le(&code, pos + 3)?;
-                let next_rip = init.st_value.checked_add((pos + 7) as u64)?;
-                let str_vaddr = next_rip.checked_add_signed(i64::from(disp))?;
-                if let Some(str_off) = self.vaddr_to_offset(str_vaddr, 1) {
-                    lea_cands.push((pos, str_vaddr, str_off));
-                }
-            }
-            let rodata_win: Option<(usize, Vec<u8>)> = if lea_cands.len() >= 2 {
-                let min_off = lea_cands.iter().map(|c| c.2).min()?;
-                let max_off = lea_cands.iter().map(|c| c.2).max()?;
-                let win_end = max_off.saturating_add(64).min(self.file_len);
-                let win_len = win_end.saturating_sub(min_off);
-                if win_len > 0 && win_len <= 64 * 1024 {
-                    read_exact_at(&self.file, min_off as u64, win_len).map(|b| (min_off, b))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let mut found: Option<String> = None;
-            for (pos, str_vaddr, str_off) in lea_cands {
-                let is_target = if let Some((base_off, ref win)) = rodata_win {
-                    let rel = str_off.saturating_sub(base_off);
-                    read_cstr(win, rel, 64) == Some("SQLITE_LOADED_VERSION")
-                } else {
-                    self.read_cstr_at_vaddr(str_vaddr, 64).as_deref()
-                        == Some("SQLITE_LOADED_VERSION")
-                };
-                if !is_target {
                     continue;
                 }
                 let libver_vaddr = if pos >= 16
@@ -7717,8 +7664,40 @@ mod native_ruby_elf {
                     let call_end = init.st_value.checked_add((pos - 12) as u64)?;
                     call_end.checked_add_signed(i64::from(rel))?
                 } else {
-                    return None;
+                    continue;
                 };
+                let disp = read_i32_le(&code, pos + 3)?;
+                let next_rip = init.st_value.checked_add((pos + 7) as u64)?;
+                let str_vaddr = next_rip.checked_add_signed(i64::from(disp))?;
+                if let Some(str_off) = self.vaddr_to_offset(str_vaddr, 1) {
+                    lea_cands.push((libver_vaddr, str_vaddr, str_off));
+                }
+            }
+            let rodata_win: Option<(usize, Vec<u8>)> = if lea_cands.len() >= 2 {
+                let min_off = lea_cands.iter().map(|c| c.2).min()?;
+                let max_off = lea_cands.iter().map(|c| c.2).max()?;
+                let win_end = max_off.saturating_add(64).min(self.file_len);
+                let win_len = win_end.saturating_sub(min_off);
+                if win_len > 0 && win_len <= 64 * 1024 {
+                    read_exact_at(&self.file, min_off as u64, win_len).map(|b| (min_off, b))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut found: Option<String> = None;
+            for (libver_vaddr, str_vaddr, str_off) in lea_cands {
+                let is_target = if let Some((base_off, ref win)) = rodata_win {
+                    let rel = str_off.saturating_sub(base_off);
+                    read_cstr(win, rel, 64) == Some("SQLITE_LOADED_VERSION")
+                } else {
+                    self.read_cstr_at_vaddr(str_vaddr, 64).as_deref()
+                        == Some("SQLITE_LOADED_VERSION")
+                };
+                if !is_target {
+                    continue;
+                }
                 let ver = self.read_x86_64_lea_rip_ret_cstr(libver_vaddr)?;
                 if found.is_some() {
                     return None;
@@ -8032,6 +8011,105 @@ mod native_ruby_elf {
             }
             first_plain.map(Some)
         }
+
+        /// Resolve multiple sonames in a single linear pass over the raw
+        /// `/etc/ld.so.cache` table, preserving exact `lookup` semantics
+        /// (including glibc-hwcaps ambiguity fail-closed behavior).
+        pub(super) fn lookup_many(&self, sonames: &[&str]) -> Vec<Option<Option<&Path>>> {
+            let mut out: Vec<Option<Option<&Path>>> = vec![None; sonames.len()];
+            if sonames.is_empty() {
+                return out;
+            }
+            if sonames.len() == 1 {
+                out[0] = self.lookup(sonames[0]);
+                return out;
+            }
+            let mut first_byte_mask = [0u64; 4];
+            let mut any_nonempty = false;
+            for &s in sonames {
+                if let Some(&b) = s.as_bytes().first() {
+                    first_byte_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+                    any_nonempty = true;
+                }
+            }
+            if !any_nonempty {
+                return out;
+            }
+            let bytes = self.bytes.as_slice();
+            for i in 0..self.nlibs {
+                let eoff = self.entries_off + i * 24;
+                let Some(flags) = read_u32_le(bytes, eoff) else {
+                    break;
+                };
+                if (flags & 0x0f00) != LD_CACHE_FLAG_X8664_LIB64
+                    || (flags & 0x00ff) != LD_CACHE_FLAG_ELF_LIBC6
+                {
+                    continue;
+                }
+                let key_off = match read_u32_le(bytes, eoff + 4)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .and_then(|v| self.new_off.checked_add(v))
+                {
+                    Some(o) if o < bytes.len() => o,
+                    _ => {
+                        for (slot, &s) in out.iter_mut().zip(sonames.iter()) {
+                            if !s.is_empty() {
+                                *slot = Some(None);
+                            }
+                        }
+                        return out;
+                    }
+                };
+                let b0 = bytes[key_off];
+                if (first_byte_mask[(b0 >> 6) as usize] & (1u64 << (b0 & 63))) == 0 {
+                    continue;
+                }
+                for (idx, &soname) in sonames.iter().enumerate() {
+                    if matches!(out[idx], Some(None)) {
+                        continue;
+                    }
+                    let want = soname.as_bytes();
+                    if want.is_empty() || want[0] != b0 {
+                        continue;
+                    }
+                    let Some(key_end) = key_off.checked_add(want.len()) else {
+                        continue;
+                    };
+                    if key_end >= bytes.len()
+                        || bytes[key_end] != 0
+                        || &bytes[key_off..key_end] != want
+                    {
+                        continue;
+                    }
+                    let Some(hwcap) = read_u64_le(bytes, eoff + 16) else {
+                        out[idx] = Some(None);
+                        continue;
+                    };
+                    if (hwcap & LD_CACHE_HWCAP_GLIBC_EXT) != 0 {
+                        out[idx] = Some(None);
+                        continue;
+                    }
+                    if out[idx].is_none() {
+                        let val_off = match read_u32_le(bytes, eoff + 8)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .and_then(|v| self.new_off.checked_add(v))
+                        {
+                            Some(o) => o,
+                            None => {
+                                out[idx] = Some(None);
+                                continue;
+                            }
+                        };
+                        let Some(val) = read_cstr(bytes, val_off, 1024) else {
+                            out[idx] = Some(None);
+                            continue;
+                        };
+                        out[idx] = Some(Some(Path::new(val)));
+                    }
+                }
+            }
+            out
+        }
     }
 
     fn expand_origin(dir_spec: &str, origin_dir: &Path) -> Option<PathBuf> {
@@ -8251,6 +8329,103 @@ mod native_ruby_elf {
             }
         }
         None
+    }
+
+    /// Resolve a batch of `DT_NEEDED` sonames sharing the same `origin_dir`,
+    /// `rpaths`, and `runpaths`, scanning `/etc/ld.so.cache` at most once.
+    pub(super) fn resolve_sonames_batch(
+        sonames: &[&str],
+        origin_dir: &Path,
+        rpaths: &[&str],
+        runpaths: &[&str],
+        ld_cache: &LdSoCache,
+        canon_cache: &mut CanonCache,
+    ) -> Option<Vec<PathBuf>> {
+        if sonames.is_empty() {
+            return Some(Vec::new());
+        }
+        if sonames.len() == 1 {
+            return Some(vec![resolve_soname_cached(
+                sonames[0],
+                origin_dir,
+                rpaths,
+                runpaths,
+                ld_cache,
+                canon_cache,
+            )?]);
+        }
+        let mut expanded_rpaths: Vec<PathBuf> = Vec::new();
+        if runpaths.is_empty() {
+            expanded_rpaths.reserve(rpaths.len());
+            for rp in rpaths {
+                expanded_rpaths.push(expand_origin(rp, origin_dir)?);
+            }
+        }
+        let mut expanded_runpaths: Vec<PathBuf> = Vec::with_capacity(runpaths.len());
+        for rp in runpaths {
+            expanded_runpaths.push(expand_origin(rp, origin_dir)?);
+        }
+
+        let mut resolved: Vec<Option<PathBuf>> = vec![None; sonames.len()];
+        let mut ld_indices: Vec<usize> = Vec::new();
+        let mut ld_names: Vec<&str> = Vec::new();
+
+        for (idx, &soname) in sonames.iter().enumerate() {
+            if soname.contains('/') {
+                resolved[idx] = Some(canon_cache.canonicalize_file(Path::new(soname))?);
+                continue;
+            }
+            let mut found = None;
+            if expanded_runpaths.is_empty() {
+                for dir in &expanded_rpaths {
+                    if let Some(canon) = canon_cache.canonicalize_file(&dir.join(soname)) {
+                        found = Some(canon);
+                        break;
+                    }
+                }
+            }
+            if found.is_none() {
+                for dir in &expanded_runpaths {
+                    if let Some(canon) = canon_cache.canonicalize_file(&dir.join(soname)) {
+                        found = Some(canon);
+                        break;
+                    }
+                }
+            }
+            if let Some(canon) = found {
+                resolved[idx] = Some(canon);
+            } else {
+                ld_indices.push(idx);
+                ld_names.push(soname);
+            }
+        }
+
+        if !ld_names.is_empty() {
+            let ld_hits = ld_cache.lookup_many(&ld_names);
+            for (&idx, (&soname, hit)) in ld_indices.iter().zip(ld_names.iter().zip(ld_hits)) {
+                let mut found = None;
+                if let Some(entry) = hit {
+                    // Fail closed if ld.so.cache had a glibc-hwcaps override.
+                    let cached = entry?;
+                    if let Some(canon) = canon_cache.canonicalize_file(cached) {
+                        found = Some(canon);
+                    }
+                }
+                if found.is_none() {
+                    for d in DEFAULT_LIB_DIRS {
+                        if let Some(canon) =
+                            canon_cache.canonicalize_file(&Path::new(d).join(soname))
+                        {
+                            found = Some(canon);
+                            break;
+                        }
+                    }
+                }
+                resolved[idx] = Some(found?);
+            }
+        }
+
+        resolved.into_iter().collect()
     }
 
     fn unquote_rbconfig_literal<'a>(s: &'a str) -> Option<std::borrow::Cow<'a, str>> {
@@ -8630,6 +8805,165 @@ mod native_ruby_elf {
         Vec<String>,
     );
 
+    #[cfg(test)]
+    pub(super) fn sys_elf_meta_parse_count(path: &Path) -> usize {
+        sys_elf_meta_parse_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn sys_elf_meta_parse_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    fn record_sys_elf_meta_parse(path: &Path) {
+        *sys_elf_meta_parse_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(path.to_path_buf())
+            .or_insert(0) += 1;
+    }
+
+    #[derive(Clone)]
+    enum SysElfMetaFlight {
+        InFlight,
+        Ready(DynMeta),
+        Failed,
+    }
+
+    type SysElfMetaKey = (PathBuf, StatCacheKey);
+    type SysElfMetaSlot = Arc<(Mutex<SysElfMetaFlight>, Condvar)>;
+    type SysElfMetaMap = Mutex<HashMap<SysElfMetaKey, SysElfMetaSlot>>;
+
+    fn sys_elf_meta_map() -> &'static SysElfMetaMap {
+        static MAP: OnceLock<SysElfMetaMap> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    struct SysElfMetaGuard {
+        slot: SysElfMetaSlot,
+        done: bool,
+    }
+
+    impl SysElfMetaGuard {
+        fn complete(mut self, meta: Option<DynMeta>) {
+            let (lock, cv) = &*self.slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = match meta {
+                Some(m) => SysElfMetaFlight::Ready(m),
+                None => SysElfMetaFlight::Failed,
+            };
+            cv.notify_all();
+            self.done = true;
+        }
+    }
+
+    impl Drop for SysElfMetaGuard {
+        fn drop(&mut self) {
+            if !self.done {
+                let (lock, cv) = &*self.slot;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*st, SysElfMetaFlight::InFlight) {
+                    *st = SysElfMetaFlight::Failed;
+                    cv.notify_all();
+                }
+            }
+        }
+    }
+
+    /// Look up or parse a canonical DSO's `PT_INTERP`/`DT_SONAME`/`DT_NEEDED`/
+    /// `DT_RPATH`/`DT_RUNPATH` metadata via an in-process singleflight cache
+    /// keyed on `(canonical_path, StatFingerprint)` with fail-closed racy-stat
+    /// and mid-read mutation guards.
+    pub(super) fn sys_elf_meta_lookup_or_parse(
+        cur_path: &Path,
+        known_stat: Option<&StatFingerprint>,
+        allow_cache: bool,
+        now_sec: i64,
+    ) -> Option<(StatFingerprint, DynMeta)> {
+        let cur_stat = if allow_cache {
+            known_stat.cloned().or_else(|| stat_fingerprint(cur_path))
+        } else {
+            None
+        };
+        let cacheable_stat = cur_stat.filter(|st| st.ino != 0 && !is_stat_racy(st, now_sec));
+
+        if let Some(key_stat) = cacheable_stat {
+            let key: SysElfMetaKey = (cur_path.to_path_buf(), StatCacheKey::from(&key_stat));
+            let (slot, is_owner, already_ready) = {
+                let mut map = sys_elf_meta_map().lock().unwrap_or_else(|e| e.into_inner());
+                if map.len() >= 128 && !map.contains_key(&key) {
+                    map.clear();
+                }
+                match map.get(&key) {
+                    Some(existing) => {
+                        let (lock, _) = &**existing;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        match &*st {
+                            SysElfMetaFlight::Ready(m) => {
+                                (Arc::clone(existing), false, Some(m.clone()))
+                            }
+                            SysElfMetaFlight::Failed => {
+                                *st = SysElfMetaFlight::InFlight;
+                                (Arc::clone(existing), true, None)
+                            }
+                            SysElfMetaFlight::InFlight => (Arc::clone(existing), false, None),
+                        }
+                    }
+                    None => {
+                        let s = Arc::new((Mutex::new(SysElfMetaFlight::InFlight), Condvar::new()));
+                        map.insert(key, Arc::clone(&s));
+                        (s, true, None)
+                    }
+                }
+            };
+
+            if let Some(m) = already_ready {
+                return Some((key_stat, m));
+            }
+
+            if !is_owner {
+                let (lock, cv) = &*slot;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while matches!(*st, SysElfMetaFlight::InFlight) {
+                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if let SysElfMetaFlight::Ready(m) = &*st {
+                    return Some((key_stat, m.clone()));
+                }
+                return None;
+            }
+
+            let guard = SysElfMetaGuard { slot, done: false };
+            #[cfg(test)]
+            record_sys_elf_meta_parse(cur_path);
+            let Some(e) = Elf64File::open(cur_path, DynsymMode::None) else {
+                guard.complete(None);
+                return None;
+            };
+            let m: DynMeta = (e.interp, e.soname, e.needed, e.rpaths, e.runpaths);
+            if e.stat == key_stat && !is_stat_racy(&e.stat, now_sec) {
+                guard.complete(Some(m.clone()));
+            } else {
+                // File mutated mid-read or became racy: fail closed on caching.
+                guard.complete(None);
+            }
+            return Some((e.stat, m));
+        }
+
+        #[cfg(test)]
+        record_sys_elf_meta_parse(cur_path);
+        let e = Elf64File::open(cur_path, DynsymMode::None)?;
+        let m: DynMeta = (e.interp, e.soname, e.needed, e.rpaths, e.runpaths);
+        Some((e.stat, m))
+    }
+
     fn probe_base_ruby(
         ruby_bin: &NativeBinaryIdentity,
         ld_cache: &LdSoCache,
@@ -8920,19 +9254,20 @@ mod native_ruby_elf {
             if let Some(ref sn) = le.soname {
                 loaded_sonames.insert(sn.clone());
             }
+            let lr_meta: DynMeta = (le.interp, le.soname, le.needed, le.rpaths, le.runpaths);
             base_ext_stats.insert(lr_path.to_string_lossy().into_owned(), le.stat);
-            mem_meta.insert(
-                lr_path.clone(),
-                (le.interp, le.soname, le.needed, le.rpaths, le.runpaths),
-            );
+            mem_meta.insert(lr_path.clone(), lr_meta);
             enqueue_lib(lr_path, &mut ext_set, &mut visited, &mut queue);
         }
-        for soname in &ruby_elf.needed {
-            if soname.starts_with("linux-vdso.so") || loaded_sonames.contains(soname) {
-                continue;
-            }
-            let Some(resolved) = resolve_soname_cached(
-                soname,
+        let ruby_need_list: Vec<&str> = ruby_elf
+            .needed
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.starts_with("linux-vdso.so") && !loaded_sonames.contains(*s))
+            .collect();
+        if !ruby_need_list.is_empty() {
+            let Some(resolved_list) = resolve_sonames_batch(
+                &ruby_need_list,
                 ruby_bin_dir,
                 &ruby_rpaths,
                 &ruby_runpaths,
@@ -8941,8 +9276,10 @@ mod native_ruby_elf {
             ) else {
                 return Err("ruby_needed_resolve");
             };
-            loaded_sonames.insert(soname.clone());
-            enqueue_lib(resolved, &mut ext_set, &mut visited, &mut queue);
+            for (soname, resolved) in ruby_need_list.into_iter().zip(resolved_list) {
+                loaded_sonames.insert(soname.to_owned());
+                enqueue_lib(resolved, &mut ext_set, &mut visited, &mut queue);
+            }
         }
 
         // Boot encoding extensions + psych.so + libyaml.
@@ -8957,34 +9294,30 @@ mod native_ruby_elf {
                 enqueue_lib(canon, &mut ext_set, &mut visited, &mut queue);
             }
         }
+        let psych_meta: DynMeta = (
+            psych_elf.interp,
+            psych_elf.soname,
+            psych_elf.needed,
+            psych_elf.rpaths,
+            psych_elf.runpaths,
+        );
         base_ext_stats.insert(psych_canon.to_string_lossy().into_owned(), psych_elf.stat);
         enqueue_lib(psych_canon.clone(), &mut ext_set, &mut visited, &mut queue);
-        mem_meta.insert(
-            psych_canon,
-            (
-                psych_elf.interp,
-                psych_elf.soname,
-                psych_elf.needed,
-                psych_elf.rpaths,
-                psych_elf.runpaths,
-            ),
-        );
+        mem_meta.insert(psych_canon, psych_meta);
         loaded_sonames.insert(yaml_soname);
         if let Some(ref sn) = yaml_elf.soname {
             loaded_sonames.insert(sn.clone());
         }
+        let yaml_meta: DynMeta = (
+            yaml_elf.interp,
+            yaml_elf.soname,
+            yaml_elf.needed,
+            yaml_elf.rpaths,
+            yaml_elf.runpaths,
+        );
         base_ext_stats.insert(yaml_path.to_string_lossy().into_owned(), yaml_elf.stat);
         enqueue_lib(yaml_path.clone(), &mut ext_set, &mut visited, &mut queue);
-        mem_meta.insert(
-            yaml_path,
-            (
-                yaml_elf.interp,
-                yaml_elf.soname,
-                yaml_elf.needed,
-                yaml_elf.rpaths,
-                yaml_elf.runpaths,
-            ),
-        );
+        mem_meta.insert(yaml_path, yaml_meta);
 
         while let Some(cur_path) = queue.pop_front() {
             let (interp, soname, needed, rpaths, runpaths) =
@@ -9018,12 +9351,14 @@ mod native_ruby_elf {
             let origin = cur_path.parent().unwrap_or_else(|| Path::new("/"));
             let rpaths_refs: Vec<&str> = rpaths.iter().map(String::as_str).collect();
             let runpaths_refs: Vec<&str> = runpaths.iter().map(String::as_str).collect();
-            for dep_soname in &needed {
-                if dep_soname.starts_with("linux-vdso.so") || loaded_sonames.contains(dep_soname) {
-                    continue;
-                }
-                let Some(resolved) = resolve_soname_cached(
-                    dep_soname,
+            let pending_needed: Vec<&str> = needed
+                .iter()
+                .map(String::as_str)
+                .filter(|s| !s.starts_with("linux-vdso.so") && !loaded_sonames.contains(*s))
+                .collect();
+            if !pending_needed.is_empty() {
+                let Some(resolved_list) = resolve_sonames_batch(
+                    &pending_needed,
                     origin,
                     &rpaths_refs,
                     &runpaths_refs,
@@ -9032,8 +9367,10 @@ mod native_ruby_elf {
                 ) else {
                     return Err("dep_needed_resolve");
                 };
-                loaded_sonames.insert(dep_soname.clone());
-                enqueue_lib(resolved, &mut ext_set, &mut visited, &mut queue);
+                for (dep_soname, resolved) in pending_needed.into_iter().zip(resolved_list) {
+                    loaded_sonames.insert(dep_soname.to_owned());
+                    enqueue_lib(resolved, &mut ext_set, &mut visited, &mut queue);
+                }
             }
         }
 
@@ -9069,6 +9406,7 @@ mod native_ruby_elf {
         })
     }
 
+    #[derive(Clone)]
     pub(super) struct InspectedSqliteSo {
         pub(super) stat: StatFingerprint,
         pub(super) blake3: Option<String>,
@@ -9081,22 +9419,88 @@ mod native_ruby_elf {
         pub(super) libsqlite_soname: Option<String>,
     }
 
-    /// Inspect `sqlite3_native.so` in a single pass.
-    ///
-    /// When `need_blake3` is true (in-repo vendored extension and probe caching
-    /// is enabled) and the file is `<= SQLITE_INMEM_MAX_BYTES`, reads the file
-    /// once into an uninitialized pre-sized buffer, parses ELF headers/symbols/
-    /// static version directly from memory (0 `pread64` syscalls, zero TOCTOU),
-    /// and computes + caches its BLAKE3 digest on the hot buffer so
-    /// `write_rails_light_cache` never opens or reads `sqlite3_native.so` a
-    /// second time.
-    ///
-    /// Otherwise (out-of-repo system gem, `> 16 MiB`, or cache disabled), falls
-    /// back to targeted `Elf64File` `pread64` reads.
-    pub(super) fn inspect_sqlite_native_so(
+    #[cfg(test)]
+    pub(super) fn sqlite_so_elf_parse_count(path: &Path) -> usize {
+        sqlite_so_elf_parse_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn sqlite_so_elf_parse_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    fn record_sqlite_so_elf_parse(path: &Path) {
+        *sqlite_so_elf_parse_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(path.to_path_buf())
+            .or_insert(0) += 1;
+    }
+
+    enum SqliteElfFlight {
+        InFlight,
+        Ready(Box<InspectedSqliteSo>),
+        Failed(Option<&'static str>),
+    }
+
+    type SqliteElfSlot = Arc<(Mutex<SqliteElfFlight>, Condvar)>;
+    type SqliteElfMap = Mutex<HashMap<StatCacheKey, SqliteElfSlot>>;
+
+    fn sqlite_elf_cache_map() -> &'static SqliteElfMap {
+        static MAP: OnceLock<SqliteElfMap> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    struct SqliteElfGuard {
+        slot: SqliteElfSlot,
+        done: bool,
+    }
+
+    impl SqliteElfGuard {
+        fn complete_ok(mut self, val: InspectedSqliteSo) {
+            let (lock, cv) = &*self.slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = SqliteElfFlight::Ready(Box::new(val));
+            cv.notify_all();
+            self.done = true;
+        }
+
+        fn complete_err(mut self, reason: Option<&'static str>) {
+            let (lock, cv) = &*self.slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = SqliteElfFlight::Failed(reason);
+            cv.notify_all();
+            self.done = true;
+        }
+    }
+
+    impl Drop for SqliteElfGuard {
+        fn drop(&mut self) {
+            if !self.done {
+                let (lock, cv) = &*self.slot;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*st, SqliteElfFlight::InFlight) {
+                    *st = SqliteElfFlight::Failed(None);
+                    cv.notify_all();
+                }
+            }
+        }
+    }
+
+    fn inspect_sqlite_native_so_uncached(
         so_canon: &Path,
         need_blake3: bool,
     ) -> Result<InspectedSqliteSo, &'static str> {
+        #[cfg(test)]
+        record_sqlite_so_elf_parse(so_canon);
+
         if need_blake3 {
             if let Some((stat, bytes)) =
                 read_regular_file_with_stat_max(so_canon, Some(SQLITE_INMEM_MAX_BYTES))
@@ -9198,6 +9602,144 @@ mod native_ruby_elf {
         })
     }
 
+    /// Inspect `sqlite3_native.so` via a fail-closed in-process singleflight
+    /// cache keyed on `StatFingerprint` (`dev, ino, size, mtime, ctime, mode`).
+    ///
+    /// Callers must pass a canonicalized regular-file path (`so_canon`), and
+    /// may pass `known_stat` already gathered during canonicalization to avoid
+    /// a duplicate `statx`. Racy stats (modified within the current second)
+    /// and mid-read mutations bypass the cache fail-closed.
+    pub(super) fn inspect_sqlite_native_so_with_stat(
+        so_canon: &Path,
+        known_stat: Option<&StatFingerprint>,
+        need_blake3: bool,
+    ) -> Result<InspectedSqliteSo, &'static str> {
+        inspect_sqlite_native_so_at(so_canon, known_stat, need_blake3, current_unix_secs())
+    }
+
+    pub(super) fn inspect_sqlite_native_so_at(
+        so_canon: &Path,
+        known_stat: Option<&StatFingerprint>,
+        need_blake3: bool,
+        now_sec: i64,
+    ) -> Result<InspectedSqliteSo, &'static str> {
+        let cur_stat = known_stat.cloned().or_else(|| stat_fingerprint(so_canon));
+        let Some(key_stat) = cur_stat.filter(|st| st.ino != 0 && !is_stat_racy(st, now_sec)) else {
+            return inspect_sqlite_native_so_uncached(so_canon, need_blake3);
+        };
+
+        let cache_key = StatCacheKey::from(&key_stat);
+        let (slot, is_owner, already_ready) = {
+            let mut map = sqlite_elf_cache_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.len() >= 64 && !map.contains_key(&cache_key) {
+                map.clear();
+            }
+            match map.get(&cache_key) {
+                Some(existing) => {
+                    let (lock, _) = &**existing;
+                    let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    match &*st {
+                        SqliteElfFlight::Ready(val) => {
+                            (Arc::clone(existing), false, Some(Ok((**val).clone())))
+                        }
+                        SqliteElfFlight::Failed(Some(reason)) => {
+                            (Arc::clone(existing), false, Some(Err(*reason)))
+                        }
+                        SqliteElfFlight::Failed(None) => {
+                            drop(st);
+                            let fresh =
+                                Arc::new((Mutex::new(SqliteElfFlight::InFlight), Condvar::new()));
+                            map.insert(cache_key.clone(), Arc::clone(&fresh));
+                            (fresh, true, None)
+                        }
+                        SqliteElfFlight::InFlight => (Arc::clone(existing), false, None),
+                    }
+                }
+                None => {
+                    let fresh = Arc::new((Mutex::new(SqliteElfFlight::InFlight), Condvar::new()));
+                    map.insert(cache_key.clone(), Arc::clone(&fresh));
+                    (fresh, true, None)
+                }
+            }
+        };
+
+        if let Some(hit) = already_ready {
+            match hit {
+                Ok(val) if !need_blake3 || val.blake3.is_some() => return Ok(val),
+                Ok(_) => {
+                    // Upgrade targeted-only entry with BLAKE3 digest when requested.
+                    let upgraded = inspect_sqlite_native_so_uncached(so_canon, true)?;
+                    if upgraded.stat == key_stat && !is_stat_racy(&upgraded.stat, now_sec) {
+                        let (lock, cv) = &*slot;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *st = SqliteElfFlight::Ready(Box::new(upgraded.clone()));
+                        cv.notify_all();
+                    }
+                    return Ok(upgraded);
+                }
+                Err(reason) => return Err(reason),
+            }
+        }
+
+        if !is_owner {
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while matches!(*st, SqliteElfFlight::InFlight) {
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            match &*st {
+                SqliteElfFlight::Ready(val) if !need_blake3 || val.blake3.is_some() => {
+                    return Ok((**val).clone());
+                }
+                SqliteElfFlight::Ready(_) => {
+                    drop(st);
+                    let upgraded = inspect_sqlite_native_so_uncached(so_canon, true)?;
+                    if upgraded.stat == key_stat && !is_stat_racy(&upgraded.stat, now_sec) {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *st = SqliteElfFlight::Ready(Box::new(upgraded.clone()));
+                        cv.notify_all();
+                    }
+                    return Ok(upgraded);
+                }
+                SqliteElfFlight::Failed(Some(reason)) => return Err(*reason),
+                SqliteElfFlight::Failed(None) | SqliteElfFlight::InFlight => {
+                    drop(st);
+                    return inspect_sqlite_native_so_uncached(so_canon, need_blake3);
+                }
+            }
+        }
+
+        let guard = SqliteElfGuard { slot, done: false };
+        match inspect_sqlite_native_so_uncached(so_canon, need_blake3) {
+            Ok(res) => {
+                if res.stat == key_stat && !is_stat_racy(&res.stat, now_sec) {
+                    guard.complete_ok(res.clone());
+                } else {
+                    guard.complete_err(None);
+                }
+                Ok(res)
+            }
+            Err(reason) => {
+                let stable = stat_fingerprint(so_canon).as_ref() == Some(&key_stat)
+                    && !is_stat_racy(&key_stat, now_sec);
+                guard.complete_err(stable.then_some(reason));
+                Err(reason)
+            }
+        }
+    }
+
+    /// Inspect `sqlite3_native.so` in a single pass (with in-process
+    /// singleflight caching keyed on `StatFingerprint`).
+    #[cfg(test)]
+    pub(super) fn inspect_sqlite_native_so(
+        so_canon: &Path,
+        need_blake3: bool,
+    ) -> Result<InspectedSqliteSo, &'static str> {
+        inspect_sqlite_native_so_with_stat(so_canon, None, need_blake3)
+    }
+
     struct SpeculativeWorkArgs<'a> {
         project_dir: &'a Utf8Path,
         repo_root: &'a Utf8Path,
@@ -9229,6 +9771,127 @@ mod native_ruby_elf {
         precomputed_stats: BTreeMap<String, StatFingerprint>,
     }
 
+    type SpecSqliteOutcome = (SpeculativeSqliteResult, BTreeMap<String, StatFingerprint>);
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_speculative_sqlite(
+        project_dir: &Path,
+        repo_root: &Path,
+        project_dir_canonical: bool,
+        bundle_cfg: &BundleConfig,
+        sqlite_candidates: &str,
+        env: &ChildEnv,
+        hint_api_ver: &str,
+        hint_minor_ver: &str,
+    ) -> Option<SpecSqliteOutcome> {
+        const HINT_ARCH: &str = "x86_64-linux";
+        let located =
+            locate_sqlite_gem_with_stats(bundle_cfg, hint_api_ver, "", sqlite_candidates, env)?;
+        let mut precomputed_stats = BTreeMap::new();
+        precomputed_stats.insert(
+            located.spec_path.to_string_lossy().into_owned(),
+            located.spec_stat.clone(),
+        );
+        if !is_standard_sqlite_loader(&located.rb_src) {
+            return None;
+        }
+        let mut canon_cache = CanonCache::new();
+        if project_dir_canonical {
+            canon_cache.seed_canonical_dir(project_dir);
+            if repo_root != project_dir && project_dir.starts_with(repo_root) {
+                canon_cache.seed_canonical_dir(repo_root);
+            }
+        }
+        let (so_raw, so_canon) = resolve_sqlite_native_so_canonical(
+            &located.root,
+            &located.full_name,
+            HINT_ARCH,
+            hint_api_ver,
+            hint_minor_ver,
+            &mut canon_cache,
+        )?;
+        let known_stat = canon_cache.cached_stat(&so_canon);
+        let so_elf =
+            inspect_sqlite_native_so_with_stat(&so_canon, known_stat.as_ref(), false).ok()?;
+        let canon_dirs = canon_cache.export_dir_mappings();
+        Some((
+            SpeculativeSqliteResult {
+                located,
+                so_raw,
+                so_canon,
+                so_elf,
+                canon_dirs,
+            },
+            precomputed_stats,
+        ))
+    }
+
+    fn run_speculative_bundle(
+        bundle_path: &Path,
+        rails_app: bool,
+        hint_api_ver: &str,
+        gf: &StaticGemfile,
+        lock: &ParsedLockfile,
+        precomputed_stats: &BTreeMap<String, StatFingerprint>,
+    ) -> Option<SpeculativeBundleWork> {
+        let hint_pref_platforms = vec![
+            "x86_64-linux-gnu".to_owned(),
+            "x86_64-linux".to_owned(),
+            "ruby".to_owned(),
+        ];
+        if !lock
+            .platforms
+            .iter()
+            .any(|p| hint_pref_platforms.iter().any(|cand| cand == p))
+        {
+            return None;
+        }
+        let mut selected = resolve_reachable_specs(gf, lock, &hint_pref_platforms)?;
+        selected.insert(
+            "bundler".to_owned(),
+            LockSpec {
+                name: "bundler".to_owned(),
+                version: lock.bundled_with.clone(),
+                platform: "ruby".to_owned(),
+                deps: Vec::new(),
+            },
+        );
+        let vendor_root = bundle_path.join("ruby").join(hint_api_ver);
+        let (
+            vendor_gem_paths,
+            vendor_spec_files,
+            vendor_gem_dirs_by_name,
+            vendor_spec_files_by_name,
+            vendor_gem_path_stats,
+            vendor_spec_file_stats,
+            remaining_spec_names,
+        ) = preverify_vendor_root_specs(&selected, &vendor_root, precomputed_stats)?;
+        let mut tz_stats = BTreeMap::new();
+        let tz_result = if !rails_app || !selected.contains_key("tzinfo") {
+            Some((String::new(), Vec::new()))
+        } else if !selected.contains_key("tzinfo-data")
+            || vendor_gem_dirs_by_name.contains_key("tzinfo-data")
+        {
+            compute_tz_source(&selected, &vendor_gem_dirs_by_name, &mut tz_stats)
+        } else {
+            None
+        };
+        Some(SpeculativeBundleWork {
+            hint_api_ver: hint_api_ver.to_owned(),
+            hint_pref_platforms,
+            selected,
+            vendor_gem_paths,
+            vendor_spec_files,
+            vendor_gem_dirs_by_name,
+            vendor_spec_files_by_name,
+            vendor_gem_path_stats,
+            vendor_spec_file_stats,
+            remaining_spec_names,
+            tz_result,
+            tz_stats,
+        })
+    }
+
     fn run_speculative_work(args: &SpeculativeWorkArgs<'_>) -> Option<SpeculativeWorkResult> {
         // Speculative probing only runs for vendored/path bundles where the
         // gem root does not depend on Ruby's `default_gem_dir`.
@@ -9237,55 +9900,20 @@ mod native_ruby_elf {
         let mut precomputed_stats: BTreeMap<String, StatFingerprint> = BTreeMap::new();
 
         let sqlite = if args.sqlite_autoreq {
-            (|| -> Option<SpeculativeSqliteResult> {
-                let located = locate_sqlite_gem_with_stats(
-                    args.bundle_cfg,
-                    args.hint_api_ver,
-                    "",
-                    args.sqlite_candidates,
-                    args.env,
-                )?;
-                precomputed_stats.insert(
-                    located.spec_path.to_string_lossy().into_owned(),
-                    located.spec_stat.clone(),
-                );
-                if !is_standard_sqlite_loader(&located.rb_src) {
-                    return None;
-                }
-                let mut canon_cache = CanonCache::new();
-                if args.project_dir_canonical {
-                    canon_cache.seed_canonical_dir(args.project_dir.as_std_path());
-                    if args.repo_root != args.project_dir
-                        && args
-                            .project_dir
-                            .as_std_path()
-                            .starts_with(args.repo_root.as_std_path())
-                    {
-                        canon_cache.seed_canonical_dir(args.repo_root.as_std_path());
-                    }
-                }
-                let (so_raw, so_canon) = resolve_sqlite_native_so_canonical(
-                    &located.root,
-                    &located.full_name,
-                    hint_arch,
-                    args.hint_api_ver,
-                    args.hint_minor_ver,
-                    &mut canon_cache,
-                )?;
-                // Targeted `DT_GNU_HASH` + `.rodata` ELF inspection only on the
-                // foreground critical path; full `sqlite3_native.so` BLAKE3
-                // hashing runs asynchronously in `spawn_cache_write` (fail-closed
-                // against `so_elf.stat`).
-                let so_elf = inspect_sqlite_native_so(&so_canon, false).ok()?;
-                let canon_dirs = canon_cache.export_dir_mappings();
-                Some(SpeculativeSqliteResult {
-                    located,
-                    so_raw,
-                    so_canon,
-                    so_elf,
-                    canon_dirs,
-                })
-            })()
+            run_speculative_sqlite(
+                args.project_dir.as_std_path(),
+                args.repo_root.as_std_path(),
+                args.project_dir_canonical,
+                args.bundle_cfg,
+                args.sqlite_candidates,
+                args.env,
+                args.hint_api_ver,
+                args.hint_minor_ver,
+            )
+            .map(|(res, stats)| {
+                precomputed_stats.extend(stats);
+                res
+            })
         } else {
             None
         };
@@ -9296,62 +9924,14 @@ mod native_ruby_elf {
         // Consumed fail-closed only when `ruby_api_version` and the full
         // `preferred_platforms` list match verbatim.
         let bundle_work = args.spec_inputs.and_then(|(gf, lock)| {
-            let hint_pref_platforms = vec![
-                "x86_64-linux-gnu".to_owned(),
-                "x86_64-linux".to_owned(),
-                "ruby".to_owned(),
-            ];
-            if !lock
-                .platforms
-                .iter()
-                .any(|p| hint_pref_platforms.iter().any(|cand| cand == p))
-            {
-                return None;
-            }
-            let mut selected = resolve_reachable_specs(gf, lock, &hint_pref_platforms)?;
-            selected.insert(
-                "bundler".to_owned(),
-                LockSpec {
-                    name: "bundler".to_owned(),
-                    version: lock.bundled_with.clone(),
-                    platform: "ruby".to_owned(),
-                    deps: Vec::new(),
-                },
-            );
-            let vendor_root = bundle_path.join("ruby").join(args.hint_api_ver);
-            let (
-                vendor_gem_paths,
-                vendor_spec_files,
-                vendor_gem_dirs_by_name,
-                vendor_spec_files_by_name,
-                vendor_gem_path_stats,
-                vendor_spec_file_stats,
-                remaining_spec_names,
-            ) = preverify_vendor_root_specs(&selected, &vendor_root, &precomputed_stats)?;
-            let mut tz_stats = BTreeMap::new();
-            let tz_result = if !args.rails_app || !selected.contains_key("tzinfo") {
-                Some((String::new(), Vec::new()))
-            } else if !selected.contains_key("tzinfo-data")
-                || vendor_gem_dirs_by_name.contains_key("tzinfo-data")
-            {
-                compute_tz_source(&selected, &vendor_gem_dirs_by_name, &mut tz_stats)
-            } else {
-                None
-            };
-            Some(SpeculativeBundleWork {
-                hint_api_ver: args.hint_api_ver.to_owned(),
-                hint_pref_platforms,
-                selected,
-                vendor_gem_paths,
-                vendor_spec_files,
-                vendor_gem_dirs_by_name,
-                vendor_spec_files_by_name,
-                vendor_gem_path_stats,
-                vendor_spec_file_stats,
-                remaining_spec_names,
-                tz_result,
-                tz_stats,
-            })
+            run_speculative_bundle(
+                bundle_path,
+                args.rails_app,
+                args.hint_api_ver,
+                gf,
+                lock,
+                &precomputed_stats,
+            )
         });
 
         if sqlite.is_none() && bundle_work.is_none() && precomputed_stats.is_empty() {
@@ -9365,6 +9945,52 @@ mod native_ruby_elf {
             bundle_work,
             precomputed_stats,
         })
+    }
+
+    enum BaseRubyFlightState {
+        InFlight,
+        Ready(Arc<BaseRubyResolved>),
+        Failed,
+    }
+
+    type BaseRubyFlightKey = (String, String);
+    type BaseRubyFlightSlot = Arc<(Mutex<BaseRubyFlightState>, Condvar)>;
+    type BaseRubyFlightMap = Mutex<HashMap<BaseRubyFlightKey, BaseRubyFlightSlot>>;
+
+    fn base_ruby_flight_map() -> &'static BaseRubyFlightMap {
+        static MAP: OnceLock<BaseRubyFlightMap> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    struct BaseRubyFlightGuard {
+        slot: BaseRubyFlightSlot,
+        completed: bool,
+    }
+
+    impl BaseRubyFlightGuard {
+        fn complete(mut self, resolved: Option<Arc<BaseRubyResolved>>) {
+            let (lock, cv) = &*self.slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = match resolved {
+                Some(r) => BaseRubyFlightState::Ready(r),
+                None => BaseRubyFlightState::Failed,
+            };
+            cv.notify_all();
+            self.completed = true;
+        }
+    }
+
+    impl Drop for BaseRubyFlightGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                let (lock, cv) = &*self.slot;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*st, BaseRubyFlightState::InFlight) {
+                    *st = BaseRubyFlightState::Failed;
+                    cv.notify_all();
+                }
+            }
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -9498,11 +10124,6 @@ mod native_ruby_elf {
             guard.complete(None);
             return Err("ld_cache_parse");
         };
-        // Run `probe_base_ruby` inline on the owner thread and wake any
-        // waiting sibling probes (`rspec`) immediately; foreground
-        // `sqlite3_native.so` inspection uses targeted `DT_GNU_HASH` `pread`s
-        // (~20 KiB) with BLAKE3 deferred to `spawn_cache_write`, avoiding an
-        // extra thread spawn and 4-vCPU contention on `all_21u`.
         let resolved = match probe_base_ruby(ruby_bin, &ld_cache) {
             Ok(r) => Arc::new(r),
             Err(reason) => {
@@ -9688,10 +10309,13 @@ mod native_ruby_elf {
                 ) else {
                     fallback!("sqlite_so_missing");
                 };
-                let so_elf = match inspect_sqlite_native_so(&so_canon, false) {
-                    Ok(e) => e,
-                    Err(_reason) => fallback!(_reason),
-                };
+                let known_stat = canon_cache.cached_stat(&so_canon);
+                let so_elf =
+                    match inspect_sqlite_native_so_with_stat(&so_canon, known_stat.as_ref(), false)
+                    {
+                        Ok(e) => e,
+                        Err(_reason) => fallback!(_reason),
+                    };
                 (located, so_raw, so_canon, so_elf)
             };
 
@@ -9796,43 +10420,26 @@ mod native_ruby_elf {
                 );
                 queue.push_back(so_canon);
             }
-            type SysElfMetaCache = Mutex<HashMap<PathBuf, (StatFingerprint, DynMeta)>>;
-            static SYS_ELF_META: OnceLock<SysElfMetaCache> = OnceLock::new();
-            let sys_elf_meta = SYS_ELF_META.get_or_init(|| Mutex::new(HashMap::new()));
             let now_sec = current_unix_secs();
 
             while let Some(cur_path) = queue.pop_front() {
-                let (interp, soname, needed, rpaths, runpaths) = if let Some(m) =
-                    mem_meta.remove(&cur_path)
-                {
-                    m
-                } else if let Some((st, m)) = (|| {
-                    let cached = sys_elf_meta.lock().ok()?.get(&cur_path).cloned()?;
-                    let cur_stat = canon_cache
-                        .cached_stat(&cur_path)
-                        .or_else(|| stat_fingerprint(&cur_path));
-                    if !is_stat_racy(&cached.0, now_sec) && cur_stat.as_ref() == Some(&cached.0) {
-                        Some(cached)
+                let (interp, soname, needed, rpaths, runpaths) =
+                    if let Some(m) = mem_meta.remove(&cur_path) {
+                        m
                     } else {
-                        None
-                    }
-                })() {
-                    precomputed_stats.insert(cur_path.to_string_lossy().into_owned(), st);
-                    m
-                } else {
-                    let Some(e) = Elf64File::open(&cur_path, DynsymMode::None) else {
-                        fallback!("dep_elf_parse");
+                        let known_st = canon_cache.cached_stat(&cur_path);
+                        let allow_cache = !cur_path.starts_with(input.repo_root.as_std_path());
+                        let Some((st, m)) = sys_elf_meta_lookup_or_parse(
+                            &cur_path,
+                            known_st.as_ref(),
+                            allow_cache,
+                            now_sec,
+                        ) else {
+                            fallback!("dep_elf_parse");
+                        };
+                        precomputed_stats.insert(cur_path.to_string_lossy().into_owned(), st);
+                        m
                     };
-                    let m: DynMeta = (e.interp, e.soname, e.needed, e.rpaths, e.runpaths);
-                    if !cur_path.starts_with(input.repo_root.as_std_path())
-                        && !is_stat_racy(&e.stat, now_sec)
-                        && let Ok(mut guard) = sys_elf_meta.lock()
-                    {
-                        guard.insert(cur_path.clone(), (e.stat.clone(), m.clone()));
-                    }
-                    precomputed_stats.insert(cur_path.to_string_lossy().into_owned(), e.stat);
-                    m
-                };
                 if let Some(sn) = soname {
                     loaded_sonames.insert(sn);
                 }
@@ -9848,17 +10455,17 @@ mod native_ruby_elf {
                 let origin = cur_path.parent().unwrap_or_else(|| Path::new("/"));
                 let rpaths_refs: Vec<&str> = rpaths.iter().map(String::as_str).collect();
                 let runpaths_refs: Vec<&str> = runpaths.iter().map(String::as_str).collect();
-                for dep_soname in &needed {
-                    if dep_soname.starts_with("linux-vdso.so")
-                        || loaded_sonames.contains(dep_soname)
-                    {
-                        continue;
-                    }
+                let pending_needed: Vec<&str> = needed
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|s| !s.starts_with("linux-vdso.so") && !loaded_sonames.contains(*s))
+                    .collect();
+                if !pending_needed.is_empty() {
                     let Some(ld_cache) = load_ld_cache() else {
                         fallback!("ld_cache_parse");
                     };
-                    let Some(resolved) = resolve_soname_cached(
-                        dep_soname,
+                    let Some(resolved_list) = resolve_sonames_batch(
+                        &pending_needed,
                         origin,
                         &rpaths_refs,
                         &runpaths_refs,
@@ -9867,10 +10474,12 @@ mod native_ruby_elf {
                     ) else {
                         fallback!("dep_needed_resolve");
                     };
-                    loaded_sonames.insert(dep_soname.clone());
-                    extra_ext_paths.push(resolved.clone());
-                    if visited.insert(resolved.clone()) {
-                        queue.push_back(resolved);
+                    for (dep_soname, resolved) in pending_needed.into_iter().zip(resolved_list) {
+                        loaded_sonames.insert(dep_soname.to_owned());
+                        extra_ext_paths.push(resolved.clone());
+                        if visited.insert(resolved.clone()) {
+                            queue.push_back(resolved);
+                        }
                     }
                 }
             }
@@ -13756,8 +14365,8 @@ end
                 }
             }
             if let Some(so) = found_so {
-                let inmem = inspect_sqlite_native_so(&so, true).expect("in-memory inspect");
                 let targeted = inspect_sqlite_native_so(&so, false).expect("targeted inspect");
+                let inmem = inspect_sqlite_native_so(&so, true).expect("in-memory inspect");
                 assert_eq!(inmem.stat, targeted.stat);
                 assert_eq!(inmem.interp, targeted.interp);
                 assert_eq!(inmem.soname, targeted.soname);
@@ -14087,5 +14696,309 @@ end
             read_regular_file_with_stat_max(&empty, Some(64)).expect("empty file succeeds");
         assert!(empty_bytes.is_empty());
         assert_eq!(empty_st.size, 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn sqlite_so_and_sys_elf_meta_singleflight_dedup_and_invalidate_fail_closed() {
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, SystemTime};
+
+        use native_ruby_elf::{
+            inspect_sqlite_native_so_at, sqlite_so_elf_parse_count, sys_elf_meta_lookup_or_parse,
+            sys_elf_meta_parse_count,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Copy a real system ELF DSO so we can safely mutate mtime, size, inode, and symlinks.
+        let src_so = [
+            "/usr/lib/x86_64-linux-gnu/libz.so.1",
+            "/lib/x86_64-linux-gnu/libz.so.1",
+            "/usr/lib/x86_64-linux-gnu/libc.so.6",
+            "/lib/x86_64-linux-gnu/libc.so.6",
+        ]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+        .expect("system x86_64 shared library for ELF cache tests");
+
+        let dso = tmp.path().join("libtest.so");
+        std::fs::copy(src_so, &dso).unwrap();
+        let st_init = stat_fingerprint(&dso).unwrap();
+        let racy_now = st_init.ctime_sec;
+
+        // 1) Racy-second stat bypasses SYS_ELF_META cache fail-closed (2 calls => exactly 2 parses).
+        let (_, meta1) = sys_elf_meta_lookup_or_parse(&dso, Some(&st_init), true, racy_now)
+            .expect("racy parse 1");
+        let (_, meta2) = sys_elf_meta_lookup_or_parse(&dso, Some(&st_init), true, racy_now)
+            .expect("racy parse 2");
+        assert_eq!(meta1, meta2);
+        assert_eq!(
+            sys_elf_meta_parse_count(&dso),
+            2,
+            "racy stat must bypass SYS_ELF_META cache"
+        );
+
+        // 2) Non-racy concurrent singleflight on SYS_ELF_META parses exactly once across 4 threads.
+        let dso_conc = tmp.path().join("libconc.so");
+        std::fs::copy(src_so, &dso_conc).unwrap();
+        let st_conc = stat_fingerprint(&dso_conc).unwrap();
+        let conc_now = st_conc.ctime_sec + 10;
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let b = Arc::clone(&barrier);
+                let p = dso_conc.clone();
+                let st = st_conc.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    sys_elf_meta_lookup_or_parse(&p, Some(&st), true, conc_now).unwrap()
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for r in &results[1..] {
+            assert_eq!(r.1, results[0].1);
+        }
+        assert_eq!(
+            sys_elf_meta_parse_count(&dso_conc),
+            1,
+            "4 concurrent threads must deduplicate to exactly 1 ELF parse"
+        );
+        // Subsequent hit adds zero parses.
+        let (_, meta_hit) =
+            sys_elf_meta_lookup_or_parse(&dso_conc, Some(&st_conc), true, conc_now).unwrap();
+        assert_eq!(meta_hit, results[0].1);
+        assert_eq!(sys_elf_meta_parse_count(&dso_conc), 1);
+
+        // 3) SYS_ELF_META invalidates on mtime and atomic-replace (inode) changes.
+        let old_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dso)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        let st_m1 = stat_fingerprint(&dso).unwrap();
+        let m_now = st_m1.ctime_sec + 10;
+        sys_elf_meta_lookup_or_parse(&dso, Some(&st_m1), true, m_now).unwrap();
+        assert_eq!(sys_elf_meta_parse_count(&dso), 3);
+        // Same stat -> cache hit (0 extra parses).
+        sys_elf_meta_lookup_or_parse(&dso, Some(&st_m1), true, m_now).unwrap();
+        assert_eq!(sys_elf_meta_parse_count(&dso), 3);
+
+        // Mutate mtime -> cache miss (+1 parse).
+        let new_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_123);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dso)
+            .unwrap()
+            .set_modified(new_mtime)
+            .unwrap();
+        let st_m2 = stat_fingerprint(&dso).unwrap();
+        assert_ne!(st_m1, st_m2);
+        sys_elf_meta_lookup_or_parse(&dso, None, true, st_m2.ctime_sec + 10).unwrap();
+        assert_eq!(sys_elf_meta_parse_count(&dso), 4);
+
+        // Atomic replace with distinct inode (corrupt bytes, same path) -> fails closed!
+        let dso_bad = tmp.path().join("libtest.so.bad");
+        std::fs::write(&dso_bad, b"not-an-elf").unwrap();
+        std::fs::rename(&dso_bad, &dso).unwrap();
+        let st_bad = stat_fingerprint(&dso).unwrap();
+        assert!(sys_elf_meta_lookup_or_parse(&dso, None, true, st_bad.ctime_sec + 10).is_none());
+        assert_eq!(sys_elf_meta_parse_count(&dso), 5);
+
+        // 4) `inspect_sqlite_native_so_at` singleflight, racy bypass, and invalidation on
+        //    size/mtime/inode/symlink changes.
+        let fake_so = tmp.path().join("sqlite3_native_a.so");
+        std::fs::write(&fake_so, b"corrupt-sqlite-a").unwrap();
+        let st_fa = stat_fingerprint(&fake_so).unwrap();
+        // Racy call bypasses cache (2 calls => 2 parses).
+        assert_eq!(
+            inspect_sqlite_native_so_at(&fake_so, Some(&st_fa), false, st_fa.ctime_sec).err(),
+            Some("sqlite_so_elf_parse")
+        );
+        assert_eq!(
+            inspect_sqlite_native_so_at(&fake_so, Some(&st_fa), false, st_fa.ctime_sec).err(),
+            Some("sqlite_so_elf_parse")
+        );
+        assert_eq!(sqlite_so_elf_parse_count(&fake_so), 2);
+
+        // Non-racy concurrent singleflight across 4 threads deduplicates to exactly +1 parse.
+        let non_racy = st_fa.ctime_sec + 10;
+        let sq_barrier = Arc::new(Barrier::new(4));
+        let sq_handles: Vec<_> = (0..4)
+            .map(|_| {
+                let b = Arc::clone(&sq_barrier);
+                let p = fake_so.clone();
+                let st = st_fa.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    inspect_sqlite_native_so_at(&p, Some(&st), false, non_racy).err()
+                })
+            })
+            .collect();
+        for h in sq_handles {
+            assert_eq!(h.join().unwrap(), Some("sqlite_so_elf_parse"));
+        }
+        assert_eq!(sqlite_so_elf_parse_count(&fake_so), 3);
+        // Subsequent sequential call hits cache (+0 parses).
+        assert_eq!(
+            inspect_sqlite_native_so_at(&fake_so, Some(&st_fa), false, non_racy).err(),
+            Some("sqlite_so_elf_parse")
+        );
+        assert_eq!(sqlite_so_elf_parse_count(&fake_so), 3);
+
+        // Size change invalidates cache entry -> re-parses (+1).
+        std::fs::write(&fake_so, b"corrupt-sqlite-a-longer-size").unwrap();
+        let st_fb = stat_fingerprint(&fake_so).unwrap();
+        assert_ne!(st_fa.size, st_fb.size);
+        assert_eq!(
+            inspect_sqlite_native_so_at(&fake_so, None, false, st_fb.ctime_sec + 10).err(),
+            Some("sqlite_so_elf_parse")
+        );
+        assert_eq!(sqlite_so_elf_parse_count(&fake_so), 4);
+
+        // Mtime change invalidates cache entry -> re-parses (+1).
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fake_so)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_555))
+            .unwrap();
+        let st_fm = stat_fingerprint(&fake_so).unwrap();
+        assert_ne!(st_fb, st_fm);
+        assert_eq!(
+            inspect_sqlite_native_so_at(&fake_so, None, false, st_fm.ctime_sec + 10).err(),
+            Some("sqlite_so_elf_parse")
+        );
+        assert_eq!(sqlite_so_elf_parse_count(&fake_so), 5);
+
+        // Atomic inode replacement (same size) invalidates cache entry -> re-parses (+1).
+        let fake_so_new = tmp.path().join("sqlite3_native_a.so.new");
+        std::fs::write(&fake_so_new, b"CORRUPT-SQLITE-A-LONGER-SIZE").unwrap();
+        std::fs::rename(&fake_so_new, &fake_so).unwrap();
+        let st_fc = stat_fingerprint(&fake_so).unwrap();
+        assert_eq!(st_fb.size, st_fc.size);
+        assert_ne!(st_fb.ino, st_fc.ino);
+        assert_eq!(
+            inspect_sqlite_native_so_at(&fake_so, None, false, st_fc.ctime_sec + 10).err(),
+            Some("sqlite_so_elf_parse")
+        );
+        assert_eq!(sqlite_so_elf_parse_count(&fake_so), 6);
+
+        // Symlink retargeting resolves to distinct canonical inode -> cache miss (+1 on new target).
+        let target2 = tmp.path().join("sqlite3_native_b.so");
+        std::fs::write(&target2, b"corrupt-b").unwrap();
+        let link = tmp.path().join("sqlite3_link.so");
+        std::os::unix::fs::symlink(&fake_so, &link).unwrap();
+        let canon1 = std::fs::canonicalize(&link).unwrap();
+        assert_eq!(canon1, std::fs::canonicalize(&fake_so).unwrap());
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&target2, &link).unwrap();
+        let canon2 = std::fs::canonicalize(&link).unwrap();
+        assert_ne!(canon1, canon2);
+        let st_t2 = stat_fingerprint(&canon2).unwrap();
+        assert_eq!(
+            inspect_sqlite_native_so_at(&canon2, None, false, st_t2.ctime_sec + 10).err(),
+            Some("sqlite_so_elf_parse")
+        );
+        assert_eq!(sqlite_so_elf_parse_count(&canon2), 1);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn ld_so_cache_lookup_many_matches_single_lookups() {
+        use native_ruby_elf::LdSoCache;
+
+        // Build a synthetic glibc-ld.so.cache1.1 with plain, duplicate, and hwcaps entries.
+        let mut strtab = Vec::new();
+        let mut push_cstr = |s: &str| -> u32 {
+            let off = strtab.len() as u32;
+            strtab.extend_from_slice(s.as_bytes());
+            strtab.push(0);
+            off
+        };
+        let entries_spec: Vec<(u32, &str, &str, u64)> = vec![
+            (
+                0x0303,
+                "libz.so.1",
+                "/usr/lib/x86_64-linux-gnu/libz.so.1",
+                0,
+            ),
+            (
+                0x0303,
+                "libm.so.6",
+                "/usr/lib/x86_64-linux-gnu/libm.so.6",
+                0,
+            ),
+            (
+                0x0303,
+                "libm.so.6",
+                "/usr/lib/x86_64-linux-gnu/alt/libm.so.6",
+                0,
+            ),
+            (
+                0x0303,
+                "libhw.so.1",
+                "/usr/lib/x86_64-linux-gnu/libhw.so.1",
+                0,
+            ),
+            (
+                0x0303,
+                "libhw.so.1",
+                "/usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/libhw.so.1",
+                1u64 << 62,
+            ),
+        ];
+        let header_len = 48usize;
+        let entries_len = entries_spec.len() * 24;
+        let strtab_base = (header_len + entries_len) as u32;
+        let mut entry_bytes = Vec::with_capacity(entries_len);
+        for (flags, key, val, hwcap) in &entries_spec {
+            let ko = strtab_base + push_cstr(key);
+            let vo = strtab_base + push_cstr(val);
+            entry_bytes.extend_from_slice(&flags.to_le_bytes());
+            entry_bytes.extend_from_slice(&ko.to_le_bytes());
+            entry_bytes.extend_from_slice(&vo.to_le_bytes());
+            entry_bytes.extend_from_slice(&0u32.to_le_bytes());
+            entry_bytes.extend_from_slice(&hwcap.to_le_bytes());
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"glibc-ld.so.cache1.1");
+        buf.extend_from_slice(&(entries_spec.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(strtab.len() as u32).to_le_bytes());
+        buf.resize(header_len, 0);
+        buf.extend_from_slice(&entry_bytes);
+        buf.extend_from_slice(&strtab);
+
+        let cache = LdSoCache::parse(&buf).expect("parse synthetic ld.so.cache");
+        let queries = [
+            "libz.so.1",
+            "libm.so.6",
+            "libhw.so.1",
+            "libmissing.so.0",
+            "",
+        ];
+        let batch = cache.lookup_many(&queries);
+        assert_eq!(batch.len(), queries.len());
+        for (q, got) in queries.iter().zip(batch.iter()) {
+            assert_eq!(
+                *got,
+                cache.lookup(q),
+                "lookup_many mismatch for soname {q:?}"
+            );
+        }
+        assert_eq!(
+            batch[0],
+            Some(Some(Path::new("/usr/lib/x86_64-linux-gnu/libz.so.1")))
+        );
+        assert_eq!(
+            batch[1],
+            Some(Some(Path::new("/usr/lib/x86_64-linux-gnu/libm.so.6")))
+        );
+        assert_eq!(batch[2], Some(None), "hwcaps override must fail closed");
+        assert_eq!(batch[3], None);
+        assert_eq!(batch[4], None);
     }
 }

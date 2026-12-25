@@ -676,7 +676,7 @@ fn light_script(rails_app: bool) -> String {
 type OptionalFileCache = HashMap<PathBuf, (StatFingerprint, Arc<Vec<u8>>)>;
 type LockfileCacheEntry = (Utf8PathBuf, StatFingerprint, Arc<Vec<u8>>);
 type PreloadedProbeFile = (Arc<Vec<u8>>, Option<String>);
-type EnvCollectorCacheEntry = (String, Option<PathBuf>, Utf8PathBuf);
+type EnvCollectorFlightKey = (String, Option<PathBuf>);
 
 /// The Rails adapter.
 #[derive(Debug)]
@@ -772,6 +772,160 @@ fn collector_ok(dir: &Utf8Path) -> bool {
     dir.join(COLLECTOR_FILE).is_file()
 }
 
+/// Singleflight-cached canonicalization for explicit collector directories
+/// (both `$VCI_RUBY_COLLECTOR` and `RailsAdapter::with_collector`) so
+/// concurrent co-located Rails/RSpec projects perform `statx` + `canonicalize`
+/// once while re-validating `vci_collector.rb` fail-closed on subsequent calls.
+fn resolve_explicit_collector_dir(
+    raw: &str,
+    missing_err: impl FnOnce() -> String,
+    canon_err: impl FnOnce(std::io::Error) -> String,
+) -> Result<Utf8PathBuf, AdapterError> {
+    enum ExplicitCollectorFlight {
+        InFlight,
+        Ready(Utf8PathBuf),
+        Failed,
+    }
+    type ExplicitCollectorSlot = Arc<(
+        std::sync::Mutex<ExplicitCollectorFlight>,
+        std::sync::Condvar,
+    )>;
+    type ExplicitCollectorMap =
+        std::sync::Mutex<HashMap<EnvCollectorFlightKey, ExplicitCollectorSlot>>;
+    static EXPLICIT_COLLECTOR_DIR: OnceLock<ExplicitCollectorMap> = OnceLock::new();
+
+    struct ExplicitCollectorGuard {
+        slot: ExplicitCollectorSlot,
+        done: bool,
+    }
+    impl ExplicitCollectorGuard {
+        fn complete(mut self, canon: Option<Utf8PathBuf>) {
+            let (lock, cv) = &*self.slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = match canon {
+                Some(c) => ExplicitCollectorFlight::Ready(c),
+                None => ExplicitCollectorFlight::Failed,
+            };
+            cv.notify_all();
+            self.done = true;
+        }
+    }
+    impl Drop for ExplicitCollectorGuard {
+        fn drop(&mut self) {
+            if !self.done {
+                let (lock, cv) = &*self.slot;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*st, ExplicitCollectorFlight::InFlight) {
+                    *st = ExplicitCollectorFlight::Failed;
+                    cv.notify_all();
+                }
+            }
+        }
+    }
+
+    let p_raw = Utf8PathBuf::from(raw);
+    let cwd = if p_raw.is_absolute() {
+        None
+    } else {
+        Some(std::env::current_dir()?)
+    };
+    let key: EnvCollectorFlightKey = (raw.to_owned(), cwd.clone());
+    let map = EXPLICIT_COLLECTOR_DIR.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let (slot, is_owner, cached_ready) = {
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= 32 && !g.contains_key(&key) {
+            g.clear();
+        }
+        match g.get(&key) {
+            Some(existing) => {
+                let (lock, _) = &**existing;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                match &*st {
+                    ExplicitCollectorFlight::Ready(c) => {
+                        (Arc::clone(existing), false, Some(c.clone()))
+                    }
+                    ExplicitCollectorFlight::Failed => {
+                        *st = ExplicitCollectorFlight::InFlight;
+                        (Arc::clone(existing), true, None)
+                    }
+                    ExplicitCollectorFlight::InFlight => (Arc::clone(existing), false, None),
+                }
+            }
+            None => {
+                let s = Arc::new((
+                    std::sync::Mutex::new(ExplicitCollectorFlight::InFlight),
+                    std::sync::Condvar::new(),
+                ));
+                g.insert(key, Arc::clone(&s));
+                (s, true, None)
+            }
+        }
+    };
+
+    let resolve_path = || -> Result<Utf8PathBuf, AdapterError> {
+        match &cwd {
+            None => Ok(p_raw.clone()),
+            Some(d) => Ok(Utf8PathBuf::from_path_buf(d.clone())
+                .map_err(|p| AdapterError::NotFound(format!("non-UTF-8 cwd {p:?}")))?
+                .join(&p_raw)),
+        }
+    };
+
+    if let Some(cached_canon) = cached_ready {
+        if collector_ok(&cached_canon) {
+            return Ok(cached_canon);
+        }
+        // Underlying directory changed or removed: fail closed and re-resolve.
+        let p = resolve_path()?;
+        if !collector_ok(&p) {
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = ExplicitCollectorFlight::Failed;
+            cv.notify_all();
+            return Err(AdapterError::NotFound(missing_err()));
+        }
+        let canon = p
+            .canonicalize_utf8()
+            .map_err(|e| AdapterError::NotFound(canon_err(e)))?;
+        let (lock, cv) = &*slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *st = ExplicitCollectorFlight::Ready(canon.clone());
+        cv.notify_all();
+        return Ok(canon);
+    }
+
+    if !is_owner {
+        let (lock, cv) = &*slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while matches!(*st, ExplicitCollectorFlight::InFlight) {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if let ExplicitCollectorFlight::Ready(canon) = &*st {
+            return Ok(canon.clone());
+        }
+        drop(st);
+        let p = resolve_path()?;
+        if !collector_ok(&p) {
+            return Err(AdapterError::NotFound(missing_err()));
+        }
+        return p
+            .canonicalize_utf8()
+            .map_err(|e| AdapterError::NotFound(canon_err(e)));
+    }
+
+    let guard = ExplicitCollectorGuard { slot, done: false };
+    let p = resolve_path()?;
+    if !collector_ok(&p) {
+        guard.complete(None);
+        return Err(AdapterError::NotFound(missing_err()));
+    }
+    let canon = p
+        .canonicalize_utf8()
+        .map_err(|e| AdapterError::NotFound(canon_err(e)))?;
+    guard.complete(Some(canon.clone()));
+    Ok(canon)
+}
+
 /// Locate the directory holding `vci_collector.rb`: `$VCI_RUBY_COLLECTOR`,
 /// else `ruby/vci-collector` (or `share/vci/ruby-collector`) next to or
 /// above the `vci` executable, else `ruby/vci-collector` of the source
@@ -780,39 +934,15 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
     if let Ok(v) = std::env::var(RUBY_COLLECTOR_ENV)
         && !v.is_empty()
     {
-        static ENV_COLLECTOR_DIR: OnceLock<std::sync::Mutex<Option<EnvCollectorCacheEntry>>> =
-            OnceLock::new();
-        let p_raw = Utf8PathBuf::from(&v);
-        let cwd = if p_raw.is_absolute() {
-            None
-        } else {
-            Some(std::env::current_dir()?)
-        };
-        let cache = ENV_COLLECTOR_DIR.get_or_init(|| std::sync::Mutex::new(None));
-        if let Ok(g) = cache.lock()
-            && let Some((cached_v, cached_cwd, cached_canon)) = g.as_ref()
-            && cached_v == &v
-            && cached_cwd == &cwd
-            && collector_ok(cached_canon)
-        {
-            return Ok(cached_canon.clone());
-        }
-        let p = match &cwd {
-            None => p_raw,
-            Some(d) => Utf8PathBuf::from_path_buf(d.clone())
-                .map_err(|p| AdapterError::NotFound(format!("non-UTF-8 cwd {p:?}")))?
-                .join(p_raw),
-        };
-        if !collector_ok(&p) {
-            return Err(AdapterError::NotFound(format!(
-                "{RUBY_COLLECTOR_ENV}={v} does not contain {COLLECTOR_FILE}; it must name the ruby/vci-collector directory of vci"
-            )));
-        }
-        let canon = p.canonicalize_utf8()?;
-        if let Ok(mut g) = cache.lock() {
-            *g = Some((v, cwd, canon.clone()));
-        }
-        return Ok(canon);
+        return resolve_explicit_collector_dir(
+            &v,
+            || {
+                format!(
+                    "{RUBY_COLLECTOR_ENV}={v} does not contain {COLLECTOR_FILE}; it must name the ruby/vci-collector directory of vci"
+                )
+            },
+            |e| format!("cannot canonicalize collector {v}: {e}"),
+        );
     }
     // Process-wide cache for default (non-env, non-project-dir) collector
     // resolution using `get_or_init` so concurrent co-located Ruby/Rails/RSpec
@@ -1226,12 +1356,12 @@ impl RailsAdapter {
         self.collector_file_cache
             .get_or_init(|| {
                 let dir = match &self.collector {
-                    Some(p) if collector_ok(p) => p
-                        .canonicalize_utf8()
-                        .map_err(|e| format!("cannot canonicalize collector {p}: {e}"))?,
-                    Some(p) => {
-                        return Err(format!("{p} does not contain {COLLECTOR_FILE}"));
-                    }
+                    Some(p) => resolve_explicit_collector_dir(
+                        p.as_str(),
+                        || format!("{p} does not contain {COLLECTOR_FILE}"),
+                        |e| format!("cannot canonicalize collector {p}: {e}"),
+                    )
+                    .map_err(|e| e.to_string())?,
                     None => find_ruby_collector(&self.project_dir).map_err(|e| e.to_string())?,
                 };
                 Ok(dir.join(COLLECTOR_FILE))
