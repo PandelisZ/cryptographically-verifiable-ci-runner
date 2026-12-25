@@ -3056,13 +3056,12 @@ jobs:
 
           # Partition the 20 libSQL tests in one --list pass into strictly
           # disjoint LPT buckets:
-          # - timeout (2 tests when warm, --test-threads=1): the sleeping
-          #   fail-open timeout test paired with one fast has_nothing test
+          # - timeout (3 tests, --test-threads=1): the sleeping fail-open
+          #   timeout test paired with the two fast 2.8 format-3 checks
           # - heavy (4 tests, --test-threads=4): all 3 supersedes_and_prunes +
           #   remote_reads_newer_candidates start together at t=0 (1 wave)
-          # - mid (7 tests, --test-threads=4): 3 runs_plans_and_explains +
-          #   write-block admin sqld + 2 ci_stores_only_with_push +
-          #   unreachable_libsql (2 waves at normal priority)
+          # - mid (6 tests, --test-threads=3): 3 runs_plans_and_explains +
+          #   write-block admin sqld + 2 ci_stores_only_with_push (2 waves of 3)
           # - fast (7 tests, --test-threads=4, nice -n 5): remaining fast tests
           #   (2 waves instead of 3) without starving heavy/mid on 4 vCPUs.
           python3 - "$bin" "$bucket_dir" "$timeout_test" "$warm_skip" <<'PY'
@@ -3071,7 +3070,10 @@ jobs:
           exe, bucket_dir, timeout_test, warm_skip = sys.argv[1:5]
           out = subprocess.check_output([exe, "--list"], text=True)
           libsql_extra = {"a_shared_input_manifest_the_store_refuses_is_not_relied_on"}
-          timeout_tail = {"libsql_has_nothing_to_fetch_or_push"}
+          timeout_tail = {
+              "a_2_8_binary_fails_open_on_a_format_3_libsql_namespace",
+              "a_2_8_binary_fails_open_on_a_format_3_libsql_replica",
+          }
           heavy = {
               "libsql_remote_supersedes_and_prunes",
               "libsql_replica_supersedes_and_prunes",
@@ -3085,7 +3087,6 @@ jobs:
               "libsql_runs_plans_and_explains",
               "libsql_remote_ci_stores_only_with_push",
               "libsql_replica_ci_stores_only_with_push",
-              "unreachable_libsql_fails_open_and_keeps_its_tokens",
           }
           buckets = {"timeout": [timeout_test], "heavy": [], "mid": [], "fast": []}
           for line in out.splitlines():
@@ -3124,7 +3125,7 @@ jobs:
           fi
           p_mid=""
           if [ "${#mid[@]}" -gt 0 ]; then
-            "$bin" --exact "${mid[@]}" --test-threads=4 >"$out_mid" 2>&1 &
+            "$bin" --exact "${mid[@]}" --test-threads=3 >"$out_mid" 2>&1 &
             p_mid=$!
           fi
           p_fast=""

@@ -33,7 +33,7 @@ fi
 
 "$adapter_bin" nodetest:: --test-threads=4 >"$out_nodetest" 2>&1 &
 p_nodetest=$!
-"$adapter_bin" golang:: --skip nodetest:: --test-threads=4 >"$out_golang" 2>&1 &
+"$adapter_bin" golang:: --skip nodetest:: --test-threads=2 >"$out_golang" 2>&1 &
 p_golang=$!
 "$adapter_bin" --skip nodetest:: --skip golang:: --test-threads=3 >"$out_adapter_rest" 2>&1 &
 p_adapter_rest=$!
