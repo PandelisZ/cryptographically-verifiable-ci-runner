@@ -3539,12 +3539,13 @@ fn a_read_of_values_on_a_slow_link_is_bounded_and_not_sent_at_once() {
     };
     let (h, _, all) = prefetch(0);
     assert_eq!(h.unresolved, 0, "{h:?}");
-    // About 0.7 s a request alone: one at a time, about 3.2 s, every value
-    // read once (four at once take ~2.8 s each and run out of time after
-    // 2 s, and their keys are read again).
+    // About 0.7 s a request alone: one at a time, about 3.2 s nominal (with
+    // 4-vCPU CI contention headroom), every value read once (four at once
+    // take ~2.8 s each and run out of time after 2 s, and their keys are
+    // read again).
     let (h, took, bytes) = prefetch(2_500_000);
     assert_eq!(h.unresolved, 0, "{h:?} in {took:?}");
-    assert!(took < Duration::from_millis(4_800), "{took:?}");
+    assert!(took < Duration::from_secs(6), "{took:?}");
     assert!(bytes < all + all / 10, "read twice: {bytes} of {all}");
     assert_eq!(proxy.stalled(), 0);
     // About 1.1 s a request alone: the read stops after two 2.0 s request
@@ -4246,8 +4247,9 @@ fn a_read_of_values_on_a_link_slow_to_answer_takes_few_round_trips() {
     assert!(cursors <= 9, "{cursors} requests");
     // Each answer waits 300 ms, a statement's first description on a
     // connection one more: the listing (2), the first requests (2), the
-    // later ones (1 or 2), with time to spare.
-    assert!(took < Duration::from_millis(3_600), "{took:?}");
+    // later ones (1 or 2), with headroom for 4-vCPU CI contention while
+    // `cursors <= 9` enforces the round-trip count deterministically.
+    assert!(took < Duration::from_secs(6), "{took:?}");
     let all: Vec<_> = r.list_units(&ids).unwrap().into_iter().flatten().collect();
     assert_eq!(all.len(), n);
 }

@@ -143,6 +143,7 @@ cred_heavy_set = {
     "a_token_command_that_fails_fails_open_exit_nonzero",
     "a_token_command_that_fails_fails_open_two_lines",
     "a_token_command_that_fails_fails_open_wrapper",
+    "a_token_command_that_fails_fails_open_pipeline",
 }
 
 buckets = {
@@ -194,14 +195,14 @@ fi
 
 pid_select_rest=""
 if [ "${#select_rest[@]}" -gt 0 ]; then
-  nice -n 5 "$select_bin" --exact "${select_rest[@]}" --test-threads=4 >"$out_select_rest" 2>&1 &
+  nice -n 3 "$select_bin" --exact "${select_rest[@]}" --test-threads=2 >"$out_select_rest" 2>&1 &
   pid_select_rest=$!
 fi
 
-cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-4}
+cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-3}
 pid_cred_rest=""
 if [ "${#cred_rest[@]}" -gt 0 ]; then
-  nice -n 2 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
+  nice -n 1 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
   pid_cred_rest=$!
 fi
 

@@ -537,7 +537,6 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait stock-git-main-compile
-          scripts/ci-ws-cache.sh save-manifest --vci-git
           json="${RUNNER_TEMP:-/tmp}/stock-git-main-compile.json"
           mapfile -t bins < <(
             grep '"reason":"compiler-artifact"' "$json" \
@@ -551,7 +550,12 @@ jobs:
             prefix=$(printf '%s' "$base" | sed -E 's/-[0-9a-f]{16}$//')
             dst="target/debug/.vci-ci-git-main/${prefix}-prebuilt"
             ln -f "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
+            # Test binaries (~102 MB zstd) are cached in store-stock-git-main-bins-v1;
+            # unlink the build-dir copies before saving ws-cache so only libvci_*
+            # rlibs (~12 MB zstd) are archived there.
+            rm -f "$b" "${b}.d"
           done
+          scripts/ci-ws-cache.sh save-manifest --vci-git
           rm -f "$json"
       - name: Start git store tests
         run: |
@@ -565,8 +569,8 @@ jobs:
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-bg.sh start stock-git-main-tests -- scripts/ci-cargo-test.sh --prebuilt-dir target/debug/.vci-ci-git-main
-      # Save the immutable workspace overlay while the test suite runs (only
-      # when rust-cache was a hit so fingerprints match cached third-party mtimes).
+      # Save both the slim library workspace overlay and the immutable prebuilt
+      # test binaries while the test suite runs in the background.
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
@@ -579,26 +583,21 @@ jobs:
             target/debug/deps/libvci_core*
             target/debug/deps/libvci_store*
             target/debug/deps/libvci_git*
-            target/debug/deps/vci_git-*
-            target/debug/deps/store-*
-            target/debug/deps/store_*
-            target/debug/deps/repo-*
-            target/debug/deps/measure_run_state-*
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
-      - name: Wait for git store tests
-        run: scripts/ci-bg.sh wait stock-git-main-tests
       - uses: actions/cache/save@v4
-        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: target/debug/.vci-ci-git-main
           key: ${{ steps.bins-key.outputs.key }}
+      - name: Wait for git store tests
+        run: scripts/ci-bg.sh wait stock-git-main-tests
 
   # The vci-git conformance suite (44 tests) on stock Ubuntu 24.04 git 2.43,
   # split out of store-stock-git so it runs uncontended across all 4 vCPUs
@@ -787,7 +786,6 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait stock-git-conf-compile
-          scripts/ci-ws-cache.sh save-manifest --vci-git
           json="${RUNNER_TEMP:-/tmp}/stock-git-conf-compile.json"
           conf_bin=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
@@ -796,6 +794,8 @@ jobs:
           rm -rf target/debug/.vci-ci-git-conformance
           mkdir -p target/debug/.vci-ci-git-conformance
           ln "$conf_bin" target/debug/.vci-ci-git-conformance/conformance 2>/dev/null || cp -p "$conf_bin" target/debug/.vci-ci-git-conformance/conformance
+          rm -f "$conf_bin" "${conf_bin}.d"
+          scripts/ci-ws-cache.sh save-manifest --vci-git
           rm -f "$json"
       - name: Start git store conformance tests
         run: |
@@ -822,22 +822,21 @@ jobs:
             target/debug/deps/libvci_core*
             target/debug/deps/libvci_store*
             target/debug/deps/libvci_git*
-            target/debug/deps/conformance-*
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
-      - name: Wait for git store conformance tests
-        run: scripts/ci-bg.sh wait stock-git-conf-tests
       - uses: actions/cache/save@v4
-        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: target/debug/.vci-ci-git-conformance
           key: ${{ steps.bins-key.outputs.key }}
+      - name: Wait for git store conformance tests
+        run: scripts/ci-bg.sh wait stock-git-conf-tests
 
   # The history-rewrite and ref-damage suites of vci-git on stock Ubuntu 24.04
   # git 2.43, in their own job beside store-stock-git. Both
@@ -1032,7 +1031,6 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait stock-git-rewrite-compile
-          scripts/ci-ws-cache.sh save-manifest --vci-git
           json="${RUNNER_TEMP:-/tmp}/stock-git-rewrite-compile.json"
           bins=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
@@ -1055,6 +1053,10 @@ jobs:
           ln "$ref_bin" "$prebuilt_dir/store_ref_damage" 2>/dev/null || cp -p "$ref_bin" "$prebuilt_dir/store_ref_damage"
           ln "$hist_bin" "$prebuilt_dir/store_history_rewrite" 2>/dev/null || cp -p "$hist_bin" "$prebuilt_dir/store_history_rewrite"
           ln "$robust_bin" "$prebuilt_dir/store_robustness" 2>/dev/null || cp -p "$robust_bin" "$prebuilt_dir/store_robustness"
+          for b in "$killed_bin" "$stale_bin" "$ref_bin" "$hist_bin" "$robust_bin"; do
+            rm -f "$b" "${b}.d"
+          done
+          scripts/ci-ws-cache.sh save-manifest --vci-git
           rm -f "$json"
       - name: Start rewrite git store tests
         run: |
@@ -1121,25 +1123,21 @@ jobs:
             target/debug/deps/libvci_core*
             target/debug/deps/libvci_store*
             target/debug/deps/libvci_git*
-            target/debug/deps/store_rewrite_*
-            target/debug/deps/store_ref_damage-*
-            target/debug/deps/store_history_rewrite-*
-            target/debug/deps/store_robustness-*
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
-      - name: Wait for rewrite git store tests
-        run: scripts/ci-bg.sh wait stock-git-rewrite-tests
       - uses: actions/cache/save@v4
-        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: target/debug/.vci-ci-git-rewrite
           key: ${{ steps.bins-key.outputs.key }}
+      - name: Wait for rewrite git store tests
+        run: scripts/ci-bg.sh wait stock-git-rewrite-tests
 
   # The heaviest git-meta integration suites (store_lazy and store_drop_cost)
   # on stock Ubuntu 24.04 git 2.43, in their own job beside store-stock-git.
@@ -1334,7 +1332,6 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait stock-git-lazy-compile
-          scripts/ci-ws-cache.sh save-manifest --vci-git
           json="${RUNNER_TEMP:-/tmp}/stock-git-lazy-compile.json"
           bins=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
@@ -1348,6 +1345,8 @@ jobs:
           mkdir -p "$prebuilt_dir"
           ln "$lazy_bin" "$prebuilt_dir/store_lazy" 2>/dev/null || cp -p "$lazy_bin" "$prebuilt_dir/store_lazy"
           ln "$drop_bin" "$prebuilt_dir/store_drop_cost" 2>/dev/null || cp -p "$drop_bin" "$prebuilt_dir/store_drop_cost"
+          rm -f "$lazy_bin" "${lazy_bin}.d" "$drop_bin" "${drop_bin}.d"
+          scripts/ci-ws-cache.sh save-manifest --vci-git
           rm -f "$json"
       - name: Start lazy git store tests
         run: |
@@ -1390,23 +1389,21 @@ jobs:
             target/debug/deps/libvci_core*
             target/debug/deps/libvci_store*
             target/debug/deps/libvci_git*
-            target/debug/deps/store_lazy-*
-            target/debug/deps/store_drop_cost-*
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-store-*
             target/debug/.fingerprint/vci-git-*
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
-      - name: Wait for lazy git store tests
-        run: scripts/ci-bg.sh wait stock-git-lazy-tests
       - uses: actions/cache/save@v4
-        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: target/debug/.vci-ci-git-lazy
           key: ${{ steps.bins-key.outputs.key }}
+      - name: Wait for lazy git store tests
+        run: scripts/ci-bg.sh wait stock-git-lazy-tests
 
   # The store contract, SQLite and PostgreSQL crates' tests and conformance
   # suites. None of these invoke git, so the job uses the native runner image
@@ -2122,7 +2119,8 @@ jobs:
               rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
             fi
           fi
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
         if: steps.rustup-minimal.outputs.cache_key != ''
         with:
           path: |
@@ -2130,6 +2128,15 @@ jobs:
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/save@v4
+        if: steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       # Exact-hit prebuilt binary fast path: unit-linux still needs the pinned
       # stable rustup toolchain above (cargo::toolchain unit tests inspect its
       # sysroot layout directly), but when vci-core and vci-adapter sources are
@@ -2229,7 +2236,6 @@ jobs:
           set -euo pipefail
           json="${RUNNER_TEMP:-/tmp}/unit-linux-compile.json"
           scripts/ci-bg.sh wait unit-linux-compile
-          scripts/ci-ws-cache.sh save-manifest --unit-linux
           python3 - "$json" <<'PY'
           import json, os, shutil, sys
 
@@ -2259,10 +2265,16 @@ jobs:
                   os.link(src, dst)
               except OSError:
                   shutil.copy2(src, dst)
+              # Test binaries are cached in unit-linux-bins-v1; unlink the
+              # build-dir copies so unit-linux-ws-v2 only archives rlibs.
+              for p in (src, f"{src}.d"):
+                  if os.path.lexists(p):
+                      os.unlink(p)
           PY
+          scripts/ci-ws-cache.sh save-manifest --unit-linux
           rm -f "$json"
-      # Start the four disjoint unit-test shards in the background so the
-      # workspace cache save overlaps test execution on bins-miss.
+      # Start the six disjoint unit-test shards in the background so both the
+      # workspace overlay save and prebuilt binary save overlap test execution.
       - name: Start unit tests of vci-adapter and vci-core
         run: scripts/ci-bg.sh start unit-linux-tests -- scripts/ci-unit-linux-tests.sh
       # Only save the workspace overlay when rust-cache was a hit so workspace
@@ -2278,17 +2290,13 @@ jobs:
             target/debug/build/vci-adapter
             target/debug/deps/libvci_core*
             target/debug/deps/libvci_adapter*
-            target/debug/deps/vci_core-*
-            target/debug/deps/vci_adapter-*
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-adapter-*
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
-      - name: Wait for unit tests of vci-adapter and vci-core
-        run: scripts/ci-bg.sh wait unit-linux-tests
       - uses: actions/cache/save@v4
-        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2296,6 +2304,8 @@ jobs:
             target/debug/.vci-ci-unit-adapter
             target/debug/.vci-ci-unit-core
           key: ${{ steps.bins-key.outputs.key }}
+      - name: Wait for unit tests of vci-adapter and vci-core
+        run: scripts/ci-bg.sh wait unit-linux-tests
 
   # Optional OpenTelemetry feature graph (docs/OPENTELEMETRY.md): default
   # binaries stay slim; this job proves `otel` compiles and then plans the
@@ -2798,6 +2808,15 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
+      - uses: actions/cache/save@v4
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            target/debug/vci
+            target/debug/.vci-ci-store-backends
+          key: ${{ steps.bins-key.outputs.key }}
       - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
         run: scripts/ci-bg.sh wait store-cli-tests
       - uses: actions/cache/save@v4
@@ -2809,15 +2828,6 @@ jobs:
             ${{ steps.go-overlay-key.outputs.gocache }}
             ${{ steps.go-overlay-key.outputs.gomodcache }}
           key: ${{ steps.go-overlay-key.outputs.key }}
-      - uses: actions/cache/save@v4
-        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          path: |
-            target/debug/vci
-            target/debug/.vci-ci-store-backends
-          key: ${{ steps.bins-key.outputs.key }}
 
   # The libSQL half of store_backends, on its own job beside store-cli so the
   # 42 end-to-end store tests split across two runners (22 + 20) using exact
@@ -3325,11 +3335,6 @@ jobs:
           set -euo pipefail
           scripts/ci-bg.sh wait credential-compile
           test -x target/debug/vci
-          # target/debug/vci is a hardlink to out/vci (~116 MiB uncompressed /
-          # ~26 MB compressed) and is cached separately in store-cli-cred-bins-v3;
-          # unlink out/vci before saving store-cli-cred-ws-v6.
-          rm -f target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d
-          scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
           json="${RUNNER_TEMP:-/tmp}/credential-compile.json"
           python3 - "$json" <<'PY'
           import json, os, shutil, sys
@@ -3364,8 +3369,21 @@ jobs:
                   os.link(src, dst)
               except OSError:
                   shutil.copy2(src, dst)
+              # store_credential and store_select are cached separately in
+              # store-cli-cred-bins-v3; unlink their build-dir copies before
+              # saving ws-cache (keep libsql-* so tests/libsql.rs stays Fresh
+              # across PRs that do not touch vci-store-libsql).
+              if name in ("store_credential", "store_select"):
+                  for p in (src, f"{src}.d"):
+                      if os.path.lexists(p):
+                          os.unlink(p)
           PY
-          rm -f "${RUNNER_TEMP:-/tmp}/credential-compile.json"
+          # target/debug/vci is a hardlink to out/vci (~122 MiB uncompressed /
+          # ~26 MB compressed) and is cached separately in store-cli-cred-bins-v3;
+          # unlink out/vci before saving store-cli-cred-ws-v6.
+          rm -f target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d
+          scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
+          rm -f "$json"
       - name: Warm the Go build cache
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: scripts/ci-warm-gocache.sh
@@ -3376,7 +3394,7 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          CARGO_TEST_CRED_REST_THREADS: "4"
+          CARGO_TEST_CRED_REST_THREADS: "3"
           GOMAXPROCS: "1"
         run: scripts/ci-bg.sh start credential-tests -- scripts/ci-credential-tests.sh
       - uses: actions/cache/save@v4
@@ -3392,8 +3410,6 @@ jobs:
             target/debug/build/ssh-key
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
-            target/debug/deps/store_credential-*
-            target/debug/deps/store_select-*
             target/debug/deps/libsql-*
             target/debug/deps/libcurve25519_dalek*
             target/debug/deps/libed25519*
@@ -3405,6 +3421,17 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
+      - uses: actions/cache/save@v4
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            target/debug/vci
+            target/debug/.vci-ci-cred-libsql
+            target/debug/.vci-ci-cred-credential
+            target/debug/.vci-ci-cred-select
+          key: ${{ steps.bins-key.outputs.key }}
       - name: Wait for store selection and libSQL tokens against a server that checks them
         run: scripts/ci-bg.sh wait credential-tests
       - uses: actions/cache/save@v4
@@ -3416,17 +3443,6 @@ jobs:
             ${{ steps.go-overlay-key.outputs.gocache }}
             ${{ steps.go-overlay-key.outputs.gomodcache }}
           key: ${{ steps.go-overlay-key.outputs.key }}
-      - uses: actions/cache/save@v4
-        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          path: |
-            target/debug/vci
-            target/debug/.vci-ci-cred-libsql
-            target/debug/.vci-ci-cred-credential
-            target/debug/.vci-ci-cred-select
-          key: ${{ steps.bins-key.outputs.key }}
 
   # The temporary-PostgreSQL helper's own path: no server is given, so
   # vci_store_postgres::testkit starts a throwaway cluster with the runner's
