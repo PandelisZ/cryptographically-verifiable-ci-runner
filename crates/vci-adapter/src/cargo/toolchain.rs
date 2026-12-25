@@ -22,11 +22,16 @@
 
 use camino::Utf8Path;
 
-/// Synthesized `cargo -vV` and `rustc -vV` output matching the live toolchain.
+/// Synthesized `cargo -vV`, `rustc -vV`, and (for verified Linux x86_64
+/// stable releases) sorted `rustc --print cfg` output matching the live
+/// toolchain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DirectVersions {
     pub(super) cargo_vv: String,
     pub(super) rustc_vv: String,
+    /// Sorted lines matching `rustc --print cfg` with no extra flags, or
+    /// `None` to fail closed and spawn `rustc --print sysroot --print cfg`.
+    pub(super) plain_cfg: Option<Vec<String>>,
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -65,7 +70,8 @@ mod linux_x86_64 {
     const MAX_SHSTRTAB_BYTES: usize = 256 * 1024;
     const MAX_COMMENT_BYTES: usize = 64 * 1024;
     const MAX_DYNAMIC_BYTES: usize = 256 * 1024;
-    const MAX_DYNSTR_BYTES: usize = 16 * 1024 * 1024;
+    const SMALL_DYNSTR_BYTES: u64 = 4096;
+    const MAX_DYNSTR_ENTRY_BYTES: usize = 512;
     const MAX_CARGO_RODATA_BYTES: u64 = 32 * 1024 * 1024;
     const DRIVER_RODATA_SCAN_BYTES: usize = 512 * 1024;
     const RODATA_CHUNK_BYTES: usize = 256 * 1024;
@@ -120,6 +126,10 @@ mod linux_x86_64 {
 
     fn is_regular_file_no_symlink(path: &Path) -> bool {
         std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+    }
+
+    fn is_dir_no_symlink(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
     }
 
     fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> Option<()> {
@@ -262,12 +272,45 @@ mod linux_x86_64 {
             self.read_section(sh, MAX_COMMENT_BYTES)
         }
 
+        /// Read a single NUL-terminated UTF-8 string at `str_off` within `sh`
+        /// via a bounded `pread`, avoiding reading multi-MiB `.dynstr` tables.
+        fn read_cstr_in_section(&self, sh: Shdr, str_off: u64) -> Option<String> {
+            if str_off >= sh.size || sh.offset.checked_add(sh.size)? > self.file_len {
+                return None;
+            }
+            let avail =
+                usize::try_from((sh.size - str_off).min(MAX_DYNSTR_ENTRY_BYTES as u64)).ok()?;
+            if avail == 0 {
+                return None;
+            }
+            let mut buf = [0u8; MAX_DYNSTR_ENTRY_BYTES];
+            pread_exact(
+                &self.file,
+                sh.offset.checked_add(str_off)?,
+                &mut buf[..avail],
+            )?;
+            let end = buf[..avail].iter().position(|&b| b == 0)?;
+            std::str::from_utf8(&buf[..end]).ok().map(str::to_owned)
+        }
+
         /// Read `DT_NEEDED` and `DT_RUNPATH`/`DT_RPATH` entries from `.dynamic`.
         fn read_dynamic(&self) -> Option<(Vec<String>, Option<String>)> {
             let dyn_sh = self.find_section_by_type(SHT_DYNAMIC)?;
             let str_sh = *self.shdrs.get(usize::try_from(dyn_sh.link).ok()?)?;
             let dyn_bytes = self.read_section(dyn_sh, MAX_DYNAMIC_BYTES)?;
-            let str_bytes = self.read_section(str_sh, MAX_DYNSTR_BYTES)?;
+            let small_str = if str_sh.size <= SMALL_DYNSTR_BYTES {
+                Some(self.read_section(str_sh, SMALL_DYNSTR_BYTES as usize)?)
+            } else {
+                None
+            };
+            let read_str = |val: u64| -> Option<String> {
+                if let Some(buf) = small_str.as_deref() {
+                    let off = usize::try_from(val).ok()?;
+                    Some(cstr_at(buf, off)?.to_owned())
+                } else {
+                    self.read_cstr_in_section(str_sh, val)
+                }
+            };
 
             let mut needed = Vec::new();
             let mut runpath: Option<String> = None;
@@ -278,16 +321,13 @@ mod linux_x86_64 {
                 match tag {
                     DT_NULL => break,
                     DT_NEEDED => {
-                        let off = usize::try_from(val).ok()?;
-                        needed.push(cstr_at(&str_bytes, off)?.to_owned());
+                        needed.push(read_str(val)?);
                     }
                     DT_RUNPATH => {
-                        let off = usize::try_from(val).ok()?;
-                        runpath = Some(cstr_at(&str_bytes, off)?.to_owned());
+                        runpath = Some(read_str(val)?);
                     }
                     DT_RPATH => {
-                        let off = usize::try_from(val).ok()?;
-                        rpath = Some(cstr_at(&str_bytes, off)?.to_owned());
+                        rpath = Some(read_str(val)?);
                     }
                     _ => {}
                 }
@@ -618,16 +658,17 @@ mod linux_x86_64 {
             )?;
             let slice = &buf[..chunk_len];
             let first_b = needle[0];
+            let last_b = needle[8];
             let mut i = 0usize;
             while i + 40 <= slice.len() {
-                let Some(rel) = slice[i..=slice.len() - 40]
-                    .iter()
-                    .position(|&b| b == first_b)
+                let Some(rel) =
+                    super::super::exec::find_byte(&slice[i..=slice.len() - 40], first_b)
                 else {
                     break;
                 };
                 i += rel;
-                if &slice[i..i + 9] == needle
+                if slice[i + 8] == last_b
+                    && &slice[i..i + 9] == needle
                     && slice[i + 9..i + 40].iter().all(|&b| is_lower_hex(b))
                 {
                     let cand: [u8; 40] = slice[i..i + 40].try_into().ok()?;
@@ -663,11 +704,11 @@ mod linux_x86_64 {
         let mut found: Option<[u8; 40]> = None;
         let mut i = 0usize;
         while i + 48 <= buf.len() {
-            let Some(rel) = buf[i..=buf.len() - 48].iter().position(|&b| b == b'/') else {
+            let Some(rel) = super::super::exec::find_byte(&buf[i..=buf.len() - 48], b'/') else {
                 break;
             };
             i += rel;
-            if &buf[i..i + nb.len()] == nb {
+            if buf[i + 1] == b'r' && &buf[i..i + nb.len()] == nb {
                 let hash_start = i + 7;
                 let hash_end = hash_start + 40;
                 if buf[hash_end] == b'/'
@@ -735,6 +776,89 @@ mod linux_x86_64 {
         let major = parse_digits_u32(maj_s)?;
         let minor = parse_digits_u32(min_s)?;
         Some((major, minor, needed))
+    }
+
+    /// Sorted `rustc --print cfg` output (no extra flags, `RUSTC_BOOTSTRAP`
+    /// unset) empirically verified byte-for-byte on official Linux
+    /// `x86_64-unknown-linux-gnu` releases 1.83.0, 1.95.0, and 1.96.0.
+    const PLAIN_CFG_LINUX_X86_64_V1: &[&str] = &[
+        "debug_assertions",
+        "panic=\"unwind\"",
+        "target_abi=\"\"",
+        "target_arch=\"x86_64\"",
+        "target_endian=\"little\"",
+        "target_env=\"gnu\"",
+        "target_family=\"unix\"",
+        "target_feature=\"fxsr\"",
+        "target_feature=\"sse\"",
+        "target_feature=\"sse2\"",
+        "target_has_atomic=\"16\"",
+        "target_has_atomic=\"32\"",
+        "target_has_atomic=\"64\"",
+        "target_has_atomic=\"8\"",
+        "target_has_atomic=\"ptr\"",
+        "target_os=\"linux\"",
+        "target_pointer_width=\"64\"",
+        "target_vendor=\"unknown\"",
+        "unix",
+    ];
+
+    /// Sorted `rustc --print cfg` output (no extra flags, `RUSTC_BOOTSTRAP`
+    /// unset) empirically verified byte-for-byte on official Linux
+    /// `x86_64-unknown-linux-gnu` releases 1.97.0 through 1.101.0 (which
+    /// stabilized `target_has_atomic_primitive_alignment`).
+    const PLAIN_CFG_LINUX_X86_64_V2: &[&str] = &[
+        "debug_assertions",
+        "panic=\"unwind\"",
+        "target_abi=\"\"",
+        "target_arch=\"x86_64\"",
+        "target_endian=\"little\"",
+        "target_env=\"gnu\"",
+        "target_family=\"unix\"",
+        "target_feature=\"fxsr\"",
+        "target_feature=\"sse\"",
+        "target_feature=\"sse2\"",
+        "target_has_atomic=\"16\"",
+        "target_has_atomic=\"32\"",
+        "target_has_atomic=\"64\"",
+        "target_has_atomic=\"8\"",
+        "target_has_atomic=\"ptr\"",
+        "target_has_atomic_primitive_alignment=\"16\"",
+        "target_has_atomic_primitive_alignment=\"32\"",
+        "target_has_atomic_primitive_alignment=\"64\"",
+        "target_has_atomic_primitive_alignment=\"8\"",
+        "target_has_atomic_primitive_alignment=\"ptr\"",
+        "target_os=\"linux\"",
+        "target_pointer_width=\"64\"",
+        "target_vendor=\"unknown\"",
+        "unix",
+    ];
+
+    /// Exact `(release, 40-hex commit_hash)` lookup for plain Linux
+    /// `x86_64-unknown-linux-gnu` `rustc --print cfg` output. Returns `None`
+    /// (failing closed to spawning `rustc --print sysroot --print cfg`) for any
+    /// release/commit not empirically verified here, so future Rust releases
+    /// that stabilize new `cfg` entries never diverge.
+    pub(super) fn verified_linux_x86_64_plain_cfg(
+        host: &str,
+        release: &str,
+        rustc_commit_hash: &str,
+    ) -> Option<Vec<String>> {
+        if host != "x86_64-unknown-linux-gnu" {
+            return None;
+        }
+        let table = match (release, rustc_commit_hash) {
+            ("1.83.0", "90b35a6239c3d8bdabc530a6a0816f7ff89a0aaf")
+            | ("1.95.0", "59807616e1fa2540724bfbac14d7976d7e4a3860")
+            | ("1.96.0", "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96") => PLAIN_CFG_LINUX_X86_64_V1,
+            ("1.97.0", "2d8144b7880597b6e6d3dfd63a9a9efae3f533d3")
+            | ("1.98.0", "88d9e12ae178fab0fb5cc050a94da85685d449ea")
+            | ("1.99.0", "b940084d7eb6a299eb4bfeb8e34901bc051e7ac4")
+            | ("1.100.0", "0ef1bc386059596dada8fb65b50425aab2ea637a")
+            | ("1.101.0", "4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25") => PLAIN_CFG_LINUX_X86_64_V2,
+            _ => return None,
+        };
+        Some(table.iter().map(|&s| s.to_owned()).collect())
     }
 
     pub(super) fn inspect(
@@ -824,13 +948,23 @@ mod linux_x86_64 {
             return None;
         }
 
+        let plain_cfg = if is_dir_no_symlink(rustlib.join(host).join("lib").as_std_path()) {
+            verified_linux_x86_64_plain_cfg(host, &rver, &rustc_commit_hash)
+        } else {
+            None
+        };
+
         let cargo_vv = format!(
             "cargo {rver} ({cshort} {cdate})\nrelease: {rver}\ncommit-hash: {cargo_commit_hash}\ncommit-date: {cdate}\nhost: {host}\n"
         );
         let rustc_vv = format!(
             "rustc {rver} ({rshort} {rdate})\nbinary: rustc\ncommit-hash: {rustc_commit_hash}\ncommit-date: {rdate}\nhost: {host}\nrelease: {rver}\nLLVM version: {llvm_maj}.{llvm_min}.{llvm_pat}\n"
         );
-        Some(DirectVersions { cargo_vv, rustc_vv })
+        Some(DirectVersions {
+            cargo_vv,
+            rustc_vv,
+            plain_cfg,
+        })
     }
 
     #[cfg(test)]
@@ -907,11 +1041,99 @@ mod linux_x86_64 {
                     live_cargo_vv.lines().next(),
                     "cargo -vV banner mismatch for {name}"
                 );
+
+                // Verify `rustc --print sysroot --print cfg` parity on every installed toolchain.
+                let live_syscfg = Command::new(sysroot.join("bin/rustc").as_str())
+                    .args(["--print", "sysroot", "--print", "cfg"])
+                    .env_remove("RUSTC_BOOTSTRAP")
+                    .output()
+                    .unwrap();
+                assert!(live_syscfg.status.success());
+                let live_syscfg_text = String::from_utf8(live_syscfg.stdout).unwrap();
+                let (live_sysroot, live_cfg) =
+                    super::super::super::parse_sysroot_and_cfg(&live_syscfg_text)
+                        .expect("parse live sysroot+cfg");
+                assert_eq!(
+                    super::super::super::canonical(&sysroot),
+                    live_sysroot,
+                    "sysroot mismatch for {name}"
+                );
+                let live_rkv = super::super::super::parse_vv_kv(&live_rustc_vv);
+                let rel = live_rkv.get("release").map(String::as_str).unwrap_or("");
+                let commit = live_rkv
+                    .get("commit-hash")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if matches!(
+                    rel,
+                    "1.83.0"
+                        | "1.95.0"
+                        | "1.96.0"
+                        | "1.97.0"
+                        | "1.98.0"
+                        | "1.99.0"
+                        | "1.100.0"
+                        | "1.101.0"
+                ) {
+                    let direct_cfg = direct.plain_cfg.as_ref().unwrap_or_else(|| {
+                        panic!("expected verified plain_cfg for {name} (release {rel}, commit {commit})")
+                    });
+                    assert_eq!(
+                        direct_cfg, &live_cfg,
+                        "rustc --print cfg mismatch for {name} (release {rel})"
+                    );
+                } else if let Some(direct_cfg) = &direct.plain_cfg {
+                    assert_eq!(
+                        direct_cfg, &live_cfg,
+                        "rustc --print cfg mismatch for {name} (release {rel})"
+                    );
+                }
                 checked += 1;
             }
             assert!(
                 checked >= 1,
                 "expected at least one installed stable x86_64 toolchain"
+            );
+        }
+
+        #[test]
+        fn verified_plain_cfg_tables_are_sorted_and_fail_closed() {
+            assert!(PLAIN_CFG_LINUX_X86_64_V1.windows(2).all(|w| w[0] < w[1]));
+            assert!(PLAIN_CFG_LINUX_X86_64_V2.windows(2).all(|w| w[0] < w[1]));
+            // Unknown future release -> fail closed.
+            assert_eq!(
+                verified_linux_x86_64_plain_cfg(
+                    "x86_64-unknown-linux-gnu",
+                    "1.102.0",
+                    "0000000000000000000000000000000000000000",
+                ),
+                None
+            );
+            // Known release with mismatched commit hash -> fail closed.
+            assert_eq!(
+                verified_linux_x86_64_plain_cfg(
+                    "x86_64-unknown-linux-gnu",
+                    "1.101.0",
+                    "0000000000000000000000000000000000000000",
+                ),
+                None
+            );
+            // Non-x86_64 or non-Linux host -> fail closed.
+            assert_eq!(
+                verified_linux_x86_64_plain_cfg(
+                    "aarch64-unknown-linux-gnu",
+                    "1.101.0",
+                    "4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25",
+                ),
+                None
+            );
+            assert_eq!(
+                verified_linux_x86_64_plain_cfg(
+                    "x86_64-apple-darwin",
+                    "1.101.0",
+                    "4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25",
+                ),
+                None
             );
         }
 

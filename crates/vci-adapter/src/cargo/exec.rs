@@ -39,9 +39,11 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::ChildEnv;
-use crate::pytest::NativeBinaryIdentity;
+use crate::pytest::{NativeBinaryIdentity, read_checked_cache, write_checked_cache};
 use crate::vitest::{apply_env, describe};
 
 /// Env var: how many test executables run at once (default: the number of
@@ -383,15 +385,14 @@ impl DirectToolchainSource {
     }
 }
 
-fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+pub(super) fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
     let broadcast = LO * u64::from(needle);
     let mut i = 0;
-    let chunks = haystack.chunks_exact(8);
-    let rem = chunks.remainder();
+    let (chunks, rem) = haystack.as_chunks::<8>();
     for chunk in chunks {
-        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        let word = u64::from_ne_bytes(*chunk);
         let x = word ^ broadcast;
         let zero = x.wrapping_sub(LO) & !x & HI;
         if zero != 0 {
@@ -534,7 +535,28 @@ fn probe_elf_rustup_toolchain_source(_path: &Path) -> Option<bool> {
     None
 }
 
-fn rustup_supports_toolchain_source(rustup_id: &NativeBinaryIdentity) -> Option<bool> {
+#[derive(Serialize, Deserialize)]
+struct RustupCapCacheEntry {
+    rustup_id: NativeBinaryIdentity,
+    supports_toolchain_source: bool,
+}
+
+fn rustup_cap_cache_key(rustup_id: &NativeBinaryIdentity) -> String {
+    let mut h = Sha256::new();
+    h.update(b"vci-cargo-rustup-cap-v1\0");
+    h.update(rustup_id.canonical_path.as_bytes());
+    h.update(b"\0");
+    h.update(rustup_id.stat.size.to_le_bytes());
+    h.update(rustup_id.stat.mtime_sec.to_le_bytes());
+    h.update(rustup_id.stat.mtime_nsec.to_le_bytes());
+    h.update(rustup_id.edge_sha256.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn rustup_supports_toolchain_source(
+    rustup_id: &NativeBinaryIdentity,
+    cache_dirs: &[Utf8PathBuf],
+) -> Option<bool> {
     type ProbeEntry = (NativeBinaryIdentity, Option<bool>);
     static CACHE: OnceLock<Mutex<Vec<ProbeEntry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
@@ -543,7 +565,23 @@ fn rustup_supports_toolchain_source(rustup_id: &NativeBinaryIdentity) -> Option<
     {
         return *cached;
     }
-    let probed = probe_elf_rustup_toolchain_source(Path::new(&rustup_id.canonical_path));
+    let disk_key = (!cache_dirs.is_empty()).then(|| rustup_cap_cache_key(rustup_id));
+    let probed = if let Some(key) = disk_key.as_deref()
+        && let Some(entry) = read_checked_cache::<RustupCapCacheEntry>(cache_dirs, key)
+        && entry.rustup_id == *rustup_id
+    {
+        Some(entry.supports_toolchain_source)
+    } else {
+        let live = probe_elf_rustup_toolchain_source(Path::new(&rustup_id.canonical_path));
+        if let (Some(key), Some(supports)) = (disk_key.as_deref(), live) {
+            let entry = RustupCapCacheEntry {
+                rustup_id: rustup_id.clone(),
+                supports_toolchain_source: supports,
+            };
+            write_checked_cache(cache_dirs, key, &entry);
+        }
+        live
+    };
     if let Ok(mut guard) = cache.lock()
         && !guard.iter().any(|(id, _)| id == rustup_id)
     {
@@ -560,6 +598,7 @@ fn rustup_supports_toolchain_source(rustup_id: &NativeBinaryIdentity) -> Option<
 /// `toolchain_name` / `source` were unambiguously resolved by
 /// `resolve_direct_toolchain`, and all home paths / recursion counts are
 /// unambiguous. Returns `None` (fail closed to [`proxy_env`]) on any edge case.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn direct_proxy_env(
     rustup_id: &NativeBinaryIdentity,
     toolchain_name: &str,
@@ -567,9 +606,20 @@ pub(crate) fn direct_proxy_env(
     var: &dyn Fn(&str) -> Option<String>,
     var_raw: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Vec<(String, String)>> {
+    direct_proxy_env_with_cache(rustup_id, toolchain_name, source, var, var_raw, &[])
+}
+
+pub(crate) fn direct_proxy_env_with_cache(
+    rustup_id: &NativeBinaryIdentity,
+    toolchain_name: &str,
+    source: DirectToolchainSource,
+    var: &dyn Fn(&str) -> Option<String>,
+    var_raw: &dyn Fn(&str) -> Option<String>,
+    cache_dirs: &[Utf8PathBuf],
+) -> Option<Vec<(String, String)>> {
     #[cfg(not(unix))]
     {
-        let _ = (rustup_id, toolchain_name, source, var, var_raw);
+        let _ = (rustup_id, toolchain_name, source, var, var_raw, cache_dirs);
         return None;
     }
     #[cfg(unix)]
@@ -599,7 +649,7 @@ pub(crate) fn direct_proxy_env(
                 Err(_) => 1u32,
             },
         };
-        let supports_source = rustup_supports_toolchain_source(rustup_id)?;
+        let supports_source = rustup_supports_toolchain_source(rustup_id, cache_dirs)?;
         if !supports_source && var_raw("RUSTUP_TOOLCHAIN_SOURCE").is_some() {
             return None;
         }
