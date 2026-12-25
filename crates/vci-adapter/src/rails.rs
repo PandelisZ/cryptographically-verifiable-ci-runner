@@ -1271,7 +1271,8 @@ impl RailsAdapter {
     /// RSpec is set up: `rspec-core` is in the lockfile and there is a
     /// `spec/` directory or a `.rspec`.
     fn rspec_set_up(&self) -> bool {
-        if let Some(entries) = self.project_dir_entries()
+        let entries = self.project_dir_entries();
+        if let Some(ref entries) = entries
             && !entries.contains(OsStr::new("spec"))
             && !entries.contains(OsStr::new(".rspec"))
         {
@@ -1280,7 +1281,7 @@ impl RailsAdapter {
         if !(self.project_dir.join("spec").is_dir() || self.project_dir.join(".rspec").is_file()) {
             return false;
         }
-        self.rspec_in_project_lockfile()
+        self.rspec_in_project_lockfile_with_entries(entries.as_deref())
     }
 
     /// Stat-validated adapter-local lockfile reader shared between `detect_mode`
@@ -1309,10 +1310,9 @@ impl RailsAdapter {
         Some(arc)
     }
 
-    fn rspec_in_project_lockfile(&self) -> bool {
-        let entries = self.project_dir_entries();
+    fn rspec_in_project_lockfile_with_entries(&self, entries: Option<&HashSet<OsString>>) -> bool {
         for n in ["Gemfile.lock", "gems.locked"] {
-            if let Some(ref e) = entries
+            if let Some(e) = entries
                 && !e.contains(OsStr::new(n))
             {
                 continue;
@@ -1372,10 +1372,21 @@ impl RailsAdapter {
 
     /// The repository holding the project (the nearest ancestor with `.git`).
     fn repo_root(&self) -> Utf8PathBuf {
+        self.repo_root_with_entries(None)
+    }
+
+    fn repo_root_with_entries(&self, project_entries: Option<&HashSet<OsString>>) -> Utf8PathBuf {
         self.repo_root_cache
             .get_or_init(|| {
-                self.project_dir
-                    .ancestors()
+                let mut ancestors = self.project_dir.ancestors();
+                if let Some(entries) = project_entries {
+                    if entries.contains(OsStr::new(".git")) {
+                        return self.project_dir.clone();
+                    }
+                    // Skip `self.project_dir` since `.git` was already absent from its entries.
+                    let _ = ancestors.next();
+                }
+                ancestors
                     .find(|d| d.join(".git").exists())
                     .unwrap_or(&self.project_dir)
                     .to_owned()
@@ -1384,7 +1395,12 @@ impl RailsAdapter {
     }
 
     fn gemfile(&self) -> Utf8PathBuf {
-        if let Some(entries) = self.project_dir_entries() {
+        let entries = self.project_dir_entries();
+        self.gemfile_with_entries(entries.as_deref())
+    }
+
+    fn gemfile_with_entries(&self, entries: Option<&HashSet<OsString>>) -> Utf8PathBuf {
+        if let Some(entries) = entries {
             if !entries.contains(OsStr::new("Gemfile")) && entries.contains(OsStr::new("gems.rb")) {
                 return self.project_dir.join("gems.rb");
             }
@@ -1608,8 +1624,9 @@ impl RailsAdapter {
     fn run_light(&self, env: &ChildEnv) -> Result<Probe, AdapterError> {
         let rails_app = !self.plain_ruby();
         let (loaded, preloaded_probe) = self.light_probe_file_with_cached()?;
-        let repo_root = self.repo_root();
-        let gemfile = self.gemfile();
+        let project_entries = self.project_dir_entries();
+        let repo_root = self.repo_root_with_entries(project_entries.as_deref());
+        let gemfile = self.gemfile_with_entries(project_entries.as_deref());
         let mut prepared = self.light_probe_cache_key_with_inputs_for(
             env,
             rails_app,
@@ -1617,6 +1634,7 @@ impl RailsAdapter {
             preloaded_probe,
             &repo_root,
             &gemfile,
+            project_entries.as_deref(),
         );
         let (cache_dirs, existing_cache_dirs) = if prepared.is_some() {
             rails_xdg_cache_dirs_for(
@@ -1778,10 +1796,19 @@ impl RailsAdapter {
         loaded: &Utf8Path,
         portable: bool,
     ) -> Option<PreparedDirectInputs> {
-        let repo_root = self.repo_root();
-        let gemfile = self.gemfile();
+        let project_entries = self.project_dir_entries();
+        let repo_root = self.repo_root_with_entries(project_entries.as_deref());
+        let gemfile = self.gemfile_with_entries(project_entries.as_deref());
         self.hash_light_probe_inputs_for(
-            h, env, rails_app, loaded, None, portable, &repo_root, &gemfile,
+            h,
+            env,
+            rails_app,
+            loaded,
+            None,
+            portable,
+            &repo_root,
+            &gemfile,
+            project_entries.as_deref(),
         )
     }
 
@@ -1796,6 +1823,7 @@ impl RailsAdapter {
         portable: bool,
         repo_root: &Utf8Path,
         gemfile: &Utf8Path,
+        preloaded_project_entries: Option<&HashSet<OsString>>,
     ) -> Option<PreparedDirectInputs> {
         if probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE") {
             return None;
@@ -1917,13 +1945,20 @@ impl RailsAdapter {
             None => h.update(b"A\0"),
         }
 
-        let project_entries = self.project_dir_entries();
+        let owned_project_entries;
+        let project_entries: Option<&HashSet<OsString>> = match preloaded_project_entries {
+            Some(e) => Some(e),
+            None => {
+                owned_project_entries = self.project_dir_entries();
+                owned_project_entries.as_deref()
+            }
+        };
         let hash_project_optional_file =
             |h: &mut Sha256, rel: &str, path: &Path| -> std::io::Result<Option<Vec<u8>>> {
                 h.update(rel.as_bytes());
                 h.update(b"\0");
                 let top = rel.split('/').next().unwrap_or(rel);
-                if let Some(entries) = project_entries.as_ref()
+                if let Some(entries) = project_entries
                     && !entries.contains(OsStr::new(top))
                 {
                     h.update(b"A\0");
@@ -2069,6 +2104,7 @@ impl RailsAdapter {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn light_probe_cache_key_with_inputs_for(
         &self,
         env: &ChildEnv,
@@ -2077,6 +2113,7 @@ impl RailsAdapter {
         preloaded_probe: Option<(Arc<Vec<u8>>, Option<String>)>,
         repo_root: &Utf8Path,
         gemfile: &Utf8Path,
+        project_entries: Option<&HashSet<OsString>>,
     ) -> Option<(String, PreparedDirectInputs)> {
         let mut h = Sha256::new();
         let inputs = self.hash_light_probe_inputs_for(
@@ -2088,6 +2125,7 @@ impl RailsAdapter {
             true,
             repo_root,
             gemfile,
+            project_entries,
         )?;
         Some((hex::encode(h.finalize()), inputs))
     }
@@ -2099,10 +2137,17 @@ impl RailsAdapter {
         rails_app: bool,
         loaded: &Utf8Path,
     ) -> Option<String> {
-        let repo_root = self.repo_root();
-        let gemfile = self.gemfile();
+        let project_entries = self.project_dir_entries();
+        let repo_root = self.repo_root_with_entries(project_entries.as_deref());
+        let gemfile = self.gemfile_with_entries(project_entries.as_deref());
         self.light_probe_cache_key_with_inputs_for(
-            env, rails_app, loaded, None, &repo_root, &gemfile,
+            env,
+            rails_app,
+            loaded,
+            None,
+            &repo_root,
+            &gemfile,
+            project_entries.as_deref(),
         )
         .map(|(k, _)| k)
     }
