@@ -109,12 +109,12 @@ if [ "${#sqlite_slow[@]}" -gt 0 ]; then
 fi
 p_non_pg_heavy=""
 if [ "${#non_pg_heavy[@]}" -gt 0 ]; then
-  "$bin" --exact "${non_pg_heavy[@]}" --test-threads=3 >"$out_non_pg_heavy" 2>&1 &
+  "$bin" --exact "${non_pg_heavy[@]}" --test-threads=4 >"$out_non_pg_heavy" 2>&1 &
   p_non_pg_heavy=$!
 fi
 p_non_pg_rest=""
 if [ "${#non_pg_rest[@]}" -gt 0 ]; then
-  nice -n 5 "$bin" --exact "${non_pg_rest[@]}" --test-threads=2 >"$out_non_pg_rest" 2>&1 &
+  nice -n 5 "$bin" --exact "${non_pg_rest[@]}" --test-threads=4 >"$out_non_pg_rest" 2>&1 &
   p_non_pg_rest=$!
 fi
 
@@ -126,7 +126,7 @@ if scripts/ci-bg.sh wait store-cli-services; then
     p_pg_slow=$!
   fi
   if [ "${#pg_rest[@]}" -gt 0 ]; then
-    nice -n 5 "$bin" --exact "${pg_rest[@]}" --test-threads=2 >"$out_pg_rest" 2>&1 &
+    "$bin" --exact "${pg_rest[@]}" --test-threads=4 >"$out_pg_rest" 2>&1 &
     p_pg_rest=$!
   fi
 else

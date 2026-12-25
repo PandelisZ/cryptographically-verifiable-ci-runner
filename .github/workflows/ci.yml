@@ -3149,7 +3149,7 @@ jobs:
           fi
           p_fast=""
           if [ "${#fast[@]}" -gt 0 ]; then
-            nice -n 5 "$bin" --exact "${fast[@]}" --test-threads=2 >"$out_fast" 2>&1 &
+            nice -n 5 "$bin" --exact "${fast[@]}" --test-threads=4 >"$out_fast" 2>&1 &
             p_fast=$!
           fi
 
@@ -3393,7 +3393,7 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          CARGO_TEST_CRED_REST_THREADS: "4"
+          CARGO_TEST_CRED_REST_THREADS: "11"
           GOMAXPROCS: "1"
         run: scripts/ci-bg.sh start credential-tests -- scripts/ci-credential-tests.sh
       - uses: actions/cache/save@v4

@@ -191,11 +191,11 @@ fi
 
 pid_select_rest=""
 if [ "${#select_rest[@]}" -gt 0 ]; then
-  nice -n 5 "$select_bin" --exact "${select_rest[@]}" --test-threads=3 >"$out_select_rest" 2>&1 &
+  nice -n 5 "$select_bin" --exact "${select_rest[@]}" --test-threads=4 >"$out_select_rest" 2>&1 &
   pid_select_rest=$!
 fi
 
-cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-4}
+cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-11}
 pid_cred_rest=""
 if [ "${#cred_rest[@]}" -gt 0 ]; then
   nice -n 5 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &

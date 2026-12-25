@@ -118,7 +118,6 @@ runs:
     - uses: actions/cache/save@v4
       if: steps.demo-cache.outputs.cache-hit != 'true'
       continue-on-error: true
-      timeout-minutes: 2
       with:
         path: |
           ${{ runner.tool_cache }}/uv/0.11.7/x86_64
