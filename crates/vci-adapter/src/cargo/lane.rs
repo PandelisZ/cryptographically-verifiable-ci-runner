@@ -1284,11 +1284,8 @@ struct StreamedDocResult {
     rustc_used: Option<String>,
 }
 
-fn manifest_has_no_lints_or_profiles(path: &Utf8Path, check_workspace_lints: bool) -> bool {
-    let Ok(text) = std::fs::read_to_string(path.as_std_path()) else {
-        return false;
-    };
-    let Ok(table) = toml::from_str::<toml::Table>(&text) else {
+fn manifest_text_has_no_lints_or_profiles(text: &str, check_workspace_lints: bool) -> bool {
+    let Ok(table) = toml::from_str::<toml::Table>(text) else {
         return false;
     };
     if table.contains_key("lints") || table.contains_key("profile") {
@@ -1303,6 +1300,13 @@ fn manifest_has_no_lints_or_profiles(path: &Utf8Path, check_workspace_lints: boo
         return false;
     }
     true
+}
+
+fn manifest_has_no_lints_or_profiles(path: &Utf8Path, check_workspace_lints: bool) -> bool {
+    let Ok(text) = std::fs::read_to_string(path.as_std_path()) else {
+        return false;
+    };
+    manifest_text_has_no_lints_or_profiles(&text, check_workspace_lints)
 }
 
 fn build_leaf_doc_spec(
@@ -1898,7 +1902,16 @@ impl CargoAdapter {
         if has_custom_rustdoc_config(env, cfg_files) {
             return out;
         }
-        if !manifest_has_no_lints_or_profiles(&ctx.ws.root.join("Cargo.toml"), true) {
+        let root_manifest_ok = match ctx
+            .ws
+            .root_manifest_bytes
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+        {
+            Some(text) => manifest_text_has_no_lints_or_profiles(text, true),
+            None => manifest_has_no_lints_or_profiles(&ctx.ws.root.join("Cargo.toml"), true),
+        };
+        if !root_manifest_ok {
             return out;
         }
         let rustdoc = ctx.probe.sysroot.join("bin").join(exe_name("rustdoc"));
@@ -2175,8 +2188,8 @@ impl CargoAdapter {
                             group.items.iter().map(|i| i.canon_dir.clone()).collect();
                         sc.spawn(move || {
                             for dir in dirs {
-                                let _ = ctx.manifest_scan(&dir.join("Cargo.toml"));
                                 let _ = ctx.dir_digest_full(&dir);
+                                let _ = ctx.manifest_scan(&dir.join("Cargo.toml"));
                             }
                         })
                     });

@@ -245,48 +245,63 @@ pub(crate) struct WalkedDirDigest {
     pub(crate) files: Vec<(Utf8PathBuf, Vec<u8>)>,
 }
 
-/// Cryptographic content digest and stat digest of a directory tree (sorted
-/// entry names, file types, symlink targets, and full SHA-256 of every file's
-/// contents; `content` never trusts mtime), together with the exact [`Walked`]
-/// listing and small file bytes read during the walk so `analyse()` can reuse
-/// them without re-walking or re-reading the same package directory. Returns
-/// `None` on unreadable entries, symlinks escaping `repo_root` or into
-/// `excluded`, nested `.git`/unwalked dirs, or oversized trees.
-pub(crate) fn dir_tree_digest_with_walk(
+/// Cryptographic content digest (and optional stat digest) of a directory tree
+/// (sorted entry names, file types, symlink targets, and full SHA-256 of every
+/// file's contents; `content` never trusts mtime), together with the exact
+/// [`Walked`] listing and small file bytes read during the walk so `analyse()`
+/// can reuse them without re-walking or re-reading the same directory.
+fn dir_tree_digest_inner(
     root: &Utf8Path,
     repo_root: &Utf8Path,
     excluded: &[Utf8PathBuf],
+    collect_stat: bool,
+    collect_walk: bool,
 ) -> Option<WalkedDirDigest> {
     let mut hasher = Sha256::new();
     hasher.update(b"vci-cargo-tree-v1\0");
-    let mut stat_hasher = Sha256::new();
-    stat_hasher.update(b"vci-cargo-stat-v1\0");
+    let mut stat_hasher = collect_stat.then(|| {
+        let mut h = Sha256::new();
+        h.update(b"vci-cargo-stat-v1\0");
+        h
+    });
     let mut visited: BTreeSet<Utf8PathBuf> = BTreeSet::new();
-    let mut stack: Vec<Utf8PathBuf> = vec![root.to_owned()];
+    let mut stack: Vec<(Utf8PathBuf, bool)> = vec![(root.to_owned(), false)];
     let mut file_count = 0usize;
     let mut byte_count = 0u64;
     let mut walked = Walked::default();
     let mut cached_files: Vec<(Utf8PathBuf, Vec<u8>)> = Vec::new();
 
-    while let Some(dir) = stack.pop() {
-        let canon = canonical(&dir);
+    while let Some((dir, is_canon)) = stack.pop() {
+        let (canon, d_is_canon) = if is_canon {
+            (dir.clone(), true)
+        } else {
+            let c = canonical(&dir);
+            let eq = c == dir;
+            (c, eq)
+        };
         if !visited.insert(canon) {
             continue;
         }
-        walked.o.readdirs.insert(dir.clone());
-        for x in excluded {
-            if x.parent() == Some(dir.as_path()) {
-                walked.o.excluded.insert(x.clone());
+        if collect_walk {
+            walked.o.readdirs.insert(dir.clone());
+            for x in excluded {
+                if x.parent() == Some(dir.as_path()) {
+                    walked.o.excluded.insert(x.clone());
+                }
             }
         }
         hash_str(&mut hasher, "dir", dir.as_str());
-        hash_str(&mut stat_hasher, "dir", dir.as_str());
+        if let Some(sh) = stat_hasher.as_mut() {
+            hash_str(sh, "dir", dir.as_str());
+        }
         let mut entries: Vec<(String, Utf8PathBuf, std::fs::FileType)> = Vec::new();
         for ent in dir.read_dir_utf8().ok()? {
             let ent = ent.ok()?;
             let p = ent.path().to_owned();
             if excluded.contains(&p) {
-                walked.o.excluded.insert(p);
+                if collect_walk {
+                    walked.o.excluded.insert(p);
+                }
                 continue;
             }
             let ft = ent.file_type().ok()?;
@@ -304,23 +319,26 @@ pub(crate) fn dir_tree_digest_with_walk(
 
         // Push subdirectories in reverse order so the stack pops them in
         // sorted order.
-        let mut subdirs: Vec<Utf8PathBuf> = Vec::new();
+        let mut subdirs: Vec<(Utf8PathBuf, bool)> = Vec::new();
         for (name, p, ft) in entries {
             hash_str(&mut hasher, "ent", &name);
             if ft.is_dir() {
                 hasher.update(b"d\0");
-                subdirs.push(p);
+                subdirs.push((p, d_is_canon));
             } else if ft.is_symlink() {
-                walked.o.modules.insert(p.clone());
+                if collect_walk {
+                    walked.has_symlinks = true;
+                    walked.o.modules.insert(p.clone());
+                }
                 let target = std::fs::read_link(p.as_std_path()).ok()?;
                 let target_s = target.to_str()?;
                 hasher.update(b"l");
                 hash_str(&mut hasher, "to", target_s);
                 let target_meta = std::fs::metadata(p.as_std_path()).ok();
-                if let Some(m) = target_meta.as_ref() {
+                if let (Some(sh), Some(m)) = (stat_hasher.as_mut(), target_meta.as_ref()) {
                     let fp = stat_fingerprint_from_meta(m);
-                    hash_str(&mut stat_hasher, "sl", &name);
-                    fp.hash_into(&mut stat_hasher);
+                    hash_str(sh, "sl", &name);
+                    fp.hash_into(sh);
                 }
                 if target_meta.as_ref().is_some_and(std::fs::Metadata::is_dir) {
                     let resolved = canonical(&p);
@@ -329,7 +347,7 @@ pub(crate) fn dir_tree_digest_with_walk(
                     {
                         return None;
                     }
-                    subdirs.push(resolved);
+                    subdirs.push((resolved, true));
                 } else if target_meta.as_ref().is_some_and(std::fs::Metadata::is_file) {
                     let resolved = canonical(&p);
                     if !resolved.starts_with(repo_root) {
@@ -345,10 +363,14 @@ pub(crate) fn dir_tree_digest_with_walk(
                     hasher.update(Sha256::digest(&bytes));
                 }
             } else if ft.is_file() {
-                walked.o.modules.insert(p.clone());
-                if let Some(fp) = file_stat_no_symlink(p.as_std_path()) {
-                    hash_str(&mut stat_hasher, "sf", &name);
-                    fp.hash_into(&mut stat_hasher);
+                if collect_walk {
+                    walked.o.modules.insert(p.clone());
+                }
+                if let Some(sh) = stat_hasher.as_mut()
+                    && let Some(fp) = file_stat_no_symlink(p.as_std_path())
+                {
+                    hash_str(sh, "sf", &name);
+                    fp.hash_into(sh);
                 }
                 let bytes = std::fs::read(p.as_std_path()).ok()?;
                 file_count += 1;
@@ -373,19 +395,26 @@ pub(crate) fn dir_tree_digest_with_walk(
     Some(WalkedDirDigest {
         digest: DirDigest {
             content: hex::encode(hasher.finalize()),
-            stat: hex::encode(stat_hasher.finalize()),
+            stat: stat_hasher.map_or_else(String::new, |h| hex::encode(h.finalize())),
         },
         walked,
         files: cached_files,
     })
 }
 
-pub(crate) fn dir_tree_digest_with_stat(
+/// Cryptographic content digest and stat digest of a directory tree (sorted
+/// entry names, file types, symlink targets, and full SHA-256 of every file's
+/// contents; `content` never trusts mtime), together with the exact [`Walked`]
+/// listing and small file bytes read during the walk so `analyse()` can reuse
+/// them without re-walking or re-reading the same package directory. Returns
+/// `None` on unreadable entries, symlinks escaping `repo_root` or into
+/// `excluded`, nested `.git`/unwalked dirs, or oversized trees.
+pub(crate) fn dir_tree_digest_with_walk(
     root: &Utf8Path,
     repo_root: &Utf8Path,
     excluded: &[Utf8PathBuf],
-) -> Option<DirDigest> {
-    dir_tree_digest_with_walk(root, repo_root, excluded).map(|w| w.digest)
+) -> Option<WalkedDirDigest> {
+    dir_tree_digest_inner(root, repo_root, excluded, true, true)
 }
 
 pub(crate) fn dir_tree_digest(
@@ -393,7 +422,23 @@ pub(crate) fn dir_tree_digest(
     repo_root: &Utf8Path,
     excluded: &[Utf8PathBuf],
 ) -> Option<String> {
-    dir_tree_digest_with_stat(root, repo_root, excluded).map(|d| d.content)
+    dir_tree_digest_inner(root, repo_root, excluded, false, false).map(|w| w.digest.content)
+}
+
+struct DirDigestFiles {
+    content: String,
+    files: Vec<(Utf8PathBuf, Vec<u8>)>,
+}
+
+fn dir_tree_digest_with_files(
+    root: &Utf8Path,
+    repo_root: &Utf8Path,
+    excluded: &[Utf8PathBuf],
+) -> Option<DirDigestFiles> {
+    dir_tree_digest_inner(root, repo_root, excluded, false, false).map(|w| DirDigestFiles {
+        content: w.digest.content,
+        files: w.files,
+    })
 }
 
 fn artifact_identity_with_stat(
@@ -455,7 +500,9 @@ struct VerifyCache {
     dep_info_bytes: HashMap<Utf8PathBuf, Vec<u8>>,
     parsed_dep_info: HashMap<Utf8PathBuf, std::sync::Arc<Result<depinfo::DepInfo, String>>>,
     build_output_bytes: HashMap<Utf8PathBuf, Vec<u8>>,
+    extra_input_bytes: HashMap<Utf8PathBuf, Vec<u8>>,
     out_dirs: HashMap<Utf8PathBuf, Option<String>>,
+    out_dir_files: HashMap<Utf8PathBuf, Vec<(Utf8PathBuf, Vec<u8>)>>,
     rustdoc_ids: HashMap<Utf8PathBuf, Option<NativeBinaryIdentity>>,
 }
 
@@ -470,7 +517,9 @@ impl VerifyCache {
             dep_info_bytes: HashMap::new(),
             parsed_dep_info: HashMap::new(),
             build_output_bytes: HashMap::new(),
+            extra_input_bytes: HashMap::new(),
             out_dirs: HashMap::new(),
+            out_dir_files: HashMap::new(),
             rustdoc_ids: HashMap::new(),
         }
     }
@@ -528,11 +577,21 @@ impl VerifyCache {
     }
 
     fn out_dir_digest(&mut self, out_dir: &Utf8Path, target_dir: &Utf8Path) -> Option<&str> {
-        let entry = self
-            .out_dirs
-            .entry(out_dir.to_owned())
-            .or_insert_with(|| dir_tree_digest(out_dir, target_dir, &[]));
-        entry.as_deref()
+        if !self.out_dirs.contains_key(out_dir) {
+            let computed = dir_tree_digest_with_files(out_dir, target_dir, &[]);
+            match computed {
+                Some(df) => {
+                    self.out_dirs.insert(out_dir.to_owned(), Some(df.content));
+                    if !df.files.is_empty() {
+                        self.out_dir_files.insert(out_dir.to_owned(), df.files);
+                    }
+                }
+                None => {
+                    self.out_dirs.insert(out_dir.to_owned(), None);
+                }
+            }
+        }
+        self.out_dirs.get(out_dir).and_then(|o| o.as_deref())
     }
 
     fn verify_rustdoc(&mut self, rustdoc: &Utf8Path, expected: &NativeBinaryIdentity) -> bool {
@@ -788,7 +847,7 @@ fn capture_extra_input(path: &Utf8Path, ctx: &RunCtx) -> Option<ExtraInput> {
     }
 }
 
-fn verify_extra_input(expected: &ExtraInput, ctx: &RunCtx) -> bool {
+fn verify_extra_input(expected: &ExtraInput, ctx: &RunCtx, cache: &mut VerifyCache) -> bool {
     match expected {
         ExtraInput::Absent { path } => matches!(
             std::fs::symlink_metadata(path.as_std_path()),
@@ -822,6 +881,19 @@ fn verify_extra_input(expected: &ExtraInput, ctx: &RunCtx) -> bool {
                         return false;
                     }
                 }
+            }
+            if symlink_target.is_none() && m.len() <= MAX_CACHED_FILE_BYTES as u64 {
+                if let Some(bytes) = cache.extra_input_bytes.get(path) {
+                    return hex::encode(Sha256::digest(bytes)) == *sha256;
+                }
+                let Ok(bytes) = std::fs::read(path.as_std_path()) else {
+                    return false;
+                };
+                if hex::encode(Sha256::digest(&bytes)) != *sha256 {
+                    return false;
+                }
+                cache.extra_input_bytes.insert(path.clone(), bytes);
+                return true;
             }
             sha256_file_hex(path.as_std_path()).as_deref() == Some(sha256.as_str())
         }
@@ -1034,7 +1106,14 @@ pub(crate) fn receipt_key(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReceiptVerdict {
     Invalid,
-    Valid { cargo_mtime_unchanged: bool },
+    Valid,
+}
+
+fn receipt_cargo_mtime_unchanged(receipt: &BuildReceipt, ctx: &RunCtx) -> bool {
+    receipt.input_stat_digest.as_deref().is_some_and(|want| {
+        compute_input_stat_digest(&receipt.in_repo_dirs, &receipt.extra_inputs, ctx).as_deref()
+            == Some(want)
+    })
 }
 
 fn receipt_has_proc_macro(arts: &[Artifact]) -> bool {
@@ -1103,7 +1182,7 @@ fn build_scripts_are_xdg_agnostic(
         {
             return false;
         }
-        let Some(d) = depinfo::dep_info_for(&a.filenames) else {
+        let Some(d) = ctx.dep_info_for(&a.filenames) else {
             return false;
         };
         let parsed_arc = if let Some(c) = cache.as_deref_mut()
@@ -1157,7 +1236,7 @@ fn build_scripts_are_xdg_agnostic(
         {
             return false;
         }
-        let Some(output) = super::build_script_output(&r.out_dir) else {
+        let Some(output) = ctx.build_script_output(&r.out_dir) else {
             return false;
         };
         if !output.starts_with(&ctx.target_dir) {
@@ -1235,7 +1314,7 @@ fn verify_receipt(
         }
     }
     for extra in &receipt.extra_inputs {
-        if !verify_extra_input(extra, ctx) {
+        if !verify_extra_input(extra, ctx, cache) {
             return ReceiptVerdict::Invalid;
         }
     }
@@ -1254,7 +1333,7 @@ fn verify_receipt(
             return ReceiptVerdict::Invalid;
         }
         for a in &receipt.arts {
-            let Some(d) = depinfo::dep_info_for(&a.filenames) else {
+            let Some(d) = ctx.dep_info_for(&a.filenames) else {
                 return ReceiptVerdict::Invalid;
             };
             // Fast path: if verified `.d` bytes are already in RAM and do not
@@ -1290,13 +1369,7 @@ fn verify_receipt(
             }
         }
     }
-    let cargo_mtime_unchanged = receipt.input_stat_digest.as_deref().is_some_and(|want| {
-        compute_input_stat_digest(&receipt.in_repo_dirs, &receipt.extra_inputs, ctx).as_deref()
-            == Some(want)
-    });
-    ReceiptVerdict::Valid {
-        cargo_mtime_unchanged,
-    }
+    ReceiptVerdict::Valid
 }
 
 /// Slice a batch's `(arts, runs)` to one package's complete package slice for
@@ -1360,10 +1433,21 @@ pub(crate) fn slice_package_batch(
     Some((pkg_arts, pkg_runs))
 }
 
+/// Per-`write_fresh_receipts` memoization shared across all receipts written
+/// after a build so shared `.rlib`/`.rmeta`/`.d`/binary artifacts, extra
+/// inputs, and `OUT_DIR` trees are hashed at most once.
+#[derive(Default)]
+struct ReceiptWriteCache {
+    artifacts: super::Memo<Utf8PathBuf, Option<ArtifactIdentity>>,
+    extra_inputs: super::Memo<Utf8PathBuf, Option<ExtraInput>>,
+    out_dirs: super::Memo<Utf8PathBuf, Option<String>>,
+    build_outputs: super::Memo<Utf8PathBuf, Option<String>>,
+}
+
 /// Construct a [`BuildReceipt`] for one freshly built, taint-free package
 /// slice. Returns `None` if any input/output cannot be captured cleanly.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_receipt(
+fn build_receipt_cached(
     kind: ReceiptKind,
     pkg: &Package,
     _graph: &PkgFeatureGraph,
@@ -1375,6 +1459,7 @@ pub(crate) fn build_receipt(
     doc_spec: Option<DocSpec>,
     env: &ChildEnv,
     ctx: &RunCtx,
+    wcache: &ReceiptWriteCache,
 ) -> Option<BuildReceipt> {
     let target_dir = ctx.ws.target_dir.as_path();
     let mut in_repo_pkgs: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1404,6 +1489,11 @@ pub(crate) fn build_receipt(
         }
     }
 
+    let walked_in_repo: Vec<(&Utf8PathBuf, std::sync::Arc<Walked>)> = in_repo_dirs
+        .keys()
+        .map(|dir| (dir, ctx.walk(dir)))
+        .collect();
+
     let mut extra_paths: BTreeSet<Utf8PathBuf> = BTreeSet::new();
     let mut output_paths: BTreeSet<Utf8PathBuf> = BTreeSet::new();
 
@@ -1420,7 +1510,7 @@ pub(crate) fn build_receipt(
         }
         let Some(pkg_dir) = in_repo_by_id.get(a.package_id.as_str()) else {
             if xdg_agnostic {
-                match depinfo::dep_info_for(&a.filenames) {
+                match ctx.dep_info_for(&a.filenames) {
                     Some(d) => match &*ctx.dep_info(&d) {
                         Ok(info) => {
                             if info
@@ -1438,7 +1528,7 @@ pub(crate) fn build_receipt(
             }
             continue;
         };
-        let d = depinfo::dep_info_for(&a.filenames)?;
+        let d = ctx.dep_info_for(&a.filenames)?;
         output_paths.insert(d.clone());
         let info = ctx.dep_info(&d);
         let Ok(info) = &*info else {
@@ -1465,27 +1555,33 @@ pub(crate) fn build_receipt(
             if f.starts_with(&ctx.probe.sysroot) {
                 continue;
             }
-            let generated = f.starts_with(target_dir) || ctx.canon(&f).starts_with(target_dir);
-            if generated {
-                continue;
-            }
-            if !ctx.in_repo(&f) {
-                let real = ctx.canon(&f);
-                if real.starts_with(&ctx.probe.sysroot)
-                    || external_dirs.iter().any(|e| real.starts_with(e))
-                {
+            let in_clean_walked_pkg = !f.starts_with(target_dir)
+                && walked_in_repo.iter().any(|(w_dir, w)| {
+                    !w.has_symlinks && f.starts_with(w_dir.as_path()) && w.o.modules.contains(&f)
+                });
+            if !in_clean_walked_pkg {
+                let generated = f.starts_with(target_dir) || ctx.canon(&f).starts_with(target_dir);
+                if generated {
                     continue;
                 }
-                return None;
-            }
-            let (links, real) = through_links(&f, &ctx.repo_root);
-            for l in links {
-                extra_paths.insert(l);
-            }
-            // Any file already inside one of the hashed `in_repo_dirs` is
-            // already covered by `in_repo_dirs`.
-            if !in_repo_dirs.keys().any(|d| real.starts_with(d)) {
-                extra_paths.insert(real.clone());
+                if !ctx.in_repo(&f) {
+                    let real = ctx.canon(&f);
+                    if real.starts_with(&ctx.probe.sysroot)
+                        || external_dirs.iter().any(|e| real.starts_with(e))
+                    {
+                        continue;
+                    }
+                    return None;
+                }
+                let (links, real) = through_links(&f, &ctx.repo_root);
+                for l in links {
+                    extra_paths.insert(l);
+                }
+                // Any file already inside one of the hashed `in_repo_dirs` is
+                // already covered by `in_repo_dirs`.
+                if !in_repo_dirs.keys().any(|d| real.starts_with(d)) {
+                    extra_paths.insert(real.clone());
+                }
             }
             // For build scripts and proc macros, also capture any path literals
             // leaving the package directory (e.g. a build.rs reading a sibling
@@ -1512,16 +1608,20 @@ pub(crate) fn build_receipt(
 
     let mut out_dirs: BTreeMap<Utf8PathBuf, String> = BTreeMap::new();
     for r in &runs {
-        let output = super::build_script_output(&r.out_dir)?;
+        let output = ctx.build_script_output(&r.out_dir)?;
         if !output.starts_with(&ctx.target_dir) {
             return None;
         }
         output_paths.insert(output.clone());
         if r.out_dir.starts_with(&ctx.target_dir) && r.out_dir.is_dir() {
-            let d = dir_tree_digest(&r.out_dir, &ctx.target_dir, &[])?;
+            let d = wcache.out_dirs.get(&r.out_dir, || {
+                dir_tree_digest(&r.out_dir, &ctx.target_dir, &[])
+            })?;
             out_dirs.insert(r.out_dir.clone(), d);
         }
-        let text = std::fs::read_to_string(&output).ok()?;
+        let text = wcache
+            .build_outputs
+            .get(&output, || std::fs::read_to_string(&output).ok())?;
         let decl = depinfo::parse_build_output(&text);
         if let Some(pkg_dir) = in_repo_by_id.get(r.package_id.as_str()) {
             for p in decl.rerun_if_changed {
@@ -1559,12 +1659,16 @@ pub(crate) fn build_receipt(
 
     let mut extra_inputs = Vec::with_capacity(extra_paths.len());
     for p in extra_paths {
-        extra_inputs.push(capture_extra_input(&p, ctx)?);
+        extra_inputs.push(
+            wcache
+                .extra_inputs
+                .get(&p, || capture_extra_input(&p, ctx))?,
+        );
     }
 
     let mut outputs = Vec::with_capacity(output_paths.len());
     for p in output_paths {
-        outputs.push(artifact_identity(&p)?);
+        outputs.push(wcache.artifacts.get(&p, || artifact_identity(&p))?);
     }
 
     let input_stat_digest = compute_input_stat_digest(&in_repo_dirs, &extra_inputs, ctx);
@@ -1604,7 +1708,6 @@ struct VerifiedRoot {
     graph: PkgFeatureGraph,
     receipt: BuildReceipt,
     key: String,
-    cargo_mtime_unchanged: bool,
 }
 
 struct VerifiedDoc {
@@ -1614,7 +1717,6 @@ struct VerifiedDoc {
     receipt: BuildReceipt,
     doc_spec: DocSpec,
     key: String,
-    cargo_mtime_unchanged: bool,
 }
 
 fn receipt_conflicts_with_dirty(
@@ -1645,7 +1747,7 @@ fn load_verified_receipt(
     ctx: &RunCtx,
     cache: &mut VerifyCache,
     stale_keys: &mut Vec<String>,
-) -> Option<(String, BuildReceipt, bool)> {
+) -> Option<(String, BuildReceipt)> {
     for (env_key, require_xdg_agnostic) in [(&env_keys.xdg_free, true), (&env_keys.strict, false)] {
         let key = receipt_key(env_key, kind, pkg, graph_digest);
         if let Some(receipt) = read_checked_cache::<BuildReceipt>(dirs, &key) {
@@ -1659,9 +1761,7 @@ fn load_verified_receipt(
                 ctx,
                 cache,
             ) {
-                ReceiptVerdict::Valid {
-                    cargo_mtime_unchanged,
-                } => return Some((key, receipt, cargo_mtime_unchanged)),
+                ReceiptVerdict::Valid => return Some((key, receipt)),
                 ReceiptVerdict::Invalid => stale_keys.push(key),
             }
         }
@@ -1753,7 +1853,7 @@ pub(crate) fn plan_receipts(
             dirty_non_doc_roots.insert(nv);
             continue;
         };
-        if let Some((key, receipt, cargo_mtime_unchanged)) = load_verified_receipt(
+        if let Some((key, receipt)) = load_verified_receipt(
             &dirs,
             &env_keys,
             ReceiptKind::RootTest,
@@ -1772,7 +1872,6 @@ pub(crate) fn plan_receipts(
                     graph,
                     receipt,
                     key,
-                    cargo_mtime_unchanged,
                 },
             );
         } else {
@@ -1790,7 +1889,7 @@ pub(crate) fn plan_receipts(
         let Some(gd) = feature_graph_digest(&graph) else {
             continue;
         };
-        if let Some((key, receipt, cargo_mtime_unchanged)) = load_verified_receipt(
+        if let Some((key, receipt)) = load_verified_receipt(
             &dirs,
             &env_keys,
             ReceiptKind::DocTest,
@@ -1811,7 +1910,6 @@ pub(crate) fn plan_receipts(
                     receipt,
                     doc_spec,
                     key,
-                    cargo_mtime_unchanged,
                 },
             );
         }
@@ -1936,7 +2034,7 @@ pub(crate) fn plan_receipts(
                 dirty_pkgs.insert(nv);
                 continue;
             };
-            if let Some((_, receipt, _)) = load_verified_receipt(
+            if let Some((_, receipt)) = load_verified_receipt(
                 &dirs,
                 &env_keys,
                 ReceiptKind::DepLib,
@@ -2002,21 +2100,55 @@ pub(crate) fn plan_receipts(
     // more than `clean_packages_for_units` for the whole run).
     dirty_pkgs.retain(|nv| all_clean_pkgs.contains(nv));
 
+    let has_dirty = !dirty_units.is_empty() || !dirty_pkgs.is_empty();
     let mut verified_pkgs: BTreeSet<(String, String)> = verified_dep_pkgs;
     let mut verified_warmed = super::lane::Warmed::default();
-    let seed_verified_deps = |arts: &[Artifact], cache: &mut VerifyCache| {
-        for a in arts {
-            if let Some(d) = depinfo::dep_info_for(&a.filenames) {
-                if let Some(parsed) = cache.parsed_dep_info.remove(&d) {
-                    ctx.seed_parsed_dep_info(&d, parsed);
-                } else if let Some(bytes) = cache.dep_info_bytes.remove(&d) {
-                    ctx.seed_verified_file_bytes(d, bytes);
+    let seed_verified_inputs =
+        |arts: &[Artifact], runs: &[BuildRun], extras: &[ExtraInput], cache: &mut VerifyCache| {
+            for a in arts {
+                if let Some(d) = ctx.dep_info_for(&a.filenames) {
+                    if let Some(parsed) = cache.parsed_dep_info.remove(&d) {
+                        ctx.seed_parsed_dep_info(&d, parsed);
+                    } else if let Some(bytes) = cache.dep_info_bytes.remove(&d) {
+                        ctx.seed_verified_file_bytes(d, bytes);
+                    }
                 }
             }
-        }
-    };
+            for extra in extras {
+                if let ExtraInput::File { path, .. } = extra
+                    && let Some(bytes) = cache.extra_input_bytes.remove(path)
+                {
+                    ctx.seed_verified_file_bytes(path.clone(), bytes);
+                }
+            }
+            for r in runs {
+                if let Some(output) = ctx.build_script_output(&r.out_dir)
+                    && let Some(bytes) = cache.build_output_bytes.remove(&output)
+                {
+                    ctx.seed_verified_file_bytes(output, bytes);
+                }
+                // Only seed OUT_DIR generated files when no Cargo build will
+                // run in this invocation (`!has_dirty`), guaranteeing OUT_DIR
+                // cannot be rewritten before `analyse()`.
+                if !has_dirty && let Some(files) = cache.out_dir_files.remove(&r.out_dir) {
+                    for (p, bytes) in files {
+                        ctx.seed_verified_file_bytes(p, bytes);
+                    }
+                }
+            }
+        };
     for vr in verified_roots.into_values() {
-        seed_verified_deps(&vr.receipt.arts, &mut cache);
+        seed_verified_inputs(
+            &vr.receipt.arts,
+            &vr.receipt.runs,
+            &vr.receipt.extra_inputs,
+            &mut cache,
+        );
+        let cargo_mtime_unchanged = if has_dirty {
+            receipt_cargo_mtime_unchanged(&vr.receipt, ctx)
+        } else {
+            true
+        };
         verified_pkgs.extend(vr.receipt.in_repo_pkgs);
         verified_warmed.insert_verified_pkg(
             vr.canon_dir,
@@ -2025,11 +2157,21 @@ pub(crate) fn plan_receipts(
             vr.receipt.runs,
             vr.receipt.rustc_used,
             vr.receipt.used_sysroot,
-            vr.cargo_mtime_unchanged,
+            cargo_mtime_unchanged,
         );
     }
     for vd in verified_docs.into_values() {
-        seed_verified_deps(&vd.receipt.arts, &mut cache);
+        seed_verified_inputs(
+            &vd.receipt.arts,
+            &vd.receipt.runs,
+            &vd.receipt.extra_inputs,
+            &mut cache,
+        );
+        let cargo_mtime_unchanged = if has_dirty {
+            receipt_cargo_mtime_unchanged(&vd.receipt, ctx)
+        } else {
+            true
+        };
         verified_pkgs.extend(vd.receipt.in_repo_pkgs);
         verified_warmed.insert_verified_doc(
             vd.canon_dir,
@@ -2039,7 +2181,7 @@ pub(crate) fn plan_receipts(
             vd.receipt.rustc_used,
             vd.receipt.used_sysroot,
             vd.doc_spec,
-            vd.cargo_mtime_unchanged,
+            cargo_mtime_unchanged,
         );
     }
     // Never treat a package we are about to clean as verified.
@@ -2101,7 +2243,21 @@ pub(crate) fn write_fresh_receipts(
         canon: &canon,
     };
 
+    struct PendingReceipt<'a> {
+        kind: ReceiptKind,
+        pkg: &'a Package,
+        graph: PkgFeatureGraph,
+        graph_digest: String,
+        arts: Vec<Artifact>,
+        runs: Vec<BuildRun>,
+        rustc_used: Option<String>,
+        doc_spec: Option<DocSpec>,
+        key_xdg: String,
+        key_strict: String,
+    }
+
     let mut written_targets: BTreeSet<(u8, String, String)> = BTreeSet::new();
+    let mut pending: Vec<PendingReceipt<'_>> = Vec::new();
 
     for rec in fresh_batches {
         if !clean_pkg_dirs.contains(&rec.canon_dir) {
@@ -2124,31 +2280,19 @@ pub(crate) fn write_fresh_receipts(
                 &rec.runs,
                 ctx,
             )
-            && let Some(receipt) = build_receipt(
-                ReceiptKind::RootTest,
-                pkg,
-                &rec.graph,
-                &gd,
-                pkg_arts,
-                pkg_runs,
-                rec.rustc_used.clone(),
-                used_sysroot.clone(),
-                None,
-                env,
-                ctx,
-            )
-            && receipt
-                .in_repo_dirs
-                .keys()
-                .all(|d| !failed_pkg_dirs.contains(d))
         {
-            let env_key = if receipt.xdg_agnostic {
-                &env_keys.xdg_free
-            } else {
-                &env_keys.strict
-            };
-            let key = receipt_key(env_key, ReceiptKind::RootTest, pkg, &gd);
-            write_checked_cache(&dirs, &key, &receipt);
+            pending.push(PendingReceipt {
+                kind: ReceiptKind::RootTest,
+                pkg,
+                graph: rec.graph.clone(),
+                key_xdg: receipt_key(&env_keys.xdg_free, ReceiptKind::RootTest, pkg, &gd),
+                key_strict: receipt_key(&env_keys.strict, ReceiptKind::RootTest, pkg, &gd),
+                graph_digest: gd,
+                arts: pkg_arts,
+                runs: pkg_runs,
+                rustc_used: rec.rustc_used.clone(),
+                doc_spec: None,
+            });
         }
 
         // 2) DocTest receipt (for clean `cargo test --doc -v` runs).
@@ -2163,31 +2307,19 @@ pub(crate) fn write_fresh_receipts(
                 &rec.runs,
                 ctx,
             )
-            && let Some(receipt) = build_receipt(
-                ReceiptKind::DocTest,
-                pkg,
-                &rec.graph,
-                &gd,
-                doc_arts,
-                doc_runs,
-                rec.rustc_used.clone(),
-                used_sysroot.clone(),
-                Some(doc_spec.clone()),
-                env,
-                ctx,
-            )
-            && receipt
-                .in_repo_dirs
-                .keys()
-                .all(|d| !failed_pkg_dirs.contains(d))
         {
-            let env_key = if receipt.xdg_agnostic {
-                &env_keys.xdg_free
-            } else {
-                &env_keys.strict
-            };
-            let key = receipt_key(env_key, ReceiptKind::DocTest, pkg, &gd);
-            write_checked_cache(&dirs, &key, &receipt);
+            pending.push(PendingReceipt {
+                kind: ReceiptKind::DocTest,
+                pkg,
+                graph: rec.graph.clone(),
+                key_xdg: receipt_key(&env_keys.xdg_free, ReceiptKind::DocTest, pkg, &gd),
+                key_strict: receipt_key(&env_keys.strict, ReceiptKind::DocTest, pkg, &gd),
+                graph_digest: gd,
+                arts: doc_arts,
+                runs: doc_runs,
+                rustc_used: rec.rustc_used.clone(),
+                doc_spec: Some(doc_spec.clone()),
+            });
         }
 
         // 3) DepLib receipts for every workspace member compiled as a non-test
@@ -2234,31 +2366,76 @@ pub(crate) fn write_fresh_receipts(
                 &rec.arts,
                 &rec.runs,
                 ctx,
-            ) && let Some(receipt) = build_receipt(
-                ReceiptKind::DepLib,
-                dep_pkg,
-                &dep_graph,
-                &dep_gd,
-                dep_arts,
-                dep_runs,
-                rec.rustc_used.clone(),
-                used_sysroot.clone(),
-                None,
-                env,
-                ctx,
-            ) && receipt
-                .in_repo_dirs
-                .keys()
-                .all(|d| !failed_pkg_dirs.contains(d))
-            {
-                let dep_key = if receipt.xdg_agnostic {
-                    dep_key_xdg
-                } else {
-                    dep_key_strict
-                };
-                write_checked_cache(&dirs, &dep_key, &receipt);
+            ) {
+                pending.push(PendingReceipt {
+                    kind: ReceiptKind::DepLib,
+                    pkg: dep_pkg,
+                    graph: dep_graph,
+                    graph_digest: dep_gd,
+                    arts: dep_arts,
+                    runs: dep_runs,
+                    rustc_used: rec.rustc_used.clone(),
+                    doc_spec: None,
+                    key_xdg: dep_key_xdg,
+                    key_strict: dep_key_strict,
+                });
             }
         }
+    }
+
+    if pending.is_empty() {
+        return;
+    }
+
+    let wcache = ReceiptWriteCache::default();
+    let emit_one = |spec: PendingReceipt<'_>| {
+        if let Some(receipt) = build_receipt_cached(
+            spec.kind,
+            spec.pkg,
+            &spec.graph,
+            &spec.graph_digest,
+            spec.arts,
+            spec.runs,
+            spec.rustc_used,
+            used_sysroot.clone(),
+            spec.doc_spec,
+            env,
+            ctx,
+            &wcache,
+        ) && receipt
+            .in_repo_dirs
+            .keys()
+            .all(|d| !failed_pkg_dirs.contains(d))
+        {
+            let key = if receipt.xdg_agnostic {
+                &spec.key_xdg
+            } else {
+                &spec.key_strict
+            };
+            write_checked_cache(&dirs, key, &receipt);
+        }
+    };
+
+    let workers = pending.len().min(super::exec::pool_size());
+    if workers <= 1 {
+        for spec in pending {
+            emit_one(spec);
+        }
+    } else {
+        let queue = std::sync::Mutex::new(pending);
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| {
+                    loop {
+                        let next = super::lock(&queue).pop();
+                        let Some(spec) = next else {
+                            break;
+                        };
+                        emit_one(spec);
+                    }
+                });
+            }
+        });
     }
 }
 
