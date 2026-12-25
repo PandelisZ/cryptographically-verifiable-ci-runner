@@ -2563,7 +2563,7 @@ impl VitestAdapter {
         let _s = vci_core::span!(
             info,
             "vci.adapter.node_elf_probe",
-            outcome = tracing::field::Empty,
+            outcome = vci_core::trace::Empty,
         );
         let owned_bin = match known_node_bin {
             Some(_) => None,
