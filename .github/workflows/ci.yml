@@ -117,6 +117,15 @@ jobs:
 
       - uses: ./.github/actions/demo-setup
 
+      # Cache Go 1.26.2's vci-overlaid stdlib build cache populated by
+      # `vci run --oidc` below so demo-oidc doesn't recompile Go stdlib (~24 s)
+      # on every PR run.
+      - uses: actions/cache/restore@v4
+        id: demo-oidc-gocache
+        with:
+          path: ~/.cache/go-build
+          key: demo-oidc-go-overlay-v1-${{ runner.os }}-${{ runner.arch }}-go1.26.2-${{ hashFiles('demo/go-app/go.sum') }}
+
       # The same published release as the demo jobs' action pin, installed
       # here (not through the action, which would also fetch main's
       # attestations into the store this job starts empty). The SHA-256 is
@@ -147,6 +156,14 @@ jobs:
 
       - name: Attest keylessly with the job's OIDC token
         run: vci run --oidc --ttl 1d --summary "$RUNNER_TEMP/run-summary.json"
+
+      - uses: actions/cache/save@v4
+        if: steps.demo-oidc-gocache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: ~/.cache/go-build
+          key: demo-oidc-go-overlay-v1-${{ runner.os }}-${{ runner.arch }}-go1.26.2-${{ hashFiles('demo/go-app/go.sum') }}
 
       # Two base commits on the pull request's base, local to this job:
       # with-trust adds this commit's identities.toml and trust root,
@@ -3393,7 +3410,7 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          CARGO_TEST_CRED_REST_THREADS: "6"
+          CARGO_TEST_CRED_REST_THREADS: "8"
           GOMAXPROCS: "1"
         run: scripts/ci-bg.sh start credential-tests -- scripts/ci-credential-tests.sh
       - uses: actions/cache/save@v4
