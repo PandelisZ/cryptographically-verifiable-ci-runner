@@ -338,7 +338,7 @@ jobs:
       # + cargo compilation.
       - name: Prepare prebuilt vci-git binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-main-bins-v4 --vci-git-main >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-main-bins-v5 --vci-git-main >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -1686,7 +1686,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci-bg.sh start store-sqlite-pg-tests -- bash -euo pipefail -c '
-            sudo -n renice -n -8 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             prebuilt_dir="target/debug/.vci-ci-sqlite-pg"
             test -s "$prebuilt_dir/manifest.tsv"
@@ -2309,7 +2309,7 @@ jobs:
       # deps into a single restore (unit-linux-toolchain-deps-v1).
       - name: Prepare prebuilt unit-linux binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v9 --unit-linux >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v10 --unit-linux >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2585,7 +2585,7 @@ jobs:
       - name: Prepare OpenTelemetry prebuilt binary and demo cache keys
         id: otel-bins-key
         run: |
-          scripts/ci-otel-build.sh bins-key otel-bin-v7 >> "$GITHUB_OUTPUT"
+          scripts/ci-otel-build.sh bins-key otel-bin-v8 >> "$GITHUB_OUTPUT"
           scripts/ci-otel-build.sh demo-key >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: otel-bins-cache
@@ -2825,7 +2825,7 @@ jobs:
       # and skip rustup + rust-cache + ws-cache (~683 MB) + cargo compilation.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v8 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v9 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2997,7 +2997,7 @@ jobs:
           test -x "$bin"
           ln -f "$bin" target/debug/.vci-ci-store-backends 2>/dev/null || cp -f "$bin" target/debug/.vci-ci-store-backends
           # target/debug/vci and store_backends are cached separately in
-          # store-cli-bins-v8 (and already stripped by the linker); remove
+          # store-cli-bins-v9 (and already stripped by the linker); remove
           # vci-cli build/deps/fingerprint entries before saving
           # store-cli-ws-v10 so only library rlibs (libvci_*) are archived.
           rm -rf "$bin" "${bin}.d" \
@@ -3037,7 +3037,7 @@ jobs:
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
-      # store-cli-libsql owns saving the shared store-cli-bins-v8 cache (it has
+      # store-cli-libsql owns saving the shared store-cli-bins-v9 cache (it has
       # no ws-cache save and finishes compiling first), keeping duplicate zstd
       # compression off store-cli's 22-test critical path.
       - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
@@ -3091,7 +3091,7 @@ jobs:
       # sources skip rustup + rust-cache + ws-cache (~683 MB) + cargo compile.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v8 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v9 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3319,7 +3319,7 @@ jobs:
       - name: Prepare prebuilt credential binary cache key
         id: bins-key
         run: |
-          scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v8 --cred >> "$GITHUB_OUTPUT"
+          scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v9 --cred >> "$GITHUB_OUTPUT"
           libsql_out=$(scripts/ci-ws-cache.sh bins-key store-cli-cred-libsql-v1 --cred-libsql)
           echo "libsql_key=${libsql_out#key=}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
