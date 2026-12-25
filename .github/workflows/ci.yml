@@ -2226,7 +2226,10 @@ jobs:
             else
               cargo "$@" >"$json_out"
             fi
-          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/unit-linux-compile.json" test --locked --no-run --message-format=json-render-diagnostics -p vci-adapter -p vci-core --lib
+          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/unit-linux-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
+            --config profile.dev.package.vci-adapter.codegen-units=64 \
+            --config profile.dev.package.vci-core.codegen-units=64 \
+            -p vci-adapter -p vci-core --lib
       # Reuse store-cli's overlaid Go build cache so vci-adapter's
       # golang::tests::go_deps_cache_* tests (which run `go test -overlay=...`
       # inside temporary HOME/XDG_CACHE_HOME dirs and forward $GOCACHE) hit
@@ -2282,17 +2285,27 @@ jobs:
               except OSError:
                   shutil.copy2(src, dst)
               # Test binaries are cached in unit-linux-bins-v1; unlink the
-              # build-dir copies so unit-linux-ws-v2 only archives rlibs.
+              # build-dir copies so unit-linux-ws-v2 only archives rlibs and
+              # staged copies have link count 1 before stripping.
               for p in (src, f"{src}.d"):
                   if os.path.lexists(p):
                       os.unlink(p)
           PY
-          scripts/ci-ws-cache.sh save-manifest --unit-linux
+          strip -s target/debug/.vci-ci-unit-adapter &
+          p_strip_adapter=$!
+          strip -s target/debug/.vci-ci-unit-core &
+          p_strip_core=$!
+          wait "$p_strip_adapter"
+          wait "$p_strip_core"
           rm -f "$json"
-      # Start the six disjoint unit-test shards in the background so both the
-      # workspace overlay save and prebuilt binary save overlap test execution.
+      # Start the seven disjoint unit-test shards in the background immediately
+      # after staging/stripping so manifest recording plus both cache saves
+      # overlap test execution with zero race on saved paths.
       - name: Start unit tests of vci-adapter and vci-core
         run: scripts/ci-bg.sh start unit-linux-tests -- scripts/ci-unit-linux-tests.sh
+      - name: Record unit-linux workspace cache manifest
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        run: scripts/ci-ws-cache.sh save-manifest --unit-linux
       # Only save the workspace overlay when rust-cache was a hit so workspace
       # fingerprints match the cached third-party dependency mtimes rather than
       # an ephemeral cold build.
@@ -2339,7 +2352,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # the OTLP smoke step below plans against HEAD^1
+          fetch-depth: 0 # full commit graph for repoId plus HEAD^1 for the smoke plan
       # Exact-hit prebuilt binary fast path: when Rust workspace sources and
       # Cargo.lock are unchanged, restore the prebuilt `vci --features otel`
       # release binary (~10 MB) and skip rustup + rust-cache + otel-ws-v6 +
@@ -2476,6 +2489,9 @@ jobs:
         with:
           path: target/release/vci
           key: ${{ steps.otel-bins-key.outputs.key }}
+      - name: Record OpenTelemetry workspace cache manifest
+        if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        run: scripts/ci-otel-build.sh save-manifest
       - uses: actions/cache/save@v4
         if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
@@ -2784,8 +2800,10 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
-      - name: Start installing sqld 0.24.32
-        run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
+      - name: Start installing and starting sqld 0.24.32
+        run: >-
+          scripts/ci-bg.sh start libsql-sqld --
+          scripts/ci-install-sqld.sh --start-shared "${{ runner.temp }}/vci-shared-sqld"
       # Share store-cli's exact-hit prebuilt binary cache so unchanged workspace
       # sources skip rustup + rust-cache + ws-cache (~683 MB) + cargo compile.
       - name: Prepare prebuilt binary cache key
@@ -2932,178 +2950,55 @@ jobs:
           nice -n 10 scripts/ci-warm-gocache.sh --download-mods
       - name: Wait for the libSQL store CLI test compile
         if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-bg.sh wait store-cli-compile
+        run: |
+          set -euo pipefail
+          scripts/ci-bg.sh wait store-cli-compile
+          test ! -L target/debug/vci
+          test -x target/debug/vci
+          json="${RUNNER_TEMP:-/tmp}/store-cli-compile.json"
+          bin=$(grep '"reason":"compiler-artifact"' "$json" \
+            | grep '"overflow_checks":true,"test":true' \
+            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
+          test -x "$bin"
+          ln -f "$bin" target/debug/.vci-ci-store-backends 2>/dev/null || cp -f "$bin" target/debug/.vci-ci-store-backends
+          rm -f "$bin" "${bin}.d" \
+            target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d \
+            target/debug/build/vci-cli/*/out/store_backends* \
+            target/debug/deps/store_backends-* \
+            target/debug/deps/vci-*
+          strip -s target/debug/vci &
+          p_strip_vci=$!
+          strip -s target/debug/.vci-ci-store-backends &
+          p_strip_bin=$!
+          wait "$p_strip_vci"
+          wait "$p_strip_bin"
+          rm -f "$json"
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
       - name: Wait for Go build cache warmup
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: scripts/ci-bg.sh wait go-warm
-      - name: libSQL store end to end
+      # Start the 20 rebalanced libSQL tests in the background (reusing the
+      # shared sqld already started beside the compile) and overlap the slim
+      # prebuilt binary cache save behind test execution.
+      - name: Start libSQL store end to end
         env:
-          VCI_PREBUILT_BINS: ${{ steps.bins-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_PREBUILT_BINS: "1"
+          VCI_SHARED_SQLD_DIR: ${{ runner.temp }}/vci-shared-sqld
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           GOMAXPROCS: "1"
-        run: |
-          set -euo pipefail
-          json="${RUNNER_TEMP:-/tmp}/store-cli-compile.json"
-          sqld_dir=$(mktemp -d)
-          out_timeout=$(mktemp)
-          out_heavy=$(mktemp)
-          out_mid=$(mktemp)
-          out_fast=$(mktemp)
-          bucket_dir=$(mktemp -d)
-          sqld_pid=""
-          cleanup() {
-            if [ -n "${sqld_pid:-}" ]; then
-              kill -9 "$sqld_pid" 2>/dev/null || true
-            fi
-            rm -rf "$sqld_dir" "$bucket_dir" "$json" "$out_timeout" "$out_heavy" "$out_mid" "$out_fast"
-          }
-          trap cleanup EXIT
-          if [ "${VCI_PREBUILT_BINS:-0}" = "1" ] && [ -x target/debug/.vci-ci-store-backends ] && [ -x target/debug/vci ]; then
-            bin="target/debug/.vci-ci-store-backends"
-          else
-            if [ ! -s "$json" ]; then
-              cargo test --locked --offline --no-run --message-format=json -p vci-cli --test store_backends >"$json"
-            fi
-            bin=$(grep '"reason":"compiler-artifact"' "$json" \
-              | grep '"overflow_checks":true,"test":true' \
-              | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
-          fi
-          test -x "$bin"
-          export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
-
-          # Start one shared sqld 0.24.32 server for all namespace-isolated
-          # remote/replica tests instead of booting a fresh sqld per test.
-          sqld_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-          sqld --db-path "$sqld_dir/data.sqld" --http-listen-addr "127.0.0.1:${sqld_port}" --no-welcome >"$sqld_dir/sqld.log" 2>&1 &
-          sqld_pid=$!
-          ready=0
-          for _ in $(seq 1 300); do
-            if curl -fsS "http://127.0.0.1:${sqld_port}/health" >/dev/null 2>&1; then
-              ready=1
-              break
-            fi
-            if ! kill -0 "$sqld_pid" 2>/dev/null; then
-              echo "store-cli-libsql: shared sqld exited early" >&2
-              cat "$sqld_dir/sqld.log" >&2 || true
-              exit 1
-            fi
-            sleep 0.05
-          done
-          if [ "$ready" -ne 1 ]; then
-            echo "store-cli-libsql: shared sqld did not answer /health" >&2
-            cat "$sqld_dir/sqld.log" >&2 || true
-            exit 1
-          fi
-          export VCI_TEST_LIBSQL_URL="http://127.0.0.1:${sqld_port}"
-
-          fail=0
-          timeout_test="a_libsql_server_that_never_answers_fails_open_in_time"
-          warm_skip=""
-          if [ "${VCI_GO_OVERLAY_WARM:-0}" != "1" ]; then
-            # Run one short libSQL test alone first so the vci-overlaid Go stdlib
-            # is compiled once into GOCACHE instead of colliding with the timeout
-            # test or parallel worker pool.
-            warm_skip="libsql_has_nothing_to_fetch_or_push"
-            "$bin" --exact "$warm_skip" || fail=1
-          fi
-
-          # Partition the 20 libSQL tests in one --list pass into strictly
-          # disjoint LPT buckets:
-          # - timeout (4 tests, --test-threads=1): the sleeping fail-open
-          #   timeout test paired with three fast non-heavy checks (~11-12 s)
-          # - heavy (4 tests, --test-threads=4): all 3 supersedes_and_prunes +
-          #   remote_reads_newer_candidates start together at t=0 (1 wave)
-          # - mid (4 tests, --test-threads=2): 3 runs_plans_and_explains +
-          #   write-block admin sqld (2 waves of 2, avoiding sqld write-lock
-          #   contention with heavy at t=0)
-          # - fast (8 tests, --test-threads=4, nice -n 5): remaining 8 fast
-          #   tests (2 waves of 4 instead of 3) without starving heavy/mid.
-          python3 - "$bin" "$bucket_dir" "$timeout_test" "$warm_skip" <<'PY'
-          import os, subprocess, sys
-
-          exe, bucket_dir, timeout_test, warm_skip = sys.argv[1:5]
-          out = subprocess.check_output([exe, "--list"], text=True)
-          libsql_extra = {"a_shared_input_manifest_the_store_refuses_is_not_relied_on"}
-          timeout_tail = {
-              "a_2_8_binary_fails_open_on_a_format_3_libsql_namespace",
-              "a_2_8_binary_fails_open_on_a_format_3_libsql_replica",
-              "a_shared_input_manifest_the_store_refuses_is_not_relied_on",
-          }
-          heavy = {
-              "libsql_remote_supersedes_and_prunes",
-              "libsql_replica_supersedes_and_prunes",
-              "libsql_supersedes_and_prunes",
-              "libsql_remote_reads_newer_candidates_after_an_inputs_failure",
-          }
-          mid = {
-              "a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code",
-              "libsql_remote_runs_plans_and_explains",
-              "libsql_replica_runs_plans_and_explains",
-              "libsql_runs_plans_and_explains",
-          }
-          buckets = {"timeout": [timeout_test], "heavy": [], "mid": [], "fast": []}
-          for line in out.splitlines():
-              if not line.endswith(": test"):
-                  continue
-              name = line[:-6]
-              if "libsql" not in name and name not in libsql_extra:
-                  continue
-              if name == timeout_test or (warm_skip and name == warm_skip):
-                  continue
-              if name in timeout_tail:
-                  buckets["timeout"].append(name)
-              elif name in heavy:
-                  buckets["heavy"].append(name)
-              elif name in mid:
-                  buckets["mid"].append(name)
-              else:
-                  buckets["fast"].append(name)
-          for key, items in buckets.items():
-              with open(os.path.join(bucket_dir, key), "w", encoding="utf-8") as f:
-                  for item in items:
-                      f.write(item + "\n")
-          PY
-
-          mapfile -t timeout_bucket < "$bucket_dir/timeout"
-          mapfile -t heavy < "$bucket_dir/heavy"
-          mapfile -t mid < "$bucket_dir/mid"
-          mapfile -t fast < "$bucket_dir/fast"
-
-          "$bin" --exact "${timeout_bucket[@]}" --test-threads=1 >"$out_timeout" 2>&1 &
-          p_timeout=$!
-          p_heavy=""
-          if [ "${#heavy[@]}" -gt 0 ]; then
-            "$bin" --exact "${heavy[@]}" --test-threads=4 >"$out_heavy" 2>&1 &
-            p_heavy=$!
-          fi
-          p_mid=""
-          if [ "${#mid[@]}" -gt 0 ]; then
-            "$bin" --exact "${mid[@]}" --test-threads=2 >"$out_mid" 2>&1 &
-            p_mid=$!
-          fi
-          p_fast=""
-          if [ "${#fast[@]}" -gt 0 ]; then
-            nice -n 5 "$bin" --exact "${fast[@]}" --test-threads=4 >"$out_fast" 2>&1 &
-            p_fast=$!
-          fi
-
-          wait "$p_timeout" || fail=1
-          cat "$out_timeout"
-          if [ -n "$p_heavy" ]; then
-            wait "$p_heavy" || fail=1
-            cat "$out_heavy"
-          fi
-          if [ -n "$p_mid" ]; then
-            wait "$p_mid" || fail=1
-            cat "$out_mid"
-          fi
-          if [ -n "$p_fast" ]; then
-            wait "$p_fast" || fail=1
-            cat "$out_fast"
-          fi
-          exit "$fail"
+        run: scripts/ci-bg.sh start store-cli-libsql-tests -- scripts/ci-store-cli-libsql-tests.sh
+      - uses: actions/cache/save@v4
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            target/debug/vci
+            target/debug/.vci-ci-store-backends
+          key: ${{ steps.bins-key.outputs.key }}
+      - name: Wait for libSQL store end to end
+        run: scripts/ci-bg.sh wait store-cli-libsql-tests
       - uses: actions/cache/save@v4
         if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
         continue-on-error: true
