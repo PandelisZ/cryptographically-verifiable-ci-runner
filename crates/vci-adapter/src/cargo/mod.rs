@@ -1168,6 +1168,7 @@ impl ReceiptSharedGuard {
         Self(prev)
     }
 
+    #[cfg(test)]
     fn current_for(project_dir: &Utf8Path, env: &ChildEnv) -> Option<Arc<SharedEnvCtx>> {
         RECEIPT_SHARED.with(|slot| {
             let borrow = slot.borrow();
@@ -1894,17 +1895,18 @@ impl CargoAdapter {
         if let Some(ws) = workspace::try_load_direct_workspace(self, env, &ctx) {
             return Ok(ws);
         }
-        let mut cache_key = if self.cache_bucket_has_dir(env, CARGO_WORKSPACE_CACHE_BUCKET) {
-            let key = self.workspace_cache_key_with_ctx(env, &ctx);
-            if let Some(k) = &key
-                && let Some(ws) = self.read_workspace_cache(k, env)
-            {
-                return Ok(ws);
-            }
-            Some(key)
-        } else {
-            None
-        };
+        let mut cache_key =
+            if self.cache_bucket_has_dir_with_ctx(env, &ctx, CARGO_WORKSPACE_CACHE_BUCKET, false) {
+                let key = self.workspace_cache_key_with_ctx(env, &ctx);
+                if let Some(k) = &key
+                    && let Some(ws) = self.read_workspace_cache(k, env)
+                {
+                    return Ok(ws);
+                }
+                Some(key)
+            } else {
+                None
+            };
 
         let direct = ctx.direct_toolchain(env);
         let cargo_bin: &OsStr = if let Some(d) = direct {
@@ -2437,6 +2439,10 @@ impl CargoAdapter {
             return Ok(vec![]);
         }
         let _s = vci_core::span!(info, "vci.cargo.clean", packages = pkgs.len());
+        if !force && let Some(block) = self.try_fast_clean(pkgs, env, ctx) {
+            lock(&ctx.cleaned).extend(pkgs.iter().cloned());
+            return Ok(block);
+        }
         let mut cmd = self.direct_cargo_cmd(env, ctx);
         cmd.args(["clean", "--locked", "--target-dir"])
             .arg(ctx.target_dir.as_str());
@@ -2452,6 +2458,307 @@ impl CargoAdapter {
         let mut block = format!("vci: {}\n", describe(&cmd)).into_bytes();
         block.extend_from_slice(&out.stderr);
         Ok(block)
+    }
+
+    /// Fail-closed in-process equivalent of `cargo clean --locked --target-dir <dir> -p <pkg>...`
+    /// for standard host debug builds of simple workspace library/test packages.
+    ///
+    /// Returns `None` (falling back to spawning `cargo clean -p`) on any
+    /// ambiguity: custom `VCI_CARGO`, `has_build_dir`, cross-target build,
+    /// non-workspace or ambiguous lockfile package name, build script,
+    /// proc-macro, bin/example/bench/cdylib/dylib/staticlib target, unexpected
+    /// file/dir/symlink under `target_dir` or `target_dir/debug`, contended
+    /// `.cargo-lock`, or any I/O error. Two-phase scan-then-delete ensures no
+    /// partial mutation if any check fails.
+    fn try_fast_clean(
+        &self,
+        pkgs: &BTreeSet<(String, String)>,
+        env: &ChildEnv,
+        ctx: &RunCtx,
+    ) -> Option<Vec<u8>> {
+        if ctx.has_build_dir || self.cargo != "cargo" {
+            return None;
+        }
+        if Self::child_var(env, "CARGO_BUILD_TARGET").is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+        let mut fp_stems: BTreeSet<String> = BTreeSet::new();
+        let mut crate_stems: BTreeSet<String> = BTreeSet::new();
+        let mut clean_names: BTreeSet<&str> = BTreeSet::new();
+        for (name, ver) in pkgs {
+            clean_names.insert(name.as_str());
+            // Fail closed if any non-workspace package in Cargo.lock shares this
+            // package name (its target crate name could differ from its package name).
+            if ctx
+                .lock
+                .iter()
+                .any(|l| l.name == *name && !l.source.is_empty())
+            {
+                return None;
+            }
+            let mut matched_pkg: Option<&Package> = None;
+            for &idx in ctx.members.values() {
+                let pkg = &ctx.ws.meta.packages[idx];
+                if pkg.name == *name && pkg.version == *ver {
+                    if matched_pkg.is_some() {
+                        return None;
+                    }
+                    matched_pkg = Some(pkg);
+                }
+            }
+            let pkg = matched_pkg?;
+            if pkg.targets.is_empty() {
+                return None;
+            }
+            fp_stems.insert(pkg.name.clone());
+            fp_stems.insert(pkg.name.replace('-', "_"));
+            crate_stems.insert(pkg.name.clone());
+            crate_stems.insert(pkg.name.replace('-', "_"));
+            for t in &pkg.targets {
+                if t.kind.is_empty()
+                    || t.kind
+                        .iter()
+                        .any(|k| !matches!(k.as_str(), "lib" | "rlib" | "test"))
+                {
+                    return None;
+                }
+                crate_stems.insert(t.name.clone());
+                crate_stems.insert(t.name.replace('-', "_"));
+            }
+        }
+
+        let td = ctx.target_dir.as_std_path();
+        let td_meta = std::fs::symlink_metadata(td).ok()?;
+        if td_meta.file_type().is_symlink() || !td_meta.is_dir() {
+            return None;
+        }
+        let mut has_debug = false;
+        for entry in std::fs::read_dir(td).ok()? {
+            let entry = entry.ok()?;
+            let ft = entry.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            let name = entry.file_name();
+            match name.to_str()? {
+                ".cargo-lock" | ".rustc_info.json" | "CACHEDIR.TAG" | ".vci-receipts" => {}
+                "debug" => {
+                    if !ft.is_dir() {
+                        return None;
+                    }
+                    has_debug = true;
+                }
+                "tmp" => {
+                    if !ft.is_dir() || std::fs::read_dir(entry.path()).ok()?.next().is_some() {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if !has_debug {
+            return Some(Vec::new());
+        }
+
+        let debug_dir = td.join("debug");
+        let mut has_fp = false;
+        let mut has_deps = false;
+        let mut has_inc = false;
+        let mut has_build = false;
+        let mut has_build_lock = false;
+        let mut has_artifact_lock = false;
+        for entry in std::fs::read_dir(&debug_dir).ok()? {
+            let entry = entry.ok()?;
+            let ft = entry.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            let name = entry.file_name();
+            match name.to_str()? {
+                ".cargo-lock" => {
+                    if !ft.is_file() {
+                        return None;
+                    }
+                }
+                ".cargo-build-lock" => {
+                    if !ft.is_file() {
+                        return None;
+                    }
+                    has_build_lock = true;
+                }
+                ".cargo-artifact-lock" => {
+                    if !ft.is_file() {
+                        return None;
+                    }
+                    has_artifact_lock = true;
+                }
+                ".fingerprint" => {
+                    if !ft.is_dir() {
+                        return None;
+                    }
+                    has_fp = true;
+                }
+                "deps" => {
+                    if !ft.is_dir() {
+                        return None;
+                    }
+                    has_deps = true;
+                }
+                "incremental" => {
+                    if !ft.is_dir() {
+                        return None;
+                    }
+                    has_inc = true;
+                }
+                "build" => {
+                    if !ft.is_dir() {
+                        return None;
+                    }
+                    has_build = true;
+                }
+                "examples" => {
+                    if !ft.is_dir() || std::fs::read_dir(entry.path()).ok()?.next().is_some() {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+
+        let mut locks: Vec<std::fs::File> = Vec::new();
+        for lock_name in [
+            Some(".cargo-lock"),
+            has_build_lock.then_some(".cargo-build-lock"),
+            has_artifact_lock.then_some(".cargo-artifact-lock"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(debug_dir.join(lock_name))
+                .ok()?;
+            if f.try_lock().is_err() {
+                return None;
+            }
+            locks.push(f);
+        }
+
+        let mut dirs_to_remove: Vec<PathBuf> = Vec::new();
+        let mut files_to_remove: Vec<PathBuf> = Vec::new();
+
+        if has_build {
+            let new_build_layout = has_build_lock && !has_fp && !has_deps;
+            for entry in std::fs::read_dir(debug_dir.join("build")).ok()? {
+                let entry = entry.ok()?;
+                let ft = entry.file_type().ok()?;
+                if ft.is_symlink() {
+                    return None;
+                }
+                let fname = entry.file_name();
+                let s = fname.to_str()?;
+                if matches_stem_prefix(s, &fp_stems) {
+                    // Classic build-script output dir `<pkg>-<16hex>`: fail closed.
+                    return None;
+                }
+                if clean_names.contains(s) {
+                    if !new_build_layout || !ft.is_dir() {
+                        return None;
+                    }
+                    dirs_to_remove.push(entry.path());
+                }
+            }
+        }
+
+        if has_fp {
+            for entry in std::fs::read_dir(debug_dir.join(".fingerprint")).ok()? {
+                let entry = entry.ok()?;
+                let ft = entry.file_type().ok()?;
+                if ft.is_symlink() {
+                    return None;
+                }
+                let fname = entry.file_name();
+                let s = fname.to_str()?;
+                if matches_stem_hex16_exact(s, &fp_stems) {
+                    if !ft.is_dir() {
+                        return None;
+                    }
+                    dirs_to_remove.push(entry.path());
+                }
+            }
+        }
+
+        if has_deps {
+            for entry in std::fs::read_dir(debug_dir.join("deps")).ok()? {
+                let entry = entry.ok()?;
+                let ft = entry.file_type().ok()?;
+                if ft.is_symlink() {
+                    return None;
+                }
+                let fname = entry.file_name();
+                let s = fname.to_str()?;
+                let matched = matches_stem_hex16_or_ext(s, &crate_stems)
+                    || s.strip_prefix("lib")
+                        .is_some_and(|rest| matches_stem_hex16_or_ext(rest, &crate_stems));
+                if matched {
+                    if ft.is_dir() {
+                        dirs_to_remove.push(entry.path());
+                    } else if ft.is_file() {
+                        files_to_remove.push(entry.path());
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        if has_inc {
+            for entry in std::fs::read_dir(debug_dir.join("incremental")).ok()? {
+                let entry = entry.ok()?;
+                let ft = entry.file_type().ok()?;
+                if ft.is_symlink() {
+                    return None;
+                }
+                let fname = entry.file_name();
+                let s = fname.to_str()?;
+                if matches_stem_alnum(s, &crate_stems) {
+                    if !ft.is_dir() {
+                        return None;
+                    }
+                    dirs_to_remove.push(entry.path());
+                }
+            }
+        }
+
+        for dir in &dirs_to_remove {
+            if let Err(e) = std::fs::remove_dir_all(dir)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return None;
+            }
+        }
+        for file in &files_to_remove {
+            if let Err(e) = std::fs::remove_file(file)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return None;
+            }
+        }
+        drop(locks);
+
+        let mut desc = format!(
+            "vci: clean (in-process) --target-dir {}",
+            ctx.target_dir.as_str()
+        );
+        for n in clean_names {
+            desc.push_str(" -p ");
+            desc.push_str(n);
+        }
+        desc.push('\n');
+        Some(desc.into_bytes())
     }
 
     /// What every unit of a run shares: the toolchain probe, the workspace,
@@ -2531,12 +2838,6 @@ impl CargoAdapter {
         let proxy_env = OnceLock::new();
         if !cargo_exe.1 {
             let _ = proxy_env.set(vec![]);
-        } else if let Some(direct) = self.direct_proxy_env(env, &probe.sysroot, &shared) {
-            let _ = proxy_env.set(direct);
-        } else if self.cache_bucket_has_dir(env, CARGO_PROXY_ENV_CACHE_BUCKET)
-            && let Some(cached) = self.read_proxy_env_cache(env, &probe.sysroot, &shared)
-        {
-            let _ = proxy_env.set(cached);
         }
         let cargo_home = cargo_home_inside(&repo_root, &raw);
         let mut excluded = vec![
@@ -3830,10 +4131,7 @@ fn os_str_bytes(s: &OsStr) -> Vec<u8> {
     }
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
+fn is_executable_meta(meta: &std::fs::Metadata) -> bool {
     if !meta.is_file() {
         return false;
     }
@@ -3846,6 +4144,51 @@ fn is_executable_file(path: &Path) -> bool {
     {
         true
     }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| is_executable_meta(&meta))
+}
+
+fn is_hex16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn matches_stem_prefix(name: &str, stems: &BTreeSet<String>) -> bool {
+    stems.iter().any(|stem| {
+        name.strip_prefix(stem.as_str())
+            .is_some_and(|r| r.starts_with('-'))
+    })
+}
+
+fn matches_stem_hex16_exact(name: &str, stems: &BTreeSet<String>) -> bool {
+    stems.iter().any(|stem| {
+        name.strip_prefix(stem.as_str())
+            .and_then(|r| r.strip_prefix('-'))
+            .is_some_and(is_hex16)
+    })
+}
+
+fn matches_stem_hex16_or_ext(name: &str, stems: &BTreeSet<String>) -> bool {
+    stems.iter().any(|stem| {
+        name.strip_prefix(stem.as_str())
+            .and_then(|r| r.strip_prefix('-'))
+            .is_some_and(|rest| {
+                if rest.len() == 16 {
+                    is_hex16(rest)
+                } else {
+                    rest.len() > 16 && rest.as_bytes()[16] == b'.' && is_hex16(&rest[..16])
+                }
+            })
+    })
+}
+
+fn matches_stem_alnum(name: &str, stems: &BTreeSet<String>) -> bool {
+    stems.iter().any(|stem| {
+        name.strip_prefix(stem.as_str())
+            .and_then(|r| r.strip_prefix('-'))
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
+    })
 }
 
 fn has_shims_component(path: &Path) -> bool {
@@ -4241,6 +4584,7 @@ struct SharedEnvCtx {
     early_probe_claimed: AtomicBool,
     early_probe: OnceLock<Mutex<Option<SpawnedDirectProbe>>>,
     cache_roots: OnceLock<(Vec<Utf8PathBuf>, Vec<Utf8PathBuf>)>,
+    resolved_target_dir: OnceLock<Option<Utf8PathBuf>>,
 }
 
 impl SharedEnvCtx {
@@ -4256,46 +4600,76 @@ impl SharedEnvCtx {
     ) -> Self {
         let repo_root = repo_root_of(project_dir);
         let cargo_str = Utf8PathBuf::from(cargo.to_string_lossy().into_owned());
-        let cargo_path_for_sibling = if cargo_str.components().count() > 1 {
-            Some(cargo_str)
+        let (cargo_path_for_sibling, cargo_exec_checked) = if cargo_str.components().count() > 1 {
+            (Some(cargo_str), false)
         } else {
-            CargoAdapter::child_var(env, "PATH").and_then(|path| {
-                std::env::split_paths(&path)
-                    .filter_map(|d| Utf8PathBuf::from_path_buf(d).ok())
-                    .map(|d| d.join(&cargo_str))
-                    .find(|p| p.is_file())
-            })
+            let mut found = None;
+            if let Some(path) = CargoAdapter::child_var(env, "PATH") {
+                for d in std::env::split_paths(&path) {
+                    let Ok(d) = Utf8PathBuf::from_path_buf(d) else {
+                        continue;
+                    };
+                    let p = d.join(&cargo_str);
+                    if let Ok(meta) = std::fs::metadata(p.as_std_path())
+                        && meta.is_file()
+                    {
+                        let exec_ok = p.as_std_path().is_absolute() && is_executable_meta(&meta);
+                        found = Some((p, exec_ok));
+                        break;
+                    }
+                }
+            }
+            match found {
+                Some((p, exec_ok)) => (Some(p), exec_ok),
+                None => (None, false),
+            }
         };
-        let rustc: OsString = if let Some(r) = CargoAdapter::child_var(env, "RUSTC") {
-            r.into()
-        } else {
-            cargo_path_for_sibling
-                .as_ref()
-                .and_then(|c| {
-                    let r = c.with_file_name(if c.extension() == Some("exe") {
-                        "rustc.exe"
+        let (rustc, rustc_path): (OsString, Option<PathBuf>) =
+            if let Some(r) = CargoAdapter::child_var(env, "RUSTC") {
+                let r_os: OsString = r.into();
+                let rp = resolve_executable_path(&r_os, env);
+                (r_os, rp)
+            } else if let Some(c) = cargo_path_for_sibling.as_ref() {
+                let r = c.with_file_name(if c.extension() == Some("exe") {
+                    "rustc.exe"
+                } else {
+                    "rustc"
+                });
+                if let Ok(meta) = std::fs::metadata(r.as_std_path())
+                    && meta.is_file()
+                {
+                    let r_os = OsString::from(r.as_str());
+                    let rp = if r.as_std_path().is_absolute() && is_executable_meta(&meta) {
+                        Some(r.into_std_path_buf())
                     } else {
-                        "rustc"
-                    });
-                    r.is_file().then(|| OsString::from(r.as_str()))
-                })
-                .unwrap_or_else(|| "rustc".into())
-        };
+                        resolve_executable_path(&r_os, env)
+                    };
+                    (r_os, rp)
+                } else {
+                    let r_os: OsString = "rustc".into();
+                    let rp = resolve_executable_path(&r_os, env);
+                    (r_os, rp)
+                }
+            } else {
+                let r_os: OsString = "rustc".into();
+                let rp = resolve_executable_path(&r_os, env);
+                (r_os, rp)
+            };
 
         let cargo_path = match cargo_path_for_sibling.as_ref() {
+            Some(cp) if cargo_exec_checked => Some(cp.as_std_path().to_path_buf()),
             Some(cp) if cp.as_std_path().is_absolute() && is_executable_file(cp.as_std_path()) => {
                 Some(cp.as_std_path().to_path_buf())
             }
             _ => resolve_executable_path(cargo, env),
         };
         let cargo_canon = cargo_path.as_deref().and_then(|p| {
-            (!has_shims_component(p) && is_executable_file(p))
+            (!has_shims_component(p))
                 .then(|| std::fs::canonicalize(p).ok())
                 .flatten()
         });
-        let rustc_path = resolve_executable_path(&rustc, env);
         let rustc_canon = rustc_path.as_deref().and_then(|p| {
-            (!has_shims_component(p) && is_executable_file(p))
+            (!has_shims_component(p))
                 .then(|| std::fs::canonicalize(p).ok())
                 .flatten()
         });
@@ -4321,10 +4695,23 @@ impl SharedEnvCtx {
             early_probe_claimed: AtomicBool::new(false),
             early_probe: OnceLock::new(),
             cache_roots: OnceLock::new(),
+            resolved_target_dir: OnceLock::new(),
         }
     }
 
-    fn cache_dirs(&self, env: &ChildEnv, bucket: &str, portable: bool) -> Vec<Utf8PathBuf> {
+    pub(super) fn target_dir(&self, env: &ChildEnv) -> Option<&Utf8Path> {
+        self.resolved_target_dir
+            .get_or_init(|| {
+                workspace::resolve_target_dir(
+                    &self.project_dir,
+                    env,
+                    &self.cargo_configs(env).files,
+                )
+            })
+            .as_deref()
+    }
+
+    fn cache_roots_for(&self, env: &ChildEnv, portable: bool) -> &[Utf8PathBuf] {
         const SENTINEL: &str = "_vci_cache_root_";
         let (xdg_roots, local_roots) = self.cache_roots.get_or_init(|| {
             let local: Vec<Utf8PathBuf> =
@@ -4365,8 +4752,11 @@ impl SharedEnvCtx {
             }
             (xdg, local)
         });
-        let roots = if portable { xdg_roots } else { local_roots };
-        roots
+        if portable { xdg_roots } else { local_roots }
+    }
+
+    fn cache_dirs(&self, env: &ChildEnv, bucket: &str, portable: bool) -> Vec<Utf8PathBuf> {
+        self.cache_roots_for(env, portable)
             .iter()
             .filter_map(|root| {
                 let dir = root.join(bucket);
@@ -4384,6 +4774,41 @@ impl SharedEnvCtx {
                     }
                 }
                 Some(dir)
+            })
+            .collect()
+    }
+
+    /// Return only the safe cache directories for `bucket` that already exist
+    /// as directories on disk, performing one `symlink_metadata` per root
+    /// instead of `symlink_metadata` + `is_dir()`.
+    fn cache_dirs_existing(
+        &self,
+        env: &ChildEnv,
+        bucket: &str,
+        portable: bool,
+    ) -> Vec<Utf8PathBuf> {
+        self.cache_roots_for(env, portable)
+            .iter()
+            .filter_map(|root| {
+                let dir = root.join(bucket);
+                let lmeta = std::fs::symlink_metadata(dir.as_std_path()).ok()?;
+                if lmeta.file_type().is_symlink() {
+                    let canon = std::fs::canonicalize(dir.as_std_path()).ok()?;
+                    if is_canon_inside_clone(
+                        &canon,
+                        &self.project_dir,
+                        &self.raw_project_dir,
+                        &self.repo_root,
+                    ) || !std::fs::metadata(&canon).is_ok_and(|m| m.is_dir())
+                    {
+                        return None;
+                    }
+                    Some(dir)
+                } else if lmeta.is_dir() {
+                    Some(dir)
+                } else {
+                    None
+                }
             })
             .collect()
     }
@@ -5238,6 +5663,7 @@ impl RustupFast {
 }
 
 impl RustupCtx {
+    #[cfg(test)]
     fn compute(
         project_dir: &Utf8Path,
         raw_project_dir: &Utf8Path,
@@ -5399,6 +5825,18 @@ impl ConfigCollector {
                 return;
             }
         };
+        self.visit_with_meta(p, meta, utf8_p, inside, depth, name);
+    }
+
+    fn visit_with_meta(
+        &mut self,
+        p: &Path,
+        meta: std::fs::Metadata,
+        utf8_p: Option<Utf8PathBuf>,
+        inside: bool,
+        depth: Option<usize>,
+        name: &str,
+    ) {
         let is_symlink = meta.file_type().is_symlink();
         if is_symlink {
             self.portable = false;
@@ -5483,15 +5921,27 @@ impl CargoConfigsCtx {
         {
             portable = false;
         }
-        let ch_canon_files: BTreeSet<PathBuf> = ch
+        let ch_entries: Vec<(&'static str, PathBuf, std::io::Result<std::fs::Metadata>)> = ch
             .as_ref()
             .map(|h| {
                 ["config.toml", "config"]
                     .into_iter()
-                    .filter_map(|n| std::fs::canonicalize(h.join(n)).ok())
+                    .map(|n| {
+                        let p = h.join(n);
+                        let meta = std::fs::symlink_metadata(&p);
+                        (n, p, meta)
+                    })
                     .collect()
             })
             .unwrap_or_default();
+        let ch_canon_files: BTreeSet<PathBuf> = ch_entries
+            .iter()
+            .filter_map(|(_, p, meta)| {
+                meta.as_ref()
+                    .ok()
+                    .and_then(|_| std::fs::canonicalize(p).ok())
+            })
+            .collect();
 
         let mut col = ConfigCollector {
             portable,
@@ -5535,11 +5985,18 @@ impl CargoConfigsCtx {
             }
         }
         if let Some(ch_path) = ch {
-            let ch_utf8 = Utf8PathBuf::from_path_buf(ch_path.clone()).ok();
-            for name in ["config.toml", "config"] {
-                let p = ch_path.join(name);
-                let up = ch_utf8.as_ref().map(|h| h.join(name));
-                col.visit(&p, up, false, None, name);
+            let ch_utf8 = Utf8PathBuf::from_path_buf(ch_path).ok();
+            for (name, p, meta_res) in ch_entries {
+                match meta_res {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        col.hash_ok = false;
+                    }
+                    Ok(meta) => {
+                        let up = ch_utf8.as_ref().map(|h| h.join(name));
+                        col.visit_with_meta(&p, meta, up, false, None, name);
+                    }
+                }
             }
         }
         col.hash_buf.write_bytes(b"end-cargo-configs\0");
@@ -5550,6 +6007,7 @@ impl CargoConfigsCtx {
     }
 }
 
+#[cfg(test)]
 fn hash_rustup_context(hasher: &mut Sha256, project_dir: &Utf8Path, env: &ChildEnv) -> Option<()> {
     if let Some(shared) = ReceiptSharedGuard::current_for(project_dir, env) {
         let rctx = shared.rustup_ctx(env)?;
@@ -5563,6 +6021,7 @@ fn hash_rustup_context(hasher: &mut Sha256, project_dir: &Utf8Path, env: &ChildE
     Some(())
 }
 
+#[cfg(test)]
 fn hash_cargo_configs(hasher: &mut Sha256, project_dir: &Utf8Path, env: &ChildEnv) -> Option<()> {
     if let Some(shared) = ReceiptSharedGuard::current_for(project_dir, env) {
         let (bytes, _) = shared.cargo_configs(env).hash_material.as_ref()?;
@@ -5757,18 +6216,7 @@ impl CargoAdapter {
         if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) {
             return false;
         }
-        ctx.cache_dirs(env, bucket, portable)
-            .iter()
-            .any(|d| d.is_dir())
-    }
-
-    fn cache_bucket_has_dir(&self, env: &ChildEnv, bucket: &str) -> bool {
-        if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) {
-            return false;
-        }
-        self.cache_dirs_for(env, bucket, false)
-            .iter()
-            .any(|d| d.is_dir())
+        !ctx.cache_dirs_existing(env, bucket, portable).is_empty()
     }
 
     fn direct_versions_cache_eligible(
@@ -6125,9 +6573,7 @@ impl CargoAdapter {
             .get()
             .and_then(|r| r.as_ref().ok())
             .map(|ws| ws.target_dir.clone())
-            .or_else(|| {
-                workspace::resolve_target_dir(&self.project_dir, env, &ctx.cargo_configs(env).files)
-            })?;
+            .or_else(|| ctx.target_dir(env).map(Utf8Path::to_owned))?;
         Some(
             target_dir
                 .join(VCI_TARGET_SUBDIR)
@@ -6141,13 +6587,13 @@ impl CargoAdapter {
         direct: &DirectToolchain,
         ctx: &SharedEnvCtx,
     ) -> Option<DirectTcHit> {
-        let mut dirs = ctx.cache_dirs(env, CARGO_DIRECT_TC_CACHE_BUCKET, true);
+        let mut dirs = ctx.cache_dirs_existing(env, CARGO_DIRECT_TC_CACHE_BUCKET, true);
         if let Some(in_target) = self.in_target_tc_dir(env, ctx)
             && in_target.is_dir()
         {
             dirs.push(in_target);
         }
-        if !dirs.iter().any(|d| d.is_dir()) {
+        if dirs.is_empty() {
             return None;
         }
         let (key, sysroot_stat) = self.direct_tc_cache_key(env, direct, ctx)?;
@@ -6351,7 +6797,7 @@ impl CargoAdapter {
         let cap_cache_dirs = if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) {
             vec![]
         } else {
-            self.cache_dirs_for(env, CARGO_RUSTUP_CAP_CACHE_BUCKET, true)
+            ctx.cache_dirs(env, CARGO_RUSTUP_CAP_CACHE_BUCKET, true)
         };
         let var = |k: &str| Self::child_var(env, k);
         let raw = |k: &str| Self::child_var_raw(env, k);
@@ -6451,31 +6897,17 @@ impl CargoAdapter {
         self.proxy_env_cached_with_ctx(env, sysroot, &ctx)
     }
 
-    fn read_proxy_env_cache(
-        &self,
-        env: &ChildEnv,
-        sysroot: &Utf8Path,
-        ctx: &SharedEnvCtx,
-    ) -> Option<Vec<(String, String)>> {
-        let key = self.proxy_env_cache_key_with_ctx(env, sysroot, ctx)?;
-        let dirs = self.cache_dirs_for(env, CARGO_PROXY_ENV_CACHE_BUCKET, key.portable);
-        let entry = read_checked_cache::<CargoProxyEnvCacheEntry>(&dirs, &key.key)?;
-        if entry.sysroot == sysroot.as_str()
-            && stat_fingerprint(Path::new(&entry.sysroot)).as_ref() == Some(&entry.sysroot_stat)
-        {
-            Some(entry.proxy_env)
-        } else {
-            None
-        }
-    }
-
     fn resolve_proxy_env<'a>(&self, env: &ChildEnv, ctx: &'a RunCtx) -> &'a [(String, String)] {
         ctx.proxy_env
             .get_or_init(|| {
-                if ctx.cargo_exe.1 {
-                    self.proxy_env_cached_with_ctx(env, &ctx.probe.sysroot, &ctx.shared_ctx)
-                } else {
+                if !ctx.cargo_exe.1 {
                     vec![]
+                } else if let Some(direct) =
+                    self.direct_proxy_env(env, &ctx.probe.sysroot, &ctx.shared_ctx)
+                {
+                    direct
+                } else {
+                    self.proxy_env_cached_with_ctx(env, &ctx.probe.sysroot, &ctx.shared_ctx)
                 }
             })
             .as_slice()
@@ -6489,7 +6921,7 @@ impl CargoAdapter {
     ) -> Vec<(String, String)> {
         let key = self.proxy_env_cache_key_with_ctx(env, sysroot, ctx);
         if let Some(ref k) = key {
-            let dirs = self.cache_dirs_for(env, CARGO_PROXY_ENV_CACHE_BUCKET, k.portable);
+            let dirs = ctx.cache_dirs(env, CARGO_PROXY_ENV_CACHE_BUCKET, k.portable);
             if let Some(entry) = read_checked_cache::<CargoProxyEnvCacheEntry>(&dirs, &k.key)
                 && entry.sysroot == sysroot.as_str()
                 && stat_fingerprint(Path::new(&entry.sysroot)).as_ref() == Some(&entry.sysroot_stat)
@@ -6516,7 +6948,7 @@ impl CargoAdapter {
                     contains_clone_path(v, &self.project_dir, &self.raw_project_dir, repo_root)
                 });
             if !leaks_clone {
-                let dirs = self.cache_dirs_for(env, CARGO_PROXY_ENV_CACHE_BUCKET, k.portable);
+                let dirs = ctx.cache_dirs(env, CARGO_PROXY_ENV_CACHE_BUCKET, k.portable);
                 let entry = CargoProxyEnvCacheEntry {
                     sysroot: sysroot.to_string(),
                     sysroot_stat,
@@ -8892,5 +9324,240 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             parse_sysroot_and_cfg(&String::from_utf8(live_syscfg.stdout).unwrap()).unwrap();
         assert_eq!(probe.sysroot, live_sysroot);
         assert_eq!(probe.versions.rust_cfg, live_cfg);
+    }
+
+    #[test]
+    fn fast_clean_removes_exact_artifacts_catches_older_mtime_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let ws = root.join("ws");
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join("core_dep/src")).unwrap();
+        std::fs::create_dir_all(ws.join("app/src")).unwrap();
+        std::fs::create_dir_all(ws.join("app/tests")).unwrap();
+        std::fs::create_dir_all(ws.join("unrelated/src")).unwrap();
+        std::fs::create_dir_all(ws.join("with_build/src")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"core_dep\", \"app\", \"unrelated\", \"with_build\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("core_dep/Cargo.toml"),
+            "[package]\nname = \"core_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("core_dep/src/lib.rs"),
+            "pub fn answer() -> u32 { 42 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore_dep = { path = \"../core_dep\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("app/src/lib.rs"),
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() { assert_eq!(core_dep::answer(), 42); }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("app/tests/integ.rs"),
+            "#[test]\nfn integ_ok() { assert_eq!(core_dep::answer(), 42); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("unrelated/Cargo.toml"),
+            "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("unrelated/src/lib.rs"),
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn u() { assert_eq!(1 + 1, 2); }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("with_build/Cargo.toml"),
+            "[package]\nname = \"with_build\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("with_build/build.rs"),
+            "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("with_build/src/lib.rs"),
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn wb() { assert!(true); }\n}\n",
+        )
+        .unwrap();
+
+        assert!(
+            Command::new("cargo")
+                .args(["generate-lockfile", "--manifest-path"])
+                .arg(ws.join("Cargo.toml").as_str())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let mut base_vars: Vec<(OsString, OsString)> = Vec::new();
+        for k in ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME"] {
+            if let Some(v) = std::env::var_os(k) {
+                base_vars.push((k.into(), v));
+            }
+        }
+        base_vars.push(("XDG_CACHE_HOME".into(), xdg.as_str().into()));
+        // Disable build receipts so every run exercises clean() + rebuild.
+        base_vars.push(("VCI_CARGO_BUILD_CACHE".into(), "0".into()));
+        let env: ChildEnv = Some(base_vars.clone());
+
+        let a = CargoAdapter::new(&ws);
+        // 1) Initial build populates target/vci/debug for all packages.
+        let out1 = a
+            .run_collect(
+                &[
+                    "app#lib".into(),
+                    "app#test:integ".into(),
+                    "unrelated#lib".into(),
+                    "with_build#lib".into(),
+                ],
+                &env,
+            )
+            .unwrap();
+        assert_eq!(out1.exit_code, Some(0));
+
+        // 2) Fast clean removes app + core_dep artifacts while preserving unrelated.
+        let ctx = a.run_ctx(&env).unwrap();
+        let target_pkgs: BTreeSet<(String, String)> = [
+            ("app".into(), "0.1.0".into()),
+            ("core_dep".into(), "0.1.0".into()),
+        ]
+        .into_iter()
+        .collect();
+        let block = a
+            .try_fast_clean(&target_pkgs, &env, &ctx)
+            .expect("simple lib+test packages must use in-process fast clean");
+        assert!(
+            String::from_utf8_lossy(&block).contains("clean (in-process)"),
+            "expected in-process clean marker, got: {}",
+            String::from_utf8_lossy(&block)
+        );
+        // Verify zero app/core_dep/integ entries remain across whichever layout
+        // Cargo used (classic `.fingerprint`+`deps` or build-dir-v2 `build/<pkg>`),
+        // while unrelated artifacts remain intact.
+        let debug = ctx.target_dir.join("debug");
+        let mut saw_unrelated = false;
+        for sub in [".fingerprint", "deps", "build", "incremental"] {
+            let sub_path = debug.join(sub);
+            if !sub_path.is_dir() {
+                continue;
+            }
+            let names: Vec<String> = std::fs::read_dir(&sub_path)
+                .unwrap()
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .collect();
+            for n in &names {
+                assert!(
+                    n != "app"
+                        && n != "core_dep"
+                        && !n.starts_with("app-")
+                        && !n.starts_with("libapp-")
+                        && !n.starts_with("core_dep-")
+                        && !n.starts_with("libcore_dep-")
+                        && !n.starts_with("integ-"),
+                    "stale entry {n} survived fast clean in {sub}"
+                );
+            }
+            if names.iter().any(|n| n.contains("unrelated")) {
+                saw_unrelated = true;
+            }
+        }
+        assert!(
+            saw_unrelated,
+            "unrelated artifacts must survive scoped fast clean"
+        );
+
+        // 3) Fail-closed guards:
+        //    a) Package with custom-build (build.rs) fails closed to None.
+        let wb_pkgs: BTreeSet<(String, String)> = [("with_build".into(), "0.1.0".into())]
+            .into_iter()
+            .collect();
+        assert!(
+            a.try_fast_clean(&wb_pkgs, &env, &ctx).is_none(),
+            "package with build.rs must fail closed"
+        );
+        //    b) CARGO_BUILD_TARGET set fails closed.
+        let mut cross_vars = base_vars.clone();
+        cross_vars.push((
+            "CARGO_BUILD_TARGET".into(),
+            "x86_64-unknown-linux-gnu".into(),
+        ));
+        let cross_env: ChildEnv = Some(cross_vars);
+        assert!(
+            a.try_fast_clean(&target_pkgs, &cross_env, &ctx).is_none(),
+            "CARGO_BUILD_TARGET must fail closed"
+        );
+        //    c) Unexpected file in debug/ fails closed.
+        let stray = debug.join("unexpected-artifact");
+        std::fs::write(&stray, b"stray").unwrap();
+        assert!(
+            a.try_fast_clean(&target_pkgs, &env, &ctx).is_none(),
+            "unexpected entry in debug/ must fail closed"
+        );
+        std::fs::remove_file(&stray).unwrap();
+        //    d) Symlink inside artifact dir fails closed WITHOUT deleting any other file.
+        #[cfg(unix)]
+        {
+            let unrelated_pkgs: BTreeSet<(String, String)> =
+                [("unrelated".into(), "0.1.0".into())].into_iter().collect();
+            let art_dir = if debug.join("deps").is_dir() {
+                debug.join("deps")
+            } else {
+                debug.join("build")
+            };
+            let sym = art_dir.join("stray-symlink");
+            std::os::unix::fs::symlink(ws.join("Cargo.toml"), &sym).unwrap();
+            assert!(
+                a.try_fast_clean(&unrelated_pkgs, &env, &ctx).is_none(),
+                "symlink in artifact dir must fail closed"
+            );
+            std::fs::remove_file(&sym).unwrap();
+            assert!(
+                std::fs::read_dir(&art_dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .any(|n| n.contains("unrelated")),
+                "fail-closed scan must not partially delete unrelated artifacts"
+            );
+        }
+
+        // 4) Cryptographic soundness: rebuild after clean, then mutate core_dep with an
+        //    OLDER mtime (`touch -t 202001010000`); run_collect MUST rebuild and fail.
+        let out2 = a
+            .run_collect(&["app#lib".into(), "app#test:integ".into()], &env)
+            .unwrap();
+        assert_eq!(out2.exit_code, Some(0));
+
+        let core_lib = ws.join("core_dep/src/lib.rs");
+        std::fs::write(&core_lib, "pub fn answer() -> u32 { 99 }\n").unwrap();
+        assert!(
+            Command::new("touch")
+                .args(["-t", "202001010000", core_lib.as_str()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let a2 = CargoAdapter::new(&ws);
+        let out3 = a2.run_collect(&["app#lib".into()], &env).unwrap();
+        assert_ne!(
+            out3.exit_code,
+            Some(0),
+            "app#lib must fail after older-mtime edit to core_dep under fast clean"
+        );
     }
 }

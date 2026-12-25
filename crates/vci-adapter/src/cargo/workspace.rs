@@ -175,8 +175,7 @@ pub(crate) fn try_load_direct_workspace(
             return None;
         }
 
-        let cfg_files = &ctx.cargo_configs(env).files;
-        let target_dir = resolve_target_dir(root, env, cfg_files)?;
+        let target_dir = ctx.target_dir(env)?.to_owned();
 
         let root_manifest_path = root.join("Cargo.toml");
         if !is_regular_file_no_symlink(root_manifest_path.as_std_path()) {
@@ -243,6 +242,7 @@ pub(crate) fn try_load_direct_workspace(
                 ws_deps,
                 &member_dir_set,
                 is_standalone,
+                true,
             )?;
             if !seen_ids.insert(pkg.id.clone()) {
                 return None;
@@ -415,6 +415,7 @@ fn resolve_workspace_members(
     Some(members.into_iter().collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_member_package(
     ws_root: &Utf8Path,
     pkg_dir: &Utf8Path,
@@ -423,6 +424,7 @@ fn parse_member_package(
     ws_deps: Option<&toml::Table>,
     member_dirs: &BTreeSet<Utf8PathBuf>,
     is_standalone: bool,
+    manifest_already_checked: bool,
 ) -> Option<(Package, Option<Vec<u8>>)> {
     let manifest_path = pkg_dir.join("Cargo.toml");
     let owned_table: toml::Table;
@@ -433,7 +435,8 @@ fn parse_member_package(
             t
         }
         None => {
-            if !is_regular_file_no_symlink(manifest_path.as_std_path()) {
+            if !manifest_already_checked && !is_regular_file_no_symlink(manifest_path.as_std_path())
+            {
                 return None;
             }
             let text = std::fs::read_to_string(manifest_path.as_std_path()).ok()?;
@@ -1311,7 +1314,7 @@ fn scan_auto_target_dir(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
         Err(_) => return None,
     }
-    if !no_symlinks_under(pkg_dir, &dir) {
+    if dir_rel.contains('/') && !no_symlinks_under(pkg_dir, &dir) {
         return None;
     }
 
