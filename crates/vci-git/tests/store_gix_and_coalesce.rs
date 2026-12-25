@@ -2848,3 +2848,96 @@ fn direct_local_fetch_and_push_parity_wal_fsck_and_fallbacks() {
     }
     git(&bare, &["fsck", "--full"]);
 }
+
+/// Raising the direct local push cap (`MAX_OBJECTS = 16_384`, `MAX_BYTES = 16 MiB`)
+/// lets a >4,096-object push (~4,500+ distinct objects) complete directly via
+/// `direct_local_push_pack` with clean `git fsck --full --no-dangling`, while
+/// fail-closed fallback still works cleanly when `receive.fsckObjects = true`.
+#[test]
+fn direct_local_push_handles_over_4096_objects_and_falls_back_on_fsck_objects() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let bare = tmp.path().join("remote.git");
+    git(
+        tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+
+    let c1 = tmp.path().join("c1");
+    git(
+        tmp.path(),
+        &["clone", "-q", bare.to_str().unwrap(), c1.to_str().unwrap()],
+    );
+    git(&c1, &["config", "user.name", "Test"]);
+    git(&c1, &["config", "user.email", "test@example.com"]);
+    std::fs::write(c1.join("README"), "init\n").unwrap();
+    git(&c1, &["add", "README"]);
+    git(&c1, &["commit", "-q", "-m", "init"]);
+    git(&c1, &["push", "-q", "-u", "origin", "HEAD"]);
+
+    let r1 = open_repo(&c1);
+    let s1 = AttestStore::new(&r1);
+    // 520 distinct 3-level paths with unique payloads produce >4,500 Git objects
+    // (above the legacy 4,096 cap, well within the new 16,384 cap).
+    {
+        let b = s1.batch().unwrap();
+        for i in 0..520u32 {
+            let unit = format!("pkg/g{i:04}/sub{i:04}/u{i:04}.test.ts");
+            let payload = format!("{{\"ok\":true,\"id\":{i},\"pad\":\"{:08x}\"}}", i);
+            s1.put(&unit, SIGNER, &format!("{i:064x}"), payload.as_bytes())
+                .unwrap();
+        }
+        assert!(b.finish().unwrap().is_empty());
+    }
+    assert_eq!(
+        s1.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    let obj_count: usize = git(&bare, &["rev-list", "--objects", "refs/meta/main"])
+        .lines()
+        .count();
+    assert!(
+        obj_count > 4096,
+        "test must exceed legacy 4,096 object cap (got {obj_count})"
+    );
+    git(&bare, &["fsck", "--full", "--no-dangling"]);
+    git(&c1, &["fsck", "--full", "--no-dangling"]);
+
+    // Verify a fresh clone fetches all 520 rows cleanly.
+    let c2 = tmp.path().join("c2");
+    git(
+        tmp.path(),
+        &["clone", "-q", bare.to_str().unwrap(), c2.to_str().unwrap()],
+    );
+    let r2 = open_repo(&c2);
+    let s2 = AttestStore::new(&r2);
+    assert!(s2.fetch(Some("origin")).unwrap().found);
+    assert_eq!(s2.list(None).unwrap().len(), 520);
+
+    // Fail-closed fallback when remote has `receive.fsckObjects = true`:
+    // direct local push declines and falls back to `git push` seamlessly.
+    git(&bare, &["config", "receive.fsckObjects", "true"]);
+    s1.put(
+        "pkg/fallback/u999.test.ts",
+        SIGNER,
+        &format!("{:064x}", 999),
+        b"{\"ok\":true}",
+    )
+    .unwrap();
+    assert_eq!(
+        s1.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+    assert!(s2.fetch(Some("origin")).unwrap().found);
+    assert_eq!(s2.list(None).unwrap().len(), 521);
+
+    drop(r1);
+    drop(r2);
+    for dir in [&c1, &c2] {
+        let wal = std::fs::metadata(dir.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len());
+        assert_eq!(wal, 0, "WAL must be 0 B in {}", dir.display());
+        git(dir, &["fsck", "--full", "--no-dangling"]);
+    }
+    git(&bare, &["fsck", "--full", "--no-dangling"]);
+}

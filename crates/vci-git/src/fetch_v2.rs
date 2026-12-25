@@ -149,8 +149,8 @@ pub(crate) fn try_local_push(
     sync: bool,
 ) -> Option<DirectPushOutcome> {
     const ZERO_OID: &str = "0000000000000000000000000000000000000000";
-    const MAX_PUSH_OBJECTS: usize = 4096;
-    const MAX_PUSH_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_PUSH_OBJECTS: usize = 16_384;
+    const MAX_PUSH_BYTES: usize = 16 * 1024 * 1024;
 
     if std::env::var("VCI_COALESCE_FETCH").ok().as_deref() == Some("0")
         || std::env::var("VCI_DIRECT_LOCAL_PUSH").ok().as_deref() == Some("0")

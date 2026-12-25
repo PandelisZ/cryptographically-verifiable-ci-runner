@@ -8283,8 +8283,8 @@ pub(crate) fn direct_local_push_pack(
     use std::io::Write as _;
 
     const MAX_COMMITS: usize = 256;
-    const MAX_OBJECTS: usize = 4096;
-    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_OBJECTS: usize = 16_384;
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
 
     if has_scrubbed_git_env()
         || pushed == ZERO_OID

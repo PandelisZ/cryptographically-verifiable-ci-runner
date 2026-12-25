@@ -470,6 +470,13 @@ const FETCH_BLOB_PARALLEL_MIN: usize = 4000;
 /// a round trip of its own, and a failure of that fetch is not the
 /// envelopes'.
 const PREFETCH_MANIFESTS_AND_OBJECTS_MAX: usize = 256;
+/// Minimum bulk-remove item count before an idle warm `git-meta.sqlite` batch
+/// stages its mutations in a sibling copy (`journal_mode = MEMORY;
+/// locking_mode = EXCLUSIVE`) instead of double-writing WAL + checkpoint.
+const STAGED_WARM_BATCH_MIN_ITEMS: usize = 64;
+/// Upper bound on live `git-meta.sqlite` size eligible for staged warm-batch
+/// copy-on-write so copying stays sub-millisecond and bounded in disk space.
+const STAGED_WARM_BATCH_MAX_DB_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum number of `beside` blobs coalesced into the primary blob fetch
 /// ([`AttestStore::fetch_blobs_beside`]) instead of spawning a second
 /// concurrent `git fetch`. On failure, `fetch_blobs_beside` falls back to
@@ -933,6 +940,12 @@ struct BatchConns {
     /// durable checkpoint so concurrent openers never observe an uninitialized
     /// database.
     session_lock: Option<std::fs::File>,
+    /// Sibling staged copy for bulk-remove batches on an idle warm DB:
+    /// mutations run directly in `journal_mode = OFF; locking_mode = EXCLUSIVE`
+    /// without WAL double-write, then publish atomically via
+    /// [`AttestStore::publish_staged_warm_batch`] after re-verifying the live
+    /// DB stamp and absence of `-wal`/`-shm` sidecars.
+    staged: Option<(tempfile::NamedTempFile, LiveDbStamp)>,
     /// Batches opened on this thread and not finished (an inner one joins
     /// the outer).
     depth: usize,
@@ -968,6 +981,7 @@ struct BatchSession<'a, 'r> {
     session: &'a mut Option<std::rc::Rc<Session>>,
     cover_trigger_dropped: &'a mut bool,
     pending_rm_logs: &'a mut Vec<(String, String, String)>,
+    is_staged: bool,
 }
 
 impl BatchSession<'_, '_> {
@@ -1115,6 +1129,67 @@ fn all_verified_in_prefetch_pack(common_dir: &std::path::Path, oids: &BTreeSet<S
     };
     crate::gix_read::pack_dir_signature_for_common_dir(common_dir)
         .is_some_and(|live| live == expected_sig)
+}
+
+fn verified_in_prefetch_pack(
+    common_dir: &std::path::Path,
+    oids: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    if oids.is_empty() {
+        return BTreeSet::new();
+    }
+    let (expected_sig, matched) = {
+        let Ok(guard) = VERIFIED_PREFETCH_PACK.lock() else {
+            return BTreeSet::new();
+        };
+        let Some(entry) = guard.as_ref() else {
+            return BTreeSet::new();
+        };
+        if entry.common_dir != common_dir {
+            return BTreeSet::new();
+        }
+        let matched: BTreeSet<String> = oids
+            .iter()
+            .filter(|o| entry.oids.contains(*o))
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            return BTreeSet::new();
+        }
+        (entry.pack_sig.clone(), matched)
+    };
+    if crate::gix_read::pack_dir_signature_for_common_dir(common_dir)
+        .is_some_and(|live| live == expected_sig)
+    {
+        matched
+    } else {
+        BTreeSet::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveDbStamp {
+    file_id: Option<(u64, u64)>,
+    db_len: u64,
+    db_change_counter: u32,
+}
+
+fn read_live_db_stamp(path: &Utf8Path) -> Option<LiveDbStamp> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path.as_std_path()).ok()?;
+    let meta = file.metadata().ok()?;
+    let db_len = meta.len();
+    if db_len < 28 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(24)).ok()?;
+    let mut cc = [0u8; 4];
+    file.read_exact(&mut cc).ok()?;
+    Some(LiveDbStamp {
+        file_id: sqlite_file_id_from_meta(&meta),
+        db_len,
+        db_change_counter: u32::from_be_bytes(cc),
+    })
 }
 
 type IncrementalPushCheck = (bool, Option<(String, BTreeSet<String>)>);
@@ -1739,6 +1814,7 @@ impl BatchGuard {
             email,
             db: Some((path, db)),
             session_lock: _session_lock,
+            staged,
             open,
             sync_deferred,
             stamps,
@@ -1789,6 +1865,40 @@ impl BatchGuard {
         }
         invalidate_hydrate_cache(Some(&path));
         AttestStore::clear_ro_scope();
+        if let Some((tmp, pre_stamp)) = staged {
+            let outcome = match sqlite_vacuum_plan(&db) {
+                Ok(Some((before, true))) => {
+                    let vacuumed = (|| -> rusqlite::Result<(u64, u64)> {
+                        let mut stmt = db.prepare("PRAGMA incremental_vacuum")?;
+                        let mut rows = stmt.query([])?;
+                        while rows.next()?.is_some() {}
+                        let page = db
+                            .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))?
+                            .max(0) as u64;
+                        let pages = db
+                            .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))?
+                            .max(0) as u64;
+                        Ok((before, pages * page))
+                    })();
+                    match vacuumed {
+                        Ok(sizes) => BatchCompactOutcome::Done(Some(sizes)),
+                        Err(_) => BatchCompactOutcome::NeedsStoreCompact(None),
+                    }
+                }
+                Ok(Some((_, false))) => BatchCompactOutcome::NeedsStoreCompact(None),
+                Ok(None) => BatchCompactOutcome::Done(None),
+                Err(_) => BatchCompactOutcome::NeedsStoreCompact(None),
+            };
+            AttestStore::publish_staged_warm_batch(
+                db,
+                tmp,
+                &path,
+                pre_stamp,
+                store_sync_mode() != "OFF",
+            )?;
+            invalidate_hydrate_cache(Some(&path));
+            return Ok((warnings, outcome));
+        }
         let _ = db.busy_timeout(Duration::from_millis(100));
         let outcome = match sqlite_vacuum_plan(&db) {
             Ok(Some((before, true))) => {
@@ -1897,6 +2007,7 @@ impl BatchGuard {
             email,
             db: Some((path, db)),
             session_lock: _session_lock,
+            staged,
             open,
             sync_deferred,
             stamps,
@@ -1912,11 +2023,13 @@ impl BatchGuard {
             return Err(GitError::Store(why));
         }
         if !open {
-            let _ = db.set_db_config(
-                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-                true,
-            );
-            AttestStore::stash_rw(path, db);
+            if staged.is_none() {
+                let _ = db.set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    true,
+                );
+                AttestStore::stash_rw(path, db);
+            }
             return Ok(Vec::new());
         }
         let _s = vci_core::span!(
@@ -1951,6 +2064,18 @@ impl BatchGuard {
             return Err(write_err(e));
         }
         invalidate_hydrate_cache(Some(&path));
+        if let Some((tmp, pre_stamp)) = staged {
+            AttestStore::clear_ro_scope();
+            AttestStore::publish_staged_warm_batch(
+                db,
+                tmp,
+                &path,
+                pre_stamp,
+                store_sync_mode() != "OFF",
+            )?;
+            invalidate_hydrate_cache(Some(&path));
+            return Ok(warnings);
+        }
         if checkpoint {
             // Empty the write-ahead log (best effort, waiting briefly for
             // readers), as the SQLite store does when it closes: the one
@@ -2029,6 +2154,26 @@ fn current_is(
     Ok(match row {
         None => false,
         Some((_, vt, _, _)) if vt != "string" => false,
+        Some((value, _, true, false)) if session.is_staged => {
+            let oid = value.trim();
+            if is_oid(oid) {
+                let mut oids = BTreeSet::new();
+                oids.insert(oid.to_owned());
+                session
+                    .store
+                    .read_blobs(&oids)
+                    .ok()
+                    .and_then(|blobs| {
+                        blobs
+                            .get(oid)
+                            .map(|b| unwrap_stored_string(stored_blob_text(b)))
+                    })
+                    .is_some_and(|s| s == text)
+            } else {
+                false
+            }
+        }
+        Some((_, _, _, true)) if session.is_staged => false,
         Some((_, _, true, _)) | Some((_, _, _, true)) => {
             session
                 .session()?
@@ -4740,6 +4885,7 @@ impl<'a> AttestStore<'a> {
                 lazy_init: true,
                 needs_schema_init: false,
                 session_lock: None,
+                staged: None,
                 depth: 1,
                 open: false,
                 sync_deferred: false,
@@ -4770,6 +4916,19 @@ impl<'a> AttestStore<'a> {
             &mut Vec<BatchStamp>,
         ) -> Result<T, GitError>,
     ) -> Option<Result<T, GitError>> {
+        self.in_batch_with_hint(0, f)
+    }
+
+    fn in_batch_with_hint<T>(
+        &self,
+        bulk_rm_items: usize,
+        f: impl FnOnce(
+            &rusqlite::Connection,
+            BatchTables,
+            &mut BatchSession<'_, '_>,
+            &mut Vec<BatchStamp>,
+        ) -> Result<T, GitError>,
+    ) -> Option<Result<T, GitError>> {
         BATCH.with(|b| {
             let mut b = b.borrow_mut();
             let c = b.as_mut().filter(|c| c.root == self.repo.root())?;
@@ -4780,6 +4939,7 @@ impl<'a> AttestStore<'a> {
                 lazy_init,
                 needs_schema_init,
                 session_lock,
+                staged,
                 open,
                 sync_deferred,
                 tables,
@@ -4794,18 +4954,30 @@ impl<'a> AttestStore<'a> {
             }
             if db.is_none() && *lazy_init {
                 *lazy_init = false;
-                match self.open_db_rw_for_bulk() {
-                    Ok((path, conn, schema_init, lock)) => {
-                        *db = Some((path, conn));
-                        *needs_schema_init = schema_init;
-                        *session_lock = lock;
+                if bulk_rm_items >= STAGED_WARM_BATCH_MIN_ITEMS
+                    && session.is_none()
+                    && let Some((path, conn, tmp, pre_stamp, lock)) =
+                        self.try_open_staged_warm_batch(bulk_rm_items)
+                {
+                    *db = Some((path, conn));
+                    *needs_schema_init = false;
+                    *session_lock = Some(lock);
+                    *staged = Some((tmp, pre_stamp));
+                } else {
+                    match self.open_db_rw_for_bulk() {
+                        Ok((path, conn, schema_init, lock)) => {
+                            *db = Some((path, conn));
+                            *needs_schema_init = schema_init;
+                            *session_lock = lock;
+                        }
+                        Err(e) => return Some(Err(e)),
                     }
-                    Err(e) => return Some(Err(e)),
                 }
             }
             let (path, db) = db.as_mut()?;
+            let is_staged = staged.is_some();
             let was_open = *open;
-            let defer_sync = !was_open && store_sync_mode() == "NORMAL";
+            let defer_sync = !was_open && !is_staged && store_sync_mode() == "NORMAL";
             if !was_open && *needs_schema_init {
                 // `open_db_rw_for_bulk` already configured `synchronous = OFF`,
                 // `journal_mode = WAL`, `wal_autocheckpoint = 0`, `temp_store =
@@ -4830,7 +5002,13 @@ impl<'a> AttestStore<'a> {
                 *sync_deferred = defer_sync;
             } else {
                 let begin = if was_open {
-                    "SAVEPOINT vci_write"
+                    if is_staged {
+                        ""
+                    } else {
+                        "SAVEPOINT vci_write"
+                    }
+                } else if is_staged {
+                    "BEGIN IMMEDIATE"
                 } else if defer_sync {
                     // The savepoints' journal in memory, a page cache that holds
                     // the whole batch, autocheckpoint disabled, and WAL header
@@ -4846,7 +5024,9 @@ impl<'a> AttestStore<'a> {
                     // BatchGuard::end runs `PRAGMA wal_checkpoint(TRUNCATE)`.
                     "PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536; PRAGMA wal_autocheckpoint = 0; BEGIN IMMEDIATE; SAVEPOINT vci_write"
                 };
-                if let Err(e) = db.execute_batch(begin) {
+                if !begin.is_empty()
+                    && let Err(e) = db.execute_batch(begin)
+                {
                     if !db.is_autocommit() {
                         let _ = db.execute_batch("ROLLBACK");
                     }
@@ -4871,18 +5051,32 @@ impl<'a> AttestStore<'a> {
                 session,
                 cover_trigger_dropped,
                 pending_rm_logs,
+                is_staged,
             };
             let mut out = f(db, *tables, &mut ctx, &mut written);
-            let end = match &out {
-                Ok(_) => db.execute_batch("RELEASE vci_write"),
-                Err(_) => {
+            if is_staged {
+                if let Err(e) = &out {
                     pending_rm_logs.truncate(prev_rm_logs_len);
                     *cover_trigger_dropped = prev_cover_dropped;
-                    db.execute_batch("ROLLBACK TO vci_write; RELEASE vci_write")
+                    let _ = db.execute_batch("ROLLBACK");
+                    *open = false;
+                    *broken = Some(format!(
+                        "{path}: staged write batch aborted ({e}); live database left untouched"
+                    ));
+                    return Some(out);
                 }
-            };
-            if let (Err(e), Ok(_)) = (end, &out) {
-                out = Err(write_err(e));
+            } else {
+                let end = match &out {
+                    Ok(_) => db.execute_batch("RELEASE vci_write"),
+                    Err(_) => {
+                        pending_rm_logs.truncate(prev_rm_logs_len);
+                        *cover_trigger_dropped = prev_cover_dropped;
+                        db.execute_batch("ROLLBACK TO vci_write; RELEASE vci_write")
+                    }
+                };
+                if let (Err(e), Ok(_)) = (end, &out) {
+                    out = Err(write_err(e));
+                }
             }
             if db.is_autocommit() {
                 // SQLite ended the transaction itself (an I/O error, a full
@@ -5625,8 +5819,9 @@ impl<'a> AttestStore<'a> {
         if doomed.is_empty() {
             return Ok(doomed);
         }
+        let bulk_hint = doomed.len();
         let mut doomed = Some(doomed);
-        let batched = self.in_batch(|db, tables, session, written| {
+        let batched = self.in_batch_with_hint(bulk_hint, |db, tables, session, written| {
             let now = now_ms();
             let batch_doomed = doomed.take().unwrap_or_default();
             let mut targets = Vec::with_capacity(batch_doomed.len());
@@ -5837,7 +6032,8 @@ impl<'a> AttestStore<'a> {
         if keys.is_empty() {
             return Ok(0);
         }
-        let batched = self.in_batch(|db, tables, session, written| {
+        let bulk_hint = keys.len();
+        let batched = self.in_batch_with_hint(bulk_hint, |db, tables, session, written| {
             let project = Target::project();
             let now = now_ms();
             let items: Vec<(&Target, &str)> = keys.iter().map(|k| (&project, k.as_str())).collect();
@@ -6907,7 +7103,7 @@ impl<'a> AttestStore<'a> {
             })
             .count();
         let prefetch_rest = rest > 0 && rest <= PREFETCH_MANIFESTS_AND_OBJECTS_MAX;
-        let (mut out, _) = self.hydrate_with_beside(
+        let (mut out, _) = self.hydrate_with_beside_local(
             &mut ctx,
             &remote,
             |k| {
@@ -6929,6 +7125,16 @@ impl<'a> AttestStore<'a> {
                         && (parse_manifest_key(&k.key).is_some()
                             || parse_object_key(&k.key).is_some()))
                         || parse_object_key(&k.key).is_some_and(|(_, id)| objects.contains(id)))
+            },
+            |k| {
+                parse_key(&k.key).is_some_and(|(tk, _, _)| {
+                    wanted.contains(&(
+                        k.target_type.as_str().to_owned(),
+                        k.target_value.clone(),
+                        tk.to_owned(),
+                    ))
+                }) || (k.target_type == TargetType::Project
+                    && (parse_object_key(&k.key).is_some() || parse_manifest_key(&k.key).is_some()))
             },
         )?;
         part("fetch the chosen envelopes");
@@ -7622,9 +7828,26 @@ impl<'a> AttestStore<'a> {
         wanted: impl Fn(&Key) -> bool,
         beside: impl Fn(&Key) -> bool,
     ) -> Result<(Hydration, Hydration), GitError> {
+        self.hydrate_with_beside_local(ctx, remote, wanted, beside, |_| false)
+    }
+
+    /// Like [`AttestStore::hydrate_with_beside`], plus `local_only`: additional
+    /// promised rows that are folded into the same single RW SQLite commit when
+    /// their blobs are already present in the local object database (never
+    /// triggering a network fetch for them). This folds already-prefetched
+    /// fallback envelopes and `vci:object:*` rows into Round 1's single RW
+    /// transaction so Round 2 hits the RO fast path with zero extra commits.
+    fn hydrate_with_beside_local(
+        &self,
+        ctx: &mut HydrateCtx,
+        remote: &str,
+        wanted: impl Fn(&Key) -> bool,
+        beside: impl Fn(&Key) -> bool,
+        local_only: impl Fn(&Key) -> bool,
+    ) -> Result<(Hydration, Hydration), GitError> {
         let started = std::time::Instant::now();
         let promised: Vec<Key> = ctx.promised.iter().filter(|k| wanted(k)).cloned().collect();
-        // `beside` rides on `wanted`'s fetch only.
+        // `beside` and `local_only` ride on `wanted`'s hydration only.
         if promised.is_empty() {
             return Ok((Hydration::default(), Hydration::default()));
         }
@@ -7632,6 +7855,12 @@ impl<'a> AttestStore<'a> {
             .promised
             .iter()
             .filter(|k| !wanted(k) && beside(k))
+            .cloned()
+            .collect();
+        let local_extra: Vec<Key> = ctx
+            .promised
+            .iter()
+            .filter(|k| !wanted(k) && !beside(k) && local_only(k))
             .cloned()
             .collect();
         if ctx.snap.is_none() {
@@ -7662,14 +7891,27 @@ impl<'a> AttestStore<'a> {
         };
         let blobs = blobs_of(&promised);
         let extra_blobs = blobs_of(&extra);
+        let local_blobs = blobs_of(&local_extra);
         let oids: BTreeSet<String> = blobs.values().cloned().collect();
         let extra_oids: BTreeSet<String> = extra_blobs
             .values()
             .filter(|o| !oids.contains(*o))
             .cloned()
             .collect();
+        let mut local_oids: BTreeSet<String> = local_blobs
+            .values()
+            .filter(|o| !oids.contains(*o) && !extra_oids.contains(*o))
+            .cloned()
+            .collect();
+        if local_oids.len() > PREFETCH_MANIFESTS_AND_OBJECTS_MAX {
+            local_oids = self
+                .store_dir()
+                .ok()
+                .map(|dir| verified_in_prefetch_pack(dir.as_std_path(), &local_oids))
+                .unwrap_or_default();
+        }
         let (have, fetched, error, extra_fetched, extra_error) =
-            self.ensure_blobs_beside(remote, &oids, &extra_oids)?;
+            self.ensure_blobs_beside_with_local(remote, &oids, &extra_oids, &local_oids)?;
         let mut out = Hydration {
             fetched,
             error,
@@ -7683,6 +7925,7 @@ impl<'a> AttestStore<'a> {
         let resolve: Vec<(&Key, &String)> = blobs
             .iter()
             .chain(extra_blobs.iter())
+            .chain(local_blobs.iter())
             .filter(|(_, o)| have.contains(*o))
             .collect();
         out.unresolved =
@@ -7724,7 +7967,7 @@ impl<'a> AttestStore<'a> {
                         .map_err(|e| sql_err(&path, e))?;
                     if blobs.contains_key(*k) {
                         out.resolved += n;
-                    } else {
+                    } else if extra_blobs.contains_key(*k) {
                         beside_out.resolved += n;
                     }
                 }
@@ -7962,6 +8205,179 @@ impl<'a> AttestStore<'a> {
             let _ = f.sync_all();
         }
         Ok(())
+    }
+
+    /// Try to open an idle warm `git-meta.sqlite` for a bulk-remove batch via
+    /// a sibling staged copy (`journal_mode = MEMORY; locking_mode = EXCLUSIVE;
+    /// synchronous = OFF`), avoiding WAL double-write + checkpoint read-back.
+    /// Returns `None` (falling back cleanly to in-place WAL) whenever the DB
+    /// is too small/large, has non-empty `-wal`, has any concurrent opener
+    /// (`-shm` remains after dropping this thread's cached connections or
+    /// `SESSION_LOCK` is contended), or fails schema/stamp checks.
+    #[cfg(unix)]
+    fn try_open_staged_warm_batch(
+        &self,
+        bulk_rm_items: usize,
+    ) -> Option<(
+        Utf8PathBuf,
+        rusqlite::Connection,
+        tempfile::NamedTempFile,
+        LiveDbStamp,
+        std::fs::File,
+    )> {
+        let path = self.db_path().ok()?;
+        let meta = std::fs::metadata(&path).ok()?;
+        let db_len = meta.len();
+        if db_len <= 8192
+            || db_len > STAGED_WARM_BATCH_MAX_DB_BYTES
+            || db_len > (bulk_rm_items as u64).saturating_mul(32 * 1024)
+        {
+            return None;
+        }
+        let wal_path = format!("{path}-wal");
+        if std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) {
+            return None;
+        }
+        let lock = self.try_session_lock()?;
+        // Reset NO_CKPT_ON_CLOSE = false on every cached connection on this
+        // thread before dropping them so SQLite cleanly unlinks `-wal` and
+        // `-shm` when this thread was the sole holder (0 fsyncs when `-wal` is
+        // 0 B). If any other thread or process still holds the DB open, `-shm`
+        // stays on disk and we fall back to in-place WAL.
+        RO_SCOPE.with(|s| {
+            if let Some(state) = s.borrow_mut().as_mut()
+                && let Some(conn) = state.conn.take()
+            {
+                let _ = conn.set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    false,
+                );
+            }
+        });
+        SHARED_RO.with(|cell| {
+            if let Some(cached) = cell.borrow_mut().take() {
+                let _ = cached.conn.set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    false,
+                );
+            }
+        });
+        SHARED_RW.with(|cell| {
+            if let Some(cached) = cell.borrow_mut().take() {
+                let _ = cached.conn.set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    false,
+                );
+            }
+        });
+        let shm_path = format!("{path}-shm");
+        if std::path::Path::new(&wal_path).exists() || std::path::Path::new(&shm_path).exists() {
+            return None;
+        }
+        let pre_stamp = read_live_db_stamp(&path)?;
+        pre_stamp.file_id?;
+        let parent = path.parent()?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".git-meta.sqlite.stage.")
+            .tempfile_in(parent)
+            .ok()?;
+        {
+            use std::io::{Seek as _, SeekFrom, Write as _};
+            let mut src = std::fs::File::open(path.as_std_path()).ok()?;
+            std::io::copy(&mut src, tmp.as_file_mut()).ok()?;
+            // Clear WAL header version bytes [18..20] (2,2 -> 1,1) on the
+            // private staged copy so SQLite opens it directly without
+            // creating/unlinking transient `-wal`/`-shm` sidecars;
+            // `publish_staged_wal_db` restores `journal_mode = WAL` before
+            // `fdatasync` + atomic rename.
+            tmp.as_file_mut().seek(SeekFrom::Start(18)).ok()?;
+            tmp.as_file_mut().write_all(&[1u8, 1u8]).ok()?;
+        }
+        // Re-verify live DB was untouched during copy.
+        if read_live_db_stamp(&path) != Some(pre_stamp)
+            || std::path::Path::new(&wal_path).exists()
+            || std::path::Path::new(&shm_path).exists()
+        {
+            return None;
+        }
+        let db = rusqlite::Connection::open(tmp.path()).ok()?;
+        apply_sqlite_mmap(&db);
+        db.execute_batch(
+            "PRAGMA synchronous = OFF;
+             PRAGMA locking_mode = EXCLUSIVE;
+             PRAGMA journal_mode = OFF;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -65536;
+             PRAGMA foreign_keys = ON;",
+        )
+        .ok()?;
+        if !Self::db_schema_ready(&db) || !sqlite_ro_tables(&db).is_ok_and(|(_, all_four)| all_four)
+        {
+            return None;
+        }
+        Some((path, db, tmp, pre_stamp, lock))
+    }
+
+    #[cfg(not(unix))]
+    fn try_open_staged_warm_batch(
+        &self,
+        _bulk_rm_items: usize,
+    ) -> Option<(
+        Utf8PathBuf,
+        rusqlite::Connection,
+        tempfile::NamedTempFile,
+        LiveDbStamp,
+        std::fs::File,
+    )> {
+        None
+    }
+
+    /// Non-blocking acquire of `SESSION_LOCK` for staged warm-batch eligibility.
+    fn try_session_lock(&self) -> Option<std::fs::File> {
+        let dir = self.store_dir().ok()?;
+        let p = dir.join(SESSION_LOCK);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&p)
+            .ok()?;
+        file.try_lock().ok()?;
+        Some(file)
+    }
+
+    /// Re-verify `dest` has not been modified or opened concurrently since
+    /// `try_open_staged_warm_batch` copied it, then atomically publish `tmp`.
+    /// Fail-closed: if `dest` changed or `-wal`/`-shm` appeared, drops `db` and
+    /// `tmp` without touching `dest`.
+    fn publish_staged_warm_batch(
+        db: rusqlite::Connection,
+        tmp: tempfile::NamedTempFile,
+        dest: &Utf8Path,
+        pre_stamp: LiveDbStamp,
+        sync: bool,
+    ) -> Result<(), GitError> {
+        let wal_path = format!("{dest}-wal");
+        let shm_path = format!("{dest}-shm");
+        for attempt in 0..10 {
+            let stamp_ok = read_live_db_stamp(dest) == Some(pre_stamp);
+            let wal_exists = std::path::Path::new(&wal_path).exists();
+            let shm_exists = std::path::Path::new(&shm_path).exists();
+            if stamp_ok && !wal_exists && !shm_exists {
+                return Self::publish_staged_wal_db(db, tmp, dest, sync);
+            }
+            if !stamp_ok || std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) || attempt == 9
+            {
+                drop(db);
+                drop(tmp);
+                return Err(GitError::Store(format!(
+                    "{dest}: concurrent store access detected during staged bulk batch; live database left untouched"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        unreachable!()
     }
 
     fn init_fresh_store_wal(path: &Utf8Path) -> Result<bool, GitError> {
@@ -10959,11 +11375,12 @@ impl<'a> AttestStore<'a> {
     /// either present now, how many of `oids` were downloaded, why their
     /// fetch failed, the same two for `beside`).
     #[allow(clippy::type_complexity)]
-    fn ensure_blobs_beside(
+    fn ensure_blobs_beside_with_local(
         &self,
         remote: &str,
         oids: &BTreeSet<String>,
         beside: &BTreeSet<String>,
+        local_only: &BTreeSet<String>,
     ) -> Result<
         (
             BTreeSet<String>,
@@ -10974,21 +11391,33 @@ impl<'a> AttestStore<'a> {
         ),
         GitError,
     > {
-        if beside.is_empty() {
+        if beside.is_empty() && local_only.is_empty() {
             let (have, fetched, error) = self.ensure_blobs(remote, oids)?;
             return Ok((have, fetched, error, 0, None));
         }
-        let all: BTreeSet<String> = oids.union(beside).cloned().collect();
+        let main_and_beside: BTreeSet<String> = oids.union(beside).cloned().collect();
         if let Ok(store_dir) = self.store_dir()
-            && all_verified_in_prefetch_pack(store_dir.as_std_path(), &all)
+            && all_verified_in_prefetch_pack(store_dir.as_std_path(), &main_and_beside)
         {
-            return Ok((all, 0, None, 0, None));
+            if local_only.is_empty() {
+                return Ok((main_and_beside, 0, None, 0, None));
+            }
+            let mut have = main_and_beside;
+            let verified_local = verified_in_prefetch_pack(store_dir.as_std_path(), local_only);
+            let unverified_local: BTreeSet<String> =
+                local_only.difference(&verified_local).cloned().collect();
+            have.extend(verified_local);
+            if !unverified_local.is_empty() {
+                have.extend(self.present(&unverified_local)?);
+            }
+            return Ok((have, 0, None, 0, None));
         }
+        let all: BTreeSet<String> = main_and_beside.union(local_only).cloned().collect();
         let mut have = self.present(&all)?;
         let missing: Vec<&String> = oids.iter().filter(|o| !have.contains(*o)).collect();
         let extra: Vec<&String> = beside.iter().filter(|o| !have.contains(*o)).collect();
-        // `beside` only rides on a round trip `oids` makes anyway: a guess
-        // never costs a round trip of its own.
+        // `beside` only rides on a round trip `oids` makes anyway, and
+        // `local_only` never triggers any network fetch.
         if missing.is_empty() {
             return Ok((have, 0, None, 0, None));
         }
@@ -15597,7 +16026,7 @@ impl<'a> AttestStore<'a> {
         // cleanly when `gix_read::write_tree_and_commit` returns `None`.
         const FALLBACK_SENTINEL: &str = "__vci_drop_deletion_records_fallback__";
 
-        let res = self.in_batch(|db, _, _, _| {
+        let res = self.in_batch_with_hint(total, |db, _, _, _| {
             let mut out = DeletionRecords {
                 window_secs: window_ms / 1000,
                 total,
