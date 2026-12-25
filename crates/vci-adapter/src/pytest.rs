@@ -925,10 +925,9 @@ impl PytestAdapter {
     /// `probe_cache_keys_with_git`.
     fn load_project_pyproject(&self) -> Result<LoadedPyproject, String> {
         let pyproject = self.project_dir.join("pyproject.toml");
-        if let Some(cur_stat) = stat_non_symlink(pyproject.as_std_path())
-            && let Ok(guard) = self.pyproject_memo.lock()
+        if let Ok(guard) = self.pyproject_memo.lock()
             && let Some(ref cached) = *guard
-            && cached.stat == cur_stat
+            && stat_non_symlink(pyproject.as_std_path()).as_ref() == Some(&cached.stat)
         {
             return Ok(LoadedPyproject {
                 bytes: cached.bytes.clone(),
@@ -2672,6 +2671,54 @@ fn is_valid_timestamp_pyc_header(hdr: &[u8], src_mtime: u32, src_size: u32) -> b
         && u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) == src_size
 }
 
+/// Returns `true` when `<parent>/__pycache__/<stem>.<cache_tag>.pyc` exists
+/// (regular non-symlink file) and has a valid 16-byte PEP 552 timestamp header
+/// matching `src`'s mtime and size.
+#[cfg(unix)]
+fn has_valid_shipped_pyc(src: &Utf8Path, cache_tag: &str) -> bool {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let Ok(src_meta) = std::fs::symlink_metadata(src.as_std_path()) else {
+        return false;
+    };
+    if !src_meta.file_type().is_file() {
+        return false;
+    }
+    let Some(src_mtime) = src_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as u32)
+    else {
+        return false;
+    };
+    let src_size = src_meta.len() as u32;
+    let (Some(parent), Some(fname)) = (src.parent(), src.file_name()) else {
+        return false;
+    };
+    let Some(stem) = fname.strip_suffix(".py") else {
+        return false;
+    };
+    let shipped = parent
+        .join("__pycache__")
+        .join(format!("{stem}.{cache_tag}.pyc"));
+    let Ok(mut sf) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(shipped.as_std_path())
+    else {
+        return false;
+    };
+    let Ok(smeta) = sf.metadata() else {
+        return false;
+    };
+    if !smeta.file_type().is_file() || smeta.len() <= 16 {
+        return false;
+    }
+    let mut hdr = [0u8; 16];
+    sf.read_exact(&mut hdr).is_ok() && is_valid_timestamp_pyc_header(&hdr, src_mtime, src_size)
+}
+
 /// Copies a valid shipped `<parent>/__pycache__/<stem>.<cache_tag>.pyc` into
 /// `PYTHONPYCACHEPREFIX` in pure Rust (O_NOFOLLOW read, PEP 552 header check,
 /// atomic `O_CREAT|O_EXCL` 0o600 temp file + rename). Returns `true` if a valid
@@ -3040,52 +3087,54 @@ const COLD_PYCACHE_PYGMENTS_REL: &[&str] = &[
 #[cfg(unix)]
 const COLD_PYCACHE_VENV_PACKAGES: &[&str] = &["_pytest", "pytest", "pluggy", "iniconfig", "py.py"];
 
-/// Assigns a compilation priority wave (`0` = earliest, `2` = lowest) for a
-/// relative path under `site-packages` during cold-XDG precompilation:
-/// - Wave 0: early bootstrap modules (`_pytest/config`, `pluggy`, `iniconfig`,
-///   `_pytest/compat`, `_pytest/outcomes`, `_pytest/_io/terminalwriter`, and
-///   45 KB `pygments/lexers/_mapping.py`) so all 3 workers finish them before
-///   `_batch.py` reaches `pytest` / `pygments` imports.
-/// - Wave 1: core pytest plugin/assertion/formatter modules imported next.
-/// - Wave 2: remaining rarely-imported or heavy modules (`_pytest/pytester.py`, etc.).
+/// Assigns a compilation priority wave (`0` = earliest, `2` = tail) matching
+/// CPython's chronological `import pytest` order:
+/// - Wave 0 (imports #0–#38): `pytest/__init__`, `_pytest/__init__`,
+///   `_pytest/_version`, `_pytest/_code/` (58 KB `code.py` is import #4),
+///   `pluggy/`, `_pytest/_io/`, `iniconfig/`, and `pygments/` (imported
+///   eagerly by `terminalwriter` at imports #16–#36, before `_pytest/config`).
+/// - Wave 1 (imports #39–#78): `_pytest/_py/`, `_pytest/pathlib.py`,
+///   `_pytest/assertion/`, `_pytest/config/`, `_pytest/hookspec.py`,
+///   `_pytest/fixtures.py`, `_pytest/nodes.py`, `_pytest/mark/`,
+///   `_pytest/raises.py`, `_pytest/main.py`, `_pytest/reports.py`,
+///   `_pytest/runner.py`, `_pytest/compat.py`, `_pytest/outcomes.py`, `py.py`.
+/// - Wave 2 (imports #79+): remaining `_pytest` plugins (`python.py`,
+///   `terminal.py`, `pytester.py`, `capture.py`, `logging.py`, etc.).
 #[cfg(unix)]
 fn cold_pycache_venv_wave(rel: &str) -> u8 {
     const WAVE0: &[&str] = &[
+        "pytest/__init__.py",
         "_pytest/__init__.py",
         "_pytest/_version.py",
-        "_pytest/config/",
+        "_pytest/_code/",
         "pluggy/",
+        "_pytest/_io/",
         "iniconfig/",
-        "_pytest/compat.py",
-        "_pytest/outcomes.py",
-        "_pytest/warning_types.py",
-        "_pytest/deprecated.py",
-        "_pytest/_io/terminalwriter.py",
-        "pygments/lexers/_mapping.py",
+        "pygments/",
     ];
     if WAVE0.iter().any(|p| rel.starts_with(p)) {
         return 0;
     }
     const WAVE1: &[&str] = &[
-        "py.py",
         "_pytest/_py/",
-        "_pytest/_io/",
-        "_pytest/_code/",
+        "_pytest/pathlib.py",
         "_pytest/assertion/",
-        "_pytest/mark/",
+        "_pytest/config/",
         "_pytest/hookspec.py",
-        "_pytest/main.py",
-        "_pytest/nodes.py",
-        "_pytest/runner.py",
-        "_pytest/python.py",
         "_pytest/fixtures.py",
-        "_pytest/terminal.py",
+        "_pytest/nodes.py",
+        "_pytest/mark/",
+        "_pytest/raises.py",
+        "_pytest/main.py",
+        "_pytest/reports.py",
+        "_pytest/runner.py",
+        "_pytest/compat.py",
+        "_pytest/outcomes.py",
+        "_pytest/warning_types.py",
+        "_pytest/deprecated.py",
         "_pytest/stash.py",
         "_pytest/scope.py",
-        "_pytest/pathlib.py",
-        "_pytest/reports.py",
-        "_pytest/capture.py",
-        "pygments/",
+        "py.py",
     ];
     if WAVE1.iter().any(|p| rel.starts_with(p)) {
         1
@@ -3105,7 +3154,7 @@ n = min(n, len(raw_items))
 waves = {}
 for row in raw_items:
     w = int(row[4]) if len(row) > 4 else 0
-    waves.setdefault(w, []).append((int(row[0]), row[1], int(row[2]), row[3] == "1"))
+    waves.setdefault(w, []).append((int(row[0]), row[1], int(row[2]), row[3] == "1", w))
 buckets = [[] for _ in range(n)]
 for w in sorted(waves):
     loads = [0] * n
@@ -3137,7 +3186,14 @@ def work(b):
     pid = os.getpid()
     dirs = set()
     pc_ok = {}
-    for sz, src, mt, allow_sh in b:
+    niced = False
+    for sz, src, mt, allow_sh, w in b:
+        if w >= 2 and not niced:
+            niced = True
+            try:
+                os.nice(10)
+            except Exception:
+                pass
         tmp = ""
         try:
             if sz < 0:
@@ -3449,11 +3505,27 @@ impl PytestAdapter {
                     boot_copied.insert(*rel);
                 }
             }
-            // Defer `lstat` + shipped-copy/compile of the remaining stdlib
-            // entries to Wave 3 inside `bg_precompile` (after Waves 0–2 finish)
-            // so the main thread executes zero stdlib `statx` calls before
-            // spawning `_batch.py`.
-            for rel in COLD_PYCACHE_STDLIB_REL {
+            // When stdlib already carries valid shipped `__pycache__/*.pyc`
+            // files (`_batch_impl.py`'s `_install_readonly_shipped_pyc()` reads
+            // them directly on both cold and warm runs), only enqueue the warm
+            // sentinels (`inspect.py`, `typing.py`) plus `sqlite3` (which bare
+            // `pytest` does not import) in Wave 4 instead of copying 145+
+            // redundant stdlib `.pyc` files while `_batch.py` runs. On a virgin
+            // Python install with no shipped stdlib `.pyc`, enqueue the full
+            // `COLD_PYCACHE_STDLIB_REL` list as before.
+            let stdlib_shipped = has_valid_shipped_pyc(&base_lib_dir.join("inspect.py"), cache_tag)
+                && has_valid_shipped_pyc(&base_lib_dir.join("typing.py"), cache_tag);
+            let stdlib_rels: &[&str] = if stdlib_shipped {
+                &[
+                    "inspect.py",
+                    "typing.py",
+                    "sqlite3/__init__.py",
+                    "sqlite3/dbapi2.py",
+                ]
+            } else {
+                COLD_PYCACHE_STDLIB_REL
+            };
+            for rel in stdlib_rels {
                 if boot_copied.contains(rel) {
                     continue;
                 }
@@ -6724,18 +6796,88 @@ fn verify_patchlevel_header(
 
 #[cfg(target_os = "linux")]
 fn verify_linux_sysconfigdata_file(path: &Path, py_ver: (u32, u32, u32)) -> bool {
-    let Some(text) = read_non_symlink_to_string(path) else {
+    use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
+
+    fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+        if needle.is_empty() || haystack.len() < needle.len() {
+            return false;
+        }
+        let first = needle[0];
+        let mut i = 0usize;
+        let last = haystack.len() - needle.len();
+        while i <= last {
+            let Some(rel) = find_byte(&haystack[i..=last], first) else {
+                return false;
+            };
+            let pos = i + rel;
+            if &haystack[pos..pos + needle.len()] == needle {
+                return true;
+            }
+            i = pos + 1;
+        }
+        false
+    }
+
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
         return false;
     };
-    let has_empty_abi = text.contains("'ABIFLAGS': ''") || text.contains("\"ABIFLAGS\": \"\"");
-    let has_no_debug = text.contains("'Py_DEBUG': 0") || text.contains("\"Py_DEBUG\": 0");
-    let has_gil = text.contains("'Py_GIL_DISABLED': 0") || text.contains("\"Py_GIL_DISABLED\": 0");
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let len = meta.len();
+    if len > 4 * 1024 * 1024 {
+        return false;
+    }
+
     let soabi_sq = format!("'SOABI': 'cpython-{}{}-", py_ver.0, py_ver.1);
     let soabi_dq = format!("\"SOABI\": \"cpython-{}{}-", py_ver.0, py_ver.1);
-    has_empty_abi
-        && has_no_debug
-        && has_gil
-        && (text.contains(&soabi_sq) || text.contains(&soabi_dq))
+    let check_tokens = |buf: &[u8]| -> (bool, bool, bool, bool) {
+        (
+            bytes_contains(buf, b"'ABIFLAGS': ''") || bytes_contains(buf, b"\"ABIFLAGS\": \"\""),
+            bytes_contains(buf, b"'Py_DEBUG': 0") || bytes_contains(buf, b"\"Py_DEBUG\": 0"),
+            bytes_contains(buf, b"'Py_GIL_DISABLED': 0")
+                || bytes_contains(buf, b"\"Py_GIL_DISABLED\": 0"),
+            bytes_contains(buf, soabi_sq.as_bytes()) || bytes_contains(buf, soabi_dq.as_bytes()),
+        )
+    };
+
+    // CPython's generated `_sysconfigdata` (~50 KiB) places `ABIFLAGS` in the
+    // first 4 KiB and `Py_DEBUG`, `Py_GIL_DISABLED`, and `SOABI` in the last
+    // 8 KiB. Read only head+tail first (12 KiB vs 50 KiB), failing closed to a
+    // full-file read whenever any of the 4 required tokens is absent from those
+    // windows.
+    const HEAD_WINDOW: usize = 4 * 1024;
+    const TAIL_WINDOW: usize = 8 * 1024;
+    if (len as usize) > HEAD_WINDOW + TAIL_WINDOW {
+        let mut head = [0u8; HEAD_WINDOW];
+        let mut tail = [0u8; TAIL_WINDOW];
+        if f.read_exact_at(&mut head, 0).is_ok()
+            && f.read_exact_at(&mut tail, len - TAIL_WINDOW as u64).is_ok()
+        {
+            let h = check_tokens(&head);
+            let t = check_tokens(&tail);
+            if (h.0 || t.0) && (h.1 || t.1) && (h.2 || t.2) && (h.3 || t.3) {
+                return true;
+            }
+        }
+    }
+
+    let mut full = Vec::with_capacity(len as usize);
+    if f.read_to_end(&mut full).is_err() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&full) else {
+        return false;
+    };
+    let (a, b, c, d) = check_tokens(text.as_bytes());
+    a && b && c && d
 }
 
 #[cfg(target_os = "linux")]
@@ -6971,10 +7113,25 @@ fn write_pytest_probe_stat_cache_entry_for_project(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Default, Clone, Copy)]
+struct ElfSymScanStats {
+    strtab_bytes_read: u64,
+    symtab_bytes_read: u64,
+}
+
+#[cfg(target_os = "linux")]
 fn extract_elf64_static_builtin_libs_from_file(
     file: &std::fs::File,
     py_ver: (u32, u32, u32),
 ) -> Option<String> {
+    extract_elf64_static_builtin_libs_from_file_with_stats(file, py_ver).map(|(s, _)| s)
+}
+
+#[cfg(target_os = "linux")]
+fn extract_elf64_static_builtin_libs_from_file_with_stats(
+    file: &std::fs::File,
+    py_ver: (u32, u32, u32),
+) -> Option<(String, ElfSymScanStats)> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::FileExt as _;
 
@@ -7542,10 +7699,11 @@ fn extract_elf64_static_builtin_libs_from_file(
     }
 
     // Trigger bounded asynchronous kernel readahead ONLY for the initial
-    // windows expected to hold `OpenSSL_version` and `sqlite3_version` (first
-    // <= 512 KiB of `.strtab` and trailing <= 512 KiB of `.symtab`), avoiding
-    // full-section multi-MB readahead; `.rodata`/`.bolt.org.rodata` is skipped
-    // when direct `OpenSSL_version(0)` decoding succeeds.
+    // 1b. Hint the kernel to readahead ONLY the localized 64 KiB bands where
+    //     CPython/PBS builds place `OpenSSL_version` and `sqlite3_version`
+    //     (~32% of `.strtab`, ~85% and ~78% of `.symtab` = <= 192 KiB total
+    //     instead of 1 MiB); `.rodata`/`.bolt.org.rodata` is skipped when
+    //     direct `OpenSSL_version(0)` decoding succeeds.
     let fd = file.as_raw_fd();
     let advise_range = |off: u64, len: u64| {
         if len > 0
@@ -7557,42 +7715,68 @@ fn extract_elf64_static_builtin_libs_from_file(
             }
         }
     };
-    const PREFETCH_WINDOW: u64 = 512 * 1024;
-    advise_range(sh_strtab.sh_offset, sh_strtab.sh_size.min(PREFETCH_WINDOW));
-    let sym_tail_len = sh_symtab.sh_size.min(PREFETCH_WINDOW);
-    advise_range(
-        sh_symtab.sh_offset + (sh_symtab.sh_size - sym_tail_len),
-        sym_tail_len,
-    );
-
-    // 2. Stream `.strtab` and reverse-scan `.symtab` through a single bounded
-    //    256 KiB buffer (zero multi-MB heap allocations) to locate both
-    //    `sqlite3_version` and `OpenSSL_version`.
+    const STR_STEP: u64 = 64 * 1024;
+    const SYM_STEP: u64 = (64 * 1024 / 24) * 24;
     const CHUNK: usize = 256 * 1024;
     const SYM_CHUNK: usize = (CHUNK / 24) * 24;
-    let mut buf = vec![0u8; CHUNK + 128];
 
-    // 2a. Stream `.strtab` in bounded 256 KiB chunks (with 32-byte overlap so
-    //     NUL-delimited names straddling chunk edges are never missed) to find
-    //     the exact `st_name` `u32` offset(s) of `"sqlite3_version"` and
-    //     `"OpenSSL_version"`. Stop at the end of a chunk once both names are
-    //     uniquely located; fall through to the full section whenever either
-    //     name is missing or duplicated within the scanned prefix.
+    let str_size = sh_strtab.sh_size;
+    let sym_size = sh_symtab.sh_size;
+
+    let (str_band_start, str_band_end) = if str_size <= STR_STEP {
+        (0u64, str_size)
+    } else {
+        let center = str_size.saturating_mul(32) / 100;
+        let start = (center.saturating_sub(STR_STEP / 2) & !4095).min(str_size - STR_STEP);
+        (start, start + STR_STEP)
+    };
+    advise_range(
+        sh_strtab.sh_offset + str_band_start,
+        str_band_end - str_band_start,
+    );
+
+    // Compute up to two strictly disjoint 24-byte-aligned 64 KiB `.symtab`
+    // probe bands centered at ~85% (`sqlite3_version`) and ~78%
+    // (`OpenSSL_version`). Clamping guarantees `0 <= b_start <= b_end <= a_start < a_end <= sym_size`.
+    let (sym_a_start, sym_a_end, sym_b_start, sym_b_end) = if sym_size <= 2 * SYM_STEP {
+        (0u64, sym_size, 0u64, 0u64)
+    } else {
+        let a_center = sym_size.saturating_mul(85) / 100;
+        let a_start = ((a_center.saturating_sub(SYM_STEP / 2)) / 24 * 24).min(sym_size - SYM_STEP);
+        let a_end = a_start + SYM_STEP;
+        let b_center = sym_size.saturating_mul(78) / 100;
+        let b_raw = (b_center.saturating_sub(SYM_STEP / 2)) / 24 * 24;
+        let b_start = b_raw.min(a_start.saturating_sub(SYM_STEP));
+        let b_end = (b_start + SYM_STEP).min(a_start);
+        (a_start, a_end, b_start, b_end)
+    };
+    advise_range(sh_symtab.sh_offset + sym_a_start, sym_a_end - sym_a_start);
+    if sym_b_end > sym_b_start {
+        advise_range(sh_symtab.sh_offset + sym_b_start, sym_b_end - sym_b_start);
+    }
+
+    // 2. Stepped 64 KiB localized `.strtab` and `.symtab` probes backed by a
+    //    single reusable buffer (starts at 64 KiB; grows to 256 KiB only on
+    //    fail-closed full-section fallback).
+    let mut buf = vec![0u8; STR_STEP as usize + 128];
+    let mut scan_stats = ElfSymScanStats::default();
+
+    // 2a. Probe `.strtab` starting at the localized 64 KiB band, stepping
+    //     outward in 64 KiB increments with 32-byte overlap so NUL-delimited
+    //     names straddling window edges are never missed. Stop only when BOTH
+    //     names are uniquely located (`len() == 1`); on any miss or duplicate
+    //     (`len() > 1`), fail closed to scanning every remaining uncovered
+    //     byte of `.strtab` in 256 KiB chunks.
     const SQLITE_SYM: &[u8] = b"sqlite3_version";
     const OPENSSL_SYM: &[u8] = b"OpenSSL_version";
     let mut sqlite_name_offs: Vec<u32> = Vec::new();
     let mut openssl_name_offs: Vec<u32> = Vec::new();
     {
         const OVERLAP: usize = 32;
-        let mut off = 0u64;
-        let mut carry = 0usize;
-        while off < sh_strtab.sh_size {
-            let take = ((sh_strtab.sh_size - off) as usize).min(CHUNK);
-            file.read_exact_at(&mut buf[carry..carry + take], sh_strtab.sh_offset + off)
-                .ok()?;
-            let total = carry + take;
-            let base_strtab_off = off - carry as u64;
-            let slice = &buf[..total];
+        let scan_strtab_slice = |slice: &[u8],
+                                 base_strtab_off: u64,
+                                 sq_offs: &mut Vec<u32>,
+                                 ssl_offs: &mut Vec<u32>| {
             let mut i = 1usize;
             while i + (SQLITE_SYM.len() - 1) < slice.len() {
                 let Some(rel) = find_byte(&slice[i..], b'q') else {
@@ -7612,9 +7796,9 @@ fn extract_elf64_static_builtin_libs_from_file(
                 {
                     let abs_off = base_strtab_off + pos as u64;
                     if let Ok(u) = u32::try_from(abs_off)
-                        && !sqlite_name_offs.contains(&u)
+                        && !sq_offs.contains(&u)
                     {
-                        sqlite_name_offs.push(u);
+                        sq_offs.push(u);
                     }
                 }
             }
@@ -7636,20 +7820,142 @@ fn extract_elf64_static_builtin_libs_from_file(
                 {
                     let abs_off = base_strtab_off + pos as u64;
                     if let Ok(u) = u32::try_from(abs_off)
-                        && !openssl_name_offs.contains(&u)
+                        && !ssl_offs.contains(&u)
                     {
-                        openssl_name_offs.push(u);
+                        ssl_offs.push(u);
                     }
                 }
             }
-            off += take as u64;
-            if sqlite_name_offs.len() == 1 && openssl_name_offs.len() == 1 {
+        };
+
+        let mut scan_strtab_range = |range_start: u64,
+                                     range_end: u64,
+                                     chunk_size: usize,
+                                     allow_early_stop: bool,
+                                     buf: &mut Vec<u8>,
+                                     sq_offs: &mut Vec<u32>,
+                                     ssl_offs: &mut Vec<u32>|
+         -> Option<()> {
+            if range_end <= range_start {
+                return Some(());
+            }
+            if buf.len() < chunk_size + OVERLAP {
+                buf.resize(chunk_size + OVERLAP, 0);
+            }
+            let mut off = range_start;
+            let mut carry = 0usize;
+            while off < range_end {
+                let take = ((range_end - off) as usize).min(chunk_size);
+                file.read_exact_at(&mut buf[carry..carry + take], sh_strtab.sh_offset + off)
+                    .ok()?;
+                scan_stats.strtab_bytes_read += take as u64;
+                let total = carry + take;
+                let base_strtab_off = off - carry as u64;
+                scan_strtab_slice(&buf[..total], base_strtab_off, sq_offs, ssl_offs);
+                off += take as u64;
+                if allow_early_stop && sq_offs.len() == 1 && ssl_offs.len() == 1 {
+                    break;
+                }
+                if off < range_end {
+                    let keep = total.min(OVERLAP);
+                    buf.copy_within(total - keep..total, 0);
+                    carry = keep;
+                }
+            }
+            Some(())
+        };
+
+        // Step 1: localized 64 KiB band.
+        scan_strtab_range(
+            str_band_start,
+            str_band_end,
+            STR_STEP as usize,
+            false,
+            &mut buf,
+            &mut sqlite_name_offs,
+            &mut openssl_name_offs,
+        )?;
+        let mut scanned_lo = str_band_start;
+        let mut scanned_hi = str_band_end;
+
+        // Step 2: progressive outward 64 KiB steps (up to 2 per side) only
+        // when neither symbol is already ambiguous (`len() > 1`).
+        for _ in 0..2 {
+            if (sqlite_name_offs.len() == 1 && openssl_name_offs.len() == 1)
+                || sqlite_name_offs.len() > 1
+                || openssl_name_offs.len() > 1
+            {
                 break;
             }
-            if off < sh_strtab.sh_size {
-                let keep = total.min(OVERLAP);
-                buf.copy_within(total - keep..total, 0);
-                carry = keep;
+            if scanned_hi < str_size {
+                let r_start = scanned_hi.saturating_sub(OVERLAP as u64);
+                let r_end = (scanned_hi + STR_STEP).min(str_size);
+                scan_strtab_range(
+                    r_start,
+                    r_end,
+                    STR_STEP as usize,
+                    false,
+                    &mut buf,
+                    &mut sqlite_name_offs,
+                    &mut openssl_name_offs,
+                )?;
+                scanned_hi = r_end;
+            }
+            if (sqlite_name_offs.len() == 1 && openssl_name_offs.len() == 1)
+                || sqlite_name_offs.len() > 1
+                || openssl_name_offs.len() > 1
+            {
+                break;
+            }
+            if scanned_lo > 0 {
+                let l_start = scanned_lo.saturating_sub(STR_STEP);
+                let l_end = (scanned_lo + OVERLAP as u64).min(str_size);
+                scan_strtab_range(
+                    l_start,
+                    l_end,
+                    STR_STEP as usize,
+                    false,
+                    &mut buf,
+                    &mut sqlite_name_offs,
+                    &mut openssl_name_offs,
+                )?;
+                scanned_lo = l_start;
+            }
+        }
+
+        // Step 3: fail-closed full-section fallback over every uncovered byte
+        // of `.strtab`. When already ambiguous (`len() > 1`), scan the entire
+        // section without early stop so `.symtab` verifies every candidate.
+        if !(sqlite_name_offs.len() == 1 && openssl_name_offs.len() == 1) {
+            let ambiguous = sqlite_name_offs.len() > 1 || openssl_name_offs.len() > 1;
+            if scanned_lo > 0 {
+                let l_end = (scanned_lo + OVERLAP as u64).min(str_size);
+                advise_range(sh_strtab.sh_offset, l_end);
+                scan_strtab_range(
+                    0,
+                    l_end,
+                    CHUNK,
+                    !ambiguous,
+                    &mut buf,
+                    &mut sqlite_name_offs,
+                    &mut openssl_name_offs,
+                )?;
+            }
+            let still_need_hi = sqlite_name_offs.len() > 1
+                || openssl_name_offs.len() > 1
+                || !(sqlite_name_offs.len() == 1 && openssl_name_offs.len() == 1);
+            if still_need_hi && scanned_hi < str_size {
+                let r_start = scanned_hi.saturating_sub(OVERLAP as u64);
+                advise_range(sh_strtab.sh_offset + r_start, str_size - r_start);
+                scan_strtab_range(
+                    r_start,
+                    str_size,
+                    CHUNK,
+                    !(sqlite_name_offs.len() > 1 || openssl_name_offs.len() > 1),
+                    &mut buf,
+                    &mut sqlite_name_offs,
+                    &mut openssl_name_offs,
+                )?;
             }
         }
     }
@@ -7657,12 +7963,12 @@ fn extract_elf64_static_builtin_libs_from_file(
         return None;
     }
 
-    // 2b. Reverse-scan `.symtab` in bounded 24-byte-aligned 256 KiB chunks
-    //     matching both `sqlite3_version` (`STT_OBJECT`) and `OpenSSL_version`
-    //     (`STT_FUNC`) by `st_name: u32` equality. Both symbols sit in the
-    //     upper 22% of `.symtab` on `uv`/PBS CPython builds; scanning each
-    //     complete chunk detects in-chunk duplicates fail-closed, and if
-    //     either symbol lies in the lower half the loop walks all the way to 0.
+    // 2b. Stepped 64 KiB localized `.symtab` probes (Band A at ~85% for
+    //     `sqlite3_version`, Band B at ~78% for `OpenSSL_version`) with
+    //     fail-closed reverse-order full-section fallback over every remaining
+    //     disjoint uncovered interval. Never scans any byte twice, always
+    //     completes each read chunk to detect in-chunk duplicates, and never
+    //     stops early whenever `.strtab` had >1 candidate for either symbol.
     let mut sqlite_loc: Option<(u16, u64, u64)> = None;
     let mut openssl_fn_loc: Option<(u16, u64, u64)> = None;
     let mut openssl_fn_ambiguous = false;
@@ -7676,65 +7982,147 @@ fn extract_elf64_static_builtin_libs_from_file(
             _ => None,
         };
         let has_ssl_targets = !openssl_name_offs.is_empty();
-        let mut rem = sh_symtab.sh_size;
-        while rem > 0 {
-            let take = usize::try_from(rem.min(SYM_CHUNK as u64)).ok()?;
-            let chunk_off = rem - take as u64;
-            file.read_exact_at(&mut buf[..take], sh_symtab.sh_offset + chunk_off)
-                .ok()?;
-            for chunk in buf[..take].as_chunks::<24>().0.iter().rev() {
-                let st_name = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let sq_match = match single_sq {
-                    Some(t) => st_name == t,
-                    None => sqlite_name_offs.contains(&st_name),
-                };
-                if sq_match {
-                    let st_info = chunk[4];
-                    if (st_info & 0x0f) == 1 {
-                        let st_size = u64::from_le_bytes(chunk[16..24].try_into().ok()?);
-                        let st_shndx = u16::from_le_bytes([chunk[6], chunk[7]]);
-                        if (4..=32).contains(&st_size)
-                            && st_shndx != 0
-                            && usize::from(st_shndx) < sections.len()
-                        {
-                            let st_value = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
-                            if sqlite_loc.is_some() {
-                                return None;
+        let allow_early_stop = single_sq.is_some() && openssl_name_offs.len() <= 1;
+
+        let symtab_done = |sq: &Option<(u16, u64, u64)>,
+                           ssl: &Option<(u16, u64, u64)>,
+                           ssl_ambig: bool|
+         -> bool {
+            allow_early_stop && sq.is_some() && (ssl.is_some() || ssl_ambig || !has_ssl_targets)
+        };
+
+        let mut scan_symtab_interval_rev = |range_start: u64,
+                                            range_end: u64,
+                                            chunk_size: usize,
+                                            buf: &mut Vec<u8>,
+                                            sqlite_loc: &mut Option<(u16, u64, u64)>,
+                                            openssl_fn_loc: &mut Option<(u16, u64, u64)>,
+                                            openssl_fn_ambiguous: &mut bool|
+         -> Option<()> {
+            if range_end <= range_start {
+                return Some(());
+            }
+            if buf.len() < chunk_size {
+                buf.resize(chunk_size, 0);
+            }
+            let mut rem = range_end;
+            while rem > range_start {
+                let take = usize::try_from((rem - range_start).min(chunk_size as u64)).ok()?;
+                let chunk_off = rem - take as u64;
+                file.read_exact_at(&mut buf[..take], sh_symtab.sh_offset + chunk_off)
+                    .ok()?;
+                scan_stats.symtab_bytes_read += take as u64;
+                for chunk in buf[..take].as_chunks::<24>().0.iter().rev() {
+                    let st_name = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let sq_match = match single_sq {
+                        Some(t) => st_name == t,
+                        None => sqlite_name_offs.contains(&st_name),
+                    };
+                    if sq_match {
+                        let st_info = chunk[4];
+                        if (st_info & 0x0f) == 1 {
+                            let st_size = u64::from_le_bytes(chunk[16..24].try_into().ok()?);
+                            let st_shndx = u16::from_le_bytes([chunk[6], chunk[7]]);
+                            if (4..=32).contains(&st_size)
+                                && st_shndx != 0
+                                && usize::from(st_shndx) < sections.len()
+                            {
+                                let st_value = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
+                                if sqlite_loc.is_some() {
+                                    return None;
+                                }
+                                *sqlite_loc = Some((st_shndx, st_value, st_size));
                             }
-                            sqlite_loc = Some((st_shndx, st_value, st_size));
+                        }
+                        continue;
+                    }
+                    if !has_ssl_targets {
+                        continue;
+                    }
+                    let ssl_match = match single_ssl {
+                        Some(t) => st_name == t,
+                        None => openssl_name_offs.contains(&st_name),
+                    };
+                    if ssl_match {
+                        let st_info = chunk[4];
+                        if (st_info & 0x0f) == 2 {
+                            let st_size = u64::from_le_bytes(chunk[16..24].try_into().ok()?);
+                            let st_shndx = u16::from_le_bytes([chunk[6], chunk[7]]);
+                            if st_size >= 8
+                                && st_shndx != 0
+                                && usize::from(st_shndx) < sections.len()
+                            {
+                                let st_value = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
+                                if openssl_fn_loc.is_some() {
+                                    *openssl_fn_ambiguous = true;
+                                } else {
+                                    *openssl_fn_loc = Some((st_shndx, st_value, st_size));
+                                }
+                            }
                         }
                     }
-                    continue;
                 }
-                if !has_ssl_targets {
-                    continue;
-                }
-                let ssl_match = match single_ssl {
-                    Some(t) => st_name == t,
-                    None => openssl_name_offs.contains(&st_name),
-                };
-                if ssl_match {
-                    let st_info = chunk[4];
-                    if (st_info & 0x0f) == 2 {
-                        let st_size = u64::from_le_bytes(chunk[16..24].try_into().ok()?);
-                        let st_shndx = u16::from_le_bytes([chunk[6], chunk[7]]);
-                        if st_size >= 8 && st_shndx != 0 && usize::from(st_shndx) < sections.len() {
-                            let st_value = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
-                            if openssl_fn_loc.is_some() {
-                                openssl_fn_ambiguous = true;
-                            } else {
-                                openssl_fn_loc = Some((st_shndx, st_value, st_size));
-                            }
-                        }
-                    }
+                rem = chunk_off;
+                if symtab_done(sqlite_loc, openssl_fn_loc, *openssl_fn_ambiguous) {
+                    break;
                 }
             }
-            rem = chunk_off;
-            if single_sq.is_some()
-                && sqlite_loc.is_some()
-                && (openssl_fn_loc.is_some() || openssl_fn_ambiguous || !has_ssl_targets)
-            {
-                break;
+            Some(())
+        };
+
+        // Step 1: Band A (~85%, `sqlite3_version`; or entire small `.symtab`).
+        scan_symtab_interval_rev(
+            sym_a_start,
+            sym_a_end,
+            SYM_STEP as usize,
+            &mut buf,
+            &mut sqlite_loc,
+            &mut openssl_fn_loc,
+            &mut openssl_fn_ambiguous,
+        )?;
+
+        // Step 2: Band B (~78%, `OpenSSL_version`) if disjoint and still needed.
+        if !symtab_done(&sqlite_loc, &openssl_fn_loc, openssl_fn_ambiguous)
+            && sym_b_end > sym_b_start
+        {
+            scan_symtab_interval_rev(
+                sym_b_start,
+                sym_b_end,
+                SYM_STEP as usize,
+                &mut buf,
+                &mut sqlite_loc,
+                &mut openssl_fn_loc,
+                &mut openssl_fn_ambiguous,
+            )?;
+        }
+
+        // Step 3: fail-closed fallback over remaining disjoint uncovered
+        // intervals in reverse order (`[a_end..size]`, `[b_end..a_start]`,
+        // `[0..b_start]`).
+        if !symtab_done(&sqlite_loc, &openssl_fn_loc, openssl_fn_ambiguous) {
+            let fallback_ranges: [(u64, u64); 3] = if sym_b_end > sym_b_start {
+                [
+                    (sym_a_end, sym_size),
+                    (sym_b_end, sym_a_start),
+                    (0, sym_b_start),
+                ]
+            } else {
+                [(sym_a_end, sym_size), (0, sym_a_start), (0, 0)]
+            };
+            for (lo, hi) in fallback_ranges {
+                if hi <= lo || symtab_done(&sqlite_loc, &openssl_fn_loc, openssl_fn_ambiguous) {
+                    continue;
+                }
+                advise_range(sh_symtab.sh_offset + lo, hi - lo);
+                scan_symtab_interval_rev(
+                    lo,
+                    hi,
+                    SYM_CHUNK,
+                    &mut buf,
+                    &mut sqlite_loc,
+                    &mut openssl_fn_loc,
+                    &mut openssl_fn_ambiguous,
+                )?;
             }
         }
     }
@@ -7761,12 +8149,18 @@ fn extract_elf64_static_builtin_libs_from_file(
             file, &sections, e_machine, fn_shndx, fn_vaddr, fn_size,
         )
     {
-        return Some(format!("sqlite={sqlite_ver};openssl={openssl_ver}"));
+        return Some((
+            format!("sqlite={sqlite_ver};openssl={openssl_ver}"),
+            scan_stats,
+        ));
     }
 
     // 2d. Fallback: stream `.rodata` / `.bolt.org.rodata` in 256 KiB chunks
     //     with 96-byte overlap using `memchr('O')` + single-word `u64` prefix
     //     match to find the unique `OPENSSL_VERSION_TEXT`.
+    if buf.len() < CHUNK + 128 {
+        buf.resize(CHUNK + 128, 0);
+    }
     for &rsh in &rodata_secs {
         advise_range(rsh.sh_offset, rsh.sh_size);
     }
@@ -7833,7 +8227,10 @@ fn extract_elf64_static_builtin_libs_from_file(
         }
     }
     let openssl_ver = openssl_ver?;
-    Some(format!("sqlite={sqlite_ver};openssl={openssl_ver}"))
+    Some((
+        format!("sqlite={sqlite_ver};openssl={openssl_ver}"),
+        scan_stats,
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -10290,7 +10687,7 @@ impl Adapter for PytestAdapter {
         };
         let project_pyproject = self.project_dir.join("pyproject.toml");
         let loader = |p: &Utf8Path| -> Result<Option<Arc<toml::Table>>, String> {
-            if p != project_pyproject.as_path() || stat_non_symlink(p.as_std_path()).is_none() {
+            if p != project_pyproject.as_path() {
                 return Ok(None);
             }
             self.load_project_pyproject()
@@ -14706,6 +15103,466 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn elf64_stepped_localized_hit_miss_fallback_and_duplicate_ambiguity_fail_closed() {
+        const TEXT_VA: u64 = 0x401000;
+        const RODATA_VA: u64 = 0x402000;
+        const STRTAB_LEN: usize = 1_337_478;
+        const SYMTAB_ENTRIES: usize = 68_241;
+        const STR_STEP: u64 = 64 * 1024;
+        const SYM_STEP: u64 = (64 * 1024 / 24) * 24;
+
+        enum Case {
+            /// Both symbols sit inside the localized 64 KiB bands (~32% `.strtab`,
+            /// ~85% / ~78% `.symtab`); verifies exact version AND bounded reads
+            /// (`<= 200 KiB` total across `.strtab` + `.symtab`).
+            LocalizedBandHit,
+            /// Symbols sit outside the localized bands (including one straddling
+            /// the exact right edge of the initial 64 KiB `.strtab` window);
+            /// verifies progressive expansion + fail-closed full-section fallback.
+            OutOfBandAndWindowEdgeFallback,
+            /// Duplicate `sqlite3_version` inside Band A must fail closed (`None`).
+            DuplicateSqliteInBandFailClosed,
+            /// Duplicate `sqlite3_version` split across `.strtab` (32% band and
+            /// tail) and `.symtab` (Band A and lower section) must fail closed
+            /// (`None`) without stopping early.
+            DuplicateSqliteCrossBandFailClosed,
+            /// Duplicate `OpenSSL_version` `STT_FUNC` with two distinct valid
+            /// `OpenSSL ...` strings in `.rodata` must mark `openssl_fn_ambiguous`
+            /// and fail closed (`None`).
+            DuplicateOpenSslConflictingRodataFailClosed,
+        }
+
+        fn gnu_hash(name: &[u8]) -> u32 {
+            let mut h: u32 = 5381;
+            for &b in name {
+                h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+            }
+            h
+        }
+
+        fn build_large_elf(case: Case) -> Vec<u8> {
+            let py_ver: u32 = (3 << 24) | (14 << 16) | (4 << 8) | 0xf0;
+            let mut rodata = Vec::new();
+            let pv_off = rodata.len() as u64;
+            rodata.extend_from_slice(&py_ver.to_le_bytes());
+            rodata.push(0);
+            let sq_off = rodata.len() as u64;
+            rodata.extend_from_slice(b"3.51.2\0");
+            let ssl_off = rodata.len() as u64;
+            rodata.extend_from_slice(b"OpenSSL 3.5.6 7 Apr 2026\0");
+            if matches!(case, Case::DuplicateOpenSslConflictingRodataFailClosed) {
+                rodata.extend_from_slice(b"OpenSSL 3.4.0 1 Jan 2025\0");
+            }
+            let ssl_va = RODATA_VA + ssl_off;
+
+            // x86_64 direct branch `test %edi,%edi; jne +8; lea ssl(%rip),%rax; ret`
+            let mut text = vec![0x90u8; 16];
+            let openssl_fn_off = text.len() as u64;
+            let fn_va = TEXT_VA + openssl_fn_off;
+            text.extend_from_slice(&[0x85, 0xff, 0x75, 0x08]);
+            let lea_next_va = fn_va + 4 + 7;
+            let disp = (ssl_va as i64 - lea_next_va as i64) as i32;
+            text.extend_from_slice(&[0x48, 0x8d, 0x05]);
+            text.extend_from_slice(&disp.to_le_bytes());
+            text.push(0xc3);
+            let openssl_fn_sz = text.len() as u64 - openssl_fn_off;
+
+            let mut dynstr = vec![0u8];
+            let mut add_dstr = |s: &[u8]| -> u32 {
+                let off = dynstr.len() as u32;
+                dynstr.extend_from_slice(s);
+                dynstr.push(0);
+                off
+            };
+            let libc_off = add_dstr(b"libc.so.6");
+            let dyn_syms: &[(&[u8], u8, u16, u64, u64)] = &[
+                (b"PyInit__sqlite3", (1 << 4) | 2, 1, TEXT_VA, 4),
+                (b"PyInit__ssl", (1 << 4) | 2, 1, TEXT_VA, 4),
+                (b"Py_Version", (1 << 4) | 1, 2, RODATA_VA + pv_off, 4),
+            ];
+            let mut dynsym = vec![0u8; 24];
+            let mut chains = Vec::new();
+            for (idx, (name, info, shndx, va, sz)) in dyn_syms.iter().enumerate() {
+                let noff = add_dstr(name);
+                dynsym.extend_from_slice(&noff.to_le_bytes());
+                dynsym.push(*info);
+                dynsym.push(0);
+                dynsym.extend_from_slice(&shndx.to_le_bytes());
+                dynsym.extend_from_slice(&va.to_le_bytes());
+                dynsym.extend_from_slice(&sz.to_le_bytes());
+                let mut h = gnu_hash(name) & !1;
+                if idx + 1 == dyn_syms.len() {
+                    h |= 1;
+                }
+                chains.push(h);
+            }
+            let mut gnuhash = Vec::new();
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            gnuhash.extend_from_slice(&(!0u64).to_le_bytes());
+            gnuhash.extend_from_slice(&1u32.to_le_bytes());
+            for h in chains {
+                gnuhash.extend_from_slice(&h.to_le_bytes());
+            }
+
+            let mut dynamic = Vec::new();
+            dynamic.extend_from_slice(&1i64.to_le_bytes());
+            dynamic.extend_from_slice(&u64::from(libc_off).to_le_bytes());
+            dynamic.extend_from_slice(&0i64.to_le_bytes());
+            dynamic.extend_from_slice(&0u64.to_le_bytes());
+
+            // Realistic 1.3 MiB `.strtab`.
+            let mut strtab = vec![b'x'; STRTAB_LEN];
+            strtab[0] = 0;
+            strtab[STRTAB_LEN - 1] = 0;
+            let place_str = |buf: &mut [u8], pos: usize, s: &[u8]| -> u32 {
+                buf[pos - 1] = 0;
+                buf[pos..pos + s.len()].copy_from_slice(s);
+                buf[pos + s.len()] = 0;
+                pos as u32
+            };
+
+            let band_center = (STRTAB_LEN as u64 * 32 / 100) as usize;
+            let band_start = (band_center.saturating_sub((STR_STEP / 2) as usize)) & !4095;
+            let band_end = band_start + STR_STEP as usize;
+
+            let (sq_name_off, sq_name_off2, ssl_name_off) = match case {
+                Case::LocalizedBandHit
+                | Case::DuplicateSqliteInBandFailClosed
+                | Case::DuplicateOpenSslConflictingRodataFailClosed => {
+                    let sq = place_str(&mut strtab, 423_475, b"sqlite3_version");
+                    let ssl = place_str(&mut strtab, 423_459, b"OpenSSL_version");
+                    (sq, None, ssl)
+                }
+                Case::OutOfBandAndWindowEdgeFallback => {
+                    // `sqlite3_version` near offset 64; `OpenSSL_version` straddles `band_end`.
+                    let sq = place_str(&mut strtab, 64, b"sqlite3_version");
+                    let ssl = place_str(&mut strtab, band_end - 5, b"OpenSSL_version");
+                    (sq, None, ssl)
+                }
+                Case::DuplicateSqliteCrossBandFailClosed => {
+                    let sq1 = place_str(&mut strtab, 423_475, b"sqlite3_version");
+                    let sq2 = place_str(&mut strtab, 423_520, b"sqlite3_version");
+                    let ssl = place_str(&mut strtab, 423_459, b"OpenSSL_version");
+                    (sq1, Some(sq2), ssl)
+                }
+            };
+
+            // Realistic 1.6 MiB `.symtab` (68,241 entries).
+            let mut symtab = vec![0u8; SYMTAB_ENTRIES * 24];
+            let write_sym = |tab: &mut [u8],
+                             idx: usize,
+                             name_off: u32,
+                             st_type: u8,
+                             shndx: u16,
+                             va: u64,
+                             sz: u64| {
+                let base = idx * 24;
+                tab[base..base + 4].copy_from_slice(&name_off.to_le_bytes());
+                tab[base + 4] = st_type;
+                tab[base + 6..base + 8].copy_from_slice(&shndx.to_le_bytes());
+                tab[base + 8..base + 16].copy_from_slice(&va.to_le_bytes());
+                tab[base + 16..base + 24].copy_from_slice(&sz.to_le_bytes());
+            };
+
+            match case {
+                Case::LocalizedBandHit => {
+                    write_sym(
+                        &mut symtab,
+                        57_771,
+                        sq_name_off,
+                        1,
+                        2,
+                        RODATA_VA + sq_off,
+                        7,
+                    );
+                    write_sym(
+                        &mut symtab,
+                        53_071,
+                        ssl_name_off,
+                        2,
+                        1,
+                        fn_va,
+                        openssl_fn_sz,
+                    );
+                }
+                Case::OutOfBandAndWindowEdgeFallback => {
+                    write_sym(&mut symtab, 10, sq_name_off, 1, 2, RODATA_VA + sq_off, 7);
+                    write_sym(
+                        &mut symtab,
+                        SYMTAB_ENTRIES - 5,
+                        ssl_name_off,
+                        2,
+                        1,
+                        fn_va,
+                        openssl_fn_sz,
+                    );
+                }
+                Case::DuplicateSqliteInBandFailClosed => {
+                    write_sym(
+                        &mut symtab,
+                        57_771,
+                        sq_name_off,
+                        1,
+                        2,
+                        RODATA_VA + sq_off,
+                        7,
+                    );
+                    write_sym(
+                        &mut symtab,
+                        57_790,
+                        sq_name_off,
+                        1,
+                        2,
+                        RODATA_VA + sq_off,
+                        7,
+                    );
+                    write_sym(
+                        &mut symtab,
+                        53_071,
+                        ssl_name_off,
+                        2,
+                        1,
+                        fn_va,
+                        openssl_fn_sz,
+                    );
+                }
+                Case::DuplicateSqliteCrossBandFailClosed => {
+                    write_sym(
+                        &mut symtab,
+                        57_771,
+                        sq_name_off,
+                        1,
+                        2,
+                        RODATA_VA + sq_off,
+                        7,
+                    );
+                    write_sym(
+                        &mut symtab,
+                        500,
+                        sq_name_off2.unwrap(),
+                        1,
+                        2,
+                        RODATA_VA + sq_off,
+                        7,
+                    );
+                    write_sym(
+                        &mut symtab,
+                        53_071,
+                        ssl_name_off,
+                        2,
+                        1,
+                        fn_va,
+                        openssl_fn_sz,
+                    );
+                }
+                Case::DuplicateOpenSslConflictingRodataFailClosed => {
+                    write_sym(
+                        &mut symtab,
+                        57_771,
+                        sq_name_off,
+                        1,
+                        2,
+                        RODATA_VA + sq_off,
+                        7,
+                    );
+                    write_sym(
+                        &mut symtab,
+                        53_071,
+                        ssl_name_off,
+                        2,
+                        1,
+                        fn_va,
+                        openssl_fn_sz,
+                    );
+                    write_sym(
+                        &mut symtab,
+                        53_090,
+                        ssl_name_off,
+                        2,
+                        1,
+                        fn_va,
+                        openssl_fn_sz,
+                    );
+                }
+            }
+
+            let mut shstrtab = vec![0u8];
+            let mut add_sh = |s: &[u8]| -> u32 {
+                let off = shstrtab.len() as u32;
+                shstrtab.extend_from_slice(s);
+                shstrtab.push(0);
+                off
+            };
+            let n_text = add_sh(b".text");
+            let n_rodata = add_sh(b".rodata");
+            let n_dyn = add_sh(b".dynamic");
+            let n_dynstr = add_sh(b".dynstr");
+            let n_dynsym = add_sh(b".dynsym");
+            let n_gnuhash = add_sh(b".gnu.hash");
+            let n_symtab = add_sh(b".symtab");
+            let n_strtab = add_sh(b".strtab");
+            let n_shstr = add_sh(b".shstrtab");
+
+            let mut img = vec![0u8; 64];
+            let mut append = |data: &[u8]| -> (u64, u64) {
+                while img.len() % 8 != 0 {
+                    img.push(0);
+                }
+                let off = img.len() as u64;
+                img.extend_from_slice(data);
+                (off, data.len() as u64)
+            };
+            let (t_off, t_sz) = append(&text);
+            let (r_off, r_sz) = append(&rodata);
+            let (dn_off, dn_sz) = append(&dynamic);
+            let (ds_off, ds_sz) = append(&dynstr);
+            let (dy_off, dy_sz) = append(&dynsym);
+            let (gh_off, gh_sz) = append(&gnuhash);
+            let (sy_off, sy_sz) = append(&symtab);
+            let (st_off, st_sz) = append(&strtab);
+            let (sh_off, sh_sz) = append(&shstrtab);
+            while img.len() % 8 != 0 {
+                img.push(0);
+            }
+            let e_shoff = img.len() as u64;
+            let push_shdr = |buf: &mut Vec<u8>,
+                             name: u32,
+                             stype: u32,
+                             flags: u64,
+                             addr: u64,
+                             off: u64,
+                             size: u64,
+                             entsize: u64| {
+                buf.extend_from_slice(&name.to_le_bytes());
+                buf.extend_from_slice(&stype.to_le_bytes());
+                buf.extend_from_slice(&flags.to_le_bytes());
+                buf.extend_from_slice(&addr.to_le_bytes());
+                buf.extend_from_slice(&off.to_le_bytes());
+                buf.extend_from_slice(&size.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&8u64.to_le_bytes());
+                buf.extend_from_slice(&entsize.to_le_bytes());
+            };
+            push_shdr(&mut img, 0, 0, 0, 0, 0, 0, 0);
+            push_shdr(&mut img, n_text, 1, 0x6, TEXT_VA, t_off, t_sz, 0);
+            push_shdr(&mut img, n_rodata, 1, 0x2, RODATA_VA, r_off, r_sz, 0);
+            push_shdr(&mut img, n_dyn, 6, 0x3, 0, dn_off, dn_sz, 16);
+            push_shdr(&mut img, n_dynstr, 3, 0x2, 0, ds_off, ds_sz, 0);
+            push_shdr(&mut img, n_dynsym, 11, 0x2, 0, dy_off, dy_sz, 24);
+            push_shdr(&mut img, n_gnuhash, 0x6fff_fff6, 0x2, 0, gh_off, gh_sz, 0);
+            push_shdr(&mut img, n_symtab, 2, 0, 0, sy_off, sy_sz, 24);
+            push_shdr(&mut img, n_strtab, 3, 0, 0, st_off, st_sz, 0);
+            push_shdr(&mut img, n_shstr, 3, 0, 0, sh_off, sh_sz, 0);
+
+            img[0..4].copy_from_slice(b"\x7fELF");
+            img[4] = 2;
+            img[5] = 1;
+            img[6] = 1;
+            img[16..18].copy_from_slice(&3u16.to_le_bytes());
+            img[18..20].copy_from_slice(&62u16.to_le_bytes());
+            img[20..24].copy_from_slice(&1u32.to_le_bytes());
+            img[40..48].copy_from_slice(&e_shoff.to_le_bytes());
+            img[52..54].copy_from_slice(&64u16.to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&10u16.to_le_bytes());
+            img[62..64].copy_from_slice(&9u16.to_le_bytes());
+            img
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let run_case = |case: Case| -> Option<(String, ElfSymScanStats)> {
+            let p = dir.path().join("py_large.elf");
+            std::fs::write(&p, build_large_elf(case)).unwrap();
+            let f = std::fs::File::open(&p).unwrap();
+            extract_elf64_static_builtin_libs_from_file_with_stats(&f, (3, 14, 4))
+        };
+
+        let (hit_ver, hit_stats) = run_case(Case::LocalizedBandHit).expect("localized hit");
+        assert_eq!(hit_ver, "sqlite=3.51.2;openssl=OpenSSL 3.5.6 7 Apr 2026");
+        assert_eq!(
+            hit_stats.strtab_bytes_read, STR_STEP,
+            "localized hit must read only a single 64 KiB .strtab window"
+        );
+        assert_eq!(
+            hit_stats.symtab_bytes_read,
+            2 * SYM_STEP,
+            "localized hit must read only the two 64 KiB .symtab bands"
+        );
+
+        let (miss_ver, miss_stats) =
+            run_case(Case::OutOfBandAndWindowEdgeFallback).expect("out-of-band fallback");
+        assert_eq!(miss_ver, "sqlite=3.51.2;openssl=OpenSSL 3.5.6 7 Apr 2026");
+        assert!(
+            miss_stats.strtab_bytes_read > STR_STEP && miss_stats.symtab_bytes_read > 2 * SYM_STEP,
+            "out-of-band fallback must expand past localized bands"
+        );
+
+        assert!(
+            run_case(Case::DuplicateSqliteInBandFailClosed).is_none(),
+            "in-band duplicate sqlite3_version must fail closed"
+        );
+        assert!(
+            run_case(Case::DuplicateSqliteCrossBandFailClosed).is_none(),
+            "cross-band duplicate sqlite3_version must fail closed"
+        );
+        assert!(
+            run_case(Case::DuplicateOpenSslConflictingRodataFailClosed).is_none(),
+            "duplicate OpenSSL_version with conflicting .rodata strings must fail closed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verify_linux_sysconfigdata_head_tail_and_middle_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let pad = "a".repeat(20_000);
+
+        let head_tail = dir.path().join("sysconfig_head_tail.py");
+        std::fs::write(
+            &head_tail,
+            format!(
+                "build_time_vars = {{\n'ABIFLAGS': '',\n'PAD1': '{pad}',\n'PAD2': '{pad}',\n'Py_DEBUG': 0,\n'Py_GIL_DISABLED': 0,\n'SOABI': 'cpython-314-x86_64-linux-gnu',\n}}\n"
+            ),
+        )
+        .unwrap();
+        assert!(verify_linux_sysconfigdata_file(&head_tail, (3, 14, 4)));
+        assert!(!verify_linux_sysconfigdata_file(&head_tail, (3, 13, 0)));
+
+        // Tokens placed strictly in the middle (>4 KiB from start, >8 KiB from end)
+        // must trigger fail-closed full-file fallback and still succeed.
+        let middle = dir.path().join("sysconfig_middle.py");
+        std::fs::write(
+            &middle,
+            format!(
+                "build_time_vars = {{\n'PAD1': '{pad}',\n'ABIFLAGS': '',\n'Py_DEBUG': 0,\n'Py_GIL_DISABLED': 0,\n'SOABI': 'cpython-314-x86_64-linux-gnu',\n'PAD2': '{pad}',\n}}\n"
+            ),
+        )
+        .unwrap();
+        assert!(verify_linux_sysconfigdata_file(&middle, (3, 14, 4)));
+
+        // Missing Py_GIL_DISABLED must fail closed.
+        let missing = dir.path().join("sysconfig_missing.py");
+        std::fs::write(
+            &missing,
+            format!(
+                "build_time_vars = {{\n'ABIFLAGS': '',\n'PAD1': '{pad}',\n'Py_DEBUG': 0,\n'SOABI': 'cpython-314-x86_64-linux-gnu',\n}}\n"
+            ),
+        )
+        .unwrap();
+        assert!(!verify_linux_sysconfigdata_file(&missing, (3, 14, 4)));
+
+        // Symlinked _sysconfigdata must fail closed (`O_NOFOLLOW`).
+        let link = dir.path().join("sysconfig_link.py");
+        std::os::unix::fs::symlink(&head_tail, &link).unwrap();
+        assert!(!verify_linux_sysconfigdata_file(&link, (3, 14, 4)));
+    }
+
     #[cfg(unix)]
     #[test]
     fn pycache_sentinel_validates_pep552_header_and_ignores_shipped_pycache() {
@@ -15105,13 +15962,22 @@ for src in sys.argv[1:]:
     #[cfg(unix)]
     #[test]
     fn cold_pycache_bootstrap_copy_and_wave_schedule_fail_closed() {
-        // Wave 0 starts early bootstrap modules + 45 KB pygments lexer map first.
-        assert_eq!(cold_pycache_venv_wave("_pytest/config/__init__.py"), 0);
+        // Wave 0 matches CPython's earliest `import pytest` modules (#0–#38:
+        // `_pytest/_code/`, `pluggy/`, `_pytest/_io/`, `iniconfig/`,
+        // `pygments/`), Wave 1 compiles mid-boot modules (`config`,
+        // `assertion`, `pathlib`, `fixtures`, `main`), and Wave 2 defers tail
+        // plugins (`terminal.py`, `pytester.py`).
+        assert_eq!(cold_pycache_venv_wave("_pytest/__init__.py"), 0);
+        assert_eq!(cold_pycache_venv_wave("_pytest/_code/code.py"), 0);
         assert_eq!(cold_pycache_venv_wave("pluggy/_hooks.py"), 0);
         assert_eq!(cold_pycache_venv_wave("iniconfig/__init__.py"), 0);
         assert_eq!(cold_pycache_venv_wave("pygments/lexers/_mapping.py"), 0);
-        assert_eq!(cold_pycache_venv_wave("_pytest/terminal.py"), 1);
-        assert_eq!(cold_pycache_venv_wave("pygments/formatters/terminal.py"), 1);
+        assert_eq!(cold_pycache_venv_wave("pygments/formatters/terminal.py"), 0);
+        assert_eq!(cold_pycache_venv_wave("_pytest/assertion/rewrite.py"), 1);
+        assert_eq!(cold_pycache_venv_wave("_pytest/config/__init__.py"), 1);
+        assert_eq!(cold_pycache_venv_wave("_pytest/pathlib.py"), 1);
+        assert_eq!(cold_pycache_venv_wave("_pytest/fixtures.py"), 1);
+        assert_eq!(cold_pycache_venv_wave("_pytest/terminal.py"), 2);
         assert_eq!(cold_pycache_venv_wave("_pytest/pytester.py"), 2);
 
         let tmp = tempfile::tempdir().unwrap();
@@ -15146,6 +16012,7 @@ for src in sys.argv[1:]:
         let mut bad_pyc = valid_pyc.clone();
         bad_pyc[8] ^= 0xff;
         std::fs::write(&shipped, &bad_pyc).unwrap();
+        assert!(!has_valid_shipped_pyc(&src, tag));
         let mut dirs = HashMap::new();
         let mut seq = 0u32;
         assert!(!try_copy_shipped_pyc_to_cache(
@@ -15155,6 +16022,7 @@ for src in sys.argv[1:]:
 
         // 2. Valid shipped `.pyc` copies atomically and passes sentinel check.
         std::fs::write(&shipped, &valid_pyc).unwrap();
+        assert!(has_valid_shipped_pyc(&src, tag));
         assert!(try_copy_shipped_pyc_to_cache(
             &src, &pycache, tag, &mut dirs, &mut seq
         ));
@@ -15165,6 +16033,7 @@ for src in sys.argv[1:]:
         std::fs::write(&real_outside, &valid_pyc).unwrap();
         std::fs::remove_file(&shipped).unwrap();
         std::os::unix::fs::symlink(&real_outside, &shipped).unwrap();
+        assert!(!has_valid_shipped_pyc(&src, tag));
         let pycache2 = root.join("xdg-pycache-2");
         std::fs::create_dir_all(&pycache2).unwrap();
         let mut dirs2 = HashMap::new();
