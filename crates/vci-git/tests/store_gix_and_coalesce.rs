@@ -2514,3 +2514,337 @@ fn single_commit_cold_fetch_and_readonly_sqlite_fallback() {
         std::fs::set_permissions(&db, orig).unwrap();
     }
 }
+
+/// Target #2: `hydrate_units_with_objects` read-only fast-path returns zero
+/// fetches when unchosen manifests remain `is_promised = 1` and every chosen
+/// candidate + its referenced manifest + its base manifest are already local,
+/// while still falling through to fetch when either the chosen manifest OR its
+/// base manifest is actually promised.
+#[test]
+fn hydrate_units_with_objects_zero_fetch_fast_path_and_promised_manifest_base_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let seed = tmp.path().join("seed");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&seed).unwrap();
+    seed_code_repo(&bare, &seed);
+
+    let make_manifest = |paths: &[&str]| -> (String, Vec<u8>) {
+        let m = vci_core::InputManifest {
+            entries: paths
+                .iter()
+                .map(|p| vci_core::manifest::InputEntry {
+                    path: vci_core::RepoPath::try_from(*p).unwrap(),
+                    kind: vci_core::manifest::EntryKind::File,
+                    exec: false,
+                    size: 1,
+                    hash: "ab".repeat(32),
+                })
+                .collect(),
+            externals: vec![],
+            env: vec![],
+        };
+        (m.root(), m.to_compact().into_bytes())
+    };
+    let make_env = |unit: &str, manifest_root: &str| -> Vec<u8> {
+        use base64::Engine as _;
+        let payload = serde_json::json!({
+            "predicate": { "manifestRef": manifest_root },
+            "pad": unit.repeat(2000 / unit.len().max(1)),
+        });
+        serde_json::json!({
+            "payloadType": "application/vnd.in-toto+json",
+            "payload": base64::engine::general_purpose::STANDARD.encode(payload.to_string()),
+            "signatures": [],
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let (rbase, mbase_bytes) = make_manifest(&["lib/shared.rb", "config/boot.rb"]);
+    let base_manifest = vci_core::InputManifest::from_compact(&mbase_bytes).unwrap();
+    let (rfull, full_bytes) =
+        make_manifest(&["lib/shared.rb", "config/boot.rb", "tests/a.test.ts"]);
+    let full_manifest = vci_core::InputManifest::from_compact(&full_bytes).unwrap();
+    let delta_bytes = full_manifest.to_compact_on(&base_manifest).into_bytes();
+
+    // Stage 1: push unit A's envelope plus > 256 unrelated manifests so
+    // `prefetch_rest` stays off and unchosen manifests remain `is_promised = 1`.
+    // Omit `rfull` and `rbase` for now so we can exercise promised-manifest and
+    // promised-base fallbacks purely through the public API.
+    let seed_repo = open_repo(&seed);
+    let seed_store = AttestStore::new(&seed_repo);
+    {
+        let b = seed_store.batch().unwrap();
+        for i in 1..=260usize {
+            let root = format!("{i:064x}");
+            seed_store
+                .put_manifest(&root, format!("dummy-manifest-{i}").as_bytes())
+                .unwrap();
+        }
+        seed_store
+            .put("tests/a.test.ts", SIGNER, KEY1, &make_env("a", &rfull))
+            .unwrap();
+        assert!(b.finish().unwrap().is_empty());
+    }
+    assert_eq!(
+        seed_store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    // Clone 1: fetch and hydrate A (envelope resolved; 260 dummy manifests stay promised).
+    let c1 = tmp.path().join("c1");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            "--filter=blob:none",
+            bare.to_str().unwrap(),
+            c1.to_str().unwrap(),
+        ],
+    );
+    let c1_repo = open_repo(&c1);
+    let c1_store = AttestStore::new(&c1_repo);
+    assert!(c1_store.fetch(Some("origin")).unwrap().found);
+    let empty_objs: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let h1 = c1_store
+        .hydrate_units_with_objects(
+            ["tests/a.test.ts"],
+            |cands| (0..cands.len()).collect(),
+            &empty_objs,
+        )
+        .unwrap();
+    assert_eq!((h1.resolved, h1.fetched, h1.unresolved), (1, 1, 0));
+
+    // Stage 2: seed pushes `rfull` (still without `rbase`), c1 fetches it.
+    // Now A's envelope is already resolved (`is_promised = 0`), while `rfull` is
+    // `is_promised = 1`. The RO pre-check MUST detect `any_root_promised` and fetch `rfull`.
+    seed_store.put_manifest(&rfull, &delta_bytes).unwrap();
+    assert_eq!(
+        seed_store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+    assert!(c1_store.fetch(Some("origin")).unwrap().found);
+    let h2 = c1_store
+        .hydrate_units_with_objects(
+            ["tests/a.test.ts"],
+            |cands| (0..cands.len()).collect(),
+            &empty_objs,
+        )
+        .unwrap();
+    assert_eq!(
+        (h2.resolved, h2.fetched, h2.unresolved, h2.error.as_deref()),
+        (1, 1, 0, None),
+        "must fall through and fetch promised root manifest referenced by resolved envelope"
+    );
+    assert!(c1_store.manifest(&rfull).unwrap().unwrap().error.is_none());
+
+    // Stage 3: seed pushes `rbase`, c1 fetches it.
+    // Now BOTH A's envelope AND `rfull` are already resolved (`is_promised = 0`),
+    // while `rbase` is `is_promised = 1`. The RO pre-check MUST detect
+    // `any_base_promised` and fetch `rbase`.
+    seed_store.put_manifest(&rbase, &mbase_bytes).unwrap();
+    assert_eq!(
+        seed_store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+    assert!(c1_store.fetch(Some("origin")).unwrap().found);
+    let h3 = c1_store
+        .hydrate_units_with_objects(
+            ["tests/a.test.ts"],
+            |cands| (0..cands.len()).collect(),
+            &empty_objs,
+        )
+        .unwrap();
+    assert_eq!(
+        (h3.resolved, h3.fetched, h3.unresolved, h3.error.as_deref()),
+        (1, 1, 0, None),
+        "must fall through and fetch promised base manifest referenced by resolved manifest"
+    );
+    assert_eq!(
+        c1_store
+            .manifest_decoded(&rfull)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .root(),
+        rfull
+    );
+
+    // Stage 4: all 260 unrelated manifests are STILL `is_promised = 1`, while A,
+    // `rfull`, and `rbase` are all local. Break the remote completely — the RO
+    // zero-fetch fast-path MUST short-circuit with 0 fetches and no error.
+    assert!(
+        c1_store.reader().unwrap().promised().unwrap() >= 260,
+        "unchosen manifests should remain promised"
+    );
+    std::fs::remove_dir_all(&bare).unwrap();
+    let packs_before = pack_count(&c1);
+    let h4 = c1_store
+        .hydrate_units_with_objects(
+            ["tests/a.test.ts"],
+            |cands| (0..cands.len()).collect(),
+            &empty_objs,
+        )
+        .unwrap();
+    assert_eq!(
+        (h4.resolved, h4.fetched, h4.unresolved, h4.error.as_deref()),
+        (0, 0, 0, None),
+        "RO fast-path must short-circuit cleanly with broken remote when chosen envelope + manifests + bases are local"
+    );
+    assert_eq!(pack_count(&c1), packs_before);
+    drop(c1_repo);
+    let wal_len = std::fs::metadata(c1.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len());
+    assert_eq!(wal_len, 0, "WAL must be 0 B after hydrate fast-path");
+    git(&c1, &["fsck", "--full"]);
+}
+
+/// Target #2: direct local fetch (`direct_local_fetch_pack`) and direct local
+/// `receive-pack` push (`try_local_push`) preserve exact key-set parity,
+/// `WAL == 0 B`, `git fsck --full` on client and remote, up-to-date/lease/hook
+/// rejection semantics, and config-driven fallbacks.
+#[test]
+fn direct_local_fetch_and_push_parity_wal_fsck_and_fallbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let c1 = tmp.path().join("c1");
+    let c2 = tmp.path().join("c2");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&c1).unwrap();
+    seed_code_repo(&bare, &c1);
+
+    // 1. Seed commit 1 via direct local push (new ref creation) and verify fsck + WAL.
+    let r1 = open_repo(&c1);
+    let s1 = AttestStore::new(&r1);
+    {
+        let b = s1.batch().unwrap();
+        for i in 0..20usize {
+            s1.put(
+                &format!("tests/u{i}.test.ts"),
+                SIGNER,
+                &format!("{:064x}", i + 1),
+                format!("payload-{i}").as_bytes(),
+            )
+            .unwrap();
+        }
+        assert!(b.finish().unwrap().is_empty());
+    }
+    assert_eq!(
+        s1.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+    // Immediate second push must return UpToDate.
+    assert_eq!(
+        s1.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::UpToDate
+    );
+
+    // 2. Cold fetch into c2 via direct local fetch, then remove 16 keys (triggers
+    // `remove_keys_batch` cover-trigger bypass) and push incrementally.
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            "--filter=blob:none",
+            bare.to_str().unwrap(),
+            c2.to_str().unwrap(),
+        ],
+    );
+    git(&c2, &["config", "user.email", "t2@example.com"]);
+    git(&c2, &["config", "user.name", "Test2"]);
+    let r2 = open_repo(&c2);
+    let s2 = AttestStore::new(&r2);
+    assert!(s2.fetch(Some("origin")).unwrap().found);
+    assert_eq!(s2.list(None).unwrap().len(), 20);
+    // No-op warm fetch via direct local fetch.
+    assert!(s2.fetch(Some("origin")).unwrap().found);
+
+    // Remove 16 envelopes in one batch and push.
+    let mut doomed = s2.list(None).unwrap();
+    doomed.truncate(16);
+    {
+        let b = s2.batch().unwrap();
+        let removed = s2.remove_envelopes(doomed).unwrap();
+        assert_eq!(removed.len(), 16);
+        assert!(b.finish().unwrap().is_empty());
+    }
+    assert_eq!(
+        s2.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    // 3. Incremental fetch in c1 must observe exact 4 remaining envelopes.
+    assert!(s1.fetch(Some("origin")).unwrap().found);
+    assert_eq!(s1.list(None).unwrap().len(), 4);
+
+    // 4. History rewrite (`--force-with-lease`) via direct local push.
+    s1.put("tests/u99.test.ts", SIGNER, &format!("{:064x}", 99), b"rw")
+        .unwrap();
+    let rw = s1.push_rewriting_history(Some("origin")).unwrap();
+    assert!(rw.rewritten);
+    assert_eq!(rw.status, vci_git::PushStatus::Pushed);
+
+    // Rewritten history fetch in c2 must match c1's exact 5 envelopes.
+    assert!(s2.fetch(Some("origin")).unwrap().found);
+    assert_eq!(s2.list(None).unwrap().len(), 5);
+
+    // 5. Fallback when `uploadpackfilter.tree.allow = false`: fetch still works cleanly.
+    git(&bare, &["config", "uploadpackfilter.tree.allow", "false"]);
+    let c3 = tmp.path().join("c3");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            bare.to_str().unwrap(),
+            c3.to_str().unwrap(),
+        ],
+    );
+    let r3 = open_repo(&c3);
+    let s3 = AttestStore::new(&r3);
+    assert!(s3.fetch(Some("origin")).unwrap().found);
+    assert_eq!(s3.list(None).unwrap().len(), 5);
+    git(&bare, &["config", "--unset", "uploadpackfilter.tree.allow"]);
+
+    // 6. Server `pre-receive` hook rejection returns `GitError::PushRejected`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let hook = bare.join("hooks/pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\necho blocked >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        s1.put(
+            "tests/blocked.test.ts",
+            SIGNER,
+            &format!("{:064x}", 100),
+            b"blocked",
+        )
+        .unwrap();
+        let err = s1.push(Some("origin")).unwrap_err();
+        assert!(
+            matches!(err, vci_git::GitError::PushRejected { .. }),
+            "expected PushRejected from pre-receive hook, got {err:?}"
+        );
+        std::fs::remove_file(&hook).unwrap();
+        // Once hook is removed, push succeeds cleanly.
+        assert_eq!(
+            s1.push(Some("origin")).unwrap().status,
+            vci_git::PushStatus::Pushed
+        );
+    }
+
+    drop(r1);
+    drop(r2);
+    drop(r3);
+    for dir in [&c1, &c2, &c3] {
+        let wal = std::fs::metadata(dir.join(".git/git-meta.sqlite-wal")).map_or(0, |m| m.len());
+        assert_eq!(wal, 0, "WAL must be 0 B in {}", dir.display());
+        git(dir, &["fsck", "--full"]);
+    }
+    git(&bare, &["fsck", "--full"]);
+}

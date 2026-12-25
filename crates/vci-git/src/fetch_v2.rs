@@ -123,6 +123,215 @@ pub(crate) fn is_local_remote_url(root: &Utf8Path, remote_url: &str) -> bool {
     resolve_local_remote(root, remote_url).is_some()
 }
 
+/// Outcome of a direct local `git receive-pack` push bypassing `git push`,
+/// `/bin/sh -c`, and `git pack-objects`.
+pub(crate) enum DirectPushOutcome {
+    Pushed,
+    UpToDate,
+    Rejected(String),
+}
+
+/// Push `pushed` to `remote_ref` on a local filesystem remote by talking
+/// directly to `git -c receive.autogc=false receive-pack <remote_path>` with an
+/// in-memory packfile built from `root`'s local ODB.
+///
+/// Any unsupported config, large pack, missing object, or unexpected protocol
+/// response returns `None` so the caller falls back cleanly to `git push`.
+pub(crate) fn try_local_push(
+    root: &Utf8Path,
+    remote_name: &str,
+    remote_url: &str,
+    pushed: &str,
+    remote_ref: &str,
+    expected_old: Option<&str>,
+    force_with_lease: bool,
+) -> Option<DirectPushOutcome> {
+    const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+    const MAX_PUSH_OBJECTS: usize = 4096;
+    const MAX_PUSH_BYTES: usize = 4 * 1024 * 1024;
+
+    if std::env::var("VCI_COALESCE_FETCH").ok().as_deref() == Some("0")
+        || std::env::var("VCI_DIRECT_LOCAL_PUSH").ok().as_deref() == Some("0")
+    {
+        return None;
+    }
+    if gix_read::has_scrubbed_git_env() {
+        return None;
+    }
+    gix_read::sha1_object_format(root)?;
+    if !matches!(
+        gix_read::config_get(root, &format!("remote.{remote_name}.receivepack")),
+        Some(None)
+    ) || !matches!(
+        gix_read::config_get(root, &format!("remote.{remote_name}.pushurl")),
+        Some(None)
+    ) || !matches!(gix_read::has_url_instead_of(root, remote_url), Some(false))
+    {
+        return None;
+    }
+    let remote_path = resolve_local_remote(root, remote_url)?;
+
+    let _span = vci_core::span!(info, "vci.git.spawn", subcommand = "receive-pack");
+    let mut cmd = Command::new("git");
+    for k in SCRUBBED_GIT_ENV {
+        cmd.env_remove(k);
+    }
+    cmd.args(["-c", "receive.autogc=false", "receive-pack"])
+        .arg(&remote_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let mut reader = BufReader::new(stdout);
+
+    let abort_child = |mut stdin: std::process::ChildStdin, mut child: std::process::Child| {
+        let _ = stdin.write_all(b"0000");
+        let _ = stdin.flush();
+        drop(stdin);
+        let _ = child.wait();
+    };
+
+    let Some(adv_raw) = read_until_flush(&mut reader) else {
+        abort_child(stdin, child);
+        return None;
+    };
+
+    let mut advertised: HashMap<String, String> = HashMap::with_capacity(adv_raw.len());
+    let mut caps_str = String::new();
+    for (idx, line) in adv_raw.iter().enumerate() {
+        let (head, tail) = match line.iter().position(|&b| b == 0) {
+            Some(pos) => (&line[..pos], Some(&line[pos + 1..])),
+            None => (line.as_slice(), None),
+        };
+        if idx == 0
+            && let Some(t) = tail
+        {
+            caps_str = String::from_utf8_lossy(t).trim().to_owned();
+        }
+        let head_str = String::from_utf8_lossy(head);
+        let trimmed = head_str.trim_end_matches(['\r', '\n']);
+        if let Some((oid, rname)) = trimmed.split_once(' ')
+            && oid.len() == 40
+            && oid.bytes().all(|b| b.is_ascii_hexdigit())
+            && rname != "capabilities^{}"
+        {
+            advertised.insert(rname.to_owned(), oid.to_owned());
+        }
+    }
+
+    let caps: BTreeSet<&str> = caps_str.split_whitespace().collect();
+    if !caps.contains("report-status") {
+        abort_child(stdin, child);
+        return None;
+    }
+
+    let advertised_old = advertised
+        .get(remote_ref)
+        .map(String::as_str)
+        .unwrap_or(ZERO_OID);
+
+    if advertised_old == pushed {
+        abort_child(stdin, child);
+        return Some(DirectPushOutcome::UpToDate);
+    }
+
+    if force_with_lease {
+        let want_old = expected_old.filter(|s| !s.is_empty()).unwrap_or(ZERO_OID);
+        if advertised_old != want_old {
+            abort_child(stdin, child);
+            return Some(DirectPushOutcome::Rejected(format!(
+                "!\t{pushed}:{remote_ref}\t[rejected] (stale info)"
+            )));
+        }
+    } else if advertised_old != ZERO_OID {
+        match gix_read::is_commit_ancestor(root, advertised_old, pushed, 256) {
+            Some(true) => {}
+            Some(false) => {
+                abort_child(stdin, child);
+                return Some(DirectPushOutcome::Rejected(format!(
+                    "!\t{pushed}:{remote_ref}\t[rejected] (non-fast-forward)"
+                )));
+            }
+            None => {
+                abort_child(stdin, child);
+                return None;
+            }
+        }
+    }
+
+    // Build the pack excluding `advertised_old` first (so orphan rewrites diff
+    // against it) and all other advertised refs on the remote.
+    let mut exclude_refs: Vec<&str> = Vec::with_capacity(advertised.len() + 1);
+    if advertised_old != ZERO_OID {
+        exclude_refs.push(advertised_old);
+    }
+    for oid in advertised.values() {
+        if oid != ZERO_OID && oid != advertised_old {
+            exclude_refs.push(oid.as_str());
+        }
+    }
+    let Some(pack) = gix_read::build_push_pack(
+        root,
+        pushed,
+        &exclude_refs,
+        MAX_PUSH_OBJECTS,
+        MAX_PUSH_BYTES,
+    ) else {
+        abort_child(stdin, child);
+        return None;
+    };
+
+    let quiet = if caps.contains("quiet") { " quiet" } else { "" };
+    let cmd_line = format!("{advertised_old} {pushed} {remote_ref}\0report-status{quiet}\n");
+    if stdin.write_all(&pkt(cmd_line.as_bytes())).is_err()
+        || stdin.write_all(b"0000").is_err()
+        || stdin.write_all(&pack).is_err()
+        || stdin.flush().is_err()
+    {
+        drop(stdin);
+        let _ = child.wait();
+        return None;
+    }
+    drop(stdin);
+
+    let report_lines = read_until_flush(&mut reader);
+    let status = child.wait().ok()?;
+    let report_lines = report_lines?;
+
+    let mut unpack_ok = false;
+    let mut ref_ok = false;
+    let mut ref_ng: Option<String> = None;
+    let ok_prefix = format!("ok {remote_ref}");
+    let ng_prefix = format!("ng {remote_ref} ");
+    for line in &report_lines {
+        let s = String::from_utf8_lossy(line);
+        let t = s.trim_end_matches(['\r', '\n']);
+        if t == "unpack ok" {
+            unpack_ok = true;
+        } else if t == ok_prefix {
+            ref_ok = true;
+        } else if let Some(reason) = t.strip_prefix(&ng_prefix) {
+            ref_ng = Some(reason.to_owned());
+        }
+    }
+
+    if !unpack_ok {
+        return None;
+    }
+    if let Some(reason) = ref_ng {
+        return Some(DirectPushOutcome::Rejected(format!(
+            "!\t{pushed}:{remote_ref}\t[remote rejected] ({reason})"
+        )));
+    }
+    if ref_ok && status.success() {
+        return Some(DirectPushOutcome::Pushed);
+    }
+    None
+}
+
 /// Try to perform a cold metadata fetch in a single protocol v2 session.
 ///
 /// Returns `None` when the transport, configuration, or remote server is not
@@ -1605,6 +1814,36 @@ fn local_cold_fetch(
     ensure_promisor: &mut dyn FnMut() -> Result<(), GitError>,
     index_pack: PackIndexer<'_>,
 ) -> Option<ColdFetchOutcome> {
+    if std::env::var("VCI_DIRECT_LOCAL_FETCH").ok().as_deref() != Some("0")
+        && let Some(direct) = gix_read::direct_local_fetch_pack(
+            root,
+            remote_path,
+            remote_ref,
+            have_commits,
+            fetch_tombstones,
+            sync,
+            ensure_promisor,
+        )
+    {
+        return Some(match direct {
+            gix_read::DirectLocalFetch::MissingRef => ColdFetchOutcome::MissingRef,
+            gix_read::DirectLocalFetch::UpToDate { tip } => ColdFetchOutcome::Fetched {
+                tip,
+                tree_listing: None,
+                tombstone_blobs: HashMap::new(),
+            },
+            gix_read::DirectLocalFetch::Fetched {
+                tip,
+                tree_listing,
+                tombstone_blobs,
+            } => ColdFetchOutcome::Fetched {
+                tip,
+                tree_listing,
+                tombstone_blobs,
+            },
+        });
+    }
+
     let _span = vci_core::span!(info, "vci.git.spawn", subcommand = "upload-pack");
     let mut cmd = Command::new("git");
     for k in SCRUBBED_GIT_ENV {
