@@ -53,8 +53,10 @@ sqlite_slow = {"sqlite_supersedes_and_prunes"}
 non_pg_heavy = {
     "a_connection_string_in_vci_store_reaches_no_test_and_no_output",
     "a_password_git_meta_ignores_is_never_printed",
+    "sqlite_prunes_format_3_records_by_columns_confirmed_by_the_statement",
     "sqlite_reads_the_candidates_it_set_aside",
     "sqlite_runs_plans_and_explains",
+    "sqlite_store_upgrade_begins_and_finishes",
     "unreachable_postgres_fails_open_and_keeps_its_secret",
 }
 pg_slow = {"postgres_supersedes_and_prunes"}
@@ -126,7 +128,7 @@ if scripts/ci-bg.sh wait store-cli-services; then
     p_pg_slow=$!
   fi
   if [ "${#pg_rest[@]}" -gt 0 ]; then
-    "$bin" --exact "${pg_rest[@]}" --test-threads=4 >"$out_pg_rest" 2>&1 &
+    nice -n 5 "$bin" --exact "${pg_rest[@]}" --test-threads=4 >"$out_pg_rest" 2>&1 &
     p_pg_rest=$!
   fi
 else

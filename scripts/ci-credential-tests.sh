@@ -140,6 +140,9 @@ cred_heavy_set = {
     "the_token_command_supplies_the_token_and_nothing_else_sees_it",
     "an_environment_token_is_never_sent_to_a_url_from_vci_toml",
     "a_token_command_that_hangs_is_stopped_and_fails_open",
+    "a_token_command_that_fails_fails_open_exit_nonzero",
+    "a_token_command_that_fails_fails_open_two_lines",
+    "a_token_command_that_fails_fails_open_wrapper",
 }
 
 buckets = {
@@ -195,10 +198,10 @@ if [ "${#select_rest[@]}" -gt 0 ]; then
   pid_select_rest=$!
 fi
 
-cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-8}
+cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-4}
 pid_cred_rest=""
 if [ "${#cred_rest[@]}" -gt 0 ]; then
-  nice -n 10 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
+  nice -n 5 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
   pid_cred_rest=$!
 fi
 
