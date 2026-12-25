@@ -338,7 +338,7 @@ jobs:
       # + cargo compilation.
       - name: Prepare prebuilt vci-git binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-main-bins-v3 --vci-git-main >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-main-bins-v5 --vci-git-main >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -347,7 +347,7 @@ jobs:
       # Coalesce the minimal stable rustup toolchain and immutable third-party
       # debug dependencies into a single restore (store-stock-git-toolchain-deps-v1,
       # shared across all four store-stock-git* jobs) and keep the three library
-      # crates in a slim source-keyed overlay (store-stock-git-ws-v4).
+      # crates in a slim source-keyed overlay (store-stock-git-ws-v5).
       - name: Prepare store-stock-git toolchain and cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -369,11 +369,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -451,7 +451,7 @@ jobs:
             test_args+=(--test "$name")
           done
           scripts/ci-bg.sh start stock-git-main-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
@@ -481,6 +481,7 @@ jobs:
               --config profile.dev.package.vci-core.codegen-units=64
               --config profile.dev.package.vci-store.codegen-units=64
               --config profile.dev.package.vci-git.codegen-units=64
+              --config '\''profile.dev.package.vci-git.strip="symbols"'\''
             )
             run_cargo test --locked --no-run --message-format=json-render-diagnostics "${cgu_args[@]}" -p vci-git "$@" >"$json_out"
             run_cargo test --locked --doc "${cgu_args[@]}" -p vci-git
@@ -575,7 +576,6 @@ jobs:
           if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
             scripts/ci-ws-cache.sh save-manifest --vci-git
           fi
-          printf '%s\0' target/debug/.vci-ci-git-main/* | xargs -0 -r -P4 strip -s
           rm -f "$json"
       - name: Start git store tests
         run: |
@@ -589,7 +589,7 @@ jobs:
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-bg.sh start stock-git-main-tests -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             exec scripts/ci-cargo-test.sh --prebuilt-dir target/debug/.vci-ci-git-main
           '
@@ -652,7 +652,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prepare prebuilt vci-git conformance binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-conf-bins-v3 --vci-git-conformance >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-conf-bins-v4 --vci-git-conformance >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -679,11 +679,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -753,7 +753,7 @@ jobs:
           fi
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
           scripts/ci-bg.sh start stock-git-conf-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
@@ -781,6 +781,7 @@ jobs:
             --config profile.dev.package.vci-core.codegen-units=64 \
             --config profile.dev.package.vci-store.codegen-units=64 \
             --config profile.dev.package.vci-git.codegen-units=64 \
+            --config 'profile.dev.package.vci-git.strip="symbols"' \
             -p vci-git --test conformance
       - name: Compute stock git 2.43 cache key
         id: stock-git-key
@@ -855,7 +856,6 @@ jobs:
           mkdir -p target/debug/.vci-ci-git-conformance
           ln "$conf_bin" target/debug/.vci-ci-git-conformance/conformance 2>/dev/null || cp -p "$conf_bin" target/debug/.vci-ci-git-conformance/conformance
           rm -f "$conf_bin" "${conf_bin}.d"
-          strip -s target/debug/.vci-ci-git-conformance/conformance
           rm -f "$json"
       - name: Start git store conformance tests
         run: |
@@ -870,7 +870,7 @@ jobs:
           git config --global user.name vci
           test -x target/debug/.vci-ci-git-conformance/conformance
           scripts/ci-bg.sh start stock-git-conf-tests -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             exec target/debug/.vci-ci-git-conformance/conformance
           '
@@ -899,7 +899,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prepare prebuilt vci-git rewrite binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-rewrite-bins-v3 --vci-git-rewrite >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-rewrite-bins-v4 --vci-git-rewrite >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -926,11 +926,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -1000,7 +1000,7 @@ jobs:
           fi
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
           scripts/ci-bg.sh start stock-git-rewrite-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
@@ -1028,6 +1028,7 @@ jobs:
             --config profile.dev.package.vci-core.codegen-units=64 \
             --config profile.dev.package.vci-store.codegen-units=64 \
             --config profile.dev.package.vci-git.codegen-units=64 \
+            --config 'profile.dev.package.vci-git.strip="symbols"' \
             -p vci-git --test store_rewrite_killed --test store_rewrite_stale_cache --test store_ref_damage --test store_history_rewrite --test store_robustness
       - name: Compute stock git 2.43 cache key
         id: stock-git-key
@@ -1118,7 +1119,6 @@ jobs:
           for b in "$killed_bin" "$stale_bin" "$ref_bin" "$hist_bin" "$robust_bin"; do
             rm -f "$b" "${b}.d"
           done
-          printf '%s\0' "$prebuilt_dir"/* | xargs -0 -r -P4 strip -s
           rm -f "$json"
       - name: Start rewrite git store tests
         run: |
@@ -1132,7 +1132,7 @@ jobs:
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-bg.sh start stock-git-rewrite-tests -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             prebuilt_dir="target/debug/.vci-ci-git-rewrite"
             killed_bin="$prebuilt_dir/store_rewrite_killed"
@@ -1202,7 +1202,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prepare prebuilt vci-git lazy binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-lazy-bins-v3 --vci-git-lazy >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-lazy-bins-v4 --vci-git-lazy >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -1229,11 +1229,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v4 --vci-git \
+            scripts/ci-ws-cache.sh prepare-cache store-stock-git-ws-v5 --vci-git \
               --deps-prefix store-stock-git-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -1303,7 +1303,7 @@ jobs:
           fi
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
           scripts/ci-bg.sh start stock-git-lazy-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
@@ -1331,6 +1331,7 @@ jobs:
             --config profile.dev.package.vci-core.codegen-units=64 \
             --config profile.dev.package.vci-store.codegen-units=64 \
             --config profile.dev.package.vci-git.codegen-units=64 \
+            --config 'profile.dev.package.vci-git.strip="symbols"' \
             -p vci-git --test store_lazy --test store_drop_cost
       - name: Compute stock git 2.43 cache key
         id: stock-git-key
@@ -1410,7 +1411,6 @@ jobs:
           ln "$lazy_bin" "$prebuilt_dir/store_lazy" 2>/dev/null || cp -p "$lazy_bin" "$prebuilt_dir/store_lazy"
           ln "$drop_bin" "$prebuilt_dir/store_drop_cost" 2>/dev/null || cp -p "$drop_bin" "$prebuilt_dir/store_drop_cost"
           rm -f "$lazy_bin" "${lazy_bin}.d" "$drop_bin" "${drop_bin}.d"
-          printf '%s\0' "$prebuilt_dir"/* | xargs -0 -r -P4 strip -s
           rm -f "$json"
       - name: Start lazy git store tests
         run: |
@@ -1424,7 +1424,7 @@ jobs:
           git config --global user.email ci@vci.invalid
           git config --global user.name vci
           scripts/ci-bg.sh start stock-git-lazy-tests -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             prebuilt_dir="target/debug/.vci-ci-git-lazy"
             lazy_bin="$prebuilt_dir/store_lazy"
@@ -1476,7 +1476,7 @@ jobs:
       # skip rustup + rust-cache + ws-cache + cargo compilation.
       - name: Prepare prebuilt sqlite/postgres binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-sqlite-postgres-bins-v3 --sqlite-postgres >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-sqlite-postgres-bins-v4 --sqlite-postgres >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -1507,11 +1507,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-sqlite-postgres-ws-v3 --sqlite-postgres \
+            scripts/ci-ws-cache.sh prepare-cache store-sqlite-postgres-ws-v4 --sqlite-postgres \
               --deps-prefix store-sqlite-postgres-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-sqlite-postgres-ws-v3 --sqlite-postgres \
+            scripts/ci-ws-cache.sh prepare-cache store-sqlite-postgres-ws-v4 --sqlite-postgres \
               --deps-prefix store-sqlite-postgres-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -1585,7 +1585,7 @@ jobs:
           fi
           scripts/ci-ws-cache.sh restore-mtimes --sqlite-postgres
           scripts/ci-bg.sh start store-sqlite-pg-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
@@ -1613,8 +1613,11 @@ jobs:
           ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/store-sqlite-pg-compile.json" test --no-run --message-format=json-render-diagnostics \
             --config profile.dev.package.vci-core.codegen-units=64 \
             --config profile.dev.package.vci-store.codegen-units=64 \
+            --config 'profile.dev.package.vci-store.strip="symbols"' \
             --config profile.dev.package.vci-store-sqlite.codegen-units=64 \
+            --config 'profile.dev.package.vci-store-sqlite.strip="symbols"' \
             --config profile.dev.package.vci-store-postgres.codegen-units=64 \
+            --config 'profile.dev.package.vci-store-postgres.strip="symbols"' \
             --locked -p vci-store --features vci-store/conformance \
             -p vci-store-sqlite -p vci-store-postgres
       - name: Wait for store test compile
@@ -1658,15 +1661,15 @@ jobs:
 
           def stage_one(item):
               _, _, src, dst = item
-              # Stage stripped copies into .vci-ci-sqlite-pg while leaving
-              # Cargo's deps/ binaries untouched so ws-cache stays Fresh.
+              # Binaries are already stripped by the linker; link into
+              # .vci-ci-sqlite-pg while leaving Cargo's deps/ entries untouched.
               try:
-                  subprocess.check_call(["strip", "-s", "-o", dst, src])
-              except Exception:
+                  os.link(src, dst)
+              except OSError:
                   shutil.copy2(src, dst)
 
-          with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
-              list(ex.map(stage_one, items))
+          for item in items:
+              stage_one(item)
 
           with open(os.path.join(prebuilt_dir, "manifest.tsv"), "w", encoding="utf-8") as out:
               for group, target_name, _, dst in items:
@@ -1683,7 +1686,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci-bg.sh start store-sqlite-pg-tests -- bash -euo pipefail -c '
-            sudo -n renice -n -8 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             prebuilt_dir="target/debug/.vci-ci-sqlite-pg"
             test -s "$prebuilt_dir/manifest.tsv"
@@ -1817,6 +1820,13 @@ jobs:
           doc_rc=0
           if [ "${VCI_RUN_DOC:-0}" = "1" ]; then
             cargo_args=(
+              --config profile.dev.package.vci-core.codegen-units=64
+              --config profile.dev.package.vci-store.codegen-units=64
+              --config 'profile.dev.package.vci-store.strip="symbols"'
+              --config profile.dev.package.vci-store-sqlite.codegen-units=64
+              --config 'profile.dev.package.vci-store-sqlite.strip="symbols"'
+              --config profile.dev.package.vci-store-postgres.codegen-units=64
+              --config 'profile.dev.package.vci-store-postgres.strip="symbols"'
               --locked -p vci-store --features vci-store/conformance
               -p vci-store-sqlite -p vci-store-postgres
             )
@@ -1888,7 +1898,7 @@ jobs:
       # and skip rustup + rust-cache + ws-cache + cargo compilation.
       - name: Prepare prebuilt libsql binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-libsql-bins-v3 --libsql >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-libsql-bins-v4 --libsql >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -1897,7 +1907,7 @@ jobs:
       # Coalesce the minimal stable rustup toolchain and immutable third-party
       # debug dependencies into a single restore (store-libsql-toolchain-deps-v1)
       # and keep the 6 workspace library crates in a slim source-keyed overlay
-      # (store-libsql-ws-v4) with content-hashed mtime restoration.
+      # (store-libsql-ws-v5) with content-hashed mtime restoration.
       - name: Prepare libsql toolchain and cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -1919,11 +1929,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-libsql-ws-v4 --libsql \
+            scripts/ci-ws-cache.sh prepare-cache store-libsql-ws-v5 --libsql \
               --deps-prefix store-libsql-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-libsql-ws-v4 --libsql \
+            scripts/ci-ws-cache.sh prepare-cache store-libsql-ws-v5 --libsql \
               --deps-prefix store-libsql-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -1987,7 +1997,7 @@ jobs:
           if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
             rustup default stable --force-non-host >/dev/null
           fi
-          sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+          sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
           ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
           prebuilt_dir="target/debug/.vci-ci-libsql"
           cargo_args=(
@@ -1995,6 +2005,7 @@ jobs:
             --config profile.dev.package.vci-store.codegen-units=64
             --config profile.dev.package.vci-store-sqlite.codegen-units=64
             --config profile.dev.package.vci-store-libsql.codegen-units=64
+            --config 'profile.dev.package.vci-store-libsql.strip="symbols"'
             --locked -p vci-store-libsql
           )
           offline_args=()
@@ -2066,15 +2077,12 @@ jobs:
           if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
             scripts/ci-ws-cache.sh save-manifest --libsql
           fi
-          if [ "${#staged_bins[@]}" -gt 0 ]; then
-            printf '%s\0' "${staged_bins[@]}" | xargs -0 -r -P4 strip -s
-          fi
       - name: Start libSQL store tests
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait libsql-sqld
           scripts/ci-bg.sh start stock-git-libsql-tests -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             prebuilt_dir="target/debug/.vci-ci-libsql"
             out_timer_long_a=$(mktemp)
@@ -2301,7 +2309,7 @@ jobs:
       # deps into a single restore (unit-linux-toolchain-deps-v1).
       - name: Prepare prebuilt unit-linux binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v8 --unit-linux >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v10 --unit-linux >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2330,11 +2338,11 @@ jobs:
           if [ "${{ steps.bins-cache.outputs.cache-hit }}" != "true" ]; then
             target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
             if [ -n "$target" ]; then
-              scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v5 --unit-linux \
+              scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v6 --unit-linux \
                 --deps-prefix unit-linux-toolchain-deps-v1 \
                 --toolchain-target "$target" >> "$GITHUB_OUTPUT"
             else
-              scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v5 --unit-linux \
+              scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v6 --unit-linux \
                 --deps-prefix unit-linux-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
             fi
           fi
@@ -2427,7 +2435,9 @@ jobs:
               fi
             ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/unit-linux-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
               --config profile.dev.package.vci-adapter.codegen-units=64 \
+              --config 'profile.dev.package.vci-adapter.strip="symbols"' \
               --config profile.dev.package.vci-core.codegen-units=64 \
+              --config 'profile.dev.package.vci-core.strip="symbols"' \
               -p vci-adapter -p vci-core --lib
           fi
       # Reuse store-cli's overlaid Go build cache so vci-adapter's
@@ -2484,21 +2494,21 @@ jobs:
                   os.unlink(dst)
 
           # Keep Cargo's vci_core-* test binary untouched so vci-core --lib
-          # stays Fresh in unit-linux-ws-v4 on vci-adapter-only PRs while
-          # staging stripped copies of both binaries in parallel.
+          # stays Fresh in unit-linux-ws-v6 on vci-adapter-only PRs; both
+          # binaries are already stripped by the linker.
           core_src = targets["vci_core"]
           adapter_src = targets["vci_adapter"]
-          try:
-              os.link(adapter_src, "target/debug/.vci-ci-unit-adapter")
-          except OSError:
-              shutil.copy2(adapter_src, "target/debug/.vci-ci-unit-adapter")
+          for src, dst in (
+              (core_src, "target/debug/.vci-ci-unit-core"),
+              (adapter_src, "target/debug/.vci-ci-unit-adapter"),
+          ):
+              try:
+                  os.link(src, dst)
+              except OSError:
+                  shutil.copy2(src, dst)
           for p in (adapter_src, f"{adapter_src}.d"):
               if os.path.lexists(p):
                   os.unlink(p)
-          p_core = subprocess.Popen(["strip", "-s", "-o", "target/debug/.vci-ci-unit-core", core_src])
-          p_adapter = subprocess.Popen(["strip", "-s", "target/debug/.vci-ci-unit-adapter"])
-          if p_core.wait() != 0 or p_adapter.wait() != 0:
-              sys.exit("unit-linux: strip failed")
           PY
           if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
             scripts/ci-ws-cache.sh save-manifest --unit-linux
@@ -2506,7 +2516,7 @@ jobs:
           rm -f "$json"
       # Start the seven disjoint unit-test shards in the background at nice -14..-9
       # immediately after staging/stripping so overlapped cache saves (only
-      # bins-cache on vci-adapter-only commits, since unit-linux-ws-v5 keys
+      # bins-cache on vci-adapter-only commits, since unit-linux-ws-v6 keys
       # strictly on vci-core) never preempt tests.
       - name: Start unit tests of vci-adapter and vci-core
         run: scripts/ci-bg.sh start unit-linux-tests -- scripts/ci-unit-linux-tests.sh
@@ -2575,7 +2585,7 @@ jobs:
       - name: Prepare OpenTelemetry prebuilt binary and demo cache keys
         id: otel-bins-key
         run: |
-          scripts/ci-otel-build.sh bins-key otel-bin-v6 >> "$GITHUB_OUTPUT"
+          scripts/ci-otel-build.sh bins-key otel-bin-v8 >> "$GITHUB_OUTPUT"
           scripts/ci-otel-build.sh demo-key >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: otel-bins-cache
@@ -2656,7 +2666,6 @@ jobs:
         with:
           path: |
             target/release/build/vci-*
-            target/release/deps/vci_*
             target/release/deps/libvci_*
             target/release/.fingerprint/vci-*
             target/release/.vci-ci-src-manifest.tsv
@@ -2713,6 +2722,9 @@ jobs:
         with:
           install-rust: "false"
           fetch-cargo: "false"
+      - name: Pre-activate demo bundles and pre-fetch refs/meta/main
+        if: steps.otel-bins-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-otel-build.sh pre-smoke
       - name: Wait for the OpenTelemetry release build
         if: steps.otel-bins-cache.outputs.cache-hit != 'true'
         env:
@@ -2744,7 +2756,6 @@ jobs:
         with:
           path: |
             target/release/build/vci-*
-            target/release/deps/vci_*
             target/release/deps/libvci_*
             target/release/.fingerprint/vci-*
             target/release/.vci-ci-src-manifest.tsv
@@ -2814,7 +2825,7 @@ jobs:
       # and skip rustup + rust-cache + ws-cache (~683 MB) + cargo compilation.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v7 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v11 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2825,7 +2836,7 @@ jobs:
       # Coalesce the minimal stable rustup toolchain and immutable third-party
       # debug dependencies into a single restore (store-cli-toolchain-deps-v1,
       # shared with store-cli-libsql and store-cli-credential) and keep the
-      # workspace crates in a slim source-keyed overlay (store-cli-ws-v9).
+      # workspace crates in a slim source-keyed overlay (store-cli-ws-v11).
       - name: Prepare store-cli toolchain and cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -2847,11 +2858,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v9 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
               --deps-prefix store-cli-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v9 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
               --deps-prefix store-cli-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -2898,7 +2909,6 @@ jobs:
         with:
           path: |
             target/debug/build/vci-*
-            target/debug/deps/vci_*
             target/debug/deps/libvci_*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
@@ -2916,7 +2926,7 @@ jobs:
           fi
           scripts/ci-ws-cache.sh restore-mtimes
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
@@ -2944,6 +2954,7 @@ jobs:
           ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/store-cli-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
             --config profile.dev.package.vci-adapter.codegen-units=64 \
             --config profile.dev.package.vci-cli.codegen-units=64 \
+            --config 'profile.dev.package.vci-cli.strip="symbols"' \
             --config profile.dev.package.vci-git.codegen-units=64 \
             --config profile.dev.package.vci-core.codegen-units=64 \
             -p vci-cli --test store_backends
@@ -2986,23 +2997,17 @@ jobs:
           test -x "$bin"
           ln -f "$bin" target/debug/.vci-ci-store-backends 2>/dev/null || cp -f "$bin" target/debug/.vci-ci-store-backends
           # target/debug/vci and store_backends are cached separately in
-          # store-cli-bins-v4; unlink Cargo's build-dir/deps copies before
-          # saving store-cli-ws-v8 so workspace cache save/restore skips both
-          # binaries and staged copies have link count 1.
-          rm -f "$bin" "${bin}.d" \
-            target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d \
-            target/debug/build/vci-cli/*/out/store_backends* \
-            target/debug/deps/store_backends-*
+          # store-cli-bins-v11 (and already stripped by the linker); remove
+          # vci-cli build/deps/fingerprint entries before saving
+          # store-cli-ws-v11 so only library rlibs (libvci_*) are archived.
+          rm -rf "$bin" "${bin}.d" \
+            target/debug/build/vci-cli \
+            target/debug/.fingerprint/vci-cli-* \
+            target/debug/deps/store_backends-* \
+            target/debug/deps/vci-*
           if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
             scripts/ci-ws-cache.sh save-manifest
           fi
-          rm -f target/debug/deps/vci-*
-          strip -s target/debug/vci &
-          p_strip_vci=$!
-          strip -s target/debug/.vci-ci-store-backends &
-          p_strip_bin=$!
-          wait "$p_strip_vci"
-          wait "$p_strip_bin"
           rm -f "$json"
       - name: Wait for Go build cache warmup
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
@@ -3020,7 +3025,7 @@ jobs:
           GOMAXPROCS: "1"
         run: >-
           scripts/ci-bg.sh start store-cli-tests -- bash -euo pipefail -c
-          'sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-store-cli-tests.sh'
+          'sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-store-cli-tests.sh'
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -3028,12 +3033,11 @@ jobs:
         with:
           path: |
             target/debug/build/vci-*
-            target/debug/deps/vci_*
             target/debug/deps/libvci_*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
-      # store-cli-libsql owns saving the shared store-cli-bins-v7 cache (it has
+      # store-cli-libsql owns saving the shared store-cli-bins-v11 cache (it has
       # no ws-cache save and finishes compiling first), keeping duplicate zstd
       # compression off store-cli's 22-test critical path.
       - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
@@ -3087,7 +3091,7 @@ jobs:
       # sources skip rustup + rust-cache + ws-cache (~683 MB) + cargo compile.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v7 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v11 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3096,7 +3100,7 @@ jobs:
             target/debug/.vci-ci-store-backends
           key: ${{ steps.bins-key.outputs.key }}
       # Share store-cli's coalesced toolchain + third-party dependency cache so
-      # its dependency fingerprints match the store-cli-ws-v9 workspace overlay
+      # its dependency fingerprints match the store-cli-ws-v11 workspace overlay
       # saved by store-cli (both run the identical store_backends compile).
       - name: Prepare store-cli toolchain and cache keys
         id: ws-key
@@ -3119,11 +3123,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v9 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
               --deps-prefix store-cli-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v9 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
               --deps-prefix store-cli-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -3170,7 +3174,6 @@ jobs:
         with:
           path: |
             target/debug/build/vci-*
-            target/debug/deps/vci_*
             target/debug/deps/libvci_*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
@@ -3188,7 +3191,7 @@ jobs:
           fi
           scripts/ci-ws-cache.sh restore-mtimes
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
@@ -3216,6 +3219,7 @@ jobs:
           ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/store-cli-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
             --config profile.dev.package.vci-adapter.codegen-units=64 \
             --config profile.dev.package.vci-cli.codegen-units=64 \
+            --config 'profile.dev.package.vci-cli.strip="symbols"' \
             --config profile.dev.package.vci-git.codegen-units=64 \
             --config profile.dev.package.vci-core.codegen-units=64 \
             -p vci-cli --test store_backends
@@ -3251,20 +3255,12 @@ jobs:
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
           test -x "$bin"
           ln -f "$bin" target/debug/.vci-ci-store-backends 2>/dev/null || cp -f "$bin" target/debug/.vci-ci-store-backends
-          rm -f "$bin" "${bin}.d" \
-            target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d \
-            target/debug/build/vci-cli/*/out/store_backends* \
+          rm -rf "$bin" "${bin}.d" \
+            target/debug/build/vci-cli \
+            target/debug/.fingerprint/vci-cli-* \
             target/debug/deps/store_backends-* \
             target/debug/deps/vci-*
-          strip -s target/debug/vci &
-          p_strip_vci=$!
-          strip -s target/debug/.vci-ci-store-backends &
-          p_strip_bin=$!
-          wait "$p_strip_vci"
-          wait "$p_strip_bin"
           rm -f "$json"
-      - name: Wait for sqld 0.24.32
-        run: scripts/ci-bg.sh wait libsql-sqld
       - name: Wait for Go build cache warmup
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: scripts/ci-bg.sh wait go-warm
@@ -3277,9 +3273,11 @@ jobs:
           VCI_SHARED_SQLD_DIR: ${{ runner.temp }}/vci-shared-sqld
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           GOMAXPROCS: "1"
-        run: >-
-          scripts/ci-bg.sh start store-cli-libsql-tests -- bash -euo pipefail -c
-          'sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-store-cli-libsql-tests.sh'
+        run: |
+          set -euo pipefail
+          scripts/ci-bg.sh wait libsql-sqld
+          scripts/ci-bg.sh start store-cli-libsql-tests -- bash -euo pipefail -c \
+            'sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-store-cli-libsql-tests.sh'
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -3320,7 +3318,10 @@ jobs:
       # and libsql token tests only execute target/debug/vci, sqld, and go.
       - name: Prepare prebuilt credential binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v7 --cred >> "$GITHUB_OUTPUT"
+        run: |
+          scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v10 --cred >> "$GITHUB_OUTPUT"
+          libsql_out=$(scripts/ci-ws-cache.sh bins-key store-cli-cred-libsql-v1 --cred-libsql)
+          echo "libsql_key=${libsql_out#key=}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3330,9 +3331,19 @@ jobs:
             target/debug/.vci-ci-cred-credential
             target/debug/.vci-ci-cred-select
           key: ${{ steps.bins-key.outputs.key }}
+      # When bins-cache misses on a non-libsql PR, restore the prebuilt
+      # vci-store-libsql test binary directly (~6 MB) so this job skips
+      # compiling -p vci-store-libsql --test libsql + its crypto dev-deps,
+      # shares store-cli-ws-v11 read-only, and never saves a ws-cache.
+      - uses: actions/cache/restore@v4
+        id: cred-libsql-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        with:
+          path: target/debug/.vci-ci-cred-libsql
+          key: ${{ steps.bins-key.outputs.libsql_key }}
       # Share store-cli's coalesced toolchain + third-party dependency cache
-      # (store-cli-toolchain-deps-v1) and restore the workspace + dev-dep crypto
-      # overlay (store-cli-cred-ws-v8) below so unchanged crates stay Fresh.
+      # (store-cli-toolchain-deps-v1) and read-only library workspace overlay
+      # (store-cli-ws-v11; store-cli owns saving it).
       - name: Prepare credential toolchain and cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -3354,11 +3365,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v8 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
               --deps-prefix store-cli-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v8 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
               --deps-prefix store-cli-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -3398,27 +3409,27 @@ jobs:
           key: ${{ steps.ws-key.outputs.rustup_cache_key }}
       - name: Clean stale workspace artifacts on deps-cache fallback
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh clean-ws
+        run: |
+          set -euo pipefail
+          # Preserve a restored prebuilt .vci-ci-cred-libsql binary across clean-ws.
+          saved_libsql=""
+          if [ -x target/debug/.vci-ci-cred-libsql ]; then
+            saved_libsql=$(mktemp)
+            mv target/debug/.vci-ci-cred-libsql "$saved_libsql"
+          fi
+          scripts/ci-ws-cache.sh clean-ws
+          if [ -n "$saved_libsql" ]; then
+            mkdir -p target/debug
+            mv "$saved_libsql" target/debug/.vci-ci-cred-libsql
+          fi
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/build/vci-*
-            target/debug/build/curve25519-dalek
-            target/debug/build/ed25519
-            target/debug/build/ed25519-dalek
-            target/debug/build/ssh-key
-            target/debug/deps/vci_*
             target/debug/deps/libvci_*
-            target/debug/deps/libsql-*
-            target/debug/deps/libcurve25519_dalek*
-            target/debug/deps/libed25519*
-            target/debug/deps/libssh_key*
             target/debug/.fingerprint/vci-*
-            target/debug/.fingerprint/curve25519-dalek-*
-            target/debug/.fingerprint/ed25519-*
-            target/debug/.fingerprint/ssh-key-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -3427,14 +3438,19 @@ jobs:
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CRED_LIBSQL_HIT: ${{ steps.cred-libsql-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
             rustup default stable --force-non-host >/dev/null
           fi
           scripts/ci-ws-cache.sh restore-mtimes
+          test_targets=(-p vci-cli --test store_credential --test store_select)
+          if [ "${VCI_CRED_LIBSQL_HIT:-0}" != "1" ] || [ ! -x target/debug/.vci-ci-cred-libsql ]; then
+            test_targets=(-p vci-store-libsql --test libsql "${test_targets[@]}")
+          fi
           scripts/ci-bg.sh start credential-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
@@ -3462,9 +3478,10 @@ jobs:
           ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/credential-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
             --config profile.dev.package.vci-adapter.codegen-units=64 \
             --config profile.dev.package.vci-cli.codegen-units=64 \
+            --config 'profile.dev.package.vci-cli.strip="symbols"' \
             --config profile.dev.package.vci-git.codegen-units=64 \
             --config profile.dev.package.vci-core.codegen-units=64 \
-            -p vci-store-libsql --test libsql -p vci-cli --test store_credential --test store_select
+            "${test_targets[@]}"
       - name: Setup Go and overlay cache key
         id: go-overlay-key
         run: >-
@@ -3487,16 +3504,17 @@ jobs:
       - name: Wait for the credential test compile
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_SAVE_WS_MANIFEST: ${{ steps.ws-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CRED_LIBSQL_HIT: ${{ steps.cred-libsql-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait credential-compile
           test ! -L target/debug/vci
           test -x target/debug/vci
           json="${RUNNER_TEMP:-/tmp}/credential-compile.json"
-          python3 - "$json" <<'PY'
+          python3 - "$json" "${VCI_CRED_LIBSQL_HIT:-0}" <<'PY'
           import json, os, shutil, subprocess, sys
 
+          libsql_hit = sys.argv[2] == "1" and os.access("target/debug/.vci-ci-cred-libsql", os.X_OK)
           targets = {}
           with open(sys.argv[1], "r", encoding="utf-8") as f:
               for line in f:
@@ -3513,53 +3531,44 @@ jobs:
                   if exe and name in ("libsql", "store_credential", "store_select"):
                       targets[name] = exe
 
-          for name, dst in (
-              ("libsql", "target/debug/.vci-ci-cred-libsql"),
+          wanted = [
               ("store_credential", "target/debug/.vci-ci-cred-credential"),
               ("store_select", "target/debug/.vci-ci-cred-select"),
-          ):
+          ]
+          if not libsql_hit:
+              wanted.append(("libsql", "target/debug/.vci-ci-cred-libsql"))
+
+          for name, dst in wanted:
               src = targets.get(name)
               if not src or not os.access(src, os.X_OK):
                   sys.exit(f"store-cli-credential: missing test binary for {name}")
               if os.path.lexists(dst):
                   os.unlink(dst)
               if name == "libsql":
-                  # Keep Cargo's libsql-* copy untouched so tests/libsql.rs stays
-                  # Fresh in ws-cache across PRs that do not touch vci-store-libsql,
-                  # while writing a stripped copy to store-cli-cred-bins-v4.
+                  # vci-store-libsql is compiled without linker strip to stay
+                  # consistent with store-cli-ws-v11; strip only on the rare
+                  # cred-libsql-cache miss.
                   subprocess.check_call(["strip", "-s", "-o", dst, src])
+                  for p in (src, f"{src}.d"):
+                      if os.path.lexists(p):
+                          os.unlink(p)
               else:
                   try:
                       os.link(src, dst)
                   except OSError:
                       shutil.copy2(src, dst)
-                  # store_credential and store_select are cached separately in
-                  # store-cli-cred-bins-v4; unlink their build-dir copies before
-                  # saving ws-cache so staged copies have link count 1.
                   for p in (src, f"{src}.d"):
                       if os.path.lexists(p):
                           os.unlink(p)
           PY
-          # target/debug/vci, store_credential, and store_select are cached
-          # separately in store-cli-cred-bins-v4; unlink any remaining build-dir
-          # or deps copies before saving store-cli-cred-ws-v7.
-          rm -f target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d \
-            target/debug/build/vci-cli/*/out/store_credential* \
-            target/debug/build/vci-cli/*/out/store_select* \
+          test -x target/debug/.vci-ci-cred-libsql
+          rm -rf \
+            target/debug/build/vci-cli \
+            target/debug/.fingerprint/vci-cli-* \
             target/debug/deps/store_credential-* \
-            target/debug/deps/store_select-*
-          if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
-            scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
-          fi
-          rm -f target/debug/deps/vci-*
-          printf '%s\0' \
-            target/debug/vci \
-            target/debug/.vci-ci-cred-credential \
-            target/debug/.vci-ci-cred-select \
-            | xargs -0 -r -P3 strip -s
+            target/debug/deps/store_select-* \
+            target/debug/deps/vci-*
           rm -f "$json"
-      - name: Wait for sqld 0.24.32
-        run: scripts/ci-bg.sh wait libsql-sqld
       - name: Wait for Go build cache warmup
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
         run: scripts/ci-bg.sh wait go-warm
@@ -3570,32 +3579,18 @@ jobs:
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           CARGO_TEST_CRED_REST_THREADS: "3"
           GOMAXPROCS: "1"
-        run: >-
-          scripts/ci-bg.sh start credential-tests -- bash -euo pipefail -c
-          'sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-credential-tests.sh'
+        run: |
+          set -euo pipefail
+          scripts/ci-bg.sh wait libsql-sqld
+          scripts/ci-bg.sh start credential-tests -- bash -euo pipefail -c \
+            'sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-credential-tests.sh'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit == 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-libsql-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
-          path: |
-            target/debug/build/vci-*
-            target/debug/build/curve25519-dalek
-            target/debug/build/ed25519
-            target/debug/build/ed25519-dalek
-            target/debug/build/ssh-key
-            target/debug/deps/vci_*
-            target/debug/deps/libvci_*
-            target/debug/deps/libsql-*
-            target/debug/deps/libcurve25519_dalek*
-            target/debug/deps/libed25519*
-            target/debug/deps/libssh_key*
-            target/debug/.fingerprint/vci-*
-            target/debug/.fingerprint/curve25519-dalek-*
-            target/debug/.fingerprint/ed25519-*
-            target/debug/.fingerprint/ssh-key-*
-            target/debug/.vci-ci-src-manifest.tsv
-          key: ${{ steps.ws-key.outputs.key }}
+          path: target/debug/.vci-ci-cred-libsql
+          key: ${{ steps.bins-key.outputs.libsql_key }}
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -3640,7 +3635,7 @@ jobs:
       # ws-cache + cargo compilation.
       - name: Prepare prebuilt pg-initdb binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-pg-initdb-bins-v1 --pg-initdb >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-pg-initdb-bins-v2 --pg-initdb >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3670,11 +3665,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-sqlite-postgres-ws-v3 --sqlite-postgres \
+            scripts/ci-ws-cache.sh prepare-cache store-sqlite-postgres-ws-v4 --sqlite-postgres \
               --deps-prefix store-sqlite-postgres-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-sqlite-postgres-ws-v3 --sqlite-postgres \
+            scripts/ci-ws-cache.sh prepare-cache store-sqlite-postgres-ws-v4 --sqlite-postgres \
               --deps-prefix store-sqlite-postgres-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -3748,7 +3743,7 @@ jobs:
           fi
           scripts/ci-ws-cache.sh restore-mtimes --sqlite-postgres
           scripts/ci-bg.sh start pg-initdb-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
@@ -3776,7 +3771,9 @@ jobs:
           ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/pg-initdb-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
             --config profile.dev.package.vci-core.codegen-units=64 \
             --config profile.dev.package.vci-store.codegen-units=64 \
+            --config 'profile.dev.package.vci-store.strip="symbols"' \
             --config profile.dev.package.vci-store-postgres.codegen-units=64 \
+            --config 'profile.dev.package.vci-store-postgres.strip="symbols"' \
             -p vci-store-postgres --test testkit --test conformance
       - name: PostgreSQL's initdb and the en_US.UTF-8 locale
         run: |
@@ -3819,15 +3816,14 @@ jobs:
                   if exe and name in ("testkit", "conformance"):
                       targets[name] = exe
 
-          procs = []
           for name in ("testkit", "conformance"):
               src = targets.get(name)
               if not src or not os.access(src, os.X_OK):
                   sys.exit(f"store-pg-initdb: missing test binary for {name}")
               dst = os.path.join(prebuilt_dir, name)
-              procs.append((src, dst, subprocess.Popen(["strip", "-s", "-o", dst, src])))
-          for src, dst, p in procs:
-              if p.wait() != 0:
+              try:
+                  os.link(src, dst)
+              except OSError:
                   shutil.copy2(src, dst)
           PY
           rm -f "$json"
@@ -3835,7 +3831,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci-bg.sh start pg-initdb-tests -- bash -euo pipefail -c '
-            sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             unset VCI_TEST_POSTGRES_URL
             prebuilt_dir="target/debug/.vci-ci-pg-initdb"

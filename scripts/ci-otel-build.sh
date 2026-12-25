@@ -12,6 +12,7 @@
 #   scripts/ci-otel-build.sh start
 #   scripts/ci-otel-build.sh wait
 #   scripts/ci-otel-build.sh save-manifest
+#   scripts/ci-otel-build.sh pre-smoke
 #   scripts/ci-otel-build.sh smoke <otelcol-dir>
 set -euo pipefail
 
@@ -65,13 +66,24 @@ for val in (
     env_h.update(b"\0")
 env_hash = env_h.hexdigest()[:16]
 
-src_inputs = git_files([
+# Exclude crates/*/tests/** (except crates/vci-attest/tests/fixtures, which
+# crates/vci-attest/src/keyless/identity.rs embeds under cfg(test)) so
+# test-only PRs hit otel-bin directly without rebuilding target/release/vci.
+src_paths = [
     "Cargo.toml",
     "Cargo.lock",
-    "crates",
     "examples",
     "js/vitest-plugin/src/node-test/list.js",
-])
+]
+if os.path.exists("crates/vci-attest/tests/fixtures"):
+    src_paths.append("crates/vci-attest/tests/fixtures")
+for entry in sorted(os.listdir("crates")):
+    base = os.path.join("crates", entry)
+    for rel in ("Cargo.toml", "build.rs", "src"):
+        cand = os.path.join(base, rel)
+        if os.path.exists(cand):
+            src_paths.append(cand)
+src_inputs = git_files(src_paths)
 src_hash = hash_files(src_inputs)
 
 runner_os = os.environ.get("RUNNER_OS", "Linux")
@@ -115,9 +127,13 @@ clean_ws() {
 }
 
 prune_deps() {
-  # Strip workspace crates and unpacked registry/src before saving the
-  # immutable third-party release dependency cache (otel-deps-v1).
+  # Strip workspace crates, intermediate C object files (lib*.a stays intact),
+  # and unpacked registry/src before saving the immutable third-party release
+  # dependency cache (otel-toolchain-deps-v1).
   clean_ws
+  if [ -d target/release/build ]; then
+    find target/release/build -path '*/out/*' \( -name '*.o' -o -name '*.obj' \) -delete 2>/dev/null || true
+  fi
   rm -rf "${CARGO_HOME:-$HOME/.cargo}/registry/src"
 }
 
@@ -173,13 +189,29 @@ for entry in sorted(os.listdir("crates")):
         lock_inputs.append(manifest)
 lock_hash = hash_files(lock_inputs)
 
-src_inputs = git_files([
+# otel-ws only archives workspace library crates (libvci_*); vci-cli is
+# [[bin]]-only and cached separately in otel-bin, so key otel-ws strictly on
+# library inputs to skip ws-cache saves on vci-cli-only, examples-only, and
+# test-only PRs.
+src_paths = [
     "Cargo.toml",
     "Cargo.lock",
-    "crates",
-    "examples",
     "js/vitest-plugin/src/node-test/list.js",
-])
+]
+if os.path.exists("crates/vci-attest/tests/fixtures"):
+    src_paths.append("crates/vci-attest/tests/fixtures")
+for entry in sorted(os.listdir("crates")):
+    base = os.path.join("crates", entry)
+    manifest = os.path.join(base, "Cargo.toml")
+    if os.path.isfile(manifest):
+        src_paths.append(manifest)
+    if entry == "vci-cli":
+        continue
+    for rel in ("build.rs", "src"):
+        cand = os.path.join(base, rel)
+        if os.path.exists(cand):
+            src_paths.append(cand)
+src_inputs = git_files(src_paths)
 src_hash = hash_files(src_inputs)
 
 runner_os = os.environ.get("RUNNER_OS", "Linux")
@@ -187,14 +219,14 @@ runner_arch = os.environ.get("RUNNER_ARCH", "X64")
 if toolchain_target:
     deps_restore_key = f"otel-toolchain-deps-v1-{runner_os}-{runner_arch}-{toolchain_target}-"
     deps_key = f"{deps_restore_key}{lock_hash}"
-    restore_key = f"otel-ws-v9-{runner_os}-{toolchain_target}-{lock_hash}-"
+    restore_key = f"otel-ws-v10-{runner_os}-{toolchain_target}-{lock_hash}-"
     key = f"{restore_key}{src_hash}"
 else:
     rustc_vv = subprocess.check_output(["rustc", "-vV"])
     rustc_hash = hashlib.sha256(rustc_vv).hexdigest()[:16]
     deps_restore_key = f"otel-deps-v1-{runner_os}-{runner_arch}-{rustc_hash}-"
     deps_key = f"{deps_restore_key}{lock_hash}"
-    restore_key = f"otel-ws-v8-{runner_os}-{rustc_hash}-{lock_hash}-"
+    restore_key = f"otel-ws-v9-{runner_os}-{rustc_hash}-{lock_hash}-"
     key = f"{restore_key}{src_hash}"
 print(f"deps_key={deps_key}")
 print(f"deps_restore_key={deps_restore_key}")
@@ -240,9 +272,23 @@ for rel, ns in saved_art.items():
         os.utime(rel, ns=(ns, ns))
         art_restored += 1
 
+git_scope = ["Cargo.toml", "Cargo.lock", "js/vitest-plugin/src/node-test/list.js"]
+if os.path.exists("crates/vci-attest/tests/fixtures"):
+    git_scope.append("crates/vci-attest/tests/fixtures")
+for entry in sorted(os.listdir("crates")):
+    base = os.path.join("crates", entry)
+    manifest_toml = os.path.join(base, "Cargo.toml")
+    if os.path.isfile(manifest_toml):
+        git_scope.append(manifest_toml)
+    if entry == "vci-cli":
+        continue
+    for rel in ("build.rs", "src"):
+        cand = os.path.join(base, rel)
+        if os.path.exists(cand):
+            git_scope.append(cand)
 out = subprocess.check_output([
     "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-    "Cargo.toml", "Cargo.lock", "crates", "examples", "js/vitest-plugin/src/node-test/list.js",
+    *git_scope,
 ])
 current_files = {p.decode() for p in out.split(b"\0") if p}
 # Also inspect any additional repo-relative inputs captured from rustc .d files.
@@ -332,18 +378,30 @@ def parse_dep_file(path):
             deps.append("".join(tok))
     return deps
 
+git_scope = ["Cargo.toml", "Cargo.lock", "js/vitest-plugin/src/node-test/list.js"]
+if os.path.exists("crates/vci-attest/tests/fixtures"):
+    git_scope.append("crates/vci-attest/tests/fixtures")
+for entry in sorted(os.listdir("crates")):
+    base = os.path.join("crates", entry)
+    manifest_toml = os.path.join(base, "Cargo.toml")
+    if os.path.isfile(manifest_toml):
+        git_scope.append(manifest_toml)
+    if entry == "vci-cli":
+        continue
+    for rel in ("build.rs", "src"):
+        cand = os.path.join(base, rel)
+        if os.path.exists(cand):
+            git_scope.append(cand)
 out = subprocess.check_output([
     "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-    "Cargo.toml", "Cargo.lock", "crates", "examples", "js/vitest-plugin/src/node-test/list.js",
+    *git_scope,
 ])
 src_files = {p.decode() for p in out.split(b"\0") if p}
 
-dep_files = set(
-    glob.glob("target/release/vci.d")
-    + glob.glob("target/release/deps/vci-*.d")
-    + glob.glob("target/release/deps/vci_*.d")
-)
+dep_files = set(glob.glob("target/release/deps/libvci_*.d"))
 for build_dir in glob.glob("target/release/build/vci-*"):
+    if os.path.basename(build_dir) == "vci-cli":
+        continue
     for dp, _, fns in os.walk(build_dir):
         for fn in fns:
             if fn.endswith(".d"):
@@ -373,7 +431,6 @@ for rel in sorted(p for p in src_files if os.path.isfile(p)):
 
 art_paths = set()
 for pat in (
-    "target/release/deps/vci_*",
     "target/release/deps/libvci_*",
 ):
     for p in glob.glob(pat):
@@ -385,6 +442,9 @@ for dir_pat in (
     "target/release/.fingerprint/vci-*",
 ):
     for d in glob.glob(dir_pat):
+        base = os.path.basename(d)
+        if base == "vci-cli" or base.startswith("vci-cli-"):
+            continue
         for dp, _, fns in os.walk(d):
             for fn in fns:
                 full = os.path.join(dp, fn)
@@ -424,7 +484,7 @@ start() {
   # incomplete.
   nohup bash -c '
     set +e
-    sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+    sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
     ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
     status_file=$1
     log_file=$2
@@ -432,12 +492,12 @@ start() {
     args=(
       build --locked --release -p vci-cli --features otel
       --config profile.release.package.vci-cli.opt-level=0
-      --config profile.release.package.vci-cli.codegen-units=32
+      --config profile.release.package.vci-cli.codegen-units=64
       --config '\''profile.release.package.vci-cli.strip="symbols"'\''
       --config profile.release.package.vci-adapter.opt-level=0
-      --config profile.release.package.vci-adapter.codegen-units=32
+      --config profile.release.package.vci-adapter.codegen-units=64
       --config profile.release.package.vci-git.opt-level=0
-      --config profile.release.package.vci-git.codegen-units=32
+      --config profile.release.package.vci-git.codegen-units=64
     )
     if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
       cargo "${args[@]}" --offline
@@ -482,14 +542,25 @@ wait_done() {
   fi
   test ! -L target/release/vci
   test -x target/release/vci
-  # target/release/vci is cached separately in otel-bin-v3; unlink Cargo's
-  # build-dir copy before saving otel-ws-v8 so only workspace rlibs are
-  # archived there.
-  rm -f target/release/build/vci-cli/*/out/vci target/release/build/vci-cli/*/out/vci.d
+  # target/release/vci is cached separately in otel-bin-v7; remove Cargo's
+  # vci-cli build/deps/fingerprint entries before saving otel-ws-v10 so only
+  # workspace library rlibs (libvci_*) are archived there.
+  rm -rf \
+    target/release/build/vci-cli \
+    target/release/.fingerprint/vci-cli-* \
+    target/release/deps/vci-*
   test -x target/release/vci
   if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
     save_manifest
   fi
+}
+
+pre_smoke() {
+  activate_demo
+  # Read-only pre-fetch of refs/meta/main while cargo build is still running
+  # (never pushes) so `vci fetch --remote origin` inside smoke is an instant
+  # up-to-date check.
+  git fetch --no-tags --quiet origin +refs/meta/main:refs/meta/main 2>/dev/null || true
 }
 
 activate_demo() {
@@ -519,7 +590,8 @@ smoke() {
     exit 2
   fi
   test -x target/release/vci
-  sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
+  sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
+  ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
   activate_demo
 
   # Populate demo/cargo-app's Cargo cache and the local git-meta store from
@@ -609,9 +681,10 @@ case "$cmd" in
   start) start ;;
   wait) wait_done ;;
   save-manifest) save_manifest ;;
+  pre-smoke) pre_smoke ;;
   smoke) shift; smoke "$@" ;;
   *)
-    echo "usage: scripts/ci-otel-build.sh bins-key|demo-key|prepare-cache|clean-ws|prune-deps|start|wait|save-manifest|smoke" >&2
+    echo "usage: scripts/ci-otel-build.sh bins-key|demo-key|prepare-cache|clean-ws|prune-deps|start|wait|save-manifest|pre-smoke|smoke" >&2
     exit 2
     ;;
 esac
