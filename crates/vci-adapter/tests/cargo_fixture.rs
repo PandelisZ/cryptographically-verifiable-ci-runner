@@ -490,3 +490,77 @@ fn cold_probe_direct_inspection_matches_forced_subprocess_and_falls_back_cleanly
         }
     }
 }
+
+#[test]
+fn direct_versions_xdg_cache_writes_async_joins_on_drop_and_matches_uncached() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+    let ws = root.join("ws");
+    let xdg = root.join("xdg");
+    let xdg_off = root.join("xdg-off");
+    std::fs::create_dir_all(ws.join("p/src")).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::create_dir_all(&xdg_off).unwrap();
+    std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"p\"]\n").unwrap();
+    std::fs::write(
+        ws.join("p/Cargo.toml"),
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("p/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let env_cached = base_env(&[("XDG_CACHE_HOME", xdg.as_str())]);
+    let env_uncached = base_env(&[
+        ("XDG_CACHE_HOME", xdg_off.as_str()),
+        ("VCI_CARGO_PROBE_CACHE", "0"),
+    ]);
+
+    // 1. Cold XDG run writes cache asynchronously and joins deterministically on Drop.
+    let v_cold = {
+        let adapter = CargoAdapter::new(&ws);
+        adapter.tool_versions_with_env(&env_cached).unwrap()
+    };
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let dv_dir = xdg.join("vci/cargo-direct-versions-v1");
+        if dv_dir.is_dir() {
+            let entries: Vec<_> = std::fs::read_dir(&dv_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                entries.iter().any(|n| n.ends_with(".json")),
+                "expected finalized .json entry after Drop: {entries:?}"
+            );
+            assert!(
+                entries.iter().all(|n| !n.starts_with(".tmp")),
+                "expected no leftover atomic temp files after Drop: {entries:?}"
+            );
+        }
+    }
+
+    // 2. Warm XDG run on a fresh adapter hits cache and matches uncached byte-for-byte.
+    let v_warm = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_cached)
+        .unwrap();
+    let v_uncached = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_uncached)
+        .unwrap();
+    assert_eq!(v_cold, v_uncached);
+    assert_eq!(v_warm, v_uncached);
+
+    // 3. VCI_CARGO_PROBE_CACHE=0 must never populate `cargo-direct-versions-v1`.
+    assert!(
+        !xdg_off.join("vci/cargo-direct-versions-v1").exists(),
+        "VCI_CARGO_PROBE_CACHE=0 must not write cargo-direct-versions-v1"
+    );
+}
