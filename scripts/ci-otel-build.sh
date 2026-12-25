@@ -6,6 +6,8 @@
 # Usage:
 #   scripts/ci-otel-build.sh bins-key [prefix]
 #   scripts/ci-otel-build.sh prepare-cache
+#   scripts/ci-otel-build.sh clean-ws
+#   scripts/ci-otel-build.sh prune-deps
 #   scripts/ci-otel-build.sh start
 #   scripts/ci-otel-build.sh wait
 #   scripts/ci-otel-build.sh save-manifest
@@ -77,8 +79,8 @@ print(f"key={prefix}-{runner_os}-{runner_arch}-{env_hash}-{src_hash}")
 PY
 }
 
-prepare_cache() {
-  # Remove any stale workspace artifacts restored by Swatinem/rust-cache so
+clean_ws() {
+  # Remove any stale workspace artifacts restored by a fallback deps cache so
   # the workspace cache layer restores a single clean generation of the 10
   # workspace crates without old-hash leftovers.
   rm -rf \
@@ -89,8 +91,18 @@ prepare_cache() {
     target/release/deps/vci_* \
     target/release/deps/libvci_* \
     target/release/.fingerprint/vci-* \
+    target/release/incremental \
     "$MANIFEST"
+}
 
+prune_deps() {
+  # Strip workspace crates and unpacked registry/src before saving the
+  # immutable third-party release dependency cache (otel-deps-v1).
+  clean_ws
+  rm -rf "${CARGO_HOME:-$HOME/.cargo}/registry/src"
+}
+
+prepare_cache() {
   python3 - <<'PY'
 import hashlib, os, subprocess
 
@@ -135,8 +147,13 @@ src_inputs = git_files([
 src_hash = hash_files(src_inputs)
 
 runner_os = os.environ.get("RUNNER_OS", "Linux")
-restore_key = f"otel-ws-v7-{runner_os}-{rustc_hash}-{lock_hash}-"
+runner_arch = os.environ.get("RUNNER_ARCH", "X64")
+deps_restore_key = f"otel-deps-v1-{runner_os}-{runner_arch}-{rustc_hash}-"
+deps_key = f"{deps_restore_key}{lock_hash}"
+restore_key = f"otel-ws-v8-{runner_os}-{rustc_hash}-{lock_hash}-"
 key = f"{restore_key}{src_hash}"
+print(f"deps_key={deps_key}")
+print(f"deps_restore_key={deps_restore_key}")
 print(f"key={key}")
 print(f"restore_key={restore_key}")
 PY
@@ -351,28 +368,31 @@ start() {
   rm -f "$dir/build.status"
   # nohup: GitHub Actions ends the step's process group when the step exits.
   # Keep third-party dependencies and core hashing/store crates at release
-  # opt-level=3 (preserving Swatinem/rust-cache reuse and near-release
-  # vci.plan OTel span timings) while lowering LLVM optimization, raising
-  # codegen-units=256 on the three large, frequently edited workspace crates
-  # (vci-cli, vci-adapter, vci-git), and stripping symbols from vci-cli so
-  # incremental builds finish faster and otel-bin-v2 stays slim. Run at normal
-  # priority because cargo build (~18 s) is the critical path while otelcol +
-  # demo-setup (~11 s) has ~7 s of slack. Pass --offline when rust-cache hit
-  # to avoid crates.io index stalls, falling back online if incomplete.
+  # opt-level=3 (preserving otel-deps-v1 reuse and near-release vci.plan OTel
+  # span timings) while lowering LLVM optimization, using codegen-units=32
+  # (8 CGUs/core on 4 vCPU without 256-way non-incremental monomorphization
+  # bloat) on the three large, frequently edited workspace crates (vci-cli,
+  # vci-adapter, vci-git), and stripping symbols from vci-cli so incremental
+  # builds finish faster and otel-bin-v3 stays slim. Boost scheduler priority
+  # slightly when sudo is available so otelcol + demo-setup cache extraction
+  # absorbs its slack instead of starving rustc on 4 vCPU. Pass --offline when
+  # otel-deps-v1 hit to avoid crates.io index stalls, falling back online if
+  # incomplete.
   nohup bash -c '
     set +e
+    sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
     status_file=$1
     log_file=$2
     offline=$3
     args=(
       build --locked --release -p vci-cli --features otel
       --config profile.release.package.vci-cli.opt-level=0
-      --config profile.release.package.vci-cli.codegen-units=256
+      --config profile.release.package.vci-cli.codegen-units=32
       --config '\''profile.release.package.vci-cli.strip="symbols"'\''
       --config profile.release.package.vci-adapter.opt-level=0
-      --config profile.release.package.vci-adapter.codegen-units=256
+      --config profile.release.package.vci-adapter.codegen-units=32
       --config profile.release.package.vci-git.opt-level=0
-      --config profile.release.package.vci-git.codegen-units=256
+      --config profile.release.package.vci-git.codegen-units=32
     )
     if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
       cargo "${args[@]}" --offline
@@ -417,11 +437,14 @@ wait_done() {
   fi
   test ! -L target/release/vci
   test -x target/release/vci
-  # target/release/vci is cached separately in otel-bin-v2; unlink Cargo's
-  # build-dir copy before saving otel-ws-v7 so only workspace rlibs (~25 MB
-  # instead of ~49 MB) are archived there.
+  # target/release/vci is cached separately in otel-bin-v3; unlink Cargo's
+  # build-dir copy before saving otel-ws-v8 so only workspace rlibs are
+  # archived there.
   rm -f target/release/build/vci-cli/*/out/vci target/release/build/vci-cli/*/out/vci.d
   test -x target/release/vci
+  if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
+    save_manifest
+  fi
 }
 
 smoke() {
@@ -513,12 +536,14 @@ YAML
 case "$cmd" in
   bins-key) shift; bins_key "$@" ;;
   prepare-cache) prepare_cache ;;
+  clean-ws) clean_ws ;;
+  prune-deps) prune_deps ;;
   start) start ;;
   wait) wait_done ;;
   save-manifest) save_manifest ;;
   smoke) shift; smoke "$@" ;;
   *)
-    echo "usage: scripts/ci-otel-build.sh bins-key|prepare-cache|start|wait|save-manifest|smoke" >&2
+    echo "usage: scripts/ci-otel-build.sh bins-key|prepare-cache|clean-ws|prune-deps|start|wait|save-manifest|smoke" >&2
     exit 2
     ;;
 esac
