@@ -620,8 +620,14 @@ mod linux_x86_64 {
             let first_b = needle[0];
             let mut i = 0usize;
             while i + 40 <= slice.len() {
-                if slice[i] == first_b
-                    && &slice[i..i + 9] == needle
+                let Some(rel) = slice[i..=slice.len() - 40]
+                    .iter()
+                    .position(|&b| b == first_b)
+                else {
+                    break;
+                };
+                i += rel;
+                if &slice[i..i + 9] == needle
                     && slice[i + 9..i + 40].iter().all(|&b| is_lower_hex(b))
                 {
                     let cand: [u8; 40] = slice[i..i + 40].try_into().ok()?;
@@ -657,7 +663,11 @@ mod linux_x86_64 {
         let mut found: Option<[u8; 40]> = None;
         let mut i = 0usize;
         while i + 48 <= buf.len() {
-            if buf[i] == b'/' && &buf[i..i + nb.len()] == nb {
+            let Some(rel) = buf[i..=buf.len() - 48].iter().position(|&b| b == b'/') else {
+                break;
+            };
+            i += rel;
+            if &buf[i..i + nb.len()] == nb {
                 let hash_start = i + 7;
                 let hash_end = hash_start + 40;
                 if buf[hash_end] == b'/'
@@ -856,9 +866,9 @@ mod linux_x86_64 {
                 if !sysroot.join("bin/rustc").is_file() || !sysroot.join("bin/cargo").is_file() {
                     continue;
                 }
-                // Only stable numeric toolchains are expected to return Some.
+                // Only `stable-<host>` and numeric `<X.Y.Z>-<host>` toolchains are expected to return Some.
                 let prefix = name.strip_suffix(&format!("-{host}")).unwrap();
-                if parse_three_part_semver(prefix).is_none() {
+                if prefix != "stable" && parse_three_part_semver(prefix).is_none() {
                     continue;
                 }
 
