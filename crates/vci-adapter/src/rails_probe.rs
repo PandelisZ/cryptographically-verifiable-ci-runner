@@ -609,9 +609,12 @@ $stdout.puts "VCI-DP-OK #{dp_json(out)}"
 pub(crate) struct PreparedDirectInputs {
     pub ruby_bin: NativeBinaryIdentity,
     pub gemfile_bytes: Vec<u8>,
-    pub lockfile_bytes: Vec<u8>,
+    pub lockfile_bytes: Arc<Vec<u8>>,
     pub db_yml_bytes: Option<Vec<u8>>,
     pub loaded_bytes: Arc<Vec<u8>>,
+    /// Pre-parsed collector version from `loaded_bytes` (populated by
+    /// `read_probe_file_cached_with_version` to avoid rescanning `vci_probe.rb`).
+    pub collector_version: Option<String>,
     /// Preloaded optional `.ruby-version` (`None` = not preloaded, `Some(None)` = confirmed absent).
     pub ruby_version_bytes: Option<Option<Vec<u8>>>,
     /// Preloaded optional `<project>/.bundle/config`.
@@ -639,8 +642,57 @@ pub(crate) struct DirectProbeInput<'a> {
     pub env: &'a ChildEnv,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DirectProbeData {
+    pub ruby: String,
+    pub engine: String,
+    pub rails: String,
+    pub bundler: String,
+    pub runner: String,
+    pub platform: String,
+    pub libs: String,
+    pub db: String,
+    /// `(name, version, platform)` tuples matching `vci_probe.rb`'s `gems` entries.
+    pub gems: Vec<(String, String, String)>,
+    pub gemfile: String,
+}
+
+impl DirectProbeData {
+    /// Serialize into the canonical `VCI-PROBE` JSON line format used by the
+    /// `rails-light-v3` cache (called off the foreground critical path).
+    pub(crate) fn to_probe_line(&self) -> Option<String> {
+        let gems_json: Vec<Value> = self
+            .gems
+            .iter()
+            .map(|(name, version, platform)| {
+                json!({
+                    "name": name,
+                    "version": version,
+                    "platform": platform,
+                    "source": "",
+                })
+            })
+            .collect();
+        let probe_json = json!({
+            "ruby": self.ruby,
+            "engine": self.engine,
+            "rails": self.rails,
+            "bundler": self.bundler,
+            "runner": self.runner,
+            "platform": self.platform,
+            "libs": self.libs,
+            "db": self.db,
+            "gems": gems_json,
+            "gemfile": self.gemfile,
+            "taints": [],
+            "natives": [],
+        });
+        serde_json::to_string(&probe_json).ok()
+    }
+}
+
 pub(crate) struct DirectProbeOutput {
-    pub probe_line: String,
+    pub data: DirectProbeData,
     pub deps: RailsLightDeps,
     pub pending_base_cache: Option<PendingBaseRubyCache>,
 }
@@ -764,7 +816,10 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
     };
 
     let collector_version = match preloaded {
-        Some(pre) => parse_probe_collector_version(std::str::from_utf8(&pre.loaded_bytes).ok()?)?,
+        Some(pre) => match pre.collector_version.as_ref() {
+            Some(v) => v.clone(),
+            None => parse_probe_collector_version(std::str::from_utf8(&pre.loaded_bytes).ok()?)?,
+        },
         None => read_probe_collector_version(input.loaded.as_std_path())?,
     };
 
@@ -1047,32 +1102,27 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
     libs_parts.push(format!("collector={collector_version}"));
     let libs = libs_parts.join(";");
 
-    let gems_json: Vec<Value> = selected
+    let gems_tuples: Vec<(String, String, String)> = selected
         .values()
-        .map(|s| {
-            json!({
-                "name": s.name,
-                "version": s.version,
-                "platform": s.platform,
-                "source": "",
-            })
-        })
+        .map(|s| (s.name.clone(), s.version.clone(), s.platform.clone()))
         .collect();
 
-    let probe_json = json!({
-        "ruby": format!("{}p{}", ruby_out.ruby_version, ruby_out.ruby_patchlevel),
-        "engine": format!("{} {}", ruby_out.ruby_engine, ruby_out.ruby_engine_version),
-        "rails": rails_version,
-        "bundler": lock.bundled_with,
-        "runner": runner_version,
-        "platform": ruby_out.platform,
-        "libs": libs,
-        "db": if input.rails_app { ruby_out.db_adapters } else { String::new() },
-        "gems": gems_json,
-        "gemfile": input.gemfile.as_str(),
-        "taints": [],
-        "natives": [],
-    });
+    let data = DirectProbeData {
+        ruby: format!("{}p{}", ruby_out.ruby_version, ruby_out.ruby_patchlevel),
+        engine: format!("{} {}", ruby_out.ruby_engine, ruby_out.ruby_engine_version),
+        rails: rails_version,
+        bundler: lock.bundled_with,
+        runner: runner_version,
+        platform: ruby_out.platform,
+        libs,
+        db: if input.rails_app {
+            ruby_out.db_adapters
+        } else {
+            String::new()
+        },
+        gems: gems_tuples,
+        gemfile: input.gemfile.as_str().to_owned(),
+    };
 
     let mut extra_verified_files = Vec::new();
     if sqlite_autoreq {
@@ -1120,7 +1170,6 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         }
     }
 
-    let probe_line = serde_json::to_string(&probe_json).ok()?;
     let deps = RailsLightDeps {
         has_path_gem: false,
         gem_paths: verified.gem_paths,
@@ -1139,7 +1188,7 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
     };
 
     Some(DirectProbeOutput {
-        probe_line,
+        data,
         deps,
         pending_base_cache,
     })
@@ -1176,15 +1225,15 @@ fn parse_probe_collector_version(text: &str) -> Option<String> {
 }
 
 /// Read a regular file and its [`StatFingerprint`] in a single `open`, `fstat`,
-/// and `read_to_end` into a pre-sized `Vec` (avoiding zero-filling the buffer
-/// before `read(2)` and avoiding intermediate chunk-buffer copies). Returns
+/// and direct `read(2)` loop sized to `meta.len() + 1` (avoiding `File::read_to_end`'s
+/// second `fstat` and `Take::read_to_end`'s 8 KiB split-read probe). Returns
 /// `None` when the file is not a regular file or exceeds `max_bytes` (when `Some`).
 pub(crate) fn read_regular_file_with_stat_max(
     path: &Path,
     max_bytes: Option<u64>,
 ) -> Option<(StatFingerprint, Vec<u8>)> {
     use std::io::Read as _;
-    let f = std::fs::File::open(path).ok()?;
+    let mut f = std::fs::File::open(path).ok()?;
     let meta = f.metadata().ok()?;
     if !meta.is_file() {
         return None;
@@ -1200,16 +1249,36 @@ pub(crate) fn read_regular_file_with_stat_max(
         .ok()?
         .min(64 * 1024 * 1024)
         .saturating_add(1);
-    let mut buf = Vec::with_capacity(init_cap);
-    if let Some(limit) = max_bytes {
-        f.take(limit.saturating_add(1)).read_to_end(&mut buf).ok()?;
-        if (buf.len() as u64) > limit {
-            return None;
+    let mut buf = vec![0u8; init_cap];
+    let mut pos = 0usize;
+    loop {
+        if pos == buf.len() {
+            let next_len = buf.len().saturating_mul(2).max(pos.saturating_add(4096));
+            let capped_len = match max_bytes.and_then(|l| usize::try_from(l).ok()) {
+                Some(limit) => next_len.min(limit.saturating_add(1)),
+                None => next_len,
+            };
+            if capped_len <= pos {
+                return None;
+            }
+            buf.resize(capped_len, 0);
         }
-    } else {
-        // `File::read_to_end` calls `fstat` a second time to size `buf`;
-        // `Take` uses the default `read_to_end` loop into our pre-sized `buf`.
-        f.take(u64::MAX).read_to_end(&mut buf).ok()?;
+        match f.read(&mut buf[pos..]) {
+            Ok(0) => {
+                buf.truncate(pos);
+                break;
+            }
+            Ok(n) => {
+                pos += n;
+                if let Some(limit) = max_bytes
+                    && (pos as u64) > limit
+                {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
     }
     Some((st, buf))
 }
@@ -1218,36 +1287,45 @@ pub(crate) fn read_regular_file_with_stat(path: &Path) -> Option<(StatFingerprin
     read_regular_file_with_stat_max(path, None)
 }
 
-/// Process-wide stat-validated cache for `vci_probe.rb` bytes so co-located
-/// Rails/RSpec projects and repeated probe-key computations share a single
-/// read with zero-copy `Arc` hits and fail-closed stat invalidation.
-pub(crate) fn read_probe_file_cached(path: &Path) -> Option<Arc<Vec<u8>>> {
-    type ProbeCache = Mutex<Option<(PathBuf, StatFingerprint, Arc<Vec<u8>>)>>;
+/// Process-wide stat-validated cache for `vci_probe.rb` bytes + parsed
+/// collector version so co-located Rails/RSpec projects and repeated probe-key
+/// computations share a single read and version scan with zero-copy `Arc` hits
+/// and fail-closed stat invalidation.
+pub(crate) fn read_probe_file_cached_with_version(
+    path: &Path,
+) -> Option<(Arc<Vec<u8>>, Option<String>)> {
+    type ProbeCache = Mutex<Option<(PathBuf, StatFingerprint, Arc<Vec<u8>>, Option<String>)>>;
     static PROBE_FILE_CACHE: OnceLock<ProbeCache> = OnceLock::new();
     let cache = PROBE_FILE_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     let now = current_unix_secs();
-    if let Some((cached_path, cached_st, bytes)) = guard.as_ref()
+    if let Some((cached_path, cached_st, bytes, ver)) = guard.as_ref()
         && cached_path == path
         && !is_stat_racy(cached_st, now)
         && stat_fingerprint(path).as_ref() == Some(cached_st)
     {
-        return Some(Arc::clone(bytes));
+        return Some((Arc::clone(bytes), ver.clone()));
     }
     let (st, bytes) = read_regular_file_with_stat(path)?;
+    let ver = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(parse_probe_collector_version);
     let arc = Arc::new(bytes);
     if !is_stat_racy(&st, now) {
-        *guard = Some((path.to_path_buf(), st, Arc::clone(&arc)));
-    } else if guard.as_ref().is_some_and(|(p, _, _)| p == path) {
+        *guard = Some((path.to_path_buf(), st, Arc::clone(&arc), ver.clone()));
+    } else if guard.as_ref().is_some_and(|(p, _, _, _)| p == path) {
         *guard = None;
     }
-    Some(arc)
+    Some((arc, ver))
+}
+
+#[cfg(test)]
+pub(crate) fn read_probe_file_cached(path: &Path) -> Option<Arc<Vec<u8>>> {
+    read_probe_file_cached_with_version(path).map(|(b, _)| b)
 }
 
 fn read_probe_collector_version(path: &Path) -> Option<String> {
-    let bytes = read_probe_file_cached(path)?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    parse_probe_collector_version(text)
+    read_probe_file_cached_with_version(path)?.1
 }
 
 fn is_truthy_bundle_bool(v: &str) -> Option<bool> {
@@ -2318,7 +2396,7 @@ pub(crate) fn verify_paths_exist_batched(paths: &[(PathBuf, bool)]) -> bool {
                 }
                 continue;
             };
-            if counts.get(parent).copied().unwrap_or(0) >= 3 {
+            if counts.get(parent).copied().unwrap_or(0) >= DIR_SCAN_MIN_ENTRIES {
                 let listing = dir_cache
                     .entry(parent)
                     .or_insert_with(|| read_dir_kinds(parent));
@@ -2422,6 +2500,12 @@ fn finish_verify_specs_on_disk(
     })
 }
 
+/// Minimum number of probed entries sharing a directory before `read_dir`
+/// (`openat` + `fstat` + `getdents64` + `close` + map build) beats direct
+/// `statx` calls.
+#[cfg(unix)]
+const DIR_SCAN_MIN_ENTRIES: usize = 6;
+
 /// Pre-verify specs present under `<bundle_path>/ruby/<api_ver>` via batched
 /// `read_dir_kinds` so a waiting sibling probe (`rspec`) can finish its
 /// vendored-bundle verification while blocked on `BASE_RUBY_INFLIGHT`.
@@ -2440,7 +2524,7 @@ fn preverify_vendor_root_specs(
     BTreeMap<String, StatFingerprint>,
     Vec<String>,
 )> {
-    if selected.len() < 3 {
+    if selected.len() < DIR_SCAN_MIN_ENTRIES {
         return None;
     }
     let smap = read_dir_kinds(&vendor_root.join("specifications"))?;
@@ -2622,7 +2706,7 @@ fn verify_specs_on_disk_impl(
     let mut spec_file_stats = BTreeMap::new();
 
     #[cfg(unix)]
-    let use_dir_scan = selected.len() >= 3;
+    let use_dir_scan = selected.len() >= DIR_SCAN_MIN_ENTRIES;
     #[cfg(unix)]
     let mut specs_dir_cache: HashMap<PathBuf, Option<HashMap<OsString, DirEntryKind>>> =
         HashMap::new();
@@ -4426,12 +4510,17 @@ fn cached_rails_external_cache_roots(
     project_dir_canonical: bool,
     env: &ChildEnv,
 ) -> Arc<RailsExternalCacheRoots> {
+    enum FlightState {
+        InFlight,
+        Ready(Arc<RailsExternalCacheRoots>),
+    }
     type CacheKey = (String, Option<String>, Option<OsString>, Option<OsString>);
-    static ROOTS_CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<RailsExternalCacheRoots>>>> =
-        OnceLock::new();
+    type Slot = Arc<(Mutex<FlightState>, Condvar)>;
+    static ROOTS_CACHE: OnceLock<Mutex<HashMap<CacheKey, Slot>>> = OnceLock::new();
 
     // Key by repo_root when available so co-located projects (`demo/rails-app`
-    // and `demo/rspec-app`) share one validated external-cache-roots lookup.
+    // and `demo/rspec-app`) share one validated external-cache-roots lookup
+    // via singleflight (avoiding duplicate `.git` + XDG `canonicalize` walks).
     let anchor = known_repo_root.unwrap_or(project_dir).as_str().to_owned();
     let raw_diff = (raw_project_dir != project_dir).then(|| raw_project_dir.as_str().to_owned());
     let xdg_env = env_var_pub(env, "XDG_CACHE_HOME");
@@ -4441,14 +4530,68 @@ fn cached_rails_external_cache_roots(
     let user_env = env_var_pub(env, "HOME");
     let key: CacheKey = (anchor, raw_diff, xdg_env, user_env);
 
-    let cache = ROOTS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(map) = cache.lock()
-        && let Some(hit) = map.get(&key).cloned()
-    {
-        drop(map);
+    let (slot, is_owner, cached_ready) = {
+        let mut map = ROOTS_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match map.get(&key) {
+            Some(existing) => {
+                let (lock, _) = &**existing;
+                let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                match &*st {
+                    FlightState::Ready(hit) => (Arc::clone(existing), false, Some(Arc::clone(hit))),
+                    FlightState::InFlight => (Arc::clone(existing), false, None),
+                }
+            }
+            None => {
+                let new_slot = Arc::new((Mutex::new(FlightState::InFlight), Condvar::new()));
+                map.insert(key, Arc::clone(&new_slot));
+                (new_slot, true, None)
+            }
+        }
+    };
+
+    if let Some(hit) = cached_ready {
         if hit.still_valid() {
             return hit;
         }
+        let fresh = Arc::new(RailsExternalCacheRoots::resolve(
+            project_dir,
+            raw_project_dir,
+            known_repo_root,
+            project_dir_canonical,
+            env,
+        ));
+        let (lock, cv) = &*slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *st = FlightState::Ready(Arc::clone(&fresh));
+        cv.notify_all();
+        return fresh;
+    }
+
+    if !is_owner {
+        let (lock, cv) = &*slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while matches!(*st, FlightState::InFlight) {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if let FlightState::Ready(hit) = &*st {
+            let hit = Arc::clone(hit);
+            drop(st);
+            if hit.still_valid() {
+                return hit;
+            }
+        } else {
+            drop(st);
+        }
+        return Arc::new(RailsExternalCacheRoots::resolve(
+            project_dir,
+            raw_project_dir,
+            known_repo_root,
+            project_dir_canonical,
+            env,
+        ));
     }
 
     let resolved = Arc::new(RailsExternalCacheRoots::resolve(
@@ -4458,9 +4601,10 @@ fn cached_rails_external_cache_roots(
         project_dir_canonical,
         env,
     ));
-    if let Ok(mut map) = cache.lock() {
-        map.insert(key, Arc::clone(&resolved));
-    }
+    let (lock, cv) = &*slot;
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *st = FlightState::Ready(Arc::clone(&resolved));
+    cv.notify_all();
     resolved
 }
 
@@ -5243,7 +5387,6 @@ fn locate_sqlite_gem_with_stats(
     sqlite_candidates: &str,
     env: &ChildEnv,
 ) -> Option<LocatedSqliteGem> {
-    use std::io::Read as _;
     let roots = sqlite_gem_search_roots(bundle_cfg, api_ver, default_gem_dir, env);
     for fn_name in sqlite_candidates.split(',').filter(|s| !s.is_empty()) {
         for r in &roots {
@@ -5255,20 +5398,12 @@ fn locate_sqlite_gem_with_stats(
                 continue;
             }
             let rb_path = r.join("gems").join(fn_name).join("lib").join("sqlite3.rb");
-            let Ok(mut rb_file) = std::fs::File::open(&rb_path) else {
+            let Some((rb_stat, rb_bytes)) = read_regular_file_with_stat(&rb_path) else {
                 continue;
             };
-            let Ok(rb_meta) = rb_file.metadata() else {
+            let Ok(rb_src) = String::from_utf8(rb_bytes) else {
                 continue;
             };
-            if !rb_meta.is_file() {
-                continue;
-            }
-            let mut rb_src = String::new();
-            if rb_file.read_to_string(&mut rb_src).is_err() {
-                continue;
-            }
-            let rb_stat = native_ruby_elf::stat_fingerprint_from_meta_unix(&rb_meta);
             return Some(LocatedSqliteGem {
                 root: r.clone(),
                 full_name: fn_name.to_owned(),
@@ -6501,21 +6636,45 @@ mod native_ruby_elf {
         Full,
     }
 
-    pub(super) struct GnuHashTable {
+    /// Span threshold (`.gnu.hash` through `.dynstr`) above which
+    /// `DynsymMode::Lookup` reads only `.gnu.hash` + tight `DT_*` `.dynstr`
+    /// upfront and performs targeted 24-byte `.dynsym` / clustered `.dynstr`
+    /// `pread64`s on demand (e.g. `libruby.so.3.4.9`: `104.2 KiB -> ~15.3 KiB`),
+    /// while small DSOs (`libyaml`, `sqlite3_native.so`) keep the 1-`pread`
+    /// contiguous fast path.
+    const SPARSE_GNU_HASH_SPAN_THRESHOLD: usize = 16 * 1024;
+
+    pub(super) enum GnuHashStorage {
         /// Contiguous `.gnu.hash` + `.dynsym` + `.dynstr` buffer from a single
         /// `pread64`, sliced in place with zero secondary `.to_vec()` copies.
-        blob: Vec<u8>,
-        gh_len: usize,
-        sym_start: usize,
-        sym_end: usize,
-        str_start: usize,
+        Contiguous {
+            blob: Vec<u8>,
+            gh_len: usize,
+            sym_start: usize,
+            sym_end: usize,
+            str_start: usize,
+            /// Exact `.dynsym` symbol count derived from `DT_GNU_HASH` buckets and
+            /// chains when opened in `DynsymMode::Full`.
+            dynsym_count: Option<usize>,
+        },
+        /// Bounded sparse backing for large `DynsymMode::Lookup` DSOs: holds
+        /// only `.gnu.hash` in memory and reads candidate 24-byte `.dynsym`
+        /// entries + tight `.dynstr` name slices via `pread64` on demand.
+        Sparse {
+            gh_bytes: Vec<u8>,
+            sym_off: usize,
+            sym_end_off: usize,
+            str_off: usize,
+            str_sz: usize,
+        },
+    }
+
+    pub(super) struct GnuHashTable {
+        pub(super) storage: GnuHashStorage,
         nbuckets: usize,
         symoffset: usize,
         buckets_off: usize,
         chains_off: usize,
-        /// Exact `.dynsym` symbol count derived from `DT_GNU_HASH` buckets and
-        /// chains when opened in `DynsymMode::Full`.
-        dynsym_count: Option<usize>,
     }
 
     fn gnu_hash_dynsym_count(
@@ -6806,11 +6965,57 @@ mod native_ruby_elf {
                         Some(())
                     };
 
+                let read_tight_dyn_strings = |elf: &mut Elf64File, soff: usize| -> Option<()> {
+                    let min_off = soname_off
+                        .into_iter()
+                        .chain(needed_offs.iter().copied())
+                        .chain(rpath_offs.iter().copied())
+                        .chain(runpath_offs.iter().copied())
+                        .min()
+                        .unwrap_or(0);
+                    let max_off = soname_off
+                        .into_iter()
+                        .chain(needed_offs.iter().copied())
+                        .chain(rpath_offs.iter().copied())
+                        .chain(runpath_offs.iter().copied())
+                        .max()
+                        .unwrap_or(0);
+                    let tail_pad = if rpath_offs.is_empty() && runpath_offs.is_empty() {
+                        512
+                    } else {
+                        4096
+                    };
+                    let max_bound = match strtab_sz {
+                        Some(sz) if sz > max_off => sz,
+                        _ => max_off.checked_add(tail_pad)?,
+                    };
+                    let win_end_rel = max_off.checked_add(tail_pad)?.min(max_bound);
+                    let win_start = soff.checked_add(min_off)?;
+                    let win_len = win_end_rel
+                        .checked_sub(min_off)?
+                        .min(file_len.saturating_sub(win_start));
+                    if win_len > 4 * 1024 * 1024 {
+                        return None;
+                    }
+                    let sbuf_owned;
+                    let sbuf: &[u8] = if win_start.checked_add(win_len)? <= head_len {
+                        &head[win_start..win_start + win_len]
+                    } else {
+                        sbuf_owned =
+                            read_range_from_head_or_file(&elf.file, head, win_start, win_len)?;
+                        &sbuf_owned
+                    };
+                    populate_dyn_strings(elf, sbuf, min_off)
+                };
+
                 // Fast path for `DynsymMode::Lookup` and `DynsymMode::Full`:
-                // load contiguous `.gnu.hash` + `.dynsym` + `.dynstr` in at
-                // most 1 `pread` (0 when inside the 8 KiB head buffer, e.g.
-                // `libyaml`), avoiding far-end `e_shoff` seeks on both
-                // `libruby.so` (21 MiB) and `sqlite3_native.so` (1.22 MiB).
+                // - For large `DynsymMode::Lookup` DSOs (`> 16 KiB` span, e.g.
+                //   `libruby.so` at `104 KiB`), read only `.gnu.hash` + a tight
+                //   `DT_*` `.dynstr` window upfront and read only the candidate
+                //   24-byte `.dynsym` entries and symbol names on demand.
+                // - For small DSOs (`<= 16 KiB`, e.g. `libyaml`) and
+                //   `DynsymMode::Full` (`sqlite3_native.so`), load contiguous
+                //   `.gnu.hash` + `.dynsym` + `.dynstr` in at most 1 `pread`.
                 if matches!(mode, DynsymMode::Lookup | DynsymMode::Full)
                     && let (Some(gh_v), Some(sym_v), Some(ent_sz), Some(str_v), Some(str_sz)) = (
                         gnu_hash_vaddr,
@@ -6832,58 +7037,99 @@ mod native_ruby_elf {
                     && let Some(span_end) = str_off.checked_add(str_sz)
                     && span_end <= file_len
                     && span_end - gh_off <= 4 * 1024 * 1024
-                    && let Some(blob) =
-                        read_range_from_head_or_file(&elf.file, head, gh_off, span_end - gh_off)
                 {
                     let gh_len = sym_off - gh_off;
-                    let sym_rel = gh_len;
-                    let str_rel = str_off - gh_off;
-                    if let (Some(nb), Some(symoff), Some(bsz)) = (
-                        read_u32_le(&blob, 0).map(|v| v as usize),
-                        read_u32_le(&blob, 4).map(|v| v as usize),
-                        read_u32_le(&blob, 8).map(|v| v as usize),
-                    ) && nb > 0
-                        && nb <= 262_144
-                        && bsz > 0
-                        && bsz <= 262_144
-                        && let Some(buckets_off) = 16usize.checked_add(bsz.checked_mul(8)?)
-                        && let Some(chains_off) = buckets_off.checked_add(nb.checked_mul(4)?)
-                        && chains_off <= gh_len
+                    if mode == DynsymMode::Lookup
+                        && span_end - gh_off > SPARSE_GNU_HASH_SPAN_THRESHOLD
                     {
-                        let dynsym_count = if mode == DynsymMode::Full {
-                            gnu_hash_dynsym_count(
-                                &blob[..gh_len],
-                                nb,
-                                symoff,
-                                buckets_off,
-                                chains_off,
+                        if let Some(gh_bytes) =
+                            read_range_from_head_or_file(&elf.file, head, gh_off, gh_len)
+                            && let (Some(nb), Some(symoff), Some(bsz)) = (
+                                read_u32_le(&gh_bytes, 0).map(|v| v as usize),
+                                read_u32_le(&gh_bytes, 4).map(|v| v as usize),
+                                read_u32_le(&gh_bytes, 8).map(|v| v as usize),
                             )
-                            .filter(|&count| {
-                                count
-                                    .checked_mul(ent_sz)
-                                    .is_some_and(|bytes| bytes <= str_rel - sym_rel)
-                            })
-                        } else {
-                            None
-                        };
-                        if mode == DynsymMode::Lookup || dynsym_count.is_some() {
+                            && nb > 0
+                            && nb <= 262_144
+                            && bsz > 0
+                            && bsz <= 262_144
+                            && let Some(buckets_off) = 16usize.checked_add(bsz.checked_mul(8)?)
+                            && let Some(chains_off) = buckets_off.checked_add(nb.checked_mul(4)?)
+                            && chains_off <= gh_len
+                        {
                             if any_str {
-                                populate_dyn_strings(&mut elf, &blob[str_rel..], 0)?;
+                                read_tight_dyn_strings(&mut elf, str_off)?;
                             }
                             elf.gnu_hash = Some(GnuHashTable {
-                                blob,
-                                gh_len,
-                                sym_start: sym_rel,
-                                sym_end: str_rel,
-                                str_start: str_rel,
+                                storage: GnuHashStorage::Sparse {
+                                    gh_bytes,
+                                    sym_off,
+                                    sym_end_off: str_off,
+                                    str_off,
+                                    str_sz,
+                                },
                                 nbuckets: nb,
                                 symoffset: symoff,
                                 buckets_off,
                                 chains_off,
-                                dynsym_count,
                             });
                             elf.dynsym_entsize = ent_sz;
                             dynsym_loaded = true;
+                        }
+                    } else if let Some(blob) =
+                        read_range_from_head_or_file(&elf.file, head, gh_off, span_end - gh_off)
+                    {
+                        let sym_rel = gh_len;
+                        let str_rel = str_off - gh_off;
+                        if let (Some(nb), Some(symoff), Some(bsz)) = (
+                            read_u32_le(&blob, 0).map(|v| v as usize),
+                            read_u32_le(&blob, 4).map(|v| v as usize),
+                            read_u32_le(&blob, 8).map(|v| v as usize),
+                        ) && nb > 0
+                            && nb <= 262_144
+                            && bsz > 0
+                            && bsz <= 262_144
+                            && let Some(buckets_off) = 16usize.checked_add(bsz.checked_mul(8)?)
+                            && let Some(chains_off) = buckets_off.checked_add(nb.checked_mul(4)?)
+                            && chains_off <= gh_len
+                        {
+                            let dynsym_count = if mode == DynsymMode::Full {
+                                gnu_hash_dynsym_count(
+                                    &blob[..gh_len],
+                                    nb,
+                                    symoff,
+                                    buckets_off,
+                                    chains_off,
+                                )
+                                .filter(|&count| {
+                                    count
+                                        .checked_mul(ent_sz)
+                                        .is_some_and(|bytes| bytes <= str_rel - sym_rel)
+                                })
+                            } else {
+                                None
+                            };
+                            if mode == DynsymMode::Lookup || dynsym_count.is_some() {
+                                if any_str {
+                                    populate_dyn_strings(&mut elf, &blob[str_rel..], 0)?;
+                                }
+                                elf.gnu_hash = Some(GnuHashTable {
+                                    storage: GnuHashStorage::Contiguous {
+                                        blob,
+                                        gh_len,
+                                        sym_start: sym_rel,
+                                        sym_end: str_rel,
+                                        str_start: str_rel,
+                                        dynsym_count,
+                                    },
+                                    nbuckets: nb,
+                                    symoffset: symoff,
+                                    buckets_off,
+                                    chains_off,
+                                });
+                                elf.dynsym_entsize = ent_sz;
+                                dynsym_loaded = true;
+                            }
                         }
                     }
                 }
@@ -6892,52 +7138,19 @@ mod native_ruby_elf {
                     if let Some(sv) = strtab_vaddr {
                         if any_str {
                             let soff = elf.vaddr_to_offset(sv, 1)?;
-                            let min_off = soname_off
-                                .into_iter()
-                                .chain(needed_offs.iter().copied())
-                                .chain(rpath_offs.iter().copied())
-                                .chain(runpath_offs.iter().copied())
-                                .min()
-                                .unwrap_or(0);
-                            let max_off = soname_off
-                                .into_iter()
-                                .chain(needed_offs.iter().copied())
-                                .chain(rpath_offs.iter().copied())
-                                .chain(runpath_offs.iter().copied())
-                                .max()
-                                .unwrap_or(0);
                             if mode == DynsymMode::None {
                                 // Only read the tight window covering the referenced
                                 // DT_SONAME / DT_NEEDED / DT_RPATH / DT_RUNPATH strings
                                 // (cuts libc.so.6 / libgmp / libm `.dynstr` reads 10-100x).
-                                let tail_pad = if rpath_offs.is_empty() && runpath_offs.is_empty() {
-                                    512
-                                } else {
-                                    4096
-                                };
-                                let max_bound = match strtab_sz {
-                                    Some(sz) if sz > max_off => sz,
-                                    _ => max_off.checked_add(tail_pad)?,
-                                };
-                                let win_end_rel = max_off.checked_add(tail_pad)?.min(max_bound);
-                                let win_start = soff.checked_add(min_off)?;
-                                let win_len = win_end_rel
-                                    .checked_sub(min_off)?
-                                    .min(file_len.saturating_sub(win_start));
-                                if win_len > 4 * 1024 * 1024 {
-                                    return None;
-                                }
-                                let sbuf_owned;
-                                let sbuf: &[u8] = if win_start.checked_add(win_len)? <= head_len {
-                                    &head[win_start..win_start + win_len]
-                                } else {
-                                    sbuf_owned = read_range_from_head_or_file(
-                                        &elf.file, head, win_start, win_len,
-                                    )?;
-                                    &sbuf_owned
-                                };
-                                populate_dyn_strings(&mut elf, sbuf, min_off)?;
+                                read_tight_dyn_strings(&mut elf, soff)?;
                             } else {
+                                let max_off = soname_off
+                                    .into_iter()
+                                    .chain(needed_offs.iter().copied())
+                                    .chain(rpath_offs.iter().copied())
+                                    .chain(runpath_offs.iter().copied())
+                                    .max()
+                                    .unwrap_or(0);
                                 let want = match strtab_sz {
                                     Some(sz) if sz > max_off => sz,
                                     _ => max_off.checked_add(4096)?,
@@ -7031,50 +7244,122 @@ mod native_ruby_elf {
 
         fn find_dynsym_gnu_hash(&self, target: &str) -> Option<Elf64Sym> {
             let gh = self.gnu_hash.as_ref()?;
-            if self.dynsym_entsize == 0 {
+            if self.dynsym_entsize == 0 || target.len() >= 256 {
                 return None;
             }
-            let gh_bytes = &gh.blob[..gh.gh_len];
-            let dynsym = &gh.blob[gh.sym_start..gh.sym_end];
-            let dynstr = &gh.blob[gh.str_start..];
             let h = gnu_hash_name(target);
             let bucket_idx = (h as usize) % gh.nbuckets;
-            let start_idx =
-                read_u32_le(gh_bytes, gh.buckets_off.checked_add(bucket_idx * 4)?)? as usize;
-            if start_idx < gh.symoffset {
-                return None;
-            }
-            for sym_idx in (start_idx..).take(4096) {
-                let chain_pos = gh
-                    .chains_off
-                    .checked_add(sym_idx.checked_sub(gh.symoffset)?.checked_mul(4)?)?;
-                let chain = read_u32_le(gh_bytes, chain_pos)?;
-                if (chain | 1) == (h | 1) {
-                    let cur = sym_idx.checked_mul(self.dynsym_entsize)?;
-                    if cur.checked_add(self.dynsym_entsize)? <= dynsym.len() {
-                        let st_name = usize::try_from(read_u32_le(dynsym, cur)?).ok()?;
-                        let st_info = *dynsym.get(cur + 4)?;
-                        let st_shndx = read_u16_le(dynsym, cur + 6)?;
-                        let st_value = read_u64_le(dynsym, cur + 8)?;
-                        let st_size = read_u64_le(dynsym, cur + 16)?;
-                        let bind = st_info >> 4;
-                        if st_shndx != 0
-                            && (bind == STB_GLOBAL || bind == STB_WEAK)
-                            && read_cstr(dynstr, st_name, 256) == Some(target)
-                        {
-                            return Some(Elf64Sym {
-                                st_value,
-                                st_size,
-                                st_info,
-                            });
+            match &gh.storage {
+                GnuHashStorage::Contiguous {
+                    blob,
+                    gh_len,
+                    sym_start,
+                    sym_end,
+                    str_start,
+                    ..
+                } => {
+                    let gh_bytes = &blob[..*gh_len];
+                    let dynsym = &blob[*sym_start..*sym_end];
+                    let dynstr = &blob[*str_start..];
+                    let start_idx =
+                        read_u32_le(gh_bytes, gh.buckets_off.checked_add(bucket_idx * 4)?)?
+                            as usize;
+                    if start_idx < gh.symoffset {
+                        return None;
+                    }
+                    for sym_idx in (start_idx..).take(4096) {
+                        let chain_pos = gh
+                            .chains_off
+                            .checked_add(sym_idx.checked_sub(gh.symoffset)?.checked_mul(4)?)?;
+                        let chain = read_u32_le(gh_bytes, chain_pos)?;
+                        if (chain | 1) == (h | 1) {
+                            let cur = sym_idx.checked_mul(self.dynsym_entsize)?;
+                            if cur.checked_add(self.dynsym_entsize)? <= dynsym.len() {
+                                let st_name = usize::try_from(read_u32_le(dynsym, cur)?).ok()?;
+                                let st_info = *dynsym.get(cur + 4)?;
+                                let st_shndx = read_u16_le(dynsym, cur + 6)?;
+                                let st_value = read_u64_le(dynsym, cur + 8)?;
+                                let st_size = read_u64_le(dynsym, cur + 16)?;
+                                let bind = st_info >> 4;
+                                if st_shndx != 0
+                                    && (bind == STB_GLOBAL || bind == STB_WEAK)
+                                    && read_cstr(dynstr, st_name, 256) == Some(target)
+                                {
+                                    return Some(Elf64Sym {
+                                        st_value,
+                                        st_size,
+                                        st_info,
+                                    });
+                                }
+                            }
+                        }
+                        if (chain & 1) != 0 {
+                            break;
                         }
                     }
+                    None
                 }
-                if (chain & 1) != 0 {
-                    break;
+                GnuHashStorage::Sparse {
+                    gh_bytes,
+                    sym_off,
+                    sym_end_off,
+                    str_off,
+                    str_sz,
+                } => {
+                    let start_idx =
+                        read_u32_le(gh_bytes, gh.buckets_off.checked_add(bucket_idx * 4)?)?
+                            as usize;
+                    if start_idx < gh.symoffset {
+                        return None;
+                    }
+                    let need_name = target.len() + 1;
+                    let mut sym_buf = [0u8; 24];
+                    let mut name_buf = [0u8; 256];
+                    for sym_idx in (start_idx..).take(4096) {
+                        let chain_pos = gh
+                            .chains_off
+                            .checked_add(sym_idx.checked_sub(gh.symoffset)?.checked_mul(4)?)?;
+                        let chain = read_u32_le(gh_bytes, chain_pos)?;
+                        if (chain | 1) == (h | 1) {
+                            let sym_file_off =
+                                sym_off.checked_add(sym_idx.checked_mul(self.dynsym_entsize)?)?;
+                            if sym_file_off.checked_add(self.dynsym_entsize)? <= *sym_end_off {
+                                read_exact_at_buf(&self.file, sym_file_off as u64, &mut sym_buf)?;
+                                let st_name = usize::try_from(read_u32_le(&sym_buf, 0)?).ok()?;
+                                let st_info = sym_buf[4];
+                                let st_shndx = read_u16_le(&sym_buf, 6)?;
+                                let st_value = read_u64_le(&sym_buf, 8)?;
+                                let st_size = read_u64_le(&sym_buf, 16)?;
+                                let bind = st_info >> 4;
+                                if st_shndx != 0
+                                    && (bind == STB_GLOBAL || bind == STB_WEAK)
+                                    && st_name.checked_add(need_name).is_some_and(|e| e <= *str_sz)
+                                {
+                                    let name_off = str_off.checked_add(st_name)?;
+                                    read_exact_at_buf(
+                                        &self.file,
+                                        name_off as u64,
+                                        &mut name_buf[..need_name],
+                                    )?;
+                                    if &name_buf[..target.len()] == target.as_bytes()
+                                        && name_buf[target.len()] == 0
+                                    {
+                                        return Some(Elf64Sym {
+                                            st_value,
+                                            st_size,
+                                            st_info,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if (chain & 1) != 0 {
+                            break;
+                        }
+                    }
+                    None
                 }
             }
-            None
         }
 
         pub(super) fn find_dynsym(&self, target: &str) -> Option<Elf64Sym> {
@@ -7109,11 +7394,146 @@ mod native_ruby_elf {
             None
         }
 
-        /// Resolve up to 4 dynamic symbols using O(1) `DT_GNU_HASH` when loaded,
-        /// else a single `.dynsym` pass (avoids scanning `libruby.so`'s
-        /// multi-thousand-entry symbol table 4 times).
+        /// Resolve up to 4 dynamic symbols using O(1) `DT_GNU_HASH` when loaded
+        /// (clustering nearby `.dynstr` name checks in `Sparse` mode into `<= 512 B`
+        /// stack-buffered `pread64`s), else a single `.dynsym` pass.
         pub(super) fn find_dynsyms_4(&self, targets: [&str; 4]) -> [Option<Elf64Sym>; 4] {
-            if self.gnu_hash.is_some() {
+            if let Some(gh) = self.gnu_hash.as_ref() {
+                if let GnuHashStorage::Sparse {
+                    gh_bytes,
+                    sym_off,
+                    sym_end_off,
+                    str_off,
+                    str_sz,
+                } = &gh.storage
+                    && self.dynsym_entsize >= 24
+                {
+                    struct SparseCand {
+                        slot: usize,
+                        order: usize,
+                        st_name: usize,
+                        need_len: usize,
+                        sym: Elf64Sym,
+                    }
+                    let mut cands: Vec<SparseCand> = Vec::with_capacity(8);
+                    let mut sym_buf = [0u8; 24];
+                    for (slot, &target) in targets.iter().enumerate() {
+                        if target.len() >= 256 {
+                            continue;
+                        }
+                        let need_len = target.len() + 1;
+                        let h = gnu_hash_name(target);
+                        let bucket_idx = (h as usize) % gh.nbuckets;
+                        let Some(start_idx) = gh
+                            .buckets_off
+                            .checked_add(bucket_idx * 4)
+                            .and_then(|o| read_u32_le(gh_bytes, o))
+                            .map(|v| v as usize)
+                        else {
+                            continue;
+                        };
+                        if start_idx < gh.symoffset {
+                            continue;
+                        }
+                        for (order, sym_idx) in (start_idx..).take(4096).enumerate() {
+                            let Some(chain_pos) = sym_idx
+                                .checked_sub(gh.symoffset)
+                                .and_then(|d| d.checked_mul(4))
+                                .and_then(|o| gh.chains_off.checked_add(o))
+                            else {
+                                break;
+                            };
+                            let Some(chain) = read_u32_le(gh_bytes, chain_pos) else {
+                                break;
+                            };
+                            if (chain | 1) == (h | 1)
+                                && let Some(sym_file_off) = sym_idx
+                                    .checked_mul(self.dynsym_entsize)
+                                    .and_then(|o| sym_off.checked_add(o))
+                                && sym_file_off
+                                    .checked_add(self.dynsym_entsize)
+                                    .is_some_and(|e| e <= *sym_end_off)
+                                && read_exact_at_buf(&self.file, sym_file_off as u64, &mut sym_buf)
+                                    .is_some()
+                                && let (
+                                    Some(st_name),
+                                    Some(st_shndx),
+                                    Some(st_value),
+                                    Some(st_size),
+                                ) = (
+                                    read_u32_le(&sym_buf, 0).and_then(|v| usize::try_from(v).ok()),
+                                    read_u16_le(&sym_buf, 6),
+                                    read_u64_le(&sym_buf, 8),
+                                    read_u64_le(&sym_buf, 16),
+                                )
+                            {
+                                let st_info = sym_buf[4];
+                                let bind = st_info >> 4;
+                                if st_shndx != 0
+                                    && (bind == STB_GLOBAL || bind == STB_WEAK)
+                                    && st_name.checked_add(need_len).is_some_and(|e| e <= *str_sz)
+                                {
+                                    cands.push(SparseCand {
+                                        slot,
+                                        order,
+                                        st_name,
+                                        need_len,
+                                        sym: Elf64Sym {
+                                            st_value,
+                                            st_size,
+                                            st_info,
+                                        },
+                                    });
+                                }
+                            }
+                            if (chain & 1) != 0 {
+                                break;
+                            }
+                        }
+                    }
+
+                    let mut out: [Option<Elf64Sym>; 4] = [None, None, None, None];
+                    let mut best_order = [usize::MAX; 4];
+                    if cands.is_empty() {
+                        return out;
+                    }
+                    cands.sort_by_key(|c| c.st_name);
+                    let mut win_buf = [0u8; 512];
+                    let mut i = 0usize;
+                    while i < cands.len() {
+                        let start = cands[i].st_name;
+                        let mut end = start + cands[i].need_len;
+                        let mut j = i + 1;
+                        while j < cands.len() {
+                            let next_end = end.max(cands[j].st_name + cands[j].need_len);
+                            if next_end - start <= win_buf.len() {
+                                end = next_end;
+                                j += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let len = end - start;
+                        if let Some(file_off) = str_off.checked_add(start)
+                            && read_exact_at_buf(&self.file, file_off as u64, &mut win_buf[..len])
+                                .is_some()
+                        {
+                            for cand in &cands[i..j] {
+                                let target = targets[cand.slot];
+                                let rel = cand.st_name - start;
+                                if &win_buf[rel..rel + target.len()] == target.as_bytes()
+                                    && win_buf[rel + target.len()] == 0
+                                    && cand.order < best_order[cand.slot]
+                                {
+                                    best_order[cand.slot] = cand.order;
+                                    out[cand.slot] = Some(cand.sym);
+                                }
+                            }
+                        }
+                        i = j;
+                    }
+                    return out;
+                }
                 return [
                     self.find_dynsym_gnu_hash(targets[0]),
                     self.find_dynsym_gnu_hash(targets[1]),
@@ -7172,19 +7592,26 @@ mod native_ruby_elf {
                 return false;
             }
             if let Some(gh) = self.gnu_hash.as_ref()
-                && let Some(count) = gh.dynsym_count
+                && let GnuHashStorage::Contiguous {
+                    blob,
+                    sym_start,
+                    sym_end,
+                    str_start,
+                    dynsym_count: Some(count),
+                    ..
+                } = &gh.storage
             {
                 let Some(byte_len) = count.checked_mul(self.dynsym_entsize) else {
                     return false;
                 };
-                let Some(end) = gh.sym_start.checked_add(byte_len) else {
+                let Some(end) = sym_start.checked_add(byte_len) else {
                     return false;
                 };
-                if end > gh.sym_end {
+                if end > *sym_end {
                     return false;
                 }
-                let dynsym = &gh.blob[gh.sym_start..end];
-                let dynstr = &gh.blob[gh.str_start..];
+                let dynsym = &blob[*sym_start..end];
+                let dynstr = &blob[*str_start..];
                 let mut cur = 0usize;
                 while cur + self.dynsym_entsize <= dynsym.len() {
                     let Some(st_name) =
@@ -7675,6 +8102,12 @@ mod native_ruby_elf {
             self.canonicalize_inner(path, 0).map(|(p, _, st)| (p, st))
         }
 
+        /// Return the cached [`StatFingerprint`] of an already-canonicalized
+        /// regular file from this cache without issuing a redundant `statx`.
+        pub(super) fn cached_stat(&self, path: &Path) -> Option<StatFingerprint> {
+            self.entries.get(path).and_then(|(_, _, st)| st.clone())
+        }
+
         /// Canonicalize `path` and verify the resolved target is a regular file
         /// in a single `lstat` pass (no separate `Path::is_file()` `statx`).
         pub(super) fn canonicalize_file(&mut self, path: &Path) -> Option<PathBuf> {
@@ -7820,10 +8253,14 @@ mod native_ruby_elf {
         None
     }
 
-    fn unquote_rbconfig_literal(s: &str) -> Option<String> {
+    fn unquote_rbconfig_literal<'a>(s: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+        use std::borrow::Cow;
         let s = s.trim();
         if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
             let inner = &s[1..s.len() - 1];
+            if !inner.contains('\\') {
+                return Some(Cow::Borrowed(inner));
+            }
             let mut out = String::with_capacity(inner.len());
             let mut chars = inner.chars();
             while let Some(c) = chars.next() {
@@ -7840,10 +8277,13 @@ mod native_ruby_elf {
                     out.push(c);
                 }
             }
-            return Some(out);
+            return Some(Cow::Owned(out));
         }
         if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
             let inner = &s[1..s.len() - 1];
+            if !inner.contains('\\') && !inner.contains("#{") {
+                return Some(Cow::Borrowed(inner));
+            }
             let mut out = String::with_capacity(inner.len());
             let mut chars = inner.chars().peekable();
             while let Some(c) = chars.next() {
@@ -7865,24 +8305,24 @@ mod native_ruby_elf {
                     out.push(c);
                 }
             }
-            return Some(out);
+            return Some(Cow::Owned(out));
         }
         None
     }
 
-    pub(super) struct ParsedRbConfig {
-        raw: HashMap<String, Option<String>>,
+    pub(super) struct ParsedRbConfig<'a> {
+        raw: HashMap<std::borrow::Cow<'a, str>, Option<std::borrow::Cow<'a, str>>>,
     }
 
-    impl ParsedRbConfig {
-        pub(super) fn parse(path: &Path) -> Option<Self> {
-            let raw_bytes = std::fs::read(path).ok()?;
+    impl<'a> ParsedRbConfig<'a> {
+        pub(super) fn parse_bytes(path: &'a Path, raw_bytes: &'a [u8]) -> Option<Self> {
+            use std::borrow::Cow;
             let rbconfig_dir = path.parent()?.to_str()?;
-            let mut topdir: Option<String> = None;
+            let mut topdir: Option<&'a str> = None;
             let mut saw_topdir = false;
             let mut in_config = false;
             let mut saw_makefile_config = false;
-            let mut raw: HashMap<String, Option<String>> = HashMap::new();
+            let mut raw: HashMap<Cow<'a, str>, Option<Cow<'a, str>>> = HashMap::with_capacity(384);
 
             for line_bytes in raw_bytes.split(|&b| b == b'\n') {
                 let Ok(line) = std::str::from_utf8(line_bytes) else {
@@ -7897,7 +8337,7 @@ mod native_ruby_elf {
                         && let Some(arg) = rest.strip_suffix(')')
                     {
                         let suffix = unquote_rbconfig_literal(arg)?;
-                        topdir = rbconfig_dir.strip_suffix(&suffix).map(str::to_owned);
+                        topdir = rbconfig_dir.strip_suffix(suffix.as_ref());
                         saw_topdir = true;
                         continue;
                     }
@@ -7917,15 +8357,18 @@ mod native_ruby_elf {
                 let key = unquote_rbconfig_literal(key_raw)?;
                 let rhs = rhs_raw.trim();
                 let val = if rhs == "DESTDIR" {
-                    Some(String::new())
+                    Some(Cow::Borrowed(""))
                 } else if rhs == "File.dirname(__FILE__)" {
-                    Some(rbconfig_dir.to_owned())
+                    Some(Cow::Borrowed(rbconfig_dir))
                 } else if let Some(inner) = rhs
                     .strip_prefix("(TOPDIR || DESTDIR + ")
                     .and_then(|s| s.strip_suffix(')'))
                 {
                     let fallback = unquote_rbconfig_literal(inner)?;
-                    Some(topdir.clone().unwrap_or(fallback))
+                    Some(match topdir {
+                        Some(td) => Cow::Borrowed(td),
+                        None => fallback,
+                    })
                 } else {
                     unquote_rbconfig_literal(rhs)
                 };
@@ -7943,17 +8386,28 @@ mod native_ruby_elf {
             self.expand_key(key, &mut visiting)
         }
 
-        fn expand_key(&self, key: &str, visiting: &mut BTreeSet<String>) -> Option<String> {
-            if !visiting.insert(key.to_owned()) {
+        fn expand_key<'k>(
+            &'k self,
+            key: &'k str,
+            visiting: &mut BTreeSet<&'k str>,
+        ) -> Option<String> {
+            if !visiting.insert(key) {
                 return None;
             }
             let raw_val = self.raw.get(key)?.as_ref()?;
-            let expanded = self.expand_str(raw_val, visiting)?;
+            let expanded = self.expand_str(raw_val.as_ref(), visiting)?;
             visiting.remove(key);
             Some(expanded)
         }
 
-        fn expand_str(&self, val: &str, visiting: &mut BTreeSet<String>) -> Option<String> {
+        fn expand_str<'k>(
+            &'k self,
+            val: &'k str,
+            visiting: &mut BTreeSet<&'k str>,
+        ) -> Option<String> {
+            if !val.contains('$') {
+                return Some(val.to_owned());
+            }
             let bytes = val.as_bytes();
             let mut out = String::with_capacity(val.len());
             let mut i = 0usize;
@@ -7981,8 +8435,8 @@ mod native_ruby_elf {
                         if var_expr.contains(':') {
                             return None;
                         }
-                        if self.raw.contains_key(var_expr) {
-                            let rep = self.expand_key(var_expr, visiting)?;
+                        if let Some((stored_key, _)) = self.raw.get_key_value(var_expr) {
+                            let rep = self.expand_key(stored_key.as_ref(), visiting)?;
                             out.push_str(&rep);
                         } else {
                             out.push_str(&val[i..i + 2 + rel_end + 1]);
@@ -8292,13 +8746,11 @@ mod native_ruby_elf {
             .join(&api_ver)
             .join(&ruby_platform)
             .join("rbconfig.rb");
-        let Some(rbconfig_stat) = stat_fingerprint(&rbconfig_path) else {
+        let Some((rbconfig_stat, rbconfig_bytes)) = read_regular_file_with_stat(&rbconfig_path)
+        else {
             return Err("rbconfig_missing");
         };
-        if (rbconfig_stat.mode & 0o170000) != 0o100000 {
-            return Err("rbconfig_missing");
-        }
-        let Some(rbcfg) = ParsedRbConfig::parse(&rbconfig_path) else {
+        let Some(rbcfg) = ParsedRbConfig::parse_bytes(&rbconfig_path, &rbconfig_bytes) else {
             return Err("rbconfig_parse");
         };
         let Some(cfg_major) = rbcfg.get_expanded("MAJOR") else {
@@ -8553,10 +9005,10 @@ mod native_ruby_elf {
                 if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
                     loaded_sonames.insert(name.to_owned());
                 }
-                if let Some(ic) = canon_cache.canonicalize(ip) {
+                if let Some((ic, maybe_st)) = canon_cache.canonicalize_with_stat(ip) {
                     let ic_s = ic.to_string_lossy().into_owned();
                     if !base_ext_stats.contains_key(&ic_s)
-                        && let Some(st) = stat_fingerprint(&ic)
+                        && let Some(st) = maybe_st.or_else(|| stat_fingerprint(&ic))
                     {
                         base_ext_stats.insert(ic_s, st);
                     }
@@ -9350,35 +9802,37 @@ mod native_ruby_elf {
             let now_sec = current_unix_secs();
 
             while let Some(cur_path) = queue.pop_front() {
-                let (interp, soname, needed, rpaths, runpaths) =
-                    if let Some(m) = mem_meta.remove(&cur_path) {
-                        m
-                    } else if let Some((st, m)) = (|| {
-                        let cached = sys_elf_meta.lock().ok()?.get(&cur_path).cloned()?;
-                        if !is_stat_racy(&cached.0, now_sec)
-                            && stat_fingerprint(&cur_path).as_ref() == Some(&cached.0)
-                        {
-                            Some(cached)
-                        } else {
-                            None
-                        }
-                    })() {
-                        precomputed_stats.insert(cur_path.to_string_lossy().into_owned(), st);
-                        m
+                let (interp, soname, needed, rpaths, runpaths) = if let Some(m) =
+                    mem_meta.remove(&cur_path)
+                {
+                    m
+                } else if let Some((st, m)) = (|| {
+                    let cached = sys_elf_meta.lock().ok()?.get(&cur_path).cloned()?;
+                    let cur_stat = canon_cache
+                        .cached_stat(&cur_path)
+                        .or_else(|| stat_fingerprint(&cur_path));
+                    if !is_stat_racy(&cached.0, now_sec) && cur_stat.as_ref() == Some(&cached.0) {
+                        Some(cached)
                     } else {
-                        let Some(e) = Elf64File::open(&cur_path, DynsymMode::None) else {
-                            fallback!("dep_elf_parse");
-                        };
-                        let m: DynMeta = (e.interp, e.soname, e.needed, e.rpaths, e.runpaths);
-                        if !cur_path.starts_with(input.repo_root.as_std_path())
-                            && !is_stat_racy(&e.stat, now_sec)
-                            && let Ok(mut guard) = sys_elf_meta.lock()
-                        {
-                            guard.insert(cur_path.clone(), (e.stat.clone(), m.clone()));
-                        }
-                        precomputed_stats.insert(cur_path.to_string_lossy().into_owned(), e.stat);
-                        m
+                        None
+                    }
+                })() {
+                    precomputed_stats.insert(cur_path.to_string_lossy().into_owned(), st);
+                    m
+                } else {
+                    let Some(e) = Elf64File::open(&cur_path, DynsymMode::None) else {
+                        fallback!("dep_elf_parse");
                     };
+                    let m: DynMeta = (e.interp, e.soname, e.needed, e.rpaths, e.runpaths);
+                    if !cur_path.starts_with(input.repo_root.as_std_path())
+                        && !is_stat_racy(&e.stat, now_sec)
+                        && let Ok(mut guard) = sys_elf_meta.lock()
+                    {
+                        guard.insert(cur_path.clone(), (e.stat.clone(), m.clone()));
+                    }
+                    precomputed_stats.insert(cur_path.to_string_lossy().into_owned(), e.stat);
+                    m
+                };
                 if let Some(sn) = soname {
                     loaded_sonames.insert(sn);
                 }
@@ -12108,9 +12562,10 @@ test:
             Some(&PreparedDirectInputs {
                 ruby_bin,
                 gemfile_bytes,
-                lockfile_bytes,
+                lockfile_bytes: Arc::new(lockfile_bytes),
                 db_yml_bytes: Some(db_yml_bytes),
                 loaded_bytes: Arc::new(loaded_bytes),
+                collector_version: None,
                 ruby_version_bytes: None,
                 project_bundle_config_bytes: None,
                 repo_bundle_config_bytes: None,
@@ -12121,7 +12576,7 @@ test:
         );
         assert_eq!(unpreloaded.is_some(), preloaded.is_some());
         if let (Some(a), Some(b)) = (unpreloaded, preloaded) {
-            assert_eq!(a.probe_line, b.probe_line);
+            assert_eq!(a.data.to_probe_line(), b.data.to_probe_line());
             assert_eq!(a.deps.spec_files, b.deps.spec_files);
             assert_eq!(a.deps.ext_files, b.deps.ext_files);
         }
@@ -12342,7 +12797,8 @@ test:
             let out_n = try_direct_ruby_light_probe(&inp_n).expect("native direct probe");
             let out_r = try_direct_ruby_light_probe(&inp_r).expect("ruby direct probe");
             assert_eq!(
-                out_n.probe_line, out_r.probe_line,
+                out_n.data.to_probe_line(),
+                out_r.data.to_probe_line(),
                 "probe_line parity on {rel}"
             );
             assert_eq!(out_n.deps.spec_files, out_r.deps.spec_files);
@@ -12427,7 +12883,8 @@ end
 "##,
         )
         .unwrap();
-        let cfg = ParsedRbConfig::parse(&rbcfg_path).expect("parse rbconfig");
+        let rbcfg_bytes = std::fs::read(&rbcfg_path).unwrap();
+        let cfg = ParsedRbConfig::parse_bytes(&rbcfg_path, &rbcfg_bytes).expect("parse rbconfig");
         assert_eq!(
             cfg.get_expanded("rubylibprefix").as_deref(),
             Some(tmp.path().join("lib/ruby").to_string_lossy().as_ref())
@@ -13151,6 +13608,13 @@ end
             assert_eq!(full.soname, lookup.soname);
             assert_eq!(full.needed, lookup.needed);
             assert!(lookup.gnu_hash.is_some());
+            assert!(
+                matches!(
+                    lookup.gnu_hash.as_ref().map(|g| &g.storage),
+                    Some(native_ruby_elf::GnuHashStorage::Sparse { .. })
+                ),
+                "expected large DSO libc.so.6 to use Sparse DT_GNU_HASH storage"
+            );
             for sym in ["malloc", "free", "strlen", "definitely_not_a_libc_symbol"] {
                 let a = full.find_dynsym(sym);
                 let b = lookup.find_dynsym(sym);
@@ -13158,6 +13622,17 @@ end
                     a.map(|s| (s.st_value, s.st_size, s.st_info)),
                     b.map(|s| (s.st_value, s.st_size, s.st_info)),
                     "symbol mismatch for {sym}"
+                );
+            }
+            let libc4_targets = ["malloc", "free", "definitely_not_a_libc_symbol", "strlen"];
+            let libc4_full = full.find_dynsyms_4(libc4_targets);
+            let libc4_lookup = lookup.find_dynsyms_4(libc4_targets);
+            for i in 0..4 {
+                assert_eq!(
+                    libc4_full[i].map(|s| (s.st_value, s.st_size, s.st_info)),
+                    libc4_lookup[i].map(|s| (s.st_value, s.st_size, s.st_info)),
+                    "find_dynsyms_4 mismatch on libc.so.6 for {}",
+                    libc4_targets[i]
                 );
             }
             break;
@@ -13181,6 +13656,13 @@ end
                 if let Some(lr_path) = cand.filter(|p| p.is_file()) {
                     let full = Elf64File::open(&lr_path, DynsymMode::Full).unwrap();
                     let lookup = Elf64File::open(&lr_path, DynsymMode::Lookup).unwrap();
+                    assert!(
+                        matches!(
+                            lookup.gnu_hash.as_ref().map(|g| &g.storage),
+                            Some(native_ruby_elf::GnuHashStorage::Sparse { .. })
+                        ),
+                        "expected libruby.so to use Sparse DT_GNU_HASH storage"
+                    );
                     assert_eq!(full.needed, lookup.needed);
                     assert_eq!(full.soname, lookup.soname);
                     let targets = [
@@ -13356,6 +13838,26 @@ end
             ("beta", "2.1.0", "x86_64-linux-gnu"),
             ("gamma", "0.5.0", "ruby"),
         ] {
+            let spec = LockSpec {
+                name: name.to_owned(),
+                version: ver.to_owned(),
+                platform: plat.to_owned(),
+                deps: Vec::new(),
+            };
+            let full = spec.full_name();
+            std::fs::write(
+                vendor_root
+                    .join("specifications")
+                    .join(format!("{full}.gemspec")),
+                b"# spec\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(vendor_root.join("gems").join(&full)).unwrap();
+            selected.insert(name.to_owned(), spec);
+        }
+        // Tiny bundles (< DIR_SCAN_MIN_ENTRIES) skip `read_dir` and use direct `statx`.
+        assert!(preverify_vendor_root_specs(&selected, &vendor_root, &BTreeMap::new()).is_none());
+        for (name, ver, plat) in [("delta", "1.2.3", "ruby"), ("epsilon", "0.9.1", "ruby")] {
             let spec = LockSpec {
                 name: name.to_owned(),
                 version: ver.to_owned(),
@@ -13558,5 +14060,32 @@ end
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn read_regular_file_with_stat_max_large_and_bounds_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = tmp.path().join("big.rb");
+        let payload: Vec<u8> = (0..32_768usize).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&big, &payload).unwrap();
+
+        let (st, bytes) =
+            read_regular_file_with_stat_max(&big, Some(65_536)).expect("read 32 KiB file");
+        assert_eq!(bytes, payload);
+        assert_eq!(st.size, payload.len() as u64);
+
+        // Exact limit passes; limit - 1 fails closed.
+        let (_, exact) = read_regular_file_with_stat_max(&big, Some(payload.len() as u64))
+            .expect("exact max_bytes succeeds");
+        assert_eq!(exact.len(), payload.len());
+        assert!(read_regular_file_with_stat_max(&big, Some((payload.len() - 1) as u64)).is_none());
+
+        // Empty file returns empty Vec with size 0.
+        let empty = tmp.path().join("empty.rb");
+        std::fs::write(&empty, b"").unwrap();
+        let (empty_st, empty_bytes) =
+            read_regular_file_with_stat_max(&empty, Some(64)).expect("empty file succeeds");
+        assert!(empty_bytes.is_empty());
+        assert_eq!(empty_st.size, 0);
     }
 }

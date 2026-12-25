@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+#[cfg(test)]
 use crate::cache_util::stat_fingerprint_from_meta;
 use crate::pytest::{
     OneRun, StatFingerprint, env_var_pub, hash_env_matching, hash_optional_file,
@@ -54,12 +55,13 @@ use crate::pytest::{
     write_checked_cache,
 };
 use crate::rails_probe::{
-    PreparedDirectInputs, RelocatablePath, RelocatableRoots, RelocatableTrackedFile,
-    collect_relocatable_tracked_file_at, collect_relocatable_tracked_files_blake3_with_roots_hint,
+    DirectProbeData, PreparedDirectInputs, RelocatablePath, RelocatableRoots,
+    RelocatableTrackedFile, collect_relocatable_tracked_file_at,
+    collect_relocatable_tracked_files_blake3_with_roots_hint,
     collect_relocatable_tracked_files_parallel_with_roots,
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
     hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy, rails_xdg_cache_dirs,
-    rails_xdg_cache_dirs_for, read_probe_file_cached, read_regular_file_with_stat,
+    rails_xdg_cache_dirs_for, read_probe_file_cached_with_version, read_regular_file_with_stat,
     resolve_ruby_native_executable, verify_paths_exist_batched,
     verify_relocatable_tracked_files_parallel,
 };
@@ -672,6 +674,8 @@ fn light_script(rails_app: bool) -> String {
 }
 
 type OptionalFileCache = HashMap<PathBuf, (StatFingerprint, Arc<Vec<u8>>)>;
+type LockfileCacheEntry = (Utf8PathBuf, StatFingerprint, Arc<Vec<u8>>);
+type PreloadedProbeFile = (Arc<Vec<u8>>, Option<String>);
 type EnvCollectorCacheEntry = (String, Option<PathBuf>, Utf8PathBuf);
 
 /// The Rails adapter.
@@ -706,7 +710,7 @@ pub struct RailsAdapter {
     /// Adapter-local stat-validated lockfile bytes shared between `detect_mode`
     /// (`rspec_in_lockfile`) and `hash_light_probe_inputs_for` to avoid reading
     /// `Gemfile.lock` twice on the same adapter.
-    lockfile_cache: std::sync::Mutex<Option<(Utf8PathBuf, StatFingerprint, Vec<u8>)>>,
+    lockfile_cache: std::sync::Mutex<Option<LockfileCacheEntry>>,
     /// Memoized config candidate path lists for Minitest and RSpec test files
     /// (excluding [`RAILS_RUBY_VERSION_FILES`], which the CLI observes once in
     /// its ancestor walk starting at `project_dir`).
@@ -718,9 +722,8 @@ pub struct RailsAdapter {
     /// `spec`, `.rspec`).
     project_dir_entries_cache: std::sync::Mutex<Option<(StatFingerprint, Arc<HashSet<OsString>>)>>,
     /// Per-adapter stat-validated immediate directory listing of
-    /// `project_dir/spec` (when it is a non-symlink directory) used to skip
-    /// ENOENT `statx` calls on absent spec helper files (`spec/rails_helper.rb`,
-    /// `spec/spec_helper.rb`).
+    /// `project_dir/spec` (when it is a non-symlink directory).
+    #[cfg(test)]
     spec_dir_entries_cache: std::sync::Mutex<Option<(StatFingerprint, Arc<HashSet<OsString>>)>>,
     /// Per-adapter stat-validated optional-file byte cache for repeated
     /// light-probe input hashing within the same adapter instance.
@@ -816,7 +819,9 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
     // projects never race on `/proc/self/exe` canonicalization and ancestor
     // `statx` walks.
     static DEFAULT_COLLECTOR_DIR: OnceLock<Option<Utf8PathBuf>> = OnceLock::new();
+    let mut just_initialized = false;
     let cached = DEFAULT_COLLECTOR_DIR.get_or_init(|| {
+        just_initialized = true;
         let mut global_candidates: Vec<Utf8PathBuf> = Vec::new();
         if let Ok(exe) = std::env::current_exe()
             && let Ok(exe) = exe.canonicalize()
@@ -843,7 +848,7 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
         None
     });
     if let Some(dir) = cached.as_ref()
-        && collector_ok(dir)
+        && (just_initialized || collector_ok(dir))
     {
         return Ok(dir.clone());
     }
@@ -947,6 +952,7 @@ impl RailsAdapter {
             config_candidates_minitest: OnceLock::new(),
             config_candidates_rspec: OnceLock::new(),
             project_dir_entries_cache: std::sync::Mutex::new(None),
+            #[cfg(test)]
             spec_dir_entries_cache: std::sync::Mutex::new(None),
             optional_file_cache: std::sync::Mutex::new(HashMap::new()),
         }
@@ -956,12 +962,17 @@ impl RailsAdapter {
     /// Revalidates `self.project_dir`'s stat on every call and skips caching
     /// while the directory's mtime/ctime is racy (within the current second)
     /// so same-second file creations or deletions are always observed.
+    /// Holds the per-adapter lock across the cold `read_dir` so concurrent
+    /// listing and toolchain-probe threads share one `getdents64` pass.
     fn project_dir_entries(&self) -> Option<Arc<HashSet<OsString>>> {
         let now = current_unix_secs();
         let dir_stat = stat_fingerprint(self.project_dir.as_std_path())?;
+        let mut guard = self
+            .project_dir_entries_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !is_stat_racy(&dir_stat, now)
-            && let Ok(g) = self.project_dir_entries_cache.lock()
-            && let Some((cached_st, names)) = g.as_ref()
+            && let Some((cached_st, names)) = guard.as_ref()
             && cached_st == &dir_stat
         {
             return Some(Arc::clone(names));
@@ -973,12 +984,10 @@ impl RailsAdapter {
             names.insert(ent.file_name());
         }
         let arc = Arc::new(names);
-        if let Ok(mut g) = self.project_dir_entries_cache.lock() {
-            if !is_stat_racy(&dir_stat, now) {
-                *g = Some((dir_stat, Arc::clone(&arc)));
-            } else {
-                *g = None;
-            }
+        if !is_stat_racy(&dir_stat, now) {
+            *guard = Some((dir_stat, Arc::clone(&arc)));
+        } else {
+            *guard = None;
         }
         Some(arc)
     }
@@ -987,6 +996,7 @@ impl RailsAdapter {
     /// when `spec` is a real (non-symlink) directory. Returns `None` if `spec`
     /// is absent, a symlink, or unreadable, and skips caching while `spec`'s
     /// mtime/ctime is racy (within the current second).
+    #[cfg(test)]
     fn spec_dir_entries(&self) -> Option<Arc<HashSet<OsString>>> {
         let spec_dir = self.project_dir.join("spec");
         let lmeta = std::fs::symlink_metadata(spec_dir.as_std_path()).ok()?;
@@ -1143,17 +1153,46 @@ impl RailsAdapter {
         self.rspec_in_project_lockfile()
     }
 
+    /// Stat-validated adapter-local lockfile reader shared between `detect_mode`
+    /// (`rspec_in_project_lockfile`) and `hash_light_probe_inputs_for` so
+    /// concurrent listing and toolchain-probe threads read `Gemfile.lock` once.
+    fn read_lockfile_cached(&self, path: &Utf8Path) -> Option<Arc<Vec<u8>>> {
+        let now = current_unix_secs();
+        let mut guard = self
+            .lockfile_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_p, cached_st, bytes)) = guard.as_ref()
+            && cached_p == path
+            && !is_stat_racy(cached_st, now)
+            && stat_fingerprint(path.as_std_path()).as_ref() == Some(cached_st)
+        {
+            return Some(Arc::clone(bytes));
+        }
+        let (st, bytes) = read_regular_file_with_stat(path.as_std_path())?;
+        let arc = Arc::new(bytes);
+        if !is_stat_racy(&st, now) {
+            *guard = Some((path.to_owned(), st, Arc::clone(&arc)));
+        } else if guard.as_ref().is_some_and(|(p, _, _)| p == path) {
+            *guard = None;
+        }
+        Some(arc)
+    }
+
     fn rspec_in_project_lockfile(&self) -> bool {
+        let entries = self.project_dir_entries();
         for n in ["Gemfile.lock", "gems.locked"] {
+            if let Some(ref e) = entries
+                && !e.contains(OsStr::new(n))
+            {
+                continue;
+            }
             let p = self.project_dir.join(n);
-            let Some((st, bytes)) = read_regular_file_with_stat(p.as_std_path()) else {
+            let Some(bytes) = self.read_lockfile_cached(&p) else {
                 continue;
             };
             let has_rspec = std::str::from_utf8(&bytes)
                 .is_ok_and(|t| t.lines().any(|l| l.starts_with("    rspec-core (")));
-            if let Ok(mut guard) = self.lockfile_cache.lock() {
-                *guard = Some((p, st, bytes));
-            }
             if has_rspec {
                 return true;
             }
@@ -1420,13 +1459,35 @@ impl RailsAdapter {
             })
     }
 
+    /// Resolve the light-probe file (`vci_probe.rb` beside the collector, else
+    /// the collector) and, when `vci_probe.rb` is present, return its cached
+    /// bytes + parsed collector version in the same pass so `run_light` never
+    /// issues a separate `is_file()` `statx` before `read_probe_file_cached`.
+    fn light_probe_file_with_cached(
+        &self,
+    ) -> Result<(Utf8PathBuf, Option<PreloadedProbeFile>), AdapterError> {
+        let collector = self.collector_file()?;
+        let helper = collector.with_file_name(RUBY_PROBE_FILE);
+        if let Some(cached) = read_probe_file_cached_with_version(helper.as_std_path()) {
+            Ok((helper, Some(cached)))
+        } else {
+            Ok((collector, None))
+        }
+    }
+
     fn run_light(&self, env: &ChildEnv) -> Result<Probe, AdapterError> {
         let rails_app = !self.plain_ruby();
-        let loaded = self.light_probe_file()?;
+        let (loaded, preloaded_probe) = self.light_probe_file_with_cached()?;
         let repo_root = self.repo_root();
         let gemfile = self.gemfile();
-        let mut prepared = self
-            .light_probe_cache_key_with_inputs_for(env, rails_app, &loaded, &repo_root, &gemfile);
+        let mut prepared = self.light_probe_cache_key_with_inputs_for(
+            env,
+            rails_app,
+            &loaded,
+            preloaded_probe,
+            &repo_root,
+            &gemfile,
+        );
         let (cache_dirs, existing_cache_dirs) = if prepared.is_some() {
             rails_xdg_cache_dirs_for(
                 &self.project_dir,
@@ -1458,7 +1519,12 @@ impl RailsAdapter {
             return Ok(p);
         }
 
-        let (mut p, raw_line, direct_deps, raw_deps, pending_base_cache) = if let Some(direct) =
+        enum LightWritePayload {
+            Direct(Box<DirectProbeData>),
+            Raw(String),
+        }
+
+        let (mut p, write_payload, direct_deps, raw_deps, pending_base_cache) = if let Some(direct) =
             crate::rails_probe::try_direct_ruby_light_probe_with_preloaded(
                 &crate::rails_probe::DirectProbeInput {
                     ruby: &self.ruby,
@@ -1472,11 +1538,11 @@ impl RailsAdapter {
                 },
                 preloaded_inputs,
             )
-            && let Ok(probe) = parse_probe(&direct.probe_line, &gemfile, rails_app)
+            && let Ok(probe) = probe_from_direct(&direct.data, &gemfile, rails_app)
         {
             (
                 probe,
-                direct.probe_line,
+                LightWritePayload::Direct(Box::new(direct.data)),
                 Some(direct.deps),
                 None,
                 direct.pending_base_cache,
@@ -1484,7 +1550,13 @@ impl RailsAdapter {
         } else {
             let (probe, raw_line, raw_deps, _) =
                 self.run_probe_script_with_raw(env, &light_script(rails_app), rails_app, &loaded)?;
-            (probe, raw_line, None, raw_deps, None)
+            (
+                probe,
+                LightWritePayload::Raw(raw_line),
+                None,
+                raw_deps,
+                None,
+            )
         };
         let light_write_task = if p.db_error.is_none()
             && p.natives.is_empty()
@@ -1500,7 +1572,7 @@ impl RailsAdapter {
                     repo_root,
                     gemfile,
                     true,
-                    raw_line,
+                    write_payload,
                     deps,
                 ))
             } else if let Some(deps_line) = raw_deps.as_deref()
@@ -1514,7 +1586,7 @@ impl RailsAdapter {
                     repo_root,
                     gemfile,
                     false,
-                    raw_line,
+                    write_payload,
                     deps,
                 ))
             } else {
@@ -1535,10 +1607,17 @@ impl RailsAdapter {
                     repo_root,
                     gemfile,
                     from_direct_probe,
-                    raw_line,
+                    payload,
                     deps,
                 )) = light_write_task
                 {
+                    let raw_line = match payload {
+                        LightWritePayload::Direct(data) => match data.to_probe_line() {
+                            Some(line) => line,
+                            None => return,
+                        },
+                        LightWritePayload::Raw(line) => line,
+                    };
                     write_rails_light_cache(
                         &dirs,
                         &key,
@@ -1571,7 +1650,9 @@ impl RailsAdapter {
     ) -> Option<PreparedDirectInputs> {
         let repo_root = self.repo_root();
         let gemfile = self.gemfile();
-        self.hash_light_probe_inputs_for(h, env, rails_app, loaded, portable, &repo_root, &gemfile)
+        self.hash_light_probe_inputs_for(
+            h, env, rails_app, loaded, None, portable, &repo_root, &gemfile,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1581,6 +1662,7 @@ impl RailsAdapter {
         env: &ChildEnv,
         rails_app: bool,
         loaded: &Utf8Path,
+        preloaded_probe: Option<(Arc<Vec<u8>>, Option<String>)>,
         portable: bool,
         repo_root: &Utf8Path,
         gemfile: &Utf8Path,
@@ -1619,24 +1701,7 @@ impl RailsAdapter {
         } else {
             self.project_dir.join("Gemfile.lock")
         };
-        let lockfile_bytes = {
-            let now = current_unix_secs();
-            let cached = self.lockfile_cache.lock().ok().and_then(|g| {
-                let (p, st, bytes) = g.as_ref()?;
-                if p == &lockfile
-                    && !is_stat_racy(st, now)
-                    && stat_fingerprint(lockfile.as_std_path()).as_ref() == Some(st)
-                {
-                    Some(bytes.clone())
-                } else {
-                    None
-                }
-            });
-            match cached {
-                Some(bytes) => bytes,
-                None => read_regular_file_with_stat(lockfile.as_std_path())?.1,
-            }
-        };
+        let lockfile_bytes = self.read_lockfile_cached(&lockfile)?;
         let gemfile_str = std::str::from_utf8(&gemfile_bytes).ok()?;
         if gemfile_is_dynamic(gemfile_str) {
             return None;
@@ -1694,7 +1759,10 @@ impl RailsAdapter {
         }
         ruby_bin.hash_into(h);
 
-        let loaded_bytes = read_probe_file_cached(loaded.as_std_path())?;
+        let (loaded_bytes, collector_version) = match preloaded_probe {
+            Some(pair) => pair,
+            None => read_probe_file_cached_with_version(loaded.as_std_path())?,
+        };
         h.update(b"vci_probe.rb\0F");
         h.update((loaded_bytes.len() as u64).to_le_bytes());
         h.update(loaded_bytes.as_slice());
@@ -1705,7 +1773,7 @@ impl RailsAdapter {
         h.update(b"\0");
         h.update(b"lockfile\0F");
         h.update((lockfile_bytes.len() as u64).to_le_bytes());
-        h.update(&lockfile_bytes);
+        h.update(lockfile_bytes.as_slice());
         h.update(b"\0");
 
         h.update(b"config/database.yml\0");
@@ -1770,7 +1838,7 @@ impl RailsAdapter {
                 h.update(rel.as_bytes());
                 h.update(b"\0F");
                 h.update((lockfile_bytes.len() as u64).to_le_bytes());
-                h.update(&lockfile_bytes);
+                h.update(lockfile_bytes.as_slice());
                 h.update(b"\0");
             } else if rel == ".ruby-version" {
                 ruby_version_bytes =
@@ -1861,6 +1929,7 @@ impl RailsAdapter {
             lockfile_bytes,
             db_yml_bytes,
             loaded_bytes,
+            collector_version,
             ruby_version_bytes,
             project_bundle_config_bytes,
             repo_bundle_config_bytes,
@@ -1875,12 +1944,20 @@ impl RailsAdapter {
         env: &ChildEnv,
         rails_app: bool,
         loaded: &Utf8Path,
+        preloaded_probe: Option<(Arc<Vec<u8>>, Option<String>)>,
         repo_root: &Utf8Path,
         gemfile: &Utf8Path,
     ) -> Option<(String, PreparedDirectInputs)> {
         let mut h = Sha256::new();
         let inputs = self.hash_light_probe_inputs_for(
-            &mut h, env, rails_app, loaded, true, repo_root, gemfile,
+            &mut h,
+            env,
+            rails_app,
+            loaded,
+            preloaded_probe,
+            true,
+            repo_root,
+            gemfile,
         )?;
         Some((hex::encode(h.finalize()), inputs))
     }
@@ -1894,8 +1971,10 @@ impl RailsAdapter {
     ) -> Option<String> {
         let repo_root = self.repo_root();
         let gemfile = self.gemfile();
-        self.light_probe_cache_key_with_inputs_for(env, rails_app, loaded, &repo_root, &gemfile)
-            .map(|(k, _)| k)
+        self.light_probe_cache_key_with_inputs_for(
+            env, rails_app, loaded, None, &repo_root, &gemfile,
+        )
+        .map(|(k, _)| k)
     }
 
     /// Boot the application (test environment) once with the collector in
@@ -2087,8 +2166,14 @@ impl RailsAdapter {
     /// An RSpec project without Rails (no `config/environment.rb`): a gem
     /// or plain Ruby code with a Gemfile.
     fn plain_ruby(&self) -> bool {
-        matches!(self.mode(), Ok(Mode::Rspec))
-            && !self.project_dir.join("config/environment.rb").is_file()
+        if matches!(self.runner, Some(RailsRunner::Minitest)) {
+            return false;
+        }
+        // Check `config/environment.rb` before `self.mode()` so Rails apps
+        // never serialize `resolve_toolchain` behind `list_test_files`'s
+        // `detect_mode()` lock initialization.
+        !self.project_dir.join("config/environment.rb").is_file()
+            && matches!(self.mode(), Ok(Mode::Rspec))
     }
 
     /// The command running test files (none: the whole suite) with
@@ -2243,14 +2328,6 @@ impl RailsAdapter {
         hash_env_matching(&mut h, env, |k| !is_boot_check_ignored_env(k));
 
         let project_entries = self.project_dir_entries();
-        let spec_entries = if project_entries
-            .as_ref()
-            .is_none_or(|e| e.contains(OsStr::new("spec")))
-        {
-            self.spec_dir_entries()
-        } else {
-            None
-        };
         for rel in [
             "spec/rails_helper.rb",
             "spec/spec_helper.rb",
@@ -2264,14 +2341,6 @@ impl RailsAdapter {
             let top = rel.split('/').next().unwrap_or(rel);
             if let Some(entries) = project_entries.as_ref()
                 && !entries.contains(OsStr::new(top))
-            {
-                h.update(rel.as_bytes());
-                h.update(b"\0A\0");
-                continue;
-            }
-            if let Some(child) = rel.strip_prefix("spec/")
-                && let Some(entries) = spec_entries.as_ref()
-                && !entries.contains(OsStr::new(child))
             {
                 h.update(rel.as_bytes());
                 h.update(b"\0A\0");
@@ -3605,6 +3674,73 @@ fn file_arg(file: &str) -> String {
     }
 }
 
+/// Construct a [`Probe`] directly from [`DirectProbeData`] without a
+/// foreground JSON serialize/deserialize round-trip, enforcing the exact same
+/// validation invariants as [`parse_probe`].
+fn probe_from_direct(
+    data: &DirectProbeData,
+    gemfile: &Utf8Path,
+    rails_app: bool,
+) -> Result<Probe, AdapterError> {
+    let bad = |d: String| AdapterError::Parse {
+        what: "Rails application probe".into(),
+        detail: d,
+    };
+    for (k, v) in [
+        ("ruby", data.ruby.as_str()),
+        ("engine", data.engine.as_str()),
+        ("rails", data.rails.as_str()),
+        ("bundler", data.bundler.as_str()),
+        ("runner", data.runner.as_str()),
+    ] {
+        if k == "rails" && !rails_app {
+            continue;
+        }
+        if v.is_empty() {
+            return Err(bad(format!(
+                "missing {k} (is this a Rails application, or a Ruby project with a Gemfile?)"
+            )));
+        }
+    }
+    if Utf8Path::new(&data.gemfile) != gemfile {
+        return Err(bad(format!(
+            "Bundler used {}, not the project's {gemfile}",
+            data.gemfile
+        )));
+    }
+    let mut gems: InstalledExternals = BTreeMap::new();
+    for (name, ver, _) in &data.gems {
+        if name.is_empty() || ver.is_empty() {
+            return Err(bad(format!("bad gem entry {name}=={ver}")));
+        }
+        let vs = gems.entry(name.clone()).or_default();
+        if !vs.iter().any(|x| x == ver) {
+            vs.push(ver.clone());
+        }
+    }
+    let mut ruby_gems: Vec<String> = gems
+        .iter()
+        .flat_map(|(n, vs)| vs.iter().map(move |v| format!("{n}=={v}")))
+        .collect();
+    ruby_gems.sort();
+    Ok(Probe {
+        versions: ToolVersions {
+            runner: data.runner.clone(),
+            ruby: data.ruby.clone(),
+            ruby_engine: data.engine.clone(),
+            rails: data.rails.clone(),
+            ruby_bundler: data.bundler.clone(),
+            ruby_libs: data.libs.clone(),
+            ruby_db: data.db.clone(),
+            ruby_gems,
+            ..Default::default()
+        },
+        gems,
+        natives: BTreeMap::new(),
+        db_error: None,
+    })
+}
+
 fn parse_probe(line: &str, gemfile: &Utf8Path, rails_app: bool) -> Result<Probe, AdapterError> {
     let bad = |d: String| AdapterError::Parse {
         what: "Rails application probe".into(),
@@ -4881,12 +5017,26 @@ fn write_boot_check_cache(
 fn list_minitest(project_dir: &Utf8Path) -> Result<Vec<ListedFile>, AdapterError> {
     let test = project_dir.join("test");
     let mut out = Vec::new();
-    if !test.is_dir() {
-        return Ok(out);
-    }
-    let mut stack = vec![test.clone()];
-    while let Some(d) = stack.pop() {
-        for ent in d.read_dir_utf8()? {
+    let first_rd = match test.read_dir_utf8() {
+        Ok(rd) => rd,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(out);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut stack: Vec<(Utf8PathBuf, Option<camino::ReadDirUtf8>)> =
+        vec![(test.clone(), Some(first_rd))];
+    while let Some((d, pre_rd)) = stack.pop() {
+        let rd = match pre_rd {
+            Some(r) => r,
+            None => d.read_dir_utf8()?,
+        };
+        for ent in rd {
             let ent = ent?;
             let name = ent.file_name();
             let ft = ent.file_type()?;
@@ -4898,7 +5048,7 @@ fn list_minitest(project_dir: &Utf8Path) -> Result<Vec<ListedFile>, AdapterError
                 if d == test && matches!(rel, Ok("system" | "dummy" | "fixtures")) {
                     continue;
                 }
-                stack.push(ent.path().to_owned());
+                stack.push((ent.path().to_owned(), None));
             } else if name.ends_with("_test.rb") && (ft.is_file() || ent.path().is_file()) {
                 out.push(ListedFile {
                     abs: ent.path().to_owned(),
@@ -4927,19 +5077,26 @@ fn default_rspec_files(project_dir: &Utf8Path, env: &ChildEnv) -> Option<Vec<Lis
     }
     let options = project_dir.join(".rspec");
     let mut requires_helper = false;
-    if options.is_file() {
-        let text = std::fs::read_to_string(&options).ok()?;
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+    match std::fs::read_to_string(&options) {
+        Ok(text) => {
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if line == "--require spec_helper" || line == "-r spec_helper" {
+                    requires_helper = true;
+                    continue;
+                }
+                return None;
             }
-            if line == "--require spec_helper" || line == "-r spec_helper" {
-                requires_helper = true;
-                continue;
-            }
-            return None;
         }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+            ) => {}
+        Err(_) => return None,
     }
     if requires_helper {
         let helper = project_dir.join("spec/spec_helper.rb");
@@ -4949,13 +5106,15 @@ fn default_rspec_files(project_dir: &Utf8Path, env: &ChildEnv) -> Option<Vec<Lis
         }
     }
     let spec = project_dir.join("spec");
-    if !spec.is_dir() {
-        return None;
-    }
+    let first_rd = spec.read_dir_utf8().ok()?;
     let mut out = Vec::new();
-    let mut stack = vec![spec];
-    while let Some(dir) = stack.pop() {
-        for ent in dir.read_dir_utf8().ok()? {
+    let mut stack: Vec<(Utf8PathBuf, Option<camino::ReadDirUtf8>)> = vec![(spec, Some(first_rd))];
+    while let Some((dir, pre_rd)) = stack.pop() {
+        let rd = match pre_rd {
+            Some(r) => r,
+            None => dir.read_dir_utf8().ok()?,
+        };
+        for ent in rd {
             let ent = ent.ok()?;
             let name = ent.file_name();
             if name.starts_with('.') {
@@ -4966,7 +5125,7 @@ fn default_rspec_files(project_dir: &Utf8Path, env: &ChildEnv) -> Option<Vec<Lis
                 return None;
             }
             if ft.is_dir() {
-                stack.push(ent.path().to_owned());
+                stack.push((ent.path().to_owned(), None));
             } else if ft.is_file() && name.ends_with("_spec.rb") {
                 out.push(ListedFile {
                     abs: ent.path().to_owned(),
@@ -7605,5 +7764,42 @@ end
             let mut h2 = Sha256::new();
             assert!(hash_dir_recursive(&mut h2, dir).is_none());
         }
+    }
+
+    #[test]
+    fn direct_probe_data_matches_parse_probe_roundtrip() {
+        let gemfile = Utf8Path::new("/repo/Gemfile");
+        let data = crate::rails_probe::DirectProbeData {
+            ruby: "3.4.9p0".to_owned(),
+            engine: "ruby".to_owned(),
+            rails: "8.1.3".to_owned(),
+            bundler: "4.0.9".to_owned(),
+            runner: "rails".to_owned(),
+            platform: "x86_64-linux".to_owned(),
+            libs: "libyaml=0.2.5;sqlite3=3.49.1".to_owned(),
+            db: "sqlite3".to_owned(),
+            gems: vec![
+                ("zeta".to_owned(), "1.0.0".to_owned(), "ruby".to_owned()),
+                (
+                    "alpha".to_owned(),
+                    "2.3.4".to_owned(),
+                    "x86_64-linux".to_owned(),
+                ),
+                ("alpha".to_owned(), "2.3.4".to_owned(), "ruby".to_owned()),
+            ],
+            gemfile: gemfile.as_str().to_owned(),
+        };
+        let via_direct = probe_from_direct(&data, gemfile, true).expect("probe_from_direct");
+        let line = data.to_probe_line().expect("to_probe_line");
+        let via_json = parse_probe(&line, gemfile, true).expect("parse_probe");
+        assert_eq!(via_direct.versions, via_json.versions);
+        assert_eq!(via_direct.gems, via_json.gems);
+        assert_eq!(via_direct.natives, via_json.natives);
+        assert_eq!(via_direct.db_error, via_json.db_error);
+
+        // Gemfile mismatch fails closed identically.
+        let wrong = Utf8Path::new("/other/Gemfile");
+        assert!(probe_from_direct(&data, wrong, true).is_err());
+        assert!(parse_probe(&line, wrong, true).is_err());
     }
 }
