@@ -6250,16 +6250,20 @@ replace ( example.com/inline => ./inline )
                 "demo/go-app must hit fast-path: {:?}",
                 da.try_fast_list_scan(&denv)
             );
+            // Determine before running whether GOMODCACHE already holds x/sync; if HOME is a fresh
+            // temp dir with GOMODCACHE unset, the first run downloads x/sync via `go list -m` (2
+            // spawns) and a subsequent cold-XDG adapter resolves via direct go.mod (1 spawn).
+            let cached_mod_dir = std::env::var_os("GOMODCACHE")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("GOPATH").map(|g| std::path::PathBuf::from(g).join("pkg/mod"))
+                })
+                .unwrap_or_else(|| home.as_std_path().join("go/pkg/mod"))
+                .join("cache/download/golang.org/x/sync/@v");
+            let pre_cached = cached_mod_dir.join("v0.20.0.mod").is_file()
+                && cached_mod_dir.join("v0.20.0.info").is_file();
             let dfast = da.list_test_files(&denv).unwrap();
-            let dprobe = da.probe(&denv).unwrap();
-            let dgomodcache = dprobe
-                .vars
-                .get("GOMODCACHE")
-                .map(String::as_str)
-                .unwrap_or("");
-            let sync_mod =
-                Utf8Path::new(dgomodcache).join("cache/download/golang.org/x/sync/@v/v0.20.0.mod");
-            let expected_spawns = if sync_mod.is_file() { 1 } else { 2 };
+            let expected_spawns = if pre_cached { 1 } else { 2 };
             assert_eq!(da.spawns.load(Ordering::Relaxed), expected_spawns);
             let dlive = da.run_live_go_list(&denv).unwrap();
             assert_eq!(
@@ -7275,7 +7279,8 @@ replace ( example.com/inline => ./inline )
         }
 
         // 2. Real demo/go-app (with `require golang.org/x/sync v0.20.0` + `go.sum`):
-        //    when cached in GOMODCACHE, resolves directly with 1 spawn and matches live byte-for-byte.
+        //    prime GOMODCACHE via live `go list -m`, then verify a fresh cold-XDG adapter
+        //    resolves directly with strictly 1 spawn (`go env`) and matches live byte-for-byte.
         {
             let demo = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
@@ -7283,29 +7288,24 @@ replace ( example.com/inline => ./inline )
                 .parent()
                 .unwrap()
                 .join("demo/go-app");
-            let xdg = root.join("xdg-demo");
-            std::fs::create_dir_all(&xdg).unwrap();
-            let env = make_env(&xdg, &[]);
+            let xdg_prime = root.join("xdg-demo-prime");
+            let xdg_cold = root.join("xdg-demo-cold");
+            std::fs::create_dir_all(&xdg_prime).unwrap();
+            std::fs::create_dir_all(&xdg_cold).unwrap();
+            let env_prime = make_env(&xdg_prime, &[]);
+            let live = GoAdapter::new(&demo)
+                .run_live_go_list_modules(&env_prime)
+                .unwrap();
+
+            let env_cold = make_env(&xdg_cold, &[]);
             let a = GoAdapter::new(&demo);
-            let direct = a.installed_externals(&env).unwrap().unwrap();
-            let live = a.run_live_go_list_modules(&env).unwrap();
+            let direct = a.installed_externals(&env_cold).unwrap().unwrap();
             assert_eq!(direct, live, "demo/go-app direct go.mod must match live");
-            // Check whether golang.org/x/sync is present in GOMODCACHE; if so, strictly 1 spawn.
-            let probe = a.probe(&env).unwrap();
-            let gomodcache = probe
-                .vars
-                .get("GOMODCACHE")
-                .map(String::as_str)
-                .unwrap_or("");
-            let sync_mod =
-                Utf8Path::new(gomodcache).join("cache/download/golang.org/x/sync/@v/v0.20.0.mod");
-            if sync_mod.is_file() {
-                assert_eq!(
-                    a.spawns.load(Ordering::Relaxed),
-                    2, // 1 from direct `go env` + 1 from explicit `run_live_go_list_modules` above
-                    "demo/go-app with cached x/sync must skip go list -m"
-                );
-            }
+            assert_eq!(
+                a.spawns.load(Ordering::Relaxed),
+                1,
+                "demo/go-app with primed GOMODCACHE must resolve via direct go.mod in 1 spawn"
+            );
         }
 
         // 3. Synthetic multi-dep transitive graph with uppercase module path escaping + indirect dep:
