@@ -2177,7 +2177,7 @@ jobs:
               echo "RUSTUP_MAX_RETRIES=10"
             } >> "$GITHUB_ENV"
           fi
-          scripts/ci-ws-cache.sh bins-key unit-linux-bins-v3 --unit-linux >> "$GITHUB_OUTPUT"
+          scripts/ci-ws-cache.sh bins-key unit-linux-bins-v4 --unit-linux >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2216,7 +2216,6 @@ jobs:
             target/debug/deps/libvci_core*
             target/debug/deps/libvci_adapter*
             target/debug/deps/vci_core-*
-            target/debug/deps/vci_adapter-*
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-adapter-*
             target/debug/.vci-ci-src-manifest.tsv
