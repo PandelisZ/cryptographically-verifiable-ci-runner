@@ -35,9 +35,10 @@ use super::lane::{
     is_lib_like, member_lock_index, resolve_pkgid_in_lock,
 };
 use super::{
-    Artifact, BuildRun, CargoAdapter, Package, RunCtx, UNWALKED, UnitKind, canonical, child_vars,
-    depinfo, hash_cargo_configs, hash_rustup_context, hash_str, is_rustup_proxy, parse_pkgid,
-    parse_unit, repo_root_of, rustc_info, scan, sha256_file_hex, sysroot_bin, through_links,
+    Artifact, BuildRun, CargoAdapter, Package, RunCtx, UNWALKED, UnitKind, Walked, canonical,
+    child_vars, depinfo, hash_cargo_configs, hash_rustup_context, hash_str, is_rustup_proxy,
+    parse_pkgid, parse_unit, repo_root_of, rustc_info_with_bytes, scan, sha256_file_hex,
+    sysroot_bin, through_links,
 };
 use crate::ChildEnv;
 use crate::golang::normalise;
@@ -53,18 +54,72 @@ pub(crate) const CARGO_BUILD_CACHE_ENV: &str = "VCI_CARGO_BUILD_CACHE";
 
 pub(crate) const RECEIPT_DIR_REL: &str = ".vci-receipts/v1";
 pub(crate) const RECEIPT_TC_DIR_REL: &str = ".vci-receipts/v1/tc";
+pub(crate) const RECEIPT_CRATES_DIR_REL: &str = ".vci-receipts/v1/crates";
 
-/// XDG cache/config variables that pure `rustc` compilation (with no build
-/// scripts, no proc-macros, and no `env!`/`option_env!` dep-info references to
-/// these variables) cannot observe. Receipts proven free of build scripts,
-/// proc-macros, and XDG env reads are keyed without these variables so a warm
-/// `target/vci` stays valid across distinct `XDG_CACHE_HOME` directories.
+/// XDG cache/config variables that pure `rustc` compilation (and static-env
+/// in-repo `build.rs` scripts proven free of dynamic or XDG env reads,
+/// `[build-dependencies]`, and proc-macros) cannot observe. Receipts proven
+/// XDG-agnostic are keyed without these variables so a warm `target/vci` stays
+/// valid across distinct `XDG_CACHE_HOME` directories.
 const XDG_CACHE_VARS: &[&str] = &["XDG_CACHE_HOME", "XDG_CONFIG_HOME"];
 
 const MAX_DIR_FILES: usize = 8192;
 const MAX_DIR_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CACHED_FILE_BYTES: usize = 256 * 1024;
 const FULL_HASH_ARTIFACT_LIMIT: u64 = 512 * 1024;
 const EDGE_HASH_BYTES: usize = 64 * 1024;
+
+fn hash_required_bytes(h: &mut Sha256, label: &str, bytes: &[u8]) {
+    h.update(label.as_bytes());
+    h.update(b"\0F");
+    h.update((bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+    h.update(b"\0");
+}
+
+fn stat_fingerprint_from_meta(meta: &std::fs::Metadata) -> StatFingerprint {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        StatFingerprint {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: u32::try_from(meta.ctime_nsec()).unwrap_or(0),
+            mode: meta.mode(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        StatFingerprint {
+            dev: 0,
+            ino: 0,
+            size: meta.len(),
+            mtime_sec: i64::try_from(mtime.as_secs()).unwrap_or(0),
+            mtime_nsec: mtime.subsec_nanos(),
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            mode: 0,
+        }
+    }
+}
+
+/// Single-syscall `lstat` that rejects symlinks and non-regular files.
+fn file_stat_no_symlink(path: &std::path::Path) -> Option<StatFingerprint> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    Some(stat_fingerprint_from_meta(&meta))
+}
 
 pub(crate) fn build_cache_disabled(env: &ChildEnv) -> bool {
     let is_zero = |v: Option<OsString>| v.as_deref() == Some(OsStr::new("0"));
@@ -181,16 +236,27 @@ pub(crate) struct BuildReceipt {
     xdg_agnostic: bool,
 }
 
+/// Result of walking an in-repo directory for receipt verification: its
+/// content+stat digests, the exact [`Walked`] listing, and small file contents
+/// cached for `analyse()`.
+pub(crate) struct WalkedDirDigest {
+    pub(crate) digest: DirDigest,
+    pub(crate) walked: Walked,
+    pub(crate) files: Vec<(Utf8PathBuf, Vec<u8>)>,
+}
+
 /// Cryptographic content digest and stat digest of a directory tree (sorted
 /// entry names, file types, symlink targets, and full SHA-256 of every file's
-/// contents; `content` never trusts mtime). Returns `None` on unreadable
-/// entries, symlinks escaping `repo_root` or into `excluded`, nested
-/// `.git`/unwalked dirs, or oversized trees.
-pub(crate) fn dir_tree_digest_with_stat(
+/// contents; `content` never trusts mtime), together with the exact [`Walked`]
+/// listing and small file bytes read during the walk so `analyse()` can reuse
+/// them without re-walking or re-reading the same package directory. Returns
+/// `None` on unreadable entries, symlinks escaping `repo_root` or into
+/// `excluded`, nested `.git`/unwalked dirs, or oversized trees.
+pub(crate) fn dir_tree_digest_with_walk(
     root: &Utf8Path,
     repo_root: &Utf8Path,
     excluded: &[Utf8PathBuf],
-) -> Option<DirDigest> {
+) -> Option<WalkedDirDigest> {
     let mut hasher = Sha256::new();
     hasher.update(b"vci-cargo-tree-v1\0");
     let mut stat_hasher = Sha256::new();
@@ -199,11 +265,19 @@ pub(crate) fn dir_tree_digest_with_stat(
     let mut stack: Vec<Utf8PathBuf> = vec![root.to_owned()];
     let mut file_count = 0usize;
     let mut byte_count = 0u64;
+    let mut walked = Walked::default();
+    let mut cached_files: Vec<(Utf8PathBuf, Vec<u8>)> = Vec::new();
 
     while let Some(dir) = stack.pop() {
         let canon = canonical(&dir);
         if !visited.insert(canon) {
             continue;
+        }
+        walked.o.readdirs.insert(dir.clone());
+        for x in excluded {
+            if x.parent() == Some(dir.as_path()) {
+                walked.o.excluded.insert(x.clone());
+            }
         }
         hash_str(&mut hasher, "dir", dir.as_str());
         hash_str(&mut stat_hasher, "dir", dir.as_str());
@@ -212,6 +286,7 @@ pub(crate) fn dir_tree_digest_with_stat(
             let ent = ent.ok()?;
             let p = ent.path().to_owned();
             if excluded.contains(&p) {
+                walked.o.excluded.insert(p);
                 continue;
             }
             let ft = ent.file_type().ok()?;
@@ -236,15 +311,18 @@ pub(crate) fn dir_tree_digest_with_stat(
                 hasher.update(b"d\0");
                 subdirs.push(p);
             } else if ft.is_symlink() {
+                walked.o.modules.insert(p.clone());
                 let target = std::fs::read_link(p.as_std_path()).ok()?;
                 let target_s = target.to_str()?;
                 hasher.update(b"l");
                 hash_str(&mut hasher, "to", target_s);
-                if let Some(fp) = stat_fingerprint(p.as_std_path()) {
+                let target_meta = std::fs::metadata(p.as_std_path()).ok();
+                if let Some(m) = target_meta.as_ref() {
+                    let fp = stat_fingerprint_from_meta(m);
                     hash_str(&mut stat_hasher, "sl", &name);
-                    stat_hasher.update(serde_json::to_vec(&fp).ok()?);
+                    fp.hash_into(&mut stat_hasher);
                 }
-                if std::fs::metadata(p.as_std_path()).is_ok_and(|m| m.is_dir()) {
+                if target_meta.as_ref().is_some_and(std::fs::Metadata::is_dir) {
                     let resolved = canonical(&p);
                     if !resolved.starts_with(repo_root)
                         || excluded.iter().any(|x| resolved.starts_with(x))
@@ -252,7 +330,7 @@ pub(crate) fn dir_tree_digest_with_stat(
                         return None;
                     }
                     subdirs.push(resolved);
-                } else if std::fs::metadata(p.as_std_path()).is_ok_and(|m| m.is_file()) {
+                } else if target_meta.as_ref().is_some_and(std::fs::Metadata::is_file) {
                     let resolved = canonical(&p);
                     if !resolved.starts_with(repo_root) {
                         return None;
@@ -267,9 +345,10 @@ pub(crate) fn dir_tree_digest_with_stat(
                     hasher.update(Sha256::digest(&bytes));
                 }
             } else if ft.is_file() {
-                if let Some(fp) = stat_fingerprint(p.as_std_path()) {
+                walked.o.modules.insert(p.clone());
+                if let Some(fp) = file_stat_no_symlink(p.as_std_path()) {
                     hash_str(&mut stat_hasher, "sf", &name);
-                    stat_hasher.update(serde_json::to_vec(&fp).ok()?);
+                    fp.hash_into(&mut stat_hasher);
                 }
                 let bytes = std::fs::read(p.as_std_path()).ok()?;
                 file_count += 1;
@@ -280,6 +359,9 @@ pub(crate) fn dir_tree_digest_with_stat(
                 hasher.update(b"f");
                 hasher.update((bytes.len() as u64).to_le_bytes());
                 hasher.update(Sha256::digest(&bytes));
+                if bytes.len() <= MAX_CACHED_FILE_BYTES {
+                    cached_files.push((p, bytes));
+                }
             } else {
                 return None;
             }
@@ -288,10 +370,22 @@ pub(crate) fn dir_tree_digest_with_stat(
             stack.push(sd);
         }
     }
-    Some(DirDigest {
-        content: hex::encode(hasher.finalize()),
-        stat: hex::encode(stat_hasher.finalize()),
+    Some(WalkedDirDigest {
+        digest: DirDigest {
+            content: hex::encode(hasher.finalize()),
+            stat: hex::encode(stat_hasher.finalize()),
+        },
+        walked,
+        files: cached_files,
     })
+}
+
+pub(crate) fn dir_tree_digest_with_stat(
+    root: &Utf8Path,
+    repo_root: &Utf8Path,
+    excluded: &[Utf8PathBuf],
+) -> Option<DirDigest> {
+    dir_tree_digest_with_walk(root, repo_root, excluded).map(|w| w.digest)
 }
 
 pub(crate) fn dir_tree_digest(
@@ -302,13 +396,22 @@ pub(crate) fn dir_tree_digest(
     dir_tree_digest_with_stat(root, repo_root, excluded).map(|d| d.content)
 }
 
-fn artifact_identity_with_stat(path: &Utf8Path, stat: StatFingerprint) -> Option<ArtifactIdentity> {
+fn artifact_identity_with_stat(
+    path: &Utf8Path,
+    stat: StatFingerprint,
+    keep_bytes: bool,
+) -> Option<(ArtifactIdentity, Option<Vec<u8>>)> {
     let std_p = path.as_std_path();
     let len = stat.size;
     let full_hash = !cfg!(unix) || len <= FULL_HASH_ARTIFACT_LIMIT;
+    let mut kept = None;
     let sha256 = if full_hash {
         let bytes = std::fs::read(std_p).ok()?;
-        hex::encode(Sha256::digest(&bytes))
+        let digest = hex::encode(Sha256::digest(&bytes));
+        if keep_bytes {
+            kept = Some(bytes);
+        }
+        digest
     } else {
         let mut f = std::fs::File::open(std_p).ok()?;
         let edge = EDGE_HASH_BYTES.min(len as usize);
@@ -325,42 +428,48 @@ fn artifact_identity_with_stat(path: &Utf8Path, stat: StatFingerprint) -> Option
         }
         hex::encode(h.finalize())
     };
-    Some(ArtifactIdentity {
-        path: path.to_owned(),
-        stat,
-        full_hash,
-        sha256,
-    })
+    Some((
+        ArtifactIdentity {
+            path: path.to_owned(),
+            stat,
+            full_hash,
+            sha256,
+        },
+        kept,
+    ))
 }
 
 fn artifact_identity(path: &Utf8Path) -> Option<ArtifactIdentity> {
-    let std_p = path.as_std_path();
-    let meta = std::fs::symlink_metadata(std_p).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let stat = stat_fingerprint(std_p)?;
-    artifact_identity_with_stat(path, stat)
+    let stat = file_stat_no_symlink(path.as_std_path())?;
+    artifact_identity_with_stat(path, stat, false).map(|(id, _)| id)
 }
 
 /// Per-`plan_receipts` memoization of read-only target-dir checks so shared
 /// artifacts, `.rustc_info.json`, `OUT_DIR`s, and `rustdoc` binary identities
 /// are verified once across all receipts in a run.
 struct VerifyCache {
+    rustc_info_bytes: Option<Vec<u8>>,
     rustc_used: Option<String>,
     used_sysroot: Option<Utf8PathBuf>,
     artifacts: HashMap<Utf8PathBuf, Option<ArtifactIdentity>>,
+    dep_info_bytes: HashMap<Utf8PathBuf, Vec<u8>>,
+    parsed_dep_info: HashMap<Utf8PathBuf, std::sync::Arc<Result<depinfo::DepInfo, String>>>,
+    build_output_bytes: HashMap<Utf8PathBuf, Vec<u8>>,
     out_dirs: HashMap<Utf8PathBuf, Option<String>>,
     rustdoc_ids: HashMap<Utf8PathBuf, Option<NativeBinaryIdentity>>,
 }
 
 impl VerifyCache {
     fn new(target_dir: &Utf8Path) -> Self {
-        let (rustc_used, used_sysroot) = rustc_info(target_dir);
+        let (rustc_info_bytes, rustc_used, used_sysroot) = rustc_info_with_bytes(target_dir);
         Self {
+            rustc_info_bytes,
             rustc_used,
             used_sysroot,
             artifacts: HashMap::new(),
+            dep_info_bytes: HashMap::new(),
+            parsed_dep_info: HashMap::new(),
+            build_output_bytes: HashMap::new(),
             out_dirs: HashMap::new(),
             rustdoc_ids: HashMap::new(),
         }
@@ -370,21 +479,52 @@ impl VerifyCache {
         if let Some(cached) = self.artifacts.get(&expected.path) {
             return cached.as_ref() == Some(expected);
         }
-        let std_p = expected.path.as_std_path();
-        let Some(stat) = stat_fingerprint(std_p) else {
+        let Some(stat) = file_stat_no_symlink(expected.path.as_std_path()) else {
             self.artifacts.insert(expected.path.clone(), None);
             return false;
         };
         if stat != expected.stat {
             return false;
         }
-        let computed = std::fs::symlink_metadata(std_p)
-            .ok()
-            .filter(|m| m.file_type().is_file())
-            .and_then(|_| artifact_identity_with_stat(&expected.path, stat));
-        let ok = computed.as_ref() == Some(expected);
-        self.artifacts.insert(expected.path.clone(), computed);
+        let is_dep_info = expected.path.extension() == Some("d");
+        let is_build_output = matches!(expected.path.file_name(), Some("output" | "stdout"));
+        let keep_bytes = is_dep_info || is_build_output;
+        let computed = artifact_identity_with_stat(&expected.path, stat, keep_bytes);
+        let (id, bytes) = match computed {
+            Some((id, b)) => (Some(id), b),
+            None => (None, None),
+        };
+        let ok = id.as_ref() == Some(expected);
+        if ok && let Some(b) = bytes {
+            if is_dep_info {
+                self.dep_info_bytes.insert(expected.path.clone(), b);
+            } else if is_build_output {
+                self.build_output_bytes.insert(expected.path.clone(), b);
+            }
+        }
+        self.artifacts.insert(expected.path.clone(), id);
         ok
+    }
+
+    fn parsed_dep_info(
+        &mut self,
+        d: &Utf8Path,
+        ws_root: &Utf8Path,
+    ) -> Option<std::sync::Arc<Result<depinfo::DepInfo, String>>> {
+        if let Some(cached) = self.parsed_dep_info.get(d) {
+            return Some(std::sync::Arc::clone(cached));
+        }
+        let bytes = self.dep_info_bytes.get(d)?;
+        let text = std::str::from_utf8(bytes).ok()?;
+        let arc = std::sync::Arc::new(Ok(depinfo::parse(text, ws_root)));
+        self.parsed_dep_info
+            .insert(d.to_owned(), std::sync::Arc::clone(&arc));
+        Some(arc)
+    }
+
+    fn build_output_str(&self, output: &Utf8Path) -> Option<&str> {
+        let bytes = self.build_output_bytes.get(output)?;
+        std::str::from_utf8(bytes).ok()
     }
 
     fn out_dir_digest(&mut self, out_dir: &Utf8Path, target_dir: &Utf8Path) -> Option<&str> {
@@ -706,16 +846,22 @@ fn build_env_keys_with_sysroot(
     env: &ChildEnv,
     ctx: &RunCtx,
     used_sysroot: Option<&Utf8Path>,
+    rustc_info_bytes: Option<&[u8]>,
 ) -> Option<EnvKeys> {
     if ctx.has_build_dir || build_cache_disabled(env) {
         return None;
     }
     let cargo_id = ctx.shared_ctx.cargo_id()?;
     let rustc_id = ctx.shared_ctx.rustc_id()?;
-    let rustc_info = ctx.target_dir.join(".rustc_info.json");
-    if !rustc_info.is_file() {
-        return None;
-    }
+    let rustc_info_owned;
+    let rustc_info_raw = match rustc_info_bytes {
+        Some(b) => b,
+        None => {
+            let rustc_info = ctx.target_dir.join(".rustc_info.json");
+            rustc_info_owned = std::fs::read(rustc_info.as_std_path()).ok()?;
+            &rustc_info_owned
+        }
+    };
 
     let mut hasher = Sha256::new();
     hasher.update(b"vci-cargo-build-receipt-v1\0");
@@ -725,12 +871,13 @@ fn build_env_keys_with_sysroot(
     hash_str(&mut hasher, "repo", ctx.repo_root.as_str());
     hash_str(&mut hasher, "target_dir", ctx.target_dir.as_str());
 
-    hasher.update(serde_json::to_vec(cargo_id).ok()?);
+    cargo_id.hash_into(&mut hasher);
     hasher.update(b"\0");
-    hasher.update(serde_json::to_vec(rustc_id).ok()?);
+    rustc_id.hash_into(&mut hasher);
     hasher.update(b"\0");
 
-    if is_rustup_proxy(cargo_id) || is_rustup_proxy(rustc_id) {
+    let has_rustup_proxy = is_rustup_proxy(cargo_id) || is_rustup_proxy(rustc_id);
+    if has_rustup_proxy {
         hash_rustup_context(&mut hasher, &adapter.project_dir, env)?;
     }
 
@@ -742,7 +889,7 @@ fn build_env_keys_with_sysroot(
     hasher.update(serde_json::to_vec(&ctx.probe.rustflags).ok()?);
     hasher.update(b"\0");
 
-    let sysroot_stat = stat_fingerprint(ctx.probe.sysroot.as_std_path())?;
+    let sysroot_stat = ctx.shared_ctx.sysroot_stat(&ctx.probe.sysroot)?;
     let direct_rustc = ctx
         .shared_ctx
         .direct_toolchain(env)
@@ -757,57 +904,60 @@ fn build_env_keys_with_sysroot(
             &sysroot_rustc_owned
         }
     };
-    hasher.update(serde_json::to_vec(&sysroot_stat).ok()?);
+    sysroot_stat.hash_into(&mut hasher);
     hasher.update(b"\0");
-    hasher.update(serde_json::to_vec(sysroot_rustc).ok()?);
+    sysroot_rustc.hash_into(&mut hasher);
     hasher.update(b"\0");
 
     if let Some(used_sys) = used_sysroot {
         hash_str(&mut hasher, "used_sysroot", used_sys.as_str());
         if used_sys == ctx.probe.sysroot.as_path() {
-            hasher.update(serde_json::to_vec(&sysroot_stat).ok()?);
+            sysroot_stat.hash_into(&mut hasher);
             hasher.update(b"\0");
-            hasher.update(serde_json::to_vec(sysroot_rustc).ok()?);
+            sysroot_rustc.hash_into(&mut hasher);
             hasher.update(b"\0");
         } else {
             let used_stat = stat_fingerprint(used_sys.as_std_path())?;
             let used_rustc = native_binary_identity_at(&sysroot_bin(used_sys.as_str(), "rustc"))?;
-            hasher.update(serde_json::to_vec(&used_stat).ok()?);
+            used_stat.hash_into(&mut hasher);
             hasher.update(b"\0");
-            hasher.update(serde_json::to_vec(&used_rustc).ok()?);
+            used_rustc.hash_into(&mut hasher);
             hasher.update(b"\0");
         }
     } else {
         hasher.update(b"used_sysroot=none\0");
     }
 
-    hash_required_file(&mut hasher, "rustc-info", rustc_info.as_std_path()).ok()?;
-    hash_required_file(
-        &mut hasher,
-        "root-cargo-toml",
-        adapter.project_dir.join("Cargo.toml").as_std_path(),
-    )
-    .ok()?;
-    hash_required_file(
-        &mut hasher,
-        "root-cargo-lock",
-        adapter.project_dir.join("Cargo.lock").as_std_path(),
-    )
-    .ok()?;
+    hash_required_bytes(&mut hasher, "rustc-info", rustc_info_raw);
+    if let Some(root_toml) = ctx.ws.root_manifest_bytes.as_deref() {
+        hash_required_bytes(&mut hasher, "root-cargo-toml", root_toml);
+    } else {
+        hash_required_file(
+            &mut hasher,
+            "root-cargo-toml",
+            adapter.project_dir.join("Cargo.toml").as_std_path(),
+        )
+        .ok()?;
+    }
+    hash_required_bytes(&mut hasher, "root-cargo-lock", &ctx.lock_bytes);
     hash_cargo_configs(&mut hasher, &adapter.project_dir, env)?;
-    for d in adapter.project_dir.ancestors() {
-        hash_optional_file(
-            &mut hasher,
-            "rust-toolchain.toml",
-            d.join("rust-toolchain.toml").as_std_path(),
-        )
-        .ok()?;
-        hash_optional_file(
-            &mut hasher,
-            "rust-toolchain",
-            d.join("rust-toolchain").as_std_path(),
-        )
-        .ok()?;
+    // When cargo or rustc is a rustup proxy, `hash_rustup_context` above has
+    // already hashed every ancestor `rust-toolchain.toml` and `rust-toolchain`.
+    if !has_rustup_proxy {
+        for d in adapter.project_dir.ancestors() {
+            hash_optional_file(
+                &mut hasher,
+                "rust-toolchain.toml",
+                d.join("rust-toolchain.toml").as_std_path(),
+            )
+            .ok()?;
+            hash_optional_file(
+                &mut hasher,
+                "rust-toolchain",
+                d.join("rust-toolchain").as_std_path(),
+            )
+            .ok()?;
+        }
     }
 
     let mut vars = child_vars(env);
@@ -887,21 +1037,164 @@ enum ReceiptVerdict {
     Valid { cargo_mtime_unchanged: bool },
 }
 
-fn receipt_has_build_or_proc_macro(arts: &[Artifact], runs: &[BuildRun]) -> bool {
-    !runs.is_empty()
-        || arts.iter().any(|a| {
-            a.kind
-                .iter()
-                .any(|k| k == "custom-build" || k == "proc-macro")
-        })
+fn receipt_has_proc_macro(arts: &[Artifact]) -> bool {
+    arts.iter()
+        .any(|a| a.kind.iter().any(|k| k == "proc-macro"))
 }
 
+fn receipt_has_build_script(arts: &[Artifact], runs: &[BuildRun]) -> bool {
+    !runs.is_empty()
+        || arts
+            .iter()
+            .any(|a| a.kind.iter().any(|k| k == "custom-build"))
+}
+
+/// Fail-closed proof that every build script compiled or executed in this
+/// receipt cannot observe `XDG_CACHE_HOME` or `XDG_CONFIG_HOME`:
+/// - no proc-macros;
+/// - every `custom-build` crate is an in-repo workspace member with zero
+///   `[build-dependencies]`;
+/// - every `BuildRun` corresponds to one of those verified `custom-build`
+///   crates, emits no `XDG_*` `rustc-env`, and declares no `XDG_*`
+///   `rerun-if-env-changed`;
+/// - every non-sysroot source file in each `custom-build` `.d` file is
+///   in-repo UTF-8 Rust source whose build-script scan has zero taints,
+///   `!build_script_dynamic_env`, and zero `XDG_*` env names, and whose `.d`
+///   `info.env` has zero `XDG_*` variables.
+fn build_scripts_are_xdg_agnostic(
+    arts: &[Artifact],
+    runs: &[BuildRun],
+    ctx: &RunCtx,
+    mut cache: Option<&mut VerifyCache>,
+) -> bool {
+    if receipt_has_proc_macro(arts) {
+        return false;
+    }
+    if !receipt_has_build_script(arts, runs) {
+        return true;
+    }
+    let roles = scan::Roles {
+        runtime: false,
+        build_script: true,
+        proc_macro: false,
+    };
+    let mut verified_build_pkgs: BTreeSet<&str> = BTreeSet::new();
+    for a in arts {
+        if !a.kind.iter().any(|k| k == "custom-build") {
+            continue;
+        }
+        let Some(parent) = a.manifest_path.parent() else {
+            return false;
+        };
+        let pkg_dir = ctx.canon(parent);
+        if !ctx.in_repo(&pkg_dir) {
+            return false;
+        }
+        let Some(&pkg_idx) = ctx.members.get(&pkg_dir) else {
+            return false;
+        };
+        let pkg = &ctx.ws.meta.packages[pkg_idx];
+        // Any `[build-dependencies]` crate runs arbitrary code at build time
+        // that vci does not statically prove free of XDG env reads.
+        if pkg
+            .dependencies
+            .iter()
+            .any(|dep| dep.kind.as_deref() == Some("build"))
+        {
+            return false;
+        }
+        let Some(d) = depinfo::dep_info_for(&a.filenames) else {
+            return false;
+        };
+        let parsed_arc = if let Some(c) = cache.as_deref_mut()
+            && let Some(parsed) = c.parsed_dep_info(&d, &ctx.ws.root)
+        {
+            parsed
+        } else {
+            ctx.dep_info(&d)
+        };
+        let Ok(info) = &*parsed_arc else {
+            return false;
+        };
+        if info
+            .env
+            .iter()
+            .any(|k| XDG_CACHE_VARS.contains(&k.as_str()))
+        {
+            return false;
+        }
+        for f in &info.files {
+            let f = normalise(f);
+            if f.starts_with(&ctx.probe.sysroot) {
+                continue;
+            }
+            if !ctx.in_repo(&f) {
+                return false;
+            }
+            let scanned = ctx.source_scan(&f, roles, &pkg_dir, true);
+            let Ok(Some(found)) = &*scanned else {
+                return false;
+            };
+            if !found.taints.is_empty()
+                || found.build_script_dynamic_env
+                || found
+                    .env_names
+                    .iter()
+                    .any(|k| XDG_CACHE_VARS.contains(&k.as_str()))
+            {
+                return false;
+            }
+        }
+        verified_build_pkgs.insert(a.package_id.as_str());
+    }
+    for r in runs {
+        if !verified_build_pkgs.contains(r.package_id.as_str()) {
+            return false;
+        }
+        if r.env
+            .iter()
+            .any(|(k, _)| XDG_CACHE_VARS.contains(&k.as_str()))
+        {
+            return false;
+        }
+        let Some(output) = super::build_script_output(&r.out_dir) else {
+            return false;
+        };
+        if !output.starts_with(&ctx.target_dir) {
+            return false;
+        }
+        let owned_text;
+        let text: &str = if let Some(c) = cache.as_deref()
+            && let Some(cached) = c.build_output_str(&output)
+        {
+            cached
+        } else {
+            let Ok(t) = std::fs::read_to_string(&output) else {
+                return false;
+            };
+            owned_text = t;
+            &owned_text
+        };
+        let decl = depinfo::parse_build_output(text);
+        if decl
+            .rerun_if_env_changed
+            .iter()
+            .any(|k| XDG_CACHE_VARS.contains(&k.as_str()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn verify_receipt(
     receipt: &BuildReceipt,
     kind: ReceiptKind,
     pkg: &Package,
     graph_digest: &str,
     require_xdg_agnostic: bool,
+    env: &ChildEnv,
     ctx: &RunCtx,
     cache: &mut VerifyCache,
 ) -> ReceiptVerdict {
@@ -913,9 +1206,7 @@ fn verify_receipt(
     {
         return ReceiptVerdict::Invalid;
     }
-    if require_xdg_agnostic
-        && (!receipt.xdg_agnostic || receipt_has_build_or_proc_macro(&receipt.arts, &receipt.runs))
-    {
+    if require_xdg_agnostic && (!receipt.xdg_agnostic || receipt_has_proc_macro(&receipt.arts)) {
         return ReceiptVerdict::Invalid;
     }
     if receipt.arts.is_empty() {
@@ -956,6 +1247,47 @@ fn verify_receipt(
     for (out_dir, expected_digest) in &receipt.out_dirs {
         if cache.out_dir_digest(out_dir, &ctx.target_dir) != Some(expected_digest.as_str()) {
             return ReceiptVerdict::Invalid;
+        }
+    }
+    if require_xdg_agnostic {
+        if !build_scripts_are_xdg_agnostic(&receipt.arts, &receipt.runs, ctx, Some(cache)) {
+            return ReceiptVerdict::Invalid;
+        }
+        for a in &receipt.arts {
+            let Some(d) = depinfo::dep_info_for(&a.filenames) else {
+                return ReceiptVerdict::Invalid;
+            };
+            // Fast path: if verified `.d` bytes are already in RAM and do not
+            // contain any `XDG_*` variable name at all, `info.env` cannot
+            // reference `XDG_CACHE_VARS`, skipping serial `depinfo::parse`.
+            if let Some(bytes) = cache.dep_info_bytes.get(&d)
+                && let Ok(text) = std::str::from_utf8(bytes)
+                && !XDG_CACHE_VARS.iter().any(|k| text.contains(k))
+            {
+                continue;
+            }
+            let parsed = cache
+                .parsed_dep_info(&d, &ctx.ws.root)
+                .unwrap_or_else(|| ctx.dep_info(&d));
+            let has_xdg = match &*parsed {
+                Ok(info) => info
+                    .env
+                    .iter()
+                    .any(|k| XDG_CACHE_VARS.contains(&k.as_str())),
+                Err(_) => true,
+            };
+            if has_xdg {
+                return ReceiptVerdict::Invalid;
+            }
+        }
+        if let Some(ds) = &receipt.doc_spec {
+            for k in XDG_CACHE_VARS {
+                if let Some(v) = CargoAdapter::child_var(env, k)
+                    && (ds.rustdoc.as_str().contains(&v) || ds.args.iter().any(|a| a.contains(&v)))
+                {
+                    return ReceiptVerdict::Invalid;
+                }
+            }
         }
     }
     let cargo_mtime_unchanged = receipt.input_stat_digest.as_deref().is_some_and(|want| {
@@ -1049,7 +1381,8 @@ pub(crate) fn build_receipt(
     let mut in_repo_by_id: BTreeMap<String, Utf8PathBuf> = BTreeMap::new();
     let mut in_repo_dirs: BTreeMap<Utf8PathBuf, String> = BTreeMap::new();
     let mut external_dirs: Vec<Utf8PathBuf> = Vec::new();
-    let mut xdg_agnostic = !receipt_has_build_or_proc_macro(&arts, &runs);
+    let mut xdg_agnostic =
+        !receipt_has_proc_macro(&arts) && build_scripts_are_xdg_agnostic(&arts, &runs, ctx, None);
 
     for a in &arts {
         let pid = parse_pkgid(&a.package_id)?;
@@ -1298,8 +1631,9 @@ fn receipt_conflicts_with_dirty(
 }
 
 /// Look up and verify a receipt under the XDG-agnostic key first (requiring
-/// `receipt.xdg_agnostic == true` and zero build scripts / proc-macros), then
-/// fall back to the strict full-environment key.
+/// `receipt.xdg_agnostic == true`, zero proc-macros, and fail-closed proof
+/// that any in-repo `build.rs` cannot observe `XDG_*`), then fall back to the
+/// strict full-environment key.
 #[allow(clippy::too_many_arguments)]
 fn load_verified_receipt(
     dirs: &[Utf8PathBuf],
@@ -1307,6 +1641,7 @@ fn load_verified_receipt(
     kind: ReceiptKind,
     pkg: &Package,
     graph_digest: &str,
+    env: &ChildEnv,
     ctx: &RunCtx,
     cache: &mut VerifyCache,
     stale_keys: &mut Vec<String>,
@@ -1320,6 +1655,7 @@ fn load_verified_receipt(
                 pkg,
                 graph_digest,
                 require_xdg_agnostic,
+                env,
                 ctx,
                 cache,
             ) {
@@ -1350,7 +1686,13 @@ pub(crate) fn plan_receipts(
         return None;
     }
     let mut cache = VerifyCache::new(&ctx.target_dir);
-    let env_keys = build_env_keys_with_sysroot(adapter, env, ctx, cache.used_sysroot.as_deref())?;
+    let env_keys = build_env_keys_with_sysroot(
+        adapter,
+        env,
+        ctx,
+        cache.used_sysroot.as_deref(),
+        cache.rustc_info_bytes.as_deref(),
+    )?;
 
     let mut member_pkg_by_lock: BTreeMap<usize, usize> = BTreeMap::new();
     let mut member_lock_by_dir: BTreeMap<Utf8PathBuf, usize> = BTreeMap::new();
@@ -1417,6 +1759,7 @@ pub(crate) fn plan_receipts(
             ReceiptKind::RootTest,
             pkg,
             &gd,
+            env,
             ctx,
             &mut cache,
             &mut stale_keys,
@@ -1453,6 +1796,7 @@ pub(crate) fn plan_receipts(
             ReceiptKind::DocTest,
             pkg,
             &gd,
+            env,
             ctx,
             &mut cache,
             &mut stale_keys,
@@ -1598,6 +1942,7 @@ pub(crate) fn plan_receipts(
                 ReceiptKind::DepLib,
                 pkg,
                 &dep_gd,
+                env,
                 ctx,
                 &mut cache,
                 &mut stale_keys,
@@ -1659,7 +2004,19 @@ pub(crate) fn plan_receipts(
 
     let mut verified_pkgs: BTreeSet<(String, String)> = verified_dep_pkgs;
     let mut verified_warmed = super::lane::Warmed::default();
+    let seed_verified_deps = |arts: &[Artifact], cache: &mut VerifyCache| {
+        for a in arts {
+            if let Some(d) = depinfo::dep_info_for(&a.filenames) {
+                if let Some(parsed) = cache.parsed_dep_info.remove(&d) {
+                    ctx.seed_parsed_dep_info(&d, parsed);
+                } else if let Some(bytes) = cache.dep_info_bytes.remove(&d) {
+                    ctx.seed_verified_file_bytes(d, bytes);
+                }
+            }
+        }
+    };
     for vr in verified_roots.into_values() {
+        seed_verified_deps(&vr.receipt.arts, &mut cache);
         verified_pkgs.extend(vr.receipt.in_repo_pkgs);
         verified_warmed.insert_verified_pkg(
             vr.canon_dir,
@@ -1672,6 +2029,7 @@ pub(crate) fn plan_receipts(
         );
     }
     for vd in verified_docs.into_values() {
+        seed_verified_deps(&vd.receipt.arts, &mut cache);
         verified_pkgs.extend(vd.receipt.in_repo_pkgs);
         verified_warmed.insert_verified_doc(
             vd.canon_dir,
@@ -1712,9 +2070,14 @@ pub(crate) fn write_fresh_receipts(
     if fresh_batches.is_empty() || clean_pkg_dirs.is_empty() {
         return;
     }
-    let (_, used_sysroot) = rustc_info(&ctx.target_dir);
-    let Some(env_keys) = build_env_keys_with_sysroot(adapter, env, ctx, used_sysroot.as_deref())
-    else {
+    let (rustc_info_bytes, _, used_sysroot) = rustc_info_with_bytes(&ctx.target_dir);
+    let Some(env_keys) = build_env_keys_with_sysroot(
+        adapter,
+        env,
+        ctx,
+        used_sysroot.as_deref(),
+        rustc_info_bytes.as_deref(),
+    ) else {
         return;
     };
     let dirs = receipt_dirs(&ctx.target_dir);
@@ -2571,7 +2934,7 @@ fn checks_c() {
 
     #[cfg(unix)]
     #[test]
-    fn xdg_agnostic_receipts_and_in_target_tc_reuse_across_xdg_while_build_rs_and_option_env_stay_strict()
+    fn xdg_agnostic_receipts_reuse_static_build_rs_while_dynamic_xdg_build_deps_and_option_env_stay_strict()
      {
         let tmp = tempfile::tempdir().unwrap();
         let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
@@ -2581,15 +2944,27 @@ fn checks_c() {
         std::fs::create_dir_all(&xdg1).unwrap();
         std::fs::create_dir_all(&xdg2).unwrap();
         std::fs::create_dir_all(ws.join(".git")).unwrap();
-        std::fs::create_dir_all(ws.join("pure/src")).unwrap();
-        std::fs::create_dir_all(ws.join("with_build/src")).unwrap();
-        std::fs::create_dir_all(ws.join("reads_xdg/src")).unwrap();
+        for dir in [
+            "shared",
+            "pure/src",
+            "static_build/src",
+            "xdg_build/src",
+            "dyn_build/src",
+            "rerun_xdg_build/src",
+            "bhelper/src",
+            "with_bdep/src",
+            "reads_xdg/src",
+        ] {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+        }
 
+        std::fs::write(ws.join("shared/mode.txt"), "alpha\n").unwrap();
         std::fs::write(
             ws.join("Cargo.toml"),
-            "[workspace]\nresolver = \"2\"\nmembers = [\"pure\", \"with_build\", \"reads_xdg\"]\n",
+            "[workspace]\nresolver = \"2\"\nmembers = [\n  \"pure\",\n  \"static_build\",\n  \"xdg_build\",\n  \"dyn_build\",\n  \"rerun_xdg_build\",\n  \"bhelper\",\n  \"with_bdep\",\n  \"reads_xdg\",\n]\n",
         )
         .unwrap();
+
         std::fs::write(
             ws.join("pure/Cargo.toml"),
             "[package]\nname = \"pure\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -2597,14 +2972,99 @@ fn checks_c() {
         .unwrap();
         std::fs::write(ws.join("pure/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
 
+        // Static-env build.rs like demo/cargo-app/c/build.rs: reads a sibling file
+        // + static OUT_DIR/APP_MODE, never XDG_CACHE_HOME or dynamic env vars.
         std::fs::write(
-            ws.join("with_build/Cargo.toml"),
-            "[package]\nname = \"with_build\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ws.join("static_build/Cargo.toml"),
+            "[package]\nname = \"static_build\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         )
         .unwrap();
-        std::fs::write(ws.join("with_build/build.rs"), "fn main() {}\n").unwrap();
-        std::fs::write(ws.join("with_build/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+        std::fs::write(
+            ws.join("static_build/build.rs"),
+            r#"fn main() {
+    println!("cargo::rerun-if-changed=../shared/mode.txt");
+    println!("cargo::rerun-if-env-changed=APP_MODE");
+    let v = std::fs::read_to_string("../shared/mode.txt").unwrap();
+    let mode = std::env::var("APP_MODE").unwrap_or_else(|_| "default".into());
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(
+        format!("{out}/gen.rs"),
+        format!("pub const VAL: &str = {:?};\n", format!("{}:{mode}", v.trim())),
+    )
+    .unwrap();
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("static_build/src/lib.rs"),
+            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n#[test] fn ok() { assert!(!VAL.is_empty()); }\n",
+        )
+        .unwrap();
 
+        // Build script reading XDG_CACHE_HOME directly -> must stay strict.
+        std::fs::write(
+            ws.join("xdg_build/Cargo.toml"),
+            "[package]\nname = \"xdg_build\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("xdg_build/build.rs"),
+            "fn main() { let _ = std::env::var(\"XDG_CACHE_HOME\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("xdg_build/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+
+        // Build script with dynamic env::var(k) -> must fail closed and stay strict.
+        std::fs::write(
+            ws.join("dyn_build/Cargo.toml"),
+            "[package]\nname = \"dyn_build\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("dyn_build/build.rs"),
+            "fn main() { let k = \"OUT_DIR\"; let _ = std::env::var(k); }\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("dyn_build/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+
+        // Build script declaring rerun-if-env-changed=XDG_CACHE_HOME -> must stay strict.
+        std::fs::write(
+            ws.join("rerun_xdg_build/Cargo.toml"),
+            "[package]\nname = \"rerun_xdg_build\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("rerun_xdg_build/build.rs"),
+            "fn main() { println!(\"cargo::rerun-if-env-changed=XDG_CACHE_HOME\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("rerun_xdg_build/src/lib.rs"),
+            "#[test] fn ok() {}\n",
+        )
+        .unwrap();
+
+        // Build script with a [build-dependencies] crate -> must fail closed and stay strict.
+        std::fs::write(
+            ws.join("bhelper/Cargo.toml"),
+            "[package]\nname = \"bhelper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("bhelper/src/lib.rs"), "pub fn touch() {}\n").unwrap();
+        std::fs::write(
+            ws.join("with_bdep/Cargo.toml"),
+            "[package]\nname = \"with_bdep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[build-dependencies]\nbhelper = { path = \"../bhelper\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("with_bdep/build.rs"),
+            "fn main() { bhelper::touch(); }\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("with_bdep/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+
+        // Crate with option_env!("XDG_CACHE_HOME") in lib.rs -> must stay strict.
         std::fs::write(
             ws.join("reads_xdg/Cargo.toml"),
             "[package]\nname = \"reads_xdg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -2625,25 +3085,37 @@ fn checks_c() {
                 .success()
         );
 
-        let env1 = test_env(&[("XDG_CACHE_HOME", xdg1.as_str())]);
-        let env2 = test_env(&[("XDG_CACHE_HOME", xdg2.as_str())]);
+        let env1 = test_env(&[("XDG_CACHE_HOME", xdg1.as_str()), ("APP_MODE", "v1")]);
+        let env2 = test_env(&[("XDG_CACHE_HOME", xdg2.as_str()), ("APP_MODE", "v1")]);
         let units = vec![
             "pure#lib".to_owned(),
-            "with_build#lib".to_owned(),
+            "static_build#lib".to_owned(),
+            "xdg_build#lib".to_owned(),
+            "dyn_build#lib".to_owned(),
+            "rerun_xdg_build#lib".to_owned(),
+            "with_bdep#lib".to_owned(),
             "reads_xdg#lib".to_owned(),
         ];
 
-        // 1) Initial clean run under xdg1 builds all three and writes receipts + in-target tc/.
+        // 1) Initial clean run under xdg1 builds all crates and writes receipts + in-target tc/.
         let a1 = CargoAdapter::new(&ws);
         let r1 = a1.run_collect(&units, &env1).unwrap();
         assert_eq!(r1.exit_code, Some(0));
-        assert!(r1.files.iter().all(|o| o.taints.is_empty()));
+        assert!(
+            r1.files
+                .iter()
+                .filter(|o| matches!(
+                    o.test_id.as_str(),
+                    "pure#lib" | "static_build#lib" | "reads_xdg#lib"
+                ))
+                .all(|o| o.taints.is_empty())
+        );
 
-        // 2) Switch to brand-new empty xdg2:
+        // 2) Switch to brand-new empty xdg2 (same APP_MODE):
         //    - in-target direct-tc cache should hit when direct toolchain is active;
-        //    - `pure#lib` MUST hit its XDG-agnostic receipt (not dirty!);
-        //    - `with_build#lib` (build.rs) and `reads_xdg#lib` (`option_env!("XDG_CACHE_HOME")`)
-        //      MUST stay strict and be marked dirty!
+        //    - `pure#lib` and `static_build#lib` MUST reuse their XDG-agnostic receipts;
+        //    - `xdg_build#lib`, `dyn_build#lib`, `rerun_xdg_build#lib`, `with_bdep#lib`,
+        //      and `reads_xdg#lib` MUST stay strict and be marked dirty.
         let a2 = CargoAdapter::new(&ws);
         let shared2 = a2.shared_ctx(&env2);
         if let Some(d) = shared2.direct_toolchain(&env2) {
@@ -2655,30 +3127,122 @@ fn checks_c() {
         let ctx2 = a2.run_ctx(&env2).unwrap();
         let pkgs2 = super::super::lane::clean_packages_for_units(&units, &a2.project_dir, &ctx2);
         let plan2 = plan_receipts(&a2, &units, &env2, &ctx2, &pkgs2).unwrap();
+        for reused in ["pure", "static_build"] {
+            assert!(
+                plan2
+                    .verified_pkgs
+                    .contains(&(reused.into(), "0.1.0".into())),
+                "{reused} should reuse XDG-agnostic receipt across XDG_CACHE_HOME: verified={:?} dirty={:?}",
+                plan2.verified_pkgs,
+                plan2.dirty_pkgs
+            );
+            assert!(
+                !plan2.dirty_pkgs.contains(&(reused.into(), "0.1.0".into())),
+                "{reused} should not be dirty: {:?}",
+                plan2.dirty_pkgs
+            );
+        }
+        for strict in [
+            "xdg_build",
+            "dyn_build",
+            "rerun_xdg_build",
+            "with_bdep",
+            "reads_xdg",
+        ] {
+            assert!(
+                plan2.dirty_pkgs.contains(&(strict.into(), "0.1.0".into())),
+                "{strict} must fail closed and stay strict when XDG_CACHE_HOME changes: {:?}",
+                plan2.dirty_pkgs
+            );
+        }
+
+        // 3) Even for `static_build`, changing a non-XDG env var (APP_MODE) or editing
+        //    the sibling file (`shared/mode.txt`) MUST immediately invalidate its receipt.
+        let env_changed_mode = test_env(&[("XDG_CACHE_HOME", xdg2.as_str()), ("APP_MODE", "v2")]);
+        let a3 = CargoAdapter::new(&ws);
+        let ctx3 = a3.run_ctx(&env_changed_mode).unwrap();
+        let static_units = vec!["static_build#lib".to_owned()];
+        let pkgs3 =
+            super::super::lane::clean_packages_for_units(&static_units, &a3.project_dir, &ctx3);
+        let plan3 = plan_receipts(&a3, &static_units, &env_changed_mode, &ctx3, &pkgs3).unwrap();
         assert!(
-            plan2
-                .verified_pkgs
-                .contains(&("pure".into(), "0.1.0".into())),
-            "pure crate without build.rs/proc-macro/XDG env dep should reuse receipt across XDG_CACHE_HOME"
-        );
-        assert!(
-            !plan2.dirty_pkgs.contains(&("pure".into(), "0.1.0".into())),
-            "pure should not be dirty: {:?}",
-            plan2.dirty_pkgs
-        );
-        assert!(
-            plan2
+            plan3
                 .dirty_pkgs
-                .contains(&("with_build".into(), "0.1.0".into())),
-            "build.rs crate must stay strict when XDG_CACHE_HOME changes: {:?}",
-            plan2.dirty_pkgs
+                .contains(&("static_build".into(), "0.1.0".into())),
+            "changing APP_MODE must invalidate static_build's XDG-agnostic receipt"
         );
+
+        std::fs::write(ws.join("shared/mode.txt"), "beta\n").unwrap();
+        let a4 = CargoAdapter::new(&ws);
+        let ctx4 = a4.run_ctx(&env2).unwrap();
+        let pkgs4 =
+            super::super::lane::clean_packages_for_units(&static_units, &a4.project_dir, &ctx4);
+        let plan4 = plan_receipts(&a4, &static_units, &env2, &ctx4, &pkgs4).unwrap();
         assert!(
-            plan2
+            plan4
                 .dirty_pkgs
-                .contains(&("reads_xdg".into(), "0.1.0".into())),
-            "crate with option_env!(\"XDG_CACHE_HOME\") must stay strict: {:?}",
-            plan2.dirty_pkgs
+                .contains(&("static_build".into(), "0.1.0".into())),
+            "editing shared/mode.txt must invalidate static_build's XDG-agnostic receipt"
         );
+
+        // 4) Forged/tampered receipt on disk with `xdg_agnostic: true` written under the
+        //    XDG-free key for `xdg_build` or `reads_xdg` MUST still be rejected by
+        //    `verify_receipt` (live fail-closed re-verification).
+        let mut vcache = VerifyCache::new(&ctx2.target_dir);
+        let env_keys = build_env_keys_with_sysroot(
+            &a2,
+            &env1,
+            &ctx2,
+            vcache.used_sysroot.as_deref(),
+            vcache.rustc_info_bytes.as_deref(),
+        )
+        .unwrap();
+        let dirs = receipt_dirs(&ctx2.target_dir);
+        let mut member_pkg_by_lock: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut member_lock_by_dir: BTreeMap<Utf8PathBuf, usize> = BTreeMap::new();
+        for (dir, &pkg_idx) in &ctx2.members {
+            if let Some(li) = member_lock_index(&ctx2.ws.meta.packages[pkg_idx], &ctx2.lock) {
+                member_pkg_by_lock.insert(li, pkg_idx);
+                member_lock_by_dir.insert(dir.clone(), li);
+            }
+        }
+        let canon = |p: &Utf8Path| ctx2.canon(p);
+        let gctx = super::super::lane::GraphCtx {
+            packages: &ctx2.ws.meta.packages,
+            member_pkg_by_lock: &member_pkg_by_lock,
+            member_lock_by_dir: &member_lock_by_dir,
+            lock: &ctx2.lock,
+            host: &ctx2.probe.versions.rust_host,
+            rust_cfg: &ctx2.probe.versions.rust_cfg,
+            canon: &canon,
+        };
+        for strict_name in ["xdg_build", "reads_xdg"] {
+            let pkg_dir = ctx2.canon(&ws.join(strict_name));
+            let pkg_idx = ctx2.members[&pkg_dir];
+            let pkg = &ctx2.ws.meta.packages[pkg_idx];
+            let MemberGraph::Resolved(g) = analyze_member_graph(pkg_idx, &gctx) else {
+                panic!("graph for {strict_name}");
+            };
+            let gd = feature_graph_digest(&g).unwrap();
+            let strict_key = receipt_key(&env_keys.strict, ReceiptKind::RootTest, pkg, &gd);
+            if let Some(mut rec) = read_checked_cache::<BuildReceipt>(&dirs, &strict_key) {
+                assert!(!rec.xdg_agnostic, "{strict_name} must be written strict");
+                rec.xdg_agnostic = true;
+                assert_eq!(
+                    verify_receipt(
+                        &rec,
+                        ReceiptKind::RootTest,
+                        pkg,
+                        &gd,
+                        true,
+                        &env2,
+                        &ctx2,
+                        &mut vcache,
+                    ),
+                    ReceiptVerdict::Invalid,
+                    "forged xdg_agnostic=true receipt for {strict_name} must be rejected live"
+                );
+            }
+        }
     }
 }

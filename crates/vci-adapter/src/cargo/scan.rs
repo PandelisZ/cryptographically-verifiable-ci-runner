@@ -49,6 +49,11 @@ pub struct Findings {
     /// the same letter case, since a case-insensitive filesystem (macOS)
     /// opens `tests/Data/B.json` for `tests/data/b.json` and Linux does not.
     pub local_refs: BTreeMap<Utf8PathBuf, String>,
+    /// True when a build script uses dynamic/unbounded environment reads,
+    /// aliased/imported `std::env` items, FFI/native code, child processes,
+    /// `/proc` / `environ`, or references `XDG_CACHE_HOME`/`XDG_CONFIG_HOME`,
+    /// so its build receipt must remain keyed under the full strict env.
+    pub build_script_dynamic_env: bool,
 }
 
 /// Starting a child process.
@@ -567,6 +572,9 @@ impl Findings {
             }
         }
         self.cfgs(file, text);
+        if roles.build_script && build_script_may_read_dynamic_or_xdg_env(text) {
+            self.build_script_dynamic_env = true;
+        }
         if roles.runtime || roles.build_script {
             self.path_literals(file, text, package_dir);
         }
@@ -772,6 +780,337 @@ fn literal_env_reads(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+const BUILD_SCRIPT_XDG_VARS: &[&str] = &["XDG_CACHE_HOME", "XDG_CONFIG_HOME"];
+
+/// `std::env::*` items that cannot read `XDG_CACHE_HOME`/`XDG_CONFIG_HOME`.
+const SAFE_BUILD_SCRIPT_ENV_ITEMS: &[&str] = &[
+    "consts",
+    "current_dir",
+    "current_exe",
+    "args",
+    "args_os",
+    "temp_dir",
+    "split_paths",
+    "join_paths",
+    "set_current_dir",
+];
+
+struct BuildScriptLex {
+    /// Comment-free code with char literals and string interiors replaced by
+    /// ASCII spaces (preserving exact byte offsets into the original source).
+    code: String,
+    /// All string literals (including byte/C/raw) for sensitive-token checks.
+    all_strings: Vec<String>,
+    /// Plain / raw `&str` literals (`"..."` without escapes, `r#"..."#`) keyed
+    /// by their start byte offset -> `(end_byte_offset, literal_value)`.
+    str_literals: BTreeMap<usize, (usize, String)>,
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn lex_build_script(src: &str) -> Option<BuildScriptLex> {
+    let b = src.as_bytes();
+    let mut code = vec![b' '; b.len()];
+    let mut all_strings = Vec::new();
+    let mut str_literals = BTreeMap::new();
+    let mut i = 0usize;
+
+    while i < b.len() {
+        // Line comment `//...`
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+            let end = src[i..].find('\n').map_or(b.len(), |e| i + e + 1);
+            i = end;
+            continue;
+        }
+        // Nested block comment `/* ... */`
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < b.len() && depth > 0 {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+            continue;
+        }
+        // Raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+        let raw_prefix = if b[i] == b'r'
+            && (i == 0 || !is_ident_byte(b[i - 1]))
+            && matches!(b.get(i + 1), Some(b'"' | b'#'))
+        {
+            Some((1usize, true))
+        } else if matches!(b[i], b'b' | b'c')
+            && b.get(i + 1) == Some(&b'r')
+            && (i == 0 || !is_ident_byte(b[i - 1]))
+            && matches!(b.get(i + 2), Some(b'"' | b'#'))
+        {
+            Some((2usize, false))
+        } else {
+            None
+        };
+        if let Some((plen, is_plain_str)) = raw_prefix {
+            let start = i;
+            let mut j = i + plen;
+            let mut hashes = 0usize;
+            while b.get(j) == Some(&b'#') {
+                hashes += 1;
+                j += 1;
+            }
+            if b.get(j) == Some(&b'"') {
+                let close = format!("\"{}", "#".repeat(hashes));
+                let rel_end = src[j + 1..].find(&close)?;
+                let val = src[j + 1..j + 1 + rel_end].to_owned();
+                let end = j + 1 + rel_end + close.len();
+                all_strings.push(val.clone());
+                if is_plain_str {
+                    code[start] = b'"';
+                    str_literals.insert(start, (end, val));
+                }
+                i = end;
+                continue;
+            }
+        }
+        // Normal / byte / C string literal: `"..."`, `b"..."`, `c"..."`
+        let str_prefix = if b[i] == b'"' {
+            Some((0usize, true))
+        } else if matches!(b[i], b'b' | b'c')
+            && b.get(i + 1) == Some(&b'"')
+            && (i == 0 || !is_ident_byte(b[i - 1]))
+        {
+            Some((1usize, false))
+        } else {
+            None
+        };
+        if let Some((plen, is_plain_str)) = str_prefix {
+            let start = i;
+            let mut j = i + plen + 1;
+            let mut has_escape = false;
+            let mut val = String::new();
+            let mut closed = false;
+            while j < b.len() {
+                match b[j] {
+                    b'\\' => {
+                        has_escape = true;
+                        j += 1;
+                        if j < b.len() {
+                            let ch = src[j..].chars().next()?;
+                            val.push(match ch {
+                                'n' => '\n',
+                                't' => '\t',
+                                'r' => '\r',
+                                '\\' => '\\',
+                                '"' => '"',
+                                other => other,
+                            });
+                            j += ch.len_utf8();
+                        }
+                    }
+                    b'"' => {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    _ => {
+                        let ch = src[j..].chars().next()?;
+                        val.push(ch);
+                        j += ch.len_utf8();
+                    }
+                }
+            }
+            if !closed {
+                return None;
+            }
+            all_strings.push(val.clone());
+            // Reject backslash escapes (`\xNN`, `\u{...}`) in `env::var` literal proofs.
+            if is_plain_str && !has_escape {
+                code[start] = b'"';
+                str_literals.insert(start, (j, val));
+            }
+            i = j;
+            continue;
+        }
+        // Char or byte-char literal (`'a'`, `'\''`, `'\x7f'`, `'\u{1234}'`, `b'a'`),
+        // distinct from lifetimes (`'a`, `'static`).
+        let char_quote = if b[i] == b'\'' {
+            Some(i)
+        } else if b[i] == b'b'
+            && b.get(i + 1) == Some(&b'\'')
+            && (i == 0 || !is_ident_byte(b[i - 1]))
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(q) = char_quote {
+            if b.get(q + 1) == Some(&b'\\') {
+                // Escaped char literal: find closing `'`.
+                let mut j = q + 2;
+                if j < b.len() {
+                    j += 1;
+                }
+                while j < b.len() && b[j] != b'\'' && b[j] != b'\n' {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b'\'') {
+                    i = j + 1;
+                    continue;
+                }
+            } else if let Some(ch) = src[q + 1..].chars().next() {
+                let after = q + 1 + ch.len_utf8();
+                if ch != '\'' && ch != '\n' && b.get(after) == Some(&b'\'') {
+                    i = after + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = src[i..].chars().next()?;
+        let len = ch.len_utf8();
+        code[i..i + len].copy_from_slice(&b[i..i + len]);
+        i += len;
+    }
+
+    Some(BuildScriptLex {
+        code: String::from_utf8(code).ok()?,
+        all_strings,
+        str_literals,
+    })
+}
+
+fn has_word(text: &str, word: &str) -> bool {
+    let b = text.as_bytes();
+    text.match_indices(word).any(|(start, _)| {
+        let end = start + word.len();
+        (start == 0 || !is_ident_byte(b[start - 1])) && (end == b.len() || !is_ident_byte(b[end]))
+    })
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    i
+}
+
+/// Fail-closed check: returns `true` unless `text` (a `build.rs` source file)
+/// is proven free of dynamic/unbounded environment reads, aliased/imported
+/// `std::env` items, FFI/native code, child processes, `/proc`/`environ`, and
+/// `XDG_CACHE_HOME`/`XDG_CONFIG_HOME` references.
+fn build_script_may_read_dynamic_or_xdg_env(text: &str) -> bool {
+    let Some(lex) = lex_build_script(text) else {
+        return true;
+    };
+    for s in &lex.all_strings {
+        if BUILD_SCRIPT_XDG_VARS.iter().any(|v| s.contains(v))
+            || s.contains("/proc")
+            || s == "proc"
+            || s == "environ"
+        {
+            return true;
+        }
+    }
+    let code = lex.code.as_str();
+    let b = code.as_bytes();
+    if BUILD_SCRIPT_XDG_VARS.iter().any(|v| code.contains(v))
+        || has_word(code, "extern")
+        || NATIVE_TOKENS.iter().any(|t| code.contains(t))
+        || PROCESS_TOKENS.iter().any(|t| code.contains(t))
+        || ENV_ENUM_TOKENS.iter().any(|t| code.contains(t))
+    {
+        return true;
+    }
+    // Reject `std::process::...` / `process::...` (e.g. aliased Command).
+    for (start, _) in code.match_indices("process") {
+        let end = start + "process".len();
+        if (start > 0 && is_ident_byte(b[start - 1])) || (end < b.len() && is_ident_byte(b[end])) {
+            continue;
+        }
+        let j = skip_ws(b, end);
+        if b.get(j..j + 2) == Some(b"::") {
+            return true;
+        }
+    }
+    // Inspect every whole-word `env` occurrence in code.
+    for (start, _) in code.match_indices("env") {
+        let end = start + 3;
+        if (start > 0 && is_ident_byte(b[start - 1])) || (end < b.len() && is_ident_byte(b[end])) {
+            continue;
+        }
+        let j = skip_ws(b, end);
+        if b.get(j) == Some(&b'!') {
+            // `env!(...)`: compile-time macro; rustc emits `# env-dep:NAME` in `.d`.
+            continue;
+        }
+        // `use std::env as e;` / `use std::{env as e};`: reject module aliases.
+        if b.get(j..j + 2) == Some(b"as") && b.get(j + 2).is_none_or(|c| !is_ident_byte(*c)) {
+            return true;
+        }
+        if b.get(j..j + 2) != Some(b"::") {
+            continue;
+        }
+        let k = skip_ws(b, j + 2);
+        if b.get(k) == Some(&b'{') {
+            // Braced import `env::{...}`: allow only `self` and `consts`.
+            let Some(rel_close) = code[k + 1..].find('}') else {
+                return true;
+            };
+            let inner = &code[k + 1..k + 1 + rel_close];
+            if inner.contains('{') {
+                return true;
+            }
+            for item in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !matches!(item, "self" | "consts") {
+                    return true;
+                }
+            }
+            continue;
+        }
+        let mut id_end = k;
+        while b.get(id_end).is_some_and(|c| is_ident_byte(*c)) {
+            id_end += 1;
+        }
+        if id_end == k {
+            // `env::*`, `env::$f`, or malformed path.
+            return true;
+        }
+        let ident = &code[k..id_end];
+        if ident == "var" || ident == "var_os" {
+            // Must be a direct call `env::var("LITERAL")` with a single plain/raw string literal.
+            let p = skip_ws(b, id_end);
+            if b.get(p) != Some(&b'(') {
+                return true;
+            }
+            let arg_start = skip_ws(b, p + 1);
+            let Some((arg_end, lit_val)) = lex.str_literals.get(&arg_start) else {
+                return true;
+            };
+            let mut after = skip_ws(b, *arg_end);
+            if b.get(after) == Some(&b',') {
+                after = skip_ws(b, after + 1);
+            }
+            if b.get(after) != Some(&b')') {
+                return true;
+            }
+            if lit_val.is_empty() || BUILD_SCRIPT_XDG_VARS.contains(&lit_val.as_str()) {
+                return true;
+            }
+        } else if !SAFE_BUILD_SCRIPT_ENV_ITEMS.contains(&ident) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1064,5 +1403,82 @@ fn t() {
             f.local_refs.keys().map(|p| p.as_str()).collect::<Vec<_>>(),
             ["/r/p/tests/data/b.json"]
         );
+    }
+
+    #[test]
+    fn build_script_dynamic_and_xdg_env_analysis_is_fail_closed() {
+        let bs = Roles {
+            build_script: true,
+            ..Default::default()
+        };
+        for safe in [
+            "fn main() {}\n",
+            r#"// Turns ../shared/c-build.txt into a constant.
+fn main() {
+    println!("cargo::rerun-if-changed=../shared/c-build.txt");
+    let v = std::fs::read_to_string("../shared/c-build.txt").unwrap();
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/generated.rs"), format!("pub const MODE: &str = {:?};\n", v.trim())).unwrap();
+}
+"#,
+            r#"use std::env;
+fn main() {
+    let _ = env::var( "APP_MODE" , );
+    let _ = env::var_os(r"CARGO_MANIFEST_DIR");
+    let _ = std::env::current_dir();
+    let _ = env!("CARGO_PKG_VERSION");
+    // Comments mentioning XDG_CACHE_HOME or env::var(dynamic) or extern "C" do not taint.
+    /* nested /* comment with std::env::vars() */ still comment */
+    let quote = '"';
+    let _ = quote;
+}
+"#,
+            "use std::{env, fs};\nfn main() { let _ = (env::var(\"FOO\"), fs::read(\"a\")); }\n",
+            "use std::env::{self, consts};\nfn main() { let _ = (env::var(\"OUT_DIR\"), consts::OS); }\n",
+        ] {
+            let f = scan(safe, bs);
+            assert!(
+                !f.build_script_dynamic_env,
+                "expected static-env build.rs to be XDG-agnostic: {safe}\nfindings={f:?}"
+            );
+        }
+
+        for unsafe_src in [
+            r#"fn main() { let _ = std::env::var("XDG_CACHE_HOME"); }"#,
+            r#"fn main() { let _ = std::env::var_os("XDG_CONFIG_HOME"); }"#,
+            r##"fn main() { let _ = std::env::var(r#"XDG_CACHE_HOME"#); }"##,
+            r#"fn main() { let _ = std::env::var("XDG\x5fCACHE\x5fHOME"); }"#,
+            r#"fn main() { let _ = option_env!("XDG_CACHE_HOME"); }"#,
+            r#"fn main() { println!("cargo::rerun-if-env-changed=XDG_CACHE_HOME"); }"#,
+            r#"fn main() { let k = "OUT_DIR"; let _ = std::env::var(k); }"#,
+            r#"fn main() { let _ = std::env::var(concat!("OUT", "_DIR")); }"#,
+            r#"fn main() { let _ = std::env::var_os(format!("{}", "FOO")); }"#,
+            r#"fn main() { let _ = std::env::vars().count(); }"#,
+            r#"fn main() { let _ = std::env::vars_os().count(); }"#,
+            r#"use std::env::var; fn main() { let _ = var("OUT_DIR"); }"#,
+            r#"use std::env::{self, var_os}; fn main() { let _ = var_os("OUT_DIR"); }"#,
+            r#"use std::env::*; fn main() { let _ = var("OUT_DIR"); }"#,
+            r#"use std::env as e; fn main() { let _ = e::var("OUT_DIR"); }"#,
+            r#"use std::{env as e}; fn main() { let _ = e::var("OUT_DIR"); }"#,
+            r#"fn main() { let f = std::env::var; let _ = f("OUT_DIR"); }"#,
+            r#"macro_rules! g { ($k:expr) => { std::env::var($k) }; } fn main() { let _ = g!("OUT_DIR"); }"#,
+            r#"macro_rules! g { ($f:ident) => { std::env::$f("OUT_DIR") }; } fn main() { let _ = g!(var); }"#,
+            r#"unsafe extern "C" { fn getenv(s: *const u8) -> *const u8; } fn main() {}"#,
+            r#"fn main() { let _ = std::process::Command::new("env"); }"#,
+            r#"use std::process; fn main() { let _ = process::id(); }"#,
+            r#"fn main() { let _ = std::fs::read("/proc/self/environ"); }"#,
+            r#"fn main() { let _ = std::path::Path::new("/").join("proc").join("self").join("environ"); }"#,
+            r#"fn main() { let _ = std::env::home_dir(); }"#,
+            r#"fn main() { let _ = "unclosed string; }"#,
+            r#"fn main() { /* unclosed comment }"#,
+        ] {
+            let f = scan(unsafe_src, bs);
+            assert!(
+                f.build_script_dynamic_env,
+                "expected dynamic/XDG/unsafe build.rs to fail closed: {unsafe_src}\nfindings={f:?}"
+            );
+        }
+        // Non-build-script runtime code does not set build_script_dynamic_env.
+        assert!(!scan("fn t() { let _ = std::env::var(k); }", RT).build_script_dynamic_env);
     }
 }
