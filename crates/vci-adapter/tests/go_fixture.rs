@@ -551,3 +551,93 @@ func main() {{
     );
     assert!(log5.iter().any(|l| l == "test"), "{log5:?}");
 }
+
+#[test]
+fn direct_go_env_cold_plan_parity_and_fail_closed_fallback() {
+    let Some((_fixture_tmp, dir)) = copy_fixture() else {
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let xdg_cache = t.path().join("xdg-cache");
+    let xdg_cfg = t.path().join("xdg-cfg");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg_cache).unwrap();
+    std::fs::create_dir_all(&xdg_cfg).unwrap();
+
+    let mut base_vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+        ("HOME".into(), home.clone().into_os_string()),
+        ("XDG_CACHE_HOME".into(), xdg_cache.clone().into_os_string()),
+        ("XDG_CONFIG_HOME".into(), xdg_cfg.clone().into_os_string()),
+    ];
+    for k in ["PATH", "GOCACHE"] {
+        if let Some(v) = std::env::var_os(k) {
+            base_vars.push((k.into(), v));
+        }
+    }
+    let direct_env: vci_adapter::ChildEnv = Some(base_vars.clone());
+
+    // 1. Direct cold plan probe on real `go` binary.
+    let a_direct = GoAdapter::new(&dir);
+    let direct_files = a_direct.list_test_files(&direct_env).unwrap();
+    let direct_tv = a_direct.tool_versions_with_env(&direct_env).unwrap();
+    let direct_ext = a_direct.installed_externals(&direct_env).unwrap();
+
+    // 2. Force fallback to live `go env -json` via explicit empty GOENV file + cache off,
+    //    and prove exact parity on ToolVersions, InstalledExternals, and ListedFiles.
+    let empty_goenv = t.path().join("empty.goenv");
+    std::fs::write(&empty_goenv, "").unwrap();
+    let mut live_vars = base_vars.clone();
+    live_vars.push(("GOENV".into(), empty_goenv.into_os_string()));
+    live_vars.push(("VCI_GO_PROBE_CACHE".into(), "0".into()));
+    let live_env: vci_adapter::ChildEnv = Some(live_vars);
+
+    let a_live = GoAdapter::new(&dir);
+    let live_files = a_live.list_test_files(&live_env).unwrap();
+    let live_tv = a_live.tool_versions_with_env(&live_env).unwrap();
+    let live_ext = a_live.installed_externals(&live_env).unwrap();
+
+    assert_eq!(direct_files, live_files, "listed files parity");
+    assert_eq!(direct_tv, live_tv, "ToolVersions parity");
+    assert_eq!(direct_ext, live_ext, "InstalledExternals parity");
+
+    // 3. Non-empty default user go/env file forces fail-closed fallback (picks up GOFLAGS).
+    let default_goenv = xdg_cfg.join("go/env");
+    std::fs::create_dir_all(default_goenv.parent().unwrap()).unwrap();
+    std::fs::write(&default_goenv, "GOFLAGS=-trimpath\n").unwrap();
+    let mut cfg_vars = base_vars.clone();
+    cfg_vars.push(("VCI_GO_PROBE_CACHE".into(), "0".into()));
+    let cfg_env: vci_adapter::ChildEnv = Some(cfg_vars);
+    let tv_cfg = GoAdapter::new(&dir)
+        .tool_versions_with_env(&cfg_env)
+        .unwrap();
+    assert!(
+        tv_cfg.go_env.iter().any(|s| s == "GOFLAGS=-trimpath"),
+        "non-empty user go/env must force fallback and record GOFLAGS=-trimpath: {:?}",
+        tv_cfg.go_env
+    );
+    std::fs::remove_file(&default_goenv).unwrap();
+
+    // 4. CGO_ENABLED=0 is handled directly (matching vci.toml set) and records CGO_ENABLED=0.
+    let mut cgo_vars = base_vars.clone();
+    cgo_vars.push(("CGO_ENABLED".into(), "0".into()));
+    let cgo_env: vci_adapter::ChildEnv = Some(cgo_vars);
+    let tv_cgo = GoAdapter::new(&dir)
+        .tool_versions_with_env(&cgo_env)
+        .unwrap();
+    assert!(
+        tv_cgo.go_env.iter().any(|s| s == "CGO_ENABLED=0"),
+        "CGO_ENABLED=0 must record CGO_ENABLED=0: {:?}",
+        tv_cgo.go_env
+    );
+
+    // 5. CGO_CFLAGS override forces fail-closed fallback cleanly.
+    let mut cgo_flags_vars = base_vars;
+    cgo_flags_vars.push(("CGO_CFLAGS".into(), "-O2".into()));
+    cgo_flags_vars.push(("VCI_GO_PROBE_CACHE".into(), "0".into()));
+    let cgo_flags_env: vci_adapter::ChildEnv = Some(cgo_flags_vars);
+    let tv_cgo_flags = GoAdapter::new(&dir)
+        .tool_versions_with_env(&cgo_flags_env)
+        .unwrap();
+    assert_eq!(tv_cgo_flags.runner, live_tv.runner);
+}
