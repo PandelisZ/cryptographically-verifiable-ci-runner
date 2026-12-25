@@ -10,6 +10,7 @@
 //! how it is transformed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -35,13 +36,31 @@ const CODE_EXTS: &[&str] = &[
     ".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".tsx", ".jsx", ".json",
 ];
 
+enum ConfigRefTarget {
+    File(Utf8PathBuf),
+    Directory,
+    Missing,
+}
+
 struct Collector<'a> {
     repo_root: &'a Utf8Path,
     out: BTreeMap<RepoPath, Observation>,
     visited: BTreeSet<Utf8PathBuf>,
+    #[cfg(unix)]
+    dir_cache: dir_stat_cache::LocalDirCache,
 }
 
-impl Collector<'_> {
+impl<'a> Collector<'a> {
+    fn new(repo_root: &'a Utf8Path) -> Self {
+        Self {
+            repo_root,
+            out: BTreeMap::new(),
+            visited: BTreeSet::new(),
+            #[cfg(unix)]
+            dir_cache: dir_stat_cache::LocalDirCache::new(),
+        }
+    }
+
     fn observe(&mut self, abs: &Utf8Path) -> Result<bool> {
         self.observe_with_exists(abs, None)
     }
@@ -57,6 +76,153 @@ impl Collector<'_> {
         };
         self.out.insert(rp, obs);
         Ok(exists)
+    }
+
+    fn observe_in_dir(
+        &mut self,
+        dir: &Utf8Path,
+        rel: &str,
+        nested_filter: Option<fn(&str) -> bool>,
+    ) -> Result<bool> {
+        #[cfg(unix)]
+        let known = self
+            .dir_cache
+            .exists_under(dir.as_std_path(), rel, nested_filter);
+        #[cfg(not(unix))]
+        let known = {
+            let _ = nested_filter;
+            None
+        };
+        self.observe_with_exists(&dir.join(rel), known)
+    }
+
+    fn observe_under(
+        &mut self,
+        base: &Utf8Path,
+        abs: &Utf8Path,
+        nested_filter: Option<fn(&str) -> bool>,
+    ) -> Result<bool> {
+        #[cfg(unix)]
+        let known = abs.strip_prefix(base).ok().and_then(|rel| {
+            self.dir_cache
+                .exists_under(base.as_std_path(), rel.as_str(), nested_filter)
+        });
+        #[cfg(not(unix))]
+        let known = {
+            let _ = (base, nested_filter);
+            None
+        };
+        self.observe_with_exists(abs, known)
+    }
+
+    fn observe_under_or_if_parent_cached(
+        &mut self,
+        base: &Utf8Path,
+        abs: &Utf8Path,
+        nested_filter: Option<fn(&str) -> bool>,
+    ) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            if let Ok(rel) = abs.strip_prefix(base) {
+                let known =
+                    self.dir_cache
+                        .exists_under(base.as_std_path(), rel.as_str(), nested_filter);
+                return self.observe_with_exists(abs, known);
+            }
+            self.observe_if_parent_cached(abs)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (base, nested_filter);
+            self.observe(abs)
+        }
+    }
+
+    fn has_local_dir(&self, dir: &Utf8Path) -> bool {
+        #[cfg(unix)]
+        {
+            self.dir_cache.has_dir(dir.as_std_path())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            false
+        }
+    }
+
+    fn observe_if_parent_cached(&mut self, abs: &Utf8Path) -> Result<bool> {
+        #[cfg(unix)]
+        let known = match (abs.parent(), abs.file_name()) {
+            (Some(parent), Some(name)) if self.dir_cache.has_dir(parent.as_std_path()) => {
+                self.dir_cache.exists_entry(parent.as_std_path(), name)
+            }
+            _ => None,
+        };
+        #[cfg(not(unix))]
+        let known = None;
+        self.observe_with_exists(abs, known)
+    }
+
+    fn path_exists_if_parent_cached(&mut self, abs: &Utf8Path) -> bool {
+        #[cfg(unix)]
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+            && self.dir_cache.has_dir(parent.as_std_path())
+            && let Some(exists) = self.dir_cache.exists_entry(parent.as_std_path(), name)
+        {
+            return exists;
+        }
+        abs.exists()
+    }
+
+    fn is_file_cached(&mut self, abs: &Utf8Path, load_parent: bool) -> bool {
+        #[cfg(unix)]
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+            && (load_parent || self.dir_cache.has_dir(parent.as_std_path()))
+            && let Some(entry) = self.dir_cache.entry_kind(parent.as_std_path(), name)
+        {
+            match entry {
+                Some(dir_stat_cache::EntryKind::RegularFile) => return true,
+                Some(dir_stat_cache::EntryKind::Directory) | None => return false,
+                Some(dir_stat_cache::EntryKind::Other) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = load_parent;
+        abs.is_file()
+    }
+
+    fn is_dir_cached(&mut self, abs: &Utf8Path) -> bool {
+        #[cfg(unix)]
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+            && self.dir_cache.has_dir(parent.as_std_path())
+            && let Some(entry) = self.dir_cache.entry_kind(parent.as_std_path(), name)
+        {
+            match entry {
+                Some(dir_stat_cache::EntryKind::Directory) => return true,
+                Some(dir_stat_cache::EntryKind::RegularFile) | None => return false,
+                Some(dir_stat_cache::EntryKind::Other) => {}
+            }
+        }
+        abs.is_dir()
+    }
+
+    fn observe_tree_in_dir(&mut self, dir: &Utf8Path, name: &str) -> Result<()> {
+        let abs = dir.join(name);
+        #[cfg(unix)]
+        if let Some(entry) = self.dir_cache.entry_kind(dir.as_std_path(), name) {
+            match entry {
+                None => {
+                    self.observe_with_exists(&abs, Some(false))?;
+                    return Ok(());
+                }
+                Some(dir_stat_cache::EntryKind::RegularFile) => {
+                    self.observe_with_exists(&abs, Some(true))?;
+                    return Ok(());
+                }
+                Some(dir_stat_cache::EntryKind::Directory | dir_stat_cache::EntryKind::Other) => {}
+            }
+        }
+        self.observe_tree(&abs)
     }
 
     /// A whole directory tree: the directory listings and every file (a
@@ -87,29 +253,43 @@ impl Collector<'_> {
         Ok(())
     }
 
+    fn read_tsconfig_extends(&self, file: &Utf8Path) -> Result<Arc<[String]>> {
+        #[cfg(unix)]
+        {
+            dir_stat_cache::read_tsconfig_extends(file, self.dir_cache.now_sec())
+        }
+        #[cfg(not(unix))]
+        {
+            let text = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
+            Ok(Arc::from(parse_tsconfig_extends(file, &text)?))
+        }
+    }
+
+    fn read_config_relative_literals(&self, file: &Utf8Path) -> Option<Arc<[String]>> {
+        #[cfg(unix)]
+        {
+            dir_stat_cache::read_relative_literals(file.as_std_path(), self.dir_cache.now_sec())
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::read_to_string(file)
+                .ok()
+                .map(|t| Arc::from(relative_literals(&t)))
+        }
+    }
+
     fn tsconfig(&mut self, file: &Utf8Path, depth: usize) -> Result<()> {
         if depth > 16 || !self.visited.insert(file.to_owned()) {
             return Ok(());
         }
-        let text = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
-        let v: Value = serde_json::from_str(&strip_jsonc(&text))
-            .with_context(|| format!("parsing {file} (JSONC)"))?;
-        let exts: Vec<String> = match v.get("extends") {
-            None => vec![],
-            Some(Value::String(s)) => vec![s.clone()],
-            Some(Value::Array(a)) => a
-                .iter()
-                .map(|x| x.as_str().map(str::to_owned).context("non-string extends"))
-                .collect::<Result<_>>()?,
-            Some(other) => bail!("{file}: unsupported extends {other}"),
-        };
+        let exts = self.read_tsconfig_extends(file)?;
         let dir = file.parent().context("tsconfig without parent")?;
-        for e in exts {
+        for e in exts.iter() {
             if !(e.starts_with("./") || e.starts_with("../") || e.starts_with('/')) {
                 // A package. Installed packages are covered by the lockfile, but
                 // a workspace package (a node_modules symlink back into the
                 // repository) is repository content: follow it.
-                if let Some(p) = self.workspace_extends(dir, &e)
+                if let Some(p) = self.workspace_extends(dir, e)
                     && self.observe(&p)?
                 {
                     self.tsconfig(&p, depth + 1)?;
@@ -117,11 +297,22 @@ impl Collector<'_> {
                 continue;
             }
             // TypeScript resolves `extends` lexically (`../base.json`).
-            let mut p = normalize(&dir.join(&e));
-            if !p.exists() && !e.ends_with(".json") {
-                p = Utf8PathBuf::from(format!("{p}.json"));
-            }
-            if self.observe(&p)? {
+            let mut p = normalize(&dir.join(e));
+            let known = if !e.ends_with(".json") {
+                if self.path_exists_if_parent_cached(&p) {
+                    Some(true)
+                } else {
+                    p = Utf8PathBuf::from(format!("{p}.json"));
+                    None
+                }
+            } else {
+                None
+            };
+            let exists = match known {
+                Some(v) => self.observe_with_exists(&p, Some(v))?,
+                None => self.observe_if_parent_cached(&p)?,
+            };
+            if exists {
                 self.tsconfig(&p, depth + 1)?;
             }
         }
@@ -162,32 +353,54 @@ impl Collector<'_> {
         None
     }
 
+    fn find_config_ref_target(
+        &mut self,
+        dir: &Utf8Path,
+        spec: &str,
+        base: &Utf8Path,
+    ) -> ConfigRefTarget {
+        if self.is_file_cached(base, true) {
+            return ConfigRefTarget::File(base.to_owned());
+        }
+        for e in CODE_EXTS {
+            let cand = Utf8PathBuf::from(format!("{base}{e}"));
+            if self.is_file_cached(&cand, true) {
+                return ConfigRefTarget::File(cand);
+            }
+        }
+        if let Some(stem) = spec.strip_suffix(".js") {
+            let cand = dir.join(format!("{stem}.ts"));
+            if self.is_file_cached(&cand, false) {
+                return ConfigRefTarget::File(cand);
+            }
+        }
+        if self.is_dir_cached(base) {
+            for e in CODE_EXTS {
+                let cand = base.join(format!("index{e}"));
+                if self.is_file_cached(&cand, true) {
+                    return ConfigRefTarget::File(cand);
+                }
+            }
+            return ConfigRefTarget::Directory;
+        }
+        ConfigRefTarget::Missing
+    }
+
     /// Follow relative string literals in a config file (over-approximation of
     /// its imports, setup files and other referenced files).
     fn config_refs(&mut self, file: &Utf8Path, depth: usize) -> Result<()> {
         if depth > 8 || !self.visited.insert(file.to_owned()) {
             return Ok(());
         }
-        let Ok(text) = std::fs::read_to_string(file) else {
+        let Some(specs) = self.read_config_relative_literals(file) else {
             return Ok(());
         };
         let dir = file.parent().context("config without parent")?;
-        for spec in relative_literals(&text) {
-            let base = normalize(&dir.join(&spec));
-            let mut tries = vec![base.clone()];
-            for e in CODE_EXTS {
-                tries.push(Utf8PathBuf::from(format!("{base}{e}")));
-            }
-            if let Some(stem) = spec.strip_suffix(".js") {
-                tries.push(dir.join(format!("{stem}.ts")));
-            }
-            for e in CODE_EXTS {
-                tries.push(base.join(format!("index{e}")));
-            }
-            match tries.iter().find(|p| p.is_file()) {
-                Some(found) => {
-                    let found = found.clone();
-                    self.observe(&found)?;
+        for spec in specs.iter() {
+            let base = normalize(&dir.join(spec));
+            match self.find_config_ref_target(dir, spec, &base) {
+                ConfigRefTarget::File(found) => {
+                    self.observe_with_exists(&found, Some(true))?;
                     if CODE_EXTS.iter().any(|e| found.as_str().ends_with(e)) {
                         self.config_refs(&found, depth + 1)?;
                     }
@@ -196,13 +409,27 @@ impl Collector<'_> {
                 // recording its listing would make every new file under it
                 // invalidate every attestation. What the tests take from it is
                 // recorded per file.
-                None if base.is_dir() => {}
-                None => {
-                    self.observe(&base)?;
+                ConfigRefTarget::Directory => {}
+                ConfigRefTarget::Missing => {
+                    self.observe_if_parent_cached(&base)?;
                 }
             }
         }
         Ok(())
+    }
+}
+
+fn parse_tsconfig_extends(file: &Utf8Path, text: &str) -> Result<Vec<String>> {
+    let v: Value = serde_json::from_str(&strip_jsonc(text))
+        .with_context(|| format!("parsing {file} (JSONC)"))?;
+    match v.get("extends") {
+        None => Ok(vec![]),
+        Some(Value::String(s)) => Ok(vec![s.clone()]),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| x.as_str().map(str::to_owned).context("non-string extends"))
+            .collect(),
+        Some(other) => bail!("{file}: unsupported extends {other}"),
     }
 }
 
@@ -266,11 +493,7 @@ pub fn module_context_with<'a>(
     modules: impl IntoIterator<Item = &'a Utf8Path>,
     tsconfig: bool,
 ) -> Result<Vec<(RepoPath, Observation)>> {
-    let mut c = Collector {
-        repo_root,
-        out: BTreeMap::new(),
-        visited: BTreeSet::new(),
-    };
+    let mut c = Collector::new(repo_root);
     // A directory already searched from means the search continued from it
     // upward to the nearest file (or the repo root): nothing more to record.
     let mut pj_done: BTreeSet<Utf8PathBuf> = BTreeSet::new();
@@ -295,7 +518,12 @@ pub fn module_context_with<'a>(
                     break;
                 }
                 let f = d.join(name);
-                if c.observe(&f)? {
+                let exists = if tsconfig {
+                    c.observe_in_dir(d, name, None)?
+                } else {
+                    c.observe_if_parent_cached(&f)?
+                };
+                if exists {
                     if name == "tsconfig.json" {
                         c.tsconfig(&f, 0)?;
                     }
@@ -331,7 +559,7 @@ fn pytest_observations(
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
         for n in PYTHON_PROJECT_FILES {
-            c.observe(&d.join(n))?;
+            c.observe_in_dir(d, n, None)?;
         }
         if d == repo_root || !d.starts_with(repo_root) {
             break;
@@ -344,9 +572,9 @@ fn pytest_observations(
     let mut dir = test_abs.parent();
     while let Some(d) = dir {
         for n in vci_adapter::PYTEST_CONFIG_NAMES {
-            c.observe(&d.join(n))?;
+            c.observe_in_dir(d, n, None)?;
         }
-        c.observe(&d.join("conftest.py"))?;
+        c.observe_in_dir(d, "conftest.py", None)?;
         if d == project_dir {
             break;
         }
@@ -368,14 +596,16 @@ fn go_observations(c: &mut Collector, repo_root: &Utf8Path, project_dir: &Utf8Pa
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
         for n in GO_PROJECT_FILES {
-            c.observe(&d.join(n))?;
+            c.observe_in_dir(d, n, None)?;
         }
         if d == repo_root || !d.starts_with(repo_root) {
             break;
         }
         dir = d.parent();
     }
-    c.observe(&project_dir.join("vendor/modules.txt"))?;
+    // Avoid `read_dir` on a potentially large `vendor/` tree when present;
+    // when absent, `project_dir`'s snapshot proves `vendor/modules.txt` missing.
+    c.observe_in_dir(project_dir, "vendor/modules.txt", Some(|_| false))?;
     Ok(())
 }
 
@@ -407,16 +637,21 @@ fn cargo_observations(
     }
     let mut dir = Some(pkg.as_path());
     while let Some(d) = dir {
-        c.observe(&d.join("Cargo.toml"))?;
+        if d == project_dir || !d.starts_with(project_dir) {
+            c.observe_in_dir(d, "Cargo.toml", None)?;
+        } else {
+            c.observe(&d.join("Cargo.toml"))?;
+        }
         if d == repo_root || !d.starts_with(repo_root) {
             break;
         }
         dir = d.parent();
     }
+    let allow_cargo_subdir: fn(&str) -> bool = |seg| seg == ".cargo";
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
         for n in CARGO_PROJECT_FILES {
-            c.observe(&d.join(n))?;
+            c.observe_in_dir(d, n, Some(allow_cargo_subdir))?;
         }
         if d == repo_root || !d.starts_with(repo_root) {
             break;
@@ -445,10 +680,15 @@ const RUBY_VERSION_FILES: &[&str] = &[
 mod dir_stat_cache {
     use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
+    use std::hash::Hash;
+    use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, OnceLock, RwLock};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    use anyhow::{Context, Result};
+    use camino::Utf8Path;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum EntryKind {
@@ -457,7 +697,7 @@ mod dir_stat_cache {
         Other,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     struct DirFingerprint {
         dev: u64,
         ino: u64,
@@ -490,8 +730,126 @@ mod dir_stat_cache {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct FileFingerprint {
+        dev: u64,
+        ino: u64,
+        len: u64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
+        ctime_sec: i64,
+        ctime_nsec: i64,
+    }
+
+    impl FileFingerprint {
+        fn from_meta(m: &std::fs::Metadata) -> Self {
+            Self {
+                dev: m.dev(),
+                ino: m.ino(),
+                len: m.len(),
+                mtime_sec: m.mtime(),
+                mtime_nsec: m.mtime_nsec(),
+                ctime_sec: m.ctime(),
+                ctime_nsec: m.ctime_nsec(),
+            }
+        }
+
+        fn is_racy(self, now_sec: i64) -> bool {
+            self.mtime_sec >= now_sec
+                || self.ctime_sec >= now_sec
+                || (self.mtime_nsec == 0 && self.mtime_sec.saturating_add(1) >= now_sec)
+                || (self.ctime_nsec == 0 && self.ctime_sec.saturating_add(1) >= now_sec)
+        }
+    }
+
+    type Slot<V> = Arc<(Mutex<Option<Option<V>>>, Condvar)>;
+
+    /// Panic-safe singleflight table coalescing concurrent cold cache misses
+    /// for identical `(path, live_fingerprint)` pairs across parallel worker
+    /// threads (e.g. `vci plan` computing observations per unit in parallel).
+    struct Singleflight<K, V> {
+        inflight: Mutex<HashMap<K, Slot<V>>>,
+    }
+
+    impl<K: Eq + Hash + Clone, V: Clone> Singleflight<K, V> {
+        fn new() -> Self {
+            Self {
+                inflight: Mutex::new(HashMap::new()),
+            }
+        }
+
+        fn run_or_wait<F, L>(&self, key: K, lookup_cache: L, compute: F) -> Option<V>
+        where
+            L: Fn() -> Option<V>,
+            F: FnOnce() -> Option<V>,
+        {
+            let slot = {
+                let mut g = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(hit) = lookup_cache() {
+                    return Some(hit);
+                }
+                if let Some(existing) = g.get(&key) {
+                    let wait_slot = Arc::clone(existing);
+                    drop(g);
+                    let mut st = wait_slot.0.lock().unwrap_or_else(|p| p.into_inner());
+                    while st.is_none() {
+                        st = wait_slot.1.wait(st).unwrap_or_else(|p| p.into_inner());
+                    }
+                    return st.clone().flatten();
+                }
+                let s: Slot<V> = Arc::new((Mutex::new(None), Condvar::new()));
+                g.insert(key.clone(), Arc::clone(&s));
+                s
+            };
+
+            struct Guard<'a, K: Eq + Hash, V> {
+                sf: &'a Singleflight<K, V>,
+                key: Option<K>,
+                slot: Slot<V>,
+                done: bool,
+            }
+
+            impl<K: Eq + Hash, V> Drop for Guard<'_, K, V> {
+                fn drop(&mut self) {
+                    if !self.done {
+                        if let Some(k) = self.key.take() {
+                            self.sf
+                                .inflight
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&k);
+                        }
+                        *self.slot.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(None);
+                        self.slot.1.notify_all();
+                    }
+                }
+            }
+
+            let mut guard = Guard {
+                sf: self,
+                key: Some(key),
+                slot,
+                done: false,
+            };
+            let result = compute();
+            if let Some(k) = guard.key.take() {
+                self.inflight
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&k);
+            }
+            *guard.slot.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(result.clone());
+            guard.slot.1.notify_all();
+            guard.done = true;
+            result
+        }
+    }
+
     pub(super) type DirSnapshot = Arc<HashMap<OsString, EntryKind>>;
     type CacheMap = HashMap<PathBuf, (DirFingerprint, DirSnapshot)>;
+    type FileListCacheMap = HashMap<PathBuf, (FileFingerprint, Arc<[String]>)>;
+    type DirSingleflight = Singleflight<(PathBuf, DirFingerprint), DirSnapshot>;
+    type FileListSingleflight = Singleflight<(PathBuf, FileFingerprint), Arc<[String]>>;
 
     const MAX_CACHE_ENTRIES: usize = 256;
 
@@ -506,6 +864,169 @@ mod dir_stat_cache {
     fn cache() -> &'static RwLock<CacheMap> {
         static CACHE: OnceLock<RwLock<CacheMap>> = OnceLock::new();
         CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn dir_sf() -> &'static DirSingleflight {
+        static SF: OnceLock<DirSingleflight> = OnceLock::new();
+        SF.get_or_init(Singleflight::new)
+    }
+
+    fn config_refs_cache() -> &'static RwLock<FileListCacheMap> {
+        static CACHE: OnceLock<RwLock<FileListCacheMap>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn config_refs_sf() -> &'static FileListSingleflight {
+        static SF: OnceLock<FileListSingleflight> = OnceLock::new();
+        SF.get_or_init(Singleflight::new)
+    }
+
+    fn tsconfig_cache() -> &'static RwLock<FileListCacheMap> {
+        static CACHE: OnceLock<RwLock<FileListCacheMap>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn tsconfig_sf() -> &'static FileListSingleflight {
+        static SF: OnceLock<FileListSingleflight> = OnceLock::new();
+        SF.get_or_init(Singleflight::new)
+    }
+
+    fn read_file_to_string_with_meta(file: &Path) -> std::io::Result<(std::fs::Metadata, String)> {
+        let mut f = std::fs::File::open(file)?;
+        let meta = f.metadata()?;
+        let mut text = String::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        f.read_to_string(&mut text)?;
+        Ok((meta, text))
+    }
+
+    /// Return the parsed `relative_literals` of `file`, caching regular-file
+    /// results keyed on live `(dev, ino, len, mtime, ctime)` with racy-window
+    /// bypass and singleflight coalescing so parallel units skip redundant
+    /// opens/reads of shared configs (e.g. `vitest.config.ts`).
+    pub(super) fn read_relative_literals(file: &Path, now_sec: i64) -> Option<Arc<[String]>> {
+        let meta = std::fs::metadata(file).ok()?;
+        if !meta.file_type().is_file() {
+            if let Ok(mut g) = config_refs_cache().write() {
+                g.remove(file);
+            }
+            return std::fs::read_to_string(file)
+                .ok()
+                .map(|t| Arc::from(super::relative_literals(&t)));
+        }
+        let fp = FileFingerprint::from_meta(&meta);
+        let racy = fp.is_racy(now_sec);
+        let lookup = || {
+            config_refs_cache().read().ok().and_then(|g| {
+                g.get(file)
+                    .filter(|(cfp, _)| *cfp == fp)
+                    .map(|(_, v)| Arc::clone(v))
+            })
+        };
+        if !racy && let Some(hit) = lookup() {
+            return Some(hit);
+        }
+
+        let load_and_store = || {
+            let (open_meta, text) = read_file_to_string_with_meta(file).ok()?;
+            let open_fp = FileFingerprint::from_meta(&open_meta);
+            let lits: Arc<[String]> = Arc::from(super::relative_literals(&text));
+            if let Ok(mut g) = config_refs_cache().write() {
+                if open_meta.file_type().is_file() && open_fp == fp && !open_fp.is_racy(now_sec) {
+                    if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(file) {
+                        g.clear();
+                    }
+                    g.insert(file.to_path_buf(), (open_fp, Arc::clone(&lits)));
+                } else {
+                    g.remove(file);
+                }
+            }
+            Some(lits)
+        };
+
+        if !racy {
+            config_refs_sf().run_or_wait((file.to_path_buf(), fp), lookup, load_and_store)
+        } else {
+            load_and_store()
+        }
+    }
+
+    /// Return the parsed `extends` list of a `tsconfig.json`, caching valid
+    /// regular-file results keyed on live `(dev, ino, len, mtime, ctime)` with
+    /// racy-window bypass and singleflight coalescing. Parse or I/O errors are
+    /// never cached.
+    pub(super) fn read_tsconfig_extends(file: &Utf8Path, now_sec: i64) -> Result<Arc<[String]>> {
+        let std_path = file.as_std_path();
+        if let Ok(meta) = std::fs::metadata(std_path) {
+            if meta.file_type().is_file() {
+                let fp = FileFingerprint::from_meta(&meta);
+                let racy = fp.is_racy(now_sec);
+                let lookup = || {
+                    tsconfig_cache().read().ok().and_then(|g| {
+                        g.get(std_path)
+                            .filter(|(cfp, _)| *cfp == fp)
+                            .map(|(_, v)| Arc::clone(v))
+                    })
+                };
+                if !racy && let Some(hit) = lookup() {
+                    return Ok(hit);
+                }
+                if !racy {
+                    let mut load_err: Option<anyhow::Error> = None;
+                    let res =
+                        tsconfig_sf().run_or_wait((std_path.to_path_buf(), fp), lookup, || {
+                            let loaded = (|| -> Result<Arc<[String]>> {
+                                let (open_meta, text) = read_file_to_string_with_meta(std_path)
+                                    .with_context(|| format!("reading {file}"))?;
+                                let exts: Arc<[String]> =
+                                    Arc::from(super::parse_tsconfig_extends(file, &text)?);
+                                let open_fp = FileFingerprint::from_meta(&open_meta);
+                                if let Ok(mut g) = tsconfig_cache().write() {
+                                    if open_meta.file_type().is_file()
+                                        && open_fp == fp
+                                        && !open_fp.is_racy(now_sec)
+                                    {
+                                        if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(std_path)
+                                        {
+                                            g.clear();
+                                        }
+                                        g.insert(
+                                            std_path.to_path_buf(),
+                                            (open_fp, Arc::clone(&exts)),
+                                        );
+                                    } else {
+                                        g.remove(std_path);
+                                    }
+                                }
+                                Ok(exts)
+                            })();
+                            match loaded {
+                                Ok(exts) => Some(exts),
+                                Err(e) => {
+                                    load_err = Some(e);
+                                    None
+                                }
+                            }
+                        });
+                    if let Some(exts) = res {
+                        return Ok(exts);
+                    }
+                    if let Some(e) = load_err {
+                        return Err(e);
+                    }
+                    // Waiter observed a leader error; re-read directly to return exact error.
+                } else {
+                    if let Ok(mut g) = tsconfig_cache().write() {
+                        g.remove(std_path);
+                    }
+                }
+            } else if let Ok(mut g) = tsconfig_cache().write() {
+                g.remove(std_path);
+            }
+        } else if let Ok(mut g) = tsconfig_cache().write() {
+            g.remove(std_path);
+        }
+        let text = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
+        Ok(Arc::from(super::parse_tsconfig_extends(file, &text)?))
     }
 
     /// Return a live-stat-validated directory listing of `dir` when `dir` is a
@@ -531,12 +1052,15 @@ mod dir_stat_cache {
         }
         let fp = DirFingerprint::from_meta(&lmeta);
         let racy = fp.is_racy(now_sec);
-        if !racy
-            && let Ok(g) = cache().read()
-            && let Some((cached_fp, entries)) = g.get(dir)
-            && *cached_fp == fp
-        {
-            return Some(Arc::clone(entries));
+        let lookup = || {
+            cache().read().ok().and_then(|g| {
+                g.get(dir)
+                    .filter(|(cfp, _)| *cfp == fp)
+                    .map(|(_, entries)| Arc::clone(entries))
+            })
+        };
+        if !racy && let Some(hit) = lookup() {
+            return Some(hit);
         }
         if racy && skip_racy_read_dir {
             if let Ok(mut g) = cache().write() {
@@ -545,30 +1069,38 @@ mod dir_stat_cache {
             return None;
         }
 
-        let rd = std::fs::read_dir(dir).ok()?;
-        let mut map = HashMap::new();
-        for ent in rd {
-            let ent = ent.ok()?;
-            let kind = match ent.file_type() {
-                Ok(ft) if ft.is_symlink() => EntryKind::Other,
-                Ok(ft) if ft.is_dir() => EntryKind::Directory,
-                Ok(ft) if ft.is_file() => EntryKind::RegularFile,
-                _ => EntryKind::Other,
-            };
-            map.insert(ent.file_name(), kind);
-        }
-        let snap = Arc::new(map);
-        if let Ok(mut g) = cache().write() {
-            if !racy {
-                if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(dir) {
-                    g.clear();
-                }
-                g.insert(dir.to_path_buf(), (fp, Arc::clone(&snap)));
-            } else {
-                g.remove(dir);
+        let load_and_store = || {
+            let rd = std::fs::read_dir(dir).ok()?;
+            let mut map = HashMap::new();
+            for ent in rd {
+                let ent = ent.ok()?;
+                let kind = match ent.file_type() {
+                    Ok(ft) if ft.is_symlink() => EntryKind::Other,
+                    Ok(ft) if ft.is_dir() => EntryKind::Directory,
+                    Ok(ft) if ft.is_file() => EntryKind::RegularFile,
+                    _ => EntryKind::Other,
+                };
+                map.insert(ent.file_name(), kind);
             }
+            let snap = Arc::new(map);
+            if let Ok(mut g) = cache().write() {
+                if !racy {
+                    if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(dir) {
+                        g.clear();
+                    }
+                    g.insert(dir.to_path_buf(), (fp, Arc::clone(&snap)));
+                } else {
+                    g.remove(dir);
+                }
+            }
+            Some(snap)
+        };
+
+        if !racy {
+            dir_sf().run_or_wait((dir.to_path_buf(), fp), lookup, load_and_store)
+        } else {
+            load_and_store()
         }
-        Some(snap)
     }
 
     pub(super) struct LocalDirCache {
@@ -584,6 +1116,14 @@ mod dir_stat_cache {
             }
         }
 
+        pub(super) fn now_sec(&self) -> i64 {
+            self.now_sec
+        }
+
+        pub(super) fn has_dir(&self, dir: &Path) -> bool {
+            self.entries.iter().any(|(p, _)| p.as_path() == dir)
+        }
+
         fn get_or_load(&mut self, dir: &Path, skip_racy_read_dir: bool) -> Option<&DirSnapshot> {
             if let Some(idx) = self.entries.iter().position(|(p, _)| p.as_path() == dir) {
                 return self.entries[idx].1.as_ref();
@@ -591,6 +1131,22 @@ mod dir_stat_cache {
             let snap = listing_at_opts(dir, self.now_sec, skip_racy_read_dir);
             self.entries.push((dir.to_path_buf(), snap));
             self.entries.last().and_then(|(_, s)| s.as_ref())
+        }
+
+        pub(super) fn entry_kind(&mut self, dir: &Path, name: &str) -> Option<Option<EntryKind>> {
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                return None;
+            }
+            let snap = self.get_or_load(dir, false)?;
+            Some(snap.get(OsStr::new(name)).copied())
+        }
+
+        pub(super) fn exists_entry(&mut self, dir: &Path, name: &str) -> Option<bool> {
+            match self.entry_kind(dir, name)? {
+                None => Some(false),
+                Some(EntryKind::RegularFile | EntryKind::Directory) => Some(true),
+                Some(EntryKind::Other) => None,
+            }
         }
 
         /// Resolve whether `base.join(rel)` exists using call-local + live-stat-
@@ -604,10 +1160,16 @@ mod dir_stat_cache {
             rel: &str,
             nested_filter: Option<fn(&str) -> bool>,
         ) -> Option<bool> {
+            if !rel.contains('/') {
+                return self.exists_entry(base, rel);
+            }
             let mut cur_dir = base.to_path_buf();
             let mut parts = rel.split('/').peekable();
             let mut depth = 0usize;
             while let Some(part) = parts.next() {
+                if part.is_empty() || part == "." || part == ".." {
+                    return None;
+                }
                 let is_last = parts.peek().is_none();
                 let snap = self.get_or_load(&cur_dir, depth > 0)?;
                 match snap.get(OsStr::new(part)) {
@@ -640,6 +1202,18 @@ mod dir_stat_cache {
     pub(super) fn is_cached(dir: &Path) -> bool {
         cache().read().is_ok_and(|g| g.contains_key(dir))
     }
+
+    #[cfg(test)]
+    pub(super) fn is_config_refs_cached(file: &Path) -> bool {
+        config_refs_cache()
+            .read()
+            .is_ok_and(|g| g.contains_key(file))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_tsconfig_cached(file: &Path) -> bool {
+        tsconfig_cache().read().is_ok_and(|g| g.contains_key(file))
+    }
 }
 
 /// Global observations for a Rails test file: in the project dir
@@ -657,57 +1231,26 @@ fn rails_observations(
     test_abs: &Utf8Path,
 ) -> Result<()> {
     let project_dir = adapter.project_dir();
-    #[cfg(unix)]
-    {
-        let mut local = dir_stat_cache::LocalDirCache::new();
-        let candidates = adapter.config_candidates_for(test_abs);
+    // Cache-list `project_dir` and `project_dir/config` (which holds 4
+    // candidates), avoiding `read_dir` on single-candidate dirs (`bin/`,
+    // `test/`, `config/environments/`).
+    let allow_config_subdir: fn(&str) -> bool = |seg| seg == "config";
 
-        // Cache-list `project_dir` and `project_dir/config` (which holds 4
-        // candidates), avoiding `read_dir` on single-candidate dirs (`bin/`,
-        // `test/`, `config/environments/`).
-        let allow_config_subdir: fn(&str) -> bool = |seg| seg == "config";
-
-        for p in &candidates {
-            let known = p.strip_prefix(project_dir).ok().and_then(|rel| {
-                local.exists_under(
-                    project_dir.as_std_path(),
-                    rel.as_str(),
-                    Some(allow_config_subdir),
-                )
-            });
-            c.observe_with_exists(p, known)?;
-        }
-
-        let mut dir = Some(project_dir);
-        while let Some(d) = dir {
-            for n in RUBY_VERSION_FILES {
-                let known = local.exists_under(d.as_std_path(), n, None);
-                c.observe_with_exists(&d.join(n), known)?;
-            }
-            if d == repo_root || !d.starts_with(repo_root) {
-                break;
-            }
-            dir = d.parent();
-        }
-        Ok(())
+    for p in adapter.config_candidates_for(test_abs) {
+        c.observe_under(project_dir, &p, Some(allow_config_subdir))?;
     }
-    #[cfg(not(unix))]
-    {
-        for p in adapter.config_candidates_for(test_abs) {
-            c.observe(&p)?;
+
+    let mut dir = Some(project_dir);
+    while let Some(d) = dir {
+        for n in RUBY_VERSION_FILES {
+            c.observe_in_dir(d, n, None)?;
         }
-        let mut dir = Some(project_dir);
-        while let Some(d) = dir {
-            for n in RUBY_VERSION_FILES {
-                c.observe(&d.join(n))?;
-            }
-            if d == repo_root || !d.starts_with(repo_root) {
-                break;
-            }
-            dir = d.parent();
+        if d == repo_root || !d.starts_with(repo_root) {
+            break;
         }
-        Ok(())
+        dir = d.parent();
     }
+    Ok(())
 }
 
 /// Global observations for a node:test file: `package.json`,
@@ -728,26 +1271,32 @@ fn node_test_observations(
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
         for n in PACKAGE_FILES {
-            c.observe(&d.join(n))?;
+            c.observe_in_dir(d, n, None)?;
         }
         // What patch-package (an accepted install script) applies to
         // node_modules, whose packages are identified only by version.
-        c.observe_tree(&d.join("patches"))?;
+        c.observe_tree_in_dir(d, "patches")?;
         if d == repo_root || !d.starts_with(repo_root) {
             break;
         }
         dir = d.parent();
     }
     for p in adapter.config_candidates() {
-        if c.observe(&p)? {
+        if c.observe_under_or_if_parent_cached(project_dir, &p, Some(|_| false))? {
             c.config_refs(&p, 0)?;
         }
     }
+    let test_dir = test_abs.parent();
     if adapter.tsconfig_is_input() {
-        let mut dir = test_abs.parent();
+        let mut dir = test_dir;
         while let Some(d) = dir {
             let ts = d.join("tsconfig.json");
-            if c.observe(&ts)? {
+            let exists = if Some(d) == test_dir || c.has_local_dir(d) {
+                c.observe_in_dir(d, "tsconfig.json", None)?
+            } else {
+                c.observe(&ts)?
+            };
+            if exists {
                 c.tsconfig(&ts, 0)?;
             }
             if d == repo_root || !d.starts_with(repo_root) {
@@ -757,7 +1306,69 @@ fn node_test_observations(
         }
     }
     for s in adapter.snapshot_candidates(test_abs) {
-        c.observe(&s)?;
+        c.observe_if_parent_cached(&s)?;
+    }
+    Ok(())
+}
+
+/// Global observations for a Vitest test file: `package.json`, lockfiles,
+/// `pnpm-workspace.yaml` and `.npmrc` from the project dir up to the repo root;
+/// runner config candidates and their relative references; the `tsconfig.json`
+/// chain from the test's directory up to the repo root; and the test's
+/// snapshot file.
+fn vitest_observations(
+    c: &mut Collector,
+    repo_root: &Utf8Path,
+    adapter: &dyn Adapter,
+    test_abs: &Utf8Path,
+) -> Result<()> {
+    let project_dir = adapter.project_dir();
+    // Package metadata and lockfiles from the project dir up to the repo root.
+    let mut dir = Some(project_dir);
+    while let Some(d) = dir {
+        for n in PACKAGE_FILES {
+            c.observe_in_dir(d, n, None)?;
+        }
+        if d == repo_root || !d.starts_with(repo_root) {
+            break;
+        }
+        dir = d.parent();
+    }
+
+    // Runner config candidates and what they reference.
+    for p in adapter.config_candidates() {
+        if c.observe_under_or_if_parent_cached(project_dir, &p, Some(|_| false))? {
+            c.config_refs(&p, 0)?;
+        }
+    }
+
+    // tsconfig.json from the test's directory up to the repo root, with
+    // relative `extends` chains.
+    let test_dir = test_abs.parent();
+    let mut dir = test_dir;
+    while let Some(d) = dir {
+        let ts = d.join("tsconfig.json");
+        let exists = if Some(d) == test_dir || c.has_local_dir(d) {
+            c.observe_in_dir(d, "tsconfig.json", None)?
+        } else {
+            c.observe(&ts)?
+        };
+        if exists {
+            c.tsconfig(&ts, 0)?;
+        }
+        if d == repo_root || !d.starts_with(repo_root) {
+            break;
+        }
+        dir = d.parent();
+    }
+
+    let allow_snapshots_subdir: fn(&str) -> bool = |seg| seg == "__snapshots__";
+    for s in adapter.snapshot_candidates(test_abs) {
+        if let Some(td) = test_dir {
+            c.observe_under_or_if_parent_cached(td, &s, Some(allow_snapshots_subdir))?;
+        } else {
+            c.observe(&s)?;
+        }
     }
     Ok(())
 }
@@ -769,73 +1380,29 @@ pub fn observations(
     test_abs: &Utf8Path,
 ) -> Result<Vec<(RepoPath, Observation)>> {
     let project_dir = adapter.project_dir();
-    let mut c = Collector {
-        repo_root,
-        out: BTreeMap::new(),
-        visited: BTreeSet::new(),
-    };
+    let mut c = Collector::new(repo_root);
     // vci.toml is not a file input since 2.7.0: what of it a test runs
     // under is recorded as the `vci:config` external (ctx::CONFIG_EXTERNAL).
     match adapter.name() {
-        "vitest" => {}
+        "vitest" => {
+            vitest_observations(&mut c, repo_root, adapter, test_abs)?;
+        }
         "node-test" => {
             node_test_observations(&mut c, repo_root, adapter, test_abs)?;
-            return Ok(c.out.into_iter().collect());
         }
         "pytest" => {
             pytest_observations(&mut c, repo_root, project_dir, test_abs)?;
-            return Ok(c.out.into_iter().collect());
         }
         "go" => {
             go_observations(&mut c, repo_root, project_dir)?;
-            return Ok(c.out.into_iter().collect());
         }
         "cargo" => {
             cargo_observations(&mut c, repo_root, project_dir, test_abs)?;
-            return Ok(c.out.into_iter().collect());
         }
         "rails" => {
             rails_observations(&mut c, repo_root, adapter, test_abs)?;
-            return Ok(c.out.into_iter().collect());
         }
         other => bail!("no global input rules for adapter {other:?}"),
-    }
-
-    // Package metadata and lockfiles from the project dir up to the repo root.
-    let mut dir = Some(project_dir);
-    while let Some(d) = dir {
-        for n in PACKAGE_FILES {
-            c.observe(&d.join(n))?;
-        }
-        if d == repo_root {
-            break;
-        }
-        dir = d.parent();
-    }
-
-    // Runner config candidates and what they reference.
-    for p in adapter.config_candidates() {
-        if c.observe(&p)? {
-            c.config_refs(&p, 0)?;
-        }
-    }
-
-    // tsconfig.json from the test's directory up to the repo root, with
-    // relative `extends` chains.
-    let mut dir = test_abs.parent();
-    while let Some(d) = dir {
-        let ts = d.join("tsconfig.json");
-        if c.observe(&ts)? {
-            c.tsconfig(&ts, 0)?;
-        }
-        if d == repo_root || !d.starts_with(repo_root) {
-            break;
-        }
-        dir = d.parent();
-    }
-
-    for s in adapter.snapshot_candidates(test_abs) {
-        c.observe(&s)?;
     }
     Ok(c.out.into_iter().collect())
 }
@@ -1182,5 +1749,486 @@ mod tests {
             let obs8 = observations(&root, &adapter, &test_a).unwrap();
             assert_eq!(find(&obs8, "demo/.ruby-version"), Some(&Observation::Probe));
         }
+    }
+
+    #[test]
+    fn cargo_dir_stat_cache_hits_invalidation_racy_and_symlinks() {
+        let (_t, root) = tmp_repo();
+        write(
+            &root,
+            "demo/rs/Cargo.toml",
+            "[workspace]\nmembers = [\"a\", \"b\"]\n",
+        );
+        write(&root, "demo/rs/Cargo.lock", "version = 4\n");
+        write(&root, "demo/rs/a/Cargo.toml", "[package]\nname = \"a\"\n");
+        write(&root, "demo/rs/b/Cargo.toml", "[package]\nname = \"b\"\n");
+
+        let rs = root.join("demo/rs");
+        let demo = root.join("demo");
+        let unit_a = rs.join("a#lib");
+        let unit_b = rs.join("b#lib");
+        let adapter = vci_adapter::CargoAdapter::new(&rs);
+
+        // Fresh temp dirs are racy and must not be cached across calls.
+        let obs0 = observations(&root, &adapter, &unit_a).unwrap();
+        assert_eq!(find(&obs0, "demo/rs/Cargo.toml"), Some(&Observation::Read));
+        assert_eq!(find(&obs0, "demo/rs/Cargo.lock"), Some(&Observation::Read));
+        assert_eq!(
+            find(&obs0, "demo/rs/.cargo/config.toml"),
+            Some(&Observation::Probe)
+        );
+        assert_eq!(
+            find(&obs0, "demo/rust-toolchain.toml"),
+            Some(&Observation::Probe)
+        );
+        #[cfg(unix)]
+        {
+            assert!(!dir_stat_cache::is_cached(rs.as_std_path()));
+            assert!(!dir_stat_cache::is_cached(demo.as_std_path()));
+        }
+
+        // Same-second creation and deletion of `.cargo/config.toml` and
+        // `rust-toolchain.toml` must be observed immediately.
+        write(&root, "demo/rs/.cargo/config.toml", "[build]\n");
+        write(&root, "demo/rust-toolchain.toml", "[toolchain]\n");
+        let obs1 = observations(&root, &adapter, &unit_b).unwrap();
+        assert_eq!(
+            find(&obs1, "demo/rs/.cargo/config.toml"),
+            Some(&Observation::Read)
+        );
+        assert_eq!(
+            find(&obs1, "demo/rs/.cargo/config"),
+            Some(&Observation::Probe)
+        );
+        assert_eq!(
+            find(&obs1, "demo/rust-toolchain.toml"),
+            Some(&Observation::Read)
+        );
+
+        std::fs::remove_file(rs.join(".cargo/config.toml")).unwrap();
+        std::fs::remove_file(demo.join("rust-toolchain.toml")).unwrap();
+        let obs2 = observations(&root, &adapter, &unit_a).unwrap();
+        assert_eq!(
+            find(&obs2, "demo/rs/.cargo/config.toml"),
+            Some(&Observation::Probe)
+        );
+        assert_eq!(
+            find(&obs2, "demo/rust-toolchain.toml"),
+            Some(&Observation::Probe)
+        );
+
+        #[cfg(unix)]
+        {
+            let future_now = dir_stat_cache::now_unix_secs().saturating_add(3600);
+            let s1 = dir_stat_cache::listing_at(rs.as_std_path(), future_now).unwrap();
+            let s2 = dir_stat_cache::listing_at(rs.as_std_path(), future_now).unwrap();
+            assert!(Arc::ptr_eq(&s1, &s2), "non-racy dir must hit cache");
+            assert!(dir_stat_cache::is_cached(rs.as_std_path()));
+
+            // Symlinked `.cargo/config.toml` and symlinked `.cargo` dir fail
+            // closed to live `abs.exists()` even while `rs/` is cached.
+            let ext_cfg = root.join("external_cargo_cfg");
+            std::os::unix::fs::symlink(&ext_cfg, rs.join(".cargo/config.toml")).unwrap();
+            assert!(dir_stat_cache::listing_at(rs.as_std_path(), future_now).is_some());
+            assert!(
+                dir_stat_cache::listing_at(rs.join(".cargo").as_std_path(), future_now).is_some()
+            );
+            let obs3 = observations(&root, &adapter, &unit_a).unwrap();
+            assert_eq!(
+                find(&obs3, "demo/rs/.cargo/config.toml"),
+                Some(&Observation::Probe)
+            );
+
+            std::fs::write(&ext_cfg, "[build]\n").unwrap();
+            let obs4 = observations(&root, &adapter, &unit_b).unwrap();
+            assert_eq!(
+                find(&obs4, "demo/rs/.cargo/config.toml"),
+                Some(&Observation::Read)
+            );
+
+            std::fs::remove_file(&ext_cfg).unwrap();
+            let obs5 = observations(&root, &adapter, &unit_a).unwrap();
+            assert_eq!(
+                find(&obs5, "demo/rs/.cargo/config.toml"),
+                Some(&Observation::Probe)
+            );
+
+            // Regular file where `.cargo` dir would be must report Probe for `.cargo/config.toml`.
+            std::fs::remove_dir_all(rs.join(".cargo")).unwrap();
+            write(&root, "demo/rs/.cargo", "not a dir\n");
+            let obs6 = observations(&root, &adapter, &unit_a).unwrap();
+            assert_eq!(
+                find(&obs6, "demo/rs/.cargo/config.toml"),
+                Some(&Observation::Probe)
+            );
+        }
+    }
+
+    #[test]
+    fn pytest_dir_stat_cache_hits_invalidation_racy_and_symlinks() {
+        let (_t, root) = tmp_repo();
+        write(
+            &root,
+            "demo/py/pyproject.toml",
+            "[project]\nname = \"py\"\n",
+        );
+        write(&root, "demo/py/uv.lock", "version = 1\n");
+        write(&root, "demo/py/tests/test_a.py", "def test_a(): pass\n");
+        write(&root, "demo/py/tests/test_b.py", "def test_b(): pass\n");
+
+        let py = root.join("demo/py");
+        let tests_dir = py.join("tests");
+        let test_a = tests_dir.join("test_a.py");
+        let test_b = tests_dir.join("test_b.py");
+        let adapter = vci_adapter::PytestAdapter::new(&py);
+
+        let obs0 = observations(&root, &adapter, &test_a).unwrap();
+        assert_eq!(find(&obs0, "demo/py/uv.toml"), Some(&Observation::Probe));
+        assert_eq!(
+            find(&obs0, "demo/py/tests/conftest.py"),
+            Some(&Observation::Probe)
+        );
+        assert_eq!(
+            find(&obs0, "demo/py/tests/pytest.toml"),
+            Some(&Observation::Probe)
+        );
+        #[cfg(unix)]
+        {
+            assert!(!dir_stat_cache::is_cached(py.as_std_path()));
+            assert!(!dir_stat_cache::is_cached(tests_dir.as_std_path()));
+        }
+
+        // Same-second create & delete must be observed immediately.
+        write(&root, "demo/py/uv.toml", "");
+        write(&root, "demo/py/tests/conftest.py", "");
+        write(&root, "demo/py/tests/pytest.toml", "");
+        let obs1 = observations(&root, &adapter, &test_b).unwrap();
+        assert_eq!(find(&obs1, "demo/py/uv.toml"), Some(&Observation::Read));
+        assert_eq!(
+            find(&obs1, "demo/py/tests/conftest.py"),
+            Some(&Observation::Read)
+        );
+        assert_eq!(
+            find(&obs1, "demo/py/tests/pytest.toml"),
+            Some(&Observation::Read)
+        );
+
+        std::fs::remove_file(py.join("uv.toml")).unwrap();
+        std::fs::remove_file(tests_dir.join("conftest.py")).unwrap();
+        std::fs::remove_file(tests_dir.join("pytest.toml")).unwrap();
+        let obs2 = observations(&root, &adapter, &test_a).unwrap();
+        assert_eq!(find(&obs2, "demo/py/uv.toml"), Some(&Observation::Probe));
+        assert_eq!(
+            find(&obs2, "demo/py/tests/conftest.py"),
+            Some(&Observation::Probe)
+        );
+        assert_eq!(
+            find(&obs2, "demo/py/tests/pytest.toml"),
+            Some(&Observation::Probe)
+        );
+
+        #[cfg(unix)]
+        {
+            let future_now = dir_stat_cache::now_unix_secs().saturating_add(3600);
+            let s1 = dir_stat_cache::listing_at(tests_dir.as_std_path(), future_now).unwrap();
+            let s2 = dir_stat_cache::listing_at(tests_dir.as_std_path(), future_now).unwrap();
+            assert!(Arc::ptr_eq(&s1, &s2));
+
+            let ext_conftest = root.join("external_conftest.py");
+            std::os::unix::fs::symlink(&ext_conftest, tests_dir.join("conftest.py")).unwrap();
+            assert!(dir_stat_cache::listing_at(tests_dir.as_std_path(), future_now).is_some());
+            let obs3 = observations(&root, &adapter, &test_a).unwrap();
+            assert_eq!(
+                find(&obs3, "demo/py/tests/conftest.py"),
+                Some(&Observation::Probe)
+            );
+
+            std::fs::write(&ext_conftest, "# conftest\n").unwrap();
+            let obs4 = observations(&root, &adapter, &test_b).unwrap();
+            assert_eq!(
+                find(&obs4, "demo/py/tests/conftest.py"),
+                Some(&Observation::Read)
+            );
+
+            std::fs::remove_file(&ext_conftest).unwrap();
+            let obs5 = observations(&root, &adapter, &test_a).unwrap();
+            assert_eq!(
+                find(&obs5, "demo/py/tests/conftest.py"),
+                Some(&Observation::Probe)
+            );
+        }
+    }
+
+    #[test]
+    fn go_dir_stat_cache_hits_invalidation_racy_and_vendor_filter() {
+        let (_t, root) = tmp_repo();
+        write(&root, "demo/go/go.mod", "module example.com/go\n");
+        write(&root, "demo/go/go.sum", "");
+        write(&root, "demo/go/a/a_test.go", "package a\n");
+
+        let go = root.join("demo/go");
+        let pkg_a = go.join("a");
+        let adapter = vci_adapter::GoAdapter::new(&go);
+
+        let obs0 = observations(&root, &adapter, &pkg_a).unwrap();
+        assert_eq!(find(&obs0, "demo/go/go.mod"), Some(&Observation::Read));
+        assert_eq!(find(&obs0, "demo/go.work"), Some(&Observation::Probe));
+        assert_eq!(
+            find(&obs0, "demo/go/vendor/modules.txt"),
+            Some(&Observation::Probe)
+        );
+        #[cfg(unix)]
+        assert!(!dir_stat_cache::is_cached(go.as_std_path()));
+
+        // Create `vendor/modules.txt` and `demo/go.work`, verify immediate Read,
+        // and verify `vendor/` is never read_dir-cached by `dir_stat_cache`.
+        write(&root, "demo/go/vendor/modules.txt", "# modules\n");
+        write(&root, "demo/go.work", "go 1.26.0\n");
+        let obs1 = observations(&root, &adapter, &pkg_a).unwrap();
+        assert_eq!(
+            find(&obs1, "demo/go/vendor/modules.txt"),
+            Some(&Observation::Read)
+        );
+        assert_eq!(find(&obs1, "demo/go.work"), Some(&Observation::Read));
+        #[cfg(unix)]
+        assert!(
+            !dir_stat_cache::is_cached(go.join("vendor").as_std_path()),
+            "vendor/ must not be read_dir-cached"
+        );
+
+        std::fs::remove_file(go.join("vendor/modules.txt")).unwrap();
+        std::fs::remove_file(root.join("demo/go.work")).unwrap();
+        let obs2 = observations(&root, &adapter, &pkg_a).unwrap();
+        assert_eq!(
+            find(&obs2, "demo/go/vendor/modules.txt"),
+            Some(&Observation::Probe)
+        );
+        assert_eq!(find(&obs2, "demo/go.work"), Some(&Observation::Probe));
+
+        #[cfg(unix)]
+        {
+            let future_now = dir_stat_cache::now_unix_secs().saturating_add(3600);
+            let s1 = dir_stat_cache::listing_at(go.as_std_path(), future_now).unwrap();
+            let s2 = dir_stat_cache::listing_at(go.as_std_path(), future_now).unwrap();
+            assert!(Arc::ptr_eq(&s1, &s2));
+
+            let ext_work = root.join("external_go_work");
+            std::os::unix::fs::symlink(&ext_work, go.join("go.work")).unwrap();
+            assert!(dir_stat_cache::listing_at(go.as_std_path(), future_now).is_some());
+            let obs3 = observations(&root, &adapter, &pkg_a).unwrap();
+            assert_eq!(find(&obs3, "demo/go/go.work"), Some(&Observation::Probe));
+
+            std::fs::write(&ext_work, "go 1.26.0\n").unwrap();
+            let obs4 = observations(&root, &adapter, &pkg_a).unwrap();
+            assert_eq!(find(&obs4, "demo/go/go.work"), Some(&Observation::Read));
+        }
+    }
+
+    #[test]
+    fn vitest_dir_stat_cache_and_config_read_cache_invalidation() {
+        let (_t, root) = tmp_repo();
+        write(&root, "package.json", r#"{"name":"web"}"#);
+        write(
+            &root,
+            "vitest.config.ts",
+            "export default { test: { setupFiles: ['./setup'] } };\n",
+        );
+        write(&root, "setup.ts", "export {};\n");
+        write(&root, "tsconfig.json", r#"{ "extends": "./base.json" }"#);
+        write(&root, "base.json", "{}");
+        write(&root, "src/a.test.ts", "export {};\n");
+        write(&root, "src/b.test.ts", "export {};\n");
+
+        let adapter = vci_adapter::VitestAdapter::new(&root);
+        let test_a = root.join("src/a.test.ts");
+        let test_b = root.join("src/b.test.ts");
+        let cfg = root.join("vitest.config.ts");
+        let ts = root.join("tsconfig.json");
+
+        // Fresh temp files/dirs are racy: not cached across calls.
+        let obs0 = observations(&root, &adapter, &test_a).unwrap();
+        assert_eq!(find(&obs0, "setup.ts"), Some(&Observation::Read));
+        assert_eq!(find(&obs0, "base.json"), Some(&Observation::Read));
+        assert_eq!(find(&obs0, "pnpm-lock.yaml"), Some(&Observation::Probe));
+        assert_eq!(
+            find(&obs0, "src/__snapshots__/a.test.ts.snap"),
+            Some(&Observation::Probe)
+        );
+        #[cfg(unix)]
+        {
+            assert!(!dir_stat_cache::is_cached(root.as_std_path()));
+            assert!(!dir_stat_cache::is_config_refs_cached(cfg.as_std_path()));
+            assert!(!dir_stat_cache::is_tsconfig_cached(ts.as_std_path()));
+        }
+
+        // Same-second edits to vitest.config.ts, tsconfig.json, lockfile, and snapshot
+        // must be reflected immediately.
+        write(&root, "other.ts", "export {};\n");
+        write(&root, "base2.json", "{}");
+        write(
+            &root,
+            "vitest.config.ts",
+            "export default { test: { setupFiles: ['./other'] } };\n",
+        );
+        write(&root, "tsconfig.json", r#"{ "extends": "./base2.json" }"#);
+        write(&root, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        write(&root, "src/__snapshots__/a.test.ts.snap", "// snap\n");
+        let obs1 = observations(&root, &adapter, &test_a).unwrap();
+        assert_eq!(find(&obs1, "other.ts"), Some(&Observation::Read));
+        assert_eq!(find(&obs1, "setup.ts"), None);
+        assert_eq!(find(&obs1, "base2.json"), Some(&Observation::Read));
+        assert_eq!(find(&obs1, "base.json"), None);
+        assert_eq!(find(&obs1, "pnpm-lock.yaml"), Some(&Observation::Read));
+        assert_eq!(
+            find(&obs1, "src/__snapshots__/a.test.ts.snap"),
+            Some(&Observation::Read)
+        );
+
+        #[cfg(unix)]
+        {
+            // Non-racy cache hit verification for both config_refs and tsconfig caches,
+            // plus invalidation when file fingerprint (`len`/`mtime`/`ctime`) changes.
+            let future_now = dir_stat_cache::now_unix_secs().saturating_add(3600);
+            let l1 = dir_stat_cache::read_relative_literals(cfg.as_std_path(), future_now).unwrap();
+            let l2 = dir_stat_cache::read_relative_literals(cfg.as_std_path(), future_now).unwrap();
+            assert!(Arc::ptr_eq(&l1, &l2), "non-racy config_refs must hit cache");
+            assert!(dir_stat_cache::is_config_refs_cached(cfg.as_std_path()));
+
+            let t1 = dir_stat_cache::read_tsconfig_extends(&ts, future_now).unwrap();
+            let t2 = dir_stat_cache::read_tsconfig_extends(&ts, future_now).unwrap();
+            assert!(Arc::ptr_eq(&t1, &t2), "non-racy tsconfig must hit cache");
+            assert!(dir_stat_cache::is_tsconfig_cached(ts.as_std_path()));
+
+            // Mutate contents (different length guarantees immediate FileFingerprint mismatch).
+            write(
+                &root,
+                "vitest.config.ts",
+                "export default { test: { setupFiles: ['./setup', './other'] } };\n",
+            );
+            write(
+                &root,
+                "tsconfig.json",
+                r#"{ "extends": ["./base.json", "./base2.json"] }"#,
+            );
+            let l3 = dir_stat_cache::read_relative_literals(cfg.as_std_path(), future_now).unwrap();
+            assert!(!Arc::ptr_eq(&l2, &l3));
+            assert_eq!(l3.as_ref(), ["./setup", "./other"]);
+
+            let t3 = dir_stat_cache::read_tsconfig_extends(&ts, future_now).unwrap();
+            assert!(!Arc::ptr_eq(&t2, &t3));
+            assert_eq!(t3.as_ref(), ["./base.json", "./base2.json"]);
+
+            let obs2 = observations(&root, &adapter, &test_b).unwrap();
+            assert_eq!(find(&obs2, "setup.ts"), Some(&Observation::Read));
+            assert_eq!(find(&obs2, "other.ts"), Some(&Observation::Read));
+            assert_eq!(find(&obs2, "base.json"), Some(&Observation::Read));
+            assert_eq!(find(&obs2, "base2.json"), Some(&Observation::Read));
+            assert_eq!(
+                find(&obs2, "src/__snapshots__/b.test.ts.snap"),
+                Some(&Observation::Probe)
+            );
+        }
+    }
+
+    #[test]
+    fn node_test_dir_stat_cache_patches_and_symlinks() {
+        let (_t, root) = tmp_repo();
+        write(&root, "package.json", r#"{"name":"root"}"#);
+        write(
+            &root,
+            "web/package.json",
+            r#"{"scripts":{"test":"node --test"}}"#,
+        );
+        write(&root, "web/a.test.mjs", "");
+
+        let web = root.join("web");
+        let test_a = web.join("a.test.mjs");
+        let adapter = vci_adapter::NodeTestAdapter::new(&web);
+
+        let obs0 = observations(&root, &adapter, &test_a).unwrap();
+        assert_eq!(find(&obs0, "patches"), Some(&Observation::Probe));
+        assert_eq!(find(&obs0, "web/patches"), Some(&Observation::Probe));
+        assert_eq!(
+            find(&obs0, "web/a.test.mjs.snapshot"),
+            Some(&Observation::Probe)
+        );
+
+        // Creating a patches directory must switch from Probe to ReadDir + Read.
+        write(&root, "web/patches/pkg+1.0.0.patch", "--- a\n+++ b\n");
+        let obs1 = observations(&root, &adapter, &test_a).unwrap();
+        assert_eq!(find(&obs1, "web/patches"), Some(&Observation::ReadDir));
+        assert_eq!(
+            find(&obs1, "web/patches/pkg+1.0.0.patch"),
+            Some(&Observation::Read)
+        );
+
+        // Replacing patches directory with a regular file flips it to Read (not ReadDir).
+        std::fs::remove_dir_all(web.join("patches")).unwrap();
+        write(&root, "web/patches", "file\n");
+        let obs2 = observations(&root, &adapter, &test_a).unwrap();
+        assert_eq!(find(&obs2, "web/patches"), Some(&Observation::Read));
+
+        // Deleting flips back to Probe.
+        std::fs::remove_file(web.join("patches")).unwrap();
+        let obs3 = observations(&root, &adapter, &test_a).unwrap();
+        assert_eq!(find(&obs3, "web/patches"), Some(&Observation::Probe));
+
+        #[cfg(unix)]
+        {
+            // Symlink at `patches` is NOT traversed as ReadDir (matching symlink_metadata):
+            // dangling -> Probe, live -> Read, even when parent dir is cached.
+            let future_now = dir_stat_cache::now_unix_secs().saturating_add(3600);
+            let ext_patches = root.join("external_patches");
+            std::os::unix::fs::symlink(&ext_patches, web.join("patches")).unwrap();
+            assert!(dir_stat_cache::listing_at(web.as_std_path(), future_now).is_some());
+            let obs4 = observations(&root, &adapter, &test_a).unwrap();
+            assert_eq!(find(&obs4, "web/patches"), Some(&Observation::Probe));
+
+            std::fs::create_dir_all(&ext_patches).unwrap();
+            let obs5 = observations(&root, &adapter, &test_a).unwrap();
+            assert_eq!(find(&obs5, "web/patches"), Some(&Observation::Read));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_and_config_singleflight_coalesce_parallel_misses() {
+        let (_t, root) = tmp_repo();
+        write(&root, "package.json", r#"{"name":"web"}"#);
+        write(
+            &root,
+            "vitest.config.ts",
+            "export default { test: { setupFiles: ['./setup'] } };\n",
+        );
+        write(&root, "setup.ts", "export {};\n");
+        let cfg = root.join("vitest.config.ts");
+        let future_now = dir_stat_cache::now_unix_secs().saturating_add(3600);
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let b = Arc::clone(&barrier);
+            let dir_p = root.as_std_path().to_path_buf();
+            let cfg_p = cfg.as_std_path().to_path_buf();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let snap = dir_stat_cache::listing_at(&dir_p, future_now).unwrap();
+                let lits = dir_stat_cache::read_relative_literals(&cfg_p, future_now).unwrap();
+                (snap, lits)
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let (first_snap, first_lits) = &results[0];
+        for (snap, lits) in &results[1..] {
+            assert!(
+                Arc::ptr_eq(first_snap, snap),
+                "all parallel threads must share coalesced dir snapshot"
+            );
+            assert!(
+                Arc::ptr_eq(first_lits, lits),
+                "all parallel threads must share coalesced config_refs"
+            );
+        }
+        assert_eq!(first_lits.as_ref(), ["./setup"]);
     }
 }
