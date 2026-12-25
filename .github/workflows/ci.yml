@@ -2820,13 +2820,16 @@ jobs:
           # Partition the 20 libSQL tests in one --list pass into balanced LPT
           # buckets so heavy tests (supersedes_and_prunes, runs_plans_and_explains,
           # write-block admin sqld) start at t=0 rather than trailing alphabetically
-          # behind fast tests.
+          # behind fast tests. Pair unreachable_libsql_fails_open_and_keeps_its_tokens
+          # onto the timeout worker (which otherwise idles after ~11s) so mid drops
+          # from 6 tests to 5.
           python3 - "$bin" "$bucket_dir" "$timeout_test" "$warm_skip" <<'PY'
           import os, subprocess, sys
 
           exe, bucket_dir, timeout_test, warm_skip = sys.argv[1:5]
           out = subprocess.check_output([exe, "--list"], text=True)
           libsql_extra = {"a_shared_input_manifest_the_store_refuses_is_not_relied_on"}
+          timeout_tail = "unreachable_libsql_fails_open_and_keeps_its_tokens"
           heavy = {
               "libsql_remote_supersedes_and_prunes",
               "libsql_replica_supersedes_and_prunes",
@@ -2834,13 +2837,12 @@ jobs:
           }
           mid = {
               "a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code",
-              "unreachable_libsql_fails_open_and_keeps_its_tokens",
               "libsql_supersedes_and_prunes",
               "libsql_remote_runs_plans_and_explains",
               "libsql_replica_runs_plans_and_explains",
               "libsql_runs_plans_and_explains",
           }
-          buckets = {"heavy": [], "mid": [], "fast": []}
+          buckets = {"timeout": [timeout_test], "heavy": [], "mid": [], "fast": []}
           for line in out.splitlines():
               if not line.endswith(": test"):
                   continue
@@ -2849,7 +2851,9 @@ jobs:
                   continue
               if name == timeout_test or (warm_skip and name == warm_skip):
                   continue
-              if name in heavy:
+              if name == timeout_tail:
+                  buckets["timeout"].append(name)
+              elif name in heavy:
                   buckets["heavy"].append(name)
               elif name in mid:
                   buckets["mid"].append(name)
@@ -2861,11 +2865,12 @@ jobs:
                       f.write(item + "\n")
           PY
 
+          mapfile -t timeout_bucket < "$bucket_dir/timeout"
           mapfile -t heavy < "$bucket_dir/heavy"
           mapfile -t mid < "$bucket_dir/mid"
           mapfile -t fast < "$bucket_dir/fast"
 
-          "$bin" --exact "$timeout_test" --test-threads=1 >"$out_timeout" 2>&1 &
+          "$bin" --exact "${timeout_bucket[@]}" --test-threads=1 >"$out_timeout" 2>&1 &
           p_timeout=$!
           p_heavy=""
           if [ "${#heavy[@]}" -gt 0 ]; then
