@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
-use crate::pytest::PYTEST_CONFIG_NAMES as CONFIG_NAMES;
+use crate::pytest::{ConfigDirLookup, ConfigEntryPresence, PYTEST_CONFIG_NAMES as CONFIG_NAMES};
 
 /// Optional hook for sharing a pre-parsed `pyproject.toml` TOML table with the
 /// caller (e.g. `PytestAdapter`) so `list_test_files` and `probe_cache_keys`
@@ -402,13 +402,14 @@ pub(crate) fn list(
     project_dir: &Utf8Path,
     pytest_addopts: Option<&str>,
 ) -> Result<Vec<Utf8PathBuf>, String> {
-    list_with_pyproject_loader(project_dir, pytest_addopts, None)
+    list_with_loaders(project_dir, pytest_addopts, None, None)
 }
 
-pub(crate) fn list_with_pyproject_loader(
+pub(crate) fn list_with_loaders(
     project_dir: &Utf8Path,
     pytest_addopts: Option<&str>,
     pyproject_loader: Option<PyprojectTableLoader<'_>>,
+    config_dir_lookup: Option<ConfigDirLookup<'_>>,
 ) -> Result<Vec<Utf8PathBuf>, String> {
     let env = match pytest_addopts.filter(|s| !s.is_empty()) {
         Some(s) => {
@@ -428,7 +429,7 @@ pub(crate) fn list_with_pyproject_loader(
             env.paths.join(" ")
         ));
     }
-    let mut config = locate_config(project_dir, pyproject_loader)?;
+    let mut config = locate_config(project_dir, pyproject_loader, config_dir_lookup)?;
     apply_overrides(&mut config, &env.overrides);
     let ini = match config.args("addopts")? {
         Some(toks) => parse_opts(&toks, project_dir, "addopts")?,
@@ -857,12 +858,22 @@ fn override_(o: &mut Opts, v: &str, what: &str) -> Result<(), String> {
 fn locate_config(
     dir: &Utf8Path,
     pyproject_loader: Option<PyprojectTableLoader<'_>>,
+    config_dir_lookup: Option<ConfigDirLookup<'_>>,
 ) -> Result<Config, String> {
     let mut pyproject: Option<Utf8PathBuf> = None;
     for base in dir.ancestors() {
+        let dir_presence = config_dir_lookup.and_then(|lookup| lookup(base));
         for name in CONFIG_NAMES {
             let p = base.join(name);
-            if !p.is_file() {
+            let is_file = match dir_presence {
+                Some(presence) => match presence.get(name) {
+                    None => false,
+                    Some(ConfigEntryPresence::RegularFile) => true,
+                    Some(ConfigEntryPresence::SymlinkOrOther) => p.is_file(),
+                },
+                None => p.is_file(),
+            };
+            if !is_file {
                 continue;
             }
             if *name == "pyproject.toml" && pyproject.is_none() {
@@ -1881,12 +1892,11 @@ mod tests {
             }
             Ok(None)
         };
-        let listed_via_loader: Vec<String> =
-            list_with_pyproject_loader(&canon, None, Some(&loader))
-                .unwrap()
-                .into_iter()
-                .map(|p| p.strip_prefix(&canon).unwrap().to_string())
-                .collect();
+        let listed_via_loader: Vec<String> = list_with_loaders(&canon, None, Some(&loader), None)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.strip_prefix(&canon).unwrap().to_string())
+            .collect();
         assert_eq!(loader_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(
             listed_via_loader,
