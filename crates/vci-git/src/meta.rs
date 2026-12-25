@@ -581,12 +581,25 @@ CREATE TABLE IF NOT EXISTS tree_stats (
     last_used INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS vci_tree_listing (commit_id TEXT NOT NULL, tree TEXT NOT NULL, listing BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS vci_tree_listing_flags (tree TEXT NOT NULL, clean INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS vci_complete (commit_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS vci_cover (local TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS vci_cover_gone (target_type TEXT NOT NULL, target_value TEXT NOT NULL, key TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS vci_gc_clean (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    state_min_newest INTEGER NOT NULL,
+    grace_min_issued INTEGER NOT NULL,
+    legacy INTEGER NOT NULL,
+    legacy_unread INTEGER NOT NULL,
+    blocked INTEGER NOT NULL,
+    legacy_reads_max INTEGER NOT NULL,
+    clean_max_id INTEGER NOT NULL,
+    clean_row_count INTEGER NOT NULL
+);
 ";
-/// Secondary indexes, cover triggers, and `user_version = 6` matching
-/// `git-meta-lib` 0.1.13's `MIGRATION_1..6` and vci's cover triggers.
+/// Secondary indexes, cover triggers, GC-clean invalidation triggers, and
+/// `user_version = 6` matching `git-meta-lib` 0.1.13's `MIGRATION_1..6` and
+/// vci's auxiliary triggers.
 const GIT_META_SCHEMA_V6_INDEXES_SQL: &str = "
 CREATE INDEX IF NOT EXISTS idx_metadata_target ON metadata(target_type, target_value, key);
 CREATE INDEX IF NOT EXISTS idx_tombstones_target ON tombstones(tombstone_type, target_type, target_value, key);
@@ -607,6 +620,16 @@ CREATE TRIGGER IF NOT EXISTS vci_cover_gone_records AFTER DELETE ON tombstones
 CREATE TRIGGER IF NOT EXISTS vci_cover_other_records AFTER DELETE ON tombstones
   WHEN OLD.tombstone_type != 'metadata'
   BEGIN DELETE FROM vci_cover; END;
+CREATE TRIGGER IF NOT EXISTS vci_gc_clean_del
+  AFTER DELETE ON metadata WHEN EXISTS (SELECT 1 FROM vci_gc_clean)
+  BEGIN DELETE FROM vci_gc_clean; END;
+CREATE TRIGGER IF NOT EXISTS vci_gc_clean_upd
+  AFTER UPDATE ON metadata WHEN EXISTS (SELECT 1 FROM vci_gc_clean)
+  BEGIN DELETE FROM vci_gc_clean; END;
+CREATE TRIGGER IF NOT EXISTS vci_gc_clean_ins
+  AFTER INSERT ON metadata
+  WHEN EXISTS (SELECT 1 FROM vci_gc_clean WHERE NEW.rowid <= clean_max_id)
+  BEGIN DELETE FROM vci_gc_clean; END;
 PRAGMA user_version = 6;
 ";
 /// The lock serializing a repository's fetches and pushes.
@@ -971,8 +994,20 @@ struct BatchConns {
     /// in the same batch) so pure-remove batches never rewrite `metadata_log`
     /// or `idx_metadata_log_timestamp` a second time in `stamp_batch_in_tx`.
     pending_rm_logs: Vec<(String, String, String)>,
+    /// Deferred `vci_gc_clean` stamp recorded while this batch was active with
+    /// zero mutations (`!open`): folded into the immediately following push
+    /// transaction when ended via `finish_without_checkpoint()`, or flushed
+    /// directly on `finish()`/`Drop`.
+    pending_gc_clean: Option<PendingGcClean>,
     /// Why the batch cannot commit: SQLite rolled its transaction back.
     broken: Option<String>,
+}
+
+struct PendingGcClean {
+    db_path: Utf8PathBuf,
+    snap: GcDbSnapshot,
+    removed_count: usize,
+    stamp: GcCleanStamp,
 }
 
 struct BatchSession<'a, 'r> {
@@ -1597,6 +1632,7 @@ impl Drop for PooledRo {
 
 thread_local! {
     static BATCH: std::cell::RefCell<Option<BatchConns>> = const { std::cell::RefCell::new(None) };
+    static PENDING_GC_CLEAN: std::cell::RefCell<Option<(Utf8PathBuf, PendingGcClean)>> = const { std::cell::RefCell::new(None) };
     static RO_SCOPE: std::cell::RefCell<Option<RoScopeState>> = const { std::cell::RefCell::new(None) };
     static SHARED_RO: std::cell::RefCell<Option<CachedRoConn>> = const { std::cell::RefCell::new(None) };
     static SHARED_RW: std::cell::RefCell<Option<CachedRwConn>> = const { std::cell::RefCell::new(None) };
@@ -1605,7 +1641,13 @@ thread_local! {
 /// Evict this thread's idle cached SQLite connections (called when a `Repo`
 /// drops so no fd outlives the repository handle, and before destructive store
 /// operations such as `VACUUM` or `Session::open`).
-pub(crate) fn clear_thread_sqlite_caches_for_root(_root: &Utf8Path) {
+pub(crate) fn clear_thread_sqlite_caches_for_root(root: &Utf8Path) {
+    PENDING_GC_CLEAN.with(|cell| {
+        let mut c = cell.borrow_mut();
+        if c.as_ref().is_some_and(|(r, _)| r == root) {
+            *c = None;
+        }
+    });
     SHARED_RO.with(|cell| {
         *cell.borrow_mut() = None;
     });
@@ -1896,7 +1938,7 @@ impl BatchGuard {
         });
         let Some(BatchConns {
             email,
-            db: Some((path, db)),
+            db,
             session_lock: _session_lock,
             staged,
             open,
@@ -1904,6 +1946,7 @@ impl BatchGuard {
             stamps,
             cover_trigger_dropped,
             pending_rm_logs,
+            pending_gc_clean,
             broken,
             ..
         }) = conns
@@ -1914,8 +1957,28 @@ impl BatchGuard {
             return Err(GitError::Store(why));
         }
         if !open {
+            if let Some(pending) = pending_gc_clean {
+                if let Some((path, db)) = db
+                    && staged.is_none()
+                {
+                    AttestStore::stamp_gc_clean_on_conn(path, db, pending);
+                } else {
+                    AttestStore::stamp_gc_clean_at_path(pending);
+                }
+            } else if let Some((path, db)) = db
+                && staged.is_none()
+            {
+                let _ = db.set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    true,
+                );
+                AttestStore::stash_rw(path, db);
+            }
             return Ok((Vec::new(), BatchCompactOutcome::NeedsStoreCompact(None)));
         }
+        let Some((path, db)) = db else {
+            return Ok((Vec::new(), BatchCompactOutcome::NeedsStoreCompact(None)));
+        };
         let _s = vci_core::span!(
             info,
             "vci.git_meta",
@@ -1942,6 +2005,14 @@ impl BatchGuard {
                 "stamping the {} write(s) of the batch after its commit: {e}; they are stored, but a push that ran during the batch may have left them out",
                 stamps.len()
             ));
+        }
+        if let Some(pending) = pending_gc_clean {
+            let _ = AttestStore::write_gc_clean_on(
+                &db,
+                pending.snap,
+                pending.removed_count,
+                pending.stamp,
+            );
         }
         if let Err(e) = db.execute_batch("COMMIT") {
             let _ = db.execute_batch("ROLLBACK");
@@ -2089,7 +2160,7 @@ impl BatchGuard {
         });
         let Some(BatchConns {
             email,
-            db: Some((path, db)),
+            db,
             session_lock: _session_lock,
             staged,
             open,
@@ -2097,6 +2168,7 @@ impl BatchGuard {
             stamps,
             cover_trigger_dropped,
             pending_rm_logs,
+            pending_gc_clean,
             broken,
             ..
         }) = conns
@@ -2107,7 +2179,28 @@ impl BatchGuard {
             return Err(GitError::Store(why));
         }
         if !open {
-            if staged.is_none() {
+            if let Some(pending) = pending_gc_clean {
+                if !checkpoint {
+                    AttestStore::stash_pending_gc_clean(root, pending);
+                    if let Some((path, db)) = db
+                        && staged.is_none()
+                    {
+                        let _ = db.set_db_config(
+                            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                            true,
+                        );
+                        AttestStore::stash_rw(path, db);
+                    }
+                } else if let Some((path, db)) = db
+                    && staged.is_none()
+                {
+                    AttestStore::stamp_gc_clean_on_conn(path, db, pending);
+                } else {
+                    AttestStore::stamp_gc_clean_at_path(pending);
+                }
+            } else if let Some((path, db)) = db
+                && staged.is_none()
+            {
                 let _ = db.set_db_config(
                     rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
                     true,
@@ -2116,6 +2209,9 @@ impl BatchGuard {
             }
             return Ok(Vec::new());
         }
+        let Some((path, db)) = db else {
+            return Ok(Vec::new());
+        };
         let _s = vci_core::span!(
             info,
             "vci.git_meta",
@@ -2142,6 +2238,14 @@ impl BatchGuard {
                 "stamping the {} write(s) of the batch after its commit: {e}; they are stored, but a push that ran during the batch may have left them out",
                 stamps.len()
             ));
+        }
+        if let Some(pending) = pending_gc_clean {
+            let _ = AttestStore::write_gc_clean_on(
+                &db,
+                pending.snap,
+                pending.removed_count,
+                pending.stamp,
+            );
         }
         if let Err(e) = db.execute_batch("COMMIT") {
             let _ = db.execute_batch("ROLLBACK");
@@ -6478,6 +6582,7 @@ impl<'a> AttestStore<'a> {
             }
             None => {}
         }
+        let _ = Self::take_pending_gc_clean(&root);
         let email = self.config_email();
         // Defer taking/opening the RW SQLite connection until the first write
         // inside `in_batch`. Read-only queries run between `batch()` and the
@@ -6502,6 +6607,7 @@ impl<'a> AttestStore<'a> {
                 stamps: Vec::new(),
                 cover_trigger_dropped: false,
                 pending_rm_logs: Vec::new(),
+                pending_gc_clean: None,
                 broken: None,
             })
         });
@@ -8434,77 +8540,64 @@ impl<'a> AttestStore<'a> {
                 return Ok(());
             }
         }
-        let has_table = db
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vci_gc_clean'",
-                [],
-                |_| Ok(()),
-            )
-            .is_ok();
-        if !has_table {
-            Self::gc_clean_schema(db)?;
-        }
-        db.execute(
-            "INSERT OR REPLACE INTO vci_gc_clean \
+        const INSERT_SQL: &str = "INSERT OR REPLACE INTO vci_gc_clean \
              (id, state_min_newest, grace_min_issued, legacy, legacy_unread, blocked, \
               legacy_reads_max, clean_max_id, clean_row_count) \
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            rusqlite::params![
-                stamp.state_min_newest,
-                stamp.grace_min_issued,
-                stamp.legacy as i64,
-                stamp.legacy_unread as i64,
-                i64::from(stamp.blocked),
-                stamp.legacy_reads_max as i64,
-                cur_max_id,
-                cur_count,
-            ],
-        )?;
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+        let params = rusqlite::params![
+            stamp.state_min_newest,
+            stamp.grace_min_issued,
+            stamp.legacy as i64,
+            stamp.legacy_unread as i64,
+            i64::from(stamp.blocked),
+            stamp.legacy_reads_max as i64,
+            cur_max_id,
+            cur_count,
+        ];
+        if db.execute(INSERT_SQL, params).is_err() {
+            Self::gc_clean_schema(db)?;
+            db.execute(INSERT_SQL, params)?;
+        }
         Ok(())
     }
 
-    /// Record a verified clean GC pass in `vci_gc_clean`, reusing an active
-    /// `BATCH` transaction when one is already open, or using `SHARED_RW` with
-    /// [`Self::checkpoint_rebuildable_markers`] (zero extra fsyncs, `WAL == 0 B`)
-    /// otherwise. Fails closed (skips stamping) if any concurrent write changed
-    /// `metadata` or `metadata_log` since `snap`.
-    pub(crate) fn stamp_gc_clean(
-        &self,
-        snap: GcDbSnapshot,
-        removed_count: usize,
-        stamp: GcCleanStamp,
-    ) {
-        let root = self.repo.root();
-        let handled_in_batch = BATCH.with(|b| {
-            let mut b = b.borrow_mut();
-            let Some(c) = b.as_mut() else {
-                return false;
-            };
-            if c.root != root {
-                return false;
-            }
-            let Some((_, db)) = c.db.as_mut() else {
-                return false;
-            };
-            if c.open {
-                let _ = Self::write_gc_clean_on(db, snap, removed_count, stamp);
-                return true;
-            }
-            false
+    fn stash_pending_gc_clean(root: Utf8PathBuf, pending: PendingGcClean) {
+        PENDING_GC_CLEAN.with(|cell| {
+            *cell.borrow_mut() = Some((root, pending));
         });
-        if handled_in_batch {
-            return;
-        }
-        let Ok(Some((path, mut db))) = self.db_rw() else {
-            return;
-        };
+    }
+
+    fn take_pending_gc_clean(root: &Utf8Path) -> Option<PendingGcClean> {
+        PENDING_GC_CLEAN.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_some_and(|(r, _)| r == root) {
+                slot.take().map(|(_, p)| p)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn stamp_gc_clean_on_conn(
+        path: Utf8PathBuf,
+        mut db: rusqlite::Connection,
+        pending: PendingGcClean,
+    ) {
         let defer_sync = store_sync_mode() == "NORMAL";
         if db.pragma_update(None, "wal_autocheckpoint", 0).is_err() {
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
             Self::stash_rw(path, db);
             return;
         }
         if defer_sync && db.pragma_update(None, "synchronous", "OFF").is_err() {
             let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
             Self::stash_rw(path, db);
             return;
         }
@@ -8515,7 +8608,13 @@ impl<'a> AttestStore<'a> {
                 let pre_state = (!had_prior_wal)
                     .then(|| Self::sqlite_structural_state(&tx))
                     .flatten();
-                let write_ok = Self::write_gc_clean_on(&tx, snap, removed_count, stamp).is_ok();
+                let write_ok = Self::write_gc_clean_on(
+                    &tx,
+                    pending.snap,
+                    pending.removed_count,
+                    pending.stamp,
+                )
+                .is_ok();
                 let post_state = pre_state
                     .is_some()
                     .then(|| Self::sqlite_structural_state(&tx))
@@ -8542,7 +8641,123 @@ impl<'a> AttestStore<'a> {
             let _ = db.pragma_update(None, "synchronous", "NORMAL");
         }
         let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+        let _ = db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
         Self::stash_rw(path, db);
+    }
+
+    fn stamp_gc_clean_at_path(pending: PendingGcClean) {
+        let path = pending.db_path.clone();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return;
+        };
+        Self::clear_ro_scope();
+        let file_id = sqlite_file_id_from_meta(&meta);
+        let cached = SHARED_RW.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let matches = slot
+                .as_ref()
+                .is_some_and(|c| c.path == path && c.file_id == file_id);
+            if matches { slot.take() } else { None }
+        });
+        let conn = if let Some(CachedRwConn { conn, .. }) = cached {
+            let _ = conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                false,
+            );
+            if conn.pragma_update(None, "query_only", false).is_ok()
+                && conn
+                    .pragma_update(None, "synchronous", store_sync_mode())
+                    .is_ok()
+            {
+                Some(conn)
+            } else {
+                None
+            }
+        } else {
+            (|| {
+                let db = rusqlite::Connection::open(&path).ok()?;
+                db.busy_timeout(Duration::from_secs(5)).ok()?;
+                apply_sqlite_mmap(&db);
+                db.pragma_update(None, "synchronous", store_sync_mode())
+                    .ok()?;
+                Some(db)
+            })()
+        };
+        if let Some(db) = conn {
+            Self::stamp_gc_clean_on_conn(path, db, pending);
+        }
+    }
+
+    fn stamp_gc_clean_standalone(
+        &self,
+        snap: GcDbSnapshot,
+        removed_count: usize,
+        stamp: GcCleanStamp,
+    ) {
+        let Ok(Some((path, db))) = self.db_rw() else {
+            return;
+        };
+        Self::stamp_gc_clean_on_conn(
+            path.clone(),
+            db,
+            PendingGcClean {
+                db_path: path,
+                snap,
+                removed_count,
+                stamp,
+            },
+        );
+    }
+
+    /// Record a verified clean GC pass in `vci_gc_clean`, reusing an active
+    /// `BATCH` transaction when one is already open, deferring into the
+    /// enclosing batch (and immediately following push transaction on
+    /// `finish_without_checkpoint`) when `!open`, or using `SHARED_RW` with
+    /// [`Self::checkpoint_rebuildable_markers`] (zero extra fsyncs, `WAL == 0 B`)
+    /// otherwise. Fails closed (skips stamping) if any concurrent write changed
+    /// `metadata` or `metadata_log` since `snap`.
+    pub(crate) fn stamp_gc_clean(
+        &self,
+        snap: GcDbSnapshot,
+        removed_count: usize,
+        stamp: GcCleanStamp,
+    ) {
+        let root = self.repo.root();
+        let Ok(db_path) = self.store_path() else {
+            return;
+        };
+        let handled_in_batch = BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            let Some(c) = b.as_mut() else {
+                return false;
+            };
+            if c.root != root {
+                return false;
+            }
+            if c.open
+                && let Some((_, db)) = c.db.as_mut()
+            {
+                let _ = Self::write_gc_clean_on(db, snap, removed_count, stamp);
+                return true;
+            }
+            if !c.open {
+                c.pending_gc_clean = Some(PendingGcClean {
+                    db_path,
+                    snap,
+                    removed_count,
+                    stamp,
+                });
+                return true;
+            }
+            false
+        });
+        if handled_in_batch {
+            return;
+        }
+        self.stamp_gc_clean_standalone(snap, removed_count, stamp);
     }
 
     fn record_prefetch_stamp(&self, local_commit: &str, pack_sig: &str) {
@@ -8551,11 +8766,19 @@ impl<'a> AttestStore<'a> {
         };
         let defer_sync = store_sync_mode() == "NORMAL";
         if db.pragma_update(None, "wal_autocheckpoint", 0).is_err() {
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
             Self::stash_rw(path, db);
             return;
         }
         if defer_sync && db.pragma_update(None, "synchronous", "OFF").is_err() {
             let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
             Self::stash_rw(path, db);
             return;
         }
@@ -8607,6 +8830,10 @@ impl<'a> AttestStore<'a> {
             let _ = db.pragma_update(None, "synchronous", "NORMAL");
         }
         let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+        let _ = db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
         Self::stash_rw(path, db);
     }
 
@@ -11032,6 +11259,14 @@ impl<'a> AttestStore<'a> {
                 .then(|| Self::sqlite_structural_state(&tx))
                 .flatten();
             if Self::record_post_materialize_meta_in_tx(&tx, complete, covered).is_ok() {
+                if let Some(pending) = Self::take_pending_gc_clean(self.repo.root()) {
+                    let _ = Self::write_gc_clean_on(
+                        &tx,
+                        pending.snap,
+                        pending.removed_count,
+                        pending.stamp,
+                    );
+                }
                 let post_state = pre_state
                     .is_some()
                     .then(|| Self::sqlite_structural_state(&tx))
@@ -11068,9 +11303,13 @@ impl<'a> AttestStore<'a> {
             Self::mark_complete_in_tx(tx, c)?;
         }
         if let Some(c) = covered {
-            Self::cover_schema(tx)?;
-            tx.execute("DELETE FROM vci_cover", [])?;
-            tx.execute("DELETE FROM vci_cover_gone", [])?;
+            if tx.execute("DELETE FROM vci_cover", []).is_err()
+                || tx.execute("DELETE FROM vci_cover_gone", []).is_err()
+            {
+                Self::cover_schema(tx)?;
+                tx.execute("DELETE FROM vci_cover", [])?;
+                tx.execute("DELETE FROM vci_cover_gone", [])?;
+            }
             tx.execute("INSERT INTO vci_cover (local) VALUES (?1)", [c])?;
         }
         Ok(())
@@ -12154,6 +12393,14 @@ impl<'a> AttestStore<'a> {
                         mark_covered.then_some(now),
                     );
                 }
+            }
+            if let Some(pending) = Self::take_pending_gc_clean(self.repo.root()) {
+                let _ = Self::write_gc_clean_on(
+                    &tx,
+                    pending.snap,
+                    pending.removed_count,
+                    pending.stamp,
+                );
             }
             let post_state = pre_state
                 .is_some()
@@ -13388,11 +13635,16 @@ impl<'a> AttestStore<'a> {
     }
 
     fn mark_complete_in_tx(tx: &rusqlite::Connection, commit: &str) -> rusqlite::Result<()> {
-        Self::complete_schema(tx)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO vci_complete (commit_id, at) VALUES (?1, ?2)",
-            rusqlite::params![commit, now_ms()],
-        )?;
+        const UPSERT_SQL: &str =
+            "INSERT OR REPLACE INTO vci_complete (commit_id, at) VALUES (?1, ?2)";
+        let now = now_ms();
+        if tx
+            .execute(UPSERT_SQL, rusqlite::params![commit, now])
+            .is_err()
+        {
+            Self::complete_schema(tx)?;
+            tx.execute(UPSERT_SQL, rusqlite::params![commit, now])?;
+        }
         let count: i64 = tx.query_row("SELECT count(*) FROM vci_complete", [], |r| r.get(0))?;
         if count > 64 {
             // The newest few are what later fetches ask about.
@@ -13406,15 +13658,7 @@ impl<'a> AttestStore<'a> {
     }
 
     fn mark_complete(&self, commit: &str) {
-        let Ok(Some((_, mut db))) = self.db_rw() else {
-            return;
-        };
-        let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
-            return;
-        };
-        if Self::mark_complete_in_tx(&tx, commit).is_ok() {
-            let _ = tx.commit();
-        }
+        self.record_post_materialize_meta_opts(Some(commit), None, true);
     }
 
     fn complete_schema(db: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -14692,14 +14936,30 @@ impl<'a> AttestStore<'a> {
     }
 
     fn save_listing_clean_flag(tx: &rusqlite::Connection, tree: &str, clean: bool) {
-        if tx
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS vci_tree_listing_flags (
-                   tree TEXT NOT NULL, clean INTEGER NOT NULL);",
-            )
-            .is_err()
-        {
-            return;
+        let existing: rusqlite::Result<Option<(String, i64)>> = match tx.query_row(
+            "SELECT tree, clean FROM vci_tree_listing_flags LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        ) {
+            Ok(row) => Ok(Some(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match existing {
+            Ok(Some((t, c))) if clean && t == tree && c == 1 => return,
+            Ok(None) if !clean => return,
+            Ok(_) => {}
+            Err(_) => {
+                if tx
+                    .execute_batch(
+                        "CREATE TABLE IF NOT EXISTS vci_tree_listing_flags (
+                           tree TEXT NOT NULL, clean INTEGER NOT NULL);",
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+            }
         }
         let _ = tx.execute("DELETE FROM vci_tree_listing_flags", []);
         if clean {
@@ -14713,28 +14973,106 @@ impl<'a> AttestStore<'a> {
     /// Keep `tree`'s (`commit`'s) `ls-tree -r -z` listing in the store (see
     /// [`AttestStore::cached_tree_listing`]), replacing the one kept.
     fn store_tree_listing(&self, commit: &str, tree: &str, listing: &[u8], clean: bool) {
-        let Ok(Some((_, mut db))) = self.db_rw() else {
+        let Ok(Some((path, mut db))) = self.db_rw() else {
             return;
         };
-        let has_table: bool = db
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vci_tree_listing')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if !has_table && Self::tree_cache_schema(&db).is_err() {
+        let defer_sync = store_sync_mode() == "NORMAL";
+        if db.pragma_update(None, "wal_autocheckpoint", 0).is_err() {
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
+            Self::stash_rw(path, db);
             return;
         }
-        if let Ok(tx) = db.transaction() {
-            let _ = tx.execute("DELETE FROM vci_tree_listing", []);
-            let _ = tx.execute(
-                "INSERT INTO vci_tree_listing (commit_id, tree, listing) VALUES (?1, ?2, ?3)",
-                rusqlite::params![commit, tree, listing],
+        if defer_sync && db.pragma_update(None, "synchronous", "OFF").is_err() {
+            let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
             );
-            Self::save_listing_clean_flag(&tx, tree, clean);
-            let _ = tx.commit();
+            Self::stash_rw(path, db);
+            return;
         }
+        let wal_path = format!("{path}-wal");
+        let had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+        let committed = {
+            if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                let pre_state = (!had_prior_wal)
+                    .then(|| Self::sqlite_structural_state(&tx))
+                    .flatten();
+                let existing: rusqlite::Result<Option<(String, String)>> = match tx.query_row(
+                    "SELECT commit_id, tree FROM vci_tree_listing LIMIT 1",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                ) {
+                    Ok(row) => Ok(Some(row)),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                let existing = match existing {
+                    Ok(v) => Some(v),
+                    Err(_) => Self::tree_cache_schema(&tx).ok().map(|()| None),
+                };
+                let mut wrote = false;
+                if let Some(existing) = existing {
+                    match existing {
+                        Some((ref at_commit, ref at_tree)) if at_tree == tree => {
+                            let clean_matches = clean == Self::is_listing_marked_clean(&tx, tree);
+                            if at_commit != commit {
+                                let _ = tx.execute(
+                                    "UPDATE vci_tree_listing SET commit_id = ?1",
+                                    [commit],
+                                );
+                                wrote = true;
+                            }
+                            if !clean_matches {
+                                Self::save_listing_clean_flag(&tx, tree, clean);
+                                wrote = true;
+                            }
+                        }
+                        _ => {
+                            let _ = tx.execute("DELETE FROM vci_tree_listing", []);
+                            let _ = tx.execute(
+                                "INSERT INTO vci_tree_listing (commit_id, tree, listing) VALUES (?1, ?2, ?3)",
+                                rusqlite::params![commit, tree, listing],
+                            );
+                            Self::save_listing_clean_flag(&tx, tree, clean);
+                            wrote = true;
+                        }
+                    }
+                }
+                if wrote {
+                    let post_state = pre_state
+                        .is_some()
+                        .then(|| Self::sqlite_structural_state(&tx))
+                        .flatten();
+                    let structural_unchanged = pre_state.is_some() && pre_state == post_state;
+                    tx.commit().ok().map(|()| structural_unchanged)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(structural_unchanged) = committed {
+            Self::checkpoint_rebuildable_markers(
+                &path,
+                &db,
+                defer_sync,
+                had_prior_wal,
+                structural_unchanged,
+            );
+        } else if defer_sync {
+            let _ = db.pragma_update(None, "synchronous", "NORMAL");
+        }
+        let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+        let _ = db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
+        Self::stash_rw(path, db);
     }
 
     fn tree_cache_schema(db: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -18108,7 +18446,7 @@ impl<'a> AttestStore<'a> {
             }
         } else {
             let tip_clean = tip_snap.as_ref().is_some_and(TipKeys::is_all_clean);
-            if !deferred_listing_fresh {
+            if !for_push && !deferred_listing_fresh {
                 if let Some((c, tree, listing)) = deferred_listing.take() {
                     self.store_tree_listing(&c, &tree, &listing, tip_clean);
                 } else if let Some(TipKeys::CleanListing {
@@ -19024,7 +19362,7 @@ impl<'a> AttestStore<'a> {
         let cached = match db {
             Some(conn) => cached_row(conn),
             None => self
-                .db_rw()
+                .db_ro()
                 .ok()
                 .flatten()
                 .and_then(|(_, c)| cached_row(&c)),
@@ -19828,6 +20166,7 @@ impl<'a> AttestStore<'a> {
     /// the `vci_tree_listing` BLOB when its `tree` OID is unchanged, and uses
     /// an O(1) `SELECT EXISTS` probe on `metadata_log` instead of
     /// `ro_modified_keys_since`.
+    #[allow(clippy::too_many_arguments)]
     fn materialize_zero_change_tx(
         &self,
         now: i64,
@@ -19836,6 +20175,8 @@ impl<'a> AttestStore<'a> {
         effective_listing: Option<(&str, &str, &[u8])>,
         mark_complete_oid: Option<&str>,
         covered_oid: Option<&str>,
+        for_push: bool,
+        merged: bool,
     ) -> Result<bool, GitError> {
         let _s = vci_core::span!(debug, "vci.git_meta", op = "materialize.zero_change_tx");
         let (path, mut db, schema_init, _tmp, _session_lock) =
@@ -19857,42 +20198,55 @@ impl<'a> AttestStore<'a> {
         if let Some((c, tree, listing)) = effective_listing
             && (schema_init || Self::tree_cache_schema(&tx).is_ok())
         {
-            let same_tree = !schema_init
-                && tx
-                    .query_row("SELECT tree FROM vci_tree_listing LIMIT 1", [], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .ok()
-                    .as_deref()
-                    == Some(tree);
-            if same_tree {
-                let _ = tx.execute("UPDATE vci_tree_listing SET commit_id = ?1", [c]);
+            let existing: Option<(String, String)> = if schema_init {
+                None
             } else {
-                if !schema_init {
-                    let _ = tx.execute("DELETE FROM vci_tree_listing", []);
+                tx.query_row(
+                    "SELECT commit_id, tree FROM vci_tree_listing LIMIT 1",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .ok()
+            };
+            let same_tree = existing
+                .as_ref()
+                .is_some_and(|(_, at_tree)| at_tree == tree);
+            if same_tree {
+                if existing
+                    .as_ref()
+                    .is_some_and(|(at_commit, _)| at_commit != c)
+                {
+                    let _ = tx.execute("UPDATE vci_tree_listing SET commit_id = ?1", [c]);
                 }
-                let _ = tx.execute(
-                    "INSERT INTO vci_tree_listing (commit_id, tree, listing) VALUES (?1, ?2, ?3)",
-                    rusqlite::params![c, tree, listing],
-                );
-                Self::save_listing_clean_flag(&tx, tree, listing_is_all_clean(listing));
+            } else {
+                // Skip rewriting a multi-page `vci_tree_listing` BLOB during
+                // `vci push` when no authoritative WAL frames are pending:
+                // zero-change (`!merged`) pushes and large (`> 32 KiB`) trees
+                // would otherwise rewrite hundreds of WAL + DB pages and force
+                // a 3-fsync structural checkpoint solely for a rebuildable cache.
+                let skip_blob_rewrite =
+                    for_push && !had_prior_wal && (!merged || listing.len() > 32 * 1024);
+                if !skip_blob_rewrite {
+                    if !schema_init {
+                        let _ = tx.execute("DELETE FROM vci_tree_listing", []);
+                    }
+                    let _ = tx.execute(
+                        "INSERT INTO vci_tree_listing (commit_id, tree, listing) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![c, tree, listing],
+                    );
+                    Self::save_listing_clean_flag(&tx, tree, listing_is_all_clean(listing));
+                }
             }
         }
-        if let Some(c) = mark_complete_oid
-            && (schema_init || Self::complete_schema(&tx).is_ok())
-        {
-            let _ = tx.execute(
-                "INSERT OR REPLACE INTO vci_complete (commit_id, at) VALUES (?1, ?2)",
-                rusqlite::params![c, now],
-            );
+        if let Some(c) = mark_complete_oid {
+            let _ = Self::mark_complete_in_tx(&tx, c);
         }
-        if let Some(c) = covered_oid
-            && (schema_init
-                || (Self::cover_schema(&tx).is_ok()
-                    && tx.execute("DELETE FROM vci_cover", []).is_ok()
-                    && tx.execute("DELETE FROM vci_cover_gone", []).is_ok()))
-        {
-            let _ = tx.execute("INSERT INTO vci_cover (local) VALUES (?1)", [c]);
+        if let Some(c) = covered_oid {
+            let _ = Self::record_post_materialize_meta_in_tx(&tx, None, Some(c));
+        }
+        if let Some(pending) = Self::take_pending_gc_clean(self.repo.root()) {
+            let _ =
+                Self::write_gc_clean_on(&tx, pending.snap, pending.removed_count, pending.stamp);
         }
         let others: bool = if let (Some(_), Some(r_ser)) = (since, serialized_log_rowid) {
             Self::tx_has_metadata_log_after(&tx, &path, r_ser)?
@@ -20073,6 +20427,58 @@ impl<'a> AttestStore<'a> {
         // base of a rewritten history.
         let mut rebased: Option<String> = None;
         let mut merge_meta: Option<DisjointMergeMeta> = None;
+        let serialized_log_rowid = serialized_at_local
+            .filter(|(ser_oid, _)| local.as_deref() == Some(*ser_oid))
+            .map(|(_, r)| r);
+        // Equal-tree zero-change short-circuit: when `local != tip` (e.g. a
+        // rewritten orphan commit or peer commit on the remote whose tree is
+        // byte-for-byte identical to `local`'s), avoid building a merge commit
+        // only for `adopt_equal_tip` to discard it, and skip rewriting a large
+        // `vci_tree_listing` BLOB during `vci push`. Fails closed to
+        // `merge_from_paths` on any un-covered store, non-clean entry, or
+        // tombstone OID mismatch against `held`.
+        if cold_ancestor_ff.is_none()
+            && !cold_from_empty
+            && was_covered
+            && tip_snap.is_all_clean()
+            && let Some(local_oid) = local.as_deref()
+            && local_oid != tip
+            && !self.is_ancestor(local_oid, tip)?
+            && self.commit_tree_oid(local_oid)? == self.commit_tree_oid(tip)?
+            && let Some((_, tree, listing)) = deferred_listing
+                .filter(|(c, _, _)| *c == tip)
+                .or_else(|| tip_snap.as_listing_for(tip))
+            && Self::verify_zero_change_merge(listing, &held)
+        {
+            let mark_complete_oid = (tip_complete || self.known_complete(tip)).then_some(tip);
+            let covered_oid = Some(tip);
+            let effective_listing = Some((tip, tree, listing));
+            let up_to_date = self.materialize_zero_change_tx(
+                now,
+                since,
+                serialized_log_rowid,
+                effective_listing,
+                mark_complete_oid,
+                covered_oid,
+                linear_parent_tip,
+                false,
+            )?;
+            self.cas_ref(local_ref, Some(tip), local_oid, "vci: materialize")?;
+            part("equal-tree zero-change fast-path");
+            return Ok(Some(Materialized {
+                changed: 0,
+                merged: false,
+                promised: 0,
+                without_record: 0,
+                up_to_date,
+                to_commit: tip.to_owned(),
+                parent_is_tip: false,
+                tombstone_count: up_to_date.then_some(held.len()),
+                tombstone_min_ts: up_to_date
+                    .then(|| held.values().map(|t| t.timestamp).min())
+                    .flatten(),
+            }));
+        }
         let (from_commit, mut to_commit, merged) = if cold_ancestor_ff.is_some() {
             (None, tip.to_owned(), false)
         } else {
@@ -20105,9 +20511,6 @@ impl<'a> AttestStore<'a> {
                 },
             }
         };
-        let serialized_log_rowid = serialized_at_local
-            .filter(|(ser_oid, _)| local.as_deref() == Some(*ser_oid))
-            .map(|(_, r)| r);
         part(if merged { "merge commit" } else { "base" });
         // Zero-change merge fast-path: when `merge_disjoint_and_commit` proved
         // `merged_tree == local_tree`, returned `tree_listing` directly from
@@ -20140,6 +20543,8 @@ impl<'a> AttestStore<'a> {
                 effective_listing,
                 mark_complete_oid,
                 covered_oid,
+                linear_parent_tip,
+                true,
             )?;
             if local_oid != to_commit {
                 self.cas_ref(local_ref, Some(&to_commit), local_oid, "vci: materialize")?;
@@ -20428,6 +20833,8 @@ impl<'a> AttestStore<'a> {
                 effective_listing,
                 mark_complete_oid,
                 covered_oid,
+                linear_parent_tip,
+                merged,
             )?;
             if local_oid != to_commit {
                 self.cas_ref(local_ref, Some(&to_commit), local_oid, "vci: materialize")?;
@@ -20722,24 +21129,38 @@ impl<'a> AttestStore<'a> {
                         if let Some((c, tree, listing)) = effective_listing
                             && (schema_init || Self::tree_cache_schema(tx).is_ok())
                         {
-                            let same_tree = !schema_init
-                                && tx
-                                    .query_row(
-                                        "SELECT tree FROM vci_tree_listing LIMIT 1",
-                                        [],
-                                        |r| r.get::<_, String>(0),
-                                    )
-                                    .ok()
-                                    .as_deref()
-                                    == Some(tree);
+                            let existing: Option<(String, String)> = if schema_init {
+                                None
+                            } else {
+                                tx.query_row(
+                                    "SELECT commit_id, tree FROM vci_tree_listing LIMIT 1",
+                                    [],
+                                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                                )
+                                .ok()
+                            };
+                            let same_tree = existing
+                                .as_ref()
+                                .is_some_and(|(_, at_tree)| at_tree == tree);
                             let ok = if same_tree {
-                                let updated = tx
-                                    .execute("UPDATE vci_tree_listing SET commit_id = ?1", [c])
-                                    .is_ok();
+                                let updated = if existing
+                                    .as_ref()
+                                    .is_some_and(|(at_commit, _)| at_commit == c)
+                                {
+                                    true
+                                } else {
+                                    tx.execute("UPDATE vci_tree_listing SET commit_id = ?1", [c])
+                                        .is_ok()
+                                };
                                 if updated && effective_listing_clean {
                                     Self::save_listing_clean_flag(tx, tree, true);
                                 }
                                 updated
+                            } else if linear_parent_tip && listing.len() > 32 * 1024 {
+                                // Skip multi-page `vci_tree_listing` BLOB churn
+                                // during `vci push`; `vci_tree_listing` stays at
+                                // its prior cached commit and refreshes on fetch.
+                                true
                             } else {
                                 if !schema_init {
                                     let _ = tx.execute("DELETE FROM vci_tree_listing", []);
@@ -20762,6 +21183,14 @@ impl<'a> AttestStore<'a> {
                             if ok {
                                 listing_written_in_tx = true;
                             }
+                        }
+                        if let Some(pending) = Self::take_pending_gc_clean(self.repo.root()) {
+                            let _ = Self::write_gc_clean_on(
+                                tx,
+                                pending.snap,
+                                pending.removed_count,
+                                pending.stamp,
+                            );
                         }
                         if !values.is_empty() {
                             // Pre-create `vci_prefetch_stamp` inside this durable
@@ -22673,6 +23102,19 @@ impl<'a> AttestStore<'a> {
         rewrite: Rewrite,
     ) -> Result<PushOutcome, GitError> {
         let _lock = self.exchange_lock()?;
+        struct PendingGcCleanGuard<'a, 'r>(&'a AttestStore<'r>);
+        impl Drop for PendingGcCleanGuard<'_, '_> {
+            fn drop(&mut self) {
+                if let Some(pending) = AttestStore::take_pending_gc_clean(self.0.repo.root()) {
+                    self.0.stamp_gc_clean_standalone(
+                        pending.snap,
+                        pending.removed_count,
+                        pending.stamp,
+                    );
+                }
+            }
+        }
+        let _pending_gc_clean = PendingGcCleanGuard(self);
         let _gix_scope = crate::gix_read::repo_scope(self.repo.root());
         let name = self.ensure_remote(remote)?;
         if self.remotes()?.iter().any(|r| r.0 == name && r.3) {
