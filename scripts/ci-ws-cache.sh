@@ -4,10 +4,10 @@
 # workspace crates stay Fresh across commits and actions/checkout.
 #
 # Usage:
-#   scripts/ci-ws-cache.sh bins-key <prefix> [--cred]
-#   scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git]
-#   scripts/ci-ws-cache.sh restore-mtimes [--vci-git]
-#   scripts/ci-ws-cache.sh save-manifest [--with-cred-crypto|--vci-git]
+#   scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux]
+#   scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux]
+#   scripts/ci-ws-cache.sh restore-mtimes [--vci-git|--unit-linux]
+#   scripts/ci-ws-cache.sh save-manifest [--with-cred-crypto|--vci-git|--unit-linux]
 set -euo pipefail
 
 cmd=${1:-}
@@ -17,20 +17,21 @@ bins_key() {
   local prefix=${1:-}
   local scope=${2:-}
   if [ -z "$prefix" ]; then
-    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred]" >&2
+    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux]" >&2
     exit 2
   fi
 
-  local cred=0
-  if [ "$scope" = "--cred" ]; then
-    cred=1
-  fi
+  local mode="store-cli"
+  case "$scope" in
+    --cred) mode="cred" ;;
+    --unit-linux) mode="unit-linux" ;;
+  esac
 
-  python3 - "$prefix" "$cred" <<'PY'
-import glob, hashlib, os, subprocess, sys
+  python3 - "$prefix" "$mode" <<'PY'
+import hashlib, os, subprocess, sys
 
 prefix = sys.argv[1]
-cred = sys.argv[2] == "1"
+mode = sys.argv[2]
 
 def git_files(paths):
     existing = [p for p in paths if os.path.exists(p)]
@@ -76,32 +77,45 @@ for val in (
     env_h.update(b"\0")
 env_hash = env_h.hexdigest()[:16]
 
-# Every workspace source, manifest, build script, and include_str!/include_bytes!
-# asset that can affect target/debug/vci and the targeted test executable(s).
-paths = [
-    "Cargo.toml",
-    "Cargo.lock",
-    "examples",
-    "js/vitest-plugin/src/node-test/list.js",
-]
-for entry in sorted(os.listdir("crates")):
-    base = os.path.join("crates", entry)
-    for rel in ("Cargo.toml", "build.rs", "src"):
-        cand = os.path.join(base, rel)
-        if os.path.exists(cand):
-            paths.append(cand)
-
-if cred:
-    paths.extend([
-        "crates/vci-store-libsql/tests/libsql.rs",
-        "crates/vci-cli/tests/store_credential.rs",
-        "crates/vci-cli/tests/store_select.rs",
-    ])
+if mode == "unit-linux":
+    paths = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "js/vitest-plugin/src/node-test/list.js",
+    ]
+    for crate in ("vci-core", "vci-adapter"):
+        base = os.path.join("crates", crate)
+        for rel in ("Cargo.toml", "build.rs", "src"):
+            cand = os.path.join(base, rel)
+            if os.path.exists(cand):
+                paths.append(cand)
 else:
-    paths.append("crates/vci-cli/tests/store_backends.rs")
+    # Every workspace source, manifest, build script, and include_str!/include_bytes!
+    # asset that can affect target/debug/vci and the targeted test executable(s).
+    paths = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "examples",
+        "js/vitest-plugin/src/node-test/list.js",
+    ]
+    for entry in sorted(os.listdir("crates")):
+        base = os.path.join("crates", entry)
+        for rel in ("Cargo.toml", "build.rs", "src"):
+            cand = os.path.join(base, rel)
+            if os.path.exists(cand):
+                paths.append(cand)
 
-if os.path.exists("crates/vci-cli/tests/common"):
-    paths.append("crates/vci-cli/tests/common")
+    if mode == "cred":
+        paths.extend([
+            "crates/vci-store-libsql/tests/libsql.rs",
+            "crates/vci-cli/tests/store_credential.rs",
+            "crates/vci-cli/tests/store_select.rs",
+        ])
+    else:
+        paths.append("crates/vci-cli/tests/store_backends.rs")
+
+    if os.path.exists("crates/vci-cli/tests/common"):
+        paths.append("crates/vci-cli/tests/common")
 
 src_inputs = git_files(paths)
 src_hash = hash_files(src_inputs)
@@ -116,19 +130,20 @@ prepare_cache() {
   local prefix=${1:-}
   local scope=${2:-}
   if [ -z "$prefix" ]; then
-    echo "usage: scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git]" >&2
+    echo "usage: scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux]" >&2
     exit 2
   fi
 
-  local vci_git=0
-  if [ "$scope" = "--vci-git" ]; then
-    vci_git=1
-  fi
+  local mode="all"
+  case "$scope" in
+    --vci-git) mode="vci-git" ;;
+    --unit-linux) mode="unit-linux" ;;
+  esac
 
   # Remove any stale workspace artifacts restored by Swatinem/rust-cache so
   # the workspace cache overlay restores a single clean generation without
   # old-hash leftovers.
-  if [ "$vci_git" -eq 1 ]; then
+  if [ "$mode" = "vci-git" ]; then
     rm -rf \
       target/debug/build/vci-core \
       target/debug/build/vci-store \
@@ -146,12 +161,26 @@ prepare_cache() {
       target/debug/.fingerprint/vci-store-* \
       target/debug/.fingerprint/vci-git-* \
       "$MANIFEST"
+  elif [ "$mode" = "unit-linux" ]; then
+    rm -rf \
+      target/debug/.vci-ci-unit-* \
+      target/debug/build/vci-core \
+      target/debug/build/vci-adapter \
+      target/debug/deps/libvci_core* \
+      target/debug/deps/libvci_adapter* \
+      target/debug/deps/vci_core-* \
+      target/debug/deps/vci_adapter-* \
+      target/debug/.fingerprint/vci-core-* \
+      target/debug/.fingerprint/vci-adapter-* \
+      target/debug/incremental \
+      "$MANIFEST"
   else
     rm -rf \
       target/debug/vci \
       target/debug/vci.d \
       target/debug/.vci-ci-store-backends \
       target/debug/.vci-ci-cred-* \
+      target/debug/.vci-ci-unit-* \
       target/debug/build/vci-* \
       target/debug/deps/vci-* \
       target/debug/deps/vci_* \
@@ -167,11 +196,11 @@ prepare_cache() {
       "$MANIFEST"
   fi
 
-  python3 - "$prefix" "$vci_git" <<'PY'
+  python3 - "$prefix" "$mode" <<'PY'
 import hashlib, os, subprocess, sys
 
 prefix = sys.argv[1]
-vci_git = sys.argv[2] == "1"
+mode = sys.argv[2]
 
 def git_files(paths):
     out = subprocess.check_output(
@@ -208,7 +237,7 @@ env_h.update(os.environ.get("CARGO_PROFILE_TEST_DEBUG", "").encode())
 env_hash = env_h.hexdigest()[:16]
 
 lock_inputs = ["Cargo.toml", "Cargo.lock"]
-if vci_git:
+if mode == "vci-git":
     for crate in ("vci-core", "vci-store", "vci-git"):
         manifest = os.path.join("crates", crate, "Cargo.toml")
         if os.path.isfile(manifest):
@@ -219,6 +248,18 @@ if vci_git:
         "crates/vci-core",
         "crates/vci-store",
         "crates/vci-git",
+    ])
+elif mode == "unit-linux":
+    for crate in ("vci-core", "vci-adapter"):
+        manifest = os.path.join("crates", crate, "Cargo.toml")
+        if os.path.isfile(manifest):
+            lock_inputs.append(manifest)
+    src_inputs = git_files([
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/vci-core",
+        "crates/vci-adapter",
+        "js/vitest-plugin/src/node-test/list.js",
     ])
 else:
     for entry in sorted(os.listdir("crates")):
@@ -244,21 +285,22 @@ PY
 }
 
 restore_mtimes() {
-  local vci_git=0
-  if [ "${1:-}" = "--vci-git" ]; then
-    vci_git=1
-  fi
+  local mode="all"
+  case "${1:-}" in
+    --vci-git) mode="vci-git" ;;
+    --unit-linux) mode="unit-linux" ;;
+  esac
 
   if [ ! -f "$MANIFEST" ]; then
     echo "ci-ws-cache: no workspace source manifest (cold workspace build)"
     return 0
   fi
 
-  python3 - "$MANIFEST" "$vci_git" <<'PY'
+  python3 - "$MANIFEST" "$mode" <<'PY'
 import hashlib, os, subprocess, sys, time
 
 manifest = sys.argv[1]
-vci_git = sys.argv[2] == "1"
+mode = sys.argv[2]
 saved_src = {}
 saved_art = {}
 max_ns = 0
@@ -286,11 +328,12 @@ for rel, ns in saved_art.items():
         os.utime(rel, ns=(ns, ns))
         art_restored += 1
 
-git_scope = (
-    ["Cargo.toml", "Cargo.lock", "crates/vci-core", "crates/vci-store", "crates/vci-git"]
-    if vci_git
-    else ["Cargo.toml", "Cargo.lock", "crates", "examples", "js/vitest-plugin/src/node-test/list.js"]
-)
+if mode == "vci-git":
+    git_scope = ["Cargo.toml", "Cargo.lock", "crates/vci-core", "crates/vci-store", "crates/vci-git"]
+elif mode == "unit-linux":
+    git_scope = ["Cargo.toml", "Cargo.lock", "crates/vci-core", "crates/vci-adapter", "js/vitest-plugin/src/node-test/list.js"]
+else:
+    git_scope = ["Cargo.toml", "Cargo.lock", "crates", "examples", "js/vitest-plugin/src/node-test/list.js"]
 out = subprocess.check_output([
     "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
     *git_scope,
@@ -347,20 +390,21 @@ PY
 
 save_manifest() {
   local with_cred_crypto=0
-  local vci_git=0
+  local mode="all"
   for arg in "$@"; do
     case "$arg" in
       --with-cred-crypto) with_cred_crypto=1 ;;
-      --vci-git) vci_git=1 ;;
+      --vci-git) mode="vci-git" ;;
+      --unit-linux) mode="unit-linux" ;;
     esac
   done
 
-  python3 - "$MANIFEST" "$with_cred_crypto" "$vci_git" <<'PY'
+  python3 - "$MANIFEST" "$with_cred_crypto" "$mode" <<'PY'
 import glob, hashlib, os, subprocess, sys
 
 manifest = sys.argv[1]
 with_cred_crypto = sys.argv[2] == "1"
-vci_git = sys.argv[3] == "1"
+mode = sys.argv[3]
 repo_root = os.path.realpath(".")
 
 def parse_dep_file(path):
@@ -392,18 +436,19 @@ def parse_dep_file(path):
             deps.append("".join(tok))
     return deps
 
-git_scope = (
-    ["Cargo.toml", "Cargo.lock", "crates/vci-core", "crates/vci-store", "crates/vci-git"]
-    if vci_git
-    else ["Cargo.toml", "Cargo.lock", "crates", "examples", "js/vitest-plugin/src/node-test/list.js"]
-)
+if mode == "vci-git":
+    git_scope = ["Cargo.toml", "Cargo.lock", "crates/vci-core", "crates/vci-store", "crates/vci-git"]
+elif mode == "unit-linux":
+    git_scope = ["Cargo.toml", "Cargo.lock", "crates/vci-core", "crates/vci-adapter", "js/vitest-plugin/src/node-test/list.js"]
+else:
+    git_scope = ["Cargo.toml", "Cargo.lock", "crates", "examples", "js/vitest-plugin/src/node-test/list.js"]
 out = subprocess.check_output([
     "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
     *git_scope,
 ])
 src_files = {p.decode() for p in out.split(b"\0") if p}
 
-if vci_git:
+if mode == "vci-git":
     dep_files = set(
         glob.glob("target/debug/deps/libvci_core*.d")
         + glob.glob("target/debug/deps/libvci_store*.d")
@@ -419,6 +464,17 @@ if vci_git:
         glob.glob("target/debug/build/vci-core")
         + glob.glob("target/debug/build/vci-store")
         + glob.glob("target/debug/build/vci-git")
+    )
+elif mode == "unit-linux":
+    dep_files = set(
+        glob.glob("target/debug/deps/libvci_core*.d")
+        + glob.glob("target/debug/deps/libvci_adapter*.d")
+        + glob.glob("target/debug/deps/vci_core-*.d")
+        + glob.glob("target/debug/deps/vci_adapter-*.d")
+    )
+    build_dirs = (
+        glob.glob("target/debug/build/vci-core")
+        + glob.glob("target/debug/build/vci-adapter")
     )
 else:
     dep_files = set(
@@ -460,7 +516,7 @@ for rel in sorted(p for p in src_files if os.path.isfile(p)):
             h.update(chunk)
     lines.append(f"SRC\t{h.hexdigest()}\t{st.st_mtime_ns}\t{rel}\n")
 
-if vci_git:
+if mode == "vci-git":
     file_pats = [
         "target/debug/deps/libvci_core*",
         "target/debug/deps/libvci_store*",
@@ -479,6 +535,19 @@ if vci_git:
         "target/debug/.fingerprint/vci-core-*",
         "target/debug/.fingerprint/vci-store-*",
         "target/debug/.fingerprint/vci-git-*",
+    ]
+elif mode == "unit-linux":
+    file_pats = [
+        "target/debug/deps/libvci_core*",
+        "target/debug/deps/libvci_adapter*",
+        "target/debug/deps/vci_core-*",
+        "target/debug/deps/vci_adapter-*",
+    ]
+    dir_pats = [
+        "target/debug/build/vci-core",
+        "target/debug/build/vci-adapter",
+        "target/debug/.fingerprint/vci-core-*",
+        "target/debug/.fingerprint/vci-adapter-*",
     ]
 else:
     file_pats = [
@@ -562,7 +631,7 @@ case "$cmd" in
     save_manifest "$@"
     ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred]|prepare-cache <prefix> [--vci-git]|restore-mtimes [--vci-git]|save-manifest [--with-cred-crypto|--vci-git]" >&2
+    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux]|prepare-cache <prefix> [--vci-git|--unit-linux]|restore-mtimes [--vci-git|--unit-linux]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux]" >&2
     exit 2
     ;;
 esac

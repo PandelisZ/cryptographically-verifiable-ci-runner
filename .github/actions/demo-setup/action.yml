@@ -9,10 +9,27 @@ runs:
       with:
         version: "0.11.7"
 
+    # Reuse otel-build's cached Go 1.26.2 toolcache + .complete sentinel so
+    # setup-go hits the toolcache directly instead of downloading and copying
+    # thousands of files into /opt/hostedtoolcache on every run.
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ${{ runner.tool_cache }}/go/1.26.2/x64
+          ${{ runner.tool_cache }}/go/1.26.2/x64.complete
+        key: otel-build-go-1.26.2-${{ runner.os }}-${{ runner.arch }}-v1
+
     - uses: actions/setup-go@v5
       with:
         go-version: "1.26.2"
         cache-dependency-path: demo/go-app/go.sum
+
+    # Reuse otel-build's cached Rust 1.95.0 toolchain so dtolnay/rust-toolchain
+    # finds it pre-installed instead of downloading 3 components (~6 s).
+    - uses: actions/cache@v4
+      with:
+        path: ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
+        key: otel-build-rust-1.95.0-${{ runner.os }}-v1
 
     - uses: dtolnay/rust-toolchain@master
       with:
@@ -33,6 +50,15 @@ runs:
     - name: Set up project dependencies
       shell: bash
       run: |
-        (cd demo/pytest-app && uv sync --locked)
-        (cd demo/go-app && go mod download)
-        (cd demo/cargo-app && cargo fetch --locked)
+        set -euo pipefail
+        (cd demo/pytest-app && uv sync --locked) &
+        p_py=$!
+        (cd demo/go-app && go mod download) &
+        p_go=$!
+        (cd demo/cargo-app && cargo fetch --locked) &
+        p_rs=$!
+        fail=0
+        wait "$p_py" || fail=1
+        wait "$p_go" || fail=1
+        wait "$p_rs" || fail=1
+        exit "$fail"
