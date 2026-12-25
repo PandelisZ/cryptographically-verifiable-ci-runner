@@ -4,10 +4,10 @@
 
 use std::collections::HashMap;
 use std::fs::Metadata;
-use std::sync::Mutex;
 
 use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
+use rayon::prelude::*;
 use vci_core::{EntryKind, InputEntry};
 
 /// Directories that are never walked (externals are represented by the
@@ -63,6 +63,58 @@ fn is_in_skipped_dir(rel: &str) -> bool {
 /// other directory: its files can be inputs.
 const GIT_ENTRY: &str = ".git";
 
+/// Filename of a Bryan Ford Cache Directory Tag (`https://bford.info/cachedir/`).
+/// A directory below the root holding a regular `CACHEDIR.TAG` file whose first
+/// 43 bytes match [`CACHEDIR_TAG_SIGNATURE`] (for example Cargo's `target/`,
+/// `target/vci/`, or pytest's `.pytest_cache/`) is recorded for its own
+/// metadata and not walked; any manifest entry inside it fails closed as
+/// [`Unverified::Untracked`].
+const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
+
+/// Standardized 43-byte Bryan Ford `CACHEDIR.TAG` signature header.
+const CACHEDIR_TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// Maximum directory depth at which even a narrow (2+ subdirectory) fanout
+/// runs in parallel; deeper directories fan out only when they have at least
+/// [`PARALLEL_WIDE_SUBDIRS`] subdirectories so small subtrees avoid scheduling
+/// overhead.
+const PARALLEL_MAX_DEPTH: usize = 3;
+const PARALLEL_WIDE_SUBDIRS: usize = 4;
+
+/// Returns `true` only when `dir/CACHEDIR.TAG` is a regular file (never a
+/// symlink, directory, FIFO, or other special file) whose first 43 bytes match
+/// [`CACHEDIR_TAG_SIGNATURE`]. Fails closed (`false`) on any error, mismatch,
+/// or concurrent replacement.
+fn has_valid_cachedir_tag(dir: &Utf8Path) -> bool {
+    use std::io::Read;
+
+    let path = dir.join(CACHEDIR_TAG);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() < CACHEDIR_TAG_SIGNATURE.len() as u64 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return false;
+    };
+    let Ok(fmeta) = file.metadata() else {
+        return false;
+    };
+    if !fmeta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+            return false;
+        }
+    }
+    let mut buf = [0u8; CACHEDIR_TAG_SIGNATURE.len()];
+    file.read_exact(&mut buf).is_ok() && buf == *CACHEDIR_TAG_SIGNATURE
+}
+
 /// Why [`TreeStat::unchanged`] cannot vouch for an entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unverified {
@@ -91,6 +143,7 @@ struct StatKey {
     ctime: (i64, i64),
     ino: u64,
     mode: u32,
+    nlink: u64,
 }
 
 fn key(m: &Metadata) -> StatKey {
@@ -114,6 +167,7 @@ fn key(m: &Metadata) -> StatKey {
             ctime: (m.ctime(), m.ctime_nsec()),
             ino: m.ino(),
             mode: m.mode(),
+            nlink: m.nlink(),
         }
     }
     #[cfg(not(unix))]
@@ -131,6 +185,7 @@ fn key(m: &Metadata) -> StatKey {
             ctime: (0, 0),
             ino: 0,
             mode: m.permissions().readonly() as u32,
+            nlink: 0,
         }
     }
 }
@@ -147,6 +202,9 @@ pub struct TreeStat {
     /// submodules (nested repositories, worktrees): their own metadata is
     /// recorded, they are not walked.
     nested: Vec<Utf8PathBuf>,
+    /// Directories below the root that hold a valid [`CACHEDIR_TAG`] regular
+    /// file (sorted): their own metadata is recorded, they are not walked.
+    cachedirs: Vec<Utf8PathBuf>,
     map: HashMap<Utf8PathBuf, StatKey>,
     /// The names in every `node_modules` directory the walk met (a real
     /// directory, not walked), lowercased; `None` when it could not be
@@ -155,13 +213,58 @@ pub struct TreeStat {
     node_modules: HashMap<Utf8PathBuf, Option<std::collections::BTreeSet<String>>>,
 }
 
-/// One directory's share of a snapshot: its children's metadata (and its
-/// own, handed down by its parent), the fact that it is a nested
-/// repository, or the names in a `node_modules` directory.
-enum DirResult {
-    Entries(Vec<(Utf8PathBuf, StatKey)>),
-    Nested(Utf8PathBuf),
-    NodeModules(Utf8PathBuf, Option<std::collections::BTreeSet<String>>),
+/// Thread-local subtree accumulator merged without locks or element copies
+/// across parallel walk branches.
+#[derive(Default)]
+struct Subtree {
+    cur: Vec<(Utf8PathBuf, StatKey)>,
+    chunks: Vec<Vec<(Utf8PathBuf, StatKey)>>,
+    entry_count: usize,
+    nested: Vec<Utf8PathBuf>,
+    cachedirs: Vec<Utf8PathBuf>,
+    node_modules: Vec<(Utf8PathBuf, Option<std::collections::BTreeSet<String>>)>,
+}
+
+impl Subtree {
+    #[inline]
+    fn push_entry(&mut self, path: Utf8PathBuf, key: StatKey) {
+        self.cur.push((path, key));
+        self.entry_count += 1;
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.entry_count += other.entry_count;
+        if !other.cur.is_empty() {
+            if self.cur.is_empty() {
+                self.cur = other.cur;
+            } else {
+                self.chunks.push(other.cur);
+            }
+        }
+        self.chunks.extend(other.chunks);
+        self.nested.extend(other.nested);
+        self.cachedirs.extend(other.cachedirs);
+        self.node_modules.extend(other.node_modules);
+    }
+}
+
+#[inline]
+fn join_child(dir: &Utf8Path, name: &str) -> Utf8PathBuf {
+    #[cfg(unix)]
+    {
+        let base = dir.as_str();
+        let mut s = String::with_capacity(base.len() + 1 + name.len());
+        s.push_str(base);
+        if !base.ends_with('/') {
+            s.push('/');
+        }
+        s.push_str(name);
+        Utf8PathBuf::from(s)
+    }
+    #[cfg(not(unix))]
+    {
+        dir.join(name)
+    }
 }
 
 /// The names in `dir`, lowercased (a name that differs only in letter case
@@ -175,45 +278,58 @@ fn lowercase_names(dir: &Utf8Path) -> Option<std::collections::BTreeSet<String>>
     Some(out)
 }
 
-/// State shared by the parallel walk of [`TreeStat::snapshot_skipping`].
+/// Shared read-only configuration for the parallel walk of
+/// [`TreeStat::snapshot_skipping`].
 struct Walk<'a> {
     root: &'a Utf8Path,
     skip: &'a [Utf8PathBuf],
     submodules: &'a [Utf8PathBuf],
-    results: Mutex<Vec<DirResult>>,
 }
 
 impl Walk<'_> {
     /// Lists `dir` (whose own metadata is `own`, `None` for the root, which
-    /// the caller records) and spawns a task per subdirectory to walk. A
-    /// directory other than the root that holds a [`GIT_ENTRY`] and is not a
-    /// submodule contributes its own entry only. An unreadable directory is
-    /// recorded but not walked.
-    fn dir<'s>(&'s self, scope: &rayon::Scope<'s>, dir: Utf8PathBuf, own: Option<StatKey>) {
-        let mut out = Vec::new();
+    /// the caller records) into `acc` and walks its subdirectories using
+    /// thresholded parallel fanout. A directory other than the root (and not a
+    /// checked-out submodule) holding a [`GIT_ENTRY`] or a valid
+    /// [`CACHEDIR_TAG`] contributes its own entry only. An unreadable directory
+    /// is recorded but not walked.
+    fn dir(&self, dir: Utf8PathBuf, own: Option<StatKey>, depth: usize, acc: &mut Subtree) {
         if let Some(k) = own {
-            out.push((dir.clone(), k));
+            acc.push_entry(dir.clone(), k);
         }
         let Ok(rd) = std::fs::read_dir(&dir) else {
-            self.push(DirResult::Entries(out));
             return;
         };
-        let names: Vec<std::ffi::OsString> = rd.flatten().map(|e| e.file_name()).collect();
-        if dir != self.root
-            && names.iter().any(|n| n == GIT_ENTRY)
-            && !self.submodules.contains(&dir)
-        {
-            self.push(DirResult::Entries(out));
-            self.push(DirResult::Nested(dir));
-            return;
+        let mut names = Vec::new();
+        let mut has_git = false;
+        let mut has_cachedir_tag = false;
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            if name == GIT_ENTRY {
+                has_git = true;
+            } else if name == CACHEDIR_TAG {
+                has_cachedir_tag = true;
+            }
+            if let Ok(s) = name.into_string() {
+                names.push(s);
+            }
+        }
+        if dir != self.root && (has_git || has_cachedir_tag) && !self.submodules.contains(&dir) {
+            if has_git {
+                acc.nested.push(dir);
+                return;
+            }
+            if has_cachedir_tag && has_valid_cachedir_tag(&dir) {
+                acc.cachedirs.push(dir);
+                return;
+            }
         }
         let parent_name = (dir != self.root).then(|| dir.file_name()).flatten();
+        let mut subdirs = Vec::new();
+        acc.cur.reserve(names.len());
         for name in names {
-            let Ok(name) = name.into_string() else {
-                continue;
-            };
-            let p = dir.join(&name);
-            if self.skip.contains(&p) {
+            let p = join_child(&dir, &name);
+            if !self.skip.is_empty() && self.skip.contains(&p) {
                 continue;
             }
             let Ok(m) = std::fs::symlink_metadata(&p) else {
@@ -221,22 +337,34 @@ impl Walk<'_> {
             };
             let k = key(&m);
             if m.is_dir() && !is_skipped_dir(parent_name, &name) {
-                scope.spawn(move |s| self.dir(s, p, Some(k)));
+                subdirs.push((p, k));
             } else {
                 if m.is_dir() && name == "node_modules" {
-                    self.push(DirResult::NodeModules(p.clone(), lowercase_names(&p)));
+                    acc.node_modules.push((p.clone(), lowercase_names(&p)));
                 }
-                out.push((p, k));
+                acc.push_entry(p, k);
             }
         }
-        self.push(DirResult::Entries(out));
-    }
-
-    fn push(&self, r: DirResult) {
-        self.results
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(r);
+        let next_depth = depth + 1;
+        if subdirs.len() < 2
+            || (depth >= PARALLEL_MAX_DEPTH && subdirs.len() < PARALLEL_WIDE_SUBDIRS)
+        {
+            for (p, k) in subdirs {
+                self.dir(p, Some(k), next_depth, acc);
+            }
+        } else {
+            let sub = subdirs
+                .into_par_iter()
+                .fold(Subtree::default, |mut local, (p, k)| {
+                    self.dir(p, Some(k), next_depth, &mut local);
+                    local
+                })
+                .reduce(Subtree::default, |mut a, b| {
+                    a.extend(b);
+                    a
+                });
+            acc.extend(sub);
+        }
     }
 }
 
@@ -249,8 +377,10 @@ impl TreeStat {
     /// are neither recorded nor walked. Directories below the root that hold
     /// a `.git` entry and are not submodules of the repository (nested
     /// repositories and git worktrees, such as agents' worktrees under the
-    /// checkout: never inputs, and often most of the tree) are recorded but
-    /// not walked. The walk runs in parallel, one task per directory.
+    /// checkout: never inputs, and often most of the tree), or that hold a
+    /// valid Bryan Ford `CACHEDIR.TAG` regular file (e.g. Cargo `target/` or
+    /// pytest `.pytest_cache/`), are recorded for their own metadata and not
+    /// walked.
     pub fn snapshot_skipping(root: &Utf8Path, skip: &[Utf8PathBuf]) -> Result<Self> {
         let _s = vci_core::span!(info, "vci.treestat.snapshot");
         Self::snapshot_with(root, skip, submodules_of(root))
@@ -266,36 +396,26 @@ impl TreeStat {
             root,
             skip,
             submodules: &submodules,
-            results: Mutex::new(Vec::new()),
         };
-        rayon::scope(|s| walk.dir(s, root.to_owned(), None));
-        let results = walk.results.into_inner().unwrap_or_else(|p| p.into_inner());
-        let len = results
-            .iter()
-            .map(|r| match r {
-                DirResult::Entries(e) => e.len(),
-                DirResult::Nested(_) | DirResult::NodeModules(..) => 0,
-            })
-            .sum::<usize>();
-        let mut map = HashMap::with_capacity(len + 1);
-        let mut nested = Vec::new();
-        let mut node_modules = HashMap::new();
+        let mut sub = Subtree::default();
+        walk.dir(root.to_owned(), None, 0, &mut sub);
+        let mut map = HashMap::with_capacity(sub.entry_count + 1);
         map.insert(root.to_owned(), root_key);
-        for r in results {
-            match r {
-                DirResult::Entries(e) => map.extend(e),
-                DirResult::Nested(d) => nested.push(d),
-                DirResult::NodeModules(d, names) => {
-                    node_modules.insert(d, names);
-                }
-            }
+        map.extend(sub.cur);
+        for chunk in sub.chunks {
+            map.extend(chunk);
         }
+        let node_modules = sub.node_modules.into_iter().collect();
+        let mut nested = sub.nested;
         nested.sort();
+        let mut cachedirs = sub.cachedirs;
+        cachedirs.sort();
         Ok(Self {
             root: root.to_owned(),
             skip: skip.to_vec(),
             submodules,
             nested,
+            cachedirs,
             map,
             node_modules,
         })
@@ -319,9 +439,25 @@ impl TreeStat {
                 r.to_owned()
             })
         };
+        let has_cachedirs = !self.cachedirs.is_empty() || !now.cachedirs.is_empty();
         let mut out: Vec<String> = Vec::new();
         for (p, k) in &now.map {
-            if self.map.get(p) != Some(k) {
+            let same = match self.map.get(p) {
+                None => false,
+                Some(b) if !has_cachedirs || (b.kind != 1 && k.kind != 1) => b == k,
+                Some(b) => {
+                    let was_cache = self.cachedirs.binary_search(p).is_ok();
+                    let is_cache = now.cachedirs.binary_search(p).is_ok();
+                    if was_cache != is_cache {
+                        false
+                    } else if was_cache {
+                        b == k || (b.kind == 1 && k.kind == 1 && b.ino == k.ino && b.mode == k.mode)
+                    } else {
+                        b == k
+                    }
+                }
+            };
+            if !same {
                 out.extend(rel(p));
             }
         }
@@ -372,6 +508,18 @@ impl TreeStat {
                 )));
             };
             let abs = dir.to_abs(&self.root);
+            if is_in_skipped_dir(dir.as_str())
+                || self.skip.iter().any(|s| abs.starts_with(s))
+                || self.nested.iter().any(|n| abs.starts_with(n) && abs != *n)
+                || self
+                    .cachedirs
+                    .iter()
+                    .any(|c| abs.starts_with(c) && abs != *c)
+            {
+                return Err(Unverified::Untracked(format!(
+                    "{dir}: inside a directory vci does not track"
+                )));
+            }
             let now = std::fs::symlink_metadata(&abs).ok().map(|m| key(&m));
             return match (self.map.get(&abs), now) {
                 (None, None) => Ok(()),
@@ -403,6 +551,15 @@ impl TreeStat {
                 "{rel}: inside a nested git repository or worktree vci does not track"
             )));
         }
+        if self
+            .cachedirs
+            .iter()
+            .any(|c| abs.starts_with(c) && abs != *c)
+        {
+            return Err(Unverified::Untracked(format!(
+                "{rel}: inside a cache directory (CACHEDIR.TAG) vci does not track"
+            )));
+        }
         let changed = |r: String| Err(Unverified::Changed(r));
         let now = std::fs::symlink_metadata(&abs).ok().map(|m| key(&m));
         let before = self.map.get(&abs);
@@ -416,7 +573,9 @@ impl TreeStat {
             (EntryKind::DirListing, Some(b), Some(n))
                 if b.kind == n.kind
                     && b.ino == n.ino
-                    && excluded.is_some_and(|x| !x.is_empty()) =>
+                    && excluded.is_some_and(|x| !x.is_empty())
+                    && self.nested.binary_search(&abs).is_err()
+                    && self.cachedirs.binary_search(&abs).is_err() =>
             {
                 let x = excluded.expect("checked");
                 let before = self.children_before(&abs, x);
@@ -460,6 +619,7 @@ impl TreeStat {
         let nm = self.root.join(parts[..=i].join("/"));
         if self.skip.iter().any(|s| nm.starts_with(s))
             || self.nested.iter().any(|n| nm.starts_with(n) && nm != *n)
+            || self.cachedirs.iter().any(|c| nm.starts_with(c) && nm != *c)
         {
             return None;
         }
@@ -487,7 +647,8 @@ impl TreeStat {
             p.parent().is_some_and(|d| {
                 d == self.root
                     || (self.map.get(d).is_some_and(|k| k.kind == 1)
-                        && !self.nested.iter().any(|n| d.starts_with(n)))
+                        && !self.nested.iter().any(|n| d.starts_with(n))
+                        && !self.cachedirs.iter().any(|c| d.starts_with(c)))
             })
         };
         if j <= i {
@@ -554,6 +715,7 @@ impl TreeStat {
         let nm = self.root.join(parts[..=i].join("/"));
         if self.skip.iter().any(|s| nm.starts_with(s))
             || self.nested.iter().any(|n| nm.starts_with(n) && nm != *n)
+            || self.cachedirs.iter().any(|c| nm.starts_with(c) && nm != *c)
         {
             return false;
         }
@@ -624,6 +786,13 @@ fn submodules_of(root: &Utf8Path) -> Vec<Utf8PathBuf> {
 mod tests {
     use super::*;
 
+    /// Advance past one coarse filesystem timestamp tick (Linux ext4/tmpfs use
+    /// the ~4 ms kernel jiffy for directory mtime/ctime) before mutating a
+    /// directory immediately after a fast snapshot.
+    fn wait_fs_tick() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
     #[test]
     fn changes_lists_added_removed_and_modified_paths() {
         let t = tempfile::tempdir().unwrap();
@@ -634,6 +803,7 @@ mod tests {
         std::fs::write(root.join("a/sub/y.txt"), "y").unwrap();
         let before = TreeStat::snapshot(&root).unwrap();
         assert!(before.changes().unwrap().is_empty());
+        wait_fs_tick();
         std::fs::remove_file(root.join("a/sub/y.txt")).unwrap();
         std::fs::write(root.join("a/new.txt"), "n").unwrap();
         std::fs::write(root.join(".git/HEAD"), "ref").unwrap();
@@ -656,6 +826,7 @@ mod tests {
         std::fs::write(root.join("src/lib.rs"), "x").unwrap();
         let target = root.join("target");
         let before = TreeStat::snapshot_skipping(&root, std::slice::from_ref(&target)).unwrap();
+        wait_fs_tick();
         std::fs::create_dir_all(target.join("debug")).unwrap();
         let listing = InputEntry {
             path: vci_core::RepoPath::root(),
@@ -682,6 +853,7 @@ mod tests {
         std::fs::create_dir_all(root.join("db")).unwrap();
         std::fs::write(root.join("db/schema.rb"), "x").unwrap();
         let before = TreeStat::snapshot(&root).unwrap();
+        wait_fs_tick();
         std::fs::write(root.join("db/test.sqlite3"), "db").unwrap();
         std::fs::write(root.join("db/test.sqlite3-wal"), "").unwrap();
         std::fs::write(root.join("db/test.sqlite3-shm"), "").unwrap();
@@ -804,6 +976,7 @@ mod tests {
         // worktree is a new child, as is a new plain directory.
         let listing = entry(&root.join(".claude/worktrees"), EntryKind::DirListing);
         let x: std::collections::BTreeSet<String> = ["unrelated".to_owned()].into();
+        wait_fs_tick();
         std::fs::write(root.join(".claude/worktrees/unrelated"), "").unwrap();
         assert!(before.unchanged(&listing).is_err(), "plain check: modified");
         assert_eq!(before.unchanged_excluding(&listing, Some(&x)), Ok(()));
@@ -839,6 +1012,7 @@ mod tests {
         std::fs::write(inner.join("README"), "r").unwrap();
         let target = root.join("target");
         let before = TreeStat::snapshot_skipping(&root, std::slice::from_ref(&target)).unwrap();
+        wait_fs_tick();
         std::fs::create_dir_all(target.join("debug")).unwrap();
         std::fs::remove_dir_all(&inner).unwrap();
         let listing = InputEntry {
@@ -856,6 +1030,7 @@ mod tests {
         assert!(before.changes().unwrap().contains(&"inner".to_owned()));
         // Creating one is a change too.
         let before = TreeStat::snapshot_skipping(&root, std::slice::from_ref(&target)).unwrap();
+        wait_fs_tick();
         std::fs::create_dir_all(inner.join(".git")).unwrap();
         assert!(before.unchanged_excluding(&listing, Some(&x)).is_err());
         assert_eq!(
@@ -1228,6 +1403,420 @@ mod tests {
             hash: String::new(),
         };
         assert_eq!(before.unchanged(&entry), Ok(()));
+    }
+
+    /// Valid 43-byte Bryan Ford `CACHEDIR.TAG` directories (exact 43 bytes or
+    /// with trailing comments) are recorded for their own metadata and never
+    /// traversed; a `CACHEDIR.TAG` at the repository root itself never prunes
+    /// the root.
+    #[test]
+    fn valid_cachedir_tag_prunes_traversal_and_never_prunes_root() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        // A CACHEDIR.TAG at repo root must NOT prune the root.
+        std::fs::write(root.join(CACHEDIR_TAG), CACHEDIR_TAG_SIGNATURE).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        // Exact 43-byte header, no trailing newline.
+        let exact = root.join("cache-exact");
+        std::fs::create_dir_all(exact.join("deep/sub")).unwrap();
+        std::fs::write(exact.join(CACHEDIR_TAG), CACHEDIR_TAG_SIGNATURE).unwrap();
+        std::fs::write(exact.join("deep/sub/art.o"), "obj").unwrap();
+
+        // Standard Cargo-style header with comments and an unreadable subdir.
+        let cargo_target = root.join("demo/cargo-app/target/vci");
+        let unreadable = cargo_target.join("debug/locked");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        std::fs::write(
+            cargo_target.join(CACHEDIR_TAG),
+            format!(
+                "{}\n# This file is a cache directory tag created by cargo.\n",
+                std::str::from_utf8(CACHEDIR_TAG_SIGNATURE).unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::write(unreadable.join("secret.d"), "dep").unwrap();
+
+        #[cfg(unix)]
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            struct Restore(Utf8PathBuf);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+            Restore(unreadable.clone())
+        };
+
+        let before = TreeStat::snapshot(&root).unwrap();
+
+        // Root and normal source files are walked.
+        assert!(before.map.contains_key(&root.join("src/lib.rs")));
+        // Cache directories themselves are recorded in `map` and `cachedirs`.
+        assert_eq!(before.cachedirs, vec![exact.clone(), cargo_target.clone()]);
+        assert!(before.map.contains_key(&exact));
+        assert!(before.map.contains_key(&cargo_target));
+        // Zero children inside either cache dir were traversed or statted.
+        for cache in [&exact, &cargo_target] {
+            assert!(
+                !before
+                    .map
+                    .keys()
+                    .any(|p| p.strip_prefix(cache).is_ok_and(|r| r != "")),
+                "unexpectedly traversed inside {cache}: {:?}",
+                before.map.keys().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// Invalid, truncated, non-regular (directory/symlink/broken symlink), or
+    /// unreadable `CACHEDIR.TAG` entries must fail closed and NOT prune the
+    /// containing directory.
+    #[test]
+    fn invalid_or_symlink_cachedir_tag_is_not_pruned() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+
+        // 1. Wrong header (1 byte altered).
+        let bad_sig = root.join("bad-sig");
+        std::fs::create_dir_all(&bad_sig).unwrap();
+        std::fs::write(
+            bad_sig.join(CACHEDIR_TAG),
+            b"Signature: 8a477f597d28d172789f06886806bc56\n",
+        )
+        .unwrap();
+        std::fs::write(bad_sig.join("keep.txt"), "1").unwrap();
+
+        // 2. Truncated (42 bytes) and empty (0 bytes).
+        let trunc = root.join("truncated");
+        std::fs::create_dir_all(&trunc).unwrap();
+        std::fs::write(trunc.join(CACHEDIR_TAG), &CACHEDIR_TAG_SIGNATURE[..42]).unwrap();
+        std::fs::write(trunc.join("keep.txt"), "2").unwrap();
+
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(empty.join(CACHEDIR_TAG), b"").unwrap();
+        std::fs::write(empty.join("keep.txt"), "3").unwrap();
+
+        // 3. Directory named CACHEDIR.TAG.
+        let dir_tag = root.join("dir-tag");
+        std::fs::create_dir_all(dir_tag.join(CACHEDIR_TAG)).unwrap();
+        std::fs::write(dir_tag.join("keep.txt"), "4").unwrap();
+
+        // 4. Symlink to a valid CACHEDIR.TAG file and dangling symlink.
+        let valid_target = root.join("real-tag.txt");
+        std::fs::write(&valid_target, CACHEDIR_TAG_SIGNATURE).unwrap();
+        let sym_valid = root.join("sym-valid");
+        let sym_broken = root.join("sym-broken");
+        std::fs::create_dir_all(&sym_valid).unwrap();
+        std::fs::create_dir_all(&sym_broken).unwrap();
+        std::fs::write(sym_valid.join("keep.txt"), "5").unwrap();
+        std::fs::write(sym_broken.join("keep.txt"), "6").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&valid_target, sym_valid.join(CACHEDIR_TAG)).unwrap();
+            std::os::unix::fs::symlink(root.join("does-not-exist"), sym_broken.join(CACHEDIR_TAG))
+                .unwrap();
+        }
+
+        // 5. Unreadable regular file CACHEDIR.TAG (fails closed when non-root).
+        let unreadable = root.join("unreadable-tag");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        let unreadable_tag = unreadable.join(CACHEDIR_TAG);
+        std::fs::write(&unreadable_tag, CACHEDIR_TAG_SIGNATURE).unwrap();
+        std::fs::write(unreadable.join("keep.txt"), "7").unwrap();
+        #[cfg(unix)]
+        let (_restore_tag, unreadable_enforced) = {
+            use std::os::unix::fs::PermissionsExt;
+            struct Restore(Utf8PathBuf);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+                }
+            }
+            std::fs::set_permissions(&unreadable_tag, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let enforced = std::fs::File::open(&unreadable_tag).is_err();
+            (Restore(unreadable_tag.clone()), enforced)
+        };
+        #[cfg(not(unix))]
+        let unreadable_enforced = false;
+
+        let before = TreeStat::snapshot(&root).unwrap();
+        let mut expected_walked = vec![&bad_sig, &trunc, &empty, &dir_tag, &sym_valid, &sym_broken];
+        if unreadable_enforced {
+            assert!(before.cachedirs.is_empty(), "{:?}", before.cachedirs);
+            expected_walked.push(&unreadable);
+        }
+        for d in expected_walked {
+            let f = d.join("keep.txt");
+            assert!(before.map.contains_key(&f), "{f} was not walked");
+            let e = InputEntry {
+                path: vci_core::RepoPath::from_abs(&root, &f).unwrap(),
+                kind: EntryKind::File,
+                exec: false,
+                size: 1,
+                hash: String::new(),
+            };
+            assert_eq!(before.unchanged(&e), Ok(()), "{f}");
+        }
+        std::fs::write(sym_valid.join("keep.txt"), "edited").unwrap();
+        assert!(
+            before
+                .changes()
+                .unwrap()
+                .contains(&"sym-valid/keep.txt".to_owned())
+        );
+    }
+
+    /// Any manifest input claimed inside a pruned `CACHEDIR.TAG` directory
+    /// fails closed as `Unverified::Untracked` (even if the tag is later
+    /// removed), while `Excluded` entries stay accepted and parent directory
+    /// listings still track the cache directory itself.
+    #[test]
+    fn manifest_inputs_inside_cachedir_fail_closed_as_untracked() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let cache = root.join("target/vci");
+        std::fs::create_dir_all(cache.join("debug")).unwrap();
+        std::fs::create_dir_all(cache.join("node_modules")).unwrap();
+        std::fs::write(cache.join(CACHEDIR_TAG), CACHEDIR_TAG_SIGNATURE).unwrap();
+        std::fs::write(cache.join("debug/a.rlib"), "rlib").unwrap();
+
+        let before = TreeStat::snapshot(&root).unwrap();
+        let entry = |rel: &str, kind| InputEntry {
+            path: vci_core::RepoPath::new(rel).unwrap(),
+            kind,
+            exec: false,
+            size: 1,
+            hash: String::new(),
+        };
+
+        for (rel, kind) in [
+            ("target/vci/debug/a.rlib", EntryKind::File),
+            ("target/vci/CACHEDIR.TAG", EntryKind::File),
+            ("target/vci/debug", EntryKind::Dir),
+            ("target/vci/debug", EntryKind::DirListing),
+            ("target/vci/missing.txt", EntryKind::Absent),
+            ("target/vci/debug/x.rb", EntryKind::AutoloadDir),
+            (
+                "target/vci/node_modules/.package-lock.json",
+                EntryKind::Absent,
+            ),
+        ] {
+            let err = before.unchanged(&entry(rel, kind)).unwrap_err();
+            assert!(
+                matches!(&err, Unverified::Untracked(r) if r.contains("CACHEDIR.TAG") || r.contains("does not track")),
+                "{rel} ({kind:?}): {err:?}"
+            );
+        }
+        assert!(!before.probed_absent_below_node_modules(&absent(
+            "target/vci/node_modules/.package-lock.json"
+        )));
+        // Excluded entries stay accepted.
+        assert_eq!(
+            before.unchanged(&entry("target/vci", EntryKind::Excluded)),
+            Ok(())
+        );
+        // The cache directory itself as `Dir` is still verified by inode/kind.
+        assert_eq!(
+            before.unchanged(&entry("target/vci", EntryKind::Dir)),
+            Ok(())
+        );
+        // A DirListing of the cache directory itself passes only while its own
+        // metadata is untouched; once modified, it fails closed even with an
+        // exclusion set (must NOT fall back to an incomplete `children_before`).
+        let x: std::collections::BTreeSet<String> = ["stamp".to_owned()].into();
+        assert_eq!(
+            before.unchanged_excluding(&entry("target/vci", EntryKind::DirListing), Some(&x)),
+            Ok(())
+        );
+        wait_fs_tick();
+        std::fs::write(cache.join("stamp"), "1").unwrap();
+        assert!(matches!(
+            before.unchanged_excluding(&entry("target/vci", EntryKind::DirListing), Some(&x)),
+            Err(Unverified::Changed(_))
+        ));
+
+        // Removing CACHEDIR.TAG during the run still keeps inner paths Untracked.
+        std::fs::remove_file(cache.join(CACHEDIR_TAG)).unwrap();
+        assert!(matches!(
+            before.unchanged(&entry("target/vci/debug/a.rlib", EntryKind::File)),
+            Err(Unverified::Untracked(_))
+        ));
+
+        // Parent DirListing still tracks the presence/removal of the cache dir.
+        let parent_listing = entry("target", EntryKind::DirListing);
+        let parent_x: std::collections::BTreeSet<String> = ["unrelated".to_owned()].into();
+        std::fs::write(root.join("target/unrelated"), "").unwrap();
+        assert_eq!(
+            before.unchanged_excluding(&parent_listing, Some(&parent_x)),
+            Ok(())
+        );
+        std::fs::remove_dir_all(&cache).unwrap();
+        assert!(matches!(
+            before.unchanged_excluding(&parent_listing, Some(&parent_x)),
+            Err(Unverified::Changed(_))
+        ));
+    }
+
+    /// `changes()` ignores writes inside an existing `CACHEDIR.TAG` directory
+    /// (both nested and directly at its top level) while still reporting edits
+    /// outside it as well as creating, deleting, replacing, tagging, or
+    /// untagging a cache directory.
+    #[test]
+    fn changes_ignores_writes_inside_cachedir_and_detects_outside_and_lifecycle_edits() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let cache = root.join("demo/cargo-app/target/vci");
+        std::fs::create_dir_all(cache.join("debug")).unwrap();
+        std::fs::write(cache.join(CACHEDIR_TAG), CACHEDIR_TAG_SIGNATURE).unwrap();
+        std::fs::write(cache.join("debug/a.o"), "1").unwrap();
+        std::fs::create_dir_all(root.join("demo/go-app")).unwrap();
+        std::fs::write(root.join("demo/go-app/main.go"), "package main\n").unwrap();
+
+        let before = TreeStat::snapshot(&root).unwrap();
+        assert_eq!(before.changes().unwrap(), Vec::<String>::new());
+
+        // Deep and top-level writes inside the existing cachedir produce zero changes.
+        std::fs::write(cache.join("debug/a.o"), "2").unwrap();
+        std::fs::write(cache.join("debug/new.o"), "3").unwrap();
+        std::fs::write(cache.join(".cargo-lock"), "").unwrap();
+        assert_eq!(before.changes().unwrap(), Vec::<String>::new());
+
+        // An edit outside the cachedir IS reported.
+        std::fs::write(root.join("demo/go-app/main.go"), "package main // v2\n").unwrap();
+        assert_eq!(
+            before.changes().unwrap(),
+            vec!["demo/go-app/main.go".to_owned()]
+        );
+
+        // Removing CACHEDIR.TAG turns it back into a tracked directory -> reported.
+        let before2 = TreeStat::snapshot(&root).unwrap();
+        std::fs::remove_file(cache.join(CACHEDIR_TAG)).unwrap();
+        let ch = before2.changes().unwrap();
+        assert!(
+            ch.contains(&"demo/cargo-app/target/vci".to_owned())
+                && ch.contains(&"demo/cargo-app/target/vci/debug/a.o".to_owned()),
+            "{ch:?}"
+        );
+
+        // Adding CACHEDIR.TAG to a previously tracked directory -> reported.
+        let before3 = TreeStat::snapshot(&root).unwrap();
+        std::fs::write(cache.join(CACHEDIR_TAG), CACHEDIR_TAG_SIGNATURE).unwrap();
+        let ch = before3.changes().unwrap();
+        assert!(
+            ch.contains(&"demo/cargo-app/target/vci".to_owned())
+                && ch.contains(&"demo/cargo-app/target/vci/debug/a.o".to_owned()),
+            "{ch:?}"
+        );
+
+        // Creating a brand-new cachedir during the run -> reported.
+        let before4 = TreeStat::snapshot(&root).unwrap();
+        let fresh = root.join("fresh-cache");
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(fresh.join(CACHEDIR_TAG), CACHEDIR_TAG_SIGNATURE).unwrap();
+        let ch = before4.changes().unwrap();
+        assert!(ch.contains(&"fresh-cache".to_owned()), "{ch:?}");
+
+        // Deleting an existing cachedir during the run -> reported.
+        let before5 = TreeStat::snapshot(&root).unwrap();
+        std::fs::remove_dir_all(&fresh).unwrap();
+        let ch = before5.changes().unwrap();
+        assert!(ch.contains(&"fresh-cache".to_owned()), "{ch:?}");
+
+        // Replacing an existing cachedir with a new directory (new inode) -> reported.
+        #[cfg(unix)]
+        {
+            let before6 = TreeStat::snapshot(&root).unwrap();
+            let replaced = root.join("demo/cargo-app/target/vci-old");
+            std::fs::rename(&cache, &replaced).unwrap();
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join(CACHEDIR_TAG), CACHEDIR_TAG_SIGNATURE).unwrap();
+            let ch = before6.changes().unwrap();
+            assert!(
+                ch.contains(&"demo/cargo-app/target/vci".to_owned()),
+                "{ch:?}"
+            );
+        }
+    }
+
+    /// Interaction between explicit `skip` directories, `CACHEDIR.TAG`
+    /// directories, and nested `.git` directories.
+    #[test]
+    fn skip_dirs_and_cachedir_tag_interaction() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+
+        // 1. A directory that is BOTH in `skip` and contains a valid CACHEDIR.TAG.
+        let both = root.join("target");
+        std::fs::create_dir_all(both.join("debug")).unwrap();
+        std::fs::write(both.join(CACHEDIR_TAG), CACHEDIR_TAG_SIGNATURE).unwrap();
+        std::fs::write(both.join("debug/bin"), "x").unwrap();
+
+        // 2. A CACHEDIR.TAG directory containing a subdirectory listed in `skip`.
+        let outer_cache = root.join("outer-cache");
+        let inner_skip = outer_cache.join("vci");
+        std::fs::create_dir_all(&inner_skip).unwrap();
+        std::fs::write(outer_cache.join(CACHEDIR_TAG), CACHEDIR_TAG_SIGNATURE).unwrap();
+        std::fs::write(inner_skip.join("out.bin"), "y").unwrap();
+
+        // 3. A sibling CACHEDIR.TAG directory NOT in `skip`.
+        let other_cache = root.join(".pytest_cache");
+        std::fs::create_dir_all(other_cache.join("v")).unwrap();
+        std::fs::write(other_cache.join(CACHEDIR_TAG), CACHEDIR_TAG_SIGNATURE).unwrap();
+        std::fs::write(other_cache.join("v/lastfailed"), "{}").unwrap();
+
+        // 4. A nested git repo that also has CACHEDIR.TAG keeps nested precedence.
+        let nested_git = root.join("nested-repo");
+        std::fs::create_dir_all(nested_git.join(".git")).unwrap();
+        std::fs::write(nested_git.join(CACHEDIR_TAG), CACHEDIR_TAG_SIGNATURE).unwrap();
+
+        let skip = vec![both.clone(), inner_skip.clone()];
+        let before = TreeStat::snapshot_skipping(&root, &skip).unwrap();
+
+        // `both` was skipped at parent level (not in map, not in cachedirs).
+        assert!(!before.map.contains_key(&both));
+        assert!(!before.cachedirs.contains(&both));
+        // `outer_cache` and `other_cache` are pruned as cachedirs.
+        assert_eq!(
+            before.cachedirs,
+            vec![other_cache.clone(), outer_cache.clone()]
+        );
+        // `nested_git` stayed in `nested`, not `cachedirs`.
+        assert_eq!(before.nested, vec![nested_git.clone()]);
+
+        let file = |rel: &str| InputEntry {
+            path: vci_core::RepoPath::new(rel).unwrap(),
+            kind: EntryKind::File,
+            exec: false,
+            size: 1,
+            hash: String::new(),
+        };
+        assert!(matches!(
+            before.unchanged(&file("target/debug/bin")),
+            Err(Unverified::Untracked(_))
+        ));
+        assert!(matches!(
+            before.unchanged(&file("outer-cache/vci/out.bin")),
+            Err(Unverified::Untracked(_))
+        ));
+        assert!(matches!(
+            before.unchanged(&file(".pytest_cache/v/lastfailed")),
+            Err(Unverified::Untracked(_))
+        ));
+
+        // Writes inside any of them produce zero `changes()`.
+        std::fs::write(both.join("debug/bin"), "x2").unwrap();
+        std::fs::write(inner_skip.join("out.bin"), "y2").unwrap();
+        std::fs::write(other_cache.join("v/lastfailed"), "{\"a\":true}").unwrap();
+        assert_eq!(before.changes().unwrap(), Vec::<String>::new());
     }
 
     /// Timing probe (not a check): snapshots the directory named by
