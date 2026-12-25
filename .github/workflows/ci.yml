@@ -556,6 +556,7 @@ jobs:
             rm -f "$b" "${b}.d"
           done
           scripts/ci-ws-cache.sh save-manifest --vci-git
+          printf '%s\0' target/debug/.vci-ci-git-main/* | xargs -0 -r -P4 strip -s
           rm -f "$json"
       - name: Start git store tests
         run: |
@@ -796,6 +797,7 @@ jobs:
           ln "$conf_bin" target/debug/.vci-ci-git-conformance/conformance 2>/dev/null || cp -p "$conf_bin" target/debug/.vci-ci-git-conformance/conformance
           rm -f "$conf_bin" "${conf_bin}.d"
           scripts/ci-ws-cache.sh save-manifest --vci-git
+          strip -s target/debug/.vci-ci-git-conformance/conformance
           rm -f "$json"
       - name: Start git store conformance tests
         run: |
@@ -1057,6 +1059,7 @@ jobs:
             rm -f "$b" "${b}.d"
           done
           scripts/ci-ws-cache.sh save-manifest --vci-git
+          printf '%s\0' "$prebuilt_dir"/* | xargs -0 -r -P4 strip -s
           rm -f "$json"
       - name: Start rewrite git store tests
         run: |
@@ -1347,6 +1350,7 @@ jobs:
           ln "$drop_bin" "$prebuilt_dir/store_drop_cost" 2>/dev/null || cp -p "$drop_bin" "$prebuilt_dir/store_drop_cost"
           rm -f "$lazy_bin" "${lazy_bin}.d" "$drop_bin" "${drop_bin}.d"
           scripts/ci-ws-cache.sh save-manifest --vci-git
+          printf '%s\0' "$prebuilt_dir"/* | xargs -0 -r -P4 strip -s
           rm -f "$json"
       - name: Start lazy git store tests
         run: |
@@ -1775,7 +1779,8 @@ jobs:
               rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
             fi
           fi
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: rustup-cache
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != ''
         with:
           path: |
@@ -1784,10 +1789,19 @@ jobs:
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
         if: steps.bins-cache.outputs.cache-hit != 'true'
+      - uses: actions/cache/save@v4
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
+            ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
+          key: ${{ steps.rustup-minimal.outputs.cache_key }}
       # Keep third-party debug dependencies in Swatinem/rust-cache (immutable
-      # per Cargo.lock) and cache the 6 workspace crates + 4 test binaries in
-      # a lean single-generation overlay below with content-hashed mtime
-      # restoration so unchanged crates stay Fresh across commits.
+      # per Cargo.lock) and cache the 6 workspace library crates in a lean
+      # single-generation overlay below with content-hashed mtime restoration
+      # so unchanged crates stay Fresh across commits.
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         id: rust-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -1806,45 +1820,113 @@ jobs:
             target/debug/build/vci-*
             target/debug/deps/libvci_*
             target/debug/deps/vci_*
-            target/debug/deps/libsql-*
-            target/debug/deps/conformance-*
-            target/debug/deps/format3-*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
-      - name: libSQL store tests
+      - name: Compile libSQL store tests
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_PREBUILT_BINS: ${{ steps.bins-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           prebuilt_dir="target/debug/.vci-ci-libsql"
-          run_doc=0
           cargo_args=(--locked -p vci-store-libsql)
           offline_args=()
-          json=""
-          err_log=""
-          out_timer_long_a=$(mktemp)
-          out_timer_long_b=$(mktemp)
-          out_timer_mid=$(mktemp)
-          out_libsql=$(mktemp)
-          out_conf=$(mktemp)
-          out_doc=$(mktemp)
-          out_quiet=$(mktemp)
-          out_others=()
+          json=$(mktemp)
+          err_log=$(mktemp)
           cleanup() {
-            rm -f "$json" "$err_log" "$out_timer_long_a" "$out_timer_long_b" "$out_timer_mid" "$out_libsql" "$out_conf" "$out_doc" "$out_quiet" "${out_others[@]}"
+            rm -f "$json" "$err_log"
           }
           trap cleanup EXIT
 
-          libsql_bin=""
-          conf_bin=""
-          other_bins=()
-          if [ "${VCI_PREBUILT_BINS:-0}" = "1" ] && [ -s "$prebuilt_dir/manifest.tsv" ]; then
-            while IFS=$'\t' read -r kind exe; do
+          scripts/ci-ws-cache.sh restore-mtimes --libsql
+          if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
+            offline_args=(--offline)
+            rc=0
+            cargo test --no-run --message-format=json "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
+            cat "$err_log" >&2
+            if [ "$rc" -ne 0 ]; then
+              if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
+                echo "store-stock-git-libsql: --offline compile missed local registry; retrying online" >&2
+                offline_args=()
+                cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+              else
+                exit "$rc"
+              fi
+            fi
+          else
+            cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
+          fi
+          cargo test --doc "${cargo_args[@]}" "${offline_args[@]}"
+
+          mapfile -t bins < <(
+            grep '"reason":"compiler-artifact"' "$json" \
+              | grep '"overflow_checks":true,"test":true' \
+              | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++'
+          )
+          rm -rf "$prebuilt_dir"
+          mkdir -p "$prebuilt_dir"
+          : > "$prebuilt_dir/manifest.tsv"
+          staged_bins=()
+          other_idx=0
+          for b in "${bins[@]}"; do
+            base=$(basename "$b")
+            case "$base" in
+              libsql-*)
+                dst="$prebuilt_dir/libsql"
+                ln -f "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
+                staged_bins+=("$dst")
+                printf 'libsql\t%s\n' "$dst" >> "$prebuilt_dir/manifest.tsv"
+                ;;
+              conformance-*)
+                dst="$prebuilt_dir/conformance"
+                ln -f "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
+                staged_bins+=("$dst")
+                printf 'conformance\t%s\n' "$dst" >> "$prebuilt_dir/manifest.tsv"
+                ;;
+              *)
+                dst="$prebuilt_dir/other__${other_idx}"
+                other_idx=$((other_idx + 1))
+                ln -f "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
+                staged_bins+=("$dst")
+                printf 'other\t%s\n' "$dst" >> "$prebuilt_dir/manifest.tsv"
+                ;;
+            esac
+            # Test binaries are cached in store-libsql-bins-v1; unlink Cargo's
+            # build-dir copies before saving ws-cache so only libvci_* rlibs
+            # are archived there and staged copies have link count 1.
+            rm -f "$b" "${b}.d"
+          done
+          scripts/ci-ws-cache.sh save-manifest --libsql
+          if [ "${#staged_bins[@]}" -gt 0 ]; then
+            printf '%s\0' "${staged_bins[@]}" | xargs -0 -r -P4 strip -s
+          fi
+      - name: Start libSQL store tests
+        run: |
+          set -euo pipefail
+          scripts/ci-bg.sh wait libsql-sqld
+          scripts/ci-bg.sh start stock-git-libsql-tests -- bash -euo pipefail -c '
+            prebuilt_dir="target/debug/.vci-ci-libsql"
+            out_timer_long_a=$(mktemp)
+            out_timer_long_b=$(mktemp)
+            out_timer_mid=$(mktemp)
+            out_libsql=$(mktemp)
+            out_conf=$(mktemp)
+            out_quiet=$(mktemp)
+            out_others=()
+            cleanup() {
+              rm -f "$out_timer_long_a" "$out_timer_long_b" "$out_timer_mid" "$out_libsql" "$out_conf" "$out_quiet" "${out_others[@]}"
+            }
+            trap cleanup EXIT
+
+            libsql_bin=""
+            conf_bin=""
+            other_bins=()
+            test -s "$prebuilt_dir/manifest.tsv"
+            while IFS=$'\''\t'\'' read -r kind exe; do
               test -x "$exe"
               case "$kind" in
                 libsql) libsql_bin="$exe" ;;
@@ -1852,165 +1934,100 @@ jobs:
                 *) other_bins+=("$exe") ;;
               esac
             done < "$prebuilt_dir/manifest.tsv"
-          else
-            run_doc=1
-            scripts/ci-ws-cache.sh restore-mtimes --libsql
-            json=$(mktemp)
-            err_log=$(mktemp)
-            if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
-              offline_args=(--offline)
-              rc=0
-              cargo test --no-run --message-format=json "${cargo_args[@]}" --offline >"$json" 2>"$err_log" || rc=$?
-              cat "$err_log" >&2
-              if [ "$rc" -ne 0 ]; then
-                if grep -qiE "offline|no matching package named|not cached locally" "$err_log"; then
-                  echo "store-stock-git-libsql: --offline compile missed local registry; retrying online" >&2
-                  offline_args=()
-                  cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
-                else
-                  exit "$rc"
-                fi
-              fi
-            else
-              cargo test --no-run --message-format=json "${cargo_args[@]}" >"$json"
-            fi
-            scripts/ci-ws-cache.sh save-manifest --libsql
-            mapfile -t bins < <(
-              grep '"reason":"compiler-artifact"' "$json" \
-                | grep '"overflow_checks":true,"test":true' \
-                | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++'
+            test -x "$libsql_bin"
+
+            quiet_tests=(
+              a_write_sends_its_transactions_without_a_pause
+              a_write_sizes_its_transactions_from_their_commit_times
             )
-            rm -rf "$prebuilt_dir"
-            mkdir -p "$prebuilt_dir"
-            : > "$prebuilt_dir/manifest.tsv"
-            other_idx=0
-            for b in "${bins[@]}"; do
-              base=$(basename "$b")
-              case "$base" in
-                libsql-*)
-                  dst="$prebuilt_dir/libsql"
-                  ln "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
-                  libsql_bin="$dst"
-                  printf 'libsql\t%s\n' "$dst" >> "$prebuilt_dir/manifest.tsv"
-                  ;;
-                conformance-*)
-                  dst="$prebuilt_dir/conformance"
-                  ln "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
-                  conf_bin="$dst"
-                  printf 'conformance\t%s\n' "$dst" >> "$prebuilt_dir/manifest.tsv"
-                  ;;
-                *)
-                  dst="$prebuilt_dir/other__${other_idx}"
-                  other_idx=$((other_idx + 1))
-                  ln "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
-                  other_bins+=("$dst")
-                  printf 'other\t%s\n' "$dst" >> "$prebuilt_dir/manifest.tsv"
-                  ;;
-              esac
+            timer_long_a=(
+              a_process_that_keeps_storing_writes_past_six_timeouts
+              a_read_of_values_on_a_slow_link_is_bounded_and_not_sent_at_once
+              a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds
+            )
+            timer_long_b=(
+              a_process_writes_for_a_bounded_time_in_all
+              a_write_out_of_time_is_sent_again_past_the_time_bound
+              writes_out_of_time_are_sent_again_within_a_bounded_time
+              removing_manifests_keeps_to_the_time_for_writes
+            )
+            timer_mid=(
+              a_large_read_of_values_is_given_a_timeout_per_800_values
+              a_handles_threads_on_a_slow_link_store_every_write
+              a_read_whose_deadline_runs_out_is_sent_again_once
+              a_server_that_never_answers_costs_the_connect_timeout
+              a_write_out_of_time_is_sent_again_only_when_the_server_lacks_it
+              a_lone_request_of_values_out_of_time_is_read_again_in_halves
+              a_read_of_values_out_of_time_keeps_its_halves_and_reads_no_more
+              a_hint_write_is_dropped_after_its_deadline
+              a_stalled_server_latches_a_handle_written_by_six_threads_with_its_reason
+              a_connection_the_server_dropped_while_idle_is_replaced
+              a_write_committed_after_the_question_is_applied_once
+              a_copy_sent_again_does_not_size_a_write
+              a_write_whose_question_goes_unanswered_is_sent_again
+              a_read_of_values_on_a_link_slow_to_answer_takes_few_round_trips
+              a_request_of_values_out_of_time_beside_others_is_read_again_alone
+              a_handles_threads_write_one_transaction_at_a_time
+            )
+            skip_args=()
+            for t in "${quiet_tests[@]}" "${timer_long_a[@]}" "${timer_long_b[@]}" "${timer_mid[@]}"; do
+              skip_args+=(--skip "$t")
             done
-          fi
-          scripts/ci-bg.sh wait libsql-sqld
-          test -x "$libsql_bin"
-          quiet_tests=(
-            a_write_sends_its_transactions_without_a_pause
-            a_write_sizes_its_transactions_from_their_commit_times
-          )
-          timer_long_a=(
-            a_process_that_keeps_storing_writes_past_six_timeouts
-            a_read_of_values_on_a_slow_link_is_bounded_and_not_sent_at_once
-            a_read_of_values_behind_a_long_wait_for_each_answer_takes_few_rounds
-          )
-          timer_long_b=(
-            a_process_writes_for_a_bounded_time_in_all
-            a_write_out_of_time_is_sent_again_past_the_time_bound
-            writes_out_of_time_are_sent_again_within_a_bounded_time
-            removing_manifests_keeps_to_the_time_for_writes
-          )
-          timer_mid=(
-            a_large_read_of_values_is_given_a_timeout_per_800_values
-            a_handles_threads_on_a_slow_link_store_every_write
-            a_read_whose_deadline_runs_out_is_sent_again_once
-            a_server_that_never_answers_costs_the_connect_timeout
-            a_write_out_of_time_is_sent_again_only_when_the_server_lacks_it
-            a_lone_request_of_values_out_of_time_is_read_again_in_halves
-            a_read_of_values_out_of_time_keeps_its_halves_and_reads_no_more
-            a_hint_write_is_dropped_after_its_deadline
-            a_stalled_server_latches_a_handle_written_by_six_threads_with_its_reason
-            a_connection_the_server_dropped_while_idle_is_replaced
-            a_write_committed_after_the_question_is_applied_once
-            a_copy_sent_again_does_not_size_a_write
-            a_write_whose_question_goes_unanswered_is_sent_again
-            a_read_of_values_on_a_link_slow_to_answer_takes_few_round_trips
-            a_request_of_values_out_of_time_beside_others_is_read_again_alone
-            a_handles_threads_write_one_transaction_at_a_time
-          )
-          skip_args=()
-          for t in "${quiet_tests[@]}" "${timer_long_a[@]}" "${timer_long_b[@]}" "${timer_mid[@]}"; do
-            skip_args+=(--skip "$t")
-          done
-          # Split the 7 longest timer-bound tests across two normal-priority
-          # processes from t=0 (3 + 4 threads) alongside the 132-test
-          # conformance binary (4 threads), while running timer_mid, the
-          # remaining fast libsql tests, and the smaller binaries at nice -n 5
-          # so timer-bound tests wake promptly on 4 vCPUs without losing
-          # throughput. Once the CPU-heavy suites finish, run both quiet timing
-          # tests concurrently while timer_long_a finishes.
-          "$libsql_bin" --exact "${timer_long_a[@]}" --test-threads=3 >"$out_timer_long_a" 2>&1 &
-          p_timer_long_a=$!
-          "$libsql_bin" --exact "${timer_long_b[@]}" --test-threads=4 >"$out_timer_long_b" 2>&1 &
-          p_timer_long_b=$!
-          nice -n 5 "$libsql_bin" --exact "${timer_mid[@]}" --test-threads=7 >"$out_timer_mid" 2>&1 &
-          p_timer_mid=$!
-          nice -n 5 "$libsql_bin" "${skip_args[@]}" --test-threads=3 >"$out_libsql" 2>&1 &
-          p_libsql=$!
-          p_conf=""
-          if [ -n "$conf_bin" ]; then
-            "$conf_bin" --test-threads=4 >"$out_conf" 2>&1 &
-            p_conf=$!
-          fi
-          p_others=()
-          for b in "${other_bins[@]}"; do
-            out_b=$(mktemp)
-            out_others+=("$out_b")
-            nice -n 5 "$b" --test-threads=1 >"$out_b" 2>&1 &
-            p_others+=($!)
-          done
-          p_doc=""
-          if [ "$run_doc" -eq 1 ]; then
-            cargo test --doc "${cargo_args[@]}" "${offline_args[@]}" >"$out_doc" 2>&1 &
-            p_doc=$!
-          fi
-          fail=0
-          wait "$p_libsql" || fail=1
-          cat "$out_libsql"
-          if [ -n "$p_conf" ]; then
-            wait "$p_conf" || fail=1
-            cat "$out_conf"
-          fi
-          for i in "${!p_others[@]}"; do
-            wait "${p_others[$i]}" || fail=1
-            cat "${out_others[$i]}"
-          done
-          if [ -n "$p_doc" ]; then
-            wait "$p_doc" || fail=1
-            cat "$out_doc"
-          fi
-          "$libsql_bin" --exact "${quiet_tests[@]}" --test-threads=2 >"$out_quiet" 2>&1 &
-          p_quiet=$!
-          wait "$p_timer_long_a" || fail=1
-          cat "$out_timer_long_a"
-          wait "$p_timer_long_b" || fail=1
-          cat "$out_timer_long_b"
-          wait "$p_timer_mid" || fail=1
-          cat "$out_timer_mid"
-          wait "$p_quiet" || fail=1
-          cat "$out_quiet"
-          exit "$fail"
-      # Only save the workspace overlay when rust-cache was a hit so workspace
-      # fingerprints match the cached third-party dependency mtimes rather than
-      # an ephemeral cold build.
+            # Run timer_long_a at normal priority from t=0 alongside the
+            # remaining suites at nice -n 5 so timer-bound tests wake promptly
+            # on 4 vCPUs without losing throughput. Stagger timer_long_b (4
+            # tests with tight 1-1.2 s request timeouts, ~10 s total) by 3 s so
+            # its initial sqld startup and table creation avoid both the t=0
+            # sqld fork storm and overlapped cache-save compression while still
+            # finishing ~9 s ahead of timer_long_a. Once the CPU-heavy suites
+            # finish, run both quiet timing tests concurrently.
+            "$libsql_bin" --exact "${timer_long_a[@]}" --test-threads=3 >"$out_timer_long_a" 2>&1 &
+            p_timer_long_a=$!
+            (sleep 3; exec "$libsql_bin" --exact "${timer_long_b[@]}" --test-threads=4) >"$out_timer_long_b" 2>&1 &
+            p_timer_long_b=$!
+            nice -n 5 "$libsql_bin" --exact "${timer_mid[@]}" --test-threads=5 >"$out_timer_mid" 2>&1 &
+            p_timer_mid=$!
+            nice -n 5 "$libsql_bin" "${skip_args[@]}" --test-threads=3 >"$out_libsql" 2>&1 &
+            p_libsql=$!
+            p_conf=""
+            if [ -n "$conf_bin" ]; then
+              nice -n 5 "$conf_bin" --test-threads=4 >"$out_conf" 2>&1 &
+              p_conf=$!
+            fi
+            p_others=()
+            for b in "${other_bins[@]}"; do
+              out_b=$(mktemp)
+              out_others+=("$out_b")
+              nice -n 5 "$b" --test-threads=1 >"$out_b" 2>&1 &
+              p_others+=($!)
+            done
+            fail=0
+            wait "$p_libsql" || fail=1
+            cat "$out_libsql"
+            if [ -n "$p_conf" ]; then
+              wait "$p_conf" || fail=1
+              cat "$out_conf"
+            fi
+            for i in "${!p_others[@]}"; do
+              wait "${p_others[$i]}" || fail=1
+              cat "${out_others[$i]}"
+            done
+            "$libsql_bin" --exact "${quiet_tests[@]}" --test-threads=2 >"$out_quiet" 2>&1 &
+            p_quiet=$!
+            wait "$p_timer_long_a" || fail=1
+            cat "$out_timer_long_a"
+            wait "$p_timer_long_b" || fail=1
+            cat "$out_timer_long_b"
+            wait "$p_timer_mid" || fail=1
+            cat "$out_timer_mid"
+            wait "$p_quiet" || fail=1
+            cat "$out_quiet"
+            exit "$fail"
+          '
+      # Save both the slim library workspace overlay and the immutable prebuilt
+      # test binaries while the libSQL suite runs in the background.
       - uses: actions/cache/save@v4
-        if: success() && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2018,20 +2035,19 @@ jobs:
             target/debug/build/vci-*
             target/debug/deps/libvci_*
             target/debug/deps/vci_*
-            target/debug/deps/libsql-*
-            target/debug/deps/conformance-*
-            target/debug/deps/format3-*
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
             ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
-        if: success() && steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: target/debug/.vci-ci-libsql
           key: ${{ steps.bins-key.outputs.key }}
+      - name: Wait for libSQL store tests
+        run: scripts/ci-bg.sh wait stock-git-libsql-tests
 
   # The store crates' rustdoc: vci-store is the contract a backend implements
   # (its rustdoc is authoritative), and every public item is documented.
@@ -2330,7 +2346,7 @@ jobs:
       # cargo release compilation.
       - name: Prepare OpenTelemetry prebuilt binary cache key
         id: otel-bins-key
-        run: scripts/ci-otel-build.sh bins-key otel-bin-v1 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-otel-build.sh bins-key otel-bin-v2 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: otel-bins-cache
         with:
@@ -2399,10 +2415,7 @@ jobs:
         if: steps.otel-bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
-            target/release/vci
-            target/release/vci.d
             target/release/build/vci-*
-            target/release/deps/vci-*
             target/release/deps/vci_*
             target/release/deps/libvci_*
             target/release/.fingerprint/vci-*
@@ -2444,102 +2457,40 @@ jobs:
       - name: Wait for the OpenTelemetry release build
         if: steps.otel-bins-cache.outputs.cache-hit != 'true'
         run: scripts/ci-otel-build.sh wait
-      # Populate demo/cargo-app's Cargo cache and the local git-meta store from
-      # origin's refs/meta/main (read-only: fetch never pushes) in parallel.
-      # Without a store the plan skips the toolchain probes and reports 0
-      # skipped, which is not a real workload.
-      - name: Fetch demo Cargo dependencies and attestations (read-only)
-        run: |
-          set -euo pipefail
-          test -x target/release/vci
-          (cd demo/cargo-app && cargo fetch --locked) &
-          p_cargo=$!
-          target/release/vci fetch --remote origin &
-          p_vci=$!
-          fail=0
-          wait "$p_cargo" || fail=1
-          wait "$p_vci" || fail=1
-          exit "$fail"
-
-      # Keep vci's own span timings from this run. The otel feature exports
-      # OTLP/gRPC only, so a throwaway OpenTelemetry Collector (its `file`
-      # exporter) catches one `vci plan` of this commit, after the setup
-      # above, and the result is uploaded as the `vci-otel-traces` artifact
-      # (JSON lines, OTLP format, plus the plan text). Collector setup is
-      # allowed to fail; the plan itself is a check (the next step).
-      - name: Capture vci's spans of one plan with a collector
-        id: otel
+      # Launch the read-only demo fetch, OTLP collector span capture, and
+      # smoke-plan check in the background so the prebuilt binary and slim
+      # workspace cache saves overlap with the network fetch and collector
+      # round-trip instead of sitting sequentially at the end of the job.
+      - name: Start smoke fetch, span capture, and plan check
+        env:
+          VCI_PY_PLUGIN: ${{ github.workspace }}/py/pytest-plugin
+          VCI_JS_PLUGIN: ${{ github.workspace }}/js/vitest-plugin
+          VCI_RUBY_COLLECTOR: ${{ github.workspace }}/ruby/vci-collector
+        run: >-
+          scripts/ci-bg.sh start otel-smoke --
+          scripts/ci-otel-build.sh smoke "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
+      - uses: actions/cache/save@v4
+        if: steps.otel-bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        env:
-          VCI_PY_PLUGIN: ${{ github.workspace }}/py/pytest-plugin
-          VCI_JS_PLUGIN: ${{ github.workspace }}/js/vitest-plugin
-          VCI_RUBY_COLLECTOR: ${{ github.workspace }}/ruby/vci-collector
-        run: |
-          set -uo pipefail
-          out="$RUNNER_TEMP/otel"
-          mkdir -p "$out"
-          otelcol_dir="${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
-          otelcol_bin="$otelcol_dir/otelcol-contrib"
-          if [ ! -x "$otelcol_bin" ]; then
-            scripts/ci-bg.sh wait otelcol-install || scripts/ci-install-otelcol.sh "$otelcol_dir"
-          fi
-          cat > "$out/config.yaml" <<YAML
-          receivers:
-            otlp:
-              protocols:
-                grpc:
-                  endpoint: 127.0.0.1:4317
-          exporters:
-            file:
-              path: $out/vci-traces.jsonl
-          service:
-            pipelines:
-              traces:
-                receivers: [otlp]
-                exporters: [file]
-          YAML
-          "$otelcol_bin" --config "$out/config.yaml" >"$out/otelcol.log" 2>&1 &
-          otelcol_pid=$!
-          for i in $(seq 50); do
-            if bash -c 'echo >/dev/tcp/127.0.0.1/4317' 2>/dev/null; then
-              break
-            fi
-            sleep 0.05
-          done
-          # Record the plan's exit status for the check below. The artifact
-          # upload still runs when this step or the check fails.
-          OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317 OTEL_SERVICE_NAME=vci-ci \
-            target/release/vci plan --base-ref HEAD^1 | tee "$out/vci-plan.txt"
-          echo "${PIPESTATUS[0]}" > "$out/vci-plan.status"
-          for i in $(seq 20); do
-            if [ -s "$out/vci-traces.jsonl" ]; then
-              break
-            fi
-            sleep 0.1
-          done
-          kill -TERM "$otelcol_pid" 2>/dev/null || true
-          wait "$otelcol_pid" 2>/dev/null || true
-          tail -n 20 "$out/otelcol.log" || true
-          ls -l "$out"
-      - name: Check the smoke plan skipped the demo units whose inputs still match
-        if: always()
-        env:
-          VCI_PY_PLUGIN: ${{ github.workspace }}/py/pytest-plugin
-          VCI_JS_PLUGIN: ${{ github.workspace }}/js/vitest-plugin
-          VCI_RUBY_COLLECTOR: ${{ github.workspace }}/ruby/vci-collector
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/otel"
-          mkdir -p "$out"
-          # If the collector step died before planning, plan here so the
-          # check still runs. A failed plan fails the job.
-          if [ ! -s "$out/vci-plan.txt" ] || [ ! -f "$out/vci-plan.status" ]; then
-            set +e
-            target/release/vci plan --base-ref HEAD^1 | tee "$out/vci-plan.txt"
-            echo "${PIPESTATUS[0]}" > "$out/vci-plan.status"
-            set -e
-          fi
-          scripts/ci-otel-plan-check.sh "$out/vci-plan.txt" "$out/vci-plan.status"
+        timeout-minutes: 2
+        with:
+          path: target/release/vci
+          key: ${{ steps.otel-bins-key.outputs.key }}
+      - uses: actions/cache/save@v4
+        if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            target/release/build/vci-*
+            target/release/deps/vci_*
+            target/release/deps/libvci_*
+            target/release/.fingerprint/vci-*
+            target/release/.vci-ci-src-manifest.tsv
+            ~/.cargo/registry/index
+          key: ${{ steps.otel-ws-key.outputs.key }}
+      - name: Wait for smoke plan and span capture
+        run: scripts/ci-bg.sh wait otel-smoke
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -2556,29 +2507,6 @@ jobs:
         with:
           path: ${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64
           key: otelcol-contrib-0.116.1-${{ runner.os }}-${{ runner.arch }}-v1
-      - uses: actions/cache/save@v4
-        if: success() && steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          path: |
-            target/release/vci
-            target/release/vci.d
-            target/release/build/vci-*
-            target/release/deps/vci-*
-            target/release/deps/vci_*
-            target/release/deps/libvci_*
-            target/release/.fingerprint/vci-*
-            target/release/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
-          key: ${{ steps.otel-ws-key.outputs.key }}
-      - uses: actions/cache/save@v4
-        if: success() && steps.otel-bins-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          path: target/release/vci
-          key: ${{ steps.otel-bins-key.outputs.key }}
 
   # The command line on each store, end to end (crates/vci-cli/tests/
   # store_select.rs, store_backends.rs and store_credential.rs): selection,
@@ -2688,7 +2616,6 @@ jobs:
             target/debug/build/ssh-key
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
-            target/debug/deps/store_backends-*
             target/debug/deps/libcurve25519_dalek*
             target/debug/deps/libed25519*
             target/debug/deps/libssh_key*
@@ -2748,30 +2675,46 @@ jobs:
             ${{ steps.go-overlay-key.outputs.gocache }}
             ${{ steps.go-overlay-key.outputs.gomodcache }}
           key: ${{ steps.go-overlay-key.outputs.key }}
-      - name: The fixture's Go modules
+          restore-keys: |
+            ${{ steps.go-overlay-key.outputs.restore_key }}
+      - name: Start warming Go modules and build cache
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
-        run: cd fixtures/go-abcd && go mod download
+        run: >-
+          scripts/ci-bg.sh start go-warm --
+          nice -n 10 scripts/ci-warm-gocache.sh --download-mods
       - name: Wait for the store CLI test compile
         if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait store-cli-compile
+          test ! -L target/debug/vci
           test -x target/debug/vci
-          # target/debug/vci is a hardlink to out/vci (~116 MiB uncompressed /
-          # ~26 MB compressed) and is cached separately in store-cli-bins-v3;
-          # unlink out/vci before saving store-cli-ws-v7 so workspace cache
-          # save/restore skips the redundant binary (~40% smaller).
-          rm -f target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d
-          scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
           json="${RUNNER_TEMP:-/tmp}/store-cli-compile.json"
           bin=$(grep '"reason":"compiler-artifact"' "$json" \
             | grep '"overflow_checks":true,"test":true' \
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk 'NF && !seen[$0]++' | head -n1)
           test -x "$bin"
           ln -f "$bin" target/debug/.vci-ci-store-backends 2>/dev/null || cp -f "$bin" target/debug/.vci-ci-store-backends
-      - name: Warm the Go build cache
+          # target/debug/vci and store_backends are cached separately in
+          # store-cli-bins-v3; unlink Cargo's build-dir/deps copies before
+          # saving store-cli-ws-v7 so workspace cache save/restore skips both
+          # binaries (~15 MB smaller) and staged copies have link count 1.
+          rm -f "$bin" "${bin}.d" \
+            target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d \
+            target/debug/build/vci-cli/*/out/store_backends* \
+            target/debug/deps/store_backends-*
+          scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
+          rm -f target/debug/deps/vci-*
+          strip -s target/debug/vci &
+          p_strip_vci=$!
+          strip -s target/debug/.vci-ci-store-backends &
+          p_strip_bin=$!
+          wait "$p_strip_vci"
+          wait "$p_strip_bin"
+          rm -f "$json"
+      - name: Wait for Go build cache warmup
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-warm-gocache.sh
+        run: scripts/ci-bg.sh wait go-warm
       - name: Start stores end to end (SQLite, PostgreSQL, git-meta)
         # Run the 22 non-libsql tests of store_backends; store-cli-libsql runs
         # the complementary 20 libsql tests (including
@@ -2797,7 +2740,6 @@ jobs:
             target/debug/build/ssh-key
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
-            target/debug/deps/store_backends-*
             target/debug/deps/libcurve25519_dalek*
             target/debug/deps/libed25519*
             target/debug/deps/libssh_key*
@@ -2926,7 +2868,6 @@ jobs:
             target/debug/build/ssh-key
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
-            target/debug/deps/store_backends-*
             target/debug/deps/libcurve25519_dalek*
             target/debug/deps/libed25519*
             target/debug/deps/libssh_key*
@@ -2982,17 +2923,21 @@ jobs:
             ${{ steps.go-overlay-key.outputs.gocache }}
             ${{ steps.go-overlay-key.outputs.gomodcache }}
           key: ${{ steps.go-overlay-key.outputs.key }}
-      - name: The fixture's Go modules
+          restore-keys: |
+            ${{ steps.go-overlay-key.outputs.restore_key }}
+      - name: Start warming Go modules and build cache
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
-        run: cd fixtures/go-abcd && go mod download
+        run: >-
+          scripts/ci-bg.sh start go-warm --
+          nice -n 10 scripts/ci-warm-gocache.sh --download-mods
       - name: Wait for the libSQL store CLI test compile
         if: steps.bins-cache.outputs.cache-hit != 'true'
         run: scripts/ci-bg.sh wait store-cli-compile
-      - name: Warm the Go build cache
-        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-warm-gocache.sh
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
+      - name: Wait for Go build cache warmup
+        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-bg.sh wait go-warm
       - name: libSQL store end to end
         env:
           VCI_PREBUILT_BINS: ${{ steps.bins-cache.outputs.cache-hit == 'true' && '1' || '0' }}
@@ -3268,8 +3213,6 @@ jobs:
             target/debug/build/ssh-key
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
-            target/debug/deps/store_credential-*
-            target/debug/deps/store_select-*
             target/debug/deps/libsql-*
             target/debug/deps/libcurve25519_dalek*
             target/debug/deps/libed25519*
@@ -3326,18 +3269,23 @@ jobs:
             ${{ steps.go-overlay-key.outputs.gocache }}
             ${{ steps.go-overlay-key.outputs.gomodcache }}
           key: ${{ steps.go-overlay-key.outputs.key }}
-      - name: The fixture's Go modules
+          restore-keys: |
+            ${{ steps.go-overlay-key.outputs.restore_key }}
+      - name: Start warming Go modules and build cache
         if: steps.go-overlay-cache.outputs.cache-hit != 'true'
-        run: cd fixtures/go-abcd && go mod download
+        run: >-
+          scripts/ci-bg.sh start go-warm --
+          nice -n 10 scripts/ci-warm-gocache.sh --download-mods
       - name: Wait for the credential test compile
         if: steps.bins-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait credential-compile
+          test ! -L target/debug/vci
           test -x target/debug/vci
           json="${RUNNER_TEMP:-/tmp}/credential-compile.json"
           python3 - "$json" <<'PY'
-          import json, os, shutil, sys
+          import json, os, shutil, subprocess, sys
 
           targets = {}
           with open(sys.argv[1], "r", encoding="utf-8") as f:
@@ -3365,30 +3313,44 @@ jobs:
                   sys.exit(f"store-cli-credential: missing test binary for {name}")
               if os.path.lexists(dst):
                   os.unlink(dst)
-              try:
-                  os.link(src, dst)
-              except OSError:
-                  shutil.copy2(src, dst)
-              # store_credential and store_select are cached separately in
-              # store-cli-cred-bins-v3; unlink their build-dir copies before
-              # saving ws-cache (keep libsql-* so tests/libsql.rs stays Fresh
-              # across PRs that do not touch vci-store-libsql).
-              if name in ("store_credential", "store_select"):
+              if name == "libsql":
+                  # Keep Cargo's libsql-* copy untouched so tests/libsql.rs stays
+                  # Fresh in ws-cache across PRs that do not touch vci-store-libsql,
+                  # while writing a stripped copy to store-cli-cred-bins-v3.
+                  subprocess.check_call(["strip", "-s", "-o", dst, src])
+              else:
+                  try:
+                      os.link(src, dst)
+                  except OSError:
+                      shutil.copy2(src, dst)
+                  # store_credential and store_select are cached separately in
+                  # store-cli-cred-bins-v3; unlink their build-dir copies before
+                  # saving ws-cache so staged copies have link count 1.
                   for p in (src, f"{src}.d"):
                       if os.path.lexists(p):
                           os.unlink(p)
           PY
-          # target/debug/vci is a hardlink to out/vci (~122 MiB uncompressed /
-          # ~26 MB compressed) and is cached separately in store-cli-cred-bins-v3;
-          # unlink out/vci before saving store-cli-cred-ws-v6.
-          rm -f target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d
+          # target/debug/vci, store_credential, and store_select are cached
+          # separately in store-cli-cred-bins-v3; unlink any remaining build-dir
+          # or deps copies before saving store-cli-cred-ws-v6.
+          rm -f target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d \
+            target/debug/build/vci-cli/*/out/store_credential* \
+            target/debug/build/vci-cli/*/out/store_select* \
+            target/debug/deps/store_credential-* \
+            target/debug/deps/store_select-*
           scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
+          rm -f target/debug/deps/vci-*
+          printf '%s\0' \
+            target/debug/vci \
+            target/debug/.vci-ci-cred-credential \
+            target/debug/.vci-ci-cred-select \
+            | xargs -0 -r -P3 strip -s
           rm -f "$json"
-      - name: Warm the Go build cache
-        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-warm-gocache.sh
       - name: Wait for sqld 0.24.32
         run: scripts/ci-bg.sh wait libsql-sqld
+      - name: Wait for Go build cache warmup
+        if: steps.go-overlay-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-bg.sh wait go-warm
       - name: Start store selection and libSQL tokens against a server that checks them
         env:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
