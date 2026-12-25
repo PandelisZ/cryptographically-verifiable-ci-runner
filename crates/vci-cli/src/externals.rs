@@ -11,10 +11,11 @@
 //! lives in the repository but is identified by a version that editing it
 //! does not change.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use camino::Utf8Path;
-use serde_json::Value;
 use vci_adapter::InstalledExternals;
 
 /// Packages pinned by a `uv.lock`.
@@ -35,8 +36,8 @@ impl LockedPackages {
 
 /// Why an external cannot be identified by `name@version`, if it cannot.
 pub fn local_source_reason(lock: &LockedPackages, name: &str) -> Option<String> {
-    let name = normalise_dist(name);
-    lock.local.contains(&name).then(|| {
+    let name = normalise_dist_cow(name);
+    lock.local.contains(name.as_ref()).then(|| {
         format!(
             "{name} is built from a local directory or file (uv.lock source directory/path): its code is in the repository but only its version would be recorded"
         )
@@ -52,11 +53,8 @@ pub fn uv_lock_packages(
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
         let p = d.join("uv.lock");
-        if p.is_file() {
-            let text = std::fs::read_to_string(&p).map_err(|e| format!("reading {p}: {e}"))?;
-            return parse_uv_lock(&text)
-                .map(Some)
-                .map_err(|e| format!("parsing {p}: {e}"));
+        if let Some(res) = file_cache::read_uv_lock_if_file(&p) {
+            return res.map(|arc| Some((*arc).clone()));
         }
         if d == repo_root || !d.starts_with(repo_root) {
             break;
@@ -67,6 +65,13 @@ pub fn uv_lock_packages(
 }
 
 pub fn parse_uv_lock(text: &str) -> Result<LockedPackages, String> {
+    match parse_uv_lock_fast(text) {
+        Ok(out) => Ok(out),
+        Err(FastFallback) => parse_uv_lock_dom(text),
+    }
+}
+
+fn parse_uv_lock_dom(text: &str) -> Result<LockedPackages, String> {
     let v: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
     let mut out = LockedPackages::default();
     let pkgs = match v.get("package") {
@@ -99,8 +104,902 @@ pub fn parse_uv_lock(text: &str) -> Result<LockedPackages, String> {
     Ok(out)
 }
 
+#[derive(Debug)]
+struct FastFallback;
+
+const MAX_TOML_DEPTH: usize = 32;
+
+struct UvLockScanner<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> UvLockScanner<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            bytes: text.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while let Some(b' ' | b'\t') = self.peek() {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_comment_body(&mut self) -> Result<(), FastFallback> {
+        // Caller verified current byte is `#`.
+        self.pos += 1;
+        while let Some(b) = self.peek() {
+            match b {
+                b'\n' | b'\r' => break,
+                0x00..=0x08 | 0x0b..=0x1f | 0x7f => return Err(FastFallback),
+                _ => self.pos += 1,
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_ws_and_comment_to_eol(&mut self) -> Result<(), FastFallback> {
+        self.skip_ws();
+        if self.peek() == Some(b'#') {
+            self.skip_comment_body()?;
+        }
+        match self.peek() {
+            None => Ok(()),
+            Some(b'\n') => {
+                self.pos += 1;
+                Ok(())
+            }
+            Some(b'\r') => {
+                if self.bytes.get(self.pos + 1) == Some(&b'\n') {
+                    self.pos += 2;
+                    Ok(())
+                } else {
+                    Err(FastFallback)
+                }
+            }
+            Some(_) => Err(FastFallback),
+        }
+    }
+
+    fn skip_ws_nl_comments(&mut self) -> Result<(), FastFallback> {
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'\n') => self.pos += 1,
+                Some(b'\r') => {
+                    if self.bytes.get(self.pos + 1) == Some(&b'\n') {
+                        self.pos += 2;
+                    } else {
+                        return Err(FastFallback);
+                    }
+                }
+                Some(b'#') => self.skip_comment_body()?,
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn read_bare_key(&mut self) -> Result<&'a str, FastFallback> {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(FastFallback);
+        }
+        Ok(&self.text[start..self.pos])
+    }
+
+    fn decode_hex_char(&mut self, digits: usize) -> Result<char, FastFallback> {
+        if self.pos + digits > self.bytes.len() {
+            return Err(FastFallback);
+        }
+        let hex = &self.text[self.pos..self.pos + digits];
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(FastFallback);
+        }
+        let code = u32::from_str_radix(hex, 16).map_err(|_| FastFallback)?;
+        let ch = char::from_u32(code).ok_or(FastFallback)?;
+        self.pos += digits;
+        Ok(ch)
+    }
+
+    fn read_basic_escape(&mut self) -> Result<char, FastFallback> {
+        let esc = self.peek().ok_or(FastFallback)?;
+        self.pos += 1;
+        match esc {
+            b'"' => Ok('"'),
+            b'\\' => Ok('\\'),
+            b'b' => Ok('\u{0008}'),
+            b'f' => Ok('\u{000C}'),
+            b'n' => Ok('\n'),
+            b'r' => Ok('\r'),
+            b't' => Ok('\t'),
+            b'u' => self.decode_hex_char(4),
+            b'U' => self.decode_hex_char(8),
+            _ => Err(FastFallback),
+        }
+    }
+
+    fn read_string(&mut self) -> Result<Cow<'a, str>, FastFallback> {
+        match self.peek() {
+            Some(b'"') => {
+                if self.bytes[self.pos..].starts_with(b"\"\"\"") {
+                    self.read_multiline_basic_string()
+                } else {
+                    self.read_basic_string()
+                }
+            }
+            Some(b'\'') => {
+                if self.bytes[self.pos..].starts_with(b"'''") {
+                    self.read_multiline_literal_string()
+                } else {
+                    self.read_literal_string()
+                }
+            }
+            _ => Err(FastFallback),
+        }
+    }
+
+    fn read_basic_string(&mut self) -> Result<Cow<'a, str>, FastFallback> {
+        self.pos += 1; // opening '"'
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            match b {
+                b'"' => {
+                    let s = &self.text[start..self.pos];
+                    self.pos += 1;
+                    return Ok(Cow::Borrowed(s));
+                }
+                b'\\' => {
+                    let mut out = String::with_capacity(self.pos - start + 16);
+                    out.push_str(&self.text[start..self.pos]);
+                    self.pos += 1;
+                    out.push(self.read_basic_escape()?);
+                    let mut seg_start = self.pos;
+                    while let Some(nb) = self.peek() {
+                        match nb {
+                            b'"' => {
+                                out.push_str(&self.text[seg_start..self.pos]);
+                                self.pos += 1;
+                                return Ok(Cow::Owned(out));
+                            }
+                            b'\\' => {
+                                out.push_str(&self.text[seg_start..self.pos]);
+                                self.pos += 1;
+                                out.push(self.read_basic_escape()?);
+                                seg_start = self.pos;
+                            }
+                            0x00..=0x08 | 0x0a..=0x1f | 0x7f => return Err(FastFallback),
+                            _ => self.pos += 1,
+                        }
+                    }
+                    return Err(FastFallback);
+                }
+                0x00..=0x08 | 0x0a..=0x1f | 0x7f => return Err(FastFallback),
+                _ => self.pos += 1,
+            }
+        }
+        Err(FastFallback)
+    }
+
+    fn read_literal_string(&mut self) -> Result<Cow<'a, str>, FastFallback> {
+        self.pos += 1; // opening '\''
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            match b {
+                b'\'' => {
+                    let s = &self.text[start..self.pos];
+                    self.pos += 1;
+                    return Ok(Cow::Borrowed(s));
+                }
+                0x00..=0x08 | 0x0a..=0x1f | 0x7f => return Err(FastFallback),
+                _ => self.pos += 1,
+            }
+        }
+        Err(FastFallback)
+    }
+
+    fn read_multiline_literal_string(&mut self) -> Result<Cow<'a, str>, FastFallback> {
+        self.pos += 3; // opening '''
+        if self.peek() == Some(b'\n') {
+            self.pos += 1;
+        } else if self.bytes[self.pos..].starts_with(b"\r\n") {
+            self.pos += 2;
+        }
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            match b {
+                b'\'' => {
+                    let q_start = self.pos;
+                    while self.peek() == Some(b'\'') {
+                        self.pos += 1;
+                    }
+                    let count = self.pos - q_start;
+                    if count < 3 {
+                        continue;
+                    }
+                    if count > 5 {
+                        return Err(FastFallback);
+                    }
+                    // Last 3 quotes close the string; extra 1-2 quotes belong to content.
+                    let content_end = self.pos - 3;
+                    return Ok(Cow::Borrowed(&self.text[start..content_end]));
+                }
+                b'\r' => {
+                    // Defer CRLF inside multiline string body to `toml::from_str`
+                    // so newline handling is guaranteed identical.
+                    return Err(FastFallback);
+                }
+                0x00..=0x08 | 0x0b..=0x0c | 0x0e..=0x1f | 0x7f => return Err(FastFallback),
+                _ => self.pos += 1,
+            }
+        }
+        Err(FastFallback)
+    }
+
+    fn read_multiline_basic_string(&mut self) -> Result<Cow<'a, str>, FastFallback> {
+        self.pos += 3; // opening """
+        if self.peek() == Some(b'\n') {
+            self.pos += 1;
+        } else if self.bytes[self.pos..].starts_with(b"\r\n") {
+            self.pos += 2;
+        }
+        let start = self.pos;
+        let mut owned: Option<String> = None;
+        let mut seg_start = self.pos;
+        while let Some(b) = self.peek() {
+            match b {
+                b'"' => {
+                    let q_start = self.pos;
+                    while self.peek() == Some(b'"') {
+                        self.pos += 1;
+                    }
+                    let count = self.pos - q_start;
+                    if count < 3 {
+                        continue;
+                    }
+                    if count > 5 {
+                        return Err(FastFallback);
+                    }
+                    let content_end = self.pos - 3;
+                    return match owned {
+                        None => Ok(Cow::Borrowed(&self.text[start..content_end])),
+                        Some(mut out) => {
+                            out.push_str(&self.text[seg_start..content_end]);
+                            Ok(Cow::Owned(out))
+                        }
+                    };
+                }
+                b'\\' => {
+                    let out =
+                        owned.get_or_insert_with(|| String::with_capacity(self.pos - start + 16));
+                    out.push_str(&self.text[seg_start..self.pos]);
+                    self.pos += 1;
+                    // Line-ending backslash: `\` followed by optional horizontal ws + newline.
+                    let saved = self.pos;
+                    self.skip_ws();
+                    if self.peek() == Some(b'\n') || self.bytes[self.pos..].starts_with(b"\r\n") {
+                        while let Some(wb) = self.peek() {
+                            match wb {
+                                b' ' | b'\t' | b'\n' => self.pos += 1,
+                                b'\r' if self.bytes.get(self.pos + 1) == Some(&b'\n') => {
+                                    self.pos += 2;
+                                }
+                                b'\r' => return Err(FastFallback),
+                                _ => break,
+                            }
+                        }
+                    } else {
+                        self.pos = saved;
+                        out.push(self.read_basic_escape()?);
+                    }
+                    seg_start = self.pos;
+                }
+                b'\r' => return Err(FastFallback),
+                0x00..=0x08 | 0x0b..=0x0c | 0x0e..=0x1f | 0x7f => return Err(FastFallback),
+                _ => self.pos += 1,
+            }
+        }
+        Err(FastFallback)
+    }
+
+    fn skip_string(&mut self) -> Result<(), FastFallback> {
+        match self.peek() {
+            Some(b'"') => {
+                if self.bytes[self.pos..].starts_with(b"\"\"\"") {
+                    let _ = self.read_multiline_basic_string()?;
+                    return Ok(());
+                }
+                self.pos += 1;
+                while let Some(b) = self.peek() {
+                    match b {
+                        b'"' => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        b'\\' => {
+                            self.pos += 1;
+                            let _ = self.read_basic_escape()?;
+                        }
+                        0x00..=0x08 | 0x0a..=0x1f | 0x7f => return Err(FastFallback),
+                        _ => self.pos += 1,
+                    }
+                }
+                Err(FastFallback)
+            }
+            Some(b'\'') => {
+                if self.bytes[self.pos..].starts_with(b"'''") {
+                    let _ = self.read_multiline_literal_string()?;
+                    return Ok(());
+                }
+                self.pos += 1;
+                while let Some(b) = self.peek() {
+                    match b {
+                        b'\'' => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        0x00..=0x08 | 0x0a..=0x1f | 0x7f => return Err(FastFallback),
+                        _ => self.pos += 1,
+                    }
+                }
+                Err(FastFallback)
+            }
+            _ => Err(FastFallback),
+        }
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Result<(), FastFallback> {
+        if depth > MAX_TOML_DEPTH {
+            return Err(FastFallback);
+        }
+        match self.peek() {
+            Some(b'"' | b'\'') => self.skip_string(),
+            Some(b'[') => self.skip_array(depth + 1),
+            Some(b'{') => {
+                let _ = self.parse_inline_table(depth + 1, false)?;
+                Ok(())
+            }
+            Some(_) => self.skip_scalar(),
+            None => Err(FastFallback),
+        }
+    }
+
+    fn skip_array(&mut self, depth: usize) -> Result<(), FastFallback> {
+        if depth > MAX_TOML_DEPTH {
+            return Err(FastFallback);
+        }
+        self.pos += 1; // '['
+        loop {
+            self.skip_ws_nl_comments()?;
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(());
+            }
+            self.skip_value(depth)?;
+            self.skip_ws_nl_comments()?;
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err(FastFallback),
+            }
+        }
+    }
+
+    fn parse_inline_table(
+        &mut self,
+        depth: usize,
+        check_source_local: bool,
+    ) -> Result<bool, FastFallback> {
+        if depth > MAX_TOML_DEPTH {
+            return Err(FastFallback);
+        }
+        self.pos += 1; // '{'
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(false);
+        }
+        let mut seen: [&'a str; 16] = [""; 16];
+        let mut seen_len = 0usize;
+        let mut is_local = false;
+        loop {
+            self.skip_ws();
+            let k = self.read_bare_key()?;
+            if seen[..seen_len].contains(&k) || seen_len == seen.len() {
+                return Err(FastFallback);
+            }
+            seen[seen_len] = k;
+            seen_len += 1;
+            if check_source_local && (k == "directory" || k == "path") {
+                is_local = true;
+            }
+            self.skip_ws();
+            if self.peek() != Some(b'=') {
+                return Err(FastFallback);
+            }
+            self.pos += 1;
+            self.skip_ws();
+            self.skip_value(depth)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    // Trailing comma inside inline table: defer to `toml::from_str`.
+                    if self.peek() == Some(b'}') {
+                        return Err(FastFallback);
+                    }
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(is_local);
+                }
+                _ => return Err(FastFallback),
+            }
+        }
+    }
+
+    fn skip_scalar(&mut self) -> Result<(), FastFallback> {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}' | b'#') {
+                break;
+            }
+            self.pos += 1;
+        }
+        let raw = &self.text[start..self.pos];
+        if raw.is_empty() {
+            return Err(FastFallback);
+        }
+        if raw == "true" || raw == "false" || is_valid_simple_int(raw) || is_valid_rfc3339_utc(raw)
+        {
+            Ok(())
+        } else {
+            Err(FastFallback)
+        }
+    }
+}
+
+fn is_valid_simple_int(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let digits = match bytes.first() {
+        Some(b'+' | b'-') => &bytes[1..],
+        _ => bytes,
+    };
+    if digits.is_empty() {
+        return false;
+    }
+    if digits.len() > 1 && digits[0] == b'0' {
+        return false;
+    }
+    digits.iter().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_rfc3339_utc(s: &str) -> bool {
+    // Matches standard offset datetimes like `2025-01-01T00:00:00Z` or
+    // `2025-01-01T00:00:00.123456Z` (conservative calendar range check; any
+    // exotic or invalid date falls back to `toml::from_str`).
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    if !(b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && matches!(b[10], b'T' | b't')
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[16] == b':'
+        && b[17..19].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let month = (b[5] - b'0') * 10 + (b[6] - b'0');
+    let day = (b[8] - b'0') * 10 + (b[9] - b'0');
+    let hour = (b[11] - b'0') * 10 + (b[12] - b'0');
+    let min = (b[14] - b'0') * 10 + (b[15] - b'0');
+    let sec = (b[17] - b'0') * 10 + (b[18] - b'0');
+    if !(1..=12).contains(&month) || !(1..=28).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return false;
+    }
+    let mut i = 19;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    matches!(b.get(i..), Some(b"Z" | b"z"))
+}
+
+fn parse_uv_lock_fast(text: &str) -> Result<LockedPackages, FastFallback> {
+    #[derive(Clone, Copy)]
+    enum Section<'a> {
+        TopLevel,
+        OtherTopLevel(&'a str),
+        Package,
+        PackageSource,
+        PackageOtherSubtable(&'a str),
+    }
+
+    #[derive(Default)]
+    struct CurrentPkg<'a> {
+        name: Option<Cow<'a, str>>,
+        version: Option<Cow<'a, str>>,
+        is_local: bool,
+    }
+
+    fn commit_pkg(out: &mut LockedPackages, pkg: CurrentPkg<'_>) -> Result<(), FastFallback> {
+        let name = pkg.name.ok_or(FastFallback)?;
+        match (pkg.version, pkg.is_local) {
+            (Some(ver), true) => {
+                let norm = normalise_dist(&name);
+                out.local.insert(norm.clone());
+                out.versions
+                    .entry(norm)
+                    .or_default()
+                    .insert(ver.into_owned());
+            }
+            (Some(ver), false) => {
+                out.versions
+                    .entry(normalise_dist(&name))
+                    .or_default()
+                    .insert(ver.into_owned());
+            }
+            (None, true) => {
+                out.local.insert(normalise_dist(&name));
+            }
+            (None, false) => {}
+        }
+        Ok(())
+    }
+
+    fn table_has_key_prefix(tables: &[&str], parent: &str, key: &str) -> bool {
+        tables.iter().any(|t| {
+            let rest = if parent.is_empty() {
+                *t
+            } else {
+                match t.strip_prefix(parent).and_then(|r| r.strip_prefix('.')) {
+                    Some(r) => r,
+                    None => return false,
+                }
+            };
+            rest == key || rest.starts_with(key) && rest.as_bytes().get(key.len()) == Some(&b'.')
+        })
+    }
+
+    fn subtable_conflicts_with_keys(subtable_keys: &[(&str, &str)], full_sub: &str) -> bool {
+        subtable_keys.iter().any(|&(tbl, key)| {
+            let rest = if tbl.is_empty() {
+                full_sub
+            } else {
+                match full_sub.strip_prefix(tbl).and_then(|r| r.strip_prefix('.')) {
+                    Some(r) => r,
+                    None => return false,
+                }
+            };
+            rest == key || rest.starts_with(key) && rest.as_bytes().get(key.len()) == Some(&b'.')
+        })
+    }
+
+    let mut sc = UvLockScanner::new(text);
+    let mut out = LockedPackages::default();
+    let mut section = Section::TopLevel;
+    let mut current_pkg: Option<CurrentPkg<'_>> = None;
+
+    let mut top_keys: Vec<&str> = Vec::new();
+    let mut top_tables: Vec<&str> = Vec::new();
+    let mut top_array_tables: Vec<&str> = Vec::new();
+    let mut top_subtable_keys: Vec<(&str, &str)> = Vec::new();
+
+    let mut pkg_keys: Vec<&str> = Vec::with_capacity(8);
+    let mut pkg_subtables: Vec<&str> = Vec::with_capacity(4);
+    let mut pkg_array_subtables: Vec<&str> = Vec::with_capacity(2);
+    let mut pkg_subtable_keys: Vec<(&str, &str)> = Vec::with_capacity(8);
+    let mut subtable_keys: Vec<&str> = Vec::with_capacity(8);
+
+    loop {
+        sc.skip_ws_nl_comments()?;
+        let Some(b) = sc.peek() else {
+            break;
+        };
+        if b == b'[' {
+            let is_array = sc.bytes[sc.pos..].starts_with(b"[[");
+            sc.pos += if is_array { 2 } else { 1 };
+            sc.skip_ws();
+            let header_start = sc.pos;
+            let first = sc.read_bare_key()?;
+            let mut seg_count = 1usize;
+            let mut second: Option<&str> = None;
+            loop {
+                sc.skip_ws();
+                if sc.peek() == Some(b'.') {
+                    sc.pos += 1;
+                    if matches!(sc.peek(), Some(b' ' | b'\t')) {
+                        return Err(FastFallback);
+                    }
+                    let seg = sc.read_bare_key()?;
+                    seg_count += 1;
+                    if seg_count == 2 {
+                        second = Some(seg);
+                    }
+                } else {
+                    break;
+                }
+            }
+            let header_end = sc.pos;
+            let header = &sc.text[header_start..header_end];
+            if header.bytes().any(|c| c == b' ' || c == b'\t') {
+                return Err(FastFallback);
+            }
+            sc.skip_ws();
+            if is_array {
+                if !sc.bytes[sc.pos..].starts_with(b"]]") {
+                    return Err(FastFallback);
+                }
+                sc.pos += 2;
+            } else {
+                if sc.peek() != Some(b']') {
+                    return Err(FastFallback);
+                }
+                sc.pos += 1;
+            }
+            sc.skip_ws_and_comment_to_eol()?;
+
+            if first == "package" {
+                if seg_count == 1 {
+                    if !is_array {
+                        return Err(FastFallback);
+                    }
+                    if top_keys.contains(&"package") || top_tables.contains(&"package") {
+                        return Err(FastFallback);
+                    }
+                    if let Some(prev) = current_pkg.take() {
+                        commit_pkg(&mut out, prev)?;
+                    }
+                    pkg_keys.clear();
+                    pkg_subtables.clear();
+                    pkg_array_subtables.clear();
+                    pkg_subtable_keys.clear();
+                    subtable_keys.clear();
+                    current_pkg = Some(CurrentPkg::default());
+                    section = Section::Package;
+                } else {
+                    if current_pkg.is_none() {
+                        return Err(FastFallback);
+                    }
+                    let sub_first = second.ok_or(FastFallback)?;
+                    let full_sub = &header["package.".len()..];
+                    if sub_first == "source" {
+                        if is_array || seg_count != 2 {
+                            return Err(FastFallback);
+                        }
+                        if pkg_keys.contains(&"source")
+                            || pkg_subtables.contains(&"source")
+                            || pkg_array_subtables.contains(&"source")
+                        {
+                            return Err(FastFallback);
+                        }
+                        pkg_subtables.push("source");
+                        subtable_keys.clear();
+                        section = Section::PackageSource;
+                    } else if is_array {
+                        if pkg_keys.contains(&sub_first)
+                            || pkg_subtables.contains(&full_sub)
+                            || subtable_conflicts_with_keys(&pkg_subtable_keys, full_sub)
+                        {
+                            return Err(FastFallback);
+                        }
+                        if !pkg_array_subtables.contains(&full_sub) {
+                            pkg_array_subtables.push(full_sub);
+                        }
+                        subtable_keys.clear();
+                        section = Section::PackageOtherSubtable(full_sub);
+                    } else {
+                        if pkg_keys.contains(&sub_first)
+                            || pkg_subtables.contains(&full_sub)
+                            || pkg_array_subtables.contains(&full_sub)
+                            || subtable_conflicts_with_keys(&pkg_subtable_keys, full_sub)
+                        {
+                            return Err(FastFallback);
+                        }
+                        pkg_subtables.push(full_sub);
+                        subtable_keys.clear();
+                        section = Section::PackageOtherSubtable(full_sub);
+                    }
+                }
+            } else if is_array {
+                if top_keys.contains(&first)
+                    || top_tables.contains(&header)
+                    || subtable_conflicts_with_keys(&top_subtable_keys, header)
+                {
+                    return Err(FastFallback);
+                }
+                if !top_array_tables.contains(&header) {
+                    top_array_tables.push(header);
+                }
+                subtable_keys.clear();
+                section = Section::OtherTopLevel(header);
+            } else {
+                if top_keys.contains(&first)
+                    || top_tables.contains(&header)
+                    || top_array_tables.contains(&header)
+                    || subtable_conflicts_with_keys(&top_subtable_keys, header)
+                {
+                    return Err(FastFallback);
+                }
+                top_tables.push(header);
+                subtable_keys.clear();
+                section = Section::OtherTopLevel(header);
+            }
+            continue;
+        }
+
+        // Key-value pair line.
+        let key = sc.read_bare_key()?;
+        sc.skip_ws();
+        if sc.peek() != Some(b'=') {
+            // Dotted keys, quoted keys, or syntax errors fall back to `toml::from_str`.
+            return Err(FastFallback);
+        }
+        sc.pos += 1;
+        sc.skip_ws();
+
+        match section {
+            Section::TopLevel => {
+                if key == "package"
+                    || top_keys.contains(&key)
+                    || table_has_key_prefix(&top_tables, "", key)
+                    || table_has_key_prefix(&top_array_tables, "", key)
+                {
+                    return Err(FastFallback);
+                }
+                top_keys.push(key);
+                sc.skip_value(0)?;
+                sc.skip_ws_and_comment_to_eol()?;
+            }
+            Section::OtherTopLevel(tbl) => {
+                if subtable_keys.contains(&key)
+                    || table_has_key_prefix(&top_tables, tbl, key)
+                    || table_has_key_prefix(&top_array_tables, tbl, key)
+                {
+                    return Err(FastFallback);
+                }
+                subtable_keys.push(key);
+                top_subtable_keys.push((tbl, key));
+                sc.skip_value(0)?;
+                sc.skip_ws_and_comment_to_eol()?;
+            }
+            Section::Package => {
+                if pkg_keys.contains(&key)
+                    || table_has_key_prefix(&pkg_subtables, "", key)
+                    || table_has_key_prefix(&pkg_array_subtables, "", key)
+                {
+                    return Err(FastFallback);
+                }
+                pkg_keys.push(key);
+                let pkg = current_pkg.as_mut().ok_or(FastFallback)?;
+                match key {
+                    "name" => {
+                        if !matches!(sc.peek(), Some(b'"' | b'\'')) {
+                            return Err(FastFallback);
+                        }
+                        pkg.name = Some(sc.read_string()?);
+                    }
+                    "version" => {
+                        if !matches!(sc.peek(), Some(b'"' | b'\'')) {
+                            return Err(FastFallback);
+                        }
+                        pkg.version = Some(sc.read_string()?);
+                    }
+                    "source" => {
+                        if sc.peek() != Some(b'{') {
+                            return Err(FastFallback);
+                        }
+                        if sc.parse_inline_table(0, true)? {
+                            pkg.is_local = true;
+                        }
+                    }
+                    _ => sc.skip_value(0)?,
+                }
+                sc.skip_ws_and_comment_to_eol()?;
+            }
+            Section::PackageSource => {
+                if subtable_keys.contains(&key) {
+                    return Err(FastFallback);
+                }
+                subtable_keys.push(key);
+                if key == "directory" || key == "path" {
+                    let pkg = current_pkg.as_mut().ok_or(FastFallback)?;
+                    pkg.is_local = true;
+                }
+                sc.skip_value(0)?;
+                sc.skip_ws_and_comment_to_eol()?;
+            }
+            Section::PackageOtherSubtable(sub) => {
+                if subtable_keys.contains(&key)
+                    || table_has_key_prefix(&pkg_subtables, sub, key)
+                    || table_has_key_prefix(&pkg_array_subtables, sub, key)
+                {
+                    return Err(FastFallback);
+                }
+                subtable_keys.push(key);
+                pkg_subtable_keys.push((sub, key));
+                sc.skip_value(0)?;
+                sc.skip_ws_and_comment_to_eol()?;
+            }
+        }
+    }
+
+    if let Some(last) = current_pkg.take() {
+        commit_pkg(&mut out, last)?;
+    }
+    Ok(out)
+}
+
+#[inline]
+fn is_already_normalised(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    let mut prev_dash = false;
+    for &b in bytes {
+        if b == b'-' {
+            if prev_dash {
+                return false;
+            }
+            prev_dash = true;
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            prev_dash = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn normalise_dist_cow(name: &str) -> Cow<'_, str> {
+    if is_already_normalised(name) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(normalise_dist(name))
+    }
+}
+
 /// PEP 503 name normalisation (as the collector and uv.lock use).
 pub fn normalise_dist(name: &str) -> String {
+    if is_already_normalised(name) {
+        return name.to_owned();
+    }
     let mut out = String::with_capacity(name.len());
     let mut sep = false;
     for c in name.chars() {
@@ -128,8 +1027,8 @@ pub fn python_installed(
     let installed = installed
         .as_ref()
         .map_err(|e| format!("cannot enumerate installed packages: {e}"))?;
-    let name = normalise_dist(name);
-    match installed.get(&name).map(Vec::as_slice) {
+    let name = normalise_dist_cow(name);
+    match installed.get(name.as_ref()).map(Vec::as_slice) {
         None | Some([]) => return Err("not installed".into()),
         Some([v]) if v == version => {}
         Some([v]) => return Err(v.clone()),
@@ -138,10 +1037,10 @@ pub fn python_installed(
     match locked {
         Err(e) => Err(format!("uv.lock unusable: {e}")),
         Ok(None) => Ok(()),
-        Ok(Some(lock)) if lock.local.contains(&name) => Err(format!(
+        Ok(Some(lock)) if lock.local.contains(name.as_ref()) => Err(format!(
             "{version} built from a local directory or file (uv.lock source directory/path): not identified by its version"
         )),
-        Ok(Some(lock)) => match lock.get(&name) {
+        Ok(Some(lock)) => match lock.get(name.as_ref()) {
             Some(vs) if vs.contains(version) => Ok(()),
             Some(vs) => Err(format!(
                 "{version} installed, but uv.lock pins {}",
@@ -286,9 +1185,856 @@ pub fn rails_native(
     }
 }
 
-fn version_of(pkg_json: &Utf8Path) -> Option<String> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(pkg_json).ok()?).ok()?;
-    v.get("version")?.as_str().map(str::to_owned)
+#[derive(Debug)]
+struct HiddenLockEntry {
+    version: Arc<str>,
+    path: Arc<str>,
+}
+
+#[derive(Debug, Default)]
+struct HiddenLockIndex {
+    /// Package name -> `(version, package_path)` entries extracted from
+    /// `node_modules/.package-lock.json`'s `"packages"` object.
+    by_name: HashMap<Box<str>, Vec<HiddenLockEntry>>,
+}
+
+struct BorrowedKey<'de>(Cow<'de, str>);
+
+impl<'de> serde::Deserialize<'de> for BorrowedKey<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = BorrowedKey<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+/// Accepts any valid JSON value, returning `Some(s)` only when it is a string
+/// (matching `serde_json::Value::as_str()` without allocating a DOM for
+/// non-string values).
+struct OptStrValue(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for OptStrValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptStrValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptStrValue(Some(v.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptStrValue(Some(v)))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptStrValue(None))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptStrValue(None))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptStrValue(None))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptStrValue(None))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptStrValue(None))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptStrValue(None))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(OptStrValue(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Extract the top-level `"version"` string from a `package.json` without
+/// building a `serde_json::Value` DOM. Returns `Err(())` if the input is not a
+/// valid JSON object.
+fn parse_package_json_version(text: &str) -> Result<Option<Arc<str>>, ()> {
+    struct PkgVersion(Option<String>);
+
+    impl<'de> serde::Deserialize<'de> for PkgVersion {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = PkgVersion;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a package.json object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut version: Option<String> = None;
+                    while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                        if key.0 == "version" {
+                            version = map.next_value::<OptStrValue>()?.0;
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(PkgVersion(version))
+                }
+            }
+            deserializer.deserialize_map(V)
+        }
+    }
+
+    serde_json::from_str::<PkgVersion>(text)
+        .map(|p| p.0.map(Arc::from))
+        .map_err(|_| ())
+}
+
+/// Extract a pre-indexed lookup table of `node_modules/<name>` entries from
+/// npm's hidden lockfile (`node_modules/.package-lock.json`) without building
+/// a `serde_json::Value` DOM. Returns `None` if the input is invalid JSON or
+/// lacks a `"packages"` JSON object.
+fn parse_hidden_lock_packages(text: &str) -> Option<HiddenLockIndex> {
+    struct MetaVersion(Option<String>);
+
+    impl<'de> serde::Deserialize<'de> for MetaVersion {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = MetaVersion;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a package metadata value")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut version: Option<String> = None;
+                    while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                        if key.0 == "version" {
+                            version = map.next_value::<OptStrValue>()?.0;
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(MetaVersion(version))
+                }
+
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(MetaVersion(None))
+                }
+
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(MetaVersion(None))
+                }
+
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(MetaVersion(None))
+                }
+
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(MetaVersion(None))
+                }
+
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(MetaVersion(None))
+                }
+
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MetaVersion(None))
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(MetaVersion(None))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    struct OptPackagesMap(Option<HashMap<String, Option<String>>>);
+
+    impl<'de> serde::Deserialize<'de> for OptPackagesMap {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = OptPackagesMap;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a packages object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut raw: HashMap<String, Option<String>> =
+                        HashMap::with_capacity(map.size_hint().unwrap_or(0));
+                    while let Some(path) = map.next_key::<BorrowedKey<'de>>()? {
+                        let ver = map.next_value::<MetaVersion>()?.0;
+                        if path.0.starts_with("node_modules/") || path.0.contains("/node_modules/")
+                        {
+                            raw.insert(path.0.into_owned(), ver);
+                        }
+                    }
+                    Ok(OptPackagesMap(Some(raw)))
+                }
+
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(OptPackagesMap(None))
+                }
+
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(OptPackagesMap(None))
+                }
+
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(OptPackagesMap(None))
+                }
+
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(OptPackagesMap(None))
+                }
+
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(OptPackagesMap(None))
+                }
+
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(OptPackagesMap(None))
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(OptPackagesMap(None))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    struct HiddenLock(Option<HashMap<String, Option<String>>>);
+
+    impl<'de> serde::Deserialize<'de> for HiddenLock {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = HiddenLock;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a hidden package-lock.json object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut packages: Option<HashMap<String, Option<String>>> = None;
+                    while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                        if key.0 == "packages" {
+                            packages = map.next_value::<OptPackagesMap>()?.0;
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(HiddenLock(packages))
+                }
+            }
+            deserializer.deserialize_map(V)
+        }
+    }
+
+    let raw = serde_json::from_str::<HiddenLock>(text).ok()?.0?;
+    let mut by_name: HashMap<Box<str>, Vec<HiddenLockEntry>> = HashMap::with_capacity(raw.len());
+    for (path, version) in raw {
+        let Some(version) = version else {
+            continue;
+        };
+        let ver: Arc<str> = Arc::from(version);
+        let p: Arc<str> = Arc::from(path);
+        if let Some(name) = p.strip_prefix("node_modules/")
+            && !name.is_empty()
+        {
+            by_name
+                .entry(Box::from(name))
+                .or_default()
+                .push(HiddenLockEntry {
+                    version: Arc::clone(&ver),
+                    path: Arc::clone(&p),
+                });
+        }
+        let mut search_from = 0;
+        while let Some(rel) = p[search_from..].find("/node_modules/") {
+            let name_start = search_from + rel + "/node_modules/".len();
+            let name = &p[name_start..];
+            if !name.is_empty() {
+                by_name
+                    .entry(Box::from(name))
+                    .or_default()
+                    .push(HiddenLockEntry {
+                        version: Arc::clone(&ver),
+                        path: Arc::clone(&p),
+                    });
+            }
+            search_from = name_start;
+        }
+    }
+    Some(HiddenLockIndex { by_name })
+}
+
+#[cfg(unix)]
+mod file_cache {
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+    use std::hash::Hash;
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use camino::Utf8Path;
+
+    use super::{
+        HiddenLockIndex, LockedPackages, parse_hidden_lock_packages, parse_package_json_version,
+        parse_uv_lock,
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct FileFingerprint {
+        dev: u64,
+        ino: u64,
+        len: u64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
+        ctime_sec: i64,
+        ctime_nsec: i64,
+    }
+
+    impl FileFingerprint {
+        fn from_meta(m: &std::fs::Metadata) -> Self {
+            Self {
+                dev: m.dev(),
+                ino: m.ino(),
+                len: m.len(),
+                mtime_sec: m.mtime(),
+                mtime_nsec: m.mtime_nsec(),
+                ctime_sec: m.ctime(),
+                ctime_nsec: m.ctime_nsec(),
+            }
+        }
+
+        /// Bypass cross-call caching while the file was modified within the
+        /// current 1-second granularity window (or 2 seconds on coarse
+        /// `nsec == 0` filesystems), mirroring `global::dir_stat_cache` and
+        /// `rails_probe::is_stat_racy`.
+        fn is_racy(self, now_sec: i64) -> bool {
+            self.mtime_sec >= now_sec
+                || self.ctime_sec >= now_sec
+                || (self.mtime_nsec == 0 && self.mtime_sec.saturating_add(1) >= now_sec)
+                || (self.ctime_nsec == 0 && self.ctime_sec.saturating_add(1) >= now_sec)
+        }
+    }
+
+    type Slot<V> = Arc<(Mutex<Option<Option<V>>>, Condvar)>;
+
+    /// Panic-safe singleflight coalescing concurrent cold misses for identical
+    /// `(normalized_path, live_fingerprint)` pairs across worker threads.
+    struct Singleflight<K, V> {
+        inflight: Mutex<HashMap<K, Slot<V>>>,
+    }
+
+    impl<K: Eq + Hash + Clone, V: Clone> Singleflight<K, V> {
+        fn new() -> Self {
+            Self {
+                inflight: Mutex::new(HashMap::new()),
+            }
+        }
+
+        fn run_or_wait<F, L>(&self, key: K, lookup_cache: L, compute: F) -> Option<V>
+        where
+            L: Fn() -> Option<V>,
+            F: FnOnce() -> Option<V>,
+        {
+            let slot = {
+                let mut g = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(hit) = lookup_cache() {
+                    return Some(hit);
+                }
+                if let Some(existing) = g.get(&key) {
+                    let wait_slot = Arc::clone(existing);
+                    drop(g);
+                    let mut st = wait_slot.0.lock().unwrap_or_else(|p| p.into_inner());
+                    while st.is_none() {
+                        st = wait_slot.1.wait(st).unwrap_or_else(|p| p.into_inner());
+                    }
+                    return st.clone().flatten();
+                }
+                let s: Slot<V> = Arc::new((Mutex::new(None), Condvar::new()));
+                g.insert(key.clone(), Arc::clone(&s));
+                s
+            };
+
+            struct Guard<'a, K: Eq + Hash, V> {
+                sf: &'a Singleflight<K, V>,
+                key: Option<K>,
+                slot: Slot<V>,
+                done: bool,
+            }
+
+            impl<K: Eq + Hash, V> Drop for Guard<'_, K, V> {
+                fn drop(&mut self) {
+                    if !self.done {
+                        if let Some(k) = self.key.take() {
+                            self.sf
+                                .inflight
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&k);
+                        }
+                        *self.slot.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(None);
+                        self.slot.1.notify_all();
+                    }
+                }
+            }
+
+            let mut guard = Guard {
+                sf: self,
+                key: Some(key),
+                slot,
+                done: false,
+            };
+            let result = compute();
+            if let Some(k) = guard.key.take() {
+                self.inflight
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&k);
+            }
+            *guard.slot.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(result.clone());
+            guard.slot.1.notify_all();
+            guard.done = true;
+            result
+        }
+    }
+
+    type UvLockCacheMap = HashMap<PathBuf, (FileFingerprint, Arc<LockedPackages>)>;
+    type PkgJsonCacheMap = HashMap<PathBuf, (FileFingerprint, Option<Arc<str>>)>;
+    type HiddenLockCacheMap = HashMap<PathBuf, (FileFingerprint, Arc<HiddenLockIndex>)>;
+
+    type UvLockSf = Singleflight<(PathBuf, FileFingerprint), Arc<LockedPackages>>;
+    type PkgJsonSf = Singleflight<(PathBuf, FileFingerprint), Option<Arc<str>>>;
+    type HiddenLockSf = Singleflight<(PathBuf, FileFingerprint), Arc<HiddenLockIndex>>;
+
+    const MAX_LOCK_CACHE_ENTRIES: usize = 128;
+    const MAX_PKG_JSON_CACHE_ENTRIES: usize = 1024;
+
+    pub(super) fn now_unix_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0)
+    }
+
+    fn uv_lock_cache() -> &'static RwLock<UvLockCacheMap> {
+        static CACHE: OnceLock<RwLock<UvLockCacheMap>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn uv_lock_sf() -> &'static UvLockSf {
+        static SF: OnceLock<UvLockSf> = OnceLock::new();
+        SF.get_or_init(Singleflight::new)
+    }
+
+    fn pkg_json_cache() -> &'static RwLock<PkgJsonCacheMap> {
+        static CACHE: OnceLock<RwLock<PkgJsonCacheMap>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn pkg_json_sf() -> &'static PkgJsonSf {
+        static SF: OnceLock<PkgJsonSf> = OnceLock::new();
+        SF.get_or_init(Singleflight::new)
+    }
+
+    fn hidden_lock_cache() -> &'static RwLock<HiddenLockCacheMap> {
+        static CACHE: OnceLock<RwLock<HiddenLockCacheMap>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn hidden_lock_sf() -> &'static HiddenLockSf {
+        static SF: OnceLock<HiddenLockSf> = OnceLock::new();
+        SF.get_or_init(Singleflight::new)
+    }
+
+    /// Normalize redundant `/` and `/./` segments with zero syscalls, leaving
+    /// `..` intact so symlinks are never resolved lexically.
+    fn normalized_path_cow(path: &Path) -> Cow<'_, Path> {
+        let s = path.as_os_str().as_encoded_bytes();
+        let needs_norm =
+            s.windows(2).any(|w| w == b"//" || w == b"/.") || (s.len() > 1 && s.ends_with(b"/"));
+        if !needs_norm {
+            Cow::Borrowed(path)
+        } else {
+            Cow::Owned(path.components().collect())
+        }
+    }
+
+    fn evict_if_present<V>(cache: &RwLock<HashMap<PathBuf, V>>, path: &Path) {
+        let has = cache
+            .read()
+            .ok()
+            .is_some_and(|g| !g.is_empty() && g.contains_key(path));
+        if has && let Ok(mut g) = cache.write() {
+            g.remove(path);
+        }
+    }
+
+    fn read_file_to_string_with_meta(file: &Path) -> std::io::Result<(std::fs::Metadata, String)> {
+        let mut f = std::fs::File::open(file)?;
+        let meta = f.metadata()?;
+        let mut text = String::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        f.read_to_string(&mut text)?;
+        Ok((meta, text))
+    }
+
+    pub(super) fn read_uv_lock_if_file(
+        path: &Utf8Path,
+    ) -> Option<Result<Arc<LockedPackages>, String>> {
+        read_uv_lock_if_file_at(path, now_unix_secs())
+    }
+
+    pub(super) fn read_uv_lock_if_file_at(
+        path: &Utf8Path,
+        now_sec: i64,
+    ) -> Option<Result<Arc<LockedPackages>, String>> {
+        let std_path = path.as_std_path();
+        let norm = normalized_path_cow(std_path);
+        let meta = match std::fs::metadata(std_path) {
+            Ok(m) if m.file_type().is_file() => m,
+            _ => {
+                evict_if_present(uv_lock_cache(), norm.as_ref());
+                return None;
+            }
+        };
+        let fp = FileFingerprint::from_meta(&meta);
+        let racy = fp.is_racy(now_sec);
+        let lookup = || {
+            uv_lock_cache().read().ok().and_then(|g| {
+                g.get(norm.as_ref())
+                    .filter(|(cfp, _)| *cfp == fp)
+                    .map(|(_, v)| Arc::clone(v))
+            })
+        };
+        if !racy && let Some(hit) = lookup() {
+            return Some(Ok(hit));
+        }
+        if !racy {
+            let mut load_err: Option<String> = None;
+            let res = uv_lock_sf().run_or_wait((norm.to_path_buf(), fp), lookup, || {
+                let loaded = (|| -> Result<Arc<LockedPackages>, String> {
+                    let (open_meta, text) = read_file_to_string_with_meta(std_path)
+                        .map_err(|e| format!("reading {path}: {e}"))?;
+                    let parsed =
+                        Arc::new(parse_uv_lock(&text).map_err(|e| format!("parsing {path}: {e}"))?);
+                    let open_fp = FileFingerprint::from_meta(&open_meta);
+                    if let Ok(mut g) = uv_lock_cache().write() {
+                        if open_meta.file_type().is_file()
+                            && open_fp == fp
+                            && !open_fp.is_racy(now_sec)
+                        {
+                            if g.len() >= MAX_LOCK_CACHE_ENTRIES && !g.contains_key(norm.as_ref()) {
+                                g.clear();
+                            }
+                            g.insert(norm.to_path_buf(), (open_fp, Arc::clone(&parsed)));
+                        } else {
+                            g.remove(norm.as_ref());
+                        }
+                    }
+                    Ok(parsed)
+                })();
+                match loaded {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        load_err = Some(e);
+                        None
+                    }
+                }
+            });
+            if let Some(v) = res {
+                return Some(Ok(v));
+            }
+            if let Some(e) = load_err {
+                return Some(Err(e));
+            }
+            // Waiter observed a leader error; fall through to direct read to
+            // return the exact error for this call.
+        } else {
+            evict_if_present(uv_lock_cache(), norm.as_ref());
+        }
+        let text = match std::fs::read_to_string(std_path) {
+            Ok(t) => t,
+            Err(e) => return Some(Err(format!("reading {path}: {e}"))),
+        };
+        Some(
+            parse_uv_lock(&text)
+                .map(Arc::new)
+                .map_err(|e| format!("parsing {path}: {e}")),
+        )
+    }
+
+    /// Returns `None` if `pkg_json` does not exist or is not a regular file
+    /// (following symlinks, matching `Path::is_file()`). Otherwise returns
+    /// `Some(version_opt)`.
+    pub(super) fn read_pkg_version_if_file(pkg_json: &Utf8Path) -> Option<Option<Arc<str>>> {
+        read_pkg_version_if_file_at(pkg_json, now_unix_secs())
+    }
+
+    pub(super) fn read_pkg_version_if_file_at(
+        pkg_json: &Utf8Path,
+        now_sec: i64,
+    ) -> Option<Option<Arc<str>>> {
+        let std_path = pkg_json.as_std_path();
+        let norm = normalized_path_cow(std_path);
+        let meta = match std::fs::metadata(std_path) {
+            Ok(m) if m.file_type().is_file() => m,
+            _ => {
+                evict_if_present(pkg_json_cache(), norm.as_ref());
+                return None;
+            }
+        };
+        let fp = FileFingerprint::from_meta(&meta);
+        let racy = fp.is_racy(now_sec);
+        let lookup = || {
+            pkg_json_cache().read().ok().and_then(|g| {
+                g.get(norm.as_ref())
+                    .filter(|(cfp, _)| *cfp == fp)
+                    .map(|(_, v)| v.clone())
+            })
+        };
+        if !racy && let Some(hit) = lookup() {
+            return Some(hit);
+        }
+        let load_and_store = || -> Option<Option<Arc<str>>> {
+            let (open_meta, text) = read_file_to_string_with_meta(std_path).ok()?;
+            let open_fp = FileFingerprint::from_meta(&open_meta);
+            let parsed = parse_package_json_version(&text);
+            match parsed {
+                Ok(ver) => {
+                    if let Ok(mut g) = pkg_json_cache().write() {
+                        if open_meta.file_type().is_file()
+                            && open_fp == fp
+                            && !open_fp.is_racy(now_sec)
+                        {
+                            if g.len() >= MAX_PKG_JSON_CACHE_ENTRIES
+                                && !g.contains_key(norm.as_ref())
+                            {
+                                g.clear();
+                            }
+                            g.insert(norm.to_path_buf(), (open_fp, ver.clone()));
+                        } else {
+                            g.remove(norm.as_ref());
+                        }
+                    }
+                    Some(ver)
+                }
+                Err(()) => {
+                    evict_if_present(pkg_json_cache(), norm.as_ref());
+                    None
+                }
+            }
+        };
+        if !racy {
+            let res = pkg_json_sf().run_or_wait((norm.to_path_buf(), fp), lookup, load_and_store);
+            Some(res.flatten())
+        } else {
+            evict_if_present(pkg_json_cache(), norm.as_ref());
+            Some(load_and_store().flatten())
+        }
+    }
+
+    pub(super) fn read_hidden_lock(hidden: &Utf8Path) -> Option<Arc<HiddenLockIndex>> {
+        read_hidden_lock_at(hidden, now_unix_secs())
+    }
+
+    pub(super) fn read_hidden_lock_at(
+        hidden: &Utf8Path,
+        now_sec: i64,
+    ) -> Option<Arc<HiddenLockIndex>> {
+        let std_path = hidden.as_std_path();
+        let norm = normalized_path_cow(std_path);
+        let meta = match std::fs::metadata(std_path) {
+            Ok(m) if m.file_type().is_file() => m,
+            _ => {
+                evict_if_present(hidden_lock_cache(), norm.as_ref());
+                return None;
+            }
+        };
+        let fp = FileFingerprint::from_meta(&meta);
+        let racy = fp.is_racy(now_sec);
+        let lookup = || {
+            hidden_lock_cache().read().ok().and_then(|g| {
+                g.get(norm.as_ref())
+                    .filter(|(cfp, _)| *cfp == fp)
+                    .map(|(_, v)| Arc::clone(v))
+            })
+        };
+        if !racy && let Some(hit) = lookup() {
+            return Some(hit);
+        }
+        let load_and_store = || -> Option<Arc<HiddenLockIndex>> {
+            let (open_meta, text) = read_file_to_string_with_meta(std_path).ok()?;
+            let open_fp = FileFingerprint::from_meta(&open_meta);
+            let Some(idx) = parse_hidden_lock_packages(&text).map(Arc::new) else {
+                evict_if_present(hidden_lock_cache(), norm.as_ref());
+                return None;
+            };
+            if let Ok(mut g) = hidden_lock_cache().write() {
+                if open_meta.file_type().is_file() && open_fp == fp && !open_fp.is_racy(now_sec) {
+                    if g.len() >= MAX_LOCK_CACHE_ENTRIES && !g.contains_key(norm.as_ref()) {
+                        g.clear();
+                    }
+                    g.insert(norm.to_path_buf(), (open_fp, Arc::clone(&idx)));
+                } else {
+                    g.remove(norm.as_ref());
+                }
+            }
+            Some(idx)
+        };
+        if !racy {
+            hidden_lock_sf().run_or_wait((norm.to_path_buf(), fp), lookup, load_and_store)
+        } else {
+            evict_if_present(hidden_lock_cache(), norm.as_ref());
+            load_and_store()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_uv_lock_cached(path: &Path) -> bool {
+        let norm = normalized_path_cow(path);
+        uv_lock_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(norm.as_ref()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_pkg_json_cached(path: &Path) -> bool {
+        let norm = normalized_path_cow(path);
+        pkg_json_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(norm.as_ref()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_hidden_lock_cached(path: &Path) -> bool {
+        let norm = normalized_path_cow(path);
+        hidden_lock_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(norm.as_ref()))
+    }
+}
+
+#[cfg(not(unix))]
+mod file_cache {
+    use std::sync::Arc;
+
+    use camino::Utf8Path;
+
+    use super::{
+        HiddenLockIndex, LockedPackages, parse_hidden_lock_packages, parse_package_json_version,
+        parse_uv_lock,
+    };
+
+    pub(super) fn read_uv_lock_if_file(
+        path: &Utf8Path,
+    ) -> Option<Result<Arc<LockedPackages>, String>> {
+        if !path.is_file() {
+            return None;
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => return Some(Err(format!("reading {path}: {e}"))),
+        };
+        Some(
+            parse_uv_lock(&text)
+                .map(Arc::new)
+                .map_err(|e| format!("parsing {path}: {e}")),
+        )
+    }
+
+    pub(super) fn read_pkg_version_if_file(pkg_json: &Utf8Path) -> Option<Option<Arc<str>>> {
+        if !pkg_json.is_file() {
+            return None;
+        }
+        let text = std::fs::read_to_string(pkg_json).ok();
+        Some(text.and_then(|t| parse_package_json_version(&t).ok().flatten()))
+    }
+
+    pub(super) fn read_hidden_lock(hidden: &Utf8Path) -> Option<Arc<HiddenLockIndex>> {
+        let text = std::fs::read_to_string(hidden).ok()?;
+        parse_hidden_lock_packages(&text).map(Arc::new)
+    }
+}
+
+fn version_of(pkg_json: &Utf8Path) -> Option<Arc<str>> {
+    file_cache::read_pkg_version_if_file(pkg_json).flatten()
 }
 
 /// `Ok(())` if `name@version` is installed where node would find it from the
@@ -298,15 +2044,15 @@ pub fn installed(project_dir: &Utf8Path, name: &str, version: &str) -> Result<()
     if name.is_empty() || name.contains("..") || name.starts_with('/') || name.contains('\\') {
         return Err(format!("invalid package name {name:?}"));
     }
-    let mut found = None;
+    let mut found: Option<Arc<str>> = None;
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
         let pj = d.join("node_modules").join(name).join("package.json");
-        if pj.is_file() {
-            found = version_of(&pj);
-            if found.as_deref() == Some(version) {
+        if let Some(ver) = file_cache::read_pkg_version_if_file(&pj) {
+            if ver.as_deref() == Some(version) {
                 return Ok(());
             }
+            found = ver;
             break;
         }
         dir = d.parent();
@@ -315,20 +2061,13 @@ pub fn installed(project_dir: &Utf8Path, name: &str, version: &str) -> Result<()
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
         let hidden = d.join("node_modules/.package-lock.json");
-        if let Some(pkgs) = std::fs::read_to_string(&hidden)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.get("packages").cloned())
-            .and_then(|p| p.as_object().cloned())
-        {
-            let suffix = format!("node_modules/{name}");
-            for (path, meta) in pkgs {
-                if (path == suffix || path.ends_with(&format!("/{suffix}")))
-                    && meta.get("version").and_then(Value::as_str) == Some(version)
-                {
-                    // The hidden lockfile can be stale; trust it only if the
-                    // package.json on disk agrees.
-                    if version_of(&d.join(&path).join("package.json")).as_deref() == Some(version) {
+        if let Some(index) = file_cache::read_hidden_lock(&hidden) {
+            if let Some(candidates) = index.by_name.get(name) {
+                for entry in candidates {
+                    if entry.version.as_ref() == version
+                        && version_of(&d.join(entry.path.as_ref()).join("package.json")).as_deref()
+                            == Some(version)
+                    {
                         return Ok(());
                     }
                 }
@@ -367,7 +2106,9 @@ pub fn installed(project_dir: &Utf8Path, name: &str, version: &str) -> Result<()
         }
         dir = d.parent();
     }
-    Err(found.unwrap_or_else(|| "not installed".into()))
+    Err(found
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "not installed".into()))
 }
 
 #[cfg(test)]
@@ -650,5 +2391,424 @@ source = { virtual = "." }
         assert_eq!(python_installed(&inst, &lock, "idna", "3.20"), Ok(()));
         assert!(local_source_reason(&l, "MyLib").is_some());
         assert!(local_source_reason(&l, "idna").is_none());
+    }
+
+    #[test]
+    fn uv_lock_fast_matches_dom_on_real_lockfiles() {
+        for (label, text) in [
+            (
+                "demo/pytest-app/uv.lock",
+                include_str!("../../../demo/pytest-app/uv.lock"),
+            ),
+            (
+                "fixtures/pytest-abcd/uv.lock",
+                include_str!("../../../fixtures/pytest-abcd/uv.lock"),
+            ),
+        ] {
+            let fast = parse_uv_lock_fast(text)
+                .unwrap_or_else(|_| panic!("{label} unexpectedly fell back to DOM parser"));
+            let dom = parse_uv_lock_dom(text).unwrap();
+            assert_eq!(fast, dom, "mismatch on {label}");
+            assert_eq!(
+                parse_uv_lock(text).unwrap(),
+                dom,
+                "public API mismatch on {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn uv_lock_fast_edge_cases_and_fallbacks_match_dom() {
+        // Cases that should stay on the zero-DOM fast path AND match `parse_uv_lock_dom`.
+        let fast_cases: &[(&str, &str)] = &[
+            ("empty", ""),
+            ("comments_only", "# header comment\n\n# second\n"),
+            (
+                "crlf_and_comments",
+                "version = 1 # comment\r\nrevision = 3\r\n\r\n[[package]] # pkg\r\nname = \"Foo_Bar\" # inline\r\nversion = \"1.2.3\"\r\nsource = { registry = \"https://pypi.org/simple\" }\r\nwheels = [\r\n  # wheel comment\r\n  { url = \"https://x/a.whl\", size = 42, upload-time = 2025-01-01T00:00:00Z },\r\n]\r\n",
+            ),
+            (
+                "escapes_and_literal_strings",
+                "[[package]]\nname = 'My.Pkg'\nversion = \"1.0\\u002e0\"\nsource = { registry = 'https://example.test/\"quoted\"' }\n\n[[package]]\nname = \"esc\\u002dname\"\nversion = \"0.1.0\\tbeta\"\nsource = { directory = \"libs\\\\sub\\\"dir\" }\n",
+            ),
+            (
+                "subtable_source_directory_and_path",
+                "[[package]]\nname = \"DirPkg\"\nversion = \"0.1.0\"\n[package.metadata]\nrequires-dist = []\n[package.source]\ndirectory = \"libs/dirpkg\"\n\n[[package]]\nversion = \"2.0.0\"\nname = \"Path_Pkg\"\n[package.source]\npath = 'vendor/path.whl'\n\n[[package]]\nname = \"RegPkg\"\nversion = \"3.0.0\"\n[package.source]\nregistry = \"https://pypi.org/simple\"\n",
+            ),
+            (
+                "multiline_strings_and_arrays",
+                "[options]\nexclude-newer = 2025-01-15T12:30:00.5Z\nuniversal = true\n\n[[package]]\nname = '''Multi.Lit'''\nversion = \"\"\"\n1.0.0\"\"\"\nsource = { path = \"\"\"a/\\\n    b.whl\"\"\" }\ndependencies = [\n  # dep 1\n  { name = \"a\", editable = false },\n  { name = \"b\", marker = '''python_version >= \"3.10\"''' },\n]\n",
+            ),
+            (
+                "multi_version_same_package_and_virtual",
+                "[[package]]\nname = \"urllib3\"\nversion = \"1.26.20\"\nsource = { registry = \"https://pypi.org/simple\" }\n\n[[package]]\nname = \"Urllib_3\"\nversion = \"2.3.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n\n[[package]]\nname = \"root-ws\"\nsource = { virtual = \".\" }\n",
+            ),
+            (
+                "package_array_subtable",
+                "[[package]]\nname = \"pkg\"\nversion = \"1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n[[package.wheels]]\nurl = \"https://a\"\n[[package.wheels]]\nurl = \"https://b\"\n",
+            ),
+        ];
+        for (label, text) in fast_cases {
+            let fast = parse_uv_lock_fast(text)
+                .unwrap_or_else(|_| panic!("case {label} unexpectedly fell back to DOM"));
+            let dom = parse_uv_lock_dom(text).unwrap();
+            assert_eq!(fast, dom, "fast vs DOM mismatch on {label}");
+        }
+
+        // Valid TOML constructs intentionally handled via clean DOM fallback.
+        let fallback_valid_cases: &[(&str, &str)] = &[
+            (
+                "dotted_source_directory",
+                "[[package]]\nname = \"dotted-dir\"\nversion = \"0.1.0\"\nsource.directory = \"libs/d\"\n",
+            ),
+            (
+                "dotted_source_path",
+                "[[package]]\nname = \"dotted-path\"\nversion = \"0.2.0\"\nsource.path = \"dist/p.whl\"\n",
+            ),
+            (
+                "quoted_key_and_non_string_version",
+                "[[package]]\n\"name\" = \"weird\"\nversion = 1\nsource = \"not-a-table\"\n",
+            ),
+            (
+                "subtable_package_source_directory",
+                "[[package]]\nname = \"sub-dir\"\nversion = \"1.0\"\n[package.source.directory]\nnested = true\n",
+            ),
+            (
+                "multiline_string_with_crlf_body",
+                "[[package]]\nname = \"crlf-ml\"\nversion = \"\"\"\r\n1.0\r\n\"\"\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+            ),
+            (
+                "utf8_bom",
+                "\u{feff}version = 1\n[[package]]\nname = \"bom-pkg\"\nversion = \"1.0\"\n",
+            ),
+        ];
+        for (label, text) in fallback_valid_cases {
+            assert!(
+                parse_uv_lock_fast(text).is_err(),
+                "case {label} should fall back to DOM"
+            );
+            let dom = parse_uv_lock_dom(text).unwrap();
+            assert_eq!(
+                parse_uv_lock(text).unwrap(),
+                dom,
+                "fallback result mismatch on {label}"
+            );
+        }
+
+        // Invalid / malformed TOML inputs must fail closed identically to DOM.
+        let invalid_cases: &[(&str, &str)] = &[
+            ("unclosed_header", "[[package]\n"),
+            ("package_not_array_table", "[package]\nname = \"a\"\n"),
+            ("package_not_array_str", "package = \"a\"\n"),
+            ("missing_name", "[[package]]\nversion = \"1.0\"\n"),
+            ("non_string_name", "[[package]]\nname = 123\n"),
+            (
+                "duplicate_pkg_key",
+                "[[package]]\nname = \"a\"\nname = \"b\"\n",
+            ),
+            (
+                "duplicate_top_key",
+                "version = 1\nversion = 2\n[[package]]\nname = \"a\"\n",
+            ),
+            (
+                "source_inline_and_subtable_clash",
+                "[[package]]\nname = \"a\"\nsource = { registry = \"x\" }\n[package.source]\ndirectory = \"y\"\n",
+            ),
+            (
+                "duplicate_subtable",
+                "[[package]]\nname = \"a\"\n[package.metadata]\na = 1\n[package.metadata]\nb = 2\n",
+            ),
+            ("bare_word_scalar", "version = bogus\n"),
+            ("leading_zero_int", "version = 01\n"),
+            ("unclosed_string", "[[package]]\nname = \"a\n"),
+            ("unclosed_array", "[[package]]\nname = \"a\"\nwheels = [\n"),
+            (
+                "unclosed_inline_table",
+                "[[package]]\nname = \"a\"\nsource = { registry = \"x\"\n",
+            ),
+            ("invalid_escape", "[[package]]\nname = \"a\\q\"\n"),
+            (
+                "package_subtable_before_package",
+                "[package.source]\ndirectory = \"x\"\n",
+            ),
+            (
+                "duplicate_inline_table_key",
+                "[[package]]\nname = \"a\"\nsource = { path = \"x\", path = \"y\" }\n",
+            ),
+        ];
+        for (label, text) in invalid_cases {
+            let dom_err =
+                parse_uv_lock_dom(text).expect_err(&format!("DOM unexpectedly accepted {label}"));
+            let pub_err = parse_uv_lock(text)
+                .expect_err(&format!("parse_uv_lock unexpectedly accepted {label}"));
+            assert_eq!(pub_err, dom_err, "error mismatch on {label}");
+        }
+    }
+
+    #[test]
+    fn hidden_lock_nested_and_stale_checks() {
+        let t = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let app = root.join("packages/app");
+        std::fs::create_dir_all(&app).unwrap();
+
+        // Top-level has vitest 4.0.0; nested install under foo has vitest 5.0.2 and @scope/bar 1.2.3.
+        let top_vitest = root.join("node_modules/vitest");
+        let nested_vitest = root.join("node_modules/foo/node_modules/vitest");
+        let nested_scoped = root.join("node_modules/foo/node_modules/@scope/bar");
+        let stale_pkg = root.join("node_modules/foo/node_modules/stale");
+        for (dir, ver) in [
+            (&top_vitest, "4.0.0"),
+            (&nested_vitest, "5.0.2"),
+            (&nested_scoped, "1.2.3"),
+            (&stale_pkg, "9.9.9"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                format!(r#"{{"name":"x","version":"{ver}","exports":{{".":"./index.js"}}}}"#),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            root.join("node_modules/.package-lock.json"),
+            r#"{
+  "name": "repo",
+  "lockfileVersion": 3,
+  "packages": {
+    "node_modules/vitest": { "version": "4.0.0", "dev": true },
+    "node_modules/foo/node_modules/vitest": { "version": "5.0.2" },
+    "node_modules/foo/node_modules/@scope/bar": { "version": "1.2.3" },
+    "node_modules/foo/node_modules/stale": { "version": "1.0.0" },
+    "node_modules/nonstring": { "version": 123 }
+  }
+}"#,
+        )
+        .unwrap();
+
+        assert_eq!(super::installed(&app, "vitest", "4.0.0"), Ok(()));
+        assert_eq!(super::installed(&app, "vitest", "5.0.2"), Ok(()));
+        assert_eq!(super::installed(&app, "@scope/bar", "1.2.3"), Ok(()));
+        // Stale hidden lockfile entry disagrees with package.json on disk -> rejected.
+        assert_eq!(
+            super::installed(&app, "stale", "1.0.0"),
+            Err("not installed".into())
+        );
+        // Top-level mismatch with no nested match reports top-level version.
+        assert_eq!(
+            super::installed(&app, "vitest", "9.0.0"),
+            Err("4.0.0".into())
+        );
+        assert_eq!(
+            super::installed(&app, "nonstring", "123"),
+            Err("not installed".into())
+        );
+
+        // Malformed `.package-lock.json` in a child dir must not stop parent lookup.
+        std::fs::create_dir_all(app.join("node_modules")).unwrap();
+        std::fs::write(
+            app.join("node_modules/.package-lock.json"),
+            "{not valid json",
+        )
+        .unwrap();
+        assert_eq!(super::installed(&app, "@scope/bar", "1.2.3"), Ok(()));
+
+        // Valid `.package-lock.json` with `"packages": {}` in a child dir stops parent lookup.
+        std::fs::write(
+            app.join("node_modules/.package-lock.json"),
+            r#"{"packages":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            super::installed(&app, "@scope/bar", "1.2.3"),
+            Err("not installed".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_and_uv_lock_caches_hit_invalidate_racy_symlink_and_coalesce() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Barrier;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let pj = root.join("node_modules/vitest/package.json");
+        let hidden = root.join("node_modules/.package-lock.json");
+        let lock = root.join("uv.lock");
+        std::fs::create_dir_all(pj.parent().unwrap()).unwrap();
+        std::fs::write(&pj, r#"{"name":"vitest","version":"5.0.2"}"#).unwrap();
+        std::fs::write(
+            &hidden,
+            r#"{"packages":{"node_modules/a/node_modules/b":{"version":"1.0.0"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(&lock, LOCK).unwrap();
+
+        // 1. Racy window bypass: fresh files must NOT be cached under live `now_unix_secs()`.
+        let now = file_cache::now_unix_secs();
+        assert_eq!(
+            file_cache::read_pkg_version_if_file_at(&pj, now)
+                .flatten()
+                .as_deref(),
+            Some("5.0.2")
+        );
+        assert!(!file_cache::is_pkg_json_cached(pj.as_std_path()));
+        assert!(file_cache::read_hidden_lock_at(&hidden, now).is_some());
+        assert!(!file_cache::is_hidden_lock_cached(hidden.as_std_path()));
+        assert!(
+            file_cache::read_uv_lock_if_file_at(&lock, now)
+                .unwrap()
+                .is_ok()
+        );
+        assert!(!file_cache::is_uv_lock_cached(lock.as_std_path()));
+
+        // Immediate same-second overwrite must be observed (never stale).
+        std::fs::write(&pj, r#"{"name":"vitest","version":"5.0.3"}"#).unwrap();
+        assert_eq!(
+            file_cache::read_pkg_version_if_file_at(&pj, now)
+                .flatten()
+                .as_deref(),
+            Some("5.0.3")
+        );
+
+        // 2. Non-racy cache hit + Arc pointer equality.
+        let future = now + 10;
+        let v1 = file_cache::read_pkg_version_if_file_at(&pj, future)
+            .unwrap()
+            .unwrap();
+        let v2 = file_cache::read_pkg_version_if_file_at(&pj, future)
+            .unwrap()
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&v1, &v2),
+            "non-racy package.json must hit cache"
+        );
+        assert!(file_cache::is_pkg_json_cached(pj.as_std_path()));
+
+        let h1 = file_cache::read_hidden_lock_at(&hidden, future).unwrap();
+        let h2 = file_cache::read_hidden_lock_at(&hidden, future).unwrap();
+        assert!(
+            Arc::ptr_eq(&h1, &h2),
+            "non-racy .package-lock.json must hit cache"
+        );
+        assert!(file_cache::is_hidden_lock_cached(hidden.as_std_path()));
+
+        let u1 = file_cache::read_uv_lock_if_file_at(&lock, future)
+            .unwrap()
+            .unwrap();
+        let u2 = file_cache::read_uv_lock_if_file_at(&lock, future)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&u1, &u2), "non-racy uv.lock must hit cache");
+        assert!(file_cache::is_uv_lock_cached(lock.as_std_path()));
+
+        // 3. Invalidation on atomic rename replacement (same length, new inode) and delete.
+        let pj_tmp = root.join("node_modules/vitest/package.json.tmp");
+        std::fs::write(&pj_tmp, r#"{"name":"vitest","version":"5.0.4"}"#).unwrap();
+        std::fs::rename(&pj_tmp, &pj).unwrap();
+        let v3 = file_cache::read_pkg_version_if_file_at(&pj, future)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v3.as_ref(), "5.0.4");
+        assert!(!Arc::ptr_eq(&v2, &v3));
+
+        std::fs::remove_file(&pj).unwrap();
+        assert!(file_cache::read_pkg_version_if_file_at(&pj, future).is_none());
+        assert!(!file_cache::is_pkg_json_cached(pj.as_std_path()));
+
+        // 4. Symlink target caching, retarget invalidation, and broken symlink eviction.
+        let target_a = root.join("target-a.json");
+        let target_b = root.join("target-b.json");
+        let link = root.join("node_modules/vitest/package.json");
+        std::fs::write(&target_a, r#"{"version":"1.1.1"}"#).unwrap();
+        std::fs::write(&target_b, r#"{"version":"2.2.2"}"#).unwrap();
+        symlink(&target_a, &link).unwrap();
+
+        let s1 = file_cache::read_pkg_version_if_file_at(&link, future)
+            .unwrap()
+            .unwrap();
+        let s2 = file_cache::read_pkg_version_if_file_at(&link, future)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s1.as_ref(), "1.1.1");
+        assert!(Arc::ptr_eq(&s1, &s2));
+
+        // Retarget symlink to target_b -> different inode -> immediate miss & new version.
+        std::fs::remove_file(&link).unwrap();
+        symlink(&target_b, &link).unwrap();
+        let s3 = file_cache::read_pkg_version_if_file_at(&link, future)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s3.as_ref(), "2.2.2");
+        assert!(!Arc::ptr_eq(&s1, &s3));
+
+        // Break symlink -> evicted & returns None.
+        std::fs::remove_file(&target_b).unwrap();
+        assert!(file_cache::read_pkg_version_if_file_at(&link, future).is_none());
+        assert!(!file_cache::is_pkg_json_cached(link.as_std_path()));
+
+        // Symlinked package directory (pnpm-style) resolves and invalidates on retarget.
+        let store_a = root.join("store/pkg-a");
+        let store_b = root.join("store/pkg-b");
+        std::fs::create_dir_all(&store_a).unwrap();
+        std::fs::create_dir_all(&store_b).unwrap();
+        std::fs::write(store_a.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
+        std::fs::write(store_b.join("package.json"), r#"{"version":"2.0.0"}"#).unwrap();
+        let pkg_dir_link = root.join("node_modules/sympkg");
+        symlink(&store_a, &pkg_dir_link).unwrap();
+        assert_eq!(super::installed(&root, "sympkg", "1.0.0"), Ok(()));
+        std::fs::remove_file(&pkg_dir_link).unwrap();
+        symlink(&store_b, &pkg_dir_link).unwrap();
+        assert_eq!(super::installed(&root, "sympkg", "2.0.0"), Ok(()));
+        assert_eq!(
+            super::installed(&root, "sympkg", "1.0.0"),
+            Err("2.0.0".into())
+        );
+
+        // `uv_lock_packages` ancestor walk up to `repo_root`.
+        let nested_py = root.join("services/api");
+        std::fs::create_dir_all(&nested_py).unwrap();
+        let walked = uv_lock_packages(&nested_py, &root).unwrap().unwrap();
+        assert!(walked.versions["idna"].contains("3.20"));
+
+        // 5. Concurrent singleflight coalescing across 8 threads on fresh cold paths.
+        let sf_pj = root.join("sf-pkg.json");
+        let sf_hidden = root.join("sf-hidden.json");
+        let sf_lock = root.join("sf-uv.lock");
+        std::fs::write(&sf_pj, r#"{"version":"7.8.9"}"#).unwrap();
+        std::fs::write(
+            &sf_hidden,
+            r#"{"packages":{"node_modules/x":{"version":"3.0.0"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(&sf_lock, LOCK).unwrap();
+
+        let n_threads = 8;
+        let barrier = Arc::new(Barrier::new(n_threads));
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            let b = Arc::clone(&barrier);
+            let pj_p = sf_pj.clone();
+            let hi_p = sf_hidden.clone();
+            let uv_p = sf_lock.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let pv = file_cache::read_pkg_version_if_file_at(&pj_p, future)
+                    .unwrap()
+                    .unwrap();
+                let hv = file_cache::read_hidden_lock_at(&hi_p, future).unwrap();
+                let uv = file_cache::read_uv_lock_if_file_at(&uv_p, future)
+                    .unwrap()
+                    .unwrap();
+                (pv, hv, uv)
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for (pv, hv, uv) in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0].0, pv));
+            assert!(Arc::ptr_eq(&results[0].1, hv));
+            assert!(Arc::ptr_eq(&results[0].2, uv));
+        }
     }
 }
