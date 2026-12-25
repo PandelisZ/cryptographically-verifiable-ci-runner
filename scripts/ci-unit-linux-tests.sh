@@ -43,7 +43,7 @@ if [ -z "${RUSTUP_TOOLCHAIN:-}" ] && command -v rustup >/dev/null 2>&1; then
   fi
 fi
 
-"$adapter_bin" nodetest:: --test-threads=4 >"$out_nodetest" 2>&1 &
+"$adapter_bin" nodetest:: --test-threads=3 >"$out_nodetest" 2>&1 &
 p_nodetest=$!
 "$adapter_bin" golang::tests::go_deps_ --skip nodetest:: --test-threads=5 >"$out_golang_deps" 2>&1 &
 p_golang_deps=$!
@@ -51,11 +51,11 @@ p_golang_deps=$!
 p_golang_rest=$!
 "$adapter_bin" cargo::receipt:: --skip nodetest:: --skip golang:: --test-threads=4 >"$out_cargo_receipt" 2>&1 &
 p_cargo_receipt=$!
-"$adapter_bin" cargo:: --skip nodetest:: --skip golang:: --skip cargo::receipt:: --test-threads=4 >"$out_cargo_rest" 2>&1 &
+"$adapter_bin" cargo:: --skip nodetest:: --skip golang:: --skip cargo::receipt:: --test-threads=2 >"$out_cargo_rest" 2>&1 &
 p_cargo_rest=$!
-"$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo:: --test-threads=4 >"$out_adapter_rest" 2>&1 &
+"$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo:: --test-threads=2 >"$out_adapter_rest" 2>&1 &
 p_adapter_rest=$!
-"$core_bin" --test-threads=3 >"$out_core" 2>&1 &
+"$core_bin" --test-threads=2 >"$out_core" 2>&1 &
 p_core=$!
 
 fail=0

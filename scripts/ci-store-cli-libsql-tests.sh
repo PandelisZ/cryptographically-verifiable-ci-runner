@@ -165,7 +165,7 @@ if [ "${#mid[@]}" -gt 0 ]; then
 fi
 p_fast=""
 if [ "${#fast[@]}" -gt 0 ]; then
-  "$bin" --exact "${fast[@]}" --test-threads=4 >"$out_fast" 2>&1 &
+  "$bin" --exact "${fast[@]}" --test-threads=3 >"$out_fast" 2>&1 &
   p_fast=$!
 fi
 

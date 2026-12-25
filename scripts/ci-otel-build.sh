@@ -8,6 +8,7 @@
 #   scripts/ci-otel-build.sh prepare-cache
 #   scripts/ci-otel-build.sh start
 #   scripts/ci-otel-build.sh wait
+#   scripts/ci-otel-build.sh save-manifest
 #   scripts/ci-otel-build.sh smoke <otelcol-dir>
 set -euo pipefail
 
@@ -421,7 +422,6 @@ wait_done() {
   # instead of ~49 MB) are archived there.
   rm -f target/release/build/vci-cli/*/out/vci target/release/build/vci-cli/*/out/vci.d
   test -x target/release/vci
-  save_manifest
 }
 
 smoke() {
@@ -515,9 +515,10 @@ case "$cmd" in
   prepare-cache) prepare_cache ;;
   start) start ;;
   wait) wait_done ;;
+  save-manifest) save_manifest ;;
   smoke) shift; smoke "$@" ;;
   *)
-    echo "usage: scripts/ci-otel-build.sh bins-key|prepare-cache|start|wait|smoke" >&2
+    echo "usage: scripts/ci-otel-build.sh bins-key|prepare-cache|start|wait|save-manifest|smoke" >&2
     exit 2
     ;;
 esac

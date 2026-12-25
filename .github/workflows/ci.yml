@@ -2352,7 +2352,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2 # HEAD + HEAD^1 for the OTLP smoke plan and lockfile diff check
+          fetch-depth: 0 # full commit graph for repoId plus HEAD^1 for the smoke plan
       # Exact-hit prebuilt binary fast path: when Rust workspace sources and
       # Cargo.lock are unchanged, restore the prebuilt `vci --features otel`
       # release binary (~10 MB) and skip rustup + rust-cache + otel-ws-v6 +
@@ -2489,6 +2489,9 @@ jobs:
         with:
           path: target/release/vci
           key: ${{ steps.otel-bins-key.outputs.key }}
+      - name: Record OpenTelemetry workspace cache manifest
+        if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        run: scripts/ci-otel-build.sh save-manifest
       - uses: actions/cache/save@v4
         if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
         continue-on-error: true
