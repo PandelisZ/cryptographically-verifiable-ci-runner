@@ -14,7 +14,7 @@
 //! full Bundler `vci_probe.rb` subprocess.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,9 +28,8 @@ use sha2::{Digest, Sha256};
 
 use crate::ChildEnv;
 use crate::pytest::{
-    NativeBinaryIdentity, StatFingerprint, env_var_pub, hash_env_matching, probe_cache_dirs,
-    probe_cache_disabled, read_checked_cache, resolve_native_executable, stat_fingerprint,
-    write_checked_cache,
+    NativeBinaryIdentity, StatFingerprint, env_var_pub, hash_env_matching, probe_cache_disabled,
+    read_checked_cache, resolve_native_executable, stat_fingerprint, write_checked_cache,
 };
 use crate::rails::{RailsLightDeps, gemfile_is_dynamic};
 use crate::vitest::apply_env;
@@ -668,9 +667,13 @@ struct DirectRubyOutput {
     #[serde(skip)]
     precomputed_sha256s: BTreeMap<String, String>,
     #[serde(skip)]
+    precomputed_blake3s: BTreeMap<String, String>,
+    #[serde(skip)]
     precomputed_stats: BTreeMap<String, StatFingerprint>,
     #[serde(skip)]
     ext_files_canonical: bool,
+    #[serde(skip)]
+    extra_canonical_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -739,7 +742,7 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
     }
     let ruby_bin = match preloaded {
         Some(pre) => pre.ruby_bin.clone(),
-        None => resolve_native_executable(input.ruby, input.env)?,
+        None => resolve_ruby_native_executable(input.ruby, input.env)?,
     };
 
     let collector_version = match preloaded {
@@ -1047,12 +1050,15 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
     extra_verified_files.sort();
     extra_verified_files.dedup();
 
-    let mut canonical_prefixes = Vec::new();
+    let mut canonical_prefixes = ruby_out.extra_canonical_dirs;
     if let Some(prefix) = Path::new(&ruby_bin.canonical_path)
         .parent()
         .and_then(Path::parent)
     {
-        canonical_prefixes.push(prefix.to_path_buf());
+        let p = prefix.to_path_buf();
+        if !canonical_prefixes.contains(&p) {
+            canonical_prefixes.push(p);
+        }
     }
 
     let probe_line = serde_json::to_string(&probe_json).ok()?;
@@ -1066,6 +1072,7 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         gem_path_stats: verified.gem_path_stats,
         spec_file_stats: verified.spec_file_stats,
         precomputed_sha256s: ruby_out.precomputed_sha256s,
+        precomputed_blake3s: ruby_out.precomputed_blake3s,
         precomputed_stats: ruby_out.precomputed_stats,
         ext_files_canonical: ruby_out.ext_files_canonical,
         project_dir_canonical,
@@ -2125,6 +2132,97 @@ fn derive_ruby_version_hint(
     Some((format!("{major}.{minor}.0"), format!("{major}.{minor}")))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirEntryKind {
+    RegularFile,
+    Directory,
+    Other,
+}
+
+#[cfg(unix)]
+fn read_dir_kinds(dir: &Path) -> Option<HashMap<OsString, DirEntryKind>> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut map = HashMap::new();
+    for entry in rd {
+        let Ok(entry) = entry else {
+            return None;
+        };
+        let kind = match entry.file_type() {
+            Ok(ft) if ft.is_file() => DirEntryKind::RegularFile,
+            Ok(ft) if ft.is_dir() => DirEntryKind::Directory,
+            _ => DirEntryKind::Other,
+        };
+        map.insert(entry.file_name(), kind);
+    }
+    Some(map)
+}
+
+/// Verify that a batch of paths exist with the expected kind (`expect_dir`),
+/// using one `read_dir` (`getdents64`) per shared parent directory on Unix
+/// when multiple paths share a parent and falling back to `stat` for symlinks
+/// (`DT_LNK`) or `DT_UNKNOWN` entries.
+pub(crate) fn verify_paths_exist_batched(paths: &[(PathBuf, bool)]) -> bool {
+    if paths.is_empty() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let mut counts: HashMap<&Path, usize> = HashMap::new();
+        for (p, _) in paths {
+            if let Some(parent) = p.parent() {
+                *counts.entry(parent).or_insert(0) += 1;
+            }
+        }
+        let mut dir_cache: HashMap<&Path, Option<HashMap<OsString, DirEntryKind>>> = HashMap::new();
+        for (p, expect_dir) in paths {
+            let Some(parent) = p.parent() else {
+                let ok = if *expect_dir { p.is_dir() } else { p.is_file() };
+                if !ok {
+                    return false;
+                }
+                continue;
+            };
+            let Some(name) = p.file_name() else {
+                let ok = if *expect_dir { p.is_dir() } else { p.is_file() };
+                if !ok {
+                    return false;
+                }
+                continue;
+            };
+            if counts.get(parent).copied().unwrap_or(0) >= 3 {
+                let listing = dir_cache
+                    .entry(parent)
+                    .or_insert_with(|| read_dir_kinds(parent));
+                if let Some(map) = listing.as_ref() {
+                    match map.get(name) {
+                        Some(DirEntryKind::Directory) if *expect_dir => continue,
+                        Some(DirEntryKind::RegularFile) if !*expect_dir => continue,
+                        Some(DirEntryKind::Other) => {
+                            let ok = if *expect_dir { p.is_dir() } else { p.is_file() };
+                            if !ok {
+                                return false;
+                            }
+                            continue;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            let ok = if *expect_dir { p.is_dir() } else { p.is_file() };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        paths
+            .iter()
+            .all(|(p, expect_dir)| if *expect_dir { p.is_dir() } else { p.is_file() })
+    }
+}
+
 fn verify_specs_on_disk(
     selected: &BTreeMap<String, LockSpec>,
     bundle_cfg: &BundleConfig,
@@ -2210,19 +2308,109 @@ fn verify_specs_on_disk(
     let mut gem_path_stats = BTreeMap::new();
     let mut spec_file_stats = BTreeMap::new();
 
+    #[cfg(unix)]
+    let use_dir_scan = selected.len() >= 3;
+    #[cfg(unix)]
+    let mut specs_dir_cache: HashMap<PathBuf, Option<HashMap<OsString, DirEntryKind>>> =
+        HashMap::new();
+    #[cfg(unix)]
+    let mut gems_dir_cache: HashMap<PathBuf, Option<HashMap<OsString, DirEntryKind>>> =
+        HashMap::new();
+
     for spec in selected.values() {
         let full_name = spec.full_name();
-        let roots = if spec.name == "bundler" {
+        let is_bundler = spec.name == "bundler";
+        let roots = if is_bundler {
             &bundler_roots
         } else {
             &project_roots
         };
         let mut found = false;
+        let spec_filename = format!("{full_name}.gemspec");
         for root in roots {
-            let spec_file = root
-                .join("specifications")
-                .join(format!("{full_name}.gemspec"));
+            let spec_file = root.join("specifications").join(&spec_filename);
             let gem_dir = root.join("gems").join(&full_name);
+
+            // On Unix, scan `<root>/specifications` and `<root>/gems` once via
+            // `read_dir` (`getdents64`) for project roots instead of issuing
+            // 2 `statx` calls per gem (112 syscalls -> ~6 syscalls on RSpec).
+            // Skip `read_dir` on `shared_roots` for single-gem `bundler` lookups
+            // so we avoid listing large system gem dirs for 1 gem.
+            #[cfg(unix)]
+            let allow_scan_root =
+                use_dir_scan && (!is_bundler || project_roots.iter().any(|r| r == root));
+            #[cfg(unix)]
+            if allow_scan_root {
+                let specs_map = specs_dir_cache
+                    .entry(root.clone())
+                    .or_insert_with(|| read_dir_kinds(&root.join("specifications")));
+                if let Some(smap) = specs_map.as_ref() {
+                    let spec_ok_and_stat: Option<Option<StatFingerprint>> =
+                        match smap.get(OsStr::new(&spec_filename)) {
+                            Some(DirEntryKind::RegularFile) => {
+                                let spec_s_cand = spec_file.to_string_lossy();
+                                Some(precomputed_stats.get(spec_s_cand.as_ref()).cloned())
+                            }
+                            Some(DirEntryKind::Other) => {
+                                let spec_s_cand = spec_file.to_string_lossy();
+                                let st = precomputed_stats
+                                    .get(spec_s_cand.as_ref())
+                                    .cloned()
+                                    .or_else(|| stat_fingerprint(&spec_file));
+                                st.filter(|s| stat_is_regular_file(s, &spec_file)).map(Some)
+                            }
+                            _ => None,
+                        };
+                    if let Some(spec_st_opt) = spec_ok_and_stat {
+                        let gems_map = gems_dir_cache
+                            .entry(root.clone())
+                            .or_insert_with(|| read_dir_kinds(&root.join("gems")));
+                        let dir_ok_and_stat: Option<Option<StatFingerprint>> =
+                            if let Some(gmap) = gems_map.as_ref() {
+                                match gmap.get(OsStr::new(&full_name)) {
+                                    Some(DirEntryKind::Directory) => {
+                                        let dir_s_cand = gem_dir.to_string_lossy();
+                                        Some(precomputed_stats.get(dir_s_cand.as_ref()).cloned())
+                                    }
+                                    Some(DirEntryKind::Other) => {
+                                        let dir_s_cand = gem_dir.to_string_lossy();
+                                        let st = precomputed_stats
+                                            .get(dir_s_cand.as_ref())
+                                            .cloned()
+                                            .or_else(|| stat_fingerprint(&gem_dir));
+                                        st.filter(|s| stat_is_directory(s, &gem_dir)).map(Some)
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                let dir_s_cand = gem_dir.to_string_lossy();
+                                let st = precomputed_stats
+                                    .get(dir_s_cand.as_ref())
+                                    .cloned()
+                                    .or_else(|| stat_fingerprint(&gem_dir));
+                                st.filter(|s| stat_is_directory(s, &gem_dir)).map(Some)
+                            };
+                        if let Some(dir_st_opt) = dir_ok_and_stat {
+                            let spec_s = spec_file.to_string_lossy().into_owned();
+                            let dir_s = gem_dir.to_string_lossy().into_owned();
+                            if let Some(st) = spec_st_opt {
+                                spec_file_stats.insert(spec_s.clone(), st);
+                            }
+                            if let Some(st) = dir_st_opt {
+                                gem_path_stats.insert(dir_s.clone(), st);
+                            }
+                            spec_files_set.insert(spec_s);
+                            gem_paths_set.insert(dir_s);
+                            spec_files_by_name.insert(spec.name.clone(), spec_file);
+                            gem_dirs_by_name.insert(spec.name.clone(), gem_dir);
+                            found = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+
             let spec_s_cand = spec_file.to_string_lossy();
             let spec_st = precomputed_stats
                 .get(spec_s_cand.as_ref())
@@ -2253,7 +2441,7 @@ fn verify_specs_on_disk(
             }
         }
         if !found && spec.platform == "ruby" {
-            let def_spec = default_specs_dir.join(format!("{full_name}.gemspec"));
+            let def_spec = default_specs_dir.join(&spec_filename);
             if let Some(spec_st) = stat_fingerprint(&def_spec)
                 && stat_is_regular_file(&spec_st, &def_spec)
             {
@@ -2721,8 +2909,10 @@ pub(crate) struct RelocatableTrackedFile {
     pub(crate) path: RelocatablePath,
     pub(crate) origin_path: String,
     pub(crate) stat: StatFingerprint,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) blake3: Option<String>,
 }
 
 pub(crate) fn collect_relocatable_tracked_file_with_sha_at(
@@ -2762,6 +2952,7 @@ pub(crate) fn collect_relocatable_tracked_file_with_sha_at(
         origin_path: path.to_string_lossy().into_owned(),
         stat,
         sha256,
+        blake3: None,
     })
 }
 
@@ -2916,6 +3107,40 @@ fn sha256_file_hex_inproc(path: &Path) -> Option<(StatFingerprint, String)> {
 }
 
 #[cfg(unix)]
+type InprocInodeBlake3Map = Mutex<HashMap<(u64, u64), (StatFingerprint, String)>>;
+
+#[cfg(unix)]
+fn inproc_inode_blake3_map() -> &'static InprocInodeBlake3Map {
+    static MAP: OnceLock<InprocInodeBlake3Map> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn blake3_file_hex_cached(path: &Path, st: &StatFingerprint) -> Option<String> {
+    #[cfg(unix)]
+    if st.ino != 0
+        && !is_stat_racy(st, current_unix_secs())
+        && let Ok(m) = inproc_inode_blake3_map().lock()
+        && let Some((cached_st, digest)) = m.get(&(st.dev, st.ino))
+        && cached_st == st
+    {
+        return Some(digest.clone());
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() as u64 != st.size {
+        return None;
+    }
+    let got = vci_core::blake3_hex(&bytes);
+    #[cfg(unix)]
+    if st.ino != 0
+        && !is_stat_racy(st, current_unix_secs())
+        && let Ok(mut m) = inproc_inode_blake3_map().lock()
+    {
+        m.insert((st.dev, st.ino), (st.clone(), got.clone()));
+    }
+    Some(got)
+}
+
+#[cfg(unix)]
 fn is_same_inode(st: &StatFingerprint, expected: &StatFingerprint) -> bool {
     st.ino != 0 && st == expected
 }
@@ -2945,8 +3170,25 @@ pub(crate) fn verify_relocatable_tracked_files_parallel(
     written_at_sec: i64,
     digest_dirs: &[Utf8PathBuf],
 ) -> Option<bool> {
+    #[derive(Clone, Copy)]
+    enum ExpectedDigest<'a> {
+        Blake3(&'a str),
+        Sha256(&'a str),
+    }
+
+    let check_one = |resolved: &Path, st: &StatFingerprint, expected: ExpectedDigest<'_>| -> bool {
+        match expected {
+            ExpectedDigest::Blake3(exp) => {
+                blake3_file_hex_cached(resolved, st).is_some_and(|got| got == exp)
+            }
+            ExpectedDigest::Sha256(exp) => {
+                sha256_file_hex_cached(resolved, st, digest_dirs).is_some_and(|got| got == exp)
+            }
+        }
+    };
+
     let mut relocated = false;
-    let mut need_hash: Vec<(PathBuf, StatFingerprint, &str)> = Vec::new();
+    let mut need_hash: Vec<(PathBuf, StatFingerprint, ExpectedDigest<'_>)> = Vec::new();
     for &(entry, reject_symlinks) in entries {
         let resolved = entry.path.resolve(project_dir, repo_root);
         if reject_symlinks {
@@ -2974,8 +3216,12 @@ pub(crate) fn verify_relocatable_tracked_files_parallel(
         if st.size != entry.stat.size {
             return None;
         }
-        let expected_sha256 = entry.sha256.as_deref()?;
-        need_hash.push((resolved, st, expected_sha256));
+        let expected = if let Some(b3) = entry.blake3.as_deref() {
+            ExpectedDigest::Blake3(b3)
+        } else {
+            ExpectedDigest::Sha256(entry.sha256.as_deref()?)
+        };
+        need_hash.push((resolved, st, expected));
     }
 
     if need_hash.is_empty() {
@@ -2983,8 +3229,7 @@ pub(crate) fn verify_relocatable_tracked_files_parallel(
     }
     if need_hash.len() == 1 {
         let (resolved, st, expected) = &need_hash[0];
-        let actual = sha256_file_hex_cached(resolved, st, digest_dirs)?;
-        return (actual == *expected).then_some(relocated);
+        return check_one(resolved, st, *expected).then_some(relocated);
     }
 
     // LPT order: start the largest `.so` extensions first so no tail straggler
@@ -3004,8 +3249,7 @@ pub(crate) fn verify_relocatable_tracked_files_parallel(
     };
     if jobs <= 1 {
         for (resolved, st, expected) in &need_hash {
-            let actual = sha256_file_hex_cached(resolved, st, digest_dirs)?;
-            if actual != *expected {
+            if !check_one(resolved, st, *expected) {
                 return None;
             }
         }
@@ -3025,9 +3269,7 @@ pub(crate) fn verify_relocatable_tracked_files_parallel(
                     let Some((resolved, st, expected)) = need_hash.get(idx) else {
                         return;
                     };
-                    let ok = sha256_file_hex_cached(resolved, st, digest_dirs)
-                        .is_some_and(|actual| actual == *expected);
-                    if !ok {
+                    if !check_one(resolved, st, *expected) {
                         failed.store(true, Ordering::Relaxed);
                         return;
                     }
@@ -3074,6 +3316,24 @@ pub(crate) fn collect_relocatable_tracked_files_parallel_with_roots(
     )
 }
 
+pub(crate) fn collect_relocatable_tracked_files_blake3_with_roots_hint(
+    items: &[(&Path, bool, Option<&str>)],
+    roots: &RelocatableRoots<'_>,
+    written_at_sec: i64,
+    precomputed_stats: Option<&BTreeMap<String, StatFingerprint>>,
+    paths_canonical: bool,
+) -> Option<Vec<RelocatableTrackedFile>> {
+    collect_relocatable_tracked_files_impl(
+        items,
+        roots,
+        written_at_sec,
+        &[],
+        precomputed_stats,
+        paths_canonical,
+        true,
+    )
+}
+
 pub(crate) fn collect_relocatable_tracked_files_parallel_with_roots_hint(
     items: &[(&Path, bool, Option<&str>)],
     roots: &RelocatableRoots<'_>,
@@ -3081,6 +3341,26 @@ pub(crate) fn collect_relocatable_tracked_files_parallel_with_roots_hint(
     digest_dirs: &[Utf8PathBuf],
     precomputed_stats: Option<&BTreeMap<String, StatFingerprint>>,
     paths_canonical: bool,
+) -> Option<Vec<RelocatableTrackedFile>> {
+    collect_relocatable_tracked_files_impl(
+        items,
+        roots,
+        written_at_sec,
+        digest_dirs,
+        precomputed_stats,
+        paths_canonical,
+        false,
+    )
+}
+
+fn collect_relocatable_tracked_files_impl(
+    items: &[(&Path, bool, Option<&str>)],
+    roots: &RelocatableRoots<'_>,
+    written_at_sec: i64,
+    digest_dirs: &[Utf8PathBuf],
+    precomputed_stats: Option<&BTreeMap<String, StatFingerprint>>,
+    paths_canonical: bool,
+    use_blake3: bool,
 ) -> Option<Vec<RelocatableTrackedFile>> {
     if items.is_empty() {
         return Some(Vec::new());
@@ -3112,31 +3392,50 @@ pub(crate) fn collect_relocatable_tracked_files_parallel_with_roots_hint(
         if !path.is_file() {
             return None;
         }
-        let sha256 = if rpath.is_in_repo() || is_stat_racy(&stat, written_at_sec) {
-            if let Some(sha) = precomputed {
-                Some(sha.to_owned())
+        let (sha256, blake3) = if rpath.is_in_repo() || is_stat_racy(&stat, written_at_sec) {
+            if let Some(pre) = precomputed {
+                if use_blake3 {
+                    (None, Some(pre.to_owned()))
+                } else {
+                    (Some(pre.to_owned()), None)
+                }
             } else {
                 need_hash.push((out.len(), path));
-                None
+                (None, None)
             }
         } else {
-            None
+            (None, None)
         };
         out.push(RelocatableTrackedFile {
             path: rpath,
             origin_path,
             stat,
             sha256,
+            blake3,
         });
     }
 
     if need_hash.is_empty() {
         return Some(out);
     }
+    let hash_one = |path: &Path, st: &StatFingerprint| -> Option<String> {
+        if use_blake3 {
+            blake3_file_hex_cached(path, st)
+        } else {
+            sha256_file_hex_cached(path, st, digest_dirs)
+        }
+    };
+    let set_digest = |slot: &mut RelocatableTrackedFile, digest: String| {
+        if use_blake3 {
+            slot.blake3 = Some(digest);
+        } else {
+            slot.sha256 = Some(digest);
+        }
+    };
     if need_hash.len() == 1 {
         let (idx, path) = need_hash[0];
-        let got = sha256_file_hex_cached(path, &out[idx].stat, digest_dirs)?;
-        out[idx].sha256 = Some(got);
+        let got = hash_one(path, &out[idx].stat)?;
+        set_digest(&mut out[idx], got);
         return Some(out);
     }
 
@@ -3155,8 +3454,8 @@ pub(crate) fn collect_relocatable_tracked_files_parallel_with_roots_hint(
     };
     if jobs <= 1 {
         for &(idx, path) in &need_hash {
-            let got = sha256_file_hex_cached(path, &out[idx].stat, digest_dirs)?;
-            out[idx].sha256 = Some(got);
+            let got = hash_one(path, &out[idx].stat)?;
+            set_digest(&mut out[idx], got);
         }
         return Some(out);
     }
@@ -3177,10 +3476,10 @@ pub(crate) fn collect_relocatable_tracked_files_parallel_with_roots_hint(
                     let Some(&(idx, path)) = need_hash.get(pos) else {
                         return;
                     };
-                    match sha256_file_hex_cached(path, &out[idx].stat, digest_dirs) {
-                        Some(sha) => {
+                    match hash_one(path, &out[idx].stat) {
+                        Some(digest) => {
                             if let Ok(mut g) = results[pos].lock() {
-                                *g = Some(sha);
+                                *g = Some(digest);
                             }
                         }
                         None => {
@@ -3196,7 +3495,8 @@ pub(crate) fn collect_relocatable_tracked_files_parallel_with_roots_hint(
         return None;
     }
     for (pos, &(idx, _)) in need_hash.iter().enumerate() {
-        out[idx].sha256 = Some(results[pos].lock().ok()?.take()?);
+        let digest = results[pos].lock().ok()?.take()?;
+        set_digest(&mut out[idx], digest);
     }
     Some(out)
 }
@@ -3322,13 +3622,492 @@ pub(crate) fn verify_tracked_file(
     true
 }
 
+/// Process-wide singleflight + stat-validated cache for Ruby native executable
+/// identity (`PATH` + program -> `NativeBinaryIdentity`). Avoids repeating
+/// `canonicalize` (`readlink` chain) + binary edge-SHA256 reads when multiple
+/// Ruby/Rails/RSpec projects run in the same `vci plan` process, while failing
+/// closed on any stat change or racy mtime.
+pub(crate) fn resolve_ruby_native_executable(
+    program: &OsStr,
+    env: &ChildEnv,
+) -> Option<NativeBinaryIdentity> {
+    enum FlightState {
+        InFlight,
+        Ready(NativeBinaryIdentity),
+        Failed,
+    }
+    type Key = (OsString, Option<OsString>);
+    type Slot = Arc<(Mutex<FlightState>, Condvar)>;
+    static CACHE: OnceLock<Mutex<HashMap<Key, Slot>>> = OnceLock::new();
+
+    let key: Key = (program.to_os_string(), env_var_pub(env, "PATH"));
+    let now = current_unix_secs();
+
+    let (slot, is_owner, cached_ready) = {
+        let mut map = CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match map.get(&key) {
+            Some(existing) => {
+                let (lock, _) = &**existing;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                match &*st {
+                    FlightState::Ready(id) => (Arc::clone(existing), false, Some(id.clone())),
+                    FlightState::Failed => {
+                        *st = FlightState::InFlight;
+                        (Arc::clone(existing), true, None)
+                    }
+                    FlightState::InFlight => (Arc::clone(existing), false, None),
+                }
+            }
+            None => {
+                let new_slot = Arc::new((Mutex::new(FlightState::InFlight), Condvar::new()));
+                map.insert(key, Arc::clone(&new_slot));
+                (new_slot, true, None)
+            }
+        }
+    };
+
+    if let Some(id) = cached_ready {
+        if !is_stat_racy(&id.stat, now)
+            && stat_fingerprint(Path::new(&id.canonical_path)).as_ref() == Some(&id.stat)
+        {
+            return Some(id);
+        }
+        let fresh = resolve_native_executable(program, env);
+        let (lock, cv) = &*slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *st = match &fresh {
+            Some(id) => FlightState::Ready(id.clone()),
+            None => FlightState::Failed,
+        };
+        cv.notify_all();
+        return fresh;
+    }
+
+    if !is_owner {
+        let (lock, cv) = &*slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while matches!(*st, FlightState::InFlight) {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if let FlightState::Ready(id) = &*st
+            && !is_stat_racy(&id.stat, now)
+            && stat_fingerprint(Path::new(&id.canonical_path)).as_ref() == Some(&id.stat)
+        {
+            return Some(id.clone());
+        }
+        drop(st);
+        return resolve_native_executable(program, env);
+    }
+
+    let fresh = resolve_native_executable(program, env);
+    let (lock, cv) = &*slot;
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *st = match &fresh {
+        Some(id) => FlightState::Ready(id.clone()),
+        None => FlightState::Failed,
+    };
+    cv.notify_all();
+    fresh
+}
+
+struct RailsGitRepo {
+    root: Utf8PathBuf,
+    raw_root: Utf8PathBuf,
+    common_dir: Utf8PathBuf,
+}
+
+fn find_git_repo_fast(
+    start: &Utf8Path,
+    known_repo_root: Option<&Utf8Path>,
+    start_canonical: bool,
+) -> Option<RailsGitRepo> {
+    let check_dir = |dir: &Utf8Path, dir_is_canonical: bool| -> Option<Option<RailsGitRepo>> {
+        let dot_git = dir.join(".git");
+        let lmeta = match std::fs::symlink_metadata(dot_git.as_std_path()) {
+            Ok(m) => m,
+            Err(_) => return Some(None),
+        };
+        let ft = lmeta.file_type();
+        let (git_dir, git_dir_canonical) = if ft.is_dir() && !ft.is_symlink() {
+            (dot_git, dir_is_canonical)
+        } else if ft.is_file() || (ft.is_symlink() && dot_git.is_file()) {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let raw = content
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("gitdir:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let p = Utf8Path::new(raw);
+            let gd = if p.is_absolute() {
+                p.to_owned()
+            } else {
+                dir.join(p)
+            };
+            (gd, false)
+        } else if ft.is_symlink() && dot_git.is_dir() {
+            (dot_git, false)
+        } else {
+            return Some(None);
+        };
+        let (common_dir, common_already_canonical) =
+            match std::fs::read_to_string(git_dir.join("commondir")) {
+                Ok(s) if !s.trim().is_empty() => {
+                    let c = Utf8Path::new(s.trim());
+                    let cd = if c.is_absolute() {
+                        c.to_owned()
+                    } else {
+                        git_dir.join(c)
+                    };
+                    (cd, false)
+                }
+                _ => (git_dir, git_dir_canonical),
+            };
+        let common_dir = if common_already_canonical {
+            common_dir
+        } else {
+            let c = common_dir.canonicalize_utf8().unwrap_or(common_dir);
+            if !c.is_dir() {
+                return None;
+            }
+            c
+        };
+        let raw_root = dir.to_owned();
+        let root = if dir_is_canonical {
+            raw_root.clone()
+        } else {
+            dir.canonicalize_utf8().unwrap_or_else(|_| raw_root.clone())
+        };
+        Some(Some(RailsGitRepo {
+            root,
+            raw_root,
+            common_dir,
+        }))
+    };
+
+    if let Some(rr) = known_repo_root {
+        let rr_canonical = start_canonical && start.as_std_path().starts_with(rr.as_std_path());
+        if let Some(Some(repo)) = check_dir(rr, rr_canonical) {
+            return Some(repo);
+        }
+    }
+    for dir in start.ancestors() {
+        let dir_canonical = start_canonical && start.as_std_path().starts_with(dir.as_std_path());
+        match check_dir(dir, dir_canonical) {
+            Some(Some(repo)) => return Some(repo),
+            Some(None) => continue,
+            None => return None,
+        }
+    }
+    None
+}
+
+fn rails_resolve_for_containment(path: &Utf8Path) -> Option<Utf8PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut existing = path.to_owned();
+    let mut tail: Vec<String> = Vec::new();
+    while !existing.exists() {
+        let name = existing.file_name()?.to_owned();
+        tail.push(name);
+        existing = existing.parent()?.to_owned();
+    }
+    let mut out = existing.canonicalize_utf8().ok()?;
+    for seg in tail.into_iter().rev() {
+        match seg.as_str() {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            _ => out.push(seg),
+        }
+    }
+    Some(out)
+}
+
+fn rails_is_inside_any(path: &Utf8Path, roots: &[Utf8PathBuf]) -> bool {
+    if roots.iter().any(|root| path.starts_with(root)) {
+        return true;
+    }
+    let resolved = rails_resolve_for_containment(path);
+    resolved
+        .as_deref()
+        .is_some_and(|r| roots.iter().any(|root| r.starts_with(root)))
+}
+
+fn stat_fingerprint_from_meta(meta: &std::fs::Metadata) -> StatFingerprint {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        StatFingerprint {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: u32::try_from(meta.ctime_nsec()).unwrap_or(0),
+            mode: meta.mode(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        StatFingerprint {
+            dev: 0,
+            ino: 0,
+            size: meta.len(),
+            mtime_sec: i64::try_from(mtime.as_secs()).unwrap_or(0),
+            mtime_nsec: mtime.subsec_nanos(),
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            mode: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RailsExternalCacheRoots {
+    working_tree_roots: Vec<Utf8PathBuf>,
+    primary_user: Option<Utf8PathBuf>,
+    primary_checked: Option<(Utf8PathBuf, Option<StatFingerprint>)>,
+    git_common: Option<Utf8PathBuf>,
+}
+
+impl RailsExternalCacheRoots {
+    fn resolve(
+        project_dir: &Utf8Path,
+        raw_project_dir: &Utf8Path,
+        known_repo_root: Option<&Utf8Path>,
+        project_dir_canonical: bool,
+        env: &ChildEnv,
+    ) -> Self {
+        let push_unique = |out: &mut Vec<Utf8PathBuf>, p: Utf8PathBuf| {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        };
+        let git_repo = find_git_repo_fast(project_dir, known_repo_root, project_dir_canonical);
+        let raw_git_repo = if raw_project_dir != project_dir {
+            find_git_repo_fast(raw_project_dir, None, false)
+        } else {
+            None
+        };
+
+        let mut working_tree_roots = Vec::new();
+        if let Some(ref g) = git_repo {
+            push_unique(&mut working_tree_roots, g.root.clone());
+            push_unique(&mut working_tree_roots, g.raw_root.clone());
+        }
+        if let Some(ref g) = raw_git_repo {
+            push_unique(&mut working_tree_roots, g.root.clone());
+            push_unique(&mut working_tree_roots, g.raw_root.clone());
+        }
+        push_unique(&mut working_tree_roots, project_dir.to_owned());
+        push_unique(&mut working_tree_roots, raw_project_dir.to_owned());
+
+        let check_vci_dir =
+            |root: Utf8PathBuf| -> Option<(Utf8PathBuf, (Utf8PathBuf, Option<StatFingerprint>))> {
+                let vci_dir = root.join("vci");
+                if rails_is_inside_any(&vci_dir, &working_tree_roots) {
+                    return None;
+                }
+                let (check_path, st) = match std::fs::symlink_metadata(vci_dir.as_std_path()) {
+                    Ok(m) if !m.file_type().is_symlink() => {
+                        (vci_dir.clone(), Some(stat_fingerprint_from_meta(&m)))
+                    }
+                    Ok(_) => (vci_dir.clone(), None),
+                    Err(_) => {
+                        let st = std::fs::symlink_metadata(root.as_std_path())
+                            .ok()
+                            .filter(|m| !m.file_type().is_symlink())
+                            .map(|m| stat_fingerprint_from_meta(&m));
+                        (root, st)
+                    }
+                };
+                Some((vci_dir, (check_path, st)))
+            };
+
+        let explicit_xdg = env_var_pub(env, "XDG_CACHE_HOME")
+            .and_then(|v| Utf8PathBuf::from_path_buf(v.into()).ok())
+            .filter(|p| p.is_absolute())
+            .and_then(check_vci_dir);
+
+        // Only inspect `$HOME/.cache` / `$LOCALAPPDATA` when explicit
+        // `$XDG_CACHE_HOME` is unset or rejected as in-tree.
+        let primary = explicit_xdg.or_else(|| {
+            #[cfg(windows)]
+            let base = env_var_pub(env, "LOCALAPPDATA")
+                .and_then(|v| Utf8PathBuf::from_path_buf(v.into()).ok())
+                .filter(|p| p.is_absolute());
+            #[cfg(not(windows))]
+            let base = env_var_pub(env, "HOME")
+                .and_then(|v| Utf8PathBuf::from_path_buf(v.into()).ok())
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".cache"));
+            base.and_then(check_vci_dir)
+        });
+
+        let (primary_user, primary_checked) = match primary {
+            Some((dir, checked)) => (Some(dir), Some(checked)),
+            None => (None, None),
+        };
+        let git_common = git_repo.map(|g| g.common_dir.join("vci"));
+
+        Self {
+            working_tree_roots,
+            primary_user,
+            primary_checked,
+            git_common,
+        }
+    }
+
+    fn still_valid(&self) -> bool {
+        if let Some((ref path, ref expected_st)) = self.primary_checked {
+            match std::fs::symlink_metadata(path.as_std_path()) {
+                Ok(m) if !m.file_type().is_symlink() => {
+                    if let Some(exp) = expected_st
+                        && stat_fingerprint_from_meta(&m) != *exp
+                    {
+                        return false;
+                    }
+                }
+                Ok(_) => return false,
+                Err(_) if expected_st.is_some() => return false,
+                Err(_) => {}
+            }
+        }
+        true
+    }
+
+    fn xdg_first_dirs_with_existing(&self, bucket: &str) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>) {
+        let mut all = Vec::with_capacity(2);
+        let mut existing = Vec::with_capacity(2);
+        let mut push_checked = |base: &Utf8Path, check_symlink_containment: bool| {
+            let dir = base.join(bucket);
+            if all.contains(&dir) {
+                return;
+            }
+            match std::fs::symlink_metadata(dir.as_std_path()) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    if check_symlink_containment
+                        && rails_is_inside_any(&dir, &self.working_tree_roots)
+                    {
+                        return;
+                    }
+                    if dir.is_dir() {
+                        existing.push(dir.clone());
+                    }
+                    all.push(dir);
+                }
+                Ok(m) if m.file_type().is_dir() => {
+                    existing.push(dir.clone());
+                    all.push(dir);
+                }
+                Ok(_) => {
+                    all.push(dir);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    all.push(dir);
+                }
+                Err(_) => {
+                    all.push(dir);
+                }
+            }
+        };
+
+        if let Some(ref d) = self.primary_user {
+            push_checked(d, true);
+        }
+        if let Some(ref d) = self.git_common {
+            push_checked(d, false);
+        }
+        (all, existing)
+    }
+}
+
+fn cached_rails_external_cache_roots(
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    known_repo_root: Option<&Utf8Path>,
+    project_dir_canonical: bool,
+    env: &ChildEnv,
+) -> Arc<RailsExternalCacheRoots> {
+    type CacheKey = (String, Option<String>, Option<OsString>, Option<OsString>);
+    static ROOTS_CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<RailsExternalCacheRoots>>>> =
+        OnceLock::new();
+
+    // Key by repo_root when available so co-located projects (`demo/rails-app`
+    // and `demo/rspec-app`) share one validated external-cache-roots lookup.
+    let anchor = known_repo_root.unwrap_or(project_dir).as_str().to_owned();
+    let raw_diff = (raw_project_dir != project_dir).then(|| raw_project_dir.as_str().to_owned());
+    let xdg_env = env_var_pub(env, "XDG_CACHE_HOME");
+    #[cfg(windows)]
+    let user_env = env_var_pub(env, "LOCALAPPDATA");
+    #[cfg(not(windows))]
+    let user_env = env_var_pub(env, "HOME");
+    let key: CacheKey = (anchor, raw_diff, xdg_env, user_env);
+
+    let cache = ROOTS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock()
+        && let Some(hit) = map.get(&key).cloned()
+    {
+        drop(map);
+        if hit.still_valid() {
+            return hit;
+        }
+    }
+
+    let resolved = Arc::new(RailsExternalCacheRoots::resolve(
+        project_dir,
+        raw_project_dir,
+        known_repo_root,
+        project_dir_canonical,
+        env,
+    ));
+    if let Ok(mut map) = cache.lock() {
+        map.insert(key, Arc::clone(&resolved));
+    }
+    resolved
+}
+
+/// Fast XDG-first cache directories for Rails/RSpec adapter caches using known
+/// `repo_root` and canonicalization state. Returns `(all_dirs, existing_dirs)`
+/// where `existing_dirs` contains only directories confirmed to exist on disk
+/// so cold cache reads avoid doomed `ENOENT` `openat` syscalls.
+pub(crate) fn rails_xdg_cache_dirs_for(
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    project_dir_canonical: bool,
+    env: &ChildEnv,
+    bucket: &str,
+) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>) {
+    cached_rails_external_cache_roots(
+        project_dir,
+        raw_project_dir,
+        Some(repo_root),
+        project_dir_canonical,
+        env,
+    )
+    .xdg_first_dirs_with_existing(bucket)
+}
+
 /// XDG-first cache directories for Rails/RSpec adapter caches:
 /// 1. Explicit `$XDG_CACHE_HOME/vci/<bucket>` (when set and outside working tree),
 ///    OR `$HOME/.cache/vci/<bucket>` (`$LOCALAPPDATA/vci/<bucket>` on Windows)
 ///    when `XDG_CACHE_HOME` is unset and outside working tree.
 /// 2. `<git-common-dir>/vci/<bucket>` fallback.
 ///
-/// Unlike [`probe_cache_dirs`], user XDG cache always precedes `<git-common-dir>`
+/// Unlike `probe_cache_dirs`, user XDG cache always precedes `<git-common-dir>`
 /// so fresh clones and separate checkouts share verified probe/gem caches.
 pub(crate) fn rails_xdg_cache_dirs(
     project_dir: &Utf8Path,
@@ -3336,70 +4115,29 @@ pub(crate) fn rails_xdg_cache_dirs(
     env: &ChildEnv,
     bucket: &str,
 ) -> Vec<Utf8PathBuf> {
-    let mut dirs = probe_cache_dirs(project_dir, raw_project_dir, env, bucket);
-    let explicit_xdg_dir = env_var_pub(env, "XDG_CACHE_HOME")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .and_then(|v| {
-            let p = PathBuf::from(v);
-            if p.is_absolute() {
-                Utf8PathBuf::from_path_buf(p)
-                    .ok()
-                    .map(|u| u.join("vci").join(bucket))
-            } else {
-                None
-            }
-        });
-    let default_user_dir = {
-        #[cfg(windows)]
-        let base = env_var_pub(env, "LOCALAPPDATA")
-            .or_else(|| std::env::var_os("LOCALAPPDATA"))
-            .map(PathBuf::from);
-        #[cfg(not(windows))]
-        let base = env_var_pub(env, "HOME")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(|h| PathBuf::from(h).join(".cache"));
-        base.filter(|p| p.is_absolute())
-            .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
-            .map(|u| u.join("vci").join(bucket))
-    };
-
-    if let Some(xdg) = explicit_xdg_dir
-        && dirs.first() == Some(&xdg)
-    {
-        if let Some(def) = default_user_dir
-            && def != xdg
-        {
-            dirs.retain(|d| d != &def);
-        }
-        return dirs;
-    }
-
-    if let Some(def) = default_user_dir
-        && let Some(pos) = dirs.iter().position(|d| d == &def)
-        && pos > 0
-    {
-        let user_cache = dirs.remove(pos);
-        dirs.insert(0, user_cache);
-    }
-    dirs
+    cached_rails_external_cache_roots(project_dir, raw_project_dir, None, false, env)
+        .xdg_first_dirs_with_existing(bucket)
+        .0
 }
 
 /// Derive sibling bucket directories (e.g. `rails-base-ruby-v1` or
 /// `rails-direct-probe-v2`) from already-validated `rails-light-v3` cache
 /// directories without re-walking `.git` or re-canonicalizing parent trees.
-/// Falls back to [`rails_xdg_cache_dirs`] if any derived candidate is a
-/// symlink or non-directory so fail-closed containment semantics are exact.
-fn sibling_rails_cache_dirs(
+/// Returns `(all_dirs, existing_dirs)` and falls back to
+/// [`rails_xdg_cache_dirs_for`] if any derived candidate is a symlink or
+/// non-directory so fail-closed containment semantics are exact.
+fn sibling_rails_cache_dirs_with_existing(
     light_cache_dirs: Option<&[Utf8PathBuf]>,
     project_dir: &Utf8Path,
     raw_project_dir: &Utf8Path,
     env: &ChildEnv,
     bucket: &str,
-) -> Vec<Utf8PathBuf> {
+) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>) {
     if let Some(base_dirs) = light_cache_dirs
         && !base_dirs.is_empty()
     {
-        let mut out = Vec::with_capacity(base_dirs.len());
+        let mut all = Vec::with_capacity(base_dirs.len());
+        let mut existing = Vec::with_capacity(base_dirs.len());
         let mut all_safe = true;
         for dir in base_dirs {
             let Some(parent) = dir.parent() else {
@@ -3409,10 +4147,11 @@ fn sibling_rails_cache_dirs(
             let cand = parent.join(bucket);
             match std::fs::symlink_metadata(cand.as_std_path()) {
                 Ok(m) if !m.file_type().is_symlink() && m.file_type().is_dir() => {
-                    out.push(cand);
+                    existing.push(cand.clone());
+                    all.push(cand);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    out.push(cand);
+                    all.push(cand);
                 }
                 _ => {
                     all_safe = false;
@@ -3421,10 +4160,28 @@ fn sibling_rails_cache_dirs(
             }
         }
         if all_safe {
-            return out;
+            return (all, existing);
         }
     }
-    rails_xdg_cache_dirs(project_dir, raw_project_dir, env, bucket)
+    cached_rails_external_cache_roots(project_dir, raw_project_dir, None, false, env)
+        .xdg_first_dirs_with_existing(bucket)
+}
+
+fn sibling_rails_cache_dirs(
+    light_cache_dirs: Option<&[Utf8PathBuf]>,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    env: &ChildEnv,
+    bucket: &str,
+) -> Vec<Utf8PathBuf> {
+    sibling_rails_cache_dirs_with_existing(
+        light_cache_dirs,
+        project_dir,
+        raw_project_dir,
+        env,
+        bucket,
+    )
+    .0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5492,6 +6249,7 @@ mod native_ruby_elf {
                 dynstr: Vec::new(),
             };
 
+            let mut dynstr_buf: Option<(usize, usize, Vec<u8>)> = None;
             if let Some((doff, dlen)) = dyn_seg {
                 let capped = dlen.min(file_len.saturating_sub(doff));
                 if capped > 256 * 1024 {
@@ -5561,6 +6319,9 @@ mod native_ruby_elf {
                                 elf.runpaths.push(part.to_owned());
                             }
                         }
+                        if need_dynsym {
+                            dynstr_buf = Some((soff, want, sbuf));
+                        }
                     }
                 } else if any_str {
                     return None;
@@ -5603,7 +6364,10 @@ mod native_ruby_elf {
                     }
                     elf.dynsym = read_exact_at(&elf.file, sh_offset as u64, sh_size)?;
                     elf.dynsym_entsize = sh_entsize;
-                    elf.dynstr = read_exact_at(&elf.file, str_off as u64, str_size)?;
+                    elf.dynstr = match dynstr_buf.take() {
+                        Some((soff, swant, sbuf)) if soff == str_off && swant == str_size => sbuf,
+                        _ => read_exact_at(&elf.file, str_off as u64, str_size)?,
+                    };
                     break;
                 }
             }
@@ -7058,7 +7822,7 @@ mod native_ruby_elf {
     fn run_speculative_work(args: &SpeculativeWorkArgs<'_>) -> Option<SpeculativeWorkResult> {
         // Speculative probing only runs for vendored/path bundles where the
         // gem root does not depend on Ruby's `default_gem_dir`.
-        let bundle_path = args.bundle_cfg.path.as_ref()?;
+        args.bundle_cfg.path.as_ref()?;
         let hint_arch = "x86_64-linux";
         let mut precomputed_stats: BTreeMap<String, StatFingerprint> = BTreeMap::new();
 
@@ -7122,49 +7886,10 @@ mod native_ruby_elf {
             None
         };
 
-        // Speculatively stat vendored `.gemspec` files and `gems/<full_name>`
-        // directories in parallel with `probe_base_ruby` so `verify_specs_on_disk`
-        // hits `precomputed_stats` with zero redundant `statx` syscalls.
-        // Fail-closed: `verify_specs_on_disk` still resolves the exact platform
-        // specs from real `base` output and stats any path absent from this map.
-        if let Some((static_gemfile, lock)) = args.spec_inputs {
-            let hint_platforms = vec![
-                "x86_64-linux-gnu".to_owned(),
-                "x86_64-linux".to_owned(),
-                "ruby".to_owned(),
-            ];
-            if let Some(selected) = resolve_reachable_specs(static_gemfile, lock, &hint_platforms) {
-                let vendored_root = bundle_path.join("ruby").join(args.hint_api_ver);
-                let specs_dir = vendored_root.join("specifications");
-                let gems_dir = vendored_root.join("gems");
-                for spec in selected.values() {
-                    let full_name = spec.full_name();
-                    let spec_file = specs_dir.join(format!("{full_name}.gemspec"));
-                    let spec_s = spec_file.to_string_lossy().into_owned();
-                    let has_spec = match precomputed_stats.entry(spec_s) {
-                        std::collections::btree_map::Entry::Occupied(_) => true,
-                        std::collections::btree_map::Entry::Vacant(e) => {
-                            if let Some(st) = stat_fingerprint(&spec_file)
-                                && stat_is_regular_file(&st, &spec_file)
-                            {
-                                e.insert(st);
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                    };
-                    if has_spec {
-                        let gem_dir = gems_dir.join(&full_name);
-                        if let Some(st) = stat_fingerprint(&gem_dir)
-                            && stat_is_directory(&st, &gem_dir)
-                        {
-                            precomputed_stats.insert(gem_dir.to_string_lossy().into_owned(), st);
-                        }
-                    }
-                }
-            }
-        }
+        // Speculative work runs only `sqlite3` ELF probing while waiting on
+        // `probe_base_ruby`; `verify_specs_on_disk` now uses a single batched
+        // `read_dir` (`getdents64`) pass instead of per-gem `statx` calls.
+        let _ = args.spec_inputs;
 
         if sqlite.is_none() && precomputed_stats.is_empty() {
             return None;
@@ -7289,16 +8014,16 @@ mod native_ruby_elf {
             slot,
             completed: false,
         };
-        let cache_dirs = sibling_rails_cache_dirs(
+        let (cache_dirs, existing_cache_dirs) = sibling_rails_cache_dirs_with_existing(
             light_cache_dirs,
             input.project_dir,
             input.raw_project_dir,
             input.env,
             RAILS_BASE_RUBY_CACHE_BUCKET,
         );
-        if !cache_dirs.is_empty()
+        if !existing_cache_dirs.is_empty()
             && let Some(hit) =
-                read_base_ruby_cache(&cache_dirs, &cache_key, ruby_bin, ld_so_cache_stat)
+                read_base_ruby_cache(&existing_cache_dirs, &cache_key, ruby_bin, ld_so_cache_stat)
         {
             let arc = Arc::new(hit);
             guard.complete(Some(Arc::clone(&arc)));
@@ -7424,6 +8149,7 @@ mod native_ruby_elf {
         let base = &base_resolved.data;
 
         let mut precomputed_sha256s = base_resolved.base_ext_sha256s.clone();
+        let mut precomputed_blake3s: BTreeMap<String, String> = BTreeMap::new();
         let mut precomputed_stats = base_resolved.base_ext_stats.clone();
 
         // Fail-closed check: only consume speculative work when actual base
@@ -7517,6 +8243,9 @@ mod native_ruby_elf {
             precomputed_stats
                 .entry(rb_path_s.clone())
                 .or_insert(located.rb_stat);
+            precomputed_blake3s
+                .entry(rb_path_s.clone())
+                .or_insert_with(|| vci_core::blake3_hex(located.rb_src.as_bytes()));
             precomputed_sha256s
                 .entry(rb_path_s)
                 .or_insert_with(|| hex::encode(Sha256::digest(located.rb_src.as_bytes())));
@@ -7608,16 +8337,40 @@ mod native_ruby_elf {
                 );
                 queue.push_back(so_canon);
             }
+            type SysElfMetaCache = Mutex<HashMap<PathBuf, (StatFingerprint, DynMeta)>>;
+            static SYS_ELF_META: OnceLock<SysElfMetaCache> = OnceLock::new();
+            let sys_elf_meta = SYS_ELF_META.get_or_init(|| Mutex::new(HashMap::new()));
+            let now_sec = current_unix_secs();
+
             while let Some(cur_path) = queue.pop_front() {
                 let (interp, soname, needed, rpaths, runpaths) =
                     if let Some(m) = mem_meta.remove(&cur_path) {
+                        m
+                    } else if let Some((st, m)) = (|| {
+                        let cached = sys_elf_meta.lock().ok()?.get(&cur_path).cloned()?;
+                        if !is_stat_racy(&cached.0, now_sec)
+                            && stat_fingerprint(&cur_path).as_ref() == Some(&cached.0)
+                        {
+                            Some(cached)
+                        } else {
+                            None
+                        }
+                    })() {
+                        precomputed_stats.insert(cur_path.to_string_lossy().into_owned(), st);
                         m
                     } else {
                         let Some(e) = Elf64File::open(&cur_path, false) else {
                             fallback!("dep_elf_parse");
                         };
+                        let m: DynMeta = (e.interp, e.soname, e.needed, e.rpaths, e.runpaths);
+                        if !cur_path.starts_with(input.repo_root.as_std_path())
+                            && !is_stat_racy(&e.stat, now_sec)
+                            && let Ok(mut guard) = sys_elf_meta.lock()
+                        {
+                            guard.insert(cur_path.clone(), (e.stat.clone(), m.clone()));
+                        }
                         precomputed_stats.insert(cur_path.to_string_lossy().into_owned(), e.stat);
-                        (e.interp, e.soname, e.needed, e.rpaths, e.runpaths)
+                        m
                     };
                 if let Some(sn) = soname {
                     loaded_sonames.insert(sn);
@@ -7675,6 +8428,11 @@ mod native_ruby_elf {
             ext_set.into_iter().collect()
         };
 
+        let mut extra_canonical_dirs = Vec::new();
+        if let Some(rb_dir) = Path::new(&base_resolved.rbconfig_path).parent() {
+            extra_canonical_dirs.push(rb_dir.to_path_buf());
+        }
+
         vci_core::record!(_s, "outcome", base_outcome);
         Some((
             DirectRubyOutput {
@@ -7695,8 +8453,10 @@ mod native_ruby_elf {
                 db_adapters: String::new(),
                 ext_files,
                 precomputed_sha256s,
+                precomputed_blake3s,
                 precomputed_stats,
                 ext_files_canonical,
+                extra_canonical_dirs,
             },
             pending_base_cache,
         ))
@@ -8966,8 +9726,10 @@ BUNDLED WITH
             db_adapters: "sqlite3".into(),
             ext_files: vec![ext_sys.to_string(), so_a.to_string()],
             precomputed_sha256s: BTreeMap::new(),
+            precomputed_blake3s: BTreeMap::new(),
             precomputed_stats: BTreeMap::new(),
             ext_files_canonical: false,
+            extra_canonical_dirs: Vec::new(),
         };
 
         let gemfile_a = clone_a.join("Gemfile");
@@ -9193,8 +9955,10 @@ BUNDLED WITH
             db_adapters: "sqlite3".into(),
             ext_files: vec![ext_sys.to_string(), so_a.to_string()],
             precomputed_sha256s: BTreeMap::new(),
+            precomputed_blake3s: BTreeMap::new(),
             precomputed_stats: BTreeMap::new(),
             ext_files_canonical: false,
+            extra_canonical_dirs: Vec::new(),
         };
 
         let gemfile_a = clone_a.join("Gemfile");
@@ -11090,5 +11854,190 @@ end
             derive_ruby_version_hint(&no_sg, &lock),
             Some(("3.3.0".to_owned(), "3.3".to_owned()))
         );
+    }
+
+    #[test]
+    fn verify_paths_exist_batched_handles_files_dirs_symlinks_and_mismatches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let specs = tmp.path().join("specifications");
+        let gems = tmp.path().join("gems");
+        std::fs::create_dir_all(&specs).unwrap();
+        std::fs::create_dir_all(&gems).unwrap();
+
+        let s1 = specs.join("a-1.0.gemspec");
+        let s2 = specs.join("b-1.0.gemspec");
+        std::fs::write(&s1, "spec a").unwrap();
+        std::fs::write(&s2, "spec b").unwrap();
+
+        let g1 = gems.join("a-1.0");
+        let g2 = gems.join("b-1.0");
+        std::fs::create_dir_all(&g1).unwrap();
+        std::fs::create_dir_all(&g2).unwrap();
+
+        assert!(verify_paths_exist_batched(&[
+            (s1.clone(), false),
+            (s2.clone(), false),
+            (g1.clone(), true),
+            (g2.clone(), true),
+        ]));
+
+        assert!(!verify_paths_exist_batched(&[
+            (s1.clone(), true),
+            (s2.clone(), true),
+        ]));
+        assert!(!verify_paths_exist_batched(&[
+            (g1.clone(), false),
+            (g2.clone(), false),
+        ]));
+
+        assert!(!verify_paths_exist_batched(&[
+            (s1.clone(), false),
+            (specs.join("missing.gemspec"), false),
+        ]));
+
+        #[cfg(unix)]
+        {
+            let target_file = tmp.path().join("real.gemspec");
+            let target_dir = tmp.path().join("real-dir");
+            std::fs::write(&target_file, "real").unwrap();
+            std::fs::create_dir_all(&target_dir).unwrap();
+
+            let link_file = specs.join("c-1.0.gemspec");
+            let link_dir = gems.join("c-1.0");
+            let broken_link = specs.join("broken.gemspec");
+            std::os::unix::fs::symlink(&target_file, &link_file).unwrap();
+            std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("nope"), &broken_link).unwrap();
+
+            assert!(verify_paths_exist_batched(&[
+                (s1.clone(), false),
+                (link_file, false),
+            ]));
+            assert!(verify_paths_exist_batched(&[
+                (g1.clone(), true),
+                (link_dir.clone(), true),
+            ]));
+            assert!(!verify_paths_exist_batched(&[
+                (s1.clone(), false),
+                (broken_link, false),
+            ]));
+            assert!(!verify_paths_exist_batched(&[
+                (s1.clone(), false),
+                (link_dir, false),
+            ]));
+        }
+    }
+
+    #[test]
+    fn relocatable_tracked_files_blake3_cross_clone_and_tamper_fail_closed() {
+        let clone_a = tempfile::tempdir().unwrap();
+        let clone_b = tempfile::tempdir().unwrap();
+        let root_a = Utf8PathBuf::from_path_buf(clone_a.path().to_path_buf()).unwrap();
+        let root_b = Utf8PathBuf::from_path_buf(clone_b.path().to_path_buf()).unwrap();
+
+        let file_a = clone_a.path().join("native.so");
+        let file_b = clone_b.path().join("native.so");
+        std::fs::write(&file_a, b"identical-payload-0123456789").unwrap();
+        std::fs::write(&file_b, b"identical-payload-0123456789").unwrap();
+
+        let roots_a = RelocatableRoots::new(&root_a, &root_a);
+        let tracked = collect_relocatable_tracked_files_blake3_with_roots_hint(
+            &[(file_a.as_path(), false, None)],
+            &roots_a,
+            current_unix_secs(),
+            None,
+            false,
+        )
+        .expect("blake3 collection should succeed");
+        assert_eq!(tracked.len(), 1);
+        assert!(tracked[0].blake3.is_some());
+        assert!(tracked[0].sha256.is_none());
+
+        let verified = verify_relocatable_tracked_files_parallel(
+            &[(&tracked[0], false)],
+            &root_b,
+            &root_b,
+            current_unix_secs() - 10,
+            &[],
+        );
+        assert_eq!(verified, Some(true));
+
+        std::fs::write(&file_b, b"identical-payload-012345678X").unwrap();
+        let tampered = verify_relocatable_tracked_files_parallel(
+            &[(&tracked[0], false)],
+            &root_b,
+            &root_b,
+            current_unix_secs() - 10,
+            &[],
+        );
+        assert_eq!(tampered, None);
+    }
+
+    #[test]
+    fn rails_xdg_cache_dirs_for_rejects_in_tree_and_tracks_existing_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        let proj = repo.join("app");
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), xdg.as_str().into()),
+            ("HOME".into(), home.as_str().into()),
+        ]);
+
+        let (all, existing) =
+            rails_xdg_cache_dirs_for(&proj, &proj, &repo, true, &env, "rails-light-v3");
+        assert!(all.contains(&xdg.join("vci").join("rails-light-v3")));
+        assert!(all.contains(&repo.join(".git").join("vci").join("rails-light-v3")));
+        assert!(!all.contains(&home.join(".cache").join("vci").join("rails-light-v3")));
+        assert!(existing.is_empty());
+
+        let bucket = xdg.join("vci").join("rails-light-v3");
+        std::fs::create_dir_all(&bucket).unwrap();
+        let (_all2, existing2) =
+            rails_xdg_cache_dirs_for(&proj, &proj, &repo, true, &env, "rails-light-v3");
+        assert_eq!(existing2, vec![bucket]);
+
+        let inside_xdg = repo.join("inside-xdg");
+        std::fs::create_dir_all(&inside_xdg).unwrap();
+        let bad_env: ChildEnv = Some(vec![("XDG_CACHE_HOME".into(), inside_xdg.as_str().into())]);
+        let (all_bad, _) =
+            rails_xdg_cache_dirs_for(&proj, &proj, &repo, true, &bad_env, "rails-light-v3");
+        assert!(!all_bad.iter().any(|d| d.starts_with(&inside_xdg)));
+    }
+
+    #[test]
+    fn resolve_ruby_native_executable_caches_and_invalidates_on_replace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("fake-ruby");
+        let self_exe = std::env::current_exe().unwrap();
+        std::fs::copy(&self_exe, &fake).unwrap();
+        let env: ChildEnv = Some(Vec::new());
+
+        let id1 = resolve_ruby_native_executable(fake.as_os_str(), &env)
+            .expect("first resolve should succeed");
+        let id2 = resolve_ruby_native_executable(fake.as_os_str(), &env)
+            .expect("cached resolve should succeed");
+        assert_eq!(id1.canonical_path, id2.canonical_path);
+        assert_eq!(id1.edge_sha256, id2.edge_sha256);
+
+        // Appending trailing bytes changes size and tail edge SHA-256 -> cache invalidates.
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&fake)
+                .unwrap();
+            f.write_all(b"vci-tail-v2").unwrap();
+        }
+        let id3 = resolve_ruby_native_executable(fake.as_os_str(), &env)
+            .expect("resolve after replace should succeed");
+        assert_ne!(id1.edge_sha256, id3.edge_sha256);
     }
 }
