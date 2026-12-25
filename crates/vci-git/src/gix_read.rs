@@ -7319,14 +7319,53 @@ type EncodedPackChunk = (Vec<u8>, Vec<(gix::ObjectId, u32, usize)>);
 const PARALLEL_PACK_MIN_OBJECTS: usize = 64;
 const PARALLEL_PACK_MAX_WORKERS: usize = 8;
 
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    // 5552 is the largest n such that 255*n*(n+1)/2 + (n+1)*(MOD-1) <= u32::MAX.
+    for chunk in data.chunks(5552) {
+        for &b in chunk {
+            s1 += b as u32;
+            s2 += s1;
+        }
+        s1 %= MOD;
+        s2 %= MOD;
+    }
+    (s2 << 16) | s1
+}
+
+#[inline]
+fn should_store_pack_object(kind: Kind, len: usize) -> bool {
+    match kind {
+        // Small Git trees are dominated by incompressible 20-byte SHA-1 OIDs;
+        // RFC 1950 stored-block framing avoids per-object deflate hash-table
+        // resets for ~5–10 bytes of size overhead.
+        Kind::Tree => len <= 192,
+        Kind::Blob | Kind::Commit | Kind::Tag => len <= 64,
+    }
+}
+
+fn zlib_store_into(data: &[u8], out: &mut Vec<u8>) {
+    debug_assert!(data.len() <= u16::MAX as usize);
+    // RFC 1950 header: CMF=0x78 (DEFLATE, 32 KiB window), FLG=0x01
+    // (FLEVEL=0, FDICT=0, FCHECK=1; 0x7801 % 31 == 0).
+    out.reserve(data.len() + 11);
+    out.extend_from_slice(&[0x78, 0x01, 0x01]); // zlib hdr + BFINAL=1, BTYPE=00 (stored)
+    let len = data.len() as u16;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(data);
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+}
+
 fn encode_pack_v2_chunk(
     objects: &[(Kind, gix::ObjectId, &[u8])],
     out: &mut Vec<u8>,
     entries: &mut Vec<(gix::ObjectId, u32, usize)>,
 ) -> Option<()> {
-    let mut compressor =
-        gix::zlib::stream::deflate::Compress::new(gix::zlib::Compression::BEST_SPEED);
-    let mut scratch = vec![0u8; 32 * 1024];
+    let mut compressor: Option<gix::zlib::stream::deflate::Compress> = None;
+    let mut scratch: Vec<u8> = Vec::new();
 
     for &(kind, oid, data) in objects {
         let offset = out.len();
@@ -7348,7 +7387,17 @@ fn encode_pack_v2_chunk(
             size >>= 7;
         }
         out.push(byte);
-        zlib_compress_into(&mut compressor, &[data], out, &mut scratch)?;
+        if should_store_pack_object(kind, data.len()) {
+            zlib_store_into(data, out);
+        } else {
+            let comp = compressor.get_or_insert_with(|| {
+                gix::zlib::stream::deflate::Compress::new(gix::zlib::Compression::BEST_SPEED)
+            });
+            if scratch.is_empty() {
+                scratch.resize(32 * 1024, 0);
+            }
+            zlib_compress_into(comp, &[data], out, &mut scratch)?;
+        }
         let crc = gix::features::hash::crc32(&out[offset..]);
         entries.push((oid, crc, offset));
     }
@@ -7391,17 +7440,20 @@ fn split_pack_chunks<'a>(
     // zlib deflation work across workers even when large blobs precede many
     // small trees, while preserving exact object order (bit-for-bit identical
     // packfile to sequential encoding).
-    const PER_OBJ_OVERHEAD: u64 = 64;
-    let total_weight: u64 = objects
-        .iter()
-        .map(|(_, _, d)| d.len() as u64 + PER_OBJ_OVERHEAD)
-        .sum();
+    let obj_weight = |(kind, _, d): &(Kind, gix::ObjectId, &[u8])| -> u64 {
+        if should_store_pack_object(*kind, d.len()) {
+            (d.len() as u64 / 4).saturating_add(16)
+        } else {
+            (d.len() as u64).saturating_add(512)
+        }
+    };
+    let total_weight: u64 = objects.iter().map(obj_weight).sum();
     let target = (total_weight / workers as u64).max(1);
     let mut chunks = Vec::with_capacity(workers);
     let mut start = 0usize;
     let mut acc = 0u64;
-    for (i, (_, _, d)) in objects.iter().enumerate() {
-        acc += d.len() as u64 + PER_OBJ_OVERHEAD;
+    for (i, item) in objects.iter().enumerate() {
+        acc += obj_weight(item);
         let remaining_workers = workers - chunks.len();
         let remaining_objs = objects.len() - (i + 1);
         if remaining_workers > 1 && remaining_objs > 0 && acc >= target {
@@ -9287,6 +9339,995 @@ pub(crate) fn write_tree_and_commit(
     )
 }
 
+#[derive(Default)]
+struct OidHasher(u64);
+
+impl std::hash::Hasher for OidHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&bytes[..8]);
+            self.0 = self.0.rotate_left(7) ^ u64::from_ne_bytes(arr);
+        } else {
+            let mut v = 0u64;
+            for &b in bytes {
+                v = (v << 8) | u64::from(b);
+            }
+            self.0 = self.0.rotate_left(7) ^ v;
+        }
+    }
+}
+
+type OidSet = HashSet<gix::ObjectId, std::hash::BuildHasherDefault<OidHasher>>;
+
+type TreeBatchResult = Option<(Vec<(usize, gix::ObjectId)>, Vec<TreeArena>)>;
+
+struct TreeArena {
+    bytes: Vec<u8>,
+    trees: Vec<(gix::ObjectId, usize, usize)>,
+}
+
+impl TreeArena {
+    fn with_capacity(est_trees: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(est_trees.saturating_mul(80)),
+            trees: Vec::with_capacity(est_trees),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FlatTreeOp<'a> {
+    path: &'a [u8],
+    seq: u32,
+    action: Option<(gix::objs::tree::EntryMode, gix::ObjectId)>,
+}
+
+struct OpGroup<'a> {
+    seg: &'a [u8],
+    is_dir: bool,
+    ops: &'a [FlatTreeOp<'a>],
+}
+
+struct DirTask<'a> {
+    slot_idx: usize,
+    base_tree: Option<gix::ObjectId>,
+    ops: &'a [FlatTreeOp<'a>],
+    child_prefix_len: usize,
+}
+
+enum MergedSlot<'a> {
+    Fixed(gix::objs::tree::EntryMode, &'a [u8], gix::ObjectId),
+    PendingDir(&'a [u8], gix::ObjectId),
+}
+
+fn validate_tree_path_bytes(path: &[u8]) -> bool {
+    if path.is_empty() || path[0] == b'/' || path[path.len() - 1] == b'/' {
+        return false;
+    }
+    for seg in path.split(|&b| b == b'/') {
+        if seg.is_empty() || seg == b"." || seg == b".." || seg.contains(&0) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn split_next_segment(rem: &[u8]) -> (&[u8], bool) {
+    match rem.iter().position(|&b| b == b'/') {
+        Some(pos) => (&rem[..pos], true),
+        None => (rem, false),
+    }
+}
+
+#[inline]
+fn push_tree_entry(
+    buf: &mut Vec<u8>,
+    mode: gix::objs::tree::EntryMode,
+    name: &[u8],
+    oid: &gix::ObjectId,
+) {
+    match mode.kind() {
+        gix::objs::tree::EntryKind::Tree => buf.extend_from_slice(b"40000 "),
+        gix::objs::tree::EntryKind::Blob => buf.extend_from_slice(b"100644 "),
+        _ => {
+            let mut mode_buf = [0u8; 6];
+            buf.extend_from_slice(mode.as_bytes(&mut mode_buf));
+            buf.push(b' ');
+        }
+    }
+    buf.extend_from_slice(name);
+    buf.push(0);
+    buf.extend_from_slice(oid.as_bytes());
+}
+
+fn hash_blobs_parallel(
+    by_bytes: &[(String, Vec<u8>)],
+    workers: usize,
+) -> Option<Vec<gix::ObjectId>> {
+    if by_bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if workers <= 1 || by_bytes.len() < 64 {
+        let mut ids = Vec::with_capacity(by_bytes.len());
+        for (_, bytes) in by_bytes {
+            ids.push(hash_git_object(Kind::Blob, bytes)?);
+        }
+        return Some(ids);
+    }
+    let chunk_size = by_bytes.len().div_ceil(workers);
+    let chunks: Vec<&[(String, Vec<u8>)]> = by_bytes.chunks(chunk_size).collect();
+    let results: Vec<Option<Vec<gix::ObjectId>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len().saturating_sub(1));
+        for &chunk in chunks.iter().skip(1) {
+            handles.push(s.spawn(move || {
+                let mut out = Vec::with_capacity(chunk.len());
+                for (_, bytes) in chunk {
+                    out.push(hash_git_object(Kind::Blob, bytes)?);
+                }
+                Some(out)
+            }));
+        }
+        let first = chunks.first().copied().map(|chunk| {
+            let mut out = Vec::with_capacity(chunk.len());
+            for (_, bytes) in chunk {
+                out.push(hash_git_object(Kind::Blob, bytes)?);
+            }
+            Some(out)
+        });
+        let mut all = Vec::with_capacity(chunks.len());
+        if let Some(f) = first {
+            all.push(f);
+        }
+        for h in handles {
+            all.push(h.join().ok().flatten());
+        }
+        all
+    });
+    let mut ids = Vec::with_capacity(by_bytes.len());
+    for part in results {
+        ids.extend(part?);
+    }
+    Some(ids)
+}
+
+fn group_flat_ops<'a>(ops: &'a [FlatTreeOp<'a>], prefix_len: usize) -> Vec<OpGroup<'a>> {
+    let mut groups = Vec::new();
+    let mut i = 0usize;
+    while i < ops.len() {
+        let (seg, is_dir) = split_next_segment(&ops[i].path[prefix_len..]);
+        let start = i;
+        i += 1;
+        if is_dir {
+            let seg_end = prefix_len + seg.len();
+            while i < ops.len() {
+                let p = ops[i].path;
+                if p.len() > seg_end && p[seg_end] == b'/' && &p[prefix_len..seg_end] == seg {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        groups.push(OpGroup {
+            seg,
+            is_dir,
+            ops: &ops[start..i],
+        });
+    }
+    groups
+}
+
+/// Partition `tasks` into up to `workers` weight-balanced contiguous batches.
+fn split_dir_task_batches<'a>(
+    tasks: &'a [DirTask<'a>],
+    workers: usize,
+) -> Vec<(usize, &'a [DirTask<'a>])> {
+    if workers <= 1 || tasks.len() <= 1 {
+        return vec![(0, tasks)];
+    }
+    let total_weight: usize = tasks.iter().map(|t| t.ops.len()).sum();
+    let target = (total_weight / workers).max(1);
+    let mut batches = Vec::with_capacity(workers);
+    let mut start = 0usize;
+    let mut acc = 0usize;
+    for (i, task) in tasks.iter().enumerate() {
+        acc += task.ops.len();
+        let remaining_workers = workers - batches.len();
+        let remaining_tasks = tasks.len() - (i + 1);
+        if remaining_workers > 1 && remaining_tasks > 0 && acc >= target {
+            batches.push((start, &tasks[start..=i]));
+            start = i + 1;
+            acc = 0;
+        }
+    }
+    if start < tasks.len() {
+        batches.push((start, &tasks[start..]));
+    }
+    batches
+}
+
+fn allocate_workers_for_tasks(tasks: &[DirTask<'_>], workers: usize) -> Vec<usize> {
+    let n = tasks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let total: usize = tasks.iter().map(|t| t.ops.len()).sum::<usize>().max(1);
+    let mut alloc = vec![1usize; n];
+    let mut remaining = workers.saturating_sub(n);
+    if remaining > 0 {
+        // Assign proportional extra workers to the heaviest subtrees.
+        let mut remainders: Vec<(usize, usize)> = Vec::with_capacity(n);
+        for (i, task) in tasks.iter().enumerate() {
+            let extra = (remaining * task.ops.len()) / total;
+            alloc[i] += extra;
+            remainders.push((i, (remaining * task.ops.len()) % total));
+        }
+        let used: usize = alloc.iter().sum();
+        remaining = workers.saturating_sub(used);
+        remainders.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for &(idx, _) in remainders.iter().take(remaining) {
+            alloc[idx] += 1;
+        }
+    }
+    alloc
+}
+
+fn build_single_leaf_chain(
+    rem: &[u8],
+    mode: gix::objs::tree::EntryMode,
+    oid: gix::ObjectId,
+    arena: &mut TreeArena,
+) -> Option<gix::ObjectId> {
+    let tree_mode: gix::objs::tree::EntryMode = gix::objs::tree::EntryKind::Tree.into();
+    let mut cur_mode = mode;
+    let mut cur_oid = oid;
+    for seg in rem.rsplit(|&b| b == b'/') {
+        let start = arena.bytes.len();
+        push_tree_entry(&mut arena.bytes, cur_mode, seg, &cur_oid);
+        let len = arena.bytes.len() - start;
+        let tree_oid = hash_git_object(Kind::Tree, &arena.bytes[start..start + len])?;
+        arena.trees.push((tree_oid, start, len));
+        cur_mode = tree_mode;
+        cur_oid = tree_oid;
+    }
+    Some(cur_oid)
+}
+
+const PARALLEL_TREE_MIN_OPS: usize = 64;
+
+fn build_sorted_tree_into(
+    ops: &[FlatTreeOp<'_>],
+    prefix_len: usize,
+    is_root: bool,
+    orig_empty_oid: Option<gix::ObjectId>,
+    workers: usize,
+    arenas: &mut Vec<TreeArena>,
+) -> Option<gix::ObjectId> {
+    let empty_tree = gix::ObjectId::empty_tree(gix::hash::Kind::Sha1);
+    if ops.is_empty() {
+        if is_root && orig_empty_oid != Some(empty_tree) {
+            arenas[0].trees.push((empty_tree, 0, 0));
+        }
+        return Some(empty_tree);
+    }
+    if ops.len() == 1 {
+        let Some((mode, oid)) = ops[0].action else {
+            if is_root && orig_empty_oid != Some(empty_tree) {
+                arenas[0].trees.push((empty_tree, 0, 0));
+            }
+            return Some(empty_tree);
+        };
+        return build_single_leaf_chain(&ops[0].path[prefix_len..], mode, oid, &mut arenas[0]);
+    }
+
+    // Fast path: because `ops` is sorted, if the first and last ops share the
+    // same directory segment at `prefix_len`, every op in `ops` descends into
+    // that single directory. Skip all grouping/slot/task allocations and
+    // preserve `workers` down to the first branching level.
+    let (first_seg, first_is_dir) = split_next_segment(&ops[0].path[prefix_len..]);
+    if first_is_dir {
+        let seg_end = prefix_len + first_seg.len();
+        let last_path = ops[ops.len() - 1].path;
+        if last_path.len() > seg_end
+            && last_path[seg_end] == b'/'
+            && &last_path[prefix_len..seg_end] == first_seg
+        {
+            let sub_oid = build_sorted_tree_into(ops, seg_end + 1, false, None, workers, arenas)?;
+            if sub_oid == empty_tree {
+                if is_root && orig_empty_oid != Some(empty_tree) {
+                    arenas[0].trees.push((empty_tree, 0, 0));
+                }
+                return Some(empty_tree);
+            }
+            let tree_mode: gix::objs::tree::EntryMode = gix::objs::tree::EntryKind::Tree.into();
+            let arena = &mut arenas[0];
+            let start = arena.bytes.len();
+            push_tree_entry(&mut arena.bytes, tree_mode, first_seg, &sub_oid);
+            let len = arena.bytes.len() - start;
+            let oid = hash_git_object(Kind::Tree, &arena.bytes[start..start + len])?;
+            if orig_empty_oid != Some(oid) {
+                arena.trees.push((oid, start, len));
+            } else {
+                arena.bytes.truncate(start);
+            }
+            return Some(oid);
+        }
+    }
+
+    let groups = group_flat_ops(ops, prefix_len);
+    let mut slots: Vec<MergedSlot<'_>> = Vec::with_capacity(groups.len());
+    let mut dir_tasks: Vec<DirTask<'_>> = Vec::new();
+    for g in &groups {
+        if g.is_dir {
+            if g.ops.iter().any(|op| op.action.is_some()) {
+                let slot_idx = slots.len();
+                slots.push(MergedSlot::PendingDir(g.seg, empty_tree));
+                dir_tasks.push(DirTask {
+                    slot_idx,
+                    base_tree: None,
+                    ops: g.ops,
+                    child_prefix_len: prefix_len + g.seg.len() + 1,
+                });
+            }
+        } else if let Some((mode, oid)) = g.ops[0].action {
+            slots.push(MergedSlot::Fixed(mode, g.seg, oid));
+        }
+    }
+
+    if dir_tasks.len() == 1 && slots.len() == 1 {
+        let t = &dir_tasks[0];
+        let sub_oid =
+            build_sorted_tree_into(t.ops, t.child_prefix_len, false, None, workers, arenas)?;
+        if sub_oid == empty_tree {
+            if is_root && orig_empty_oid != Some(empty_tree) {
+                arenas[0].trees.push((empty_tree, 0, 0));
+            }
+            return Some(empty_tree);
+        }
+        let tree_mode: gix::objs::tree::EntryMode = gix::objs::tree::EntryKind::Tree.into();
+        let seg = match slots[0] {
+            MergedSlot::PendingDir(seg, _) => seg,
+            MergedSlot::Fixed(_, _, _) => unreachable!(),
+        };
+        let arena = &mut arenas[0];
+        let start = arena.bytes.len();
+        push_tree_entry(&mut arena.bytes, tree_mode, seg, &sub_oid);
+        let len = arena.bytes.len() - start;
+        let oid = hash_git_object(Kind::Tree, &arena.bytes[start..start + len])?;
+        if orig_empty_oid != Some(oid) {
+            arena.trees.push((oid, start, len));
+        } else {
+            arena.bytes.truncate(start);
+        }
+        return Some(oid);
+    }
+
+    let total_dir_ops: usize = dir_tasks.iter().map(|t| t.ops.len()).sum();
+    if dir_tasks.len() == 1 {
+        let t = &dir_tasks[0];
+        let sub_oid =
+            build_sorted_tree_into(t.ops, t.child_prefix_len, false, None, workers, arenas)?;
+        if let MergedSlot::PendingDir(_, ref mut oid) = slots[t.slot_idx] {
+            *oid = sub_oid;
+        }
+    } else if workers > 1 && dir_tasks.len() >= 2 && total_dir_ops >= PARALLEL_TREE_MIN_OPS {
+        if dir_tasks.len() < workers {
+            let alloc = allocate_workers_for_tasks(&dir_tasks, workers);
+            let mut results: Vec<Option<(usize, gix::ObjectId, Vec<TreeArena>)>> =
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(dir_tasks.len().saturating_sub(1));
+                    for (t, &w) in dir_tasks.iter().zip(alloc.iter()).skip(1) {
+                        handles.push(s.spawn(move || {
+                            let mut local = vec![TreeArena::with_capacity(t.ops.len() * 6)];
+                            let oid = build_sorted_tree_into(
+                                t.ops,
+                                t.child_prefix_len,
+                                false,
+                                None,
+                                w,
+                                &mut local,
+                            )?;
+                            Some((t.slot_idx, oid, local))
+                        }));
+                    }
+                    let first = {
+                        let t = &dir_tasks[0];
+                        let w = alloc[0];
+                        let mut local = vec![TreeArena::with_capacity(t.ops.len() * 6)];
+                        build_sorted_tree_into(
+                            t.ops,
+                            t.child_prefix_len,
+                            false,
+                            None,
+                            w,
+                            &mut local,
+                        )
+                        .map(|oid| (t.slot_idx, oid, local))
+                    };
+                    let mut out = Vec::with_capacity(dir_tasks.len());
+                    out.push(first);
+                    for h in handles {
+                        out.push(h.join().ok().flatten());
+                    }
+                    out
+                });
+            for item in results.drain(..) {
+                let (slot_idx, sub_oid, mut local_arenas) = item?;
+                if let MergedSlot::PendingDir(_, ref mut oid) = slots[slot_idx] {
+                    *oid = sub_oid;
+                }
+                arenas.append(&mut local_arenas);
+            }
+        } else {
+            let batches = split_dir_task_batches(&dir_tasks, workers);
+            let mut results: Vec<TreeBatchResult> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(batches.len().saturating_sub(1));
+                for &(_, batch) in batches.iter().skip(1) {
+                    handles.push(s.spawn(move || {
+                        let est: usize = batch.iter().map(|t| t.ops.len()).sum();
+                        let mut local = vec![TreeArena::with_capacity(est * 6)];
+                        let mut oids = Vec::with_capacity(batch.len());
+                        for t in batch {
+                            let oid = build_sorted_tree_into(
+                                t.ops,
+                                t.child_prefix_len,
+                                false,
+                                None,
+                                1,
+                                &mut local,
+                            )?;
+                            oids.push((t.slot_idx, oid));
+                        }
+                        Some((oids, local))
+                    }));
+                }
+                let first = batches.first().copied().map(|(_, batch)| {
+                    let est: usize = batch.iter().map(|t| t.ops.len()).sum();
+                    let mut local = vec![TreeArena::with_capacity(est * 6)];
+                    let mut oids = Vec::with_capacity(batch.len());
+                    for t in batch {
+                        let oid = build_sorted_tree_into(
+                            t.ops,
+                            t.child_prefix_len,
+                            false,
+                            None,
+                            1,
+                            &mut local,
+                        )?;
+                        oids.push((t.slot_idx, oid));
+                    }
+                    Some((oids, local))
+                });
+                let mut out = Vec::with_capacity(batches.len());
+                if let Some(f) = first {
+                    out.push(f);
+                }
+                for h in handles {
+                    out.push(h.join().ok().flatten());
+                }
+                out
+            });
+            for item in results.drain(..) {
+                let (oids, mut local_arenas) = item?;
+                for (slot_idx, sub_oid) in oids {
+                    if let MergedSlot::PendingDir(_, ref mut oid) = slots[slot_idx] {
+                        *oid = sub_oid;
+                    }
+                }
+                arenas.append(&mut local_arenas);
+            }
+        }
+    } else {
+        for t in &dir_tasks {
+            let sub_oid =
+                build_sorted_tree_into(t.ops, t.child_prefix_len, false, None, 1, arenas)?;
+            if let MergedSlot::PendingDir(_, ref mut oid) = slots[t.slot_idx] {
+                *oid = sub_oid;
+            }
+        }
+    }
+
+    finalize_tree_slots(&slots, is_root, orig_empty_oid, &mut arenas[0])
+}
+
+fn finalize_tree_slots(
+    slots: &[MergedSlot<'_>],
+    is_root: bool,
+    orig_oid: Option<gix::ObjectId>,
+    arena: &mut TreeArena,
+) -> Option<gix::ObjectId> {
+    let empty_tree = gix::ObjectId::empty_tree(gix::hash::Kind::Sha1);
+    let tree_mode: gix::objs::tree::EntryMode = gix::objs::tree::EntryKind::Tree.into();
+    let start = arena.bytes.len();
+    #[cfg(debug_assertions)]
+    let mut prev_entry: Option<(&[u8], bool)> = None;
+    for slot in slots {
+        match *slot {
+            MergedSlot::Fixed(mode, name, oid) => {
+                #[cfg(debug_assertions)]
+                {
+                    if let Some((pn, pt)) = prev_entry {
+                        debug_assert_eq!(
+                            cmp_tree_entry(pn, pt, name, mode.is_tree()),
+                            Ordering::Less
+                        );
+                    }
+                    prev_entry = Some((name, mode.is_tree()));
+                }
+                push_tree_entry(&mut arena.bytes, mode, name, &oid);
+            }
+            MergedSlot::PendingDir(name, oid) => {
+                if oid == empty_tree {
+                    continue;
+                }
+                #[cfg(debug_assertions)]
+                {
+                    if let Some((pn, pt)) = prev_entry {
+                        debug_assert_eq!(cmp_tree_entry(pn, pt, name, true), Ordering::Less);
+                    }
+                    prev_entry = Some((name, true));
+                }
+                push_tree_entry(&mut arena.bytes, tree_mode, name, &oid);
+            }
+        }
+    }
+    let len = arena.bytes.len() - start;
+    if len == 0 {
+        if is_root && orig_oid != Some(empty_tree) {
+            arena.trees.push((empty_tree, 0, 0));
+        }
+        return Some(empty_tree);
+    }
+    let oid = hash_git_object(Kind::Tree, &arena.bytes[start..start + len])?;
+    if orig_oid == Some(oid) {
+        arena.bytes.truncate(start);
+    } else {
+        arena.trees.push((oid, start, len));
+    }
+    Some(oid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_sorted_ops_to_tree(
+    odb: &gix::OdbHandleArc,
+    base_tree: Option<gix::ObjectId>,
+    ops: &[FlatTreeOp<'_>],
+    prefix_len: usize,
+    is_root: bool,
+    workers: usize,
+    arenas: &mut Vec<TreeArena>,
+    buf_pool: &mut Vec<Vec<u8>>,
+) -> Option<gix::ObjectId> {
+    let empty_tree = gix::ObjectId::empty_tree(gix::hash::Kind::Sha1);
+    let Some(orig_oid) = base_tree else {
+        return build_sorted_tree_into(ops, prefix_len, is_root, None, workers, arenas);
+    };
+    if ops.is_empty() {
+        return Some(orig_oid);
+    }
+    if orig_oid == empty_tree {
+        return build_sorted_tree_into(ops, prefix_len, is_root, Some(empty_tree), workers, arenas);
+    }
+
+    let mut base_raw = buf_pool.pop().unwrap_or_default();
+    base_raw.clear();
+    let data = match odb.try_find(&orig_oid, &mut base_raw) {
+        Ok(Some(d)) if d.kind == Kind::Tree => d,
+        _ => {
+            buf_pool.push(base_raw);
+            return None;
+        }
+    };
+    let tree_ref = match gix::objs::TreeRef::from_bytes(data.data, gix::hash::Kind::Sha1) {
+        Ok(t) => t,
+        Err(_) => {
+            buf_pool.push(base_raw);
+            return None;
+        }
+    };
+
+    let mut has_trees = false;
+    let mut has_leaves = false;
+    let mut base_entries: Vec<(gix::objs::tree::EntryMode, &[u8], gix::ObjectId)> =
+        Vec::with_capacity(tree_ref.entries.len());
+    for e in tree_ref.entries {
+        if e.mode.is_tree() {
+            has_trees = true;
+        } else {
+            has_leaves = true;
+        }
+        base_entries.push((e.mode, e.filename.as_ref(), e.oid.to_owned()));
+    }
+
+    let groups = group_flat_ops(ops, prefix_len);
+    let mut slots: Vec<MergedSlot<'_>> =
+        Vec::with_capacity(base_entries.len().saturating_add(groups.len()));
+    let mut dir_tasks: Vec<DirTask<'_>> = Vec::with_capacity(groups.len());
+
+    let mut bi = 0usize;
+    let mut oi = 0usize;
+    let mut collision = false;
+    while bi < base_entries.len() && oi < groups.len() {
+        let (b_mode, b_name, b_oid) = base_entries[bi];
+        let g = &groups[oi];
+        match cmp_tree_entry(b_name, b_mode.is_tree(), g.seg, g.is_dir) {
+            Ordering::Less => {
+                slots.push(MergedSlot::Fixed(b_mode, b_name, b_oid));
+                bi += 1;
+            }
+            Ordering::Equal => {
+                if g.is_dir {
+                    let slot_idx = slots.len();
+                    slots.push(MergedSlot::PendingDir(g.seg, empty_tree));
+                    dir_tasks.push(DirTask {
+                        slot_idx,
+                        base_tree: Some(b_oid),
+                        ops: g.ops,
+                        child_prefix_len: prefix_len + g.seg.len() + 1,
+                    });
+                } else if let Some((mode, oid)) = g.ops[0].action {
+                    slots.push(MergedSlot::Fixed(mode, g.seg, oid));
+                }
+                bi += 1;
+                oi += 1;
+            }
+            Ordering::Greater => {
+                if (g.is_dir
+                    && has_leaves
+                    && base_entries
+                        .binary_search_by(|e| cmp_tree_entry(e.1, e.0.is_tree(), g.seg, false))
+                        .is_ok())
+                    || (!g.is_dir
+                        && has_trees
+                        && base_entries
+                            .binary_search_by(|e| cmp_tree_entry(e.1, e.0.is_tree(), g.seg, true))
+                            .is_ok())
+                {
+                    collision = true;
+                    break;
+                }
+                if g.is_dir {
+                    if g.ops.iter().any(|op| op.action.is_some()) {
+                        let slot_idx = slots.len();
+                        slots.push(MergedSlot::PendingDir(g.seg, empty_tree));
+                        dir_tasks.push(DirTask {
+                            slot_idx,
+                            base_tree: None,
+                            ops: g.ops,
+                            child_prefix_len: prefix_len + g.seg.len() + 1,
+                        });
+                    }
+                } else if let Some((mode, oid)) = g.ops[0].action {
+                    slots.push(MergedSlot::Fixed(mode, g.seg, oid));
+                }
+                oi += 1;
+            }
+        }
+    }
+    if !collision {
+        while bi < base_entries.len() {
+            let (b_mode, b_name, b_oid) = base_entries[bi];
+            slots.push(MergedSlot::Fixed(b_mode, b_name, b_oid));
+            bi += 1;
+        }
+        while oi < groups.len() {
+            let g = &groups[oi];
+            if (g.is_dir
+                && has_leaves
+                && base_entries
+                    .binary_search_by(|e| cmp_tree_entry(e.1, e.0.is_tree(), g.seg, false))
+                    .is_ok())
+                || (!g.is_dir
+                    && has_trees
+                    && base_entries
+                        .binary_search_by(|e| cmp_tree_entry(e.1, e.0.is_tree(), g.seg, true))
+                        .is_ok())
+            {
+                collision = true;
+                break;
+            }
+            if g.is_dir {
+                if g.ops.iter().any(|op| op.action.is_some()) {
+                    let slot_idx = slots.len();
+                    slots.push(MergedSlot::PendingDir(g.seg, empty_tree));
+                    dir_tasks.push(DirTask {
+                        slot_idx,
+                        base_tree: None,
+                        ops: g.ops,
+                        child_prefix_len: prefix_len + g.seg.len() + 1,
+                    });
+                }
+            } else if let Some((mode, oid)) = g.ops[0].action {
+                slots.push(MergedSlot::Fixed(mode, g.seg, oid));
+            }
+            oi += 1;
+        }
+    }
+
+    if collision {
+        drop(slots);
+        drop(base_entries);
+        buf_pool.push(base_raw);
+        return None;
+    }
+
+    let total_dir_ops: usize = dir_tasks.iter().map(|t| t.ops.len()).sum();
+    let child_ok = if dir_tasks.len() == 1 {
+        let t = &dir_tasks[0];
+        if let Some(sub_oid) = apply_sorted_ops_to_tree(
+            odb,
+            t.base_tree,
+            t.ops,
+            t.child_prefix_len,
+            false,
+            workers,
+            arenas,
+            buf_pool,
+        ) {
+            if let MergedSlot::PendingDir(_, ref mut oid) = slots[t.slot_idx] {
+                *oid = sub_oid;
+            }
+            true
+        } else {
+            false
+        }
+    } else if workers > 1 && dir_tasks.len() >= 2 && total_dir_ops >= PARALLEL_TREE_MIN_OPS {
+        if dir_tasks.len() < workers {
+            let alloc = allocate_workers_for_tasks(&dir_tasks, workers);
+            let mut results: Vec<Option<(usize, gix::ObjectId, Vec<TreeArena>)>> =
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(dir_tasks.len().saturating_sub(1));
+                    for (t, &w) in dir_tasks.iter().zip(alloc.iter()).skip(1) {
+                        let odb_clone = odb.clone();
+                        handles.push(s.spawn(move || {
+                            let mut local = vec![TreeArena::with_capacity(t.ops.len() * 6)];
+                            let mut local_pool = Vec::with_capacity(12);
+                            let oid = apply_sorted_ops_to_tree(
+                                &odb_clone,
+                                t.base_tree,
+                                t.ops,
+                                t.child_prefix_len,
+                                false,
+                                w,
+                                &mut local,
+                                &mut local_pool,
+                            )?;
+                            Some((t.slot_idx, oid, local))
+                        }));
+                    }
+                    let first = {
+                        let t = &dir_tasks[0];
+                        let w = alloc[0];
+                        let mut local = vec![TreeArena::with_capacity(t.ops.len() * 6)];
+                        apply_sorted_ops_to_tree(
+                            odb,
+                            t.base_tree,
+                            t.ops,
+                            t.child_prefix_len,
+                            false,
+                            w,
+                            &mut local,
+                            buf_pool,
+                        )
+                        .map(|oid| (t.slot_idx, oid, local))
+                    };
+                    let mut out = Vec::with_capacity(dir_tasks.len());
+                    out.push(first);
+                    for h in handles {
+                        out.push(h.join().ok().flatten());
+                    }
+                    out
+                });
+            let mut ok = true;
+            for item in results.drain(..) {
+                let Some((slot_idx, sub_oid, mut local_arenas)) = item else {
+                    ok = false;
+                    break;
+                };
+                if let MergedSlot::PendingDir(_, ref mut oid) = slots[slot_idx] {
+                    *oid = sub_oid;
+                }
+                arenas.append(&mut local_arenas);
+            }
+            ok
+        } else {
+            let batches = split_dir_task_batches(&dir_tasks, workers);
+            let mut results: Vec<TreeBatchResult> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(batches.len().saturating_sub(1));
+                for &(_, batch) in batches.iter().skip(1) {
+                    let odb_clone = odb.clone();
+                    handles.push(s.spawn(move || {
+                        let est: usize = batch.iter().map(|t| t.ops.len()).sum();
+                        let mut local = vec![TreeArena::with_capacity(est * 6)];
+                        let mut local_pool = Vec::with_capacity(12);
+                        let mut oids = Vec::with_capacity(batch.len());
+                        for t in batch {
+                            let oid = apply_sorted_ops_to_tree(
+                                &odb_clone,
+                                t.base_tree,
+                                t.ops,
+                                t.child_prefix_len,
+                                false,
+                                1,
+                                &mut local,
+                                &mut local_pool,
+                            )?;
+                            oids.push((t.slot_idx, oid));
+                        }
+                        Some((oids, local))
+                    }));
+                }
+                let first = batches.first().copied().map(|(_, batch)| {
+                    let est: usize = batch.iter().map(|t| t.ops.len()).sum();
+                    let mut local = vec![TreeArena::with_capacity(est * 6)];
+                    let mut oids = Vec::with_capacity(batch.len());
+                    for t in batch {
+                        let oid = apply_sorted_ops_to_tree(
+                            odb,
+                            t.base_tree,
+                            t.ops,
+                            t.child_prefix_len,
+                            false,
+                            1,
+                            &mut local,
+                            buf_pool,
+                        )?;
+                        oids.push((t.slot_idx, oid));
+                    }
+                    Some((oids, local))
+                });
+                let mut out = Vec::with_capacity(batches.len());
+                if let Some(f) = first {
+                    out.push(f);
+                }
+                for h in handles {
+                    out.push(h.join().ok().flatten());
+                }
+                out
+            });
+            let mut ok = true;
+            for item in results.drain(..) {
+                let Some((oids, mut local_arenas)) = item else {
+                    ok = false;
+                    break;
+                };
+                for (slot_idx, sub_oid) in oids {
+                    if let MergedSlot::PendingDir(_, ref mut oid) = slots[slot_idx] {
+                        *oid = sub_oid;
+                    }
+                }
+                arenas.append(&mut local_arenas);
+            }
+            ok
+        }
+    } else {
+        let mut ok = true;
+        for t in &dir_tasks {
+            let Some(sub_oid) = apply_sorted_ops_to_tree(
+                odb,
+                t.base_tree,
+                t.ops,
+                t.child_prefix_len,
+                false,
+                1,
+                arenas,
+                buf_pool,
+            ) else {
+                ok = false;
+                break;
+            };
+            if let MergedSlot::PendingDir(_, ref mut oid) = slots[t.slot_idx] {
+                *oid = sub_oid;
+            }
+        }
+        ok
+    };
+
+    let result = if child_ok {
+        finalize_tree_slots(&slots, is_root, Some(orig_oid), &mut arenas[0])
+    } else {
+        None
+    };
+    drop(slots);
+    drop(base_entries);
+    buf_pool.push(base_raw);
+    result
+}
+
+/// Prepare sorted, deduplicated flat tree operations. Returns `Some((ops, has_collision))`
+/// when all paths are valid, or `None` on any invalid path.
+fn prepare_flat_tree_ops<'a>(
+    removed: &'a [String],
+    by_oid: &'a [(String, String)],
+    by_oid_ids: &[gix::ObjectId],
+    by_bytes: &'a [(String, Vec<u8>)],
+    by_bytes_ids: &[gix::ObjectId],
+) -> Option<(Vec<FlatTreeOp<'a>>, bool)> {
+    let blob_mode: gix::objs::tree::EntryMode = gix::objs::tree::EntryKind::Blob.into();
+    let total = removed.len() + by_oid.len() + by_bytes.len();
+    let mut ops: Vec<FlatTreeOp<'a>> = Vec::with_capacity(total);
+    let mut seq = 0u32;
+    for path in removed {
+        let bytes = path.as_bytes();
+        if !validate_tree_path_bytes(bytes) {
+            return None;
+        }
+        ops.push(FlatTreeOp {
+            path: bytes,
+            seq,
+            action: None,
+        });
+        seq = seq.checked_add(1)?;
+    }
+    for ((path, _), &id) in by_oid.iter().zip(by_oid_ids.iter()) {
+        let bytes = path.as_bytes();
+        if !validate_tree_path_bytes(bytes) {
+            return None;
+        }
+        ops.push(FlatTreeOp {
+            path: bytes,
+            seq,
+            action: Some((blob_mode, id)),
+        });
+        seq = seq.checked_add(1)?;
+    }
+    for ((path, _), &id) in by_bytes.iter().zip(by_bytes_ids.iter()) {
+        let bytes = path.as_bytes();
+        if !validate_tree_path_bytes(bytes) {
+            return None;
+        }
+        ops.push(FlatTreeOp {
+            path: bytes,
+            seq,
+            action: Some((blob_mode, id)),
+        });
+        seq = seq.checked_add(1)?;
+    }
+
+    ops.sort_unstable_by(|a, b| a.path.cmp(b.path).then_with(|| a.seq.cmp(&b.seq)));
+
+    // Keep only the last operation (highest `seq`) for each identical path.
+    let mut write = 0usize;
+    for read in 0..ops.len() {
+        if read + 1 < ops.len() && ops[read].path == ops[read + 1].path {
+            continue;
+        }
+        ops[write] = ops[read];
+        write += 1;
+    }
+    ops.truncate(write);
+
+    // Detect any file/dir prefix collision (`a/b` vs `a/b/c`, even with `a/b-x`
+    // between them) in O(N) using a monotone prefix stack.
+    let mut prefix_stack: Vec<&[u8]> = Vec::with_capacity(16);
+    let mut has_collision = false;
+    for op in &ops {
+        while let Some(&top) = prefix_stack.last() {
+            if op.path.starts_with(top) {
+                break;
+            }
+            prefix_stack.pop();
+        }
+        if let Some(&top) = prefix_stack.last()
+            && op.path.len() > top.len()
+            && op.path[top.len()] == b'/'
+        {
+            has_collision = true;
+            break;
+        }
+        prefix_stack.push(op.path);
+    }
+    Some((ops, has_collision))
+}
+
 /// Like [`write_tree_and_commit`], but allows specifying an explicit commit
 /// parent (`parent_override`) distinct from the base tree commit (`prev`) so
 /// `serialize_checked` during a push can commit directly onto the remote tip
@@ -9331,45 +10372,110 @@ pub(crate) fn write_tree_and_commit_with_parent(
         None => prev_commit_id,
     };
 
-    let mut root_node = if prev_commit_id.is_some() {
-        MemTreeNode::Unloaded(base_tree_id)
-    } else {
-        MemTreeNode::Dir {
-            orig: None,
-            dirty: true,
-            map: BTreeMap::new(),
-        }
-    };
-    let blob_mode: gix::objs::tree::EntryMode = gix::objs::tree::EntryKind::Blob.into();
-    let mut tree_buf = Vec::new();
+    let workers = available_parallelism_cached().clamp(1, PARALLEL_PACK_MAX_WORKERS);
 
-    for path in removed {
-        let parts = split_tree_path(path)?;
-        mem_tree_remove(&odb, &mut root_node, &parts, &mut tree_buf)?;
-    }
+    let mut by_oid_ids: Vec<gix::ObjectId> = Vec::with_capacity(by_oid.len());
     let mut referenced_by_oid: Vec<gix::ObjectId> = Vec::with_capacity(by_oid.len());
-    let mut seen_by_oid: HashSet<gix::ObjectId> = HashSet::new();
-    for (path, oid) in by_oid {
-        let parts = split_tree_path(path)?;
+    let mut seen_by_oid: OidSet =
+        OidSet::with_capacity_and_hasher(by_oid.len(), Default::default());
+    for (_, oid) in by_oid {
         let id = gix::ObjectId::from_hex(oid.as_bytes()).ok()?;
+        by_oid_ids.push(id);
         if seen_by_oid.insert(id) {
             referenced_by_oid.push(id);
         }
-        mem_tree_upsert(&odb, &mut root_node, &parts, blob_mode, id, &mut tree_buf)?;
     }
-    let mut seen_objects: HashSet<gix::ObjectId> = HashSet::new();
-    let mut new_blobs: Vec<(gix::ObjectId, &[u8])> = Vec::new();
-    for (path, bytes) in by_bytes {
-        let parts = split_tree_path(path)?;
-        let id = hash_git_object(Kind::Blob, bytes)?;
+
+    let by_bytes_ids = hash_blobs_parallel(by_bytes, workers)?;
+    let (flat_ops, has_collision) =
+        prepare_flat_tree_ops(removed, by_oid, &by_oid_ids, by_bytes, &by_bytes_ids)?;
+
+    let mut seen_objects: OidSet = OidSet::with_capacity_and_hasher(
+        by_bytes
+            .len()
+            .saturating_add(flat_ops.len().saturating_mul(6)),
+        Default::default(),
+    );
+    let mut new_blobs: Vec<(gix::ObjectId, &[u8])> = Vec::with_capacity(by_bytes.len());
+    for ((_, bytes), &id) in by_bytes.iter().zip(by_bytes_ids.iter()) {
         if seen_objects.insert(id) {
             new_blobs.push((id, bytes.as_slice()));
         }
-        mem_tree_upsert(&odb, &mut root_node, &parts, blob_mode, id, &mut tree_buf)?;
     }
 
-    let mut new_trees: Vec<(gix::ObjectId, Vec<u8>)> = Vec::new();
-    let new_tree_id = serialize_mem_tree(root_node, true, &mut seen_objects, &mut new_trees)?;
+    let mut flat_arenas: Vec<TreeArena> = Vec::new();
+    let mut fallback_trees: Vec<(gix::ObjectId, Vec<u8>)> = Vec::new();
+    let flat_result = if !has_collision {
+        if prev_commit_id.is_none() {
+            let mut arenas = vec![TreeArena::with_capacity(flat_ops.len().saturating_mul(6))];
+            build_sorted_tree_into(&flat_ops, 0, true, None, workers, &mut arenas)
+                .map(|tid| (tid, arenas))
+        } else {
+            // Ensure `base_tree_id` is visible in `odb` (consolidating any
+            // pending newly-added pack once) before converting to `OdbHandleArc`
+            // for parallel worker threads.
+            if base_tree_id != gix::ObjectId::empty_tree(gix::hash::Kind::Sha1)
+                && !matches!(odb.try_header(&base_tree_id), Ok(Some(h)) if h.kind == Kind::Tree)
+            {
+                return None;
+            }
+            let handle = odb.odb.borrow().clone().into_arc().ok();
+            handle.and_then(|handle| {
+                let mut arenas = vec![TreeArena::with_capacity(flat_ops.len().saturating_mul(6))];
+                let mut buf_pool = Vec::with_capacity(12);
+                apply_sorted_ops_to_tree(
+                    &handle,
+                    Some(base_tree_id),
+                    &flat_ops,
+                    0,
+                    true,
+                    workers,
+                    &mut arenas,
+                    &mut buf_pool,
+                )
+                .map(|tid| (tid, arenas))
+            })
+        }
+    } else {
+        None
+    };
+
+    let new_tree_id = match flat_result {
+        Some((tid, arenas)) => {
+            flat_arenas = arenas;
+            tid
+        }
+        None => {
+            let mut root_node = if prev_commit_id.is_some() {
+                MemTreeNode::Unloaded(base_tree_id)
+            } else {
+                MemTreeNode::Dir {
+                    orig: None,
+                    dirty: true,
+                    map: BTreeMap::new(),
+                }
+            };
+            let blob_mode: gix::objs::tree::EntryMode = gix::objs::tree::EntryKind::Blob.into();
+            let mut tree_buf = Vec::new();
+            for path in removed {
+                let parts = split_tree_path(path)?;
+                mem_tree_remove(&odb, &mut root_node, &parts, &mut tree_buf)?;
+            }
+            for ((path, _), &id) in by_oid.iter().zip(by_oid_ids.iter()) {
+                let parts = split_tree_path(path)?;
+                mem_tree_upsert(&odb, &mut root_node, &parts, blob_mode, id, &mut tree_buf)?;
+            }
+            for ((path, _), &id) in by_bytes.iter().zip(by_bytes_ids.iter()) {
+                let parts = split_tree_path(path)?;
+                mem_tree_upsert(&odb, &mut root_node, &parts, blob_mode, id, &mut tree_buf)?;
+            }
+            let mut fallback_seen: HashSet<gix::ObjectId> = seen_objects.iter().copied().collect();
+            let tid = serialize_mem_tree(root_node, true, &mut fallback_seen, &mut fallback_trees)?;
+            seen_objects.extend(fallback_seen);
+            tid
+        }
+    };
+
     if prev_commit_id.is_some() && parent_commit_id == prev_commit_id && new_tree_id == base_tree_id
     {
         return Some(None);
@@ -9389,12 +10495,20 @@ pub(crate) fn write_tree_and_commit_with_parent(
     commit.write_to(&mut commit_raw).ok()?;
     let commit_id = hash_git_object(Kind::Commit, &commit_raw)?;
 
+    let arena_tree_count: usize = flat_arenas.iter().map(|a| a.trees.len()).sum();
     let mut objects: Vec<(Kind, gix::ObjectId, &[u8])> =
-        Vec::with_capacity(new_blobs.len() + new_trees.len() + 1);
+        Vec::with_capacity(new_blobs.len() + arena_tree_count + fallback_trees.len() + 1);
     for &(oid, bytes) in &new_blobs {
         objects.push((Kind::Blob, oid, bytes));
     }
-    for (oid, raw) in &new_trees {
+    for arena in &flat_arenas {
+        for &(oid, start, len) in &arena.trees {
+            if seen_objects.insert(oid) {
+                objects.push((Kind::Tree, oid, &arena.bytes[start..start + len]));
+            }
+        }
+    }
+    for (oid, raw) in &fallback_trees {
         objects.push((Kind::Tree, *oid, raw.as_slice()));
     }
     if seen_objects.insert(commit_id) {
@@ -13621,5 +14735,320 @@ mod tests {
             run_git(&bare_reused, &["cat-file", "-p", &orphan_oid]),
             "local-only-blob-content"
         );
+    }
+
+    /// Reference tree OID computed via the legacy `MemTreeNode` path so unit
+    /// tests can verify 100% 40-hex parity against the flat-sorted arena builder.
+    fn reference_mem_tree_oid(
+        odb: &LazyLocalOdb,
+        base_tree: gix::ObjectId,
+        by_bytes: &[(String, Vec<u8>)],
+        removed: &[String],
+    ) -> gix::ObjectId {
+        let blob_mode: gix::objs::tree::EntryMode = gix::objs::tree::EntryKind::Blob.into();
+        let mut root_node = if base_tree == gix::ObjectId::empty_tree(gix::hash::Kind::Sha1) {
+            MemTreeNode::Dir {
+                orig: Some(base_tree),
+                map: BTreeMap::new(),
+                dirty: false,
+            }
+        } else {
+            MemTreeNode::Unloaded(base_tree)
+        };
+        let mut buf = Vec::new();
+        for path in removed {
+            let parts = split_tree_path_bytes(path.as_bytes()).unwrap();
+            mem_tree_remove(odb, &mut root_node, &parts, &mut buf).unwrap();
+        }
+        for (path, bytes) in by_bytes {
+            let parts = split_tree_path_bytes(path.as_bytes()).unwrap();
+            let oid = hash_git_object(Kind::Blob, bytes).unwrap();
+            mem_tree_upsert(odb, &mut root_node, &parts, blob_mode, oid, &mut buf).unwrap();
+        }
+        let mut seen = HashSet::new();
+        let mut trees = Vec::new();
+        serialize_mem_tree(root_node, true, &mut seen, &mut trees).unwrap()
+    }
+
+    #[test]
+    fn flat_sorted_tree_matches_mem_tree_tricky_git_sort_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        let root_u = Utf8PathBuf::from_path_buf(repo.clone()).unwrap();
+
+        // Exercise Git's trailing-'/' directory comparison rule around '-', '.', '/', '0'.
+        let entries: Vec<(String, Vec<u8>)> = vec![
+            ("a-b".into(), b"file a-b".to_vec()),
+            ("a-b-c/leaf".into(), b"dir a-b-c".to_vec()),
+            ("a.txt".into(), b"file a.txt".to_vec()),
+            ("a/x".into(), b"dir a/x".to_vec()),
+            ("a/y-1".into(), b"dir a/y-1".to_vec()),
+            ("a/y.bin".into(), b"dir a/y.bin".to_vec()),
+            ("a/y/nested/deep".into(), b"dir a/y/nested".to_vec()),
+            ("a/y0".into(), b"dir a/y0".to_vec()),
+            ("a0".into(), b"file a0".to_vec()),
+            ("foo-bar/z".into(), b"dir foo-bar".to_vec()),
+            ("foo/z".into(), b"dir foo".to_vec()),
+            ("foo0".into(), b"file foo0".to_vec()),
+            // Add >64 deep entries under a shared single-child prefix to exercise
+            // both the O(1) shared-segment fast path and parallel worker splitting.
+        ]
+        .into_iter()
+        .chain((0..80usize).map(|i| {
+            (
+                format!("path/tests/unit_{i:03}.py/__target__/vci/attestation/k{i:03}/__value"),
+                format!("attestation-payload-{i:03}-{}", "z".repeat(80)).into_bytes(),
+            )
+        }))
+        .collect();
+
+        let commit = write_tree_and_commit_with_parent(
+            &root_u,
+            None,
+            None,
+            &[],
+            &entries,
+            &[],
+            "tricky-sort",
+            1_700_000_010,
+        )
+        .unwrap()
+        .unwrap();
+
+        let odb = open_lazy_local_odb(&repo).unwrap();
+        let expected_tree = reference_mem_tree_oid(
+            &odb,
+            gix::ObjectId::empty_tree(gix::hash::Kind::Sha1),
+            &entries,
+            &[],
+        );
+        let actual_tree = run_git(&repo, &["rev-parse", &format!("{commit}^{{tree}}")]);
+        assert_eq!(actual_tree, expected_tree.to_hex().to_string());
+        run_git(&repo, &["fsck", "--full", "--no-dangling"]);
+    }
+
+    #[test]
+    fn flat_sorted_tree_incremental_edits_removals_empty_subtrees_and_dups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        let root_u = Utf8PathBuf::from_path_buf(repo.clone()).unwrap();
+
+        let initial: Vec<(String, Vec<u8>)> = (0..90usize)
+            .map(|i| {
+                (
+                    format!("meta/g{}/u{i:03}/__target__/k/__value", i % 5),
+                    format!("v1-{i:03}").into_bytes(),
+                )
+            })
+            .chain([
+                ("a-b/file".into(), b"keep-me".to_vec()),
+                ("a/only_child/deep".into(), b"to-be-emptied".to_vec()),
+                ("a0".into(), b"replace-me".to_vec()),
+            ])
+            .collect();
+
+        let c1 = write_tree_and_commit_with_parent(
+            &root_u,
+            None,
+            None,
+            &[],
+            &initial,
+            &[],
+            "initial",
+            1_700_000_020,
+        )
+        .unwrap()
+        .unwrap();
+        let base_tree_oid = gix::ObjectId::from_hex(
+            run_git(&repo, &["rev-parse", &format!("{c1}^{{tree}}")]).as_bytes(),
+        )
+        .unwrap();
+
+        // Incremental edits: remove an entire subtree (`a/only_child/deep`), remove +
+        // re-add the same path (`a0`), duplicate upsert (`meta/g0/u000/...`), and
+        // remove many entries across parallel directory groups.
+        let mut removed: Vec<String> = (0..45usize)
+            .map(|i| format!("meta/g{}/u{i:03}/__target__/k/__value", i % 5))
+            .collect();
+        removed.push("a/only_child/deep".into());
+        removed.push("a0".into());
+
+        let mut upserts: Vec<(String, Vec<u8>)> = (45..90usize)
+            .map(|i| {
+                (
+                    format!("meta/g{}/u{i:03}/__target__/k/__value", i % 5),
+                    format!("v2-{i:03}-{}", "m".repeat(100)).into_bytes(),
+                )
+            })
+            .collect();
+        // Last writer wins on duplicate paths in `by_bytes`, and `by_bytes` wins over `removed`.
+        upserts.push(("a0".into(), b"readded-v1".to_vec()));
+        upserts.push(("a0".into(), b"readded-v2".to_vec()));
+        upserts.push(("a.new".into(), b"between a-b and a0".to_vec()));
+
+        let odb = open_lazy_local_odb(&repo).unwrap();
+        let expected_tree = reference_mem_tree_oid(&odb, base_tree_oid, &upserts, &removed);
+
+        let c2 = write_tree_and_commit_with_parent(
+            &root_u,
+            Some(&c1),
+            None,
+            &[],
+            &upserts,
+            &removed,
+            "inc",
+            1_700_000_021,
+        )
+        .unwrap()
+        .unwrap();
+        let actual_tree = run_git(&repo, &["rev-parse", &format!("{c2}^{{tree}}")]);
+        assert_eq!(actual_tree, expected_tree.to_hex().to_string());
+        run_git(&repo, &["fsck", "--full", "--no-dangling"]);
+    }
+
+    #[test]
+    fn flat_sorted_tree_file_dir_collision_falls_back_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        let root_u = Utf8PathBuf::from_path_buf(repo.clone()).unwrap();
+
+        // Within-batch collision with an unrelated `a/b-x` entry sitting between
+        // `a/b` and `a/b/c` in sorted order: monotone prefix stack must detect it
+        // and fall back cleanly to `mem_tree`.
+        let batch_collision: Vec<(String, Vec<u8>)> = vec![
+            ("a/b".into(), b"file".to_vec()),
+            ("a/b-x".into(), b"middle".to_vec()),
+            ("a/b/c".into(), b"dir-child".to_vec()),
+        ];
+        let c1 = write_tree_and_commit_with_parent(
+            &root_u,
+            None,
+            None,
+            &[],
+            &batch_collision,
+            &[],
+            "batch-collision",
+            1_700_000_030,
+        )
+        .unwrap()
+        .unwrap();
+        let odb = open_lazy_local_odb(&repo).unwrap();
+        let expected_c1 = reference_mem_tree_oid(
+            &odb,
+            gix::ObjectId::empty_tree(gix::hash::Kind::Sha1),
+            &batch_collision,
+            &[],
+        );
+        assert_eq!(
+            run_git(&repo, &["rev-parse", &format!("{c1}^{{tree}}")]),
+            expected_c1.to_hex().to_string()
+        );
+
+        // Cross-base collision: `a/b` is now a directory in `c1`; replacing it
+        // with a file `a/b` against `base_tree` must also match `mem_tree`.
+        let replace_dir_with_file = vec![("a/b".into(), b"file-again".to_vec())];
+        let expected_c2 = reference_mem_tree_oid(&odb, expected_c1, &replace_dir_with_file, &[]);
+        let c2 = write_tree_and_commit_with_parent(
+            &root_u,
+            Some(&c1),
+            None,
+            &[],
+            &replace_dir_with_file,
+            &[],
+            "base-collision",
+            1_700_000_031,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            run_git(&repo, &["rev-parse", &format!("{c2}^{{tree}}")]),
+            expected_c2.to_hex().to_string()
+        );
+        run_git(&repo, &["fsck", "--full", "--no-dangling"]);
+    }
+
+    #[test]
+    fn zlib_store_and_deflate_pack_roundtrip_and_git_fsck() {
+        // Known RFC 1950 Adler-32 test vectors, plus a >5552-byte payload covering
+        // chunked modulo reduction.
+        assert_eq!(adler32(b""), 1);
+        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+        let big = vec![0xABu8; 20_000];
+        let mut expected_s1 = 1u32;
+        let mut expected_s2 = 0u32;
+        for &b in &big {
+            expected_s1 = (expected_s1 + b as u32) % 65521;
+            expected_s2 = (expected_s2 + expected_s1) % 65521;
+        }
+        assert_eq!(adler32(&big), (expected_s2 << 16) | expected_s1);
+
+        // Mix stored-block objects (tiny trees <= 192 B, tiny blobs <= 64 B) with
+        // deflated objects (larger trees > 192 B, larger blobs > 64 B) and verify
+        // sequential/parallel bit-for-bit parity + stock `git fsck --full`.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        let root_u = Utf8PathBuf::from_path_buf(repo.clone()).unwrap();
+
+        let mut payloads: Vec<(Kind, gix::ObjectId, Vec<u8>)> = Vec::new();
+        let tiny_blob = b"tiny".to_vec();
+        let tiny_blob_oid = hash_git_object(Kind::Blob, &tiny_blob).unwrap();
+        payloads.push((Kind::Blob, tiny_blob_oid, tiny_blob));
+
+        let large_blob = format!("large-blob-{}", "hello-world-".repeat(60)).into_bytes();
+        let large_blob_oid = hash_git_object(Kind::Blob, &large_blob).unwrap();
+        payloads.push((Kind::Blob, large_blob_oid, large_blob));
+
+        // 80 tiny single-entry trees (<= 192 B -> RFC 1950 stored block).
+        let blob_mode: gix::objs::tree::EntryMode = gix::objs::tree::EntryKind::Blob.into();
+        for i in 0..80usize {
+            let mut raw = Vec::new();
+            let name = format!("f{i:03}");
+            push_tree_entry(&mut raw, blob_mode, name.as_bytes(), &tiny_blob_oid);
+            assert!(should_store_pack_object(Kind::Tree, raw.len()));
+            let oid = hash_git_object(Kind::Tree, &raw).unwrap();
+            payloads.push((Kind::Tree, oid, raw));
+        }
+
+        // 1 large tree (> 192 B -> BEST_SPEED deflate).
+        let mut big_tree = Vec::new();
+        for i in 0..20usize {
+            let name = format!("entry_{i:02}_with_longer_name");
+            push_tree_entry(&mut big_tree, blob_mode, name.as_bytes(), &large_blob_oid);
+        }
+        assert!(!should_store_pack_object(Kind::Tree, big_tree.len()));
+        let big_tree_oid = hash_git_object(Kind::Tree, &big_tree).unwrap();
+        payloads.push((Kind::Tree, big_tree_oid, big_tree));
+
+        let slice: Vec<(Kind, gix::ObjectId, &[u8])> = payloads
+            .iter()
+            .map(|(k, oid, b)| (*k, *oid, b.as_slice()))
+            .collect();
+        let seq = encode_pack_v2_sequential(&slice).unwrap();
+        let par = encode_pack_v2_parallel(&slice, 4).unwrap();
+        assert_eq!(seq.0, par.0);
+        assert_eq!(seq.1, par.1);
+        assert_eq!(seq.2, par.2);
+
+        let (pack, mut entries, checksum) = par;
+        persist_preindexed_pack(&root_u, &pack, &mut entries, checksum, false, false).unwrap();
+        run_git(&repo, &["fsck", "--full"]);
+        for (_, oid, expected) in &payloads {
+            let hex = oid.to_hex().to_string();
+            let out = std::process::Command::new("git")
+                .args(["cat-file", "-p", &hex])
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git cat-file failed for {hex}");
+            assert!(!out.stdout.is_empty() || expected.is_empty());
+        }
     }
 }

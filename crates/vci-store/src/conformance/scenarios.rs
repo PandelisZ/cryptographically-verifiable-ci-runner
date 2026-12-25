@@ -1772,6 +1772,13 @@ pub fn c32_concurrent_readers_and_writer(f: &dyn StoreFactory) {
     let removed = AtomicUsize::new(0);
     std::thread::scope(|sc| {
         let writer = sc.spawn(|| {
+            struct SetOnDrop<'a>(&'a AtomicBool);
+            impl Drop for SetOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _done = SetOnDrop(&done);
             for i in 0..WRITES {
                 let unit = &moving[i % moving.len()];
                 let sk = format!("{:04x}", 0x100 + i);
@@ -1792,7 +1799,6 @@ pub fn c32_concurrent_readers_and_writer(f: &dyn StoreFactory) {
                 }
                 put_manifest(&*s, &manifest_of(&[&format!("src/c32/m{i}.rs")]));
             }
-            done.store(true, Ordering::SeqCst);
         });
         for _ in 0..READERS {
             sc.spawn(|| {

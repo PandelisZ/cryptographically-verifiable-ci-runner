@@ -5810,17 +5810,32 @@ impl<'a> AttestStore<'a> {
         let store_file = dir.join(STORE_FILE);
         invalidate_hydrate_cache(Some(&store_file));
         let _ = Self::init_fresh_store_wal(&store_file)?;
-        let mut last = None;
-        for attempt in 0..5u64 {
+        let started = std::time::Instant::now();
+        let busy_budget = Duration::from_secs(5);
+        let mut attempt = 0u32;
+        loop {
             match Session::open(at.as_std_path()) {
                 Ok(s) => return Ok(s),
                 Err(e) => {
-                    last = Some(e);
-                    std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
+                    let msg = e.to_string().to_ascii_lowercase();
+                    let is_busy = msg.contains("locked")
+                        || msg.contains("busy")
+                        || msg.contains("sqlite_busy");
+                    if is_busy {
+                        if started.elapsed() >= busy_budget {
+                            return Err(meta_err(e));
+                        }
+                        backoff(attempt, 10, 200);
+                    } else {
+                        if attempt >= 4 {
+                            return Err(meta_err(e));
+                        }
+                        std::thread::sleep(Duration::from_millis(20 * u64::from(attempt + 1)));
+                    }
+                    attempt = attempt.saturating_add(1);
                 }
             }
         }
-        Err(meta_err(last.expect("at least one attempt")))
     }
 
     /// Serializes fetches and pushes of one repository (all its worktrees:
@@ -8873,7 +8888,7 @@ impl<'a> AttestStore<'a> {
         GitError,
     > {
         let (path, db, needs_schema_init, _staged, lock) =
-            self.open_db_rw_for_bulk_with_staging(false)?;
+            self.open_db_rw_for_bulk_with_staging(false, 0)?;
         Ok((path, db, needs_schema_init, lock))
     }
 
@@ -8891,6 +8906,7 @@ impl<'a> AttestStore<'a> {
     fn open_db_rw_for_bulk_with_staging(
         &self,
         allow_staged_tmp: bool,
+        expected_rows: usize,
     ) -> Result<
         (
             Utf8PathBuf,
@@ -8925,6 +8941,9 @@ impl<'a> AttestStore<'a> {
                 let sync = store_sync_mode();
                 conn.pragma_update(None, "synchronous", sync)
                     .map_err(|e| sql_err(&path, e))?;
+                if expected_rows >= 128 {
+                    let _ = conn.pragma_update(None, "cache_size", -16384i64);
+                }
                 if Self::db_schema_ready(&conn) {
                     return Ok((path, conn, false, None, None));
                 }
@@ -8937,6 +8956,9 @@ impl<'a> AttestStore<'a> {
             let sync = store_sync_mode();
             db.pragma_update(None, "synchronous", sync)
                 .map_err(|e| sql_err(&path, e))?;
+            if expected_rows >= 128 {
+                let _ = db.pragma_update(None, "cache_size", -16384i64);
+            }
             if Self::db_schema_ready(&db) {
                 let tables: i64 = db
                     .query_row(
@@ -8962,15 +8984,24 @@ impl<'a> AttestStore<'a> {
                 .tempfile_in(parent)
         {
             let db = rusqlite::Connection::open(tmp.path()).map_err(|e| sql_err(&path, e))?;
-            db.execute_batch(
+            let staged_pragmas = if expected_rows >= 256 {
+                "PRAGMA page_size = 16384;
+                 PRAGMA synchronous = OFF;
+                 PRAGMA journal_mode = OFF;
+                 PRAGMA locking_mode = EXCLUSIVE;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -65536;
+                 PRAGMA foreign_keys = ON;"
+            } else {
                 "PRAGMA synchronous = OFF;
                  PRAGMA journal_mode = OFF;
                  PRAGMA locking_mode = EXCLUSIVE;
                  PRAGMA temp_store = MEMORY;
                  PRAGMA cache_size = -65536;
-                 PRAGMA foreign_keys = ON;",
-            )
-            .map_err(|e| sql_err(&path, e))?;
+                 PRAGMA foreign_keys = ON;"
+            };
+            db.execute_batch(staged_pragmas)
+                .map_err(|e| sql_err(&path, e))?;
             return Ok((path, db, true, Some(tmp), Some(lock)));
         }
         let db = rusqlite::Connection::open(&path).map_err(|e| sql_err(&path, e))?;
@@ -9373,6 +9404,55 @@ impl<'a> AttestStore<'a> {
         self.record_post_materialize_meta_opts(complete, covered, true);
     }
 
+    fn sqlite_structural_state(db: &rusqlite::Connection) -> Option<(i64, i64, i64)> {
+        let schema_ver: i64 = db
+            .pragma_query_value(None, "schema_version", |r| r.get(0))
+            .ok()?;
+        let page_count: i64 = db
+            .pragma_query_value(None, "page_count", |r| r.get(0))
+            .ok()?;
+        let freelist_count: i64 = db
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .ok()?;
+        Some((schema_ver, page_count, freelist_count))
+    }
+
+    /// Checkpoint and truncate `-wal` after a rebuildable cache-marker
+    /// transaction (`sync_state.last_materialized`, `vci_complete`, `vci_cover`)
+    /// committed under `synchronous = OFF; wal_autocheckpoint = 0`.
+    ///
+    /// When `-wal` was empty before the transaction AND the transaction made no
+    /// structural changes (`schema_version`, `page_count`, and `freelist_count`
+    /// all unchanged — i.e. pure in-place leaf-page updates to rebuildable cache
+    /// tables with zero authoritative data in `-wal`), run `wal_checkpoint(TRUNCATE)`
+    /// before restoring `synchronous = NORMAL` so `-wal` returns to `0 B` without
+    /// paying 3 extra durable fsyncs (`-wal`, `.git`, `.sqlite`). Whenever prior
+    /// WAL frames existed or structural state changed (DDL or multi-page frees),
+    /// fall back to full [`AttestStore::checkpoint_wal_durable`].
+    fn checkpoint_rebuildable_markers(
+        path: &Utf8Path,
+        db: &rusqlite::Connection,
+        restore_sync: bool,
+        had_prior_wal: bool,
+        structural_unchanged: bool,
+    ) {
+        if !had_prior_wal && structural_unchanged {
+            let _ = db.busy_timeout(Duration::from_millis(100));
+            let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            });
+            if restore_sync {
+                let _ = db.pragma_update(None, "synchronous", "NORMAL");
+            }
+        } else {
+            Self::checkpoint_wal_durable(path, db, restore_sync);
+        }
+    }
+
     fn record_post_materialize_meta_opts(
         &self,
         complete: Option<&str>,
@@ -9395,13 +9475,31 @@ impl<'a> AttestStore<'a> {
                 true,
             );
         }
-        if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            && Self::record_post_materialize_meta_in_tx(&tx, complete, covered).is_ok()
-        {
-            let _ = tx.commit();
+        let wal_path = format!("{path}-wal");
+        let mut had_prior_wal = true;
+        let mut structural_unchanged = false;
+        if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+            let pre_state = (!had_prior_wal && checkpoint_after)
+                .then(|| Self::sqlite_structural_state(&tx))
+                .flatten();
+            if Self::record_post_materialize_meta_in_tx(&tx, complete, covered).is_ok() {
+                let post_state = pre_state
+                    .is_some()
+                    .then(|| Self::sqlite_structural_state(&tx))
+                    .flatten();
+                structural_unchanged = pre_state.is_some() && pre_state == post_state;
+                let _ = tx.commit();
+            }
         }
         if checkpoint_after {
-            Self::checkpoint_wal_durable(&path, &db, restore_sync);
+            Self::checkpoint_rebuildable_markers(
+                &path,
+                &db,
+                restore_sync,
+                had_prior_wal,
+                structural_unchanged,
+            );
             let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
             let _ = db.set_db_config(
                 rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -10467,9 +10565,16 @@ impl<'a> AttestStore<'a> {
                 true,
             );
         }
+        let wal_path = format!("{path}-wal");
+        let mut had_prior_wal = true;
+        let mut structural_unchanged = false;
         if let Ok(tx) =
             rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
         {
+            had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+            let pre_state = (!had_prior_wal && checkpoint_after)
+                .then(|| Self::sqlite_structural_state(&tx))
+                .flatten();
             let _ = tx.execute(
                 "UPDATE sync_state SET last_materialized = MAX(COALESCE(last_materialized, 0), ?1) WHERE id = 1",
                 [serialized_at],
@@ -10501,10 +10606,21 @@ impl<'a> AttestStore<'a> {
                     );
                 }
             }
+            let post_state = pre_state
+                .is_some()
+                .then(|| Self::sqlite_structural_state(&tx))
+                .flatten();
+            structural_unchanged = pre_state.is_some() && pre_state == post_state;
             let _ = tx.commit();
         }
         if checkpoint_after {
-            Self::checkpoint_wal_durable(&path, &db, restore_sync);
+            Self::checkpoint_rebuildable_markers(
+                &path,
+                &db,
+                restore_sync,
+                had_prior_wal,
+                structural_unchanged,
+            );
             let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
             let _ = db.set_db_config(
                 rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -10583,7 +10699,7 @@ impl<'a> AttestStore<'a> {
             }
         };
         let (path, db, needs_schema_init, staged_tmp, _session_lock) =
-            self.open_db_rw_for_bulk_with_staging(true)?;
+            self.open_db_rw_for_bulk_with_staging(true, entries.len())?;
         // Defer WAL header sync from `COMMIT` to the single immediately
         // following `PRAGMA wal_checkpoint(TRUNCATE)` (with `synchronous =
         // NORMAL` restored) and disable autocheckpoint while `synchronous =
@@ -10651,9 +10767,10 @@ impl<'a> AttestStore<'a> {
         if entries.is_empty() {
             // No metadata rows to insert; `gate` still gets the open tx.
         } else if deletes.is_empty() && entries.len() >= 16 {
-            const CHUNK: usize = 64;
+            const CHUNK: usize = 128;
             let build_upsert_sql = |n: usize| -> String {
-                let mut sql = String::from(
+                let mut sql = String::with_capacity(256 + n * 48);
+                sql.push_str(
                     "INSERT INTO metadata (target_type, target_value, key, value, value_type, last_timestamp, is_git_ref, is_promised, promised_commit, source_ref) VALUES ",
                 );
                 for i in 0..n {
@@ -10674,12 +10791,14 @@ impl<'a> AttestStore<'a> {
                         b + 7,
                     );
                 }
-                sql.push_str(
-                    " ON CONFLICT(target_type, target_value, key) DO UPDATE \
-                     SET value = excluded.value, value_type = 'string', last_timestamp = excluded.last_timestamp, \
-                         is_git_ref = excluded.is_git_ref, is_promised = excluded.is_promised, \
-                         promised_commit = excluded.promised_commit, source_ref = NULL",
-                );
+                if !needs_schema_init {
+                    sql.push_str(
+                        " ON CONFLICT(target_type, target_value, key) DO UPDATE \
+                         SET value = excluded.value, value_type = 'string', last_timestamp = excluded.last_timestamp, \
+                             is_git_ref = excluded.is_git_ref, is_promised = excluded.is_promised, \
+                             promised_commit = excluded.promised_commit, source_ref = NULL",
+                    );
+                }
                 sql
             };
             let rows: Vec<(&Key, std::borrow::Cow<'_, str>, bool, bool)> = entries
@@ -10689,9 +10808,10 @@ impl<'a> AttestStore<'a> {
                     promised += usize::from(!here);
                     let inline = read
                         .get(oid)
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
-                        .filter(|s| s.len() <= inline_max)
-                        .map(|s| serde_json::to_string(&s))
+                        .and_then(|b| {
+                            let s = String::from_utf8_lossy(b);
+                            (s.len() <= inline_max).then(|| serde_json::to_string(s.as_ref()))
+                        })
                         .transpose()
                         .map_err(|e| GitError::Store(format!("encoding a value: {e}")))?;
                     let (value, git_ref) = match (inline, here) {
@@ -17659,7 +17779,7 @@ impl<'a> AttestStore<'a> {
     ) -> Result<bool, GitError> {
         let _s = vci_core::span!(debug, "vci.git_meta", op = "materialize.zero_change_tx");
         let (path, mut db, schema_init, _tmp, _session_lock) =
-            self.open_db_rw_for_bulk_with_staging(false)?;
+            self.open_db_rw_for_bulk_with_staging(false, 0)?;
         let e = |err| sql_err(&path, err);
         let defer_sync = store_sync_mode() == "NORMAL";
         db.pragma_update(None, "wal_autocheckpoint", 0).map_err(e)?;
