@@ -38,6 +38,7 @@ use crate::vitest::apply_env;
 const DIRECT_PROBE_ENV: &str = "VCI_RAILS_DIRECT_PROBE";
 const NATIVE_DIRECT_PROBE_ENV: &str = "VCI_RAILS_NATIVE_PROBE";
 const FAST_BUNDLE_ENV: &str = "VCI_RAILS_FAST_BUNDLE";
+const RAILS_BASE_RUBY_CACHE_BUCKET: &str = "rails-base-ruby-v1";
 const RAILS_DIRECT_PROBE_CACHE_BUCKET: &str = "rails-direct-probe-v2";
 const RAILS_FAST_BUNDLE_CACHE_BUCKET: &str = "rails-fast-bundle-v2";
 const RAILS_INODE_SHA256_CACHE_BUCKET: &str = "rails-so-sha256-v1";
@@ -628,6 +629,7 @@ pub(crate) struct DirectProbeInput<'a> {
 pub(crate) struct DirectProbeOutput {
     pub probe_line: String,
     pub deps: RailsLightDeps,
+    pub pending_base_cache: Option<PendingBaseRubyCache>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -653,6 +655,8 @@ struct DirectRubyOutput {
     precomputed_sha256s: BTreeMap<String, String>,
     #[serde(skip)]
     precomputed_stats: BTreeMap<String, StatFingerprint>,
+    #[serde(skip)]
+    ext_files_canonical: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -837,7 +841,7 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
     // Reuse XDG-first cached direct Ruby probe across fresh clones/worktrees
     // when ruby/env/database.yml/sqlite3 and loaded shared libs match fail-closed,
     // otherwise run a single `ruby --disable-gems` invocation.
-    let ruby_out = run_direct_ruby_cached(
+    let (ruby_out, pending_base_cache) = run_direct_ruby_cached_with_pending(
         input,
         &ruby_bin,
         &bundle_cfg,
@@ -1008,9 +1012,14 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         spec_file_stats: verified.spec_file_stats,
         precomputed_sha256s: ruby_out.precomputed_sha256s,
         precomputed_stats: ruby_out.precomputed_stats,
+        ext_files_canonical: ruby_out.ext_files_canonical,
     };
 
-    Some(DirectProbeOutput { probe_line, deps })
+    Some(DirectProbeOutput {
+        probe_line,
+        deps,
+        pending_base_cache,
+    })
 }
 
 fn direct_probe_disabled(env: &ChildEnv) -> bool {
@@ -1104,10 +1113,8 @@ fn parse_simple_bundle_config_file(
             let p = PathBuf::from(&val);
             cfg.path = Some(if p.is_absolute() {
                 p
-            } else if let Some(base) = base_dir {
-                base.as_std_path().join(p)
             } else {
-                return None;
+                base_dir?.as_std_path().join(p)
             });
         } else if key == "BUNDLE_PATH__SYSTEM" {
             if is_truthy_bundle_bool(&val)? {
@@ -1302,7 +1309,8 @@ fn parse_static_gemfile(content: &str, project_dir: &Utf8Path) -> Option<StaticG
             let arg = args[0].trim();
             let ver = if let Some(s) = parse_ruby_string(arg) {
                 s
-            } else if let Some(file_arg) = arg.strip_prefix("file:") {
+            } else {
+                let file_arg = arg.strip_prefix("file:")?;
                 let fname = parse_ruby_string(file_arg.trim())?;
                 if fname != ".ruby-version" {
                     return None;
@@ -1315,8 +1323,6 @@ fn parse_static_gemfile(content: &str, project_dir: &Utf8Path) -> Option<StaticG
                     .unwrap_or(rv)
                     .trim();
                 rv.to_owned()
-            } else {
-                return None;
             };
             // Only accept an exact numeric Ruby version (e.g. `3.4.9`); let
             // Bundler evaluate constraints like `~> 3.4` or patchlevels.
@@ -1378,10 +1384,8 @@ fn parse_static_gemfile(content: &str, project_dir: &Utf8Path) -> Option<StaticG
                                 autorequire = Some(vec![name.clone()]);
                             } else if let Some(s) = parse_ruby_string(val) {
                                 autorequire = Some(vec![s]);
-                            } else if let Some(arr) = parse_ruby_string_array(val) {
-                                autorequire = Some(arr);
                             } else {
-                                return None;
+                                autorequire = Some(parse_ruby_string_array(val)?);
                             }
                         }
                         "group" => {
@@ -1725,7 +1729,8 @@ fn parse_gemfile_lock(content: &str) -> Option<ParsedLockfile> {
                     specs_by_name.get_mut(cur_name)?[*cur_idx]
                         .deps
                         .push(dep_name.to_owned());
-                } else if let Some(spec_line) = line.strip_prefix("    ") {
+                } else {
+                    let spec_line = line.strip_prefix("    ")?;
                     if spec_line.starts_with(' ') {
                         return None;
                     }
@@ -1747,8 +1752,6 @@ fn parse_gemfile_lock(content: &str) -> Option<ParsedLockfile> {
                         deps: Vec::new(),
                     });
                     current_spec = Some((name.to_owned(), idx));
-                } else {
-                    return None;
                 }
             }
             Section::Platforms => {
@@ -2413,6 +2416,35 @@ impl RelocatablePath {
         Some(Self::Absolute(path.to_str()?.to_owned()))
     }
 
+    /// Fast-path of [`Self::from_path_with_roots`] when the caller guarantees
+    /// `path` is already canonicalized (e.g. from `std::fs::canonicalize`),
+    /// avoiding redundant `symlink_metadata` and `readlink` walks.
+    pub(crate) fn from_canonical_path_with_roots(
+        path: &Path,
+        roots: &RelocatableRoots<'_>,
+    ) -> Option<Self> {
+        if let Ok(rel) = path.strip_prefix(roots.project_dir) {
+            return Some(Self::Project(rel.to_str()?.to_owned()));
+        }
+        if roots.repo_root != roots.project_dir
+            && let Ok(rel) = path.strip_prefix(roots.repo_root)
+        {
+            return Some(Self::Repo(rel.to_str()?.to_owned()));
+        }
+        if let Some(canon_proj) = roots.canon_project()
+            && let Ok(rel) = path.strip_prefix(canon_proj)
+        {
+            return Some(Self::Project(rel.to_str()?.to_owned()));
+        }
+        if roots.repo_root != roots.project_dir
+            && let Some(canon_repo) = roots.canon_repo()
+            && let Ok(rel) = path.strip_prefix(canon_repo)
+        {
+            return Some(Self::Repo(rel.to_str()?.to_owned()));
+        }
+        Some(Self::Absolute(path.to_str()?.to_owned()))
+    }
+
     pub(crate) fn resolve(&self, project_dir: &Utf8Path, repo_root: &Utf8Path) -> PathBuf {
         match self {
             Self::Project(rel) if rel.is_empty() => project_dir.as_std_path().to_path_buf(),
@@ -2789,13 +2821,35 @@ pub(crate) fn collect_relocatable_tracked_files_parallel_with_roots(
     digest_dirs: &[Utf8PathBuf],
     precomputed_stats: Option<&BTreeMap<String, StatFingerprint>>,
 ) -> Option<Vec<RelocatableTrackedFile>> {
+    collect_relocatable_tracked_files_parallel_with_roots_hint(
+        items,
+        roots,
+        written_at_sec,
+        digest_dirs,
+        precomputed_stats,
+        false,
+    )
+}
+
+pub(crate) fn collect_relocatable_tracked_files_parallel_with_roots_hint(
+    items: &[(&Path, bool, Option<&str>)],
+    roots: &RelocatableRoots<'_>,
+    written_at_sec: i64,
+    digest_dirs: &[Utf8PathBuf],
+    precomputed_stats: Option<&BTreeMap<String, StatFingerprint>>,
+    paths_canonical: bool,
+) -> Option<Vec<RelocatableTrackedFile>> {
     if items.is_empty() {
         return Some(Vec::new());
     }
     let mut out: Vec<RelocatableTrackedFile> = Vec::with_capacity(items.len());
     let mut need_hash: Vec<(usize, &Path)> = Vec::new();
     for &(path, reject_symlinks, precomputed) in items {
-        let rpath = RelocatablePath::from_path_with_roots(path, roots)?;
+        let rpath = if paths_canonical {
+            RelocatablePath::from_canonical_path_with_roots(path, roots)?
+        } else {
+            RelocatablePath::from_path_with_roots(path, roots)?
+        };
         if reject_symlinks {
             let lmeta = std::fs::symlink_metadata(path).ok()?;
             if !lmeta.file_type().is_file() {
@@ -4210,6 +4264,250 @@ fn prewarm_sqlite_inproc_digests(
     }
 }
 
+/// Base-Ruby ELF + RbConfig + psych/libyaml metadata that depends only on the
+/// Ruby binary, `rbconfig.rb`, `/etc/ld.so.cache`, and base-Ruby shared
+/// libraries (independent of any project's `Gemfile`, `vendor/bundle`, or
+/// `sqlite3` gem). Shared across co-located `rails`/`rspec` projects and fresh
+/// clones via `rails-base-ruby-v1` + in-process singleflight.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BaseRubyProbeData {
+    ruby_version: String,
+    ruby_patchlevel: i64,
+    ruby_engine: String,
+    ruby_engine_version: String,
+    platform: String,
+    arch: String,
+    host_cpu: String,
+    host_os: String,
+    ruby_api_version: String,
+    minor_ver: String,
+    default_gem_dir: String,
+    yaml_version: String,
+    base_ext_files: Vec<String>,
+    base_loaded_sonames: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BaseRubyCacheEntry {
+    written_at_sec: i64,
+    ruby_canonical_path: String,
+    ruby_stat: StatFingerprint,
+    ld_so_cache_stat: StatFingerprint,
+    rbconfig: TrackedFileEntry,
+    base_ext_tracked: Vec<TrackedFileEntry>,
+    data: BaseRubyProbeData,
+}
+
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+pub(crate) struct PendingBaseRubyCache {
+    cache_dirs: Vec<Utf8PathBuf>,
+    cache_key: String,
+    ruby_canonical_path: String,
+    ruby_stat: StatFingerprint,
+    ld_so_cache_stat: StatFingerprint,
+    rbconfig_path: PathBuf,
+    data: BaseRubyProbeData,
+}
+
+impl PendingBaseRubyCache {
+    pub(crate) fn write(self) {
+        write_base_ruby_cache(
+            &self.cache_dirs,
+            &self.cache_key,
+            &self.ruby_canonical_path,
+            &self.ruby_stat,
+            &self.ld_so_cache_stat,
+            &self.rbconfig_path,
+            &self.data,
+        );
+    }
+}
+
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+struct BaseRubyResolved {
+    data: BaseRubyProbeData,
+    rbconfig_path: PathBuf,
+    rbconfig_stat: StatFingerprint,
+    base_ext_stats: BTreeMap<String, StatFingerprint>,
+    base_ext_sha256s: BTreeMap<String, String>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+enum BaseRubyFlightState {
+    InFlight,
+    Ready(Arc<BaseRubyResolved>),
+    Failed,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+type BaseRubyFlightKey = (String, String);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn stat_fingerprint_hash_key(st: &StatFingerprint) -> String {
+    let mut h = Sha256::new();
+    st.hash_into(&mut h);
+    hex::encode(h.finalize())
+}
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+type BaseRubyFlightSlot = Arc<(Mutex<BaseRubyFlightState>, Condvar)>;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+type BaseRubyFlightMap = Mutex<HashMap<BaseRubyFlightKey, BaseRubyFlightSlot>>;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn base_ruby_flight_map() -> &'static BaseRubyFlightMap {
+    static MAP: OnceLock<BaseRubyFlightMap> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct BaseRubyFlightGuard {
+    slot: BaseRubyFlightSlot,
+    completed: bool,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl BaseRubyFlightGuard {
+    fn complete(mut self, resolved: Option<Arc<BaseRubyResolved>>) {
+        let (lock, cv) = &*self.slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *st = match resolved {
+            Some(r) => BaseRubyFlightState::Ready(r),
+            None => BaseRubyFlightState::Failed,
+        };
+        cv.notify_all();
+        self.completed = true;
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for BaseRubyFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let (lock, cv) = &*self.slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*st, BaseRubyFlightState::InFlight) {
+                *st = BaseRubyFlightState::Failed;
+                cv.notify_all();
+            }
+        }
+    }
+}
+
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+fn base_ruby_cache_key(ruby_bin: &NativeBinaryIdentity) -> String {
+    let mut h = Sha256::new();
+    h.update(b"vci-rails-base-ruby-v1\0");
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(b"\0");
+    h.update(std::env::consts::ARCH.as_bytes());
+    h.update(b"\0");
+    ruby_bin.hash_into(&mut h);
+    hex::encode(h.finalize())
+}
+
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+fn read_base_ruby_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    ruby_bin: &NativeBinaryIdentity,
+    ld_so_cache_stat: &StatFingerprint,
+) -> Option<BaseRubyResolved> {
+    let entry = read_checked_cache::<BaseRubyCacheEntry>(dirs, key)?;
+    if entry.ruby_canonical_path != ruby_bin.canonical_path || entry.ruby_stat != ruby_bin.stat {
+        return None;
+    }
+    if entry.ld_so_cache_stat != *ld_so_cache_stat {
+        return None;
+    }
+    if entry.base_ext_tracked.len() != entry.data.base_ext_files.len() {
+        return None;
+    }
+    if !verify_tracked_file(&entry.rbconfig, entry.written_at_sec, false) {
+        return None;
+    }
+    let mut base_ext_stats = BTreeMap::new();
+    let mut base_ext_sha256s = BTreeMap::new();
+    for tf in &entry.base_ext_tracked {
+        if !verify_tracked_file(tf, entry.written_at_sec, false) {
+            return None;
+        }
+        base_ext_stats.insert(tf.path.clone(), tf.stat.clone());
+        if let Some(sha) = tf.sha256.as_ref() {
+            base_ext_sha256s.insert(tf.path.clone(), sha.clone());
+        }
+    }
+    Some(BaseRubyResolved {
+        data: entry.data,
+        rbconfig_path: PathBuf::from(&entry.rbconfig.path),
+        rbconfig_stat: entry.rbconfig.stat,
+        base_ext_stats,
+        base_ext_sha256s,
+    })
+}
+
+fn write_base_ruby_cache(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    ruby_canonical_path: &str,
+    ruby_stat: &StatFingerprint,
+    ld_so_cache_stat: &StatFingerprint,
+    rbconfig_path: &Path,
+    data: &BaseRubyProbeData,
+) {
+    if dirs.is_empty() {
+        return;
+    }
+    let written_at_sec = current_unix_secs();
+    let Some(rbconfig) = collect_tracked_file_at(rbconfig_path, false, written_at_sec) else {
+        return;
+    };
+    let mut base_ext_tracked = Vec::with_capacity(data.base_ext_files.len());
+    for p in &data.base_ext_files {
+        let Some(tf) = collect_tracked_file_at(Path::new(p), false, written_at_sec) else {
+            return;
+        };
+        base_ext_tracked.push(tf);
+    }
+    let entry = BaseRubyCacheEntry {
+        written_at_sec,
+        ruby_canonical_path: ruby_canonical_path.to_owned(),
+        ruby_stat: ruby_stat.clone(),
+        ld_so_cache_stat: ld_so_cache_stat.clone(),
+        rbconfig,
+        base_ext_tracked,
+        data: data.clone(),
+    };
+    write_checked_cache(dirs, key, &entry);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn verify_base_ruby_resolved_on_disk(resolved: &BaseRubyResolved) -> bool {
+    if stat_fingerprint(&resolved.rbconfig_path).as_ref() != Some(&resolved.rbconfig_stat) {
+        return false;
+    }
+    if resolved.base_ext_stats.len() != resolved.data.base_ext_files.len() {
+        return false;
+    }
+    for (p, expected) in &resolved.base_ext_stats {
+        if stat_fingerprint(Path::new(p)).as_ref() != Some(expected) {
+            return false;
+        }
+    }
+    true
+}
+
 fn native_direct_probe_disabled(env: &ChildEnv) -> bool {
     env_var_pub(env, NATIVE_DIRECT_PROBE_ENV).is_some_and(|v| {
         let s = v.to_string_lossy();
@@ -4312,6 +4610,8 @@ mod native_ruby_elf {
         }
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) struct Elf64<'a> {
         bytes: &'a [u8],
         loads: Vec<LoadSeg>,
@@ -4327,6 +4627,8 @@ mod native_ruby_elf {
         dynstr_size: usize,
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     impl<'a> Elf64<'a> {
         pub(super) fn parse(bytes: &'a [u8]) -> Option<Self> {
             if bytes.len() < 64 {
@@ -4648,6 +4950,7 @@ mod native_ruby_elf {
     struct Elf64File {
         file: std::fs::File,
         file_len: usize,
+        stat: StatFingerprint,
         loads: Vec<LoadSeg>,
         interp: Option<String>,
         soname: Option<String>,
@@ -4657,6 +4960,20 @@ mod native_ruby_elf {
         dynsym: Vec<u8>,
         dynsym_entsize: usize,
         dynstr: Vec<u8>,
+    }
+
+    fn stat_fingerprint_from_meta_unix(meta: &std::fs::Metadata) -> StatFingerprint {
+        use std::os::unix::fs::MetadataExt as _;
+        StatFingerprint {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: u32::try_from(meta.ctime_nsec()).unwrap_or(0),
+            mode: meta.mode(),
+        }
     }
 
     fn read_exact_at(file: &std::fs::File, off: u64, len: usize) -> Option<Vec<u8>> {
@@ -4678,7 +4995,9 @@ mod native_ruby_elf {
     impl Elf64File {
         fn open(path: &Path, need_dynsym: bool) -> Option<Self> {
             let file = std::fs::File::open(path).ok()?;
-            let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+            let meta = file.metadata().ok()?;
+            let stat = stat_fingerprint_from_meta_unix(&meta);
+            let file_len = usize::try_from(meta.len()).ok()?;
             if file_len < 64 {
                 return None;
             }
@@ -4739,6 +5058,7 @@ mod native_ruby_elf {
             let mut elf = Elf64File {
                 file,
                 file_len,
+                stat,
                 loads,
                 interp,
                 soname: None,
@@ -4922,6 +5242,85 @@ mod native_ruby_elf {
             None
         }
 
+        fn any_dynsym_name<F: Fn(&str) -> bool>(&self, pred: F) -> bool {
+            if self.dynsym_entsize == 0 {
+                return false;
+            }
+            let mut cur = 0usize;
+            while cur + self.dynsym_entsize <= self.dynsym.len() {
+                let Some(st_name) =
+                    read_u32_le(&self.dynsym, cur).and_then(|v| usize::try_from(v).ok())
+                else {
+                    break;
+                };
+                cur += self.dynsym_entsize;
+                if let Some(name) = read_cstr(&self.dynstr, st_name, 256)
+                    && pred(name)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        /// Targeted `pread` version of `Elf64::read_static_sqlite_loaded_version`:
+        /// reads only `Init_sqlite3_native`'s body + `sqlite3_libversion`'s stub
+        /// instead of reading the entire 1–2 MiB `sqlite3_native.so` on the
+        /// `vci plan` critical path.
+        fn read_static_sqlite_loaded_version(&self) -> Option<String> {
+            let init = self.find_dynsym("Init_sqlite3_native")?;
+            if init.sym_type() != STT_FUNC {
+                return None;
+            }
+            let sz = usize::try_from(init.st_size).ok()?;
+            if !(32..=16_384).contains(&sz) {
+                return None;
+            }
+            let off = self.vaddr_to_offset(init.st_value, sz)?;
+            let code = read_exact_at(&self.file, off as u64, sz)?;
+            let mut found: Option<String> = None;
+            for pos in 16..code.len().saturating_sub(7) {
+                if &code[pos..pos + 3] != b"\x48\x8d\x35" {
+                    continue;
+                }
+                let disp = read_i32_le(&code, pos + 3)?;
+                let next_rip = init.st_value.checked_add((pos + 7) as u64)?;
+                let str_vaddr = next_rip.checked_add_signed(i64::from(disp))?;
+                if self.read_cstr_at_vaddr(str_vaddr, 64).as_deref()
+                    != Some("SQLITE_LOADED_VERSION")
+                {
+                    continue;
+                }
+                let libver_vaddr = if pos >= 16
+                    && code[pos - 16] == 0xe8
+                    && &code[pos - 11..pos - 8] == b"\x48\x89\xc7"
+                    && code[pos - 8] == 0xe8
+                    && &code[pos - 3..pos] == b"\x48\x89\xc2"
+                {
+                    let rel = read_i32_le(&code, pos - 15)?;
+                    let call_end = init.st_value.checked_add((pos - 11) as u64)?;
+                    call_end.checked_add_signed(i64::from(rel))?
+                } else if pos >= 17
+                    && code[pos - 17] == 0xe8
+                    && &code[pos - 12..pos - 9] == b"\x48\x89\xc7"
+                    && &code[pos - 9..pos - 7] == b"\xff\x15"
+                    && &code[pos - 3..pos] == b"\x48\x89\xc2"
+                {
+                    let rel = read_i32_le(&code, pos - 16)?;
+                    let call_end = init.st_value.checked_add((pos - 12) as u64)?;
+                    call_end.checked_add_signed(i64::from(rel))?
+                } else {
+                    return None;
+                };
+                let ver = self.read_x86_64_lea_rip_ret_cstr(libver_vaddr)?;
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(ver);
+            }
+            found
+        }
+
         fn read_cstr_at_vaddr(&self, vaddr: u64, max_len: usize) -> Option<String> {
             let off = self.vaddr_to_offset(vaddr, 1)?;
             let want = max_len.min(self.file_len.saturating_sub(off));
@@ -5073,23 +5472,52 @@ mod native_ruby_elf {
         Some(PathBuf::from(replaced))
     }
 
-    pub(super) fn resolve_soname(
+    fn canonicalize_cached(path: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> Option<PathBuf> {
+        if let Some(hit) = cache.get(path) {
+            return Some(hit.clone());
+        }
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && !parent.as_os_str().is_empty()
+            && let Ok(lmeta) = std::fs::symlink_metadata(path)
+            && !lmeta.file_type().is_symlink()
+        {
+            let canon_parent = if let Some(cp) = cache.get(parent) {
+                cp.clone()
+            } else {
+                let cp = std::fs::canonicalize(parent).ok()?;
+                cache.insert(parent.to_path_buf(), cp.clone());
+                cp
+            };
+            let full = canon_parent.join(name);
+            cache.insert(path.to_path_buf(), full.clone());
+            return Some(full);
+        }
+        let canon = std::fs::canonicalize(path).ok()?;
+        cache.insert(path.to_path_buf(), canon.clone());
+        Some(canon)
+    }
+
+    pub(super) fn resolve_soname_cached(
         soname: &str,
         origin_dir: &Path,
         rpaths: &[&str],
         runpaths: &[&str],
         ld_cache: &LdSoCache,
+        canon_cache: &mut HashMap<PathBuf, PathBuf>,
     ) -> Option<PathBuf> {
         if soname.contains('/') {
             let p = Path::new(soname);
-            return p.is_file().then(|| std::fs::canonicalize(p).ok()).flatten();
+            return p
+                .is_file()
+                .then(|| canonicalize_cached(p, canon_cache))
+                .flatten();
         }
         if runpaths.is_empty() {
             for rp in rpaths {
                 let dir = expand_origin(rp, origin_dir)?;
                 let cand = dir.join(soname);
                 if cand.is_file() {
-                    return std::fs::canonicalize(&cand).ok();
+                    return canonicalize_cached(&cand, canon_cache);
                 }
             }
         }
@@ -5097,20 +5525,20 @@ mod native_ruby_elf {
             let dir = expand_origin(rp, origin_dir)?;
             let cand = dir.join(soname);
             if cand.is_file() {
-                return std::fs::canonicalize(&cand).ok();
+                return canonicalize_cached(&cand, canon_cache);
             }
         }
         if let Some(entry) = ld_cache.lookup(soname) {
             // Fail closed if ld.so.cache had a glibc-hwcaps override for this soname.
             let cached = entry?;
             if cached.is_file() {
-                return std::fs::canonicalize(cached).ok();
+                return canonicalize_cached(cached, canon_cache);
             }
         }
         for d in DEFAULT_LIB_DIRS {
             let cand = Path::new(d).join(soname);
             if cand.is_file() {
-                return std::fs::canonicalize(&cand).ok();
+                return canonicalize_cached(&cand, canon_cache);
             }
         }
         None
@@ -5463,6 +5891,597 @@ mod native_ruby_elf {
         None
     }
 
+    type DynMeta = (
+        Option<String>,
+        Option<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+    );
+
+    fn probe_base_ruby(
+        ruby_bin: &NativeBinaryIdentity,
+        ld_cache: &LdSoCache,
+    ) -> Result<BaseRubyResolved, &'static str> {
+        let mut canon_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let ruby_path = Path::new(&ruby_bin.canonical_path);
+        let Some(ruby_bin_dir) = ruby_path.parent() else {
+            return Err("ruby_path_parent");
+        };
+        if ruby_bin_dir.file_name() != Some(OsStr::new("bin")) {
+            return Err("ruby_not_in_bin");
+        }
+        let Some(ruby_prefix) = ruby_bin_dir.parent() else {
+            return Err("ruby_prefix");
+        };
+        let Some(ruby_elf) = Elf64File::open(ruby_path, false) else {
+            return Err("ruby_elf_parse");
+        };
+        let ruby_rpaths = ruby_elf.rpaths_refs();
+        let ruby_runpaths = ruby_elf.runpaths_refs();
+
+        // Resolve libruby.so if dynamically linked; otherwise read symbols from ruby itself.
+        let libruby_soname = ruby_elf
+            .needed
+            .iter()
+            .map(String::as_str)
+            .find(|s| s.starts_with("libruby.so") || s.starts_with("libruby-"));
+        let libruby_owned: Option<(String, PathBuf, Elf64File)> =
+            if let Some(soname) = libruby_soname {
+                let Some(p) = resolve_soname_cached(
+                    soname,
+                    ruby_bin_dir,
+                    &ruby_rpaths,
+                    &ruby_runpaths,
+                    ld_cache,
+                    &mut canon_cache,
+                ) else {
+                    return Err("libruby_resolve");
+                };
+                let Some(e) = Elf64File::open(&p, true) else {
+                    return Err("libruby_elf_parse");
+                };
+                Some((soname.to_owned(), p, e))
+            } else {
+                None
+            };
+        let ruby_sym_elf = if libruby_owned.is_none() {
+            match Elf64File::open(ruby_path, true) {
+                Some(e) => Some(e),
+                None => return Err("ruby_sym_elf_parse"),
+            }
+        } else {
+            None
+        };
+        let sym_elf = libruby_owned
+            .as_ref()
+            .map(|(_, _, e)| e)
+            .or(ruby_sym_elf.as_ref())
+            .unwrap();
+
+        let Some(ver_sym) = sym_elf
+            .find_dynsym("ruby_version")
+            .filter(|s| s.sym_type() == STT_OBJECT)
+        else {
+            return Err("sym_ruby_version");
+        };
+        let Some(ruby_version) = sym_elf.read_cstr_at_vaddr(ver_sym.st_value, 64) else {
+            return Err("read_ruby_version");
+        };
+        if !is_dotted_version(&ruby_version, 3, 3) {
+            return Err("bad_ruby_version");
+        }
+        let Some(pl_sym) = sym_elf
+            .find_dynsym("ruby_patchlevel")
+            .filter(|s| s.sym_type() == STT_OBJECT)
+        else {
+            return Err("sym_ruby_patchlevel");
+        };
+        let Some(ruby_patchlevel) = sym_elf.read_i32_at_vaddr(pl_sym.st_value) else {
+            return Err("read_ruby_patchlevel");
+        };
+        let Some(eng_sym) = sym_elf
+            .find_dynsym("ruby_engine")
+            .filter(|s| s.sym_type() == STT_OBJECT)
+        else {
+            return Err("sym_ruby_engine");
+        };
+        let Some(ruby_engine) = sym_elf.read_cstr_at_vaddr(eng_sym.st_value, 64) else {
+            return Err("read_ruby_engine");
+        };
+        if ruby_engine != "ruby" {
+            return Err("non_mri_engine");
+        }
+        let Some(plat_sym) = sym_elf
+            .find_dynsym("ruby_platform")
+            .filter(|s| s.sym_type() == STT_OBJECT)
+        else {
+            return Err("sym_ruby_platform");
+        };
+        let Some(ruby_platform) = sym_elf.read_cstr_at_vaddr(plat_sym.st_value, 128) else {
+            return Err("read_ruby_platform");
+        };
+
+        let mut ver_parts = ruby_version.split('.');
+        let Some(major) = ver_parts.next() else {
+            return Err("bad_ruby_version");
+        };
+        let Some(minor) = ver_parts.next() else {
+            return Err("bad_ruby_version");
+        };
+        let Some(teeny) = ver_parts.next() else {
+            return Err("bad_ruby_version");
+        };
+        let api_ver = format!("{major}.{minor}.0");
+        let minor_ver = format!("{major}.{minor}");
+
+        let rbconfig_path = ruby_prefix
+            .join("lib")
+            .join("ruby")
+            .join(&api_ver)
+            .join(&ruby_platform)
+            .join("rbconfig.rb");
+        let Some(rbconfig_stat) = stat_fingerprint(&rbconfig_path) else {
+            return Err("rbconfig_missing");
+        };
+        if (rbconfig_stat.mode & 0o170000) != 0o100000 {
+            return Err("rbconfig_missing");
+        }
+        let Some(rbcfg) = ParsedRbConfig::parse(&rbconfig_path) else {
+            return Err("rbconfig_parse");
+        };
+        let Some(cfg_major) = rbcfg.get_expanded("MAJOR") else {
+            return Err("rbconfig_major");
+        };
+        let Some(cfg_minor) = rbcfg.get_expanded("MINOR") else {
+            return Err("rbconfig_minor");
+        };
+        let Some(cfg_teeny) = rbcfg.get_expanded("TEENY") else {
+            return Err("rbconfig_teeny");
+        };
+        let Some(cfg_patchlevel) = rbcfg.get_expanded("PATCHLEVEL") else {
+            return Err("rbconfig_patchlevel");
+        };
+        let Some(arch) = rbcfg.get_expanded("arch") else {
+            return Err("rbconfig_arch");
+        };
+        let Some(host_cpu) = rbcfg.get_expanded("host_cpu") else {
+            return Err("rbconfig_host_cpu");
+        };
+        let Some(host_os) = rbcfg.get_expanded("host_os") else {
+            return Err("rbconfig_host_os");
+        };
+        let Some(cfg_api_ver) = rbcfg.get_expanded("ruby_version") else {
+            return Err("rbconfig_api_ver");
+        };
+        let Some(rubylibprefix) = rbcfg.get_expanded("rubylibprefix") else {
+            return Err("rbconfig_rubylibprefix");
+        };
+        let Some(rubyarchdir) = rbcfg.get_expanded("rubyarchdir") else {
+            return Err("rbconfig_rubyarchdir");
+        };
+        let Some(libdir) = rbcfg.get_expanded("libdir") else {
+            return Err("rbconfig_libdir");
+        };
+        let Some(libruby_cfg_name) = rbcfg.get_expanded("LIBRUBY") else {
+            return Err("rbconfig_libruby");
+        };
+        let Some(enable_shared) = rbcfg.get_expanded("ENABLE_SHARED") else {
+            return Err("rbconfig_enable_shared");
+        };
+        let Some(ruby_search_path) = rbcfg.get_expanded("RUBY_SEARCH_PATH") else {
+            return Err("rbconfig_search_path");
+        };
+
+        // Cross-check ELF symbols against rbconfig.rb.
+        if cfg_major != major
+            || cfg_minor != minor
+            || cfg_teeny != teeny
+            || cfg_patchlevel.parse::<i32>().ok() != Some(ruby_patchlevel)
+            || arch != ruby_platform
+            || cfg_api_ver != api_ver
+            || !ruby_search_path.is_empty()
+            || rubylibprefix.is_empty()
+            || rubyarchdir.is_empty()
+        {
+            return Err("rbconfig_mismatch");
+        }
+        let shared_yes = enable_shared == "yes";
+        if shared_yes != libruby_owned.is_some() {
+            return Err("enable_shared_mismatch");
+        }
+        if let Some((_, ref lr_canon, _)) = libruby_owned {
+            let cfg_lr = Path::new(&libdir).join(&libruby_cfg_name);
+            let Some(cfg_lr_canon) = canonicalize_cached(&cfg_lr, &mut canon_cache) else {
+                return Err("cfg_libruby_canon");
+            };
+            if &cfg_lr_canon != lr_canon {
+                return Err("cfg_libruby_mismatch");
+            }
+        }
+
+        let default_gem_dir = Path::new(&rubylibprefix)
+            .join("gems")
+            .join(&api_ver)
+            .to_string_lossy()
+            .into_owned();
+
+        // Inspect psych.so -> libyaml for yamlVersion.
+        let psych_path = Path::new(&rubyarchdir).join("psych.so");
+        let Some(psych_canon) = canonicalize_cached(&psych_path, &mut canon_cache) else {
+            return Err("psych_canon");
+        };
+        let Some(psych_elf) = Elf64File::open(&psych_canon, false) else {
+            return Err("psych_elf_parse");
+        };
+        let psych_rpaths = psych_elf.rpaths_refs();
+        let psych_runpaths = psych_elf.runpaths_refs();
+        let Some(yaml_soname) = psych_elf
+            .needed
+            .iter()
+            .find(|s| s.starts_with("libyaml-") || s.starts_with("libyaml.so"))
+            .cloned()
+        else {
+            return Err("psych_no_libyaml");
+        };
+        let Some(yaml_path) = resolve_soname_cached(
+            &yaml_soname,
+            psych_canon.parent().unwrap_or_else(|| Path::new("/")),
+            &psych_rpaths,
+            &psych_runpaths,
+            ld_cache,
+            &mut canon_cache,
+        ) else {
+            return Err("libyaml_resolve");
+        };
+        let Some(yaml_elf) = Elf64File::open(&yaml_path, true) else {
+            return Err("libyaml_elf_parse");
+        };
+        let Some(yvs_sym) = yaml_elf
+            .find_dynsym("yaml_get_version_string")
+            .filter(|s| s.sym_type() == STT_FUNC)
+        else {
+            return Err("libyaml_sym");
+        };
+        let Some(yaml_ver) = yaml_elf.read_x86_64_lea_rip_ret_cstr(yvs_sym.st_value) else {
+            return Err("libyaml_decode");
+        };
+        if !is_dotted_version(&yaml_ver, 3, 3) {
+            return Err("libyaml_bad_ver");
+        }
+        if let Some(yv_sym) = yaml_elf
+            .find_dynsym("yaml_get_version")
+            .filter(|s| s.sym_type() == STT_FUNC)
+            && let Some((maj, min, pat)) = yaml_elf.read_x86_64_yaml_get_version(yv_sym.st_value)
+            && format!("{maj}.{min}.{pat}") != yaml_ver
+        {
+            return Err("libyaml_ver_mismatch");
+        }
+
+        // Collect complete transitive DT_NEEDED + PT_INTERP + boot extensions for base Ruby.
+        let mut ext_set: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut loaded_sonames: BTreeSet<String> = BTreeSet::new();
+        let mut queue: VecDeque<PathBuf> = VecDeque::new();
+        let mut base_ext_stats: BTreeMap<String, StatFingerprint> = BTreeMap::new();
+
+        let enqueue_lib = |p: PathBuf,
+                           ext_set: &mut BTreeSet<PathBuf>,
+                           visited: &mut BTreeSet<PathBuf>,
+                           queue: &mut VecDeque<PathBuf>| {
+            ext_set.insert(p.clone());
+            if visited.insert(p.clone()) {
+                queue.push_back(p);
+            }
+        };
+
+        // Seed from ruby executable (do not include ruby binary itself in ext_files).
+        if let Some(ref interp) = ruby_elf.interp {
+            let ip = Path::new(interp);
+            if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
+                loaded_sonames.insert(name.to_owned());
+            }
+            if let Some(ic) = canonicalize_cached(ip, &mut canon_cache) {
+                if let Some(st) = stat_fingerprint(&ic) {
+                    base_ext_stats.insert(ic.to_string_lossy().into_owned(), st);
+                }
+                ext_set.insert(ic);
+            }
+        }
+        // Reuse already-resolved libruby and libyaml instead of resolving them again.
+        let mut mem_meta: HashMap<PathBuf, DynMeta> = HashMap::new();
+        if let Some((lr_needed, lr_path, le)) = libruby_owned {
+            loaded_sonames.insert(lr_needed);
+            if let Some(ref sn) = le.soname {
+                loaded_sonames.insert(sn.clone());
+            }
+            base_ext_stats.insert(lr_path.to_string_lossy().into_owned(), le.stat);
+            mem_meta.insert(
+                lr_path.clone(),
+                (le.interp, le.soname, le.needed, le.rpaths, le.runpaths),
+            );
+            enqueue_lib(lr_path, &mut ext_set, &mut visited, &mut queue);
+        }
+        for soname in &ruby_elf.needed {
+            if soname.starts_with("linux-vdso.so") || loaded_sonames.contains(soname) {
+                continue;
+            }
+            let Some(resolved) = resolve_soname_cached(
+                soname,
+                ruby_bin_dir,
+                &ruby_rpaths,
+                &ruby_runpaths,
+                ld_cache,
+                &mut canon_cache,
+            ) else {
+                return Err("ruby_needed_resolve");
+            };
+            loaded_sonames.insert(soname.clone());
+            enqueue_lib(resolved, &mut ext_set, &mut visited, &mut queue);
+        }
+
+        // Boot encoding extensions + psych.so + libyaml.
+        for boot_ext in [
+            Path::new(&rubyarchdir).join("enc").join("encdb.so"),
+            Path::new(&rubyarchdir)
+                .join("enc")
+                .join("trans")
+                .join("transdb.so"),
+        ] {
+            if let Some(canon) = canonicalize_cached(&boot_ext, &mut canon_cache) {
+                enqueue_lib(canon, &mut ext_set, &mut visited, &mut queue);
+            }
+        }
+        base_ext_stats.insert(psych_canon.to_string_lossy().into_owned(), psych_elf.stat);
+        enqueue_lib(psych_canon.clone(), &mut ext_set, &mut visited, &mut queue);
+        mem_meta.insert(
+            psych_canon,
+            (
+                psych_elf.interp,
+                psych_elf.soname,
+                psych_elf.needed,
+                psych_elf.rpaths,
+                psych_elf.runpaths,
+            ),
+        );
+        loaded_sonames.insert(yaml_soname);
+        if let Some(ref sn) = yaml_elf.soname {
+            loaded_sonames.insert(sn.clone());
+        }
+        base_ext_stats.insert(yaml_path.to_string_lossy().into_owned(), yaml_elf.stat);
+        enqueue_lib(yaml_path.clone(), &mut ext_set, &mut visited, &mut queue);
+        mem_meta.insert(
+            yaml_path,
+            (
+                yaml_elf.interp,
+                yaml_elf.soname,
+                yaml_elf.needed,
+                yaml_elf.rpaths,
+                yaml_elf.runpaths,
+            ),
+        );
+
+        while let Some(cur_path) = queue.pop_front() {
+            let (interp, soname, needed, rpaths, runpaths) =
+                if let Some(m) = mem_meta.remove(&cur_path) {
+                    m
+                } else {
+                    let Some(e) = Elf64File::open(&cur_path, false) else {
+                        return Err("dep_elf_parse");
+                    };
+                    base_ext_stats.insert(cur_path.to_string_lossy().into_owned(), e.stat);
+                    (e.interp, e.soname, e.needed, e.rpaths, e.runpaths)
+                };
+            if let Some(sn) = soname {
+                loaded_sonames.insert(sn);
+            }
+            if let Some(ref interp) = interp {
+                let ip = Path::new(interp);
+                if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
+                    loaded_sonames.insert(name.to_owned());
+                }
+                if let Some(ic) = canonicalize_cached(ip, &mut canon_cache) {
+                    let ic_s = ic.to_string_lossy().into_owned();
+                    if !base_ext_stats.contains_key(&ic_s)
+                        && let Some(st) = stat_fingerprint(&ic)
+                    {
+                        base_ext_stats.insert(ic_s, st);
+                    }
+                    ext_set.insert(ic);
+                }
+            }
+            let origin = cur_path.parent().unwrap_or_else(|| Path::new("/"));
+            let rpaths_refs: Vec<&str> = rpaths.iter().map(String::as_str).collect();
+            let runpaths_refs: Vec<&str> = runpaths.iter().map(String::as_str).collect();
+            for dep_soname in &needed {
+                if dep_soname.starts_with("linux-vdso.so") || loaded_sonames.contains(dep_soname) {
+                    continue;
+                }
+                let Some(resolved) = resolve_soname_cached(
+                    dep_soname,
+                    origin,
+                    &rpaths_refs,
+                    &runpaths_refs,
+                    ld_cache,
+                    &mut canon_cache,
+                ) else {
+                    return Err("dep_needed_resolve");
+                };
+                loaded_sonames.insert(dep_soname.clone());
+                enqueue_lib(resolved, &mut ext_set, &mut visited, &mut queue);
+            }
+        }
+
+        let base_ext_files: Vec<String> = ext_set
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let base_loaded_sonames: Vec<String> = loaded_sonames.into_iter().collect();
+
+        Ok(BaseRubyResolved {
+            data: BaseRubyProbeData {
+                ruby_version: ruby_version.clone(),
+                ruby_patchlevel: i64::from(ruby_patchlevel),
+                ruby_engine,
+                ruby_engine_version: ruby_version,
+                platform: ruby_platform,
+                arch,
+                host_cpu,
+                host_os,
+                ruby_api_version: api_ver,
+                minor_ver,
+                default_gem_dir,
+                yaml_version: yaml_ver,
+                base_ext_files,
+                base_loaded_sonames,
+            },
+            rbconfig_path,
+            rbconfig_stat,
+            base_ext_stats,
+            base_ext_sha256s: BTreeMap::new(),
+        })
+    }
+
+    fn resolve_base_ruby_cached(
+        input: &DirectProbeInput<'_>,
+        ruby_bin: &NativeBinaryIdentity,
+        ld_so_cache_stat: &StatFingerprint,
+    ) -> Result<
+        (
+            Arc<BaseRubyResolved>,
+            Option<PendingBaseRubyCache>,
+            &'static str,
+        ),
+        &'static str,
+    > {
+        let cache_disabled = probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE");
+        if cache_disabled {
+            let Some(ld_cache) = LdSoCache::load_default() else {
+                return Err("ld_cache_parse");
+            };
+            let resolved = probe_base_ruby(ruby_bin, &ld_cache)?;
+            return Ok((Arc::new(resolved), None, "hit_elf"));
+        }
+
+        let cache_key = base_ruby_cache_key(ruby_bin);
+        let ld_key = stat_fingerprint_hash_key(ld_so_cache_stat);
+        let flight_key = (cache_key.clone(), ld_key);
+
+        let (slot, is_owner, already_ready) = {
+            let mut map = base_ruby_flight_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match map.get(&flight_key) {
+                Some(existing) => {
+                    let (lock, _) = &**existing;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    match &*st {
+                        BaseRubyFlightState::Ready(r) => {
+                            (Arc::clone(existing), false, Some(Arc::clone(r)))
+                        }
+                        BaseRubyFlightState::Failed => {
+                            *st = BaseRubyFlightState::InFlight;
+                            (Arc::clone(existing), true, None)
+                        }
+                        BaseRubyFlightState::InFlight => (Arc::clone(existing), false, None),
+                    }
+                }
+                None => {
+                    let new_slot =
+                        Arc::new((Mutex::new(BaseRubyFlightState::InFlight), Condvar::new()));
+                    map.insert(flight_key.clone(), Arc::clone(&new_slot));
+                    (new_slot, true, None)
+                }
+            }
+        };
+
+        if let Some(ready) = already_ready {
+            if verify_base_ruby_resolved_on_disk(&ready) {
+                return Ok((ready, None, "hit_inproc"));
+            }
+            // Underlying rbconfig.rb or base .so changed in-process: fail closed and re-probe.
+            let Some(ld_cache) = LdSoCache::load_default() else {
+                return Err("ld_cache_parse");
+            };
+            let resolved = Arc::new(probe_base_ruby(ruby_bin, &ld_cache)?);
+            let cache_dirs = rails_xdg_cache_dirs(
+                input.project_dir,
+                input.raw_project_dir,
+                input.env,
+                RAILS_BASE_RUBY_CACHE_BUCKET,
+            );
+            let pending = (!cache_dirs.is_empty()).then(|| PendingBaseRubyCache {
+                cache_dirs,
+                cache_key,
+                ruby_canonical_path: ruby_bin.canonical_path.clone(),
+                ruby_stat: ruby_bin.stat.clone(),
+                ld_so_cache_stat: ld_so_cache_stat.clone(),
+                rbconfig_path: resolved.rbconfig_path.clone(),
+                data: resolved.data.clone(),
+            });
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = BaseRubyFlightState::Ready(Arc::clone(&resolved));
+            cv.notify_all();
+            return Ok((resolved, pending, "hit_elf"));
+        }
+
+        if !is_owner {
+            let (lock, cv) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while matches!(*st, BaseRubyFlightState::InFlight) {
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            if let BaseRubyFlightState::Ready(r) = &*st {
+                return Ok((Arc::clone(r), None, "hit_inproc"));
+            }
+            return Err("base_ruby_flight_failed");
+        }
+
+        let guard = BaseRubyFlightGuard {
+            slot,
+            completed: false,
+        };
+        let cache_dirs = rails_xdg_cache_dirs(
+            input.project_dir,
+            input.raw_project_dir,
+            input.env,
+            RAILS_BASE_RUBY_CACHE_BUCKET,
+        );
+        if !cache_dirs.is_empty()
+            && let Some(hit) =
+                read_base_ruby_cache(&cache_dirs, &cache_key, ruby_bin, ld_so_cache_stat)
+        {
+            let arc = Arc::new(hit);
+            guard.complete(Some(Arc::clone(&arc)));
+            return Ok((arc, None, "hit_cache"));
+        }
+
+        let Some(ld_cache) = LdSoCache::load_default() else {
+            guard.complete(None);
+            return Err("ld_cache_parse");
+        };
+        let resolved = match probe_base_ruby(ruby_bin, &ld_cache) {
+            Ok(r) => Arc::new(r),
+            Err(reason) => {
+                guard.complete(None);
+                return Err(reason);
+            }
+        };
+        // Wake waiting co-located sibling probes immediately before deferring disk write.
+        guard.complete(Some(Arc::clone(&resolved)));
+        let pending = (!cache_dirs.is_empty()).then(|| PendingBaseRubyCache {
+            cache_dirs,
+            cache_key,
+            ruby_canonical_path: ruby_bin.canonical_path.clone(),
+            ruby_stat: ruby_bin.stat.clone(),
+            ld_so_cache_stat: ld_so_cache_stat.clone(),
+            rbconfig_path: resolved.rbconfig_path.clone(),
+            data: resolved.data.clone(),
+        });
+        Ok((resolved, pending, "hit_elf"))
+    }
+
     pub(super) fn try_probe(
         input: &DirectProbeInput<'_>,
         ruby_bin: &NativeBinaryIdentity,
@@ -5470,7 +6489,7 @@ mod native_ruby_elf {
         sqlite_autoreq: bool,
         sqlite_candidates: &str,
         skip_db: bool,
-    ) -> Option<DirectRubyOutput> {
+    ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
         let _s = vci_core::span!(
             info,
             "vci.adapter.rails.native_probe",
@@ -5511,274 +6530,33 @@ mod native_ruby_elf {
             }
         }
 
-        let Some(ld_cache) = LdSoCache::load_default() else {
-            fallback!("ld_cache_parse");
+        let Some(ld_so_cache_stat) = stat_fingerprint(Path::new("/etc/ld.so.cache")) else {
+            fallback!("ld_cache_stat");
         };
 
-        let ruby_path = Path::new(&ruby_bin.canonical_path);
-        let Some(ruby_bin_dir) = ruby_path.parent() else {
-            fallback!("ruby_path_parent");
-        };
-        if ruby_bin_dir.file_name() != Some(OsStr::new("bin")) {
-            fallback!("ruby_not_in_bin");
-        }
-        let Some(ruby_prefix) = ruby_bin_dir.parent() else {
-            fallback!("ruby_prefix");
-        };
-        let Some(ruby_elf) = Elf64File::open(ruby_path, false) else {
-            fallback!("ruby_elf_parse");
-        };
-        let ruby_rpaths = ruby_elf.rpaths_refs();
-        let ruby_runpaths = ruby_elf.runpaths_refs();
-
-        // Resolve libruby.so if dynamically linked; otherwise read symbols from ruby itself.
-        let libruby_soname = ruby_elf
-            .needed
-            .iter()
-            .map(String::as_str)
-            .find(|s| s.starts_with("libruby.so") || s.starts_with("libruby-"));
-        let libruby_owned: Option<(PathBuf, Elf64File)> = if let Some(soname) = libruby_soname {
-            let Some(p) = resolve_soname(
-                soname,
-                ruby_bin_dir,
-                &ruby_rpaths,
-                &ruby_runpaths,
-                &ld_cache,
-            ) else {
-                fallback!("libruby_resolve");
+        let (base_resolved, pending_base_cache, base_outcome) =
+            match resolve_base_ruby_cached(input, ruby_bin, &ld_so_cache_stat) {
+                Ok(ok) => ok,
+                Err(_reason) => fallback!(_reason),
             };
-            let Some(e) = Elf64File::open(&p, true) else {
-                fallback!("libruby_elf_parse");
-            };
-            Some((p, e))
-        } else {
-            None
-        };
-        let ruby_sym_elf = if libruby_owned.is_none() {
-            match Elf64File::open(ruby_path, true) {
-                Some(e) => Some(e),
-                None => fallback!("ruby_sym_elf_parse"),
-            }
-        } else {
-            None
-        };
-        let sym_elf = libruby_owned
-            .as_ref()
-            .map(|(_, e)| e)
-            .or(ruby_sym_elf.as_ref())
-            .unwrap();
+        let _ = base_outcome;
+        let base = &base_resolved.data;
 
-        let Some(ver_sym) = sym_elf
-            .find_dynsym("ruby_version")
-            .filter(|s| s.sym_type() == STT_OBJECT)
-        else {
-            fallback!("sym_ruby_version");
-        };
-        let Some(ruby_version) = sym_elf.read_cstr_at_vaddr(ver_sym.st_value, 64) else {
-            fallback!("read_ruby_version");
-        };
-        if !is_dotted_version(&ruby_version, 3, 3) {
-            fallback!("bad_ruby_version");
-        }
-        let Some(pl_sym) = sym_elf
-            .find_dynsym("ruby_patchlevel")
-            .filter(|s| s.sym_type() == STT_OBJECT)
-        else {
-            fallback!("sym_ruby_patchlevel");
-        };
-        let Some(ruby_patchlevel) = sym_elf.read_i32_at_vaddr(pl_sym.st_value) else {
-            fallback!("read_ruby_patchlevel");
-        };
-        let Some(eng_sym) = sym_elf
-            .find_dynsym("ruby_engine")
-            .filter(|s| s.sym_type() == STT_OBJECT)
-        else {
-            fallback!("sym_ruby_engine");
-        };
-        let Some(ruby_engine) = sym_elf.read_cstr_at_vaddr(eng_sym.st_value, 64) else {
-            fallback!("read_ruby_engine");
-        };
-        if ruby_engine != "ruby" {
-            fallback!("non_mri_engine");
-        }
-        let Some(plat_sym) = sym_elf
-            .find_dynsym("ruby_platform")
-            .filter(|s| s.sym_type() == STT_OBJECT)
-        else {
-            fallback!("sym_ruby_platform");
-        };
-        let Some(ruby_platform) = sym_elf.read_cstr_at_vaddr(plat_sym.st_value, 128) else {
-            fallback!("read_ruby_platform");
-        };
+        let precomputed_sha256s = base_resolved.base_ext_sha256s.clone();
+        let mut precomputed_stats = base_resolved.base_ext_stats.clone();
 
-        let mut ver_parts = ruby_version.split('.');
-        let major = ver_parts.next()?;
-        let minor = ver_parts.next()?;
-        let teeny = ver_parts.next()?;
-        let api_ver = format!("{major}.{minor}.0");
-        let minor_ver = format!("{major}.{minor}");
-
-        let rbconfig_path = ruby_prefix
-            .join("lib")
-            .join("ruby")
-            .join(&api_ver)
-            .join(&ruby_platform)
-            .join("rbconfig.rb");
-        if !rbconfig_path.is_file() {
-            fallback!("rbconfig_missing");
-        }
-        let Some(rbcfg) = ParsedRbConfig::parse(&rbconfig_path) else {
-            fallback!("rbconfig_parse");
-        };
-        let Some(cfg_major) = rbcfg.get_expanded("MAJOR") else {
-            fallback!("rbconfig_major");
-        };
-        let Some(cfg_minor) = rbcfg.get_expanded("MINOR") else {
-            fallback!("rbconfig_minor");
-        };
-        let Some(cfg_teeny) = rbcfg.get_expanded("TEENY") else {
-            fallback!("rbconfig_teeny");
-        };
-        let Some(cfg_patchlevel) = rbcfg.get_expanded("PATCHLEVEL") else {
-            fallback!("rbconfig_patchlevel");
-        };
-        let Some(arch) = rbcfg.get_expanded("arch") else {
-            fallback!("rbconfig_arch");
-        };
-        let Some(host_cpu) = rbcfg.get_expanded("host_cpu") else {
-            fallback!("rbconfig_host_cpu");
-        };
-        let Some(host_os) = rbcfg.get_expanded("host_os") else {
-            fallback!("rbconfig_host_os");
-        };
-        let Some(cfg_api_ver) = rbcfg.get_expanded("ruby_version") else {
-            fallback!("rbconfig_api_ver");
-        };
-        let Some(rubylibprefix) = rbcfg.get_expanded("rubylibprefix") else {
-            fallback!("rbconfig_rubylibprefix");
-        };
-        let Some(rubyarchdir) = rbcfg.get_expanded("rubyarchdir") else {
-            fallback!("rbconfig_rubyarchdir");
-        };
-        let Some(libdir) = rbcfg.get_expanded("libdir") else {
-            fallback!("rbconfig_libdir");
-        };
-        let Some(libruby_cfg_name) = rbcfg.get_expanded("LIBRUBY") else {
-            fallback!("rbconfig_libruby");
-        };
-        let Some(enable_shared) = rbcfg.get_expanded("ENABLE_SHARED") else {
-            fallback!("rbconfig_enable_shared");
-        };
-        let Some(ruby_search_path) = rbcfg.get_expanded("RUBY_SEARCH_PATH") else {
-            fallback!("rbconfig_search_path");
-        };
-
-        // Cross-check ELF symbols against rbconfig.rb.
-        if cfg_major != major
-            || cfg_minor != minor
-            || cfg_teeny != teeny
-            || cfg_patchlevel.parse::<i32>().ok() != Some(ruby_patchlevel)
-            || arch != ruby_platform
-            || cfg_api_ver != api_ver
-            || !ruby_search_path.is_empty()
-            || rubylibprefix.is_empty()
-            || rubyarchdir.is_empty()
-        {
-            fallback!("rbconfig_mismatch");
-        }
-        let shared_yes = enable_shared == "yes";
-        if shared_yes != libruby_owned.is_some() {
-            fallback!("enable_shared_mismatch");
-        }
-        if let Some((ref lr_canon, _)) = libruby_owned {
-            let cfg_lr = Path::new(&libdir).join(&libruby_cfg_name);
-            let Ok(cfg_lr_canon) = std::fs::canonicalize(&cfg_lr) else {
-                fallback!("cfg_libruby_canon");
-            };
-            if &cfg_lr_canon != lr_canon {
-                fallback!("cfg_libruby_mismatch");
-            }
-        }
-
-        let default_gem_dir = Path::new(&rubylibprefix)
-            .join("gems")
-            .join(&api_ver)
-            .to_string_lossy()
-            .into_owned();
-
-        // Inspect psych.so -> libyaml for yamlVersion.
-        let psych_path = Path::new(&rubyarchdir).join("psych.so");
-        if !psych_path.is_file() {
-            fallback!("psych_missing");
-        }
-        let Ok(psych_canon) = std::fs::canonicalize(&psych_path) else {
-            fallback!("psych_canon");
-        };
-        let Some(psych_elf) = Elf64File::open(&psych_canon, false) else {
-            fallback!("psych_elf_parse");
-        };
-        let psych_rpaths = psych_elf.rpaths_refs();
-        let psych_runpaths = psych_elf.runpaths_refs();
-        let Some(yaml_soname) = psych_elf
-            .needed
-            .iter()
-            .map(String::as_str)
-            .find(|s| s.starts_with("libyaml-") || s.starts_with("libyaml.so"))
-        else {
-            fallback!("psych_no_libyaml");
-        };
-        let Some(yaml_path) = resolve_soname(
-            yaml_soname,
-            psych_canon.parent().unwrap_or_else(|| Path::new("/")),
-            &psych_rpaths,
-            &psych_runpaths,
-            &ld_cache,
-        ) else {
-            fallback!("libyaml_resolve");
-        };
-        let Some(yaml_elf) = Elf64File::open(&yaml_path, true) else {
-            fallback!("libyaml_elf_parse");
-        };
-        let Some(yvs_sym) = yaml_elf
-            .find_dynsym("yaml_get_version_string")
-            .filter(|s| s.sym_type() == STT_FUNC)
-        else {
-            fallback!("libyaml_sym");
-        };
-        let Some(yaml_ver) = yaml_elf.read_x86_64_lea_rip_ret_cstr(yvs_sym.st_value) else {
-            fallback!("libyaml_decode");
-        };
-        if !is_dotted_version(&yaml_ver, 3, 3) {
-            fallback!("libyaml_bad_ver");
-        }
-        if let Some(yv_sym) = yaml_elf
-            .find_dynsym("yaml_get_version")
-            .filter(|s| s.sym_type() == STT_FUNC)
-            && let Some((maj, min, pat)) = yaml_elf.read_x86_64_yaml_get_version(yv_sym.st_value)
-            && format!("{maj}.{min}.{pat}") != yaml_ver
-        {
-            fallback!("libyaml_ver_mismatch");
-        }
-
-        // Inspect sqlite3_native.so when sqlite3 is autorequired.
+        // Inspect sqlite3_native.so when sqlite3 is autorequired using targeted `pread`
+        // (avoids reading and hashing the 1–2 MiB native extension on the critical path).
         let mut sqlite_version: Option<String> = None;
         let mut sqlite_loaded_full_name: Option<String> = None;
-        let mut sqlite_so_paths: Vec<PathBuf> = Vec::new();
-        type DynMeta = (
-            Option<String>,
-            Option<String>,
-            Vec<String>,
-            Vec<String>,
-            Vec<String>,
-        );
-        let mut sqlite_so_meta: Option<(PathBuf, DynMeta)> = None;
-        let mut precomputed_sha256s: BTreeMap<String, String> = BTreeMap::new();
-        let mut precomputed_stats: BTreeMap<String, StatFingerprint> = BTreeMap::new();
+        let mut extra_ext_paths: Vec<PathBuf> = Vec::new();
+        let mut ext_files_canonical = true;
+
         if sqlite_autoreq {
             let Some((sqlite_root, found_fn)) = locate_sqlite_gem_root(
                 bundle_cfg,
-                &api_ver,
-                &default_gem_dir,
+                &base.ruby_api_version,
+                &base.default_gem_dir,
                 sqlite_candidates,
                 input.env,
             ) else {
@@ -5795,35 +6573,54 @@ mod native_ruby_elf {
             if !is_standard_sqlite_loader(&rb_src) {
                 fallback!("sqlite_nonstandard_loader");
             }
-            let Some(so_raw) =
-                resolve_sqlite_native_so(&sqlite_root, &found_fn, &arch, &api_ver, &minor_ver)
-            else {
+            let Some(so_raw) = resolve_sqlite_native_so(
+                &sqlite_root,
+                &found_fn,
+                &base.arch,
+                &base.ruby_api_version,
+                &base.minor_ver,
+            ) else {
                 fallback!("sqlite_so_missing");
             };
             let Ok(so_canon) = std::fs::canonicalize(&so_raw) else {
                 fallback!("sqlite_so_canon");
             };
-            let Ok(so_bytes) = std::fs::read(&so_canon) else {
-                fallback!("sqlite_so_read");
-            };
-            let Some(so_elf) = Elf64::parse(&so_bytes) else {
+            let Some(so_elf) = Elf64File::open(&so_canon, true) else {
                 fallback!("sqlite_so_elf_parse");
             };
             if so_elf.any_dynsym_name(|n| n.contains("ffi_call") || n.contains("FFI")) {
                 fallback!("sqlite_ffi_symbol");
             }
+
+            let mut lazy_ld_cache: Option<Arc<LdSoCache>> = None;
+            let mut canon_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+            let mut load_ld_cache = || -> Option<Arc<LdSoCache>> {
+                if let Some(ref c) = lazy_ld_cache {
+                    return Some(Arc::clone(c));
+                }
+                let c = LdSoCache::load_default()?;
+                lazy_ld_cache = Some(Arc::clone(&c));
+                Some(c)
+            };
+
+            let so_rpaths = so_elf.rpaths_refs();
+            let so_runpaths = so_elf.runpaths_refs();
             let ver_str = if let Some(ls_soname) = so_elf
                 .needed
                 .iter()
-                .copied()
+                .map(String::as_str)
                 .find(|s| s.starts_with("libsqlite3.so"))
             {
-                let Some(ls_path) = resolve_soname(
+                let Some(ld_cache) = load_ld_cache() else {
+                    fallback!("ld_cache_parse");
+                };
+                let Some(ls_path) = resolve_soname_cached(
                     ls_soname,
                     so_canon.parent().unwrap_or_else(|| Path::new("/")),
-                    &so_elf.rpaths,
-                    &so_elf.runpaths,
+                    &so_rpaths,
+                    &so_runpaths,
                     &ld_cache,
+                    &mut canon_cache,
                 ) else {
                     fallback!("libsqlite3_resolve");
                 };
@@ -5846,212 +6643,133 @@ mod native_ruby_elf {
                 let Some(v) = so_elf.read_static_sqlite_loaded_version() else {
                     fallback!("sqlite_static_ver_decode");
                 };
-                v.to_owned()
+                v
             };
             if !is_dotted_version(&ver_str, 3, 4) {
                 fallback!("sqlite_bad_ver");
             }
-            // Reuse already-read sqlite3_native.so bytes for SHA-256 + stat so
-            // cache building doesn't read the 1–2 MiB native extension twice.
-            if let Some(st) = stat_fingerprint(&so_canon) {
-                let sha = hex::encode(Sha256::digest(&so_bytes));
-                let canon_s = so_canon.to_string_lossy().into_owned();
-                precomputed_sha256s.insert(canon_s.clone(), sha.clone());
-                precomputed_stats.insert(canon_s, st.clone());
-                if so_raw != so_canon {
-                    let raw_s = so_raw.to_string_lossy().into_owned();
-                    precomputed_sha256s.insert(raw_s.clone(), sha);
-                    precomputed_stats.insert(raw_s, st);
+
+            let canon_s = so_canon.to_string_lossy().into_owned();
+            precomputed_stats.insert(canon_s, so_elf.stat.clone());
+            extra_ext_paths.push(so_canon.clone());
+            if so_raw != so_canon {
+                ext_files_canonical = false;
+                precomputed_stats.insert(so_raw.to_string_lossy().into_owned(), so_elf.stat);
+                extra_ext_paths.push(so_raw);
+            }
+
+            // Walk any transitive DT_NEEDED of sqlite3_native.so not already in base Ruby.
+            let mut loaded_sonames: BTreeSet<String> =
+                base.base_loaded_sonames.iter().cloned().collect();
+            let mut visited: BTreeSet<PathBuf> =
+                base.base_ext_files.iter().map(PathBuf::from).collect();
+            let mut queue: VecDeque<PathBuf> = VecDeque::new();
+            let mut mem_meta: HashMap<PathBuf, DynMeta> = HashMap::new();
+            if visited.insert(so_canon.clone()) {
+                mem_meta.insert(
+                    so_canon.clone(),
+                    (
+                        so_elf.interp,
+                        so_elf.soname,
+                        so_elf.needed,
+                        so_elf.rpaths,
+                        so_elf.runpaths,
+                    ),
+                );
+                queue.push_back(so_canon);
+            }
+            while let Some(cur_path) = queue.pop_front() {
+                let (interp, soname, needed, rpaths, runpaths) =
+                    if let Some(m) = mem_meta.remove(&cur_path) {
+                        m
+                    } else {
+                        let Some(e) = Elf64File::open(&cur_path, false) else {
+                            fallback!("dep_elf_parse");
+                        };
+                        precomputed_stats.insert(cur_path.to_string_lossy().into_owned(), e.stat);
+                        (e.interp, e.soname, e.needed, e.rpaths, e.runpaths)
+                    };
+                if let Some(sn) = soname {
+                    loaded_sonames.insert(sn);
+                }
+                if let Some(ref interp) = interp {
+                    let ip = Path::new(interp);
+                    if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
+                        loaded_sonames.insert(name.to_owned());
+                    }
+                    if let Some(ic) = canonicalize_cached(ip, &mut canon_cache) {
+                        extra_ext_paths.push(ic);
+                    }
+                }
+                let origin = cur_path.parent().unwrap_or_else(|| Path::new("/"));
+                let rpaths_refs: Vec<&str> = rpaths.iter().map(String::as_str).collect();
+                let runpaths_refs: Vec<&str> = runpaths.iter().map(String::as_str).collect();
+                for dep_soname in &needed {
+                    if dep_soname.starts_with("linux-vdso.so")
+                        || loaded_sonames.contains(dep_soname)
+                    {
+                        continue;
+                    }
+                    let Some(ld_cache) = load_ld_cache() else {
+                        fallback!("ld_cache_parse");
+                    };
+                    let Some(resolved) = resolve_soname_cached(
+                        dep_soname,
+                        origin,
+                        &rpaths_refs,
+                        &runpaths_refs,
+                        &ld_cache,
+                        &mut canon_cache,
+                    ) else {
+                        fallback!("dep_needed_resolve");
+                    };
+                    loaded_sonames.insert(dep_soname.clone());
+                    extra_ext_paths.push(resolved.clone());
+                    if visited.insert(resolved.clone()) {
+                        queue.push_back(resolved);
+                    }
                 }
             }
+
             sqlite_version = Some(ver_str);
             sqlite_loaded_full_name = Some(found_fn);
-            sqlite_so_paths.push(so_canon.clone());
-            if so_raw != so_canon {
-                sqlite_so_paths.push(so_raw);
-            }
-            sqlite_so_meta = Some((
-                so_canon,
-                (
-                    so_elf.interp.map(str::to_owned),
-                    so_elf.soname.map(str::to_owned),
-                    so_elf.needed.iter().map(|s| (*s).to_owned()).collect(),
-                    so_elf.rpaths.iter().map(|s| (*s).to_owned()).collect(),
-                    so_elf.runpaths.iter().map(|s| (*s).to_owned()).collect(),
-                ),
-            ));
         }
 
-        // Collect complete transitive DT_NEEDED + PT_INTERP + boot extensions for ext_files.
-        let mut ext_set: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut loaded_sonames: BTreeSet<String> = BTreeSet::new();
-        let mut queue: VecDeque<PathBuf> = VecDeque::new();
-
-        let enqueue_lib = |p: PathBuf,
-                           ext_set: &mut BTreeSet<PathBuf>,
-                           visited: &mut BTreeSet<PathBuf>,
-                           queue: &mut VecDeque<PathBuf>| {
-            ext_set.insert(p.clone());
-            if visited.insert(p.clone()) {
-                queue.push_back(p);
+        let ext_files: Vec<String> = if extra_ext_paths.is_empty() {
+            base.base_ext_files.clone()
+        } else {
+            let mut ext_set: BTreeSet<String> = base.base_ext_files.iter().cloned().collect();
+            for p in extra_ext_paths {
+                ext_set.insert(p.to_string_lossy().into_owned());
             }
+            ext_set.into_iter().collect()
         };
 
-        // Seed from ruby executable (do not include ruby binary itself in ext_files).
-        if let Some(ref interp) = ruby_elf.interp {
-            let ip = Path::new(interp);
-            if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
-                loaded_sonames.insert(name.to_owned());
-            }
-            if ip.is_file()
-                && let Ok(ic) = std::fs::canonicalize(ip)
-            {
-                ext_set.insert(ic);
-            }
-        }
-        if let Some((_, ref le)) = libruby_owned
-            && let Some(ref sn) = le.soname
-        {
-            loaded_sonames.insert(sn.clone());
-        }
-        for soname in &ruby_elf.needed {
-            if soname.starts_with("linux-vdso.so") {
-                continue;
-            }
-            let Some(resolved) = resolve_soname(
-                soname,
-                ruby_bin_dir,
-                &ruby_rpaths,
-                &ruby_runpaths,
-                &ld_cache,
-            ) else {
-                fallback!("ruby_needed_resolve");
-            };
-            loaded_sonames.insert(soname.clone());
-            enqueue_lib(resolved, &mut ext_set, &mut visited, &mut queue);
-        }
-
-        // Boot encoding extensions + psych.so + sqlite3_native.so.
-        for boot_ext in [
-            Path::new(&rubyarchdir).join("enc").join("encdb.so"),
-            Path::new(&rubyarchdir)
-                .join("enc")
-                .join("trans")
-                .join("transdb.so"),
-        ] {
-            if boot_ext.is_file()
-                && let Ok(canon) = std::fs::canonicalize(&boot_ext)
-            {
-                enqueue_lib(canon, &mut ext_set, &mut visited, &mut queue);
-            }
-        }
-        enqueue_lib(psych_canon.clone(), &mut ext_set, &mut visited, &mut queue);
-        for sp in &sqlite_so_paths {
-            ext_set.insert(sp.clone());
-        }
-        if let Some((ref sc, _)) = sqlite_so_meta
-            && visited.insert(sc.clone())
-        {
-            queue.push_back(sc.clone());
-        }
-
-        // Reuse already-parsed ELF dynamic metadata for libruby, psych, libyaml, sqlite3_native.
-        let mut mem_meta: HashMap<PathBuf, DynMeta> = HashMap::new();
-        if let Some((p, e)) = libruby_owned {
-            mem_meta.insert(p, (e.interp, e.soname, e.needed, e.rpaths, e.runpaths));
-        }
-        mem_meta.insert(
-            psych_canon,
-            (
-                psych_elf.interp,
-                psych_elf.soname,
-                psych_elf.needed,
-                psych_elf.rpaths,
-                psych_elf.runpaths,
-            ),
-        );
-        mem_meta.insert(
-            yaml_path,
-            (
-                yaml_elf.interp,
-                yaml_elf.soname,
-                yaml_elf.needed,
-                yaml_elf.rpaths,
-                yaml_elf.runpaths,
-            ),
-        );
-        if let Some((p, meta)) = sqlite_so_meta {
-            mem_meta.insert(p, meta);
-        }
-
-        while let Some(cur_path) = queue.pop_front() {
-            let (interp, soname, needed, rpaths, runpaths) =
-                if let Some(m) = mem_meta.remove(&cur_path) {
-                    m
-                } else {
-                    let Some(e) = Elf64File::open(&cur_path, false) else {
-                        fallback!("dep_elf_parse");
-                    };
-                    (e.interp, e.soname, e.needed, e.rpaths, e.runpaths)
-                };
-            if let Some(sn) = soname {
-                loaded_sonames.insert(sn);
-            }
-            if let Some(ref interp) = interp {
-                let ip = Path::new(interp);
-                if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
-                    loaded_sonames.insert(name.to_owned());
-                }
-                if ip.is_file()
-                    && let Ok(ic) = std::fs::canonicalize(ip)
-                {
-                    ext_set.insert(ic);
-                }
-            }
-            let origin = cur_path.parent().unwrap_or_else(|| Path::new("/"));
-            let rpaths_refs: Vec<&str> = rpaths.iter().map(String::as_str).collect();
-            let runpaths_refs: Vec<&str> = runpaths.iter().map(String::as_str).collect();
-            for dep_soname in &needed {
-                if dep_soname.starts_with("linux-vdso.so") || loaded_sonames.contains(dep_soname) {
-                    continue;
-                }
-                let Some(resolved) =
-                    resolve_soname(dep_soname, origin, &rpaths_refs, &runpaths_refs, &ld_cache)
-                else {
-                    fallback!("dep_needed_resolve");
-                };
-                loaded_sonames.insert(dep_soname.clone());
-                enqueue_lib(resolved, &mut ext_set, &mut visited, &mut queue);
-            }
-        }
-
-        let ext_files: Vec<String> = ext_set
-            .into_iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-
-        vci_core::record!(_s, "outcome", "hit_elf");
-        Some(DirectRubyOutput {
-            ruby_version: ruby_version.clone(),
-            ruby_patchlevel: i64::from(ruby_patchlevel),
-            ruby_engine,
-            ruby_engine_version: ruby_version,
-            platform: ruby_platform,
-            arch,
-            host_cpu,
-            host_os,
-            ruby_api_version: api_ver,
-            default_gem_dir,
-            encoding: "UTF-8/UTF-8".to_owned(),
-            yaml_version: Some(yaml_ver),
-            sqlite_version,
-            sqlite_loaded_full_name,
-            db_adapters: String::new(),
-            ext_files,
-            precomputed_sha256s,
-            precomputed_stats,
-        })
+        vci_core::record!(_s, "outcome", base_outcome);
+        Some((
+            DirectRubyOutput {
+                ruby_version: base.ruby_version.clone(),
+                ruby_patchlevel: base.ruby_patchlevel,
+                ruby_engine: base.ruby_engine.clone(),
+                ruby_engine_version: base.ruby_engine_version.clone(),
+                platform: base.platform.clone(),
+                arch: base.arch.clone(),
+                host_cpu: base.host_cpu.clone(),
+                host_os: base.host_os.clone(),
+                ruby_api_version: base.ruby_api_version.clone(),
+                default_gem_dir: base.default_gem_dir.clone(),
+                encoding: "UTF-8/UTF-8".to_owned(),
+                yaml_version: Some(base.yaml_version.clone()),
+                sqlite_version,
+                sqlite_loaded_full_name,
+                db_adapters: String::new(),
+                ext_files,
+                precomputed_sha256s,
+                precomputed_stats,
+                ext_files_canonical,
+            },
+            pending_base_cache,
+        ))
     }
 }
 
@@ -6062,7 +6780,7 @@ fn try_native_direct_ruby(
     sqlite_autoreq: bool,
     sqlite_candidates: &str,
     skip_db: bool,
-) -> Option<DirectRubyOutput> {
+) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         native_ruby_elf::try_probe(
@@ -6097,7 +6815,7 @@ fn obtain_direct_ruby_output(
     sqlite_candidates: &str,
     ar_ver: &str,
     skip_db: bool,
-) -> Option<DirectRubyOutput> {
+) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
     if let Some(native) = try_native_direct_ruby(
         input,
         ruby_bin,
@@ -6108,16 +6826,18 @@ fn obtain_direct_ruby_output(
     ) {
         return Some(native);
     }
-    run_direct_ruby_inner(
+    let out = run_direct_ruby_inner(
         input,
         bundle_cfg,
         sqlite_autoreq,
         sqlite_candidates,
         ar_ver,
         skip_db,
-    )
+    )?;
+    Some((out, None))
 }
 
+#[cfg(test)]
 fn run_direct_ruby_cached(
     input: &DirectProbeInput<'_>,
     ruby_bin: &NativeBinaryIdentity,
@@ -6127,6 +6847,30 @@ fn run_direct_ruby_cached(
     sqlite_candidates: &str,
     ar_ver: &str,
 ) -> Option<DirectRubyOutput> {
+    let (out, pending_base) = run_direct_ruby_cached_with_pending(
+        input,
+        ruby_bin,
+        bundle_cfg,
+        db_yml_bytes,
+        sqlite_autoreq,
+        sqlite_candidates,
+        ar_ver,
+    )?;
+    if let Some(p) = pending_base {
+        p.write();
+    }
+    Some(out)
+}
+
+fn run_direct_ruby_cached_with_pending(
+    input: &DirectProbeInput<'_>,
+    ruby_bin: &NativeBinaryIdentity,
+    bundle_cfg: &BundleConfig,
+    db_yml_bytes: Option<&[u8]>,
+    sqlite_autoreq: bool,
+    sqlite_candidates: &str,
+    ar_ver: &str,
+) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
     let parsed_db_adapters =
         parse_simple_database_yml(input.rails_app, db_yml_bytes, ar_ver, input.env);
     let skip_db = parsed_db_adapters.is_some();
@@ -6137,8 +6881,25 @@ fn run_direct_ruby_cached(
         out
     };
 
+    // Fast path: pure-Rust ELF/RbConfig probe with shared base-Ruby cache &
+    // in-process singleflight. Runs before `direct_ruby_flight_map` so
+    // co-located projects never block on synchronous `rails-direct-probe-v2`
+    // SHA-256 hashing or disk writes.
+    if skip_db
+        && let Some((native, pending_base)) = try_native_direct_ruby(
+            input,
+            ruby_bin,
+            bundle_cfg,
+            sqlite_autoreq,
+            sqlite_candidates,
+            skip_db,
+        )
+    {
+        return Some((apply_db(native), pending_base));
+    }
+
     if probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE") {
-        let out = obtain_direct_ruby_output(
+        let (out, pending_base) = obtain_direct_ruby_output(
             input,
             ruby_bin,
             bundle_cfg,
@@ -6147,7 +6908,7 @@ fn run_direct_ruby_cached(
             ar_ver,
             skip_db,
         )?;
-        return Some(apply_db(out));
+        return Some((apply_db(out), pending_base));
     }
 
     let key = direct_ruby_cache_key(
@@ -6245,11 +7006,11 @@ fn run_direct_ruby_cached(
                 input.env,
             )
         {
-            return Some(apply_db(hit));
+            return Some((apply_db(hit), None));
         }
         // Fail-closed: if the shared entry did not verify for this project's
         // bundle/files (or the owner failed), probe this project independently.
-        let out = obtain_direct_ruby_output(
+        let (out, pending_base) = obtain_direct_ruby_output(
             input,
             ruby_bin,
             bundle_cfg,
@@ -6258,7 +7019,7 @@ fn run_direct_ruby_cached(
             ar_ver,
             skip_db,
         )?;
-        return Some(apply_db(out));
+        return Some((apply_db(out), pending_base));
     }
 
     let guard = DirectRubyFlightGuard {
@@ -6277,10 +7038,10 @@ fn run_direct_ruby_cached(
         )
     {
         guard.complete(Some(Arc::new(entry)));
-        return Some(apply_db(hit));
+        return Some((apply_db(hit), None));
     }
 
-    let Some(mut out) = obtain_direct_ruby_output(
+    let Some((mut out, pending_base)) = obtain_direct_ruby_output(
         input,
         ruby_bin,
         bundle_cfg,
@@ -6319,7 +7080,7 @@ fn run_direct_ruby_cached(
     } else {
         guard.complete(None);
     }
-    Some(apply_db(out))
+    Some((apply_db(out), pending_base))
 }
 
 pub(crate) struct FastBundleInput<'a> {
@@ -7229,6 +7990,7 @@ BUNDLED WITH
             ext_files: vec![ext_sys.to_string(), so_a.to_string()],
             precomputed_sha256s: BTreeMap::new(),
             precomputed_stats: BTreeMap::new(),
+            ext_files_canonical: false,
         };
 
         let gemfile_a = clone_a.join("Gemfile");
@@ -7455,6 +8217,7 @@ BUNDLED WITH
             ext_files: vec![ext_sys.to_string(), so_a.to_string()],
             precomputed_sha256s: BTreeMap::new(),
             precomputed_stats: BTreeMap::new(),
+            ext_files_canonical: false,
         };
 
         let gemfile_a = clone_a.join("Gemfile");
@@ -8657,7 +9420,7 @@ test:
                 ruby_bin.canonical_path
             );
         }
-        if let Some(native_out) = native_opt {
+        if let Some((native_out, _pending_base)) = native_opt {
             assert_eq!(native_out.ruby_version, ruby_out.ruby_version);
             assert_eq!(native_out.ruby_patchlevel, ruby_out.ruby_patchlevel);
             assert_eq!(native_out.ruby_engine, ruby_out.ruby_engine);
@@ -8864,5 +9627,246 @@ end
         assert!(!is_standard_sqlite_loader(
             "require 'sqlite3/sqlite3_native'\nrequire dynamic_path\n"
         ));
+    }
+
+    #[test]
+    fn base_ruby_cache_hits_validates_and_invalidates_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let cache_dirs = vec![base.join("xdg/vci").join(RAILS_BASE_RUBY_CACHE_BUCKET)];
+
+        let fake_ruby = base.join("ruby/bin/ruby");
+        let rbconfig = base.join("ruby/lib/ruby/3.4.0/x86_64-linux/rbconfig.rb");
+        let libruby = base.join("ruby/lib/libruby.so.3.4");
+        let libyaml = base.join("sys/libyaml.so.2");
+        let ld_cache = base.join("etc/ld.so.cache");
+        for p in [&fake_ruby, &rbconfig, &libruby, &libyaml, &ld_cache] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&fake_ruby, b"\x7fELFfake-ruby").unwrap();
+        std::fs::write(&rbconfig, b"# rbconfig v1\n").unwrap();
+        std::fs::write(&libruby, b"\x7fELFlibruby-v1").unwrap();
+        std::fs::write(&libyaml, b"\x7fELFlibyaml-v1").unwrap();
+        std::fs::write(&ld_cache, b"ldcache-v1").unwrap();
+
+        let ruby_bin = NativeBinaryIdentity {
+            canonical_path: fake_ruby.to_string(),
+            stat: stat_fingerprint(fake_ruby.as_std_path()).unwrap(),
+            edge_sha256: "deadbeef".to_owned(),
+        };
+        let ld_stat = stat_fingerprint(ld_cache.as_std_path()).unwrap();
+        let data = BaseRubyProbeData {
+            ruby_version: "3.4.9".to_owned(),
+            ruby_patchlevel: 82,
+            ruby_engine: "ruby".to_owned(),
+            ruby_engine_version: "3.4.9".to_owned(),
+            platform: "x86_64-linux".to_owned(),
+            arch: "x86_64-linux".to_owned(),
+            host_cpu: "x86_64".to_owned(),
+            host_os: "linux".to_owned(),
+            ruby_api_version: "3.4.0".to_owned(),
+            minor_ver: "3.4".to_owned(),
+            default_gem_dir: base.join("ruby/lib/ruby/gems/3.4.0").to_string(),
+            yaml_version: "0.2.5".to_owned(),
+            base_ext_files: vec![libruby.to_string(), libyaml.to_string()],
+            base_loaded_sonames: vec!["libruby.so.3.4".to_owned(), "libyaml-0.so.2".to_owned()],
+        };
+        let key = base_ruby_cache_key(&ruby_bin);
+        write_base_ruby_cache(
+            &cache_dirs,
+            &key,
+            &ruby_bin.canonical_path,
+            &ruby_bin.stat,
+            &ld_stat,
+            rbconfig.as_std_path(),
+            &data,
+        );
+
+        // 1. Clean hit returns exact data and precomputed stats for all base .so files.
+        let hit = read_base_ruby_cache(&cache_dirs, &key, &ruby_bin, &ld_stat)
+            .expect("base ruby cache hit");
+        assert_eq!(hit.data.ruby_version, "3.4.9");
+        assert_eq!(hit.data.yaml_version, "0.2.5");
+        assert_eq!(hit.base_ext_stats.len(), 2);
+
+        // 2. Changed /etc/ld.so.cache stat invalidates fail-closed.
+        std::fs::write(&ld_cache, b"ldcache-v2-changed").unwrap();
+        let ld_stat_v2 = stat_fingerprint(ld_cache.as_std_path()).unwrap();
+        assert!(read_base_ruby_cache(&cache_dirs, &key, &ruby_bin, &ld_stat_v2).is_none());
+
+        // 3. Changed ruby binary stat invalidates fail-closed.
+        let mut ruby_bin_v2 = ruby_bin.clone();
+        ruby_bin_v2.stat.size += 1;
+        assert!(read_base_ruby_cache(&cache_dirs, &key, &ruby_bin_v2, &ld_stat).is_none());
+
+        // 4. Same-size tamper of rbconfig.rb (racy second) invalidates fail-closed.
+        std::fs::write(&rbconfig, b"# rbconfig v2\n").unwrap();
+        assert!(read_base_ruby_cache(&cache_dirs, &key, &ruby_bin, &ld_stat).is_none());
+        std::fs::write(&rbconfig, b"# rbconfig v1\n").unwrap();
+        write_base_ruby_cache(
+            &cache_dirs,
+            &key,
+            &ruby_bin.canonical_path,
+            &ruby_bin.stat,
+            &ld_stat,
+            rbconfig.as_std_path(),
+            &data,
+        );
+        assert!(read_base_ruby_cache(&cache_dirs, &key, &ruby_bin, &ld_stat).is_some());
+
+        // 5. Same-size tamper of a base shared library invalidates fail-closed.
+        std::fs::write(&libyaml, b"\x7fELFlibyaml-v2").unwrap();
+        assert!(read_base_ruby_cache(&cache_dirs, &key, &ruby_bin, &ld_stat).is_none());
+
+        // 6. Missing base shared library invalidates fail-closed.
+        std::fs::remove_file(&libyaml).unwrap();
+        assert!(read_base_ruby_cache(&cache_dirs, &key, &ruby_bin, &ld_stat).is_none());
+    }
+
+    #[test]
+    fn relocatable_from_canonical_path_matches_from_path_with_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let repo = base.join("repo");
+        let proj = repo.join("demo/rails-app");
+        let ext = base.join("sys/libyaml.so.2");
+        let in_proj = proj.join("vendor/bundle/sqlite3_native.so");
+        let in_repo = repo.join("shared/helper.so");
+        for p in [&ext, &in_proj, &in_repo] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"data").unwrap();
+        }
+        let roots = RelocatableRoots::new(&proj, &repo);
+        for p in [&ext, &in_proj, &in_repo] {
+            assert_eq!(
+                RelocatablePath::from_canonical_path_with_roots(p.as_std_path(), &roots),
+                RelocatablePath::from_path_with_roots(p.as_std_path(), &roots),
+                "mismatch for {p}"
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn native_base_ruby_cache_and_singleflight_have_zero_ruby_spawns() {
+        let base_vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.to_string_lossy().as_ref(),
+                    "LD_PRELOAD"
+                        | "LD_LIBRARY_PATH"
+                        | "LD_AUDIT"
+                        | "LD_DYNAMIC_WEAK"
+                        | "LD_ORIGIN_PATH"
+                        | "LD_USE_LOAD_BIAS"
+                        | "XDG_CACHE_HOME"
+                        | "VCI_RAILS_PROBE_CACHE"
+                        | "VCI_RAILS_NATIVE_PROBE"
+                        | "DATABASE_URL"
+                ) && !k.to_string_lossy().ends_with("_DATABASE_URL")
+            })
+            .collect();
+        let clean_env: ChildEnv = Some(base_vars.clone());
+        let Some(ruby_bin) = resolve_native_executable(OsStr::new("ruby"), &clean_env) else {
+            return;
+        };
+
+        let td = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(td.path().canonicalize().unwrap()).unwrap();
+        let xdg = base.join("xdg");
+        std::fs::create_dir_all(&xdg).unwrap();
+        let proj_a = base.join("rails-app");
+        let proj_b = base.join("rspec-app");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let gf_a = proj_a.join("Gemfile");
+        let gf_b = proj_b.join("Gemfile");
+        std::fs::write(&gf_a, "").unwrap();
+        std::fs::write(&gf_b, "").unwrap();
+
+        let mut vars = base_vars;
+        vars.push(("XDG_CACHE_HOME".into(), xdg.as_str().into()));
+        let env: ChildEnv = Some(vars);
+        let bundle_cfg = BundleConfig {
+            path: None,
+            isolated: false,
+        };
+
+        // Use a non-existent executable name in `input.ruby` so any Ruby spawn
+        // attempt would fail immediately; native ELF probe uses `ruby_bin` only.
+        let fake_ruby_name = OsStr::new("/nonexistent/vci-must-not-spawn-ruby");
+        let (res_a, res_b) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                run_direct_ruby_cached_with_pending(
+                    &DirectProbeInput {
+                        ruby: fake_ruby_name,
+                        project_dir: &proj_a,
+                        raw_project_dir: &proj_a,
+                        repo_root: &base,
+                        gemfile: &gf_a,
+                        loaded: &gf_a,
+                        rails_app: true,
+                        env: &env,
+                    },
+                    &ruby_bin,
+                    &bundle_cfg,
+                    Some(b"test:\n  adapter: sqlite3\n"),
+                    false,
+                    "",
+                    "8.1.3",
+                )
+            });
+            let h2 = s.spawn(|| {
+                run_direct_ruby_cached_with_pending(
+                    &DirectProbeInput {
+                        ruby: fake_ruby_name,
+                        project_dir: &proj_b,
+                        raw_project_dir: &proj_b,
+                        repo_root: &base,
+                        gemfile: &gf_b,
+                        loaded: &gf_b,
+                        rails_app: true,
+                        env: &env,
+                    },
+                    &ruby_bin,
+                    &bundle_cfg,
+                    Some(b"test:\n  adapter: postgresql\n"),
+                    false,
+                    "",
+                    "8.1.3",
+                )
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+
+        let Some((out_a, pending_a)) = res_a else {
+            return;
+        };
+        let (out_b, pending_b) = res_b.expect("sibling probe must also succeed with 0 spawns");
+        assert_eq!(out_a.ruby_version, out_b.ruby_version);
+        assert_eq!(out_a.yaml_version, out_b.yaml_version);
+        assert_eq!(out_a.db_adapters, "sqlite3");
+        assert_eq!(out_b.db_adapters, "postgresql");
+        assert!(out_a.ext_files_canonical);
+        assert!(out_b.ext_files_canonical);
+
+        // Persist any pending base cache and verify disk cache + zero temp files.
+        if let Some(p) = pending_a {
+            p.write();
+        }
+        if let Some(p) = pending_b {
+            p.write();
+        }
+        let base_bucket = xdg.join("vci").join(RAILS_BASE_RUBY_CACHE_BUCKET);
+        if base_bucket.is_dir() {
+            let entries: Vec<_> = std::fs::read_dir(&base_bucket)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                entries.iter().all(|n| !n.contains(".tmp")),
+                "no temp files should leak in {base_bucket}: {entries:?}"
+            );
+        }
     }
 }

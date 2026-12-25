@@ -959,6 +959,7 @@ module VciCollector
   @lp_children = {}
   @collapsed_probes = {}
   @collapsed_by_e = {}
+  @collapsed_all = {}
   @hooks_done = {}
   @hooks_dirty = true
   @recheck_hooks = []
@@ -1615,12 +1616,14 @@ module VciCollector
     end
 
     # Compiled view of `lp_raw` up to and including the last repository load
-    # path entry: `[mine_entries, eslash_to_idx, all_prefix_in_repo, repo_slash]`,
+    # path entry: `[mine_entries, eslash_to_idx, all_prefix_in_repo, repo_slash, eslash_lens]`,
     # where `mine_entries` holds `[idx, expanded, slash_prefix]` for repository
-    # entries only and `eslash_to_idx` maps `slash_prefix => first_idx` for
-    # entries `0..last_mine`. Cached while `lp_raw`, `Gem.path`, and (when any
-    # entry is non-absolute) `Dir.pwd` are unchanged.
-    EMPTY_LP_COMPILED = [[].freeze, {}.freeze, false, nil].freeze
+    # entries only, `eslash_to_idx` maps `slash_prefix => first_idx` for
+    # entries `0..last_mine`, and `eslash_lens` holds the byte lengths of keys
+    # in `eslash_to_idx` to avoid allocating prefix slices for non-matching hits.
+    # Cached while `lp_raw`, `Gem.path`, and (when any entry is non-absolute)
+    # `Dir.pwd` are unchanged.
+    EMPTY_LP_COMPILED = [[].freeze, {}.freeze, false, nil, {}.freeze].freeze
 
     def compiled_load_path(lp_raw)
       gp = defined?(::Gem) && ::Gem.respond_to?(:path) ? ::Gem.path : nil
@@ -1653,12 +1656,15 @@ module VciCollector
       end
       compiled = if last_mine >= 0
                    eslash_to_idx.delete_if { |_, idx| idx > last_mine }
+                   eslash_lens = {}
+                   eslash_to_idx.each_key { |k| eslash_lens[k.bytesize] = true }
                    r = repo
                    repo_slash = r.end_with?("/") ? r : "#{r}/"
-                   [mine_entries, eslash_to_idx, mine_entries.size == last_mine + 1, repo_slash]
+                   [mine_entries, eslash_to_idx, mine_entries.size == last_mine + 1, repo_slash, eslash_lens]
                  else
                    EMPTY_LP_COMPILED
                  end
+      @collapsed_all.clear unless @collapsed_all.empty?
       @lp_prev_raw = lp_raw
       @lp_prev_size = lp_raw.size
       @lp_all_abs = all_abs
@@ -1742,6 +1748,7 @@ module VciCollector
         @lp_real_dir.delete_if { |e, _| inside?(e, abs) || inside?(abs, e) }
       end
       @collapsed_by_e.clear unless @collapsed_by_e.empty?
+      @collapsed_all.clear unless @collapsed_all.empty?
       return if @collapsed_probes.empty?
       expand = nil
       @collapsed_probes.each_key do |child|
@@ -1771,7 +1778,7 @@ module VciCollector
     def lookup(feature, hit, lp_raw)
       return unless collect?
       quiet do
-        mine_entries, eslash_to_idx, all_prefix_in_repo, repo_slash = compiled_load_path(lp_raw)
+        mine_entries, eslash_to_idx, all_prefix_in_repo, repo_slash, eslash_lens = compiled_load_path(lp_raw)
         return if mine_entries.empty?
         suffixes = nil
         hit_idx = nil
@@ -1779,43 +1786,57 @@ module VciCollector
           hlen = hit.bytesize
           flen = feature.bytesize
           if hit.end_with?(".rb") && !feature.end_with?(".rb", ".so", ".bundle", ".o", ".dll")
-            if hlen > flen + 3 && hit.getbyte(hlen - flen - 4) == 47 &&
-               hit.byteslice(hlen - flen - 3, flen) == feature
-              hit_idx = eslash_to_idx[hit.byteslice(0, hlen - flen - 3)]
+            plen = hlen - flen - 3
+            if plen.positive? && eslash_lens[plen] && hit.getbyte(plen - 1) == 47 &&
+               hit.byteslice(plen, flen) == feature
+              hit_idx = eslash_to_idx[hit.byteslice(0, plen)]
             end
           elsif feature.end_with?(".rb") && flen > 3 && !feature.end_with?("/.rb")
-            if hlen > flen && hit.end_with?(feature)
-              hit_idx = eslash_to_idx[hit.byteslice(0, hlen - flen)]
+            plen = hlen - flen
+            if plen.positive? && eslash_lens[plen] && hit.end_with?(feature)
+              hit_idx = eslash_to_idx[hit.byteslice(0, plen)]
             end
           else
             suffixes = candidate_suffixes(feature)
             suffixes.each do |s|
               slen = s.bytesize
-              next unless hlen > slen && hit.end_with?(s)
-              idx = eslash_to_idx[hit.byteslice(0, hlen - slen)]
+              plen = hlen - slen
+              next unless plen.positive? && eslash_lens[plen] && hit.end_with?(s)
+              idx = eslash_to_idx[hit.byteslice(0, plen)]
               hit_idx = idx if idx && (hit_idx.nil? || idx < hit_idx)
             end
           end
         end
         return if hit_idx && mine_entries[0][0] > hit_idx
 
-        rt_probe = (@rec_true[:probe] ||= {})
-        recs = @records
-        delta = @delta
-        parent_rel = nil
-        parent_rel_computed = false
         first_slash = feature.index("/")
         if first_slash
           safe_ascii = feature.ascii_only? && !feature.include?("\\") && !feature.include?("//") && !feature.include?("/.")
           first_seg = first_slash.positive? && safe_ascii ? feature.byteslice(0, first_slash) : nil
           first_seg = nil if first_seg == "." || first_seg == ".."
+          if hit_idx.nil? && first_seg && (all_feats = @collapsed_all[first_seg])
+            i = 0
+            while i < all_feats.size
+              all_feats[i][feature] = true
+              i += 1
+            end
+            return
+          end
         else
           safe_ascii = feature.ascii_only? && !feature.include?("\\")
           first_seg = nil
         end
+
+        rt_probe = (@rec_true[:probe] ||= {})
+        recs = @records
+        delta = @delta
+        parent_rel = nil
+        parent_rel_computed = false
         first_seg_down = nil
         top_safe = !first_slash && safe_ascii && feature != "." && feature != ".."
         suffixes_down = nil
+        all_collapsed = hit_idx.nil? && !first_seg.nil?
+        collapsed_feats = all_collapsed ? [] : nil
         mine_entries.each do |idx, e, e_slash|
           if hit_idx
             return if idx > hit_idx
@@ -1838,6 +1859,7 @@ module VciCollector
             by_e = (@collapsed_by_e[e] ||= {})
             if (feats = by_e[first_seg])
               feats[feature] = true
+              collapsed_feats << feats if collapsed_feats
               next
             end
           end
@@ -1868,9 +1890,12 @@ module VciCollector
                   end
                 end
                 (@collapsed_by_e[e] ||= {})[first_seg] = feats
+                collapsed_feats << feats if collapsed_feats
                 next
               end
             end
+            all_collapsed = false
+            collapsed_feats = nil
             suffixes ||= candidate_suffixes(feature)
             if top_safe
               suffixes_down ||= (ASCII_UPPER_RE.match?(feature) ? suffixes.map(&:downcase) : suffixes)
@@ -1887,6 +1912,8 @@ module VciCollector
               end
             end
           else
+            all_collapsed = false
+            collapsed_feats = nil
             suffixes ||= candidate_suffixes(feature)
           end
           unless parent_rel_computed
@@ -1910,6 +1937,7 @@ module VciCollector
             end
           end
         end
+        @collapsed_all[first_seg] = collapsed_feats if all_collapsed && collapsed_feats && collapsed_feats.size == mine_entries.size
       end
     end
 
@@ -3425,21 +3453,107 @@ module VciCollector
     [:nokogiri, :Nokogiri, :XSLT, HOOKS[:nokogiri]]
   ].freeze
 
-  # Constant names whose definition triggers after_require.
-  WATCHED_CONSTANTS = %i[
-    Minitest Rails Application Configuration ActiveSupport TestCase BasicSocket Socket PTY Fiddle Function Handle
-    Zeitwerk Loader FFI Library DynamicLibrary Zlib GzipReader SQLite3 Database PG Connection Mysql2 Client Trilogy
-    Nokogiri XML Document Node Reader Schema RelaxNG SAX ParserContext XSLT Stylesheet ParseOptions
-    RSpec Core Runner Reporter ConfigurationOptions ConfigurationManager World SimpleCov History Formatter JSONFormatter
-    ResultHashFormatter CodeStatistics Prism Example VariadicInvoker Vips Operation Image Etc OpenSSL X509 Store
-    StoreContext SSL SSLContext SSLSocket Config Provider Engine
-  ].each_with_object({}) { |n, h| h[n] = true }.freeze
+  # Constant names whose definition may ready one of HOOK_SPECS or DB_CLIENTS.
+  # Mapping each constant to its target hook(s) lets `on_const_added` ignore
+  # common names (`:Configuration`, `:Node`, `:Config`, `:Document`, `:Store`,
+  # `:TestCase`) once their hooks are already installed.
+  WATCHED_CONSTANTS = {
+    Minitest: %i[minitest].freeze,
+    Rails: %i[code_stats rails_config rails_app].freeze,
+    Application: %i[rails_config rails_app].freeze,
+    Configuration: %i[rails_config rspec].freeze,
+    ActiveSupport: %i[parallelize].freeze,
+    TestCase: %i[parallelize].freeze,
+    BasicSocket: %i[socket].freeze,
+    Socket: %i[socket].freeze,
+    PTY: %i[pty].freeze,
+    Fiddle: %i[fiddle].freeze,
+    Function: %i[fiddle].freeze,
+    Handle: %i[fiddle].freeze,
+    Zeitwerk: %i[zeitwerk].freeze,
+    Loader: %i[zeitwerk].freeze,
+    FFI: %i[ffi ffi_variadic].freeze,
+    Library: %i[ffi].freeze,
+    DynamicLibrary: %i[ffi].freeze,
+    VariadicInvoker: %i[ffi_variadic].freeze,
+    Zlib: %i[zlib].freeze,
+    GzipReader: %i[zlib].freeze,
+    SQLite3: %i[sqlite3].freeze,
+    Database: %i[sqlite3].freeze,
+    PG: :db_client,
+    Mysql2: :db_client,
+    Trilogy: :db_client,
+    Connection: :db_client_sub,
+    Client: :db_client_sub,
+    Nokogiri: %i[nokogiri].freeze,
+    XML: %i[nokogiri].freeze,
+    Document: %i[nokogiri].freeze,
+    Node: %i[nokogiri].freeze,
+    Reader: %i[nokogiri].freeze,
+    Schema: %i[nokogiri].freeze,
+    RelaxNG: %i[nokogiri].freeze,
+    SAX: %i[nokogiri].freeze,
+    ParserContext: %i[nokogiri].freeze,
+    XSLT: %i[nokogiri].freeze,
+    Stylesheet: %i[nokogiri].freeze,
+    ParseOptions: %i[nokogiri].freeze,
+    RSpec: %i[rspec].freeze,
+    Core: %i[rspec].freeze,
+    Runner: %i[rspec].freeze,
+    Reporter: %i[rspec].freeze,
+    ConfigurationOptions: %i[rspec].freeze,
+    ConfigurationManager: %i[rspec].freeze,
+    World: %i[rspec].freeze,
+    Example: %i[rspec].freeze,
+    SimpleCov: %i[simplecov simplecov_history simplecov_json_commit].freeze,
+    History: %i[simplecov_history].freeze,
+    Formatter: %i[simplecov_json_commit].freeze,
+    JSONFormatter: %i[simplecov_json_commit].freeze,
+    ResultHashFormatter: %i[simplecov_json_commit].freeze,
+    CodeStatistics: %i[code_stats].freeze,
+    Prism: %i[prism].freeze,
+    Vips: %i[vips].freeze,
+    Operation: %i[vips].freeze,
+    Image: %i[vips].freeze,
+    Etc: %i[etc].freeze,
+    OpenSSL: %i[openssl openssl_provider openssl_engine].freeze,
+    X509: %i[openssl].freeze,
+    Store: %i[openssl].freeze,
+    StoreContext: %i[openssl].freeze,
+    SSL: %i[openssl].freeze,
+    SSLContext: %i[openssl].freeze,
+    SSLSocket: %i[openssl].freeze,
+    Config: %i[openssl].freeze,
+    Provider: %i[openssl_provider].freeze,
+    Engine: %i[openssl_engine].freeze
+  }.freeze
 
   class << self
     def on_const_added(name)
-      @hooks_dirty = true
-      @db_client_seen = true if name == :PG || name == :Mysql2 || name == :Trilogy
-      after_require
+      targets = WATCHED_CONSTANTS[name]
+      if targets == :db_client
+        @db_client_seen = true
+        @hooks_dirty = true
+        after_require
+      elsif targets == :db_client_sub
+        if @db_client_seen ||
+           (AUTOLOAD_LOOKUPS ? (RAW_CONST_DEFINED.bind_call(::Object, :PG, false) || RAW_CONST_DEFINED.bind_call(::Object, :Mysql2, false))
+                             : (::Object.const_defined?(:PG, false) || ::Object.const_defined?(:Mysql2, false)))
+          @db_client_seen = true
+          @hooks_dirty = true
+          after_require
+        end
+      elsif targets
+        i = 0
+        while i < targets.size
+          unless @hooks_done[targets[i]]
+            @hooks_dirty = true
+            after_require
+            return
+          end
+          i += 1
+        end
+      end
     end
 
     # Called after every require/load: hook libraries as they appear.
@@ -4704,7 +4818,9 @@ module VciCollector
             # subsequent files inherit warmed caches and a swept, CoW-ready
             # heap without adding parent GC latency before File #1.
             VciCollector.quiet { Output.warm!(warm_db_tasks: false) }
-            case gc_mode_for_fork(files.size - 1)
+            gc_mode = gc_mode_for_fork(files.size - 1)
+            gc_mode = :minor if gc_mode.nil? && files.size >= 3
+            case gc_mode
             when :major
               collect_garbage!(full_mark: true, immediate_sweep: true)
             when :major_lazy
@@ -9204,6 +9320,7 @@ module VciCollector
     # zone database's, Gemfile.lock's checksums). Gems' are made again in a
     # process that activates more gems (Gems.specs).
     def warm!(warm_db_tasks: true)
+      Lazy.load!(:ignore_rules)
       Gems.dir_index
       Gems.named("")
       Gems.roots

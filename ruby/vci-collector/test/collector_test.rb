@@ -5363,6 +5363,65 @@ class CollectorTest < Minitest::Test
     [repo_dir, out_dir].each { |d| FileUtils.rm_rf(d) if d }
   end
 
+  def test_collapsed_all_load_path_cache_invalidates_on_file_creation
+    repo_dir = Dir.mktmpdir("vci-collapsed-all-repo-")
+    out_dir = Dir.mktmpdir("vci-collapsed-all-out-")
+    FileUtils.mkdir_p(File.join(repo_dir, "lib"))
+    FileUtils.mkdir_p(File.join(repo_dir, "spec"))
+    FileUtils.mkdir_p(File.join(repo_dir, "ext_gem", "missing_pkg"))
+    File.write(File.join(repo_dir, "ext_gem", "missing_pkg", "a.rb"), "MOD_A = 1\n")
+    File.write(File.join(repo_dir, "ext_gem", "missing_pkg", "b.rb"), "MOD_B = 2\n")
+    File.write(File.join(repo_dir, "ext_gem", "missing_pkg", "c.rb"), "MOD_C = 3\n")
+
+    script = <<~RUBY
+      $LOAD_PATH.unshift(File.join(#{repo_dir.inspect}, "lib"))
+      $LOAD_PATH.unshift(File.join(#{repo_dir.inspect}, "spec"))
+      $LOAD_PATH.push(File.join(#{repo_dir.inspect}, "ext_gem"))
+      # All three miss both spec/ and lib/ under missing_pkg -> exercises @collapsed_all.
+      require "missing_pkg/a"
+      require "missing_pkg/b"
+      require "missing_pkg/c"
+      # Now create lib/missing_pkg/d.rb inside the repo: must invalidate @collapsed_all
+      # and expand prior collapsed probes accurately.
+      Dir.mkdir(File.join(#{repo_dir.inspect}, "lib", "missing_pkg"))
+      File.write(File.join(#{repo_dir.inspect}, "lib", "missing_pkg", "d.rb"), "MOD_D = 4\\n")
+      require "missing_pkg/d"
+      # Defining common watched constant names after hooks finish must not taint or break late hooks.
+      module DummyAfterHooks
+        class Configuration; end
+        class Node; end
+        class Document; end
+        class Config; end
+        class Store; end
+      end
+      puts "COLLAPSED_ALL_OK:\#{MOD_A + MOD_B + MOD_C + MOD_D}"
+    RUBY
+
+    env = {
+      "RUBYOPT" => "-r#{COLLECTOR}", "VCI_RAILS_MODE" => "collect", "VCI_OUT" => out_dir,
+      "VCI_ROOT" => repo_dir, "VCI_REPO" => repo_dir, "VCI_TEST_ID" => "collapsed_all_test.rb",
+      "TMPDIR" => @tmpdir, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil
+    }
+    o, e, s = Open3.capture3(env, RbConfig.ruby, "-e", script, chdir: repo_dir)
+    assert s.success?, "stdout:\n#{o}\nstderr:\n#{e}"
+    assert_includes o, "COLLAPSED_ALL_OK:10"
+    jsonl = Dir.glob(File.join(out_dir, "*.jsonl")).first
+    assert jsonl, "expected output jsonl"
+    recs = File.readlines(jsonl).map { |l| JSON.parse(l) }
+    taints = recs.select { |r| r["kind"] == "taint" && !r["reason"].to_s.start_with?("ruby:no-bundler") }
+    assert_empty taints
+    probes = recs.select { |r| r["kind"] == "probe" }.map { |r| r["path"] }
+    # spec/missing_pkg remains collapsed, while lib/missing_pkg was expanded into lib/missing_pkg/{a,b,c}.rb!
+    assert_includes probes, File.join(repo_dir, "spec/missing_pkg")
+    assert_includes probes, File.join(repo_dir, "lib/missing_pkg/a.rb")
+    assert_includes probes, File.join(repo_dir, "lib/missing_pkg/b.rb")
+    assert_includes probes, File.join(repo_dir, "lib/missing_pkg/c.rb")
+    assert_includes recs.select { |r| r["kind"] == "read" || r["kind"] == "module" }.map { |r| r["path"] },
+                    File.join(repo_dir, "lib/missing_pkg/d.rb")
+  ensure
+    [repo_dir, out_dir].each { |d| FileUtils.rm_rf(d) if d }
+  end
+
   # A batch file's output lines as vci reads them (rails.rs, read_batch):
   # when they name the lines the files of their boot share, those lines
   # (their content as named, but those dropped), then the file's own.
