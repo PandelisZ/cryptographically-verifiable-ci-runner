@@ -613,6 +613,20 @@ pub(crate) struct PreparedDirectInputs {
     pub lockfile_bytes: Vec<u8>,
     pub db_yml_bytes: Option<Vec<u8>>,
     pub loaded_bytes: Vec<u8>,
+    /// Preloaded optional `.ruby-version` (`None` = not preloaded, `Some(None)` = confirmed absent).
+    pub ruby_version_bytes: Option<Option<Vec<u8>>>,
+    /// Preloaded optional `<project>/.bundle/config`.
+    pub project_bundle_config_bytes: Option<Option<Vec<u8>>>,
+    /// Preloaded optional `<repo>/.bundle/config`.
+    pub repo_bundle_config_bytes: Option<Option<Vec<u8>>>,
+    /// Preloaded optional `$HOME/.bundle/config`.
+    pub home_bundle_config_bytes: Option<Option<Vec<u8>>>,
+    /// True when `DirectProbeInput::project_dir` is already canonicalized.
+    pub project_dir_canonical: bool,
+    /// Already-resolved `rails-light-v3` XDG cache directories used to derive
+    /// sibling bucket directories (`rails-base-ruby-v1`, `rails-direct-probe-v2`)
+    /// without re-walking `.git` or re-canonicalizing cache roots.
+    pub light_cache_dirs: Vec<Utf8PathBuf>,
 }
 
 pub(crate) struct DirectProbeInput<'a> {
@@ -734,7 +748,12 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
     };
 
     // Check env + .bundle/config files before doing any lockfile work.
-    let bundle_cfg = parse_bundle_env_and_configs(input.project_dir, input.repo_root, input.env)?;
+    let bundle_cfg = parse_bundle_env_and_configs_with_preloaded(
+        input.project_dir,
+        input.repo_root,
+        input.env,
+        preloaded,
+    )?;
 
     let (gemfile_text_owned, lock_text_owned);
     let (gemfile_text, lock_text) = match preloaded {
@@ -760,7 +779,11 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
     if gemfile_is_dynamic(gemfile_text) {
         return None;
     }
-    let static_gemfile = parse_static_gemfile(gemfile_text, input.project_dir)?;
+    let static_gemfile = parse_static_gemfile_with_preloaded(
+        gemfile_text,
+        input.project_dir,
+        preloaded.and_then(|p| p.ruby_version_bytes.as_ref()),
+    )?;
     let lock = parse_gemfile_lock(lock_text)?;
 
     // Verify Gemfile declarations match Gemfile.lock DEPENDENCIES 1-for-1.
@@ -838,10 +861,16 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         .map(|s| s.version.as_str())
         .unwrap_or("");
 
+    let ruby_version_hint = derive_ruby_version_hint(&static_gemfile, &lock);
+    let project_dir_canonical = preloaded.is_some_and(|p| p.project_dir_canonical);
+    let light_cache_dirs = preloaded
+        .filter(|p| !p.light_cache_dirs.is_empty())
+        .map(|p| p.light_cache_dirs.as_slice());
+
     // Reuse XDG-first cached direct Ruby probe across fresh clones/worktrees
     // when ruby/env/database.yml/sqlite3 and loaded shared libs match fail-closed,
     // otherwise run a single `ruby --disable-gems` invocation.
-    let (ruby_out, pending_base_cache) = run_direct_ruby_cached_with_pending(
+    let (mut ruby_out, pending_base_cache) = run_direct_ruby_cached_with_pending(
         input,
         &ruby_bin,
         &bundle_cfg,
@@ -849,6 +878,12 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         sqlite_autoreq,
         &sqlite_candidates,
         ar_ver,
+        ruby_version_hint
+            .as_ref()
+            .map(|(a, m)| (a.as_str(), m.as_str())),
+        Some((&static_gemfile, &lock)),
+        project_dir_canonical,
+        light_cache_dirs,
     )?;
 
     if ruby_out.ruby_engine != "ruby" {
@@ -914,6 +949,7 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         &ruby_out.ruby_api_version,
         &ruby_out.default_gem_dir,
         input.env,
+        &ruby_out.precomputed_stats,
     )?;
 
     // Compute Rails, runner, tz, and libs strings matching vci_probe.rb.
@@ -924,7 +960,11 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
 
     let runner_version = compute_runner_version(&selected);
     let (tz_source, zoneinfo_files) = if input.rails_app {
-        compute_tz_source(&selected, &verified.gem_dirs_by_name)?
+        compute_tz_source(
+            &selected,
+            &verified.gem_dirs_by_name,
+            &mut ruby_out.precomputed_stats,
+        )?
     } else {
         (String::new(), Vec::new())
     };
@@ -983,7 +1023,14 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
             );
         }
         if let Some(spec_path) = verified.spec_files_by_name.get("sqlite3") {
-            extra_verified_files.push(spec_path.to_string_lossy().into_owned());
+            let spec_s = spec_path.to_string_lossy().into_owned();
+            if let Some(st) = verified.spec_file_stats.get(&spec_s) {
+                ruby_out
+                    .precomputed_stats
+                    .entry(spec_s.clone())
+                    .or_insert_with(|| st.clone());
+            }
+            extra_verified_files.push(spec_s);
         }
     }
     if selected.contains_key("tzinfo-data")
@@ -1000,6 +1047,14 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
     extra_verified_files.sort();
     extra_verified_files.dedup();
 
+    let mut canonical_prefixes = Vec::new();
+    if let Some(prefix) = Path::new(&ruby_bin.canonical_path)
+        .parent()
+        .and_then(Path::parent)
+    {
+        canonical_prefixes.push(prefix.to_path_buf());
+    }
+
     let probe_line = serde_json::to_string(&probe_json).ok()?;
     let deps = RailsLightDeps {
         has_path_gem: false,
@@ -1013,6 +1068,8 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         precomputed_sha256s: ruby_out.precomputed_sha256s,
         precomputed_stats: ruby_out.precomputed_stats,
         ext_files_canonical: ruby_out.ext_files_canonical,
+        project_dir_canonical,
+        canonical_prefixes,
     };
 
     Some(DirectProbeOutput {
@@ -1094,6 +1151,30 @@ fn parse_simple_bundle_config_file(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(()),
         Err(_) => return None,
     };
+    parse_simple_bundle_config_text(&text, base_dir, cfg)
+}
+
+fn parse_simple_bundle_config_maybe_preloaded(
+    path: &Path,
+    base_dir: Option<&Utf8Path>,
+    preloaded: Option<&Option<Vec<u8>>>,
+    cfg: &mut BundleConfig,
+) -> Option<()> {
+    match preloaded {
+        Some(None) => Some(()),
+        Some(Some(bytes)) => {
+            let text = std::str::from_utf8(bytes).ok()?;
+            parse_simple_bundle_config_text(text, base_dir, cfg)
+        }
+        None => parse_simple_bundle_config_file(path, base_dir, cfg),
+    }
+}
+
+fn parse_simple_bundle_config_text(
+    text: &str,
+    base_dir: Option<&Utf8Path>,
+    cfg: &mut BundleConfig,
+) -> Option<()> {
     for raw in text.lines() {
         let t = raw.trim();
         if t.is_empty() || t == "---" || t.starts_with('#') {
@@ -1168,6 +1249,15 @@ fn parse_bundle_env_and_configs(
     repo_root: &Utf8Path,
     env: &ChildEnv,
 ) -> Option<BundleConfig> {
+    parse_bundle_env_and_configs_with_preloaded(project_dir, repo_root, env, None)
+}
+
+fn parse_bundle_env_and_configs_with_preloaded(
+    project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    env: &ChildEnv,
+    preloaded: Option<&PreparedDirectInputs>,
+) -> Option<BundleConfig> {
     // Reject env vars that alter Bundler resolution, groups, or config paths.
     let mut env_bundle_path: Option<String> = None;
     let mut env_isolated: Option<bool> = None;
@@ -1213,14 +1303,29 @@ fn parse_bundle_env_and_configs(
         && !home.is_empty()
     {
         let p = PathBuf::from(home).join(".bundle").join("config");
-        parse_simple_bundle_config_file(&p, None, &mut cfg)?;
+        parse_simple_bundle_config_maybe_preloaded(
+            &p,
+            None,
+            preloaded.and_then(|pr| pr.home_bundle_config_bytes.as_ref()),
+            &mut cfg,
+        )?;
     }
     if repo_root != project_dir {
         let p = repo_root.join(".bundle").join("config");
-        parse_simple_bundle_config_file(p.as_std_path(), Some(repo_root), &mut cfg)?;
+        parse_simple_bundle_config_maybe_preloaded(
+            p.as_std_path(),
+            Some(repo_root),
+            preloaded.and_then(|pr| pr.repo_bundle_config_bytes.as_ref()),
+            &mut cfg,
+        )?;
     }
     let proj_cfg = project_dir.join(".bundle").join("config");
-    parse_simple_bundle_config_file(proj_cfg.as_std_path(), Some(project_dir), &mut cfg)?;
+    parse_simple_bundle_config_maybe_preloaded(
+        proj_cfg.as_std_path(),
+        Some(project_dir),
+        preloaded.and_then(|pr| pr.project_bundle_config_bytes.as_ref()),
+        &mut cfg,
+    )?;
 
     // Env overrides file config.
     if let Some(bp) = env_bundle_path {
@@ -1265,6 +1370,14 @@ fn effective_env_vars(env: &ChildEnv) -> BTreeMap<String, String> {
 /// block, conditional, or non-registry option so the caller falls back to
 /// Bundler.
 fn parse_static_gemfile(content: &str, project_dir: &Utf8Path) -> Option<StaticGemfile> {
+    parse_static_gemfile_with_preloaded(content, project_dir, None)
+}
+
+fn parse_static_gemfile_with_preloaded(
+    content: &str,
+    project_dir: &Utf8Path,
+    preloaded_ruby_version: Option<&Option<Vec<u8>>>,
+) -> Option<StaticGemfile> {
     let mut ruby_constraint: Option<String> = None;
     let mut deps: BTreeMap<String, GemfileDecl> = BTreeMap::new();
     let mut group_stack: Vec<Vec<String>> = Vec::new();
@@ -1315,7 +1428,11 @@ fn parse_static_gemfile(content: &str, project_dir: &Utf8Path) -> Option<StaticG
                 if fname != ".ruby-version" {
                     return None;
                 }
-                let rv_raw = std::fs::read_to_string(project_dir.join(".ruby-version")).ok()?;
+                let rv_raw = match preloaded_ruby_version {
+                    Some(Some(bytes)) => std::str::from_utf8(bytes).ok()?.to_owned(),
+                    Some(None) => return None,
+                    None => std::fs::read_to_string(project_dir.join(".ruby-version")).ok()?,
+                };
                 let rv = rv_raw.trim();
                 let rv = rv
                     .strip_prefix("ruby-")
@@ -1976,12 +2093,45 @@ fn stat_is_directory(st: &StatFingerprint, path: &Path) -> bool {
     }
 }
 
+/// Derive a speculative `(ruby_api_version, minor_ver)` hint (e.g. `("3.4.0", "3.4")`)
+/// from the parsed Gemfile/Gemfile.lock so `sqlite3_native.so` probing can overlap
+/// with `probe_base_ruby`. The hint is verified fail-closed against the actual
+/// base Ruby `ruby_api_version`, `minor_ver`, and `arch` before any speculative
+/// result is used.
+fn derive_ruby_version_hint(
+    static_gemfile: &StaticGemfile,
+    lock: &ParsedLockfile,
+) -> Option<(String, String)> {
+    let raw = static_gemfile
+        .ruby_constraint
+        .as_deref()
+        .or(lock.ruby_version.as_deref())?;
+    let s = raw
+        .trim()
+        .strip_prefix("ruby ")
+        .or_else(|| raw.trim().strip_prefix("ruby-"))
+        .unwrap_or(raw.trim());
+    let mut parts = s.split('.');
+    let major = parts.next()?;
+    let minor_raw = parts.next()?;
+    let minor: String = minor_raw
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .map(|b| b as char)
+        .collect();
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) || minor.is_empty() {
+        return None;
+    }
+    Some((format!("{major}.{minor}.0"), format!("{major}.{minor}")))
+}
+
 fn verify_specs_on_disk(
     selected: &BTreeMap<String, LockSpec>,
     bundle_cfg: &BundleConfig,
     api_ver: &str,
     default_gem_dir: &str,
     env: &ChildEnv,
+    precomputed_stats: &BTreeMap<String, StatFingerprint>,
 ) -> Option<VerifiedSpecs> {
     if api_ver.is_empty() || default_gem_dir.is_empty() {
         return None;
@@ -2073,21 +2223,33 @@ fn verify_specs_on_disk(
                 .join("specifications")
                 .join(format!("{full_name}.gemspec"));
             let gem_dir = root.join("gems").join(&full_name);
-            if let Some(spec_st) = stat_fingerprint(&spec_file)
+            let spec_s_cand = spec_file.to_string_lossy();
+            let spec_st = precomputed_stats
+                .get(spec_s_cand.as_ref())
+                .cloned()
+                .or_else(|| stat_fingerprint(&spec_file));
+            if let Some(spec_st) = spec_st
                 && stat_is_regular_file(&spec_st, &spec_file)
-                && let Some(dir_st) = stat_fingerprint(&gem_dir)
-                && stat_is_directory(&dir_st, &gem_dir)
             {
-                let spec_s = spec_file.to_string_lossy().into_owned();
-                let dir_s = gem_dir.to_string_lossy().into_owned();
-                spec_file_stats.insert(spec_s.clone(), spec_st);
-                gem_path_stats.insert(dir_s.clone(), dir_st);
-                spec_files_set.insert(spec_s);
-                gem_paths_set.insert(dir_s);
-                spec_files_by_name.insert(spec.name.clone(), spec_file);
-                gem_dirs_by_name.insert(spec.name.clone(), gem_dir);
-                found = true;
-                break;
+                let dir_s_cand = gem_dir.to_string_lossy();
+                let dir_st = precomputed_stats
+                    .get(dir_s_cand.as_ref())
+                    .cloned()
+                    .or_else(|| stat_fingerprint(&gem_dir));
+                if let Some(dir_st) = dir_st
+                    && stat_is_directory(&dir_st, &gem_dir)
+                {
+                    let spec_s = spec_s_cand.into_owned();
+                    let dir_s = dir_s_cand.into_owned();
+                    spec_file_stats.insert(spec_s.clone(), spec_st);
+                    gem_path_stats.insert(dir_s.clone(), dir_st);
+                    spec_files_set.insert(spec_s);
+                    gem_paths_set.insert(dir_s);
+                    spec_files_by_name.insert(spec.name.clone(), spec_file);
+                    gem_dirs_by_name.insert(spec.name.clone(), gem_dir);
+                    found = true;
+                    break;
+                }
             }
         }
         if !found && spec.platform == "ruby" {
@@ -2144,15 +2306,21 @@ fn compute_runner_version(selected: &BTreeMap<String, LockSpec>) -> String {
 fn compute_tz_source(
     selected: &BTreeMap<String, LockSpec>,
     gem_dirs: &BTreeMap<String, PathBuf>,
+    precomputed_stats: &mut BTreeMap<String, StatFingerprint>,
 ) -> Option<(String, Vec<String>)> {
     if !selected.contains_key("tzinfo") {
         return Some((String::new(), Vec::new()));
     }
     if selected.contains_key("tzinfo-data") {
         let dir = gem_dirs.get("tzinfo-data")?;
-        if !dir.join("lib").join("tzinfo").join("data.rb").is_file() {
+        let data_rb = dir.join("lib").join("tzinfo").join("data.rb");
+        let st = stat_fingerprint(&data_rb)?;
+        if !stat_is_regular_file(&st, &data_rb) {
             return None;
         }
+        precomputed_stats
+            .entry(data_rb.to_string_lossy().into_owned())
+            .or_insert(st);
         return Some(("tzinfo-data".to_owned(), Vec::new()));
     }
     let iso = Path::new("/usr/share/misc/iso3166.tab").is_file()
@@ -2336,12 +2504,47 @@ pub(crate) struct RelocatableRoots<'a> {
 
 impl<'a> RelocatableRoots<'a> {
     pub(crate) fn new(project_dir: &'a Utf8Path, repo_root: &'a Utf8Path) -> Self {
+        Self::new_with_canonical(project_dir, repo_root, false, &[])
+    }
+
+    /// Construct [`RelocatableRoots`] pre-seeded with already-canonicalized
+    /// roots and directory prefixes (e.g. `project_dir`, `repo_root`, Ruby
+    /// install prefix) so external and vendored paths avoid repeated
+    /// `canonicalize` syscalls across ancestor directories.
+    pub(crate) fn new_with_canonical(
+        project_dir: &'a Utf8Path,
+        repo_root: &'a Utf8Path,
+        project_dir_canonical: bool,
+        extra_canonical_dirs: &[PathBuf],
+    ) -> Self {
+        let canon_project = OnceLock::new();
+        let canon_repo = OnceLock::new();
+        let mut parents = HashMap::new();
+        if project_dir_canonical {
+            let cp = project_dir.as_std_path().to_path_buf();
+            for anc in cp.ancestors() {
+                if !anc.as_os_str().is_empty() {
+                    parents.insert(anc.to_path_buf(), Some(anc.to_path_buf()));
+                }
+            }
+            if repo_root != project_dir && cp.starts_with(repo_root.as_std_path()) {
+                let _ = canon_repo.set(Some(repo_root.as_std_path().to_path_buf()));
+            }
+            let _ = canon_project.set(Some(cp));
+        }
+        for dir in extra_canonical_dirs {
+            for anc in dir.ancestors() {
+                if !anc.as_os_str().is_empty() {
+                    parents.insert(anc.to_path_buf(), Some(anc.to_path_buf()));
+                }
+            }
+        }
         Self {
             project_dir: project_dir.as_std_path(),
             repo_root: repo_root.as_std_path(),
-            canon_project: OnceLock::new(),
-            canon_repo: OnceLock::new(),
-            canon_parents: Mutex::new(HashMap::new()),
+            canon_project,
+            canon_repo,
+            canon_parents: Mutex::new(parents),
         }
     }
 
@@ -2360,22 +2563,55 @@ impl<'a> RelocatableRoots<'a> {
             .as_deref()
     }
 
+    fn canonicalize_dir_locked(
+        map: &mut HashMap<PathBuf, Option<PathBuf>>,
+        dir: &Path,
+        depth: u8,
+    ) -> Option<PathBuf> {
+        if let Some(cached) = map.get(dir) {
+            return cached.clone();
+        }
+        if depth > 32 {
+            let c = std::fs::canonicalize(dir).ok();
+            map.insert(dir.to_path_buf(), c.clone());
+            return c;
+        }
+        let Some(parent) = dir.parent() else {
+            let c = std::fs::canonicalize(dir).ok();
+            map.insert(dir.to_path_buf(), c.clone());
+            return c;
+        };
+        let Some(name) = dir.file_name() else {
+            let c = std::fs::canonicalize(dir).ok();
+            map.insert(dir.to_path_buf(), c.clone());
+            return c;
+        };
+        if parent.as_os_str().is_empty() {
+            let c = std::fs::canonicalize(dir).ok();
+            map.insert(dir.to_path_buf(), c.clone());
+            return c;
+        }
+        let Ok(lmeta) = std::fs::symlink_metadata(dir) else {
+            map.insert(dir.to_path_buf(), None);
+            return None;
+        };
+        let res = if !lmeta.file_type().is_symlink() {
+            Self::canonicalize_dir_locked(map, parent, depth + 1).map(|cp| cp.join(name))
+        } else {
+            std::fs::canonicalize(dir).ok()
+        };
+        map.insert(dir.to_path_buf(), res.clone());
+        res
+    }
+
     fn canonicalize_path(&self, path: &Path) -> Option<PathBuf> {
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
             && !parent.as_os_str().is_empty()
             && let Ok(lmeta) = std::fs::symlink_metadata(path)
             && !lmeta.file_type().is_symlink()
+            && let Ok(mut map) = self.canon_parents.lock()
         {
-            if let Ok(map) = self.canon_parents.lock()
-                && let Some(cached) = map.get(parent)
-            {
-                return cached.as_ref().map(|cp| cp.join(name));
-            }
-            let canon_parent = std::fs::canonicalize(parent).ok();
-            if let Ok(mut map) = self.canon_parents.lock() {
-                map.insert(parent.to_path_buf(), canon_parent.clone());
-            }
-            return canon_parent.map(|cp| cp.join(name));
+            return Self::canonicalize_dir_locked(&mut map, parent, 0).map(|cp| cp.join(name));
         }
         std::fs::canonicalize(path).ok()
     }
@@ -2689,6 +2925,15 @@ fn is_same_inode(_st: &StatFingerprint, _expected: &StatFingerprint) -> bool {
     false
 }
 
+fn cached_available_parallelism() -> usize {
+    static CPUS: OnceLock<usize> = OnceLock::new();
+    *CPUS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
+}
+
 /// Verify a batch of [`RelocatableTrackedFile`] entries, running any required
 /// content-hash checks in parallel (largest files first) across available CPU
 /// threads with fail-closed early abort. Returns `Some(any_relocated)` on full
@@ -2748,12 +2993,10 @@ pub(crate) fn verify_relocatable_tracked_files_parallel(
     let total_bytes: u64 = need_hash.iter().map(|a| a.1.size).sum();
     let max_bytes = need_hash[0].1.size;
     let remaining_bytes = total_bytes.saturating_sub(max_bytes);
-    let max_cpus = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
     let jobs = if remaining_bytes < PARALLEL_HASH_MIN_REMAINING_BYTES {
         1
     } else {
+        let max_cpus = cached_available_parallelism();
         ((total_bytes / PARALLEL_HASH_MIN_REMAINING_BYTES) as usize)
             .max(2)
             .min(max_cpus)
@@ -2901,12 +3144,10 @@ pub(crate) fn collect_relocatable_tracked_files_parallel_with_roots_hint(
     let total_bytes: u64 = need_hash.iter().map(|&(idx, _)| out[idx].stat.size).sum();
     let max_bytes = out[need_hash[0].0].stat.size;
     let remaining_bytes = total_bytes.saturating_sub(max_bytes);
-    let max_cpus = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
     let jobs = if remaining_bytes < PARALLEL_HASH_MIN_REMAINING_BYTES {
         1
     } else {
+        let max_cpus = cached_available_parallelism();
         ((total_bytes / PARALLEL_HASH_MIN_REMAINING_BYTES) as usize)
             .max(2)
             .min(max_cpus)
@@ -3008,13 +3249,25 @@ pub(crate) fn collect_tracked_file_at(
     reject_symlinks: bool,
     written_at_sec: i64,
 ) -> Option<TrackedFileEntry> {
+    collect_tracked_file_at_with_stat(path, reject_symlinks, written_at_sec, None)
+}
+
+fn collect_tracked_file_at_with_stat(
+    path: &Path,
+    reject_symlinks: bool,
+    written_at_sec: i64,
+    precomputed_stat: Option<&StatFingerprint>,
+) -> Option<TrackedFileEntry> {
     if reject_symlinks {
         let lmeta = std::fs::symlink_metadata(path).ok()?;
         if !lmeta.file_type().is_file() {
             return None;
         }
     }
-    let stat = stat_fingerprint(path)?;
+    let stat = match precomputed_stat {
+        Some(st) => st.clone(),
+        None => stat_fingerprint(path)?,
+    };
     #[cfg(unix)]
     if (stat.mode & 0o170000) != 0o100000 {
         return None;
@@ -3129,6 +3382,49 @@ pub(crate) fn rails_xdg_cache_dirs(
         dirs.insert(0, user_cache);
     }
     dirs
+}
+
+/// Derive sibling bucket directories (e.g. `rails-base-ruby-v1` or
+/// `rails-direct-probe-v2`) from already-validated `rails-light-v3` cache
+/// directories without re-walking `.git` or re-canonicalizing parent trees.
+/// Falls back to [`rails_xdg_cache_dirs`] if any derived candidate is a
+/// symlink or non-directory so fail-closed containment semantics are exact.
+fn sibling_rails_cache_dirs(
+    light_cache_dirs: Option<&[Utf8PathBuf]>,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    env: &ChildEnv,
+    bucket: &str,
+) -> Vec<Utf8PathBuf> {
+    if let Some(base_dirs) = light_cache_dirs
+        && !base_dirs.is_empty()
+    {
+        let mut out = Vec::with_capacity(base_dirs.len());
+        let mut all_safe = true;
+        for dir in base_dirs {
+            let Some(parent) = dir.parent() else {
+                all_safe = false;
+                break;
+            };
+            let cand = parent.join(bucket);
+            match std::fs::symlink_metadata(cand.as_std_path()) {
+                Ok(m) if !m.file_type().is_symlink() && m.file_type().is_dir() => {
+                    out.push(cand);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    out.push(cand);
+                }
+                _ => {
+                    all_safe = false;
+                    break;
+                }
+            }
+        }
+        if all_safe {
+            return out;
+        }
+    }
+    rails_xdg_cache_dirs(project_dir, raw_project_dir, env, bucket)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3786,6 +4082,65 @@ fn locate_sqlite_gem_root(
     None
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct LocatedSqliteGem {
+    root: PathBuf,
+    full_name: String,
+    spec_path: PathBuf,
+    spec_stat: StatFingerprint,
+    rb_path: PathBuf,
+    rb_stat: StatFingerprint,
+    rb_src: String,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn locate_sqlite_gem_with_stats(
+    bundle_cfg: &BundleConfig,
+    api_ver: &str,
+    default_gem_dir: &str,
+    sqlite_candidates: &str,
+    env: &ChildEnv,
+) -> Option<LocatedSqliteGem> {
+    use std::io::Read as _;
+    let roots = sqlite_gem_search_roots(bundle_cfg, api_ver, default_gem_dir, env);
+    for fn_name in sqlite_candidates.split(',').filter(|s| !s.is_empty()) {
+        for r in &roots {
+            let spec_path = r.join("specifications").join(format!("{fn_name}.gemspec"));
+            let Some(spec_stat) = stat_fingerprint(&spec_path) else {
+                continue;
+            };
+            if !stat_is_regular_file(&spec_stat, &spec_path) {
+                continue;
+            }
+            let rb_path = r.join("gems").join(fn_name).join("lib").join("sqlite3.rb");
+            let Ok(mut rb_file) = std::fs::File::open(&rb_path) else {
+                continue;
+            };
+            let Ok(rb_meta) = rb_file.metadata() else {
+                continue;
+            };
+            if !rb_meta.is_file() {
+                continue;
+            }
+            let mut rb_src = String::new();
+            if rb_file.read_to_string(&mut rb_src).is_err() {
+                continue;
+            }
+            let rb_stat = native_ruby_elf::stat_fingerprint_from_meta_unix(&rb_meta);
+            return Some(LocatedSqliteGem {
+                root: r.clone(),
+                full_name: fn_name.to_owned(),
+                spec_path,
+                spec_stat,
+                rb_path,
+                rb_stat,
+                rb_src,
+            });
+        }
+    }
+    None
+}
+
 pub(crate) fn sha256_file_hex(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     Some(hex::encode(Sha256::digest(&bytes)))
@@ -4309,18 +4664,22 @@ pub(crate) struct PendingBaseRubyCache {
     ruby_stat: StatFingerprint,
     ld_so_cache_stat: StatFingerprint,
     rbconfig_path: PathBuf,
+    rbconfig_stat: StatFingerprint,
+    base_ext_stats: BTreeMap<String, StatFingerprint>,
     data: BaseRubyProbeData,
 }
 
 impl PendingBaseRubyCache {
     pub(crate) fn write(self) {
-        write_base_ruby_cache(
+        write_base_ruby_cache_with_stats(
             &self.cache_dirs,
             &self.cache_key,
             &self.ruby_canonical_path,
             &self.ruby_stat,
             &self.ld_so_cache_stat,
             &self.rbconfig_path,
+            Some(&self.rbconfig_stat),
+            Some(&self.base_ext_stats),
             &self.data,
         );
     }
@@ -4336,6 +4695,10 @@ struct BaseRubyResolved {
     rbconfig_stat: StatFingerprint,
     base_ext_stats: BTreeMap<String, StatFingerprint>,
     base_ext_sha256s: BTreeMap<String, String>,
+    /// Canonicalized directory mappings discovered while probing base Ruby
+    /// (e.g. `/lib/x86_64-linux-gnu -> /usr/lib/x86_64-linux-gnu`) so
+    /// downstream sqlite3 dependency resolution avoids repeating `readlink`s.
+    canon_dirs: Vec<(PathBuf, PathBuf)>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -4454,9 +4817,11 @@ fn read_base_ruby_cache(
         rbconfig_stat: entry.rbconfig.stat,
         base_ext_stats,
         base_ext_sha256s,
+        canon_dirs: Vec::new(),
     })
 }
 
+#[cfg(test)]
 fn write_base_ruby_cache(
     dirs: &[Utf8PathBuf],
     key: &str,
@@ -4466,16 +4831,48 @@ fn write_base_ruby_cache(
     rbconfig_path: &Path,
     data: &BaseRubyProbeData,
 ) {
+    write_base_ruby_cache_with_stats(
+        dirs,
+        key,
+        ruby_canonical_path,
+        ruby_stat,
+        ld_so_cache_stat,
+        rbconfig_path,
+        None,
+        None,
+        data,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_base_ruby_cache_with_stats(
+    dirs: &[Utf8PathBuf],
+    key: &str,
+    ruby_canonical_path: &str,
+    ruby_stat: &StatFingerprint,
+    ld_so_cache_stat: &StatFingerprint,
+    rbconfig_path: &Path,
+    rbconfig_stat: Option<&StatFingerprint>,
+    base_ext_stats: Option<&BTreeMap<String, StatFingerprint>>,
+    data: &BaseRubyProbeData,
+) {
     if dirs.is_empty() {
         return;
     }
     let written_at_sec = current_unix_secs();
-    let Some(rbconfig) = collect_tracked_file_at(rbconfig_path, false, written_at_sec) else {
+    let Some(rbconfig) =
+        collect_tracked_file_at_with_stat(rbconfig_path, false, written_at_sec, rbconfig_stat)
+    else {
         return;
     };
     let mut base_ext_tracked = Vec::with_capacity(data.base_ext_files.len());
     for p in &data.base_ext_files {
-        let Some(tf) = collect_tracked_file_at(Path::new(p), false, written_at_sec) else {
+        let Some(tf) = collect_tracked_file_at_with_stat(
+            Path::new(p),
+            false,
+            written_at_sec,
+            base_ext_stats.and_then(|m| m.get(p)),
+        ) else {
             return;
         };
         base_ext_tracked.push(tf);
@@ -4962,7 +5359,7 @@ mod native_ruby_elf {
         dynstr: Vec<u8>,
     }
 
-    fn stat_fingerprint_from_meta_unix(meta: &std::fs::Metadata) -> StatFingerprint {
+    pub(super) fn stat_fingerprint_from_meta_unix(meta: &std::fs::Metadata) -> StatFingerprint {
         use std::os::unix::fs::MetadataExt as _;
         StatFingerprint {
             dev: meta.dev(),
@@ -4976,11 +5373,10 @@ mod native_ruby_elf {
         }
     }
 
-    fn read_exact_at(file: &std::fs::File, off: u64, len: usize) -> Option<Vec<u8>> {
+    fn read_exact_at_buf(file: &std::fs::File, off: u64, buf: &mut [u8]) -> Option<()> {
         use std::os::unix::fs::FileExt;
-        let mut buf = vec![0u8; len];
         let mut done = 0usize;
-        while done < len {
+        while done < buf.len() {
             let n = file
                 .read_at(&mut buf[done..], off.checked_add(done as u64)?)
                 .ok()?;
@@ -4989,6 +5385,12 @@ mod native_ruby_elf {
             }
             done += n;
         }
+        Some(())
+    }
+
+    fn read_exact_at(file: &std::fs::File, off: u64, len: usize) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; len];
+        read_exact_at_buf(file, off, &mut buf)?;
         Some(buf)
     }
 
@@ -5001,37 +5403,50 @@ mod native_ruby_elf {
             if file_len < 64 {
                 return None;
             }
-            let ehdr = read_exact_at(&file, 0, 64)?;
+            // Read the first page (up to 4 KiB) in one `pread` so both the
+            // 64-byte ELF header and the program headers (typically at offset
+            // 64, ~500-800 bytes) are parsed without a second syscall.
+            let mut head_buf = [0u8; 4096];
+            let head_len = file_len.min(head_buf.len());
+            read_exact_at_buf(&file, 0, &mut head_buf[..head_len])?;
+            let ehdr = &head_buf[..64];
             if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
                 return None;
             }
-            if read_u16_le(&ehdr, 18)? != 62 {
+            if read_u16_le(ehdr, 18)? != 62 {
                 return None;
             }
-            let e_phoff = usize::try_from(read_u64_le(&ehdr, 32)?).ok()?;
-            let e_shoff = usize::try_from(read_u64_le(&ehdr, 40)?).ok()?;
-            let e_phentsize = usize::from(read_u16_le(&ehdr, 54)?);
-            let e_phnum = usize::from(read_u16_le(&ehdr, 56)?);
-            let e_shentsize = usize::from(read_u16_le(&ehdr, 58)?);
-            let e_shnum = usize::from(read_u16_le(&ehdr, 60)?);
+            let e_phoff = usize::try_from(read_u64_le(ehdr, 32)?).ok()?;
+            let e_shoff = usize::try_from(read_u64_le(ehdr, 40)?).ok()?;
+            let e_phentsize = usize::from(read_u16_le(ehdr, 54)?);
+            let e_phnum = usize::from(read_u16_le(ehdr, 56)?);
+            let e_shentsize = usize::from(read_u16_le(ehdr, 58)?);
+            let e_shnum = usize::from(read_u16_le(ehdr, 60)?);
             if e_phentsize < 56 || e_phnum == 0 || e_phnum > 512 {
                 return None;
             }
             let ph_bytes_len = e_phnum.checked_mul(e_phentsize)?;
-            if e_phoff.checked_add(ph_bytes_len)? > file_len {
+            let ph_end = e_phoff.checked_add(ph_bytes_len)?;
+            if ph_end > file_len {
                 return None;
             }
-            let phdrs = read_exact_at(&file, e_phoff as u64, ph_bytes_len)?;
+            let phdrs_owned;
+            let phdrs: &[u8] = if ph_end <= head_len {
+                &head_buf[e_phoff..ph_end]
+            } else {
+                phdrs_owned = read_exact_at(&file, e_phoff as u64, ph_bytes_len)?;
+                &phdrs_owned
+            };
 
             let mut loads = Vec::new();
             let mut interp = None;
             let mut dyn_seg: Option<(usize, usize)> = None;
             for i in 0..e_phnum {
                 let off = i * e_phentsize;
-                let p_type = read_u32_le(&phdrs, off)?;
-                let p_offset = read_u64_le(&phdrs, off + 8)?;
-                let p_vaddr = read_u64_le(&phdrs, off + 16)?;
-                let p_filesz = read_u64_le(&phdrs, off + 32)?;
+                let p_type = read_u32_le(phdrs, off)?;
+                let p_offset = read_u64_le(phdrs, off + 8)?;
+                let p_vaddr = read_u64_le(phdrs, off + 16)?;
+                let p_filesz = read_u64_le(phdrs, off + 32)?;
                 match p_type {
                     PT_LOAD => loads.push(LoadSeg {
                         vaddr: p_vaddr,
@@ -5041,9 +5456,16 @@ mod native_ruby_elf {
                     PT_INTERP => {
                         let ioff = usize::try_from(p_offset).ok()?;
                         let ilen = usize::try_from(p_filesz).ok()?.min(512);
-                        if ilen > 0 && ioff.checked_add(ilen)? <= file_len {
-                            let ibuf = read_exact_at(&file, ioff as u64, ilen)?;
-                            interp = read_cstr(&ibuf, 0, ilen).map(str::to_owned);
+                        let iend = ioff.checked_add(ilen)?;
+                        if ilen > 0 && iend <= file_len {
+                            if iend <= head_len {
+                                interp =
+                                    read_cstr(&head_buf[ioff..iend], 0, ilen).map(str::to_owned);
+                            } else {
+                                let mut ibuf = [0u8; 512];
+                                read_exact_at_buf(&file, ioff as u64, &mut ibuf[..ilen])?;
+                                interp = read_cstr(&ibuf[..ilen], 0, ilen).map(str::to_owned);
+                            }
                         }
                     }
                     PT_DYNAMIC => {
@@ -5242,6 +5664,55 @@ mod native_ruby_elf {
             None
         }
 
+        /// Resolve up to 4 dynamic symbols in a single `.dynsym` pass (avoids
+        /// scanning `libruby.so`'s multi-thousand-entry symbol table 4 times).
+        fn find_dynsyms_4(&self, targets: [&str; 4]) -> [Option<Elf64Sym>; 4] {
+            let mut out: [Option<Elf64Sym>; 4] = [None, None, None, None];
+            if self.dynsym_entsize == 0 {
+                return out;
+            }
+            let mut remaining = 4usize;
+            let mut cur = 0usize;
+            while cur + self.dynsym_entsize <= self.dynsym.len() && remaining > 0 {
+                let Some(st_name) =
+                    read_u32_le(&self.dynsym, cur).and_then(|v| usize::try_from(v).ok())
+                else {
+                    break;
+                };
+                let Some(&st_info) = self.dynsym.get(cur + 4) else {
+                    break;
+                };
+                let Some(st_shndx) = read_u16_le(&self.dynsym, cur + 6) else {
+                    break;
+                };
+                let Some(st_value) = read_u64_le(&self.dynsym, cur + 8) else {
+                    break;
+                };
+                let Some(st_size) = read_u64_le(&self.dynsym, cur + 16) else {
+                    break;
+                };
+                cur += self.dynsym_entsize;
+                let bind = st_info >> 4;
+                if st_shndx == 0 || (bind != STB_GLOBAL && bind != STB_WEAK) {
+                    continue;
+                }
+                if let Some(name) = read_cstr(&self.dynstr, st_name, 256) {
+                    for (slot, &target) in out.iter_mut().zip(targets.iter()) {
+                        if slot.is_none() && name == target {
+                            *slot = Some(Elf64Sym {
+                                st_value,
+                                st_size,
+                                st_info,
+                            });
+                            remaining -= 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            out
+        }
+
         fn any_dynsym_name<F: Fn(&str) -> bool>(&self, pred: F) -> bool {
             if self.dynsym_entsize == 0 {
                 return false;
@@ -5264,9 +5735,10 @@ mod native_ruby_elf {
         }
 
         /// Targeted `pread` version of `Elf64::read_static_sqlite_loaded_version`:
-        /// reads only `Init_sqlite3_native`'s body + `sqlite3_libversion`'s stub
-        /// instead of reading the entire 1–2 MiB `sqlite3_native.so` on the
-        /// `vci plan` critical path.
+        /// reads only `Init_sqlite3_native`'s body, a single `.rodata` window
+        /// covering its RIP-relative string references, and `sqlite3_libversion`'s
+        /// stub instead of issuing ~15 individual `pread`s or reading the entire
+        /// 1–2 MiB `sqlite3_native.so` on the `vci plan` critical path.
         fn read_static_sqlite_loaded_version(&self) -> Option<String> {
             let init = self.find_dynsym("Init_sqlite3_native")?;
             if init.sym_type() != STT_FUNC {
@@ -5278,7 +5750,7 @@ mod native_ruby_elf {
             }
             let off = self.vaddr_to_offset(init.st_value, sz)?;
             let code = read_exact_at(&self.file, off as u64, sz)?;
-            let mut found: Option<String> = None;
+            let mut lea_cands: Vec<(usize, u64, usize)> = Vec::new();
             for pos in 16..code.len().saturating_sub(7) {
                 if &code[pos..pos + 3] != b"\x48\x8d\x35" {
                     continue;
@@ -5286,9 +5758,33 @@ mod native_ruby_elf {
                 let disp = read_i32_le(&code, pos + 3)?;
                 let next_rip = init.st_value.checked_add((pos + 7) as u64)?;
                 let str_vaddr = next_rip.checked_add_signed(i64::from(disp))?;
-                if self.read_cstr_at_vaddr(str_vaddr, 64).as_deref()
-                    != Some("SQLITE_LOADED_VERSION")
-                {
+                if let Some(str_off) = self.vaddr_to_offset(str_vaddr, 1) {
+                    lea_cands.push((pos, str_vaddr, str_off));
+                }
+            }
+            let rodata_win: Option<(usize, Vec<u8>)> = if lea_cands.len() >= 2 {
+                let min_off = lea_cands.iter().map(|c| c.2).min()?;
+                let max_off = lea_cands.iter().map(|c| c.2).max()?;
+                let win_end = max_off.saturating_add(64).min(self.file_len);
+                let win_len = win_end.saturating_sub(min_off);
+                if win_len > 0 && win_len <= 64 * 1024 {
+                    read_exact_at(&self.file, min_off as u64, win_len).map(|b| (min_off, b))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut found: Option<String> = None;
+            for (pos, str_vaddr, str_off) in lea_cands {
+                let is_target = if let Some((base_off, ref win)) = rodata_win {
+                    let rel = str_off.saturating_sub(base_off);
+                    read_cstr(win, rel, 64) == Some("SQLITE_LOADED_VERSION")
+                } else {
+                    self.read_cstr_at_vaddr(str_vaddr, 64).as_deref()
+                        == Some("SQLITE_LOADED_VERSION")
+                };
+                if !is_target {
                     continue;
                 }
                 let libver_vaddr = if pos >= 16
@@ -5324,20 +5820,29 @@ mod native_ruby_elf {
         fn read_cstr_at_vaddr(&self, vaddr: u64, max_len: usize) -> Option<String> {
             let off = self.vaddr_to_offset(vaddr, 1)?;
             let want = max_len.min(self.file_len.saturating_sub(off));
-            let buf = read_exact_at(&self.file, off as u64, want)?;
-            read_cstr(&buf, 0, want).map(str::to_owned)
+            if want <= 128 {
+                let mut buf = [0u8; 128];
+                read_exact_at_buf(&self.file, off as u64, &mut buf[..want])?;
+                read_cstr(&buf[..want], 0, want).map(str::to_owned)
+            } else {
+                let buf = read_exact_at(&self.file, off as u64, want)?;
+                read_cstr(&buf, 0, want).map(str::to_owned)
+            }
         }
 
         fn read_i32_at_vaddr(&self, vaddr: u64) -> Option<i32> {
             let off = self.vaddr_to_offset(vaddr, 4)?;
-            let buf = read_exact_at(&self.file, off as u64, 4)?;
+            let mut buf = [0u8; 4];
+            read_exact_at_buf(&self.file, off as u64, &mut buf)?;
             read_i32_le(&buf, 0)
         }
 
         fn read_x86_64_lea_rip_ret_cstr(&self, func_vaddr: u64) -> Option<String> {
             let off = self.vaddr_to_offset(func_vaddr, 8)?;
             let want = 12usize.min(self.file_len.saturating_sub(off));
-            let code = read_exact_at(&self.file, off as u64, want)?;
+            let mut code = [0u8; 12];
+            read_exact_at_buf(&self.file, off as u64, &mut code[..want])?;
+            let code = &code[..want];
             let mut pos = 0usize;
             if code.len() >= 4 && &code[0..4] == b"\xf3\x0f\x1e\xfa" {
                 pos = 4;
@@ -5348,7 +5853,7 @@ mod native_ruby_elf {
             if &code[pos..pos + 3] != b"\x48\x8d\x05" || code[pos + 7] != 0xc3 {
                 return None;
             }
-            let disp = read_i32_le(&code, pos + 3)?;
+            let disp = read_i32_le(code, pos + 3)?;
             let next_rip = func_vaddr.checked_add((pos + 7) as u64)?;
             let str_vaddr = next_rip.checked_add_signed(i64::from(disp))?;
             self.read_cstr_at_vaddr(str_vaddr, 64)
@@ -5357,7 +5862,9 @@ mod native_ruby_elf {
         fn read_x86_64_yaml_get_version(&self, func_vaddr: u64) -> Option<(i32, i32, i32)> {
             let off = self.vaddr_to_offset(func_vaddr, 19)?;
             let want = 23usize.min(self.file_len.saturating_sub(off));
-            let code = read_exact_at(&self.file, off as u64, want)?;
+            let mut code = [0u8; 23];
+            read_exact_at_buf(&self.file, off as u64, &mut code[..want])?;
+            let code = &code[..want];
             let mut pos = 0usize;
             if code.len() >= 4 && &code[0..4] == b"\xf3\x0f\x1e\xfa" {
                 pos = 4;
@@ -5373,44 +5880,52 @@ mod native_ruby_elf {
                 return None;
             }
             Some((
-                read_i32_le(&code, pos + 2)?,
-                read_i32_le(&code, pos + 8)?,
-                read_i32_le(&code, pos + 14)?,
+                read_i32_le(code, pos + 2)?,
+                read_i32_le(code, pos + 8)?,
+                read_i32_le(code, pos + 14)?,
             ))
         }
     }
 
     pub(super) struct LdSoCache {
-        /// soname -> None if ambiguous (e.g. glibc-hwcaps entry present), Some(path) if unique plain entry.
-        entries: HashMap<String, Option<PathBuf>>,
+        /// Raw `/etc/ld.so.cache` bytes kept intact so `parse` is O(1) with
+        /// zero per-entry heap allocations (CI runners often have 2,000-4,000
+        /// entries while `rails_probe` only queries ~8-10 sonames).
+        bytes: Vec<u8>,
+        new_off: usize,
+        entries_off: usize,
+        nlibs: usize,
     }
 
     impl LdSoCache {
-        pub(super) fn load_default() -> Option<std::sync::Arc<Self>> {
+        pub(super) fn load_with_stat(st: &StatFingerprint) -> Option<std::sync::Arc<Self>> {
             type CachedLdSo = Mutex<Option<(StatFingerprint, std::sync::Arc<LdSoCache>)>>;
             static CACHE: OnceLock<CachedLdSo> = OnceLock::new();
-            let path = Path::new("/etc/ld.so.cache");
-            let st = stat_fingerprint(path)?;
             let lock = CACHE.get_or_init(|| Mutex::new(None));
             if let Ok(g) = lock.lock()
                 && let Some((ref prev_st, ref arc)) = *g
-                && *prev_st == st
+                && prev_st == st
             {
                 return Some(std::sync::Arc::clone(arc));
             }
-            let bytes = std::fs::read(path).ok()?;
-            let parsed = std::sync::Arc::new(Self::parse(&bytes)?);
+            let bytes = std::fs::read(Path::new("/etc/ld.so.cache")).ok()?;
+            let parsed = std::sync::Arc::new(Self::from_bytes(bytes)?);
             if let Ok(mut g) = lock.lock() {
-                *g = Some((st, std::sync::Arc::clone(&parsed)));
+                *g = Some((st.clone(), std::sync::Arc::clone(&parsed)));
             }
             Some(parsed)
         }
 
+        #[cfg(test)]
         pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
+            Self::from_bytes(bytes.to_vec())
+        }
+
+        fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
             let new_off = if bytes.starts_with(LD_CACHE_NEW_MAGIC) {
                 0usize
             } else if bytes.starts_with(LD_CACHE_OLD_MAGIC) {
-                let nlibs = usize::try_from(read_u32_le(bytes, 12)?).ok()?;
+                let nlibs = usize::try_from(read_u32_le(&bytes, 12)?).ok()?;
                 let raw_off = 16usize.checked_add(nlibs.checked_mul(12)?)?;
                 let aligned = (raw_off.checked_add(7)?) & !7usize;
                 if bytes.get(aligned..aligned.checked_add(20)?)? != LD_CACHE_NEW_MAGIC {
@@ -5421,40 +5936,79 @@ mod native_ruby_elf {
                 return None;
             };
 
-            let nlibs = usize::try_from(read_u32_le(bytes, new_off.checked_add(20)?)?).ok()?;
+            let nlibs = usize::try_from(read_u32_le(&bytes, new_off.checked_add(20)?)?).ok()?;
             let entries_off = new_off.checked_add(48)?;
             let table_end = entries_off.checked_add(nlibs.checked_mul(24)?)?;
             if table_end > bytes.len() {
                 return None;
             }
-            let mut entries: HashMap<String, Option<PathBuf>> = HashMap::new();
-            for i in 0..nlibs {
-                let eoff = entries_off + i * 24;
+            Some(LdSoCache {
+                bytes,
+                new_off,
+                entries_off,
+                nlibs,
+            })
+        }
+
+        /// Returns `None` if `soname` is absent, `Some(None)` if ambiguous
+        /// (e.g. a glibc-hwcaps override entry exists or a matching entry is
+        /// malformed, so resolution fails closed), or `Some(Some(path))` for
+        /// the first plain x86_64/libc6 entry.
+        pub(super) fn lookup(&self, soname: &str) -> Option<Option<&Path>> {
+            let want = soname.as_bytes();
+            let first_byte = *want.first()?;
+            let want_len = want.len();
+            let bytes = self.bytes.as_slice();
+            let mut first_plain: Option<&Path> = None;
+
+            for i in 0..self.nlibs {
+                let eoff = self.entries_off + i * 24;
                 let flags = read_u32_le(bytes, eoff)?;
                 if (flags & 0x0f00) != LD_CACHE_FLAG_X8664_LIB64
                     || (flags & 0x00ff) != LD_CACHE_FLAG_ELF_LIBC6
                 {
                     continue;
                 }
-                let key_off = usize::try_from(read_u32_le(bytes, eoff + 4)?).ok()?;
-                let val_off = usize::try_from(read_u32_le(bytes, eoff + 8)?).ok()?;
-                let hwcap = read_u64_le(bytes, eoff + 16)?;
-                let key = read_cstr(bytes, new_off.checked_add(key_off)?, 512)?;
-                let val = read_cstr(bytes, new_off.checked_add(val_off)?, 1024)?;
+                let key_off = match read_u32_le(bytes, eoff + 4)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .and_then(|v| self.new_off.checked_add(v))
+                {
+                    Some(o) if o < bytes.len() => o,
+                    _ => return Some(None),
+                };
+                if bytes[key_off] != first_byte {
+                    continue;
+                }
+                let key_end = match key_off.checked_add(want_len) {
+                    Some(end) if end < bytes.len() => end,
+                    _ => continue,
+                };
+                if bytes[key_end] != 0 || &bytes[key_off..key_end] != want {
+                    continue;
+                }
+                let hwcap = match read_u64_le(bytes, eoff + 16) {
+                    Some(h) => h,
+                    None => return Some(None),
+                };
                 if (hwcap & LD_CACHE_HWCAP_GLIBC_EXT) != 0 {
                     // CPU-ISA-specific hwcaps entry: mark ambiguous so resolution fails closed.
-                    entries.insert(key.to_owned(), None);
-                } else {
-                    entries
-                        .entry(key.to_owned())
-                        .or_insert_with(|| Some(PathBuf::from(val)));
+                    return Some(None);
+                }
+                if first_plain.is_none() {
+                    let val_off = match read_u32_le(bytes, eoff + 8)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .and_then(|v| self.new_off.checked_add(v))
+                    {
+                        Some(o) => o,
+                        None => return Some(None),
+                    };
+                    let Some(val) = read_cstr(bytes, val_off, 1024) else {
+                        return Some(None);
+                    };
+                    first_plain = Some(Path::new(val));
                 }
             }
-            Some(LdSoCache { entries })
-        }
-
-        pub(super) fn lookup(&self, soname: &str) -> Option<Option<&Path>> {
-            self.entries.get(soname).map(|opt| opt.as_deref())
+            first_plain.map(Some)
         }
     }
 
@@ -5472,29 +6026,160 @@ mod native_ruby_elf {
         Some(PathBuf::from(replaced))
     }
 
-    fn canonicalize_cached(path: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> Option<PathBuf> {
-        if let Some(hit) = cache.get(path) {
-            return Some(hit.clone());
+    /// Recursive ancestor-caching path canonicalizer used during native ELF
+    /// dependency resolution. Pre-seeding canonical roots (Ruby prefix,
+    /// `project_dir`, `repo_root`) avoids repeated `readlink` syscalls on
+    /// shared prefix components and eliminates separate `is_file()` +
+    /// `canonicalize()` double-`statx` pairs.
+    pub(super) struct CanonCache {
+        /// path -> (canonical_path, is_regular_file, stat_of_canonical_target)
+        entries: HashMap<PathBuf, (PathBuf, bool, Option<StatFingerprint>)>,
+    }
+
+    impl CanonCache {
+        pub(super) fn new() -> Self {
+            let mut entries = HashMap::new();
+            entries.insert(PathBuf::from("/"), (PathBuf::from("/"), false, None));
+            Self { entries }
         }
-        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-            && !parent.as_os_str().is_empty()
-            && let Ok(lmeta) = std::fs::symlink_metadata(path)
-            && !lmeta.file_type().is_symlink()
-        {
-            let canon_parent = if let Some(cp) = cache.get(parent) {
-                cp.clone()
-            } else {
-                let cp = std::fs::canonicalize(parent).ok()?;
-                cache.insert(parent.to_path_buf(), cp.clone());
-                cp
-            };
-            let full = canon_parent.join(name);
-            cache.insert(path.to_path_buf(), full.clone());
-            return Some(full);
+
+        pub(super) fn seed_canonical_dir(&mut self, dir: &Path) {
+            for anc in dir.ancestors() {
+                if !anc.as_os_str().is_empty() {
+                    self.entries
+                        .insert(anc.to_path_buf(), (anc.to_path_buf(), false, None));
+                }
+            }
         }
-        let canon = std::fs::canonicalize(path).ok()?;
-        cache.insert(path.to_path_buf(), canon.clone());
-        Some(canon)
+
+        pub(super) fn seed_dir_mappings(&mut self, mappings: &[(PathBuf, PathBuf)]) {
+            for (raw, canon) in mappings {
+                self.entries
+                    .insert(raw.clone(), (canon.clone(), false, None));
+                self.entries
+                    .insert(canon.clone(), (canon.clone(), false, None));
+            }
+        }
+
+        pub(super) fn export_dir_mappings(&self) -> Vec<(PathBuf, PathBuf)> {
+            self.entries
+                .iter()
+                .filter(|(_, (_, is_file, _))| !*is_file)
+                .map(|(k, (v, _, _))| (k.clone(), v.clone()))
+                .collect()
+        }
+
+        pub(super) fn canonicalize(&mut self, path: &Path) -> Option<PathBuf> {
+            self.canonicalize_inner(path, 0).map(|(p, _, _)| p)
+        }
+
+        pub(super) fn canonicalize_with_stat(
+            &mut self,
+            path: &Path,
+        ) -> Option<(PathBuf, Option<StatFingerprint>)> {
+            self.canonicalize_inner(path, 0).map(|(p, _, st)| (p, st))
+        }
+
+        /// Canonicalize `path` and verify the resolved target is a regular file
+        /// in a single `lstat` pass (no separate `Path::is_file()` `statx`).
+        pub(super) fn canonicalize_file(&mut self, path: &Path) -> Option<PathBuf> {
+            let (canon, is_file, _) = self.canonicalize_inner(path, 0)?;
+            is_file.then_some(canon)
+        }
+
+        fn canonicalize_fallback(
+            &mut self,
+            path: &Path,
+        ) -> Option<(PathBuf, bool, Option<StatFingerprint>)> {
+            let canon = std::fs::canonicalize(path).ok()?;
+            let meta = std::fs::metadata(&canon).ok()?;
+            let is_file = meta.is_file();
+            let st = is_file.then(|| stat_fingerprint_from_meta_unix(&meta));
+            let res = (canon.clone(), is_file, st);
+            self.entries.insert(path.to_path_buf(), res.clone());
+            self.entries.insert(canon, res.clone());
+            Some(res)
+        }
+
+        fn canonicalize_inner(
+            &mut self,
+            path: &Path,
+            depth: u8,
+        ) -> Option<(PathBuf, bool, Option<StatFingerprint>)> {
+            if let Some(hit) = self.entries.get(path) {
+                return Some(hit.clone());
+            }
+            if depth > 32
+                || !path.is_absolute()
+                || (path != Path::new("/") && path.as_os_str().as_encoded_bytes().ends_with(b"/"))
+            {
+                return self.canonicalize_fallback(path);
+            }
+            use std::path::Component;
+            let last = path.components().next_back()?;
+            match last {
+                Component::RootDir => Some((PathBuf::from("/"), false, None)),
+                Component::CurDir => {
+                    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+                    let res = self.canonicalize_inner(parent, depth + 1)?;
+                    if res.1 {
+                        return None;
+                    }
+                    self.entries.insert(path.to_path_buf(), res.clone());
+                    Some(res)
+                }
+                Component::ParentDir => {
+                    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+                    let (canon_parent, parent_is_file, _) =
+                        self.canonicalize_inner(parent, depth + 1)?;
+                    if parent_is_file {
+                        return None;
+                    }
+                    let popped = canon_parent
+                        .parent()
+                        .unwrap_or_else(|| Path::new("/"))
+                        .to_path_buf();
+                    let res = (popped, false, None);
+                    self.entries.insert(path.to_path_buf(), res.clone());
+                    Some(res)
+                }
+                Component::Normal(name) => {
+                    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+                    let (canon_parent, parent_is_file, _) =
+                        self.canonicalize_inner(parent, depth + 1)?;
+                    if parent_is_file {
+                        return None;
+                    }
+                    let probe = canon_parent.join(name);
+                    if let Some(hit) = self.entries.get(&probe) {
+                        let res = hit.clone();
+                        self.entries.insert(path.to_path_buf(), res.clone());
+                        return Some(res);
+                    }
+                    let lmeta = std::fs::symlink_metadata(&probe).ok()?;
+                    let ft = lmeta.file_type();
+                    if !ft.is_symlink() {
+                        let is_file = ft.is_file();
+                        let st = is_file.then(|| stat_fingerprint_from_meta_unix(&lmeta));
+                        let res = (probe.clone(), is_file, st);
+                        self.entries.insert(probe, res.clone());
+                        self.entries.insert(path.to_path_buf(), res.clone());
+                        return Some(res);
+                    }
+                    let target = std::fs::read_link(&probe).ok()?;
+                    let next = if target.is_absolute() {
+                        target
+                    } else {
+                        canon_parent.join(target)
+                    };
+                    let res = self.canonicalize_inner(&next, depth + 1)?;
+                    self.entries.insert(probe, res.clone());
+                    self.entries.insert(path.to_path_buf(), res.clone());
+                    Some(res)
+                }
+                Component::Prefix(_) => self.canonicalize_fallback(path),
+            }
+        }
     }
 
     pub(super) fn resolve_soname_cached(
@@ -5503,42 +6188,38 @@ mod native_ruby_elf {
         rpaths: &[&str],
         runpaths: &[&str],
         ld_cache: &LdSoCache,
-        canon_cache: &mut HashMap<PathBuf, PathBuf>,
+        canon_cache: &mut CanonCache,
     ) -> Option<PathBuf> {
         if soname.contains('/') {
-            let p = Path::new(soname);
-            return p
-                .is_file()
-                .then(|| canonicalize_cached(p, canon_cache))
-                .flatten();
+            return canon_cache.canonicalize_file(Path::new(soname));
         }
         if runpaths.is_empty() {
             for rp in rpaths {
                 let dir = expand_origin(rp, origin_dir)?;
                 let cand = dir.join(soname);
-                if cand.is_file() {
-                    return canonicalize_cached(&cand, canon_cache);
+                if let Some(canon) = canon_cache.canonicalize_file(&cand) {
+                    return Some(canon);
                 }
             }
         }
         for rp in runpaths {
             let dir = expand_origin(rp, origin_dir)?;
             let cand = dir.join(soname);
-            if cand.is_file() {
-                return canonicalize_cached(&cand, canon_cache);
+            if let Some(canon) = canon_cache.canonicalize_file(&cand) {
+                return Some(canon);
             }
         }
         if let Some(entry) = ld_cache.lookup(soname) {
             // Fail closed if ld.so.cache had a glibc-hwcaps override for this soname.
             let cached = entry?;
-            if cached.is_file() {
-                return canonicalize_cached(cached, canon_cache);
+            if let Some(canon) = canon_cache.canonicalize_file(cached) {
+                return Some(canon);
             }
         }
         for d in DEFAULT_LIB_DIRS {
             let cand = Path::new(d).join(soname);
-            if cand.is_file() {
-                return canonicalize_cached(&cand, canon_cache);
+            if let Some(canon) = canon_cache.canonicalize_file(&cand) {
+                return Some(canon);
             }
         }
         None
@@ -5854,13 +6535,14 @@ mod native_ruby_elf {
         (min_parts..=max_parts).contains(&count)
     }
 
-    fn resolve_sqlite_native_so(
+    fn resolve_sqlite_native_so_canonical(
         sqlite_root: &Path,
         found_fn: &str,
         arch: &str,
         api_ver: &str,
         minor_ver: &str,
-    ) -> Option<PathBuf> {
+        canon_cache: &mut CanonCache,
+    ) -> Option<(PathBuf, PathBuf)> {
         let lib_dir = sqlite_root.join("gems").join(found_fn).join("lib");
         let ext_dir = sqlite_root
             .join("extensions")
@@ -5877,15 +6559,15 @@ mod native_ruby_elf {
             .join("sqlite3_native.so");
         for d in &search_dirs {
             let cand = d.join(&minor_rel);
-            if cand.is_file() {
-                return Some(cand);
+            if let Some(canon) = canon_cache.canonicalize_file(&cand) {
+                return Some((cand, canon));
             }
         }
         let plain_rel = PathBuf::from("sqlite3").join("sqlite3_native.so");
         for d in &search_dirs {
             let cand = d.join(&plain_rel);
-            if cand.is_file() {
-                return Some(cand);
+            if let Some(canon) = canon_cache.canonicalize_file(&cand) {
+                return Some((cand, canon));
             }
         }
         None
@@ -5903,7 +6585,7 @@ mod native_ruby_elf {
         ruby_bin: &NativeBinaryIdentity,
         ld_cache: &LdSoCache,
     ) -> Result<BaseRubyResolved, &'static str> {
-        let mut canon_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let mut canon_cache = CanonCache::new();
         let ruby_path = Path::new(&ruby_bin.canonical_path);
         let Some(ruby_bin_dir) = ruby_path.parent() else {
             return Err("ruby_path_parent");
@@ -5914,6 +6596,11 @@ mod native_ruby_elf {
         let Some(ruby_prefix) = ruby_bin_dir.parent() else {
             return Err("ruby_prefix");
         };
+        // `ruby_bin.canonical_path` is already canonicalized, so `ruby_bin_dir`
+        // and all of its ancestors (`ruby_prefix`, `/opt/hostedtoolcache/...`)
+        // are canonical directories — seeding them eliminates repeated `readlink`s
+        // on the Ruby prefix during libruby/psych/encdb resolution.
+        canon_cache.seed_canonical_dir(ruby_bin_dir);
         let Some(ruby_elf) = Elf64File::open(ruby_path, false) else {
             return Err("ruby_elf_parse");
         };
@@ -5959,10 +6646,13 @@ mod native_ruby_elf {
             .or(ruby_sym_elf.as_ref())
             .unwrap();
 
-        let Some(ver_sym) = sym_elf
-            .find_dynsym("ruby_version")
-            .filter(|s| s.sym_type() == STT_OBJECT)
-        else {
+        let [ver_sym_opt, pl_sym_opt, eng_sym_opt, plat_sym_opt] = sym_elf.find_dynsyms_4([
+            "ruby_version",
+            "ruby_patchlevel",
+            "ruby_engine",
+            "ruby_platform",
+        ]);
+        let Some(ver_sym) = ver_sym_opt.filter(|s| s.sym_type() == STT_OBJECT) else {
             return Err("sym_ruby_version");
         };
         let Some(ruby_version) = sym_elf.read_cstr_at_vaddr(ver_sym.st_value, 64) else {
@@ -5971,19 +6661,13 @@ mod native_ruby_elf {
         if !is_dotted_version(&ruby_version, 3, 3) {
             return Err("bad_ruby_version");
         }
-        let Some(pl_sym) = sym_elf
-            .find_dynsym("ruby_patchlevel")
-            .filter(|s| s.sym_type() == STT_OBJECT)
-        else {
+        let Some(pl_sym) = pl_sym_opt.filter(|s| s.sym_type() == STT_OBJECT) else {
             return Err("sym_ruby_patchlevel");
         };
         let Some(ruby_patchlevel) = sym_elf.read_i32_at_vaddr(pl_sym.st_value) else {
             return Err("read_ruby_patchlevel");
         };
-        let Some(eng_sym) = sym_elf
-            .find_dynsym("ruby_engine")
-            .filter(|s| s.sym_type() == STT_OBJECT)
-        else {
+        let Some(eng_sym) = eng_sym_opt.filter(|s| s.sym_type() == STT_OBJECT) else {
             return Err("sym_ruby_engine");
         };
         let Some(ruby_engine) = sym_elf.read_cstr_at_vaddr(eng_sym.st_value, 64) else {
@@ -5992,10 +6676,7 @@ mod native_ruby_elf {
         if ruby_engine != "ruby" {
             return Err("non_mri_engine");
         }
-        let Some(plat_sym) = sym_elf
-            .find_dynsym("ruby_platform")
-            .filter(|s| s.sym_type() == STT_OBJECT)
-        else {
+        let Some(plat_sym) = plat_sym_opt.filter(|s| s.sym_type() == STT_OBJECT) else {
             return Err("sym_ruby_platform");
         };
         let Some(ruby_platform) = sym_elf.read_cstr_at_vaddr(plat_sym.st_value, 128) else {
@@ -6092,7 +6773,7 @@ mod native_ruby_elf {
         }
         if let Some((_, ref lr_canon, _)) = libruby_owned {
             let cfg_lr = Path::new(&libdir).join(&libruby_cfg_name);
-            let Some(cfg_lr_canon) = canonicalize_cached(&cfg_lr, &mut canon_cache) else {
+            let Some(cfg_lr_canon) = canon_cache.canonicalize(&cfg_lr) else {
                 return Err("cfg_libruby_canon");
             };
             if &cfg_lr_canon != lr_canon {
@@ -6108,7 +6789,7 @@ mod native_ruby_elf {
 
         // Inspect psych.so -> libyaml for yamlVersion.
         let psych_path = Path::new(&rubyarchdir).join("psych.so");
-        let Some(psych_canon) = canonicalize_cached(&psych_path, &mut canon_cache) else {
+        let Some(psych_canon) = canon_cache.canonicalize(&psych_path) else {
             return Err("psych_canon");
         };
         let Some(psych_elf) = Elf64File::open(&psych_canon, false) else {
@@ -6181,8 +6862,8 @@ mod native_ruby_elf {
             if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
                 loaded_sonames.insert(name.to_owned());
             }
-            if let Some(ic) = canonicalize_cached(ip, &mut canon_cache) {
-                if let Some(st) = stat_fingerprint(&ic) {
+            if let Some((ic, maybe_st)) = canon_cache.canonicalize_with_stat(ip) {
+                if let Some(st) = maybe_st.or_else(|| stat_fingerprint(&ic)) {
                     base_ext_stats.insert(ic.to_string_lossy().into_owned(), st);
                 }
                 ext_set.insert(ic);
@@ -6228,7 +6909,7 @@ mod native_ruby_elf {
                 .join("trans")
                 .join("transdb.so"),
         ] {
-            if let Some(canon) = canonicalize_cached(&boot_ext, &mut canon_cache) {
+            if let Some(canon) = canon_cache.canonicalize(&boot_ext) {
                 enqueue_lib(canon, &mut ext_set, &mut visited, &mut queue);
             }
         }
@@ -6280,7 +6961,7 @@ mod native_ruby_elf {
                 if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
                     loaded_sonames.insert(name.to_owned());
                 }
-                if let Some(ic) = canonicalize_cached(ip, &mut canon_cache) {
+                if let Some(ic) = canon_cache.canonicalize(ip) {
                     let ic_s = ic.to_string_lossy().into_owned();
                     if !base_ext_stats.contains_key(&ic_s)
                         && let Some(st) = stat_fingerprint(&ic)
@@ -6317,6 +6998,7 @@ mod native_ruby_elf {
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         let base_loaded_sonames: Vec<String> = loaded_sonames.into_iter().collect();
+        let canon_dirs = canon_cache.export_dir_mappings();
 
         Ok(BaseRubyResolved {
             data: BaseRubyProbeData {
@@ -6339,28 +7021,186 @@ mod native_ruby_elf {
             rbconfig_stat,
             base_ext_stats,
             base_ext_sha256s: BTreeMap::new(),
+            canon_dirs,
         })
     }
 
+    struct SpeculativeWorkArgs<'a> {
+        project_dir: &'a Utf8Path,
+        repo_root: &'a Utf8Path,
+        project_dir_canonical: bool,
+        bundle_cfg: &'a BundleConfig,
+        sqlite_autoreq: bool,
+        sqlite_candidates: &'a str,
+        env: &'a ChildEnv,
+        hint_api_ver: &'a str,
+        hint_minor_ver: &'a str,
+        spec_inputs: Option<(&'a StaticGemfile, &'a ParsedLockfile)>,
+    }
+
+    struct SpeculativeSqliteResult {
+        located: LocatedSqliteGem,
+        so_raw: PathBuf,
+        so_canon: PathBuf,
+        so_elf: Elf64File,
+        static_ver: Option<String>,
+        canon_dirs: Vec<(PathBuf, PathBuf)>,
+    }
+
+    struct SpeculativeWorkResult {
+        hint_api_ver: String,
+        hint_minor_ver: String,
+        hint_arch: &'static str,
+        sqlite: Option<SpeculativeSqliteResult>,
+        precomputed_stats: BTreeMap<String, StatFingerprint>,
+    }
+
+    fn run_speculative_work(args: &SpeculativeWorkArgs<'_>) -> Option<SpeculativeWorkResult> {
+        // Speculative probing only runs for vendored/path bundles where the
+        // gem root does not depend on Ruby's `default_gem_dir`.
+        let bundle_path = args.bundle_cfg.path.as_ref()?;
+        let hint_arch = "x86_64-linux";
+        let mut precomputed_stats: BTreeMap<String, StatFingerprint> = BTreeMap::new();
+
+        let sqlite = if args.sqlite_autoreq {
+            (|| -> Option<SpeculativeSqliteResult> {
+                let located = locate_sqlite_gem_with_stats(
+                    args.bundle_cfg,
+                    args.hint_api_ver,
+                    "",
+                    args.sqlite_candidates,
+                    args.env,
+                )?;
+                precomputed_stats.insert(
+                    located.spec_path.to_string_lossy().into_owned(),
+                    located.spec_stat.clone(),
+                );
+                if !is_standard_sqlite_loader(&located.rb_src) {
+                    return None;
+                }
+                let mut canon_cache = CanonCache::new();
+                if args.project_dir_canonical {
+                    canon_cache.seed_canonical_dir(args.project_dir.as_std_path());
+                    if args.repo_root != args.project_dir
+                        && args
+                            .project_dir
+                            .as_std_path()
+                            .starts_with(args.repo_root.as_std_path())
+                    {
+                        canon_cache.seed_canonical_dir(args.repo_root.as_std_path());
+                    }
+                }
+                let (so_raw, so_canon) = resolve_sqlite_native_so_canonical(
+                    &located.root,
+                    &located.full_name,
+                    hint_arch,
+                    args.hint_api_ver,
+                    args.hint_minor_ver,
+                    &mut canon_cache,
+                )?;
+                let so_elf = Elf64File::open(&so_canon, true)?;
+                if so_elf.any_dynsym_name(|n| n.contains("ffi_call") || n.contains("FFI")) {
+                    return None;
+                }
+                let needs_libsqlite = so_elf.needed.iter().any(|s| s.starts_with("libsqlite3.so"));
+                let static_ver = if needs_libsqlite {
+                    None
+                } else {
+                    Some(so_elf.read_static_sqlite_loaded_version()?)
+                };
+                let canon_dirs = canon_cache.export_dir_mappings();
+                Some(SpeculativeSqliteResult {
+                    located,
+                    so_raw,
+                    so_canon,
+                    so_elf,
+                    static_ver,
+                    canon_dirs,
+                })
+            })()
+        } else {
+            None
+        };
+
+        // Speculatively stat vendored `.gemspec` files and `gems/<full_name>`
+        // directories in parallel with `probe_base_ruby` so `verify_specs_on_disk`
+        // hits `precomputed_stats` with zero redundant `statx` syscalls.
+        // Fail-closed: `verify_specs_on_disk` still resolves the exact platform
+        // specs from real `base` output and stats any path absent from this map.
+        if let Some((static_gemfile, lock)) = args.spec_inputs {
+            let hint_platforms = vec![
+                "x86_64-linux-gnu".to_owned(),
+                "x86_64-linux".to_owned(),
+                "ruby".to_owned(),
+            ];
+            if let Some(selected) = resolve_reachable_specs(static_gemfile, lock, &hint_platforms) {
+                let vendored_root = bundle_path.join("ruby").join(args.hint_api_ver);
+                let specs_dir = vendored_root.join("specifications");
+                let gems_dir = vendored_root.join("gems");
+                for spec in selected.values() {
+                    let full_name = spec.full_name();
+                    let spec_file = specs_dir.join(format!("{full_name}.gemspec"));
+                    let spec_s = spec_file.to_string_lossy().into_owned();
+                    let has_spec = match precomputed_stats.entry(spec_s) {
+                        std::collections::btree_map::Entry::Occupied(_) => true,
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            if let Some(st) = stat_fingerprint(&spec_file)
+                                && stat_is_regular_file(&st, &spec_file)
+                            {
+                                e.insert(st);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if has_spec {
+                        let gem_dir = gems_dir.join(&full_name);
+                        if let Some(st) = stat_fingerprint(&gem_dir)
+                            && stat_is_directory(&st, &gem_dir)
+                        {
+                            precomputed_stats.insert(gem_dir.to_string_lossy().into_owned(), st);
+                        }
+                    }
+                }
+            }
+        }
+
+        if sqlite.is_none() && precomputed_stats.is_empty() {
+            return None;
+        }
+        Some(SpeculativeWorkResult {
+            hint_api_ver: args.hint_api_ver.to_owned(),
+            hint_minor_ver: args.hint_minor_ver.to_owned(),
+            hint_arch,
+            sqlite,
+            precomputed_stats,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
     fn resolve_base_ruby_cached(
         input: &DirectProbeInput<'_>,
         ruby_bin: &NativeBinaryIdentity,
         ld_so_cache_stat: &StatFingerprint,
+        light_cache_dirs: Option<&[Utf8PathBuf]>,
+        spec_args: Option<&SpeculativeWorkArgs<'_>>,
     ) -> Result<
         (
             Arc<BaseRubyResolved>,
             Option<PendingBaseRubyCache>,
             &'static str,
+            Option<SpeculativeWorkResult>,
         ),
         &'static str,
     > {
         let cache_disabled = probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE");
         if cache_disabled {
-            let Some(ld_cache) = LdSoCache::load_default() else {
+            let Some(ld_cache) = LdSoCache::load_with_stat(ld_so_cache_stat) else {
                 return Err("ld_cache_parse");
             };
             let resolved = probe_base_ruby(ruby_bin, &ld_cache)?;
-            return Ok((Arc::new(resolved), None, "hit_elf"));
+            return Ok((Arc::new(resolved), None, "hit_elf", None));
         }
 
         let cache_key = base_ruby_cache_key(ruby_bin);
@@ -6397,14 +7237,15 @@ mod native_ruby_elf {
 
         if let Some(ready) = already_ready {
             if verify_base_ruby_resolved_on_disk(&ready) {
-                return Ok((ready, None, "hit_inproc"));
+                return Ok((ready, None, "hit_inproc", None));
             }
             // Underlying rbconfig.rb or base .so changed in-process: fail closed and re-probe.
-            let Some(ld_cache) = LdSoCache::load_default() else {
+            let Some(ld_cache) = LdSoCache::load_with_stat(ld_so_cache_stat) else {
                 return Err("ld_cache_parse");
             };
             let resolved = Arc::new(probe_base_ruby(ruby_bin, &ld_cache)?);
-            let cache_dirs = rails_xdg_cache_dirs(
+            let cache_dirs = sibling_rails_cache_dirs(
+                light_cache_dirs,
                 input.project_dir,
                 input.raw_project_dir,
                 input.env,
@@ -6417,23 +7258,29 @@ mod native_ruby_elf {
                 ruby_stat: ruby_bin.stat.clone(),
                 ld_so_cache_stat: ld_so_cache_stat.clone(),
                 rbconfig_path: resolved.rbconfig_path.clone(),
+                rbconfig_stat: resolved.rbconfig_stat.clone(),
+                base_ext_stats: resolved.base_ext_stats.clone(),
                 data: resolved.data.clone(),
             });
             let (lock, cv) = &*slot;
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             *st = BaseRubyFlightState::Ready(Arc::clone(&resolved));
             cv.notify_all();
-            return Ok((resolved, pending, "hit_elf"));
+            return Ok((resolved, pending, "hit_elf", None));
         }
 
         if !is_owner {
+            // Overlap our own sqlite3 ELF probe + vendored gemspec verification
+            // with the owner thread's `probe_base_ruby` instead of blocking idle
+            // on the condvar.
+            let spec = spec_args.and_then(run_speculative_work);
             let (lock, cv) = &*slot;
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             while matches!(*st, BaseRubyFlightState::InFlight) {
                 st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             if let BaseRubyFlightState::Ready(r) = &*st {
-                return Ok((Arc::clone(r), None, "hit_inproc"));
+                return Ok((Arc::clone(r), None, "hit_inproc", spec));
             }
             return Err("base_ruby_flight_failed");
         }
@@ -6442,7 +7289,8 @@ mod native_ruby_elf {
             slot,
             completed: false,
         };
-        let cache_dirs = rails_xdg_cache_dirs(
+        let cache_dirs = sibling_rails_cache_dirs(
+            light_cache_dirs,
             input.project_dir,
             input.raw_project_dir,
             input.env,
@@ -6454,10 +7302,10 @@ mod native_ruby_elf {
         {
             let arc = Arc::new(hit);
             guard.complete(Some(Arc::clone(&arc)));
-            return Ok((arc, None, "hit_cache"));
+            return Ok((arc, None, "hit_cache", None));
         }
 
-        let Some(ld_cache) = LdSoCache::load_default() else {
+        let Some(ld_cache) = LdSoCache::load_with_stat(ld_so_cache_stat) else {
             guard.complete(None);
             return Err("ld_cache_parse");
         };
@@ -6477,11 +7325,14 @@ mod native_ruby_elf {
             ruby_stat: ruby_bin.stat.clone(),
             ld_so_cache_stat: ld_so_cache_stat.clone(),
             rbconfig_path: resolved.rbconfig_path.clone(),
+            rbconfig_stat: resolved.rbconfig_stat.clone(),
+            base_ext_stats: resolved.base_ext_stats.clone(),
             data: resolved.data.clone(),
         });
-        Ok((resolved, pending, "hit_elf"))
+        Ok((resolved, pending, "hit_elf", None))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_probe(
         input: &DirectProbeInput<'_>,
         ruby_bin: &NativeBinaryIdentity,
@@ -6489,6 +7340,10 @@ mod native_ruby_elf {
         sqlite_autoreq: bool,
         sqlite_candidates: &str,
         skip_db: bool,
+        ruby_version_hint: Option<(&str, &str)>,
+        spec_inputs: Option<(&StaticGemfile, &ParsedLockfile)>,
+        project_dir_canonical: bool,
+        light_cache_dirs: Option<&[Utf8PathBuf]>,
     ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
         let _s = vci_core::span!(
             info,
@@ -6534,16 +7389,58 @@ mod native_ruby_elf {
             fallback!("ld_cache_stat");
         };
 
-        let (base_resolved, pending_base_cache, base_outcome) =
-            match resolve_base_ruby_cached(input, ruby_bin, &ld_so_cache_stat) {
+        let spec_args = if (sqlite_autoreq || spec_inputs.is_some())
+            && bundle_cfg.path.is_some()
+            && let Some((hint_api_ver, hint_minor_ver)) = ruby_version_hint
+        {
+            Some(SpeculativeWorkArgs {
+                project_dir: input.project_dir,
+                repo_root: input.repo_root,
+                project_dir_canonical,
+                bundle_cfg,
+                sqlite_autoreq,
+                sqlite_candidates,
+                env: input.env,
+                hint_api_ver,
+                hint_minor_ver,
+                spec_inputs,
+            })
+        } else {
+            None
+        };
+
+        let (base_resolved, pending_base_cache, base_outcome, speculative_work) =
+            match resolve_base_ruby_cached(
+                input,
+                ruby_bin,
+                &ld_so_cache_stat,
+                light_cache_dirs,
+                spec_args.as_ref(),
+            ) {
                 Ok(ok) => ok,
                 Err(_reason) => fallback!(_reason),
             };
         let _ = base_outcome;
         let base = &base_resolved.data;
 
-        let precomputed_sha256s = base_resolved.base_ext_sha256s.clone();
+        let mut precomputed_sha256s = base_resolved.base_ext_sha256s.clone();
         let mut precomputed_stats = base_resolved.base_ext_stats.clone();
+
+        // Fail-closed check: only consume speculative work when actual base
+        // Ruby api_version, minor_ver, and arch match the hint verbatim.
+        let matched_work = speculative_work.filter(|s| {
+            s.hint_api_ver == base.ruby_api_version
+                && s.hint_minor_ver == base.minor_ver
+                && s.hint_arch == base.arch
+        });
+        let matched_sqlite = if let Some(work) = matched_work {
+            for (k, v) in work.precomputed_stats {
+                precomputed_stats.entry(k).or_insert(v);
+            }
+            work.sqlite
+        } else {
+            None
+        };
 
         // Inspect sqlite3_native.so when sqlite3 is autorequired using targeted `pread`
         // (avoids reading and hashing the 1–2 MiB native extension on the critical path).
@@ -6553,52 +7450,83 @@ mod native_ruby_elf {
         let mut ext_files_canonical = true;
 
         if sqlite_autoreq {
-            let Some((sqlite_root, found_fn)) = locate_sqlite_gem_root(
-                bundle_cfg,
-                &base.ruby_api_version,
-                &base.default_gem_dir,
-                sqlite_candidates,
-                input.env,
-            ) else {
-                fallback!("sqlite_gem_missing");
-            };
-            let rb_path = sqlite_root
-                .join("gems")
-                .join(&found_fn)
-                .join("lib")
-                .join("sqlite3.rb");
-            let Ok(rb_src) = std::fs::read_to_string(&rb_path) else {
-                fallback!("sqlite_rb_read");
-            };
-            if !is_standard_sqlite_loader(&rb_src) {
-                fallback!("sqlite_nonstandard_loader");
+            let mut canon_cache = CanonCache::new();
+            if project_dir_canonical {
+                canon_cache.seed_canonical_dir(input.project_dir.as_std_path());
+                if input.repo_root != input.project_dir
+                    && input
+                        .project_dir
+                        .as_std_path()
+                        .starts_with(input.repo_root.as_std_path())
+                {
+                    canon_cache.seed_canonical_dir(input.repo_root.as_std_path());
+                }
             }
-            let Some(so_raw) = resolve_sqlite_native_so(
-                &sqlite_root,
-                &found_fn,
-                &base.arch,
-                &base.ruby_api_version,
-                &base.minor_ver,
-            ) else {
-                fallback!("sqlite_so_missing");
-            };
-            let Ok(so_canon) = std::fs::canonicalize(&so_raw) else {
-                fallback!("sqlite_so_canon");
-            };
-            let Some(so_elf) = Elf64File::open(&so_canon, true) else {
-                fallback!("sqlite_so_elf_parse");
-            };
-            if so_elf.any_dynsym_name(|n| n.contains("ffi_call") || n.contains("FFI")) {
-                fallback!("sqlite_ffi_symbol");
+            if let Some(ruby_bin_dir) = Path::new(&ruby_bin.canonical_path).parent() {
+                canon_cache.seed_canonical_dir(ruby_bin_dir);
             }
+            canon_cache.seed_dir_mappings(&base_resolved.canon_dirs);
+
+            let (located, so_raw, so_canon, so_elf, predecoded_static_ver) =
+                if let Some(spec) = matched_sqlite {
+                    canon_cache.seed_dir_mappings(&spec.canon_dirs);
+                    (
+                        spec.located,
+                        spec.so_raw,
+                        spec.so_canon,
+                        spec.so_elf,
+                        spec.static_ver,
+                    )
+                } else {
+                    let Some(located) = locate_sqlite_gem_with_stats(
+                        bundle_cfg,
+                        &base.ruby_api_version,
+                        &base.default_gem_dir,
+                        sqlite_candidates,
+                        input.env,
+                    ) else {
+                        fallback!("sqlite_gem_missing");
+                    };
+                    if !is_standard_sqlite_loader(&located.rb_src) {
+                        fallback!("sqlite_nonstandard_loader");
+                    }
+                    let Some((so_raw, so_canon)) = resolve_sqlite_native_so_canonical(
+                        &located.root,
+                        &located.full_name,
+                        &base.arch,
+                        &base.ruby_api_version,
+                        &base.minor_ver,
+                        &mut canon_cache,
+                    ) else {
+                        fallback!("sqlite_so_missing");
+                    };
+                    let Some(so_elf) = Elf64File::open(&so_canon, true) else {
+                        fallback!("sqlite_so_elf_parse");
+                    };
+                    if so_elf.any_dynsym_name(|n| n.contains("ffi_call") || n.contains("FFI")) {
+                        fallback!("sqlite_ffi_symbol");
+                    }
+                    (located, so_raw, so_canon, so_elf, None)
+                };
+
+            let found_fn = located.full_name;
+            precomputed_stats
+                .entry(located.spec_path.to_string_lossy().into_owned())
+                .or_insert(located.spec_stat);
+            let rb_path_s = located.rb_path.to_string_lossy().into_owned();
+            precomputed_stats
+                .entry(rb_path_s.clone())
+                .or_insert(located.rb_stat);
+            precomputed_sha256s
+                .entry(rb_path_s)
+                .or_insert_with(|| hex::encode(Sha256::digest(located.rb_src.as_bytes())));
 
             let mut lazy_ld_cache: Option<Arc<LdSoCache>> = None;
-            let mut canon_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
             let mut load_ld_cache = || -> Option<Arc<LdSoCache>> {
                 if let Some(ref c) = lazy_ld_cache {
                     return Some(Arc::clone(c));
                 }
-                let c = LdSoCache::load_default()?;
+                let c = LdSoCache::load_with_stat(&ld_so_cache_stat)?;
                 lazy_ld_cache = Some(Arc::clone(&c));
                 Some(c)
             };
@@ -6638,6 +7566,8 @@ mod native_ruby_elf {
                 let Some(v) = v else {
                     fallback!("libsqlite3_ver_decode");
                 };
+                v
+            } else if let Some(v) = predecoded_static_ver {
                 v
             } else {
                 let Some(v) = so_elf.read_static_sqlite_loaded_version() else {
@@ -6697,7 +7627,7 @@ mod native_ruby_elf {
                     if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
                         loaded_sonames.insert(name.to_owned());
                     }
-                    if let Some(ic) = canonicalize_cached(ip, &mut canon_cache) {
+                    if let Some(ic) = canon_cache.canonicalize(ip) {
                         extra_ext_paths.push(ic);
                     }
                 }
@@ -6773,6 +7703,7 @@ mod native_ruby_elf {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_native_direct_ruby(
     input: &DirectProbeInput<'_>,
     ruby_bin: &NativeBinaryIdentity,
@@ -6780,6 +7711,10 @@ fn try_native_direct_ruby(
     sqlite_autoreq: bool,
     sqlite_candidates: &str,
     skip_db: bool,
+    ruby_version_hint: Option<(&str, &str)>,
+    spec_inputs: Option<(&StaticGemfile, &ParsedLockfile)>,
+    project_dir_canonical: bool,
+    light_cache_dirs: Option<&[Utf8PathBuf]>,
 ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
@@ -6790,6 +7725,10 @@ fn try_native_direct_ruby(
             sqlite_autoreq,
             sqlite_candidates,
             skip_db,
+            ruby_version_hint,
+            spec_inputs,
+            project_dir_canonical,
+            light_cache_dirs,
         )
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -6801,6 +7740,10 @@ fn try_native_direct_ruby(
             sqlite_autoreq,
             sqlite_candidates,
             skip_db,
+            ruby_version_hint,
+            spec_inputs,
+            project_dir_canonical,
+            light_cache_dirs,
         );
         None
     }
@@ -6815,6 +7758,10 @@ fn obtain_direct_ruby_output(
     sqlite_candidates: &str,
     ar_ver: &str,
     skip_db: bool,
+    ruby_version_hint: Option<(&str, &str)>,
+    spec_inputs: Option<(&StaticGemfile, &ParsedLockfile)>,
+    project_dir_canonical: bool,
+    light_cache_dirs: Option<&[Utf8PathBuf]>,
 ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
     if let Some(native) = try_native_direct_ruby(
         input,
@@ -6823,6 +7770,10 @@ fn obtain_direct_ruby_output(
         sqlite_autoreq,
         sqlite_candidates,
         skip_db,
+        ruby_version_hint,
+        spec_inputs,
+        project_dir_canonical,
+        light_cache_dirs,
     ) {
         return Some(native);
     }
@@ -6855,6 +7806,10 @@ fn run_direct_ruby_cached(
         sqlite_autoreq,
         sqlite_candidates,
         ar_ver,
+        None,
+        None,
+        false,
+        None,
     )?;
     if let Some(p) = pending_base {
         p.write();
@@ -6862,6 +7817,7 @@ fn run_direct_ruby_cached(
     Some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_direct_ruby_cached_with_pending(
     input: &DirectProbeInput<'_>,
     ruby_bin: &NativeBinaryIdentity,
@@ -6870,6 +7826,10 @@ fn run_direct_ruby_cached_with_pending(
     sqlite_autoreq: bool,
     sqlite_candidates: &str,
     ar_ver: &str,
+    ruby_version_hint: Option<(&str, &str)>,
+    spec_inputs: Option<(&StaticGemfile, &ParsedLockfile)>,
+    project_dir_canonical: bool,
+    light_cache_dirs: Option<&[Utf8PathBuf]>,
 ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
     let parsed_db_adapters =
         parse_simple_database_yml(input.rails_app, db_yml_bytes, ar_ver, input.env);
@@ -6893,6 +7853,10 @@ fn run_direct_ruby_cached_with_pending(
             sqlite_autoreq,
             sqlite_candidates,
             skip_db,
+            ruby_version_hint,
+            spec_inputs,
+            project_dir_canonical,
+            light_cache_dirs,
         )
     {
         return Some((apply_db(native), pending_base));
@@ -6907,6 +7871,10 @@ fn run_direct_ruby_cached_with_pending(
             sqlite_candidates,
             ar_ver,
             skip_db,
+            ruby_version_hint,
+            spec_inputs,
+            project_dir_canonical,
+            light_cache_dirs,
         )?;
         return Some((apply_db(out), pending_base));
     }
@@ -6920,7 +7888,8 @@ fn run_direct_ruby_cached_with_pending(
         ar_ver,
         skip_db,
     );
-    let cache_dirs = rails_xdg_cache_dirs(
+    let cache_dirs = sibling_rails_cache_dirs(
+        light_cache_dirs,
         input.project_dir,
         input.raw_project_dir,
         input.env,
@@ -7018,6 +7987,10 @@ fn run_direct_ruby_cached_with_pending(
             sqlite_candidates,
             ar_ver,
             skip_db,
+            ruby_version_hint,
+            spec_inputs,
+            project_dir_canonical,
+            light_cache_dirs,
         )?;
         return Some((apply_db(out), pending_base));
     }
@@ -7049,6 +8022,10 @@ fn run_direct_ruby_cached_with_pending(
         sqlite_candidates,
         ar_ver,
         skip_db,
+        ruby_version_hint,
+        spec_inputs,
+        project_dir_canonical,
+        light_cache_dirs,
     ) else {
         guard.complete(None);
         return None;
@@ -9341,6 +10318,12 @@ test:
                 lockfile_bytes,
                 db_yml_bytes: Some(db_yml_bytes),
                 loaded_bytes,
+                ruby_version_bytes: None,
+                project_bundle_config_bytes: None,
+                repo_bundle_config_bytes: None,
+                home_bundle_config_bytes: None,
+                project_dir_canonical: false,
+                light_cache_dirs: Vec::new(),
             }),
         );
         assert_eq!(unpreloaded.is_some(), preloaded.is_some());
@@ -9412,7 +10395,18 @@ test:
                         .join("rbconfig.rb")
                         .is_file()
                 });
-        let native_opt = try_native_direct_ruby(&input, &ruby_bin, &bundle_cfg, false, "", true);
+        let native_opt = try_native_direct_ruby(
+            &input,
+            &ruby_bin,
+            &bundle_cfg,
+            false,
+            "",
+            true,
+            None,
+            None,
+            false,
+            None,
+        );
         if standard_cruby {
             assert!(
                 native_opt.is_some(),
@@ -9465,8 +10459,19 @@ test:
                 ..input
             };
             assert!(
-                try_native_direct_ruby(&dirty_input, &ruby_bin, &bundle_cfg, false, "", true)
-                    .is_none(),
+                try_native_direct_ruby(
+                    &dirty_input,
+                    &ruby_bin,
+                    &bundle_cfg,
+                    false,
+                    "",
+                    true,
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+                .is_none(),
                 "expected fail-closed None for {k}={v}"
             );
         }
@@ -9475,9 +10480,35 @@ test:
             ..input
         };
         assert!(
-            try_native_direct_ruby(&plain_input, &ruby_bin, &bundle_cfg, false, "", true).is_none()
+            try_native_direct_ruby(
+                &plain_input,
+                &ruby_bin,
+                &bundle_cfg,
+                false,
+                "",
+                true,
+                None,
+                None,
+                false,
+                None,
+            )
+            .is_none()
         );
-        assert!(try_native_direct_ruby(&input, &ruby_bin, &bundle_cfg, false, "", false).is_none());
+        assert!(
+            try_native_direct_ruby(
+                &input,
+                &ruby_bin,
+                &bundle_cfg,
+                false,
+                "",
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .is_none()
+        );
 
         // Full light-probe parity on demo/rails-app & demo/rspec-app when bundled.
         let repo_root = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -9814,6 +10845,10 @@ end
                     false,
                     "",
                     "8.1.3",
+                    None,
+                    None,
+                    false,
+                    None,
                 )
             });
             let h2 = s.spawn(|| {
@@ -9834,6 +10869,10 @@ end
                     false,
                     "",
                     "8.1.3",
+                    None,
+                    None,
+                    false,
+                    None,
                 )
             });
             (h1.join().unwrap(), h2.join().unwrap())
@@ -9868,5 +10907,188 @@ end
                 "no temp files should leak in {base_bucket}: {entries:?}"
             );
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn canon_cache_matches_std_canonicalize_across_symlinks_and_dotdot() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let real_dir = root.join("real/sub");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_lib = real_dir.join("libruby.so.3.4.9");
+        std::fs::write(&real_lib, b"elf").unwrap();
+        // Relative symlink in same directory (like libruby.so.3.4 -> libruby.so.3.4.9).
+        let rel_link = real_dir.join("libruby.so.3.4");
+        symlink("libruby.so.3.4.9", &rel_link).unwrap();
+        // Symlinked directory (like /lib -> /usr/lib) + bin/../sub traversal.
+        let link_dir = root.join("link_sub");
+        symlink(&real_dir, &link_dir).unwrap();
+        let bin_dir = root.join("real/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let broken = real_dir.join("broken.so");
+        symlink("does_not_exist.so", &broken).unwrap();
+
+        let mut cache = native_ruby_elf::CanonCache::new();
+        cache.seed_canonical_dir(&bin_dir);
+
+        assert_eq!(cache.canonicalize_file(&real_lib), Some(real_lib.clone()));
+        assert_eq!(cache.canonicalize_file(&rel_link), Some(real_lib.clone()));
+        assert_eq!(
+            cache.canonicalize_file(&link_dir.join("libruby.so.3.4")),
+            Some(real_lib.clone())
+        );
+        assert_eq!(
+            cache.canonicalize_file(&bin_dir.join("../sub/libruby.so.3.4")),
+            Some(real_lib.clone())
+        );
+        // Directories and broken symlinks must fail closed on `canonicalize_file`.
+        assert!(cache.canonicalize_file(&real_dir).is_none());
+        assert!(cache.canonicalize_file(&link_dir).is_none());
+        assert!(cache.canonicalize_file(&broken).is_none());
+        assert!(
+            cache
+                .canonicalize_file(&real_dir.join("missing.so"))
+                .is_none()
+        );
+        // Exported directory mappings carry the symlinked directory resolution.
+        let exported = cache.export_dir_mappings();
+        assert!(
+            exported
+                .iter()
+                .any(|(k, v)| k == &link_dir && v == &real_dir)
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn ld_so_cache_lookup_handles_hwcaps_override_and_duplicates_fail_closed() {
+        let mut buf = Vec::new();
+        let s_k1 = b"libdup.so.1\0";
+        let s_v1 = b"/usr/lib/first/libdup.so.1\0";
+        let s_v2 = b"/usr/lib/second/libdup.so.1\0";
+        let s_k2 = b"libhw.so.1\0";
+        let s_v3 = b"/usr/lib/plain/libhw.so.1\0";
+        let s_v4 = b"/usr/lib/glibc-hwcaps/x86-64-v3/libhw.so.1\0";
+        let str_base = 48 + 4 * 24;
+        let off_k1 = str_base;
+        let off_v1 = off_k1 + s_k1.len();
+        let off_v2 = off_v1 + s_v1.len();
+        let off_k2 = off_v2 + s_v2.len();
+        let off_v3 = off_k2 + s_k2.len();
+        let off_v4 = off_v3 + s_v3.len();
+        let str_len = (off_v4 + s_v4.len()) - str_base;
+
+        buf.extend_from_slice(b"glibc-ld.so.cache1.1");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&(str_len as u32).to_le_bytes());
+        buf.extend_from_slice(&[0u8; 20]);
+        let push_entry = |b: &mut Vec<u8>, ko: usize, vo: usize, hwcap: u64| {
+            b.extend_from_slice(&0x0303u32.to_le_bytes());
+            b.extend_from_slice(&(ko as u32).to_le_bytes());
+            b.extend_from_slice(&(vo as u32).to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&hwcap.to_le_bytes());
+        };
+        // Two plain entries for libdup.so.1 -> first plain entry wins.
+        push_entry(&mut buf, off_k1, off_v1, 0);
+        push_entry(&mut buf, off_k1, off_v2, 0);
+        // Plain entry followed by hwcaps override -> must still fail closed (Some(None)).
+        push_entry(&mut buf, off_k2, off_v3, 0);
+        push_entry(&mut buf, off_k2, off_v4, 1u64 << 62);
+        buf.extend_from_slice(s_k1);
+        buf.extend_from_slice(s_v1);
+        buf.extend_from_slice(s_v2);
+        buf.extend_from_slice(s_k2);
+        buf.extend_from_slice(s_v3);
+        buf.extend_from_slice(s_v4);
+
+        let parsed = native_ruby_elf::LdSoCache::parse(&buf).expect("parse synthetic ld.so.cache");
+        assert_eq!(
+            parsed.lookup("libdup.so.1"),
+            Some(Some(Path::new("/usr/lib/first/libdup.so.1")))
+        );
+        assert_eq!(parsed.lookup("libhw.so.1"), Some(None));
+        assert_eq!(parsed.lookup("libabsent.so.1"), None);
+    }
+
+    #[test]
+    fn sibling_rails_cache_dirs_reuses_valid_parent_and_rejects_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let xdg = root.join("xdg");
+        let proj = root.join("repo/app");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        let env: ChildEnv = Some(vec![("XDG_CACHE_HOME".into(), xdg.as_str().into())]);
+
+        let light_dirs = rails_xdg_cache_dirs(&proj, &proj, &env, "rails-light-v3");
+        let derived = sibling_rails_cache_dirs(
+            Some(&light_dirs),
+            &proj,
+            &proj,
+            &env,
+            RAILS_BASE_RUBY_CACHE_BUCKET,
+        );
+        let direct = rails_xdg_cache_dirs(&proj, &proj, &env, RAILS_BASE_RUBY_CACHE_BUCKET);
+        assert_eq!(derived, direct);
+
+        #[cfg(unix)]
+        {
+            // If the derived sibling bucket is a symlink pointing inside the working tree,
+            // sibling_rails_cache_dirs falls back to rails_xdg_cache_dirs which filters it out.
+            let vci_dir = xdg.join("vci");
+            std::fs::create_dir_all(&vci_dir).unwrap();
+            let inside = proj.join("escaped");
+            std::fs::create_dir_all(&inside).unwrap();
+            std::os::unix::fs::symlink(
+                inside.as_std_path(),
+                vci_dir.join(RAILS_BASE_RUBY_CACHE_BUCKET).as_std_path(),
+            )
+            .unwrap();
+            let derived_after = sibling_rails_cache_dirs(
+                Some(&light_dirs),
+                &proj,
+                &proj,
+                &env,
+                RAILS_BASE_RUBY_CACHE_BUCKET,
+            );
+            let direct_after =
+                rails_xdg_cache_dirs(&proj, &proj, &env, RAILS_BASE_RUBY_CACHE_BUCKET);
+            assert_eq!(derived_after, direct_after);
+            assert!(!derived_after.contains(&vci_dir.join(RAILS_BASE_RUBY_CACHE_BUCKET)));
+        }
+    }
+
+    #[test]
+    fn derive_ruby_version_hint_extracts_api_and_minor() {
+        let sg = StaticGemfile {
+            ruby_constraint: Some("3.4.9".to_owned()),
+            deps: BTreeMap::new(),
+        };
+        let empty_lock = ParsedLockfile {
+            specs_by_name: BTreeMap::new(),
+            platforms: Vec::new(),
+            dependencies: BTreeMap::new(),
+            ruby_version: None,
+            bundled_with: String::new(),
+        };
+        assert_eq!(
+            derive_ruby_version_hint(&sg, &empty_lock),
+            Some(("3.4.0".to_owned(), "3.4".to_owned()))
+        );
+        let no_sg = StaticGemfile {
+            ruby_constraint: None,
+            deps: BTreeMap::new(),
+        };
+        let lock = ParsedLockfile {
+            ruby_version: Some("ruby 3.3.6p108".to_owned()),
+            ..empty_lock
+        };
+        assert_eq!(
+            derive_ruby_version_hint(&no_sg, &lock),
+            Some(("3.3.0".to_owned(), "3.3".to_owned()))
+        );
     }
 }
