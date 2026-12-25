@@ -354,12 +354,11 @@ start() {
   # vci.plan OTel span timings) while lowering LLVM optimization, raising
   # codegen-units=256 on the three large, frequently edited workspace crates
   # (vci-cli, vci-adapter, vci-git), and stripping symbols from vci-cli so
-  # incremental builds finish faster and otel-bin-v2 stays slim. Run at
-  # nice -n 5 so demo-setup's Node TLS download and zstd untar are not
-  # starved into multi-second stalls while cargo still gets idle cores and
-  # 100% CPU as soon as demo-setup completes. Pass --offline when rust-cache
-  # hit to avoid crates.io index stalls, falling back online if incomplete.
-  nohup nice -n 5 bash -c '
+  # incremental builds finish faster and otel-bin-v2 stays slim. Run at normal
+  # priority because cargo build (~18 s) is the critical path while otelcol +
+  # demo-setup (~11 s) has ~7 s of slack. Pass --offline when rust-cache hit
+  # to avoid crates.io index stalls, falling back online if incomplete.
+  nohup bash -c '
     set +e
     status_file=$1
     log_file=$2
@@ -396,11 +395,11 @@ wait_file() {
   local file=$1
   local label=$2
   local i
-  for i in $(seq 1 4500); do
+  for i in $(seq 1 9000); do
     if [ -f "$file" ]; then
       return 0
     fi
-    sleep 0.2
+    sleep 0.1
   done
   echo "ci-otel-build: timed out waiting for $label" >&2
   return 1
