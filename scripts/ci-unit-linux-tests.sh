@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
-# Run the prebuilt vci-adapter and vci-core unit test binaries across four
-# strictly disjoint filter sets so late-alphabetical nodetest sleep/retry
-# tests and golang subprocess tests start at t=0 rather than trailing behind
-# cargo unit tests.
+# Run the prebuilt vci-adapter and vci-core unit test binaries across six
+# strictly disjoint filter sets:
+#   - vci-core (1 bucket)
+#   - vci-adapter (5 pairwise-disjoint buckets whose union is 100% of all tests):
+#       1. nodetest::
+#       2. golang::tests::go_deps_ (skip nodetest::)
+#       3. golang:: (skip nodetest::, golang::tests::go_deps_)
+#       4. cargo::receipt:: (skip nodetest::, golang::)
+#       5. all remaining adapter tests (skip nodetest::, golang::, cargo::receipt::)
+# Splitting golang:: and cargo::receipt:: starts the heaviest Go and Cargo
+# subprocess tests at t=0 without dropping or duplicating any test.
 set -euo pipefail
 
 adapter_bin="target/debug/.vci-ci-unit-adapter"
@@ -11,10 +18,12 @@ test -x "$adapter_bin"
 test -x "$core_bin"
 
 out_nodetest=$(mktemp)
-out_golang=$(mktemp)
+out_golang_deps=$(mktemp)
+out_golang_rest=$(mktemp)
+out_cargo_receipt=$(mktemp)
 out_adapter_rest=$(mktemp)
 out_core=$(mktemp)
-trap 'rm -f "$out_nodetest" "$out_golang" "$out_adapter_rest" "$out_core"' EXIT
+trap 'rm -f "$out_nodetest" "$out_golang_deps" "$out_golang_rest" "$out_cargo_receipt" "$out_adapter_rest" "$out_core"' EXIT
 
 # Mirror rustup's toolchain proxy exports so unit tests that override HOME to
 # a TempDir can still invoke cargo/rustc.
@@ -33,9 +42,13 @@ fi
 
 "$adapter_bin" nodetest:: --test-threads=4 >"$out_nodetest" 2>&1 &
 p_nodetest=$!
-"$adapter_bin" golang:: --skip nodetest:: --test-threads=2 >"$out_golang" 2>&1 &
-p_golang=$!
-"$adapter_bin" --skip nodetest:: --skip golang:: --test-threads=3 >"$out_adapter_rest" 2>&1 &
+"$adapter_bin" golang::tests::go_deps_ --skip nodetest:: --test-threads=2 >"$out_golang_deps" 2>&1 &
+p_golang_deps=$!
+"$adapter_bin" golang:: --skip nodetest:: --skip golang::tests::go_deps_ --test-threads=2 >"$out_golang_rest" 2>&1 &
+p_golang_rest=$!
+"$adapter_bin" cargo::receipt:: --skip nodetest:: --skip golang:: --test-threads=2 >"$out_cargo_receipt" 2>&1 &
+p_cargo_receipt=$!
+"$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo::receipt:: --test-threads=3 >"$out_adapter_rest" 2>&1 &
 p_adapter_rest=$!
 "$core_bin" --test-threads=2 >"$out_core" 2>&1 &
 p_core=$!
@@ -45,8 +58,12 @@ wait "$p_core" || fail=1
 cat "$out_core"
 wait "$p_nodetest" || fail=1
 cat "$out_nodetest"
-wait "$p_golang" || fail=1
-cat "$out_golang"
+wait "$p_golang_deps" || fail=1
+cat "$out_golang_deps"
+wait "$p_golang_rest" || fail=1
+cat "$out_golang_rest"
+wait "$p_cargo_receipt" || fail=1
+cat "$out_cargo_receipt"
 wait "$p_adapter_rest" || fail=1
 cat "$out_adapter_rest"
 exit "$fail"

@@ -34,7 +34,7 @@ bins_key() {
   esac
 
   python3 - "$prefix" "$mode" <<'PY'
-import hashlib, os, subprocess, sys
+import hashlib, os, re, subprocess, sys
 
 prefix = sys.argv[1]
 mode = sys.argv[2]
@@ -159,10 +159,11 @@ else:
     # Store CLI tests (store_backends, store_credential, store_select, libsql)
     # exclusively exercise adapter = "go" on fixtures/go-abcd and never run
     # `vci init` (examples/) or non-Go adapters. Hash every workspace crate
-    # manifest/build.rs/src fail-closed while excluding only the non-Go adapter
-    # modules unreachable from GoAdapter (all of which remain compiled and
-    # tested by unit-linux and otel-build). Note: golang/mod.rs imports shared
-    # helpers from pytest.rs and vitest.rs, so those stay hashed.
+    # manifest/build.rs/src fail-closed (including cache_util.rs whenever it
+    # exists) while excluding only non-Go adapter modules unreachable from
+    # GoAdapter (all of which remain compiled and tested by unit-linux and
+    # otel-build). Exclude pytest.rs / vitest.rs fail-closed only once
+    # crates/vci-adapter/src/golang/ has zero references to them.
     paths = [
         "Cargo.toml",
         "Cargo.lock",
@@ -186,6 +187,24 @@ else:
         "crates/vci-adapter/src/rails_probe.rs",
         "crates/vci-adapter/src/pytest_list.rs",
     }
+
+    def golang_references_module(mod_name):
+        go_files = git_files(["crates/vci-adapter/src/golang"])
+        if not go_files:
+            # Fail closed if golang sources cannot be inspected.
+            return True
+        pat = re.compile(rf"\b{re.escape(mod_name)}\b", re.IGNORECASE)
+        for rel in go_files:
+            with open(rel, "r", encoding="utf-8", errors="replace") as f:
+                if pat.search(f.read()):
+                    return True
+        return False
+
+    if not golang_references_module("pytest"):
+        excluded_exact.add("crates/vci-adapter/src/pytest.rs")
+    if not golang_references_module("vitest"):
+        excluded_exact.add("crates/vci-adapter/src/vitest.rs")
+
     excluded_prefixes = (
         "crates/vci-adapter/src/cargo/",
         "crates/vci-adapter/src/nodetest/",
