@@ -163,6 +163,48 @@ impl Git {
         Ok((describe, self.output()?))
     }
 
+    /// Run with `input` on stdin and return the raw output and description.
+    pub fn output_described_with_stdin(
+        mut self,
+        input: &[u8],
+    ) -> Result<(String, Output), GitError> {
+        use std::io::Write as _;
+        let describe = self.describe();
+        let _s = vci_core::span!(info, "vci.git.spawn", subcommand = self.subcommand());
+        let slow = SlowGit::start(&self);
+        self.cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::piped());
+        let mut child = self.cmd.spawn()?;
+        let mut stdin = child.stdin.take().expect("stdin piped");
+        let mut out_pipe = child.stdout.take().expect("stdout piped");
+        let mut err_pipe = child.stderr.take().expect("stderr piped");
+        let data = input.to_vec();
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        });
+        let err_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let mut stdout = Vec::new();
+        out_pipe.read_to_end(&mut stdout)?;
+        let stderr = err_reader.join().unwrap_or_default();
+        let _ = writer.join();
+        let status = child.wait()?;
+        slow.done();
+        Ok((
+            describe,
+            Output {
+                status,
+                stdout,
+                stderr,
+            },
+        ))
+    }
+
     /// Run with `input` on stdin and require success; returns stdout bytes.
     pub fn run_with_stdin(mut self, input: &[u8]) -> Result<Vec<u8>, GitError> {
         use std::io::Write as _;

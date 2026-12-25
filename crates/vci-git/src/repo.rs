@@ -736,6 +736,94 @@ impl Repo {
         Err(command_error(&describe, &out))
     }
 
+    /// Resolve a reference or revision to a full commit id, returning
+    /// `Ok(None)` when the reference does not exist (without lazy-fetching).
+    pub fn resolve_ref(&self, refname: &str) -> Result<Option<String>, GitError> {
+        match self.resolve(refname) {
+            Ok(oid) => Ok(Some(oid)),
+            Err(GitError::UnknownRevision(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The full symbolic reference `HEAD` points to (e.g. `"refs/heads/main"`),
+    /// or `Ok(None)` when `HEAD` is detached (equivalent to
+    /// `git symbolic-ref -q HEAD`).
+    pub fn current_branch(&self) -> Result<Option<String>, GitError> {
+        if let Some(res) = self
+            .gix_repo()
+            .and_then(|r| gix_read::head_symbolic_ref_in_repo(&r))
+        {
+            return Ok(res);
+        }
+        let (describe, out) = self
+            .git()
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .output_described()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            return Ok((!s.is_empty()).then_some(s));
+        }
+        if out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty() {
+            return Ok(None);
+        }
+        Err(command_error(&describe, &out))
+    }
+
+    /// Tracked repository-relative UTF-8 file paths in the index (equivalent to
+    /// deduplicated `git ls-files -z`).
+    pub fn tracked_files(&self) -> Result<Vec<String>, GitError> {
+        if let Some(files) = self
+            .gix_repo()
+            .and_then(|r| gix_read::tracked_files_in_repo(&r))
+        {
+            return Ok(files);
+        }
+        let raw = self.git().args(["ls-files", "-z"]).run()?;
+        let mut out = Vec::new();
+        let mut prev: Option<&[u8]> = None;
+        for entry in raw.split(|&b| b == 0) {
+            if entry.is_empty() || prev == Some(entry) {
+                continue;
+            }
+            out.push(String::from_utf8_lossy(entry).into_owned());
+            prev = Some(entry);
+        }
+        Ok(out)
+    }
+
+    /// Return the subset of `paths` ignored by git (matching
+    /// `git check-ignore --stdin`, without `--no-index`, in input order).
+    pub fn check_ignore(&self, paths: &[&str]) -> Result<Vec<String>, GitError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(ignored) = gix_read::check_ignore(&self.root, paths) {
+            return Ok(ignored);
+        }
+        let mut stdin = Vec::new();
+        for p in paths {
+            stdin.extend_from_slice(p.as_bytes());
+            stdin.push(b'\n');
+        }
+        let (describe, out) = self
+            .git()
+            .args(["check-ignore", "--stdin"])
+            .output_described_with_stdin(&stdin)?;
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return Ok(text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect());
+        }
+        if out.status.code() == Some(1) && out.stdout.is_empty() {
+            return Ok(Vec::new());
+        }
+        Err(command_error(&describe, &out))
+    }
+
     /// The best common ancestor of two revisions.
     pub fn merge_base(&self, a: &str, b: &str) -> Result<String, GitError> {
         let ca = self.resolve(a)?;

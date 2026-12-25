@@ -948,6 +948,16 @@ struct BatchConns {
     /// The keys written, stamped once the transaction has committed (see
     /// [`AttestStore::stamp_written`]).
     stamps: Vec<BatchStamp>,
+    /// True once `vci_cover_gone_rows` was dropped inside this batch's
+    /// `BEGIN IMMEDIATE` transaction by a bulk `remove_keys_batch` call;
+    /// recreated once before `COMMIT` (or rolled back automatically on abort).
+    cover_trigger_dropped: bool,
+    /// Deferred `'rm'` rows for `metadata_log` accumulated by
+    /// `remove_keys_batch`, flushed in sorted 250-row chunks at `stamp_ts`
+    /// right before `COMMIT` (or earlier if a `put` or `write_session` runs
+    /// in the same batch) so pure-remove batches never rewrite `metadata_log`
+    /// or `idx_metadata_log_timestamp` a second time in `stamp_batch_in_tx`.
+    pending_rm_logs: Vec<(String, String, String)>,
     /// Why the batch cannot commit: SQLite rolled its transaction back.
     broken: Option<String>,
 }
@@ -956,6 +966,8 @@ struct BatchSession<'a, 'r> {
     store: &'a AttestStore<'r>,
     email: &'a str,
     session: &'a mut Option<std::rc::Rc<Session>>,
+    cover_trigger_dropped: &'a mut bool,
+    pending_rm_logs: &'a mut Vec<(String, String, String)>,
 }
 
 impl BatchSession<'_, '_> {
@@ -969,6 +981,140 @@ impl BatchSession<'_, '_> {
         }
         Ok(self.session.as_deref().expect("initialized above"))
     }
+
+    fn flush_pending_rm_logs(
+        &mut self,
+        db: &rusqlite::Connection,
+        written: &mut Vec<BatchStamp>,
+    ) -> Result<(), GitError> {
+        if self.pending_rm_logs.is_empty() {
+            return Ok(());
+        }
+        let now = now_ms();
+        let drained = std::mem::take(self.pending_rm_logs);
+        let rowids = insert_rm_metadata_logs_bulk(db, &drained, self.email, now)?;
+        for ((ty, val, key), rowid) in drained.into_iter().zip(rowids) {
+            if let Ok(target) = target_from_parts(&ty, &val) {
+                written.push(BatchStamp {
+                    target,
+                    key,
+                    log_rowid: Some(rowid),
+                    log_ts: Some(now),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn target_from_parts(ty: &str, val: &str) -> Result<Target, GitError> {
+    if val.is_empty() {
+        Target::parse(ty).map_err(meta_err)
+    } else {
+        Target::parse(&format!("{ty}:{val}")).map_err(meta_err)
+    }
+}
+
+fn insert_rm_metadata_logs_bulk(
+    db: &rusqlite::Connection,
+    rows: &[(String, String, String)],
+    email: &str,
+    timestamp: i64,
+) -> Result<Vec<i64>, GitError> {
+    use std::fmt::Write as _;
+    const CHUNK: usize = 250;
+    let mut rowids = Vec::with_capacity(rows.len());
+    for chunk in rows.chunks(CHUNK) {
+        let mut log_sql = String::with_capacity(140 + chunk.len() * 28);
+        log_sql.push_str(
+            "INSERT INTO metadata_log (target_type, target_value, key, value, value_type, operation, email, timestamp) VALUES ",
+        );
+        let mut log_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + chunk.len() * 3);
+        log_params.push(&email);
+        log_params.push(&timestamp);
+        for (i, (ty, val, key)) in chunk.iter().enumerate() {
+            if i > 0 {
+                log_sql.push(',');
+            }
+            let p = 3 + i * 3;
+            let _ = write!(log_sql, "(?{p},?{},?{},'','','rm',?1,?2)", p + 1, p + 2);
+            log_params.push(ty);
+            log_params.push(val);
+            log_params.push(key);
+        }
+        log_sql.push_str(" RETURNING rowid");
+        let mut stmt = db.prepare(&log_sql).map_err(write_err)?;
+        let iter = stmt
+            .query_map(log_params.as_slice(), |r| r.get::<_, i64>(0))
+            .map_err(write_err)?;
+        for r in iter {
+            rowids.push(r.map_err(write_err)?);
+        }
+    }
+    Ok(rowids)
+}
+
+fn recreate_cover_gone_rows_trigger(db: &rusqlite::Connection) -> Result<(), GitError> {
+    db.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS vci_cover_gone_rows AFTER DELETE ON metadata
+           BEGIN INSERT INTO vci_cover_gone VALUES (OLD.target_type, OLD.target_value, OLD.key); END;",
+    )
+    .map_err(write_err)
+}
+
+#[cfg(unix)]
+fn apply_sqlite_mmap(db: &rusqlite::Connection) {
+    let _ = db.pragma_update(None, "mmap_size", 67_108_864i64);
+}
+
+#[cfg(not(unix))]
+fn apply_sqlite_mmap(_db: &rusqlite::Connection) {}
+
+/// In-process record of OIDs verified to have landed in `.git/objects/pack`
+/// during `prefetch_ahead_notifying`, validated against the live pack-directory
+/// signature so `ensure_blobs_beside` / `ensure_blobs` can skip redundant
+/// pack `.idx` scans on the immediately following `hydrate_units_with_objects`.
+struct VerifiedPrefetchPack {
+    common_dir: std::path::PathBuf,
+    pack_sig: String,
+    oids: BTreeSet<String>,
+}
+
+static VERIFIED_PREFETCH_PACK: std::sync::Mutex<Option<VerifiedPrefetchPack>> =
+    std::sync::Mutex::new(None);
+
+fn record_verified_prefetch_pack(
+    common_dir: &std::path::Path,
+    pack_sig: String,
+    oids: BTreeSet<String>,
+) {
+    if let Ok(mut guard) = VERIFIED_PREFETCH_PACK.lock() {
+        *guard = Some(VerifiedPrefetchPack {
+            common_dir: common_dir.to_path_buf(),
+            pack_sig,
+            oids,
+        });
+    }
+}
+
+fn all_verified_in_prefetch_pack(common_dir: &std::path::Path, oids: &BTreeSet<String>) -> bool {
+    if oids.is_empty() {
+        return true;
+    }
+    let expected_sig = {
+        let Ok(guard) = VERIFIED_PREFETCH_PACK.lock() else {
+            return false;
+        };
+        let Some(entry) = guard.as_ref() else {
+            return false;
+        };
+        if entry.common_dir != common_dir || !oids.iter().all(|o| entry.oids.contains(o)) {
+            return false;
+        }
+        entry.pack_sig.clone()
+    };
+    crate::gix_read::pack_dir_signature_for_common_dir(common_dir)
+        .is_some_and(|live| live == expected_sig)
 }
 
 type IncrementalPushCheck = (bool, Option<(String, BTreeSet<String>)>);
@@ -1302,6 +1448,7 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
         );
         c.busy_timeout(Duration::from_secs(5))?;
         c.pragma_update(None, "query_only", true)?;
+        apply_sqlite_mmap(&c);
         let (has_meta, has_all_four) = sqlite_ro_tables(&c)?;
         Ok((c, has_meta, has_all_four))
     };
@@ -1311,6 +1458,7 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
     let try_open_ro = |spec: &str| -> rusqlite::Result<(rusqlite::Connection, bool, bool)> {
         let c = rusqlite::Connection::open_with_flags(spec, ro_flags)?;
         c.busy_timeout(Duration::from_secs(5))?;
+        apply_sqlite_mmap(&c);
         let (has_meta, has_all_four) = sqlite_ro_tables(&c)?;
         Ok((c, has_meta, has_all_four))
     };
@@ -1431,11 +1579,14 @@ impl BatchGuard {
             }
         });
         let Some(BatchConns {
+            email,
             db: Some((path, db)),
             session_lock: _session_lock,
             open,
             sync_deferred,
             stamps,
+            cover_trigger_dropped,
+            pending_rm_logs,
             broken,
             ..
         }) = conns
@@ -1452,10 +1603,20 @@ impl BatchGuard {
             info,
             "vci.git_meta",
             op = "batch_finish",
-            stamps = stamps.len()
+            stamps = stamps.len() + pending_rm_logs.len()
         );
+        if cover_trigger_dropped && let Err(e) = recreate_cover_gone_rows_trigger(&db) {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(e);
+        }
         let dedup = AttestStore::dedup_batch_stamps(&stamps);
         let stamp_ts = now_ms();
+        if !pending_rm_logs.is_empty()
+            && let Err(e) = insert_rm_metadata_logs_bulk(&db, &pending_rm_logs, &email, stamp_ts)
+        {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(e);
+        }
         let mut warnings = Vec::new();
         if !dedup.is_empty()
             && let Err(e) = AttestStore::stamp_batch_in_tx(&path, &db, &dedup, stamp_ts)
@@ -1568,11 +1729,14 @@ impl BatchGuard {
             }
         });
         let Some(BatchConns {
+            email,
             db: Some((path, db)),
             session_lock: _session_lock,
             open,
             sync_deferred,
             stamps,
+            cover_trigger_dropped,
+            pending_rm_logs,
             broken,
             ..
         }) = conns
@@ -1594,10 +1758,20 @@ impl BatchGuard {
             info,
             "vci.git_meta",
             op = "batch_finish",
-            stamps = stamps.len()
+            stamps = stamps.len() + pending_rm_logs.len()
         );
+        if cover_trigger_dropped && let Err(e) = recreate_cover_gone_rows_trigger(&db) {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(e);
+        }
         let dedup = AttestStore::dedup_batch_stamps(&stamps);
         let stamp_ts = now_ms();
+        if !pending_rm_logs.is_empty()
+            && let Err(e) = insert_rm_metadata_logs_bulk(&db, &pending_rm_logs, &email, stamp_ts)
+        {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(e);
+        }
         let mut warnings = Vec::new();
         if !dedup.is_empty()
             && let Err(e) = AttestStore::stamp_batch_in_tx(&path, &db, &dedup, stamp_ts)
@@ -1882,21 +2056,25 @@ fn remove_key(
 }
 
 /// Bulk-remove `(target, key)` pairs inside an active batch savepoint,
-/// returning `(original_index, metadata_log_rowid)` for every pair that
+/// returning `(original_index, Option<metadata_log_rowid>)` for every pair that
 /// existed in `metadata`, preserving exact input order and trigger/tombstone
-/// semantics of [`remove_key`].
+/// semantics of [`remove_key`]. When `Some(rowid)` is returned (small/auxiliary
+/// fallback), the caller pushes a `BatchStamp`; when `None`, the `'rm'` log row
+/// was queued on `session.pending_rm_logs` to be bulk-inserted at `stamp_ts`
+/// right before `COMMIT` (eliminating duplicate `metadata_log` / index rewrites).
 fn remove_keys_batch(
     db: &rusqlite::Connection,
     tables: BatchTables,
+    session: &mut BatchSession<'_, '_>,
     items: &[(&Target, &str)],
-    email: &str,
     timestamp: i64,
-) -> Result<Vec<(usize, i64)>, GitError> {
+) -> Result<Vec<(usize, Option<i64>)>, GitError> {
     use std::fmt::Write as _;
 
     for &(_, key) in items {
         git_meta_lib::types::validate_key(key).map_err(meta_err)?;
     }
+    let email: &str = session.email;
     if tables.has_list_values
         || tables.has_set_values
         || tables.has_list_tombstones
@@ -1907,40 +2085,48 @@ fn remove_keys_batch(
             if let Some(rowid) =
                 remove_key_sql(db, tables, target, key, email, timestamp).map_err(write_err)?
             {
-                out.push((idx, rowid));
+                out.push((idx, Some(rowid)));
             }
         }
         return Ok(out);
     }
 
-    let bypass_cover_trigger = items.len() >= 16
-        && db
+    if items.len() >= 16 && !*session.cover_trigger_dropped {
+        let has_trigger = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'vci_cover_gone_rows')",
                 [],
                 |r| r.get::<_, bool>(0),
             )
             .unwrap_or(false);
-    if bypass_cover_trigger {
-        // Every row deleted below receives a matching `'metadata'` tombstone in
-        // this same `BEGIN IMMEDIATE` transaction, so no key is lost from
-        // `metadata ∪ tombstones`. Transactional DDL rolls back on any error.
-        db.execute_batch("DROP TRIGGER IF EXISTS vci_cover_gone_rows;")
-            .map_err(write_err)?;
+        if has_trigger {
+            // Every row deleted below receives a matching `'metadata'` tombstone
+            // in this same `BEGIN IMMEDIATE` transaction, so no key is lost from
+            // `metadata ∪ tombstones`. Transactional DDL rolls back on any error
+            // and `BatchGuard` recreates the trigger once right before `COMMIT`.
+            db.execute_batch("DROP TRIGGER IF EXISTS vci_cover_gone_rows;")
+                .map_err(write_err)?;
+            *session.cover_trigger_dropped = true;
+        }
     }
 
-    const CHUNK: usize = 64;
-    let mut out = Vec::with_capacity(items.len());
-    for (chunk_idx, chunk) in items.chunks(CHUNK).enumerate() {
-        let base = chunk_idx * CHUNK;
+    // Sort by `(target_type, target_value, key, orig_idx)` for sequential B-tree
+    // access into `idx_metadata_target` and `idx_tombstones_target` while
+    // keeping the earliest input occurrence winning for any duplicate key.
+    let mut sorted: Vec<(usize, &str, &str, &str)> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, &(t, k))| (idx, t.target_type().as_str(), t.value().unwrap_or(""), k))
+        .collect();
+    sorted.sort_unstable_by(|a, b| (a.1, a.2, a.3, a.0).cmp(&(b.1, b.2, b.3, b.0)));
+
+    const CHUNK: usize = 250;
+    let mut all_hits: Vec<(usize, &str, &str, &str)> = Vec::with_capacity(items.len());
+    for chunk in sorted.chunks(CHUNK) {
         let mut del_sql = String::with_capacity(96 + chunk.len() * 12);
         del_sql.push_str("DELETE FROM metadata WHERE (target_type, target_value, key) IN (VALUES ");
         let mut del_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 3);
-        let triples: Vec<(&str, &str, &str)> = chunk
-            .iter()
-            .map(|&(t, k)| (t.target_type().as_str(), t.value().unwrap_or(""), k))
-            .collect();
-        for (i, (ty, val, key)) in triples.iter().enumerate() {
+        for (i, (_, ty, val, key)) in chunk.iter().enumerate() {
             if i > 0 {
                 del_sql.push(',');
             }
@@ -1972,9 +2158,9 @@ fn remove_keys_batch(
             continue;
         }
         let mut hits: Vec<(usize, &str, &str, &str)> = Vec::with_capacity(deleted.len());
-        for (offset, &(ty, val, key)) in triples.iter().enumerate() {
+        for &(orig_idx, ty, val, key) in chunk {
             if deleted.remove(&(ty.to_owned(), val.to_owned(), key.to_owned())) {
-                hits.push((base + offset, ty, val, key));
+                hits.push((orig_idx, ty, val, key));
             }
         }
         if hits.is_empty() {
@@ -2009,39 +2195,15 @@ fn remove_keys_batch(
         );
         db.execute(&tomb_sql, tomb_params.as_slice())
             .map_err(write_err)?;
-
-        let mut log_sql = String::with_capacity(140 + hits.len() * 28);
-        log_sql.push_str(
-            "INSERT INTO metadata_log (target_type, target_value, key, value, value_type, operation, email, timestamp) VALUES ",
-        );
-        let mut log_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + hits.len() * 3);
-        log_params.push(&email);
-        log_params.push(&timestamp);
-        for (i, (_, ty, val, key)) in hits.iter().enumerate() {
-            if i > 0 {
-                log_sql.push(',');
-            }
-            let p = 3 + i * 3;
-            let _ = write!(log_sql, "(?{p},?{},?{},'','','rm',?1,?2)", p + 1, p + 2);
-            log_params.push(ty);
-            log_params.push(val);
-            log_params.push(key);
-        }
-        log_sql.push_str(" RETURNING rowid");
-        let mut stmt = db.prepare(&log_sql).map_err(write_err)?;
-        let rowids = stmt
-            .query_map(log_params.as_slice(), |r| r.get::<_, i64>(0))
-            .map_err(write_err)?;
-        for (hit, rowid) in hits.iter().zip(rowids) {
-            out.push((hit.0, rowid.map_err(write_err)?));
-        }
+        all_hits.extend(hits);
     }
-    if bypass_cover_trigger {
-        db.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS vci_cover_gone_rows AFTER DELETE ON metadata
-               BEGIN INSERT INTO vci_cover_gone VALUES (OLD.target_type, OLD.target_value, OLD.key); END;",
-        )
-        .map_err(write_err)?;
+    all_hits.sort_unstable_by_key(|&(orig_idx, _, _, _)| orig_idx);
+    let mut out = Vec::with_capacity(all_hits.len());
+    for (orig_idx, ty, val, key) in all_hits {
+        session
+            .pending_rm_logs
+            .push((ty.to_owned(), val.to_owned(), key.to_owned()));
+        out.push((orig_idx, None));
     }
     Ok(out)
 }
@@ -2060,6 +2222,7 @@ fn batch_put(
     text: &str,
     written: &mut Vec<BatchStamp>,
 ) -> Result<String, GitError> {
+    session.flush_pending_rm_logs(db, written)?;
     let prefix = format!("{KEY_PREFIX}:{test_key}:");
     let upper = format!("{KEY_PREFIX}:{test_key};");
     let mut same_inputs: Vec<String> = db
@@ -4363,6 +4526,8 @@ impl<'a> AttestStore<'a> {
                 sync_deferred: false,
                 tables: BatchTables::default(),
                 stamps: Vec::new(),
+                cover_trigger_dropped: false,
+                pending_rm_logs: Vec::new(),
                 broken: None,
             })
         });
@@ -4400,6 +4565,8 @@ impl<'a> AttestStore<'a> {
                 sync_deferred,
                 tables,
                 stamps,
+                cover_trigger_dropped,
+                pending_rm_logs,
                 broken,
                 ..
             } = c;
@@ -4477,15 +4644,23 @@ impl<'a> AttestStore<'a> {
             }
             *open = true;
             let mut written = Vec::new();
+            let prev_rm_logs_len = pending_rm_logs.len();
+            let prev_cover_dropped = *cover_trigger_dropped;
             let mut ctx = BatchSession {
                 store: self,
                 email: email.as_str(),
                 session,
+                cover_trigger_dropped,
+                pending_rm_logs,
             };
             let mut out = f(db, *tables, &mut ctx, &mut written);
             let end = match &out {
                 Ok(_) => db.execute_batch("RELEASE vci_write"),
-                Err(_) => db.execute_batch("ROLLBACK TO vci_write; RELEASE vci_write"),
+                Err(_) => {
+                    pending_rm_logs.truncate(prev_rm_logs_len);
+                    *cover_trigger_dropped = prev_cover_dropped;
+                    db.execute_batch("ROLLBACK TO vci_write; RELEASE vci_write")
+                }
             };
             if let (Err(e), Ok(_)) = (end, &out) {
                 out = Err(write_err(e));
@@ -5243,19 +5418,21 @@ impl<'a> AttestStore<'a> {
                 .zip(&batch_doomed)
                 .map(|(t, e)| (t, e.key.as_str()))
                 .collect();
-            let hits = remove_keys_batch(db, tables, &items, session.email(), now)?;
+            let hits = remove_keys_batch(db, tables, session, &items, now)?;
             let mut slots: Vec<Option<StoredEnvelope>> =
                 batch_doomed.into_iter().map(Some).collect();
             let mut target_slots: Vec<Option<Target>> = targets.into_iter().map(Some).collect();
             let mut removed = Vec::with_capacity(hits.len());
             for (idx, rowid) in hits {
                 if let (Some(e), Some(target)) = (slots[idx].take(), target_slots[idx].take()) {
-                    written.push(BatchStamp {
-                        target,
-                        key: e.key.clone(),
-                        log_rowid: Some(rowid),
-                        log_ts: Some(now),
-                    });
+                    if let Some(rowid) = rowid {
+                        written.push(BatchStamp {
+                            target,
+                            key: e.key.clone(),
+                            log_rowid: Some(rowid),
+                            log_ts: Some(now),
+                        });
+                    }
                     removed.push(e);
                 }
             }
@@ -5444,14 +5621,16 @@ impl<'a> AttestStore<'a> {
             let project = Target::project();
             let now = now_ms();
             let items: Vec<(&Target, &str)> = keys.iter().map(|k| (&project, k.as_str())).collect();
-            let hits = remove_keys_batch(db, tables, &items, session.email(), now)?;
+            let hits = remove_keys_batch(db, tables, session, &items, now)?;
             for &(idx, rowid) in &hits {
-                written.push(BatchStamp {
-                    target: project.clone(),
-                    key: keys[idx].clone(),
-                    log_rowid: Some(rowid),
-                    log_ts: Some(now),
-                });
+                if let Some(rowid) = rowid {
+                    written.push(BatchStamp {
+                        target: project.clone(),
+                        key: keys[idx].clone(),
+                        log_rowid: Some(rowid),
+                        log_ts: Some(now),
+                    });
+                }
             }
             Ok(hits.len())
         });
@@ -5687,14 +5866,16 @@ impl<'a> AttestStore<'a> {
                 if !untouched.is_empty() {
                     let items: Vec<(&Target, &str)> =
                         untouched.iter().map(|&k| (&project, k)).collect();
-                    let hits = remove_keys_batch(db, tables, &items, session.email(), now)?;
+                    let hits = remove_keys_batch(db, tables, session, &items, now)?;
                     for (idx, rowid) in hits {
-                        written.push(BatchStamp {
-                            target: project.clone(),
-                            key: untouched[idx].to_owned(),
-                            log_rowid: Some(rowid),
-                            log_ts: Some(now),
-                        });
+                        if let Some(rowid) = rowid {
+                            written.push(BatchStamp {
+                                target: project.clone(),
+                                key: untouched[idx].to_owned(),
+                                log_rowid: Some(rowid),
+                                log_ts: Some(now),
+                            });
+                        }
                         n += 1;
                     }
                 }
@@ -5811,8 +5992,8 @@ impl<'a> AttestStore<'a> {
         &self,
         remote: &str,
         oids: &[&String],
+        packs_before: &BTreeSet<Utf8PathBuf>,
     ) -> Result<Option<usize>, GitError> {
-        let before = self.pack_idx_paths().unwrap_or_default();
         if let Ok(indexed_oids) = self.fetch_blobs_advertised(remote, oids) {
             if let Some(indexed) = indexed_oids {
                 let mut wanted_ids = BTreeSet::new();
@@ -5832,7 +6013,7 @@ impl<'a> AttestStore<'a> {
                 }
             }
             let wanted: BTreeSet<String> = oids.iter().map(|o| (*o).clone()).collect();
-            let landed = self.oids_in_new_packs(&wanted, &before).unwrap_or(0);
+            let landed = self.oids_in_new_packs(&wanted, packs_before).unwrap_or(0);
             if landed == wanted.len() {
                 return Ok(Some(landed));
             }
@@ -6069,7 +6250,11 @@ impl<'a> AttestStore<'a> {
         all.extend(extra.iter().cloned());
         let fetch_started_at = std::time::Instant::now();
         let list: Vec<&String> = all.iter().collect();
-        let packs_before = self.pack_idx_paths().unwrap_or_default();
+        let packs_before = if list.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.pack_idx_paths().unwrap_or_default()
+        };
         // Listing and the probes may start now: the remaining work is the
         // fetch itself, which is meant to overlap them.
         notify.armed = false;
@@ -6078,7 +6263,7 @@ impl<'a> AttestStore<'a> {
             (None, None)
         } else {
             VALUE_ROUND_TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            match self.fetch_prefetched_blobs(&remote, &list) {
+            match self.fetch_prefetched_blobs(&remote, &list, &packs_before) {
                 Ok(landed) => (landed, None),
                 Err(e) => (None, Some(e.to_string())),
             }
@@ -6108,6 +6293,15 @@ impl<'a> AttestStore<'a> {
         // Hydrate after listing reads these blobs from the object database.
         // Verify they are all inside `.git/objects/pack` and stamp `(local,
         // pack_sig)` so subsequent warm plans skip this scan cleanly.
+        if error.is_none()
+            && all_landed_in_new_pack
+            && let Ok(store_dir) = self.store_dir()
+            && let Some(sig) = post_sig.clone().or_else(|| {
+                crate::gix_read::pack_dir_signature_for_common_dir(store_dir.as_std_path())
+            })
+        {
+            record_verified_prefetch_pack(store_dir.as_std_path(), sig, all.clone());
+        }
         if error.is_none()
             && prefetch_rest
             && (all_landed_in_new_pack
@@ -6207,6 +6401,8 @@ impl<'a> AttestStore<'a> {
         objects: &BTreeSet<&str>,
     ) -> Result<Hydration, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "hydrate_units_with_objects");
+        let _ro = self.ro_scope();
+        let _gix = crate::gix_read::repo_scope(self.repo.root());
         let ids: BTreeSet<&str> = test_ids.into_iter().collect();
         if ids.is_empty() {
             return Ok(Hydration::default());
@@ -6228,6 +6424,13 @@ impl<'a> AttestStore<'a> {
         // promised, hydration is a guaranteed no-op (warm `vci plan` case where
         // only unchosen older attestations remain `is_promised = 1`).
         let reader = self.reader()?;
+        let pre_version = reader.borrow_db()?.and_then(|(_, db)| {
+            let conn: &rusqlite::Connection = &db;
+            let v: i64 = conn
+                .pragma_query_value(None, "data_version", |r| r.get(0))
+                .ok()?;
+            Some((conn as *const rusqlite::Connection as usize, v))
+        });
         let promised_ro = reader.promised_keys_ro()?;
         if promised_ro.is_empty() {
             return Ok(Hydration::default());
@@ -6235,6 +6438,7 @@ impl<'a> AttestStore<'a> {
         let manifests_promised_ro = promised_ro
             .iter()
             .any(|k| k.target_type == TargetType::Project && parse_manifest_key(&k.key).is_some());
+        let mut chosen_full_ro: Option<BTreeSet<(String, String, String)>> = None;
         if !manifests_promised_ro {
             let wanted_with_promised: BTreeSet<(String, String, String)> = promised_ro
                 .iter()
@@ -6261,6 +6465,9 @@ impl<'a> AttestStore<'a> {
             });
             if !any_chosen_promised {
                 return Ok(Hydration::default());
+            }
+            if wanted_with_promised.len() == wanted.len() {
+                chosen_full_ro = Some(chosen_ro);
             }
         } else {
             // Even when older unchosen manifests remain `is_promised = 1`,
@@ -6301,6 +6508,7 @@ impl<'a> AttestStore<'a> {
                     }
                 }
             }
+            chosen_full_ro = Some(chosen_ro);
         }
         drop(reader);
         // Each part's time under VCI_TIMING (2.7.8: 23 s a vex plan, about
@@ -6319,12 +6527,34 @@ impl<'a> AttestStore<'a> {
         let _lock = self.exchange_lock()?;
         part("wait for the exchange lock");
         let remote = self.value_remote()?;
-        let mut ctx = self.hydrate_ctx()?;
+        // Reuse the RO pre-check snapshot when the exact same pooled SQLite
+        // connection reports an unchanged `PRAGMA data_version` after taking
+        // `exchange_lock` (zero concurrent writes in between).
+        let reader = self.reader()?;
+        let post_version = reader.borrow_db()?.and_then(|(_, db)| {
+            let conn: &rusqlite::Connection = &db;
+            let v: i64 = conn
+                .pragma_query_value(None, "data_version", |r| r.get(0))
+                .ok()?;
+            Some((conn as *const rusqlite::Connection as usize, v))
+        });
+        let unchanged = pre_version.is_some() && pre_version == post_version;
+        let mut ctx = if unchanged {
+            HydrateCtx {
+                promised: promised_ro,
+                local_ref: format!("refs/{}/local/main", self.namespace()?),
+                snap: None,
+            }
+        } else {
+            self.hydrate_ctx()?
+        };
         part("read the promised rows");
         // `choose` sees the candidates as stored (values not read): keys
         // with a hint (vci 2.2) say enough to pick the newest.
-        let reader = self.reader()?;
-        let chosen_keys = reader.choose_candidates_bulk(&wanted, &choose)?;
+        let chosen_keys = match (unchanged, chosen_full_ro) {
+            (true, Some(c)) => c,
+            _ => reader.choose_candidates_bulk(&wanted, &choose)?,
+        };
         drop(reader);
         part("choose the candidates");
         // A small store's later rounds are mostly the wait for the next
@@ -7417,6 +7647,7 @@ impl<'a> AttestStore<'a> {
             let db = rusqlite::Connection::open(&path).map_err(|e| sql_err(&path, e))?;
             db.busy_timeout(Duration::from_secs(5))
                 .map_err(|e| sql_err(&path, e))?;
+            apply_sqlite_mmap(&db);
             let sync = store_sync_mode();
             db.pragma_update(None, "synchronous", sync)
                 .map_err(|e| sql_err(&path, e))?;
@@ -7546,6 +7777,7 @@ impl<'a> AttestStore<'a> {
         let db = rusqlite::Connection::open(&path).map_err(|e| sql_err(&path, e))?;
         db.busy_timeout(Duration::from_secs(5))
             .map_err(|e| sql_err(&path, e))?;
+        apply_sqlite_mmap(&db);
         // As git-meta's own connection (WAL, so safe): without it every
         // stamp after a write synced the disk, twice or more per unit
         // stored (2.4.1: a vex job's store took 9.6 s on one runner, 35.8
@@ -10240,6 +10472,11 @@ impl<'a> AttestStore<'a> {
         oids: &BTreeSet<String>,
         consolidate: bool,
     ) -> Result<(BTreeSet<String>, usize, Option<String>), GitError> {
+        if let Ok(store_dir) = self.store_dir()
+            && all_verified_in_prefetch_pack(store_dir.as_std_path(), oids)
+        {
+            return Ok((oids.clone(), 0, None));
+        }
         let mut have = self.present(oids)?;
         let missing: BTreeSet<String> = oids.difference(&have).cloned().collect();
         if missing.is_empty() {
@@ -10284,6 +10521,11 @@ impl<'a> AttestStore<'a> {
             return Ok((have, fetched, error, 0, None));
         }
         let all: BTreeSet<String> = oids.union(beside).cloned().collect();
+        if let Ok(store_dir) = self.store_dir()
+            && all_verified_in_prefetch_pack(store_dir.as_std_path(), &all)
+        {
+            return Ok((all, 0, None, 0, None));
+        }
         let mut have = self.present(&all)?;
         let missing: Vec<&String> = oids.iter().filter(|o| !have.contains(*o)).collect();
         let extra: Vec<&String> = beside.iter().filter(|o| !have.contains(*o)).collect();
@@ -18872,6 +19114,7 @@ impl<'a> AttestStore<'a> {
                     &remote_ref,
                     tip.as_deref(),
                     rewrite_now,
+                    store_sync_mode() != "OFF",
                 )
             });
             let finish_push = |status: PushStatus, mut report: Report| -> Result<_, GitError> {
