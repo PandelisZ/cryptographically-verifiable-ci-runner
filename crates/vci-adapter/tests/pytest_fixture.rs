@@ -871,3 +871,129 @@ fn pytest_probe_cache_hits_across_fresh_clones_via_xdg() {
         "mutating clone B venv must invalidate portable cache hit: {tv_after:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pytest_run_precompiles_empty_xdg_despite_shipped_pycache_and_invalidates_fail_closed() {
+    if !uv_available()
+        || std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            < 2
+    {
+        return;
+    }
+    let Some((_t, dir)) = copy_fixture() else {
+        return;
+    };
+    // `fixtures/pytest-abcd` ships a 2-component `.python-version` (`3.14`),
+    // which `verify_direct_venv` intentionally fails closed on; pin the exact
+    // 3-component patch version (matching `demo/pytest-app`) and re-sync
+    // `.venv` so the direct-venv path and background pycache precompiler
+    // exercise end-to-end.
+    let py_ver_out = std::process::Command::new(dir.join(".venv/bin/python").as_str())
+        .args([
+            "-S",
+            "-c",
+            "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')",
+        ])
+        .output()
+        .unwrap();
+    assert!(py_ver_out.status.success());
+    let exact_py_ver = String::from_utf8_lossy(&py_ver_out.stdout)
+        .trim()
+        .to_owned();
+    std::fs::write(dir.join(".python-version"), format!("{exact_py_ver}\n")).unwrap();
+    let _ = std::fs::remove_dir_all(dir.join(".venv"));
+    let sync = std::process::Command::new("uv")
+        .args(["sync", "--locked", "--quiet"])
+        .current_dir(&dir)
+        .env_remove("VIRTUAL_ENV")
+        .status()
+        .unwrap();
+    assert!(sync.success(), "uv sync --locked failed");
+
+    // Run bare `uv run --locked pytest` first so shipped `__pycache__/*.pyc`
+    // exists in `.venv` site-packages and stdlib.
+    let bare = std::process::Command::new("uv")
+        .args(["run", "--locked", "pytest", "-q", "tests/test_a.py"])
+        .current_dir(&dir)
+        .env_remove("VIRTUAL_ENV")
+        .env_remove("PYTHONPYCACHEPREFIX")
+        .status()
+        .unwrap();
+    assert!(bare.success(), "bare uv run pytest failed");
+
+    let xdg_tmp = tempfile::tempdir().unwrap();
+    let xdg = camino::Utf8PathBuf::from_path_buf(xdg_tmp.path().canonicalize().unwrap()).unwrap();
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            k != "VIRTUAL_ENV"
+                && k != "XDG_CACHE_HOME"
+                && k != "PYTHONPYCACHEPREFIX"
+                && k != "VCI_PYTEST_PRECOMPILE"
+                && k != "PYTHONDONTWRITEBYTECODE"
+                && k != "PYTHONOPTIMIZE"
+                && k != "VCI_PYTEST_PROBE_CACHE"
+                && k != "VCI_PROBE_CACHE"
+        })
+        .collect();
+    vars.push(("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()));
+    let env = Some(vars);
+
+    // Cold XDG run with shipped `__pycache__` present must still populate
+    // `XDG_CACHE_HOME/vci/pycache` via the background precompiler.
+    let a = adapter(&dir);
+    let r1 = a.run_collect(&["tests/test_a.py".into()], &env).unwrap();
+    assert_eq!(r1.exit_code, Some(0));
+    drop(a);
+
+    fn count_matching_pycs(root: &std::path::Path, needle: &str) -> usize {
+        let mut n = 0;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.to_string_lossy().contains(needle)
+                    && p.extension().and_then(|s| s.to_str()) == Some("pyc")
+                {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    let pycache_root = xdg.join("vci/pycache");
+    assert!(
+        count_matching_pycs(pycache_root.as_std_path(), "_pytest/config/__init__.") >= 1,
+        "expected bg precompiler to populate _pytest/config/__init__.*.pyc inside empty XDG despite shipped __pycache__"
+    );
+    assert!(
+        count_matching_pycs(pycache_root.as_std_path(), "/inspect.") >= 1,
+        "expected bg precompiler to populate stdlib inspect.*.pyc inside empty XDG despite shipped __pycache__"
+    );
+
+    // Warm XDG run succeeds and preserves cache contents.
+    let a2 = adapter(&dir);
+    let r2 = a2.run_collect(&["tests/test_a.py".into()], &env).unwrap();
+    assert_eq!(r2.exit_code, Some(0));
+    drop(a2);
+
+    // Fail-closed invalidation check: mutating `uv.toml` must invalidate the
+    // cached probe & direct-venv entries cleanly without stale hits.
+    let tv_before = adapter(&dir).tool_versions_with_env(&env).unwrap();
+    std::fs::write(dir.join("uv.toml"), "# trigger config invalidation\n").unwrap();
+    let tv_after = adapter(&dir).tool_versions_with_env(&env).unwrap();
+    assert_eq!(tv_after, tv_before);
+    let probe_cache_dir = xdg.join("vci/pytest-probe-v2");
+    assert!(
+        std::fs::read_dir(&probe_cache_dir).unwrap().count() >= 2,
+        "adding uv.toml must miss previous portable probe cache key fail-closed"
+    );
+}
