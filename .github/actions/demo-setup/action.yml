@@ -1,7 +1,16 @@
-# Toolchains and dependencies of demo/ (shared by the pull request and the
-# main-branch jobs of .github/workflows/ci.yml). Runs after actions/checkout.
+# Toolchains and dependencies of demo/ (shared by the pull request, main-branch,
+# and otel-build jobs of .github/workflows/ci.yml). Runs after actions/checkout.
 name: demo setup
 description: Set up the toolchains and dependencies of the demo projects.
+inputs:
+  install-rust:
+    description: Restore and activate the demo's pinned Rust 1.95.0 toolchain.
+    required: false
+    default: "true"
+  fetch-cargo:
+    description: Fetch demo/cargo-app Cargo dependencies in parallel.
+    required: false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -27,11 +36,13 @@ runs:
     # Reuse otel-build's cached Rust 1.95.0 toolchain so dtolnay/rust-toolchain
     # finds it pre-installed instead of downloading 3 components (~6 s).
     - uses: actions/cache@v4
+      if: inputs.install-rust == 'true'
       with:
         path: ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
         key: otel-build-rust-1.95.0-${{ runner.os }}-v1
 
     - uses: dtolnay/rust-toolchain@master
+      if: inputs.install-rust == 'true'
       with:
         toolchain: "1.95.0" # same as demo/cargo-app/rust-toolchain.toml
 
@@ -55,10 +66,15 @@ runs:
         p_py=$!
         (cd demo/go-app && go mod download) &
         p_go=$!
-        (cd demo/cargo-app && cargo fetch --locked) &
-        p_rs=$!
+        p_rs=""
+        if [ "${{ inputs.fetch-cargo }}" = "true" ]; then
+          (cd demo/cargo-app && cargo fetch --locked) &
+          p_rs=$!
+        fi
         fail=0
         wait "$p_py" || fail=1
         wait "$p_go" || fail=1
-        wait "$p_rs" || fail=1
+        if [ -n "$p_rs" ]; then
+          wait "$p_rs" || fail=1
+        fi
         exit "$fail"

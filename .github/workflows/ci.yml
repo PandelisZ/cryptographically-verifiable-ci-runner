@@ -2040,9 +2040,12 @@ jobs:
           key: otel-build-rust-1.95.0-${{ runner.os }}-v1
       - name: Pre-install the demo's pinned Rust toolchain
         run: |
+          set -euo pipefail
           channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' demo/cargo-app/rust-toolchain.toml)
           test -n "$channel"
-          rustup toolchain install "$channel" --profile minimal --no-self-update
+          if ! rustup toolchain list | grep -q "^${channel}-"; then
+            rustup toolchain install "$channel" --profile minimal --no-self-update
+          fi
       # Keep third-party release dependencies in Swatinem/rust-cache (immutable
       # per Cargo.lock) and cache the 10 workspace crates in a separate lean
       # source-keyed overlay below with content-hashed mtime restoration so
@@ -2075,55 +2078,47 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: scripts/ci-otel-build.sh start
 
-      # Same demo toolchains as `.github/actions/demo-setup`, so this job's
-      # smoke plan sees the environment demo-main attested. Go is the same
-      # setup-go step: pin 1.26.2 (not go.mod's `go` line) and
-      # cache-dependency-path demo/go-app/go.sum. setup-go sets
-      # GOTOOLCHAIN=auto; a hand install that set GOTOOLCHAIN=local made the
-      # four Go units fail the env check. The default Rust stays stable
-      # (this job compiles vci) with 1.95.0 pre-installed above, which
-      # demo/cargo-app/rust-toolchain.toml selects for the cargo units.
-      - uses: astral-sh/setup-uv@v6
-        with:
-          version: "0.11.7"
-      # ubuntu-26.04 preinstalls Go 1.27.5 while demo-main attests with 1.26.2;
-      # cache the 1.26.2 toolcache directory + .complete sentinel so setup-go
-      # hits the toolcache directly (~2-4 s) instead of downloading and copying
-      # thousands of files into /opt/hostedtoolcache while Cargo compiles (~31 s).
+      # Cache the pinned standalone otelcol-contrib 0.116.1 binary (verified by
+      # SHA-256 on miss in the background) so span capture starts natively in
+      # <1 s with zero Docker Hub pull or container-start latency.
       - uses: actions/cache@v4
+        id: otelcol-cache
         with:
-          path: |
-            ${{ runner.tool_cache }}/go/1.26.2/x64
-            ${{ runner.tool_cache }}/go/1.26.2/x64.complete
-          key: otel-build-go-1.26.2-${{ runner.os }}-${{ runner.arch }}-v1
-      - uses: actions/setup-go@v5
+          path: ${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64
+          key: otelcol-contrib-0.116.1-${{ runner.os }}-${{ runner.arch }}-v1
+      - name: Start installing OpenTelemetry Collector 0.116.1
+        if: steps.otelcol-cache.outputs.cache-hit != 'true'
+        run: >-
+          scripts/ci-bg.sh start otelcol-install --
+          scripts/ci-install-otelcol.sh "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
+
+      # Reuse `.github/actions/demo-setup` so this job's smoke plan sees the
+      # exact environment demo-main attested while overlapping setup with the
+      # background cargo build. Keep stable as default Rust (1.95.0 is already
+      # pre-installed above for demo/cargo-app/rust-toolchain.toml) and defer
+      # demo/cargo-app cargo fetch until after the workspace compile finishes
+      # to avoid ~/.cargo lock contention.
+      - uses: ./.github/actions/demo-setup
         with:
-          go-version: "1.26.2"
-          cache-dependency-path: demo/go-app/go.sum
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "3.4.9" # same as demo/rails-app/.ruby-version
-          bundler-cache: true
-          working-directory: demo/rails-app
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "3.4.9" # same as demo/rspec-app/.ruby-version
-          bundler-cache: true
-          working-directory: demo/rspec-app
-      - name: Set up demo project dependencies
-        run: |
-          (cd demo/pytest-app && uv sync --locked)
-          (cd demo/go-app && go mod download)
+          install-rust: "false"
+          fetch-cargo: "false"
       - name: Wait for the OpenTelemetry release build
         run: scripts/ci-otel-build.sh wait
-      - name: Fetch the demo cargo dependencies
-        run: cd demo/cargo-app && cargo fetch --locked
-
-      # Populate the local git-meta store from origin's refs/meta/main.
-      # Read-only: fetch never pushes. Without a store the plan skips the
-      # toolchain probes and reports 0 skipped, which is not a real workload.
-      - name: Fetch attestations (read-only)
-        run: target/release/vci fetch --remote origin
+      # Populate demo/cargo-app's Cargo cache and the local git-meta store from
+      # origin's refs/meta/main (read-only: fetch never pushes) in parallel.
+      # Without a store the plan skips the toolchain probes and reports 0
+      # skipped, which is not a real workload.
+      - name: Fetch demo Cargo dependencies and attestations (read-only)
+        run: |
+          set -euo pipefail
+          (cd demo/cargo-app && cargo fetch --locked) &
+          p_cargo=$!
+          target/release/vci fetch --remote origin &
+          p_vci=$!
+          fail=0
+          wait "$p_cargo" || fail=1
+          wait "$p_vci" || fail=1
+          exit "$fail"
 
       # Keep vci's own span timings from this run. The otel feature exports
       # OTLP/gRPC only, so a throwaway OpenTelemetry Collector (its `file`
@@ -2142,30 +2137,33 @@ jobs:
           set -uo pipefail
           out="$RUNNER_TEMP/otel"
           mkdir -p "$out"
-          chmod 777 "$out"
-          cat > "$out/config.yaml" <<'YAML'
+          otelcol_dir="${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
+          otelcol_bin="$otelcol_dir/otelcol-contrib"
+          if [ ! -x "$otelcol_bin" ]; then
+            scripts/ci-bg.sh wait otelcol-install || scripts/ci-install-otelcol.sh "$otelcol_dir"
+          fi
+          cat > "$out/config.yaml" <<YAML
           receivers:
             otlp:
               protocols:
                 grpc:
-                  endpoint: 0.0.0.0:4317
+                  endpoint: 127.0.0.1:4317
           exporters:
             file:
-              path: /out/vci-traces.jsonl
+              path: $out/vci-traces.jsonl
           service:
             pipelines:
               traces:
                 receivers: [otlp]
                 exporters: [file]
           YAML
-          docker run -d --name otelcol -p 4317:4317 \
-            -v "$out:/out" -v "$out/config.yaml:/etc/otelcol-contrib/config.yaml:ro" \
-            otel/opentelemetry-collector-contrib:0.116.1
+          "$otelcol_bin" --config "$out/config.yaml" >"$out/otelcol.log" 2>&1 &
+          otelcol_pid=$!
           for i in $(seq 50); do
             if bash -c 'echo >/dev/tcp/127.0.0.1/4317' 2>/dev/null; then
               break
             fi
-            sleep 0.2
+            sleep 0.05
           done
           # Record the plan's exit status for the check below. The artifact
           # upload still runs when this step or the check fails.
@@ -2178,14 +2176,9 @@ jobs:
             fi
             sleep 0.1
           done
-          docker stop otelcol
-          for i in $(seq 20); do
-            if [ -s "$out/vci-traces.jsonl" ]; then
-              break
-            fi
-            sleep 0.1
-          done
-          docker logs otelcol 2>&1 | tail -n 20
+          kill -TERM "$otelcol_pid" 2>/dev/null || true
+          wait "$otelcol_pid" 2>/dev/null || true
+          tail -n 20 "$out/otelcol.log" || true
           ls -l "$out"
       - name: Check the smoke plan skipped the demo units whose inputs still match
         if: always()
@@ -2260,7 +2253,7 @@ jobs:
       # and skip rustup + rust-cache + ws-cache (~683 MB) + cargo compilation.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v2 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v3 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2433,7 +2426,8 @@ jobs:
           out_non_pg_rest=$(mktemp)
           out_pg_slow=$(mktemp)
           out_pg_rest=$(mktemp)
-          trap 'rm -f "$json" "$out_timeout" "$out_non_pg_heavy" "$out_non_pg_rest" "$out_pg_slow" "$out_pg_rest"' EXIT
+          bucket_dir=$(mktemp -d)
+          trap 'rm -rf "$bucket_dir" "$json" "$out_timeout" "$out_non_pg_heavy" "$out_non_pg_rest" "$out_pg_slow" "$out_pg_rest"' EXIT
           if [ "${VCI_PREBUILT_BINS:-0}" = "1" ] && [ -x target/debug/.vci-ci-store-backends ] && [ -x target/debug/vci ]; then
             bin="target/debug/.vci-ci-store-backends"
           else
@@ -2457,20 +2451,36 @@ jobs:
             "$bin" --exact "$warm_skip" || fail=1
           fi
 
-          list_bucket() {
-            python3 - "$bin" "$1" "$timeout_test" "$warm_skip" <<'PY'
-          import subprocess, sys
+          # Partition the 22 non-libsql tests in one --list pass into balanced
+          # buckets: start heavy SQLite/fail-open tests at t=0 across 3 threads
+          # and pair two fast tests onto the timeout worker (which otherwise
+          # idles after ~9.5 s) so non_pg_rest drops from 12 tests to 8.
+          python3 - "$bin" "$bucket_dir" "$timeout_test" "$warm_skip" <<'PY'
+          import os, subprocess, sys
 
-          exe, bucket, timeout_test, warm_skip = sys.argv[1:5]
+          exe, bucket_dir, timeout_test, warm_skip = sys.argv[1:5]
           out = subprocess.check_output([exe, "--list"], text=True)
           libsql_extra = {"a_shared_input_manifest_the_store_refuses_is_not_relied_on"}
+          timeout_tail = {
+              "nothing_configured_is_git_meta_and_pushes",
+              "sqlite_has_nothing_to_fetch_or_push",
+          }
           non_pg_heavy = {
               "a_connection_string_in_vci_store_reaches_no_test_and_no_output",
               "a_password_git_meta_ignores_is_never_printed",
               "sqlite_reads_the_candidates_it_set_aside",
+              "sqlite_runs_plans_and_explains",
+              "sqlite_supersedes_and_prunes",
               "unreachable_postgres_fails_open_and_keeps_its_secret",
           }
           pg_slow = {"postgres_supersedes_and_prunes"}
+          buckets = {
+              "timeout": [timeout_test],
+              "non_pg_heavy": [],
+              "non_pg_rest": [],
+              "pg_slow": [],
+              "pg_rest": [],
+          }
           for line in out.splitlines():
               if not line.endswith(": test"):
                   continue
@@ -2480,27 +2490,33 @@ jobs:
               if name == timeout_test or (warm_skip and name == warm_skip):
                   continue
               is_live_pg = name.startswith("postgres_")
-              if bucket == "pg_slow" and name in pg_slow:
-                  print(name)
-              elif bucket == "pg_rest" and is_live_pg and name not in pg_slow:
-                  print(name)
-              elif bucket == "non_pg_heavy" and not is_live_pg and name in non_pg_heavy:
-                  print(name)
-              elif bucket == "non_pg_rest" and not is_live_pg and name not in non_pg_heavy:
-                  print(name)
+              if name in pg_slow:
+                  buckets["pg_slow"].append(name)
+              elif is_live_pg:
+                  buckets["pg_rest"].append(name)
+              elif name in timeout_tail:
+                  buckets["timeout"].append(name)
+              elif name in non_pg_heavy:
+                  buckets["non_pg_heavy"].append(name)
+              else:
+                  buckets["non_pg_rest"].append(name)
+          for key, items in buckets.items():
+              with open(os.path.join(bucket_dir, key), "w", encoding="utf-8") as f:
+                  for item in items:
+                      f.write(item + "\n")
           PY
-          }
 
-          mapfile -t non_pg_heavy < <(list_bucket non_pg_heavy)
-          mapfile -t non_pg_rest < <(list_bucket non_pg_rest)
-          mapfile -t pg_slow < <(list_bucket pg_slow)
-          mapfile -t pg_rest < <(list_bucket pg_rest)
+          mapfile -t timeout_bucket < "$bucket_dir/timeout"
+          mapfile -t non_pg_heavy < "$bucket_dir/non_pg_heavy"
+          mapfile -t non_pg_rest < "$bucket_dir/non_pg_rest"
+          mapfile -t pg_slow < "$bucket_dir/pg_slow"
+          mapfile -t pg_rest < "$bucket_dir/pg_rest"
 
-          "$bin" --exact "$timeout_test" --test-threads=1 >"$out_timeout" 2>&1 &
+          "$bin" --exact "${timeout_bucket[@]}" --test-threads=1 >"$out_timeout" 2>&1 &
           p_timeout=$!
           p_non_pg_heavy=""
           if [ "${#non_pg_heavy[@]}" -gt 0 ]; then
-            "$bin" --exact "${non_pg_heavy[@]}" --test-threads=2 >"$out_non_pg_heavy" 2>&1 &
+            "$bin" --exact "${non_pg_heavy[@]}" --test-threads=3 >"$out_non_pg_heavy" 2>&1 &
             p_non_pg_heavy=$!
           fi
           p_non_pg_rest=""
@@ -2608,7 +2624,7 @@ jobs:
       # sources skip rustup + rust-cache + ws-cache (~683 MB) + cargo compile.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v2 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v3 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2932,7 +2948,7 @@ jobs:
       # and libsql token tests only execute target/debug/vci, sqld, and go.
       - name: Prepare prebuilt credential binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v2 --cred >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v3 --cred >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:

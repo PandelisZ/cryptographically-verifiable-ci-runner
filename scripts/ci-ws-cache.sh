@@ -89,14 +89,18 @@ if mode == "unit-linux":
             cand = os.path.join(base, rel)
             if os.path.exists(cand):
                 paths.append(cand)
+    src_inputs = git_files(paths)
 else:
-    # Every workspace source, manifest, build script, and include_str!/include_bytes!
-    # asset that can affect target/debug/vci and the targeted test executable(s).
+    # Store CLI tests (store_backends, store_credential, store_select, libsql)
+    # exclusively exercise adapter = "go" on fixtures/go-abcd and never run
+    # `vci init` (examples/) or non-Go adapters. Hash every workspace crate
+    # manifest/build.rs/src fail-closed while excluding only the non-Go adapter
+    # modules unreachable from GoAdapter (all of which remain compiled and
+    # tested by unit-linux and otel-build). Note: golang/mod.rs imports shared
+    # helpers from pytest.rs and vitest.rs, so those stay hashed.
     paths = [
         "Cargo.toml",
         "Cargo.lock",
-        "examples",
-        "js/vitest-plugin/src/node-test/list.js",
     ]
     for entry in sorted(os.listdir("crates")):
         base = os.path.join("crates", entry)
@@ -117,7 +121,21 @@ else:
     if os.path.exists("crates/vci-cli/tests/common"):
         paths.append("crates/vci-cli/tests/common")
 
-src_inputs = git_files(paths)
+    excluded_exact = {
+        "crates/vci-adapter/src/rails.rs",
+        "crates/vci-adapter/src/rails_probe.rs",
+        "crates/vci-adapter/src/pytest_list.rs",
+    }
+    excluded_prefixes = (
+        "crates/vci-adapter/src/cargo/",
+        "crates/vci-adapter/src/nodetest/",
+    )
+    src_inputs = [
+        f
+        for f in git_files(paths)
+        if f not in excluded_exact and not f.startswith(excluded_prefixes)
+    ]
+
 src_hash = hash_files(src_inputs)
 
 runner_os = os.environ.get("RUNNER_OS", "Linux")
