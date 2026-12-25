@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+use crate::cache_util::stat_fingerprint_from_meta;
 use crate::pytest::{
     OneRun, StatFingerprint, env_var_pub, hash_env_matching, hash_optional_file,
     hash_required_file, per_file_jobs, probe_cache_disabled, read_checked_cache, stat_fingerprint,
@@ -716,6 +717,11 @@ pub struct RailsAdapter {
     /// `gems.locked`, `.tool-versions`, `mise.toml`, `.mise.toml`, `.bundle`,
     /// `spec`, `.rspec`).
     project_dir_entries_cache: std::sync::Mutex<Option<(StatFingerprint, Arc<HashSet<OsString>>)>>,
+    /// Per-adapter stat-validated immediate directory listing of
+    /// `project_dir/spec` (when it is a non-symlink directory) used to skip
+    /// ENOENT `statx` calls on absent spec helper files (`spec/rails_helper.rb`,
+    /// `spec/spec_helper.rb`).
+    spec_dir_entries_cache: std::sync::Mutex<Option<(StatFingerprint, Arc<HashSet<OsString>>)>>,
     /// Per-adapter stat-validated optional-file byte cache for repeated
     /// light-probe input hashing within the same adapter instance.
     optional_file_cache: std::sync::Mutex<OptionalFileCache>,
@@ -941,6 +947,7 @@ impl RailsAdapter {
             config_candidates_minitest: OnceLock::new(),
             config_candidates_rspec: OnceLock::new(),
             project_dir_entries_cache: std::sync::Mutex::new(None),
+            spec_dir_entries_cache: std::sync::Mutex::new(None),
             optional_file_cache: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -967,6 +974,45 @@ impl RailsAdapter {
         }
         let arc = Arc::new(names);
         if let Ok(mut g) = self.project_dir_entries_cache.lock() {
+            if !is_stat_racy(&dir_stat, now) {
+                *g = Some((dir_stat, Arc::clone(&arc)));
+            } else {
+                *g = None;
+            }
+        }
+        Some(arc)
+    }
+
+    /// Stat-validated immediate directory entries of `self.project_dir/spec`
+    /// when `spec` is a real (non-symlink) directory. Returns `None` if `spec`
+    /// is absent, a symlink, or unreadable, and skips caching while `spec`'s
+    /// mtime/ctime is racy (within the current second).
+    fn spec_dir_entries(&self) -> Option<Arc<HashSet<OsString>>> {
+        let spec_dir = self.project_dir.join("spec");
+        let lmeta = std::fs::symlink_metadata(spec_dir.as_std_path()).ok()?;
+        if !lmeta.file_type().is_dir() {
+            if let Ok(mut g) = self.spec_dir_entries_cache.lock() {
+                *g = None;
+            }
+            return None;
+        }
+        let now = current_unix_secs();
+        let dir_stat = stat_fingerprint_from_meta(&lmeta);
+        if !is_stat_racy(&dir_stat, now)
+            && let Ok(g) = self.spec_dir_entries_cache.lock()
+            && let Some((cached_st, names)) = g.as_ref()
+            && cached_st == &dir_stat
+        {
+            return Some(Arc::clone(names));
+        }
+        let rd = std::fs::read_dir(spec_dir.as_std_path()).ok()?;
+        let mut names = HashSet::new();
+        for ent in rd {
+            let ent = ent.ok()?;
+            names.insert(ent.file_name());
+        }
+        let arc = Arc::new(names);
+        if let Ok(mut g) = self.spec_dir_entries_cache.lock() {
             if !is_stat_racy(&dir_stat, now) {
                 *g = Some((dir_stat, Arc::clone(&arc)));
             } else {
@@ -2196,6 +2242,15 @@ impl RailsAdapter {
         h.update(b"\0");
         hash_env_matching(&mut h, env, |k| !is_boot_check_ignored_env(k));
 
+        let project_entries = self.project_dir_entries();
+        let spec_entries = if project_entries
+            .as_ref()
+            .is_none_or(|e| e.contains(OsStr::new("spec")))
+        {
+            self.spec_dir_entries()
+        } else {
+            None
+        };
         for rel in [
             "spec/rails_helper.rb",
             "spec/spec_helper.rb",
@@ -2206,6 +2261,22 @@ impl RailsAdapter {
             "db/schema.rb",
             "db/structure.sql",
         ] {
+            let top = rel.split('/').next().unwrap_or(rel);
+            if let Some(entries) = project_entries.as_ref()
+                && !entries.contains(OsStr::new(top))
+            {
+                h.update(rel.as_bytes());
+                h.update(b"\0A\0");
+                continue;
+            }
+            if let Some(child) = rel.strip_prefix("spec/")
+                && let Some(entries) = spec_entries.as_ref()
+                && !entries.contains(OsStr::new(child))
+            {
+                h.update(rel.as_bytes());
+                h.update(b"\0A\0");
+                continue;
+            }
             hash_optional_regular_file(&mut h, rel, self.project_dir.join(rel).as_std_path())?;
         }
         hash_tree_contents_and_names(
@@ -4269,27 +4340,45 @@ fn hash_tree_contents_and_names(h: &mut Sha256, label: &str, root: &Path) -> Opt
 }
 
 fn hash_dir_recursive(h: &mut Sha256, dir: &Path) -> Option<()> {
-    let mut names: Vec<(String, PathBuf)> = Vec::new();
+    let mut names: Vec<(String, PathBuf, Option<bool>)> = Vec::new();
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
         let name = entry.file_name().into_string().ok()?;
-        names.push((name, entry.path()));
+        let fast_is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_symlink() => return None,
+            Ok(ft) if ft.is_dir() => Some(true),
+            Ok(ft) if ft.is_file() => Some(false),
+            _ => None,
+        };
+        names.push((name, entry.path(), fast_is_dir));
     }
     names.sort_by(|a, b| a.0.cmp(&b.0));
     h.update((names.len() as u64).to_le_bytes());
-    for (name, path) in names {
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            return None;
-        }
-        if ft.is_dir() {
+    for (name, path, fast_is_dir) in names {
+        let is_dir = match fast_is_dir {
+            Some(d) => d,
+            None => {
+                let meta = std::fs::symlink_metadata(&path).ok()?;
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    return None;
+                }
+                if ft.is_dir() {
+                    true
+                } else if ft.is_file() {
+                    false
+                } else {
+                    return None;
+                }
+            }
+        };
+        if is_dir {
             h.update(b"D");
             h.update((name.len() as u64).to_le_bytes());
             h.update(name.as_bytes());
             h.update(b"\0");
             hash_dir_recursive(h, &path)?;
-        } else if ft.is_file() {
+        } else {
             let bytes = std::fs::read(&path).ok()?;
             h.update(b"F");
             h.update((name.len() as u64).to_le_bytes());
@@ -4298,8 +4387,6 @@ fn hash_dir_recursive(h: &mut Sha256, dir: &Path) -> Option<()> {
             h.update((bytes.len() as u64).to_le_bytes());
             h.update(&bytes);
             h.update(b"\0");
-        } else {
-            return None;
         }
     }
     Some(())
@@ -4320,18 +4407,26 @@ fn read_dir_snapshot_entries(dir: &Path, is_db_tree: bool) -> Option<Vec<(String
         if is_db_tree && is_runtime_sqlite_db_entry(&name) {
             continue;
         }
-        let meta = std::fs::symlink_metadata(entry.path()).ok()?;
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            return None;
-        }
-        if ft.is_dir() {
-            entries.push((name, true));
-        } else if ft.is_file() {
-            entries.push((name, false));
-        } else {
-            return None;
-        }
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_symlink() => return None,
+            Ok(ft) if ft.is_dir() => true,
+            Ok(ft) if ft.is_file() => false,
+            _ => {
+                let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    return None;
+                }
+                if ft.is_dir() {
+                    true
+                } else if ft.is_file() {
+                    false
+                } else {
+                    return None;
+                }
+            }
+        };
+        entries.push((name, is_dir));
     }
     entries.sort();
     Some(entries)
@@ -4957,6 +5052,11 @@ impl RailsAdapter {
     /// instead of running no test); beside Minitest files they are reported
     /// and left to the user.
     fn check_rspec(&self, minitest_files: usize) -> Result<Option<String>, AdapterError> {
+        if let Some(entries) = self.project_dir_entries()
+            && !entries.contains(OsStr::new("spec"))
+        {
+            return Ok(None);
+        }
         let n = rspec_files(&self.project_dir);
         if n == 0 {
             return Ok(None);
@@ -5120,18 +5220,39 @@ impl Adapter for RailsAdapter {
     }
 
     fn warnings(&self, _env: &ChildEnv) -> Vec<String> {
-        let minitest = list_minitest(&self.project_dir)
-            .map(|f| f.len())
-            .unwrap_or(0);
         match self.mode() {
-            Ok(Mode::Minitest) => match self.check_rspec(minitest) {
-                Ok(Some(w)) => vec![w],
-                Ok(None) => vec![],
-                Err(e) => vec![e.to_string()],
-            },
-            Ok(Mode::Rspec) if minitest > 0 => vec![format!(
-                "{minitest} Minitest file(s) in test/ are not run by vci: the project's runner is \"rspec\" in vci.toml (remove the setting to run both)"
-            )],
+            Ok(Mode::Minitest) => {
+                if let Some(entries) = self.project_dir_entries()
+                    && !entries.contains(OsStr::new("spec"))
+                {
+                    return vec![];
+                }
+                let minitest = list_minitest(&self.project_dir)
+                    .map(|f| f.len())
+                    .unwrap_or(0);
+                match self.check_rspec(minitest) {
+                    Ok(Some(w)) => vec![w],
+                    Ok(None) => vec![],
+                    Err(e) => vec![e.to_string()],
+                }
+            }
+            Ok(Mode::Rspec) => {
+                if let Some(entries) = self.project_dir_entries()
+                    && !entries.contains(OsStr::new("test"))
+                {
+                    return vec![];
+                }
+                let minitest = list_minitest(&self.project_dir)
+                    .map(|f| f.len())
+                    .unwrap_or(0);
+                if minitest > 0 {
+                    vec![format!(
+                        "{minitest} Minitest file(s) in test/ are not run by vci: the project's runner is \"rspec\" in vci.toml (remove the setting to run both)"
+                    )]
+                } else {
+                    vec![]
+                }
+            }
             _ => vec![],
         }
     }
@@ -7418,5 +7539,71 @@ end
                 .read_optional_file_cached(dir_path.as_std_path())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn spec_dir_entries_and_warnings_invalidate_immediately_and_reject_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        std::fs::create_dir_all(d.join("test/models")).unwrap();
+        std::fs::write(d.join("test/models/a_test.rb"), "").unwrap();
+        std::fs::write(d.join("Gemfile.lock"), "GEM\n  specs:\n").unwrap();
+
+        let adapter = RailsAdapter::new(&d);
+        assert!(adapter.spec_dir_entries().is_none());
+        assert!(adapter.warnings(&None).is_empty());
+
+        // Creating `spec/` + a spec file in the same second must be observed
+        // immediately by both `spec_dir_entries()` and `warnings()`.
+        std::fs::create_dir_all(d.join("spec/models")).unwrap();
+        std::fs::write(d.join("spec/spec_helper.rb"), "# helper\n").unwrap();
+        std::fs::write(d.join("spec/models/b_spec.rb"), "").unwrap();
+        let se = adapter.spec_dir_entries().expect("spec entries");
+        assert!(se.contains(OsStr::new("spec_helper.rb")));
+        assert!(!se.contains(OsStr::new("rails_helper.rb")));
+        assert_eq!(adapter.warnings(&None).len(), 1);
+
+        // Creating `spec/rails_helper.rb` and then removing `spec_helper.rb`
+        // must invalidate immediately.
+        std::fs::write(d.join("spec/rails_helper.rb"), "# rails\n").unwrap();
+        std::fs::remove_file(d.join("spec/spec_helper.rb")).unwrap();
+        let se2 = adapter.spec_dir_entries().expect("spec entries updated");
+        assert!(se2.contains(OsStr::new("rails_helper.rb")));
+        assert!(!se2.contains(OsStr::new("spec_helper.rb")));
+
+        // Replacing `spec` with a symlink must fail closed (`None`).
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir_all(d.join("spec")).unwrap();
+            std::fs::create_dir(d.join("real_spec")).unwrap();
+            std::os::unix::fs::symlink(d.join("real_spec"), d.join("spec")).unwrap();
+            assert!(adapter.spec_dir_entries().is_none());
+        }
+    }
+
+    #[test]
+    fn read_dir_snapshot_and_hash_dir_recursive_reject_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir(dir.join("models")).unwrap();
+        std::fs::write(dir.join("models/a.rb"), b"class A; end\n").unwrap();
+        std::fs::write(dir.join("app.rb"), b"# app\n").unwrap();
+        std::fs::write(dir.join("test.sqlite3"), b"ignored-in-db").unwrap();
+
+        let snap = read_dir_snapshot_entries(dir, true).expect("db snapshot");
+        assert_eq!(
+            snap,
+            vec![("app.rb".to_owned(), false), ("models".to_owned(), true)]
+        );
+        let mut h = Sha256::new();
+        assert!(hash_dir_recursive(&mut h, dir).is_some());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("app.rb", dir.join("link.rb")).unwrap();
+            assert!(read_dir_snapshot_entries(dir, false).is_none());
+            let mut h2 = Sha256::new();
+            assert!(hash_dir_recursive(&mut h2, dir).is_none());
+        }
     }
 }
