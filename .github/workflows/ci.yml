@@ -1834,28 +1834,29 @@ jobs:
             skip_args+=(--skip "$t")
           done
           # Run the 7 longest timer-bound tests (1 thread each from t=0), the
-          # 16 mid-length timer-bound tests (9 threads), the remaining fast
-          # libsql tests (4 threads), the 132-test conformance binary (6
-          # threads), the smaller binaries in parallel, and doctests (on
-          # compile miss) concurrently from t=0. Once the CPU-heavy suites
-          # finish, run both quiet timing tests concurrently (each with its
-          # own thread-local sqld) on the quiet runner.
+          # 16 mid-length timer-bound tests (7 threads), the remaining fast
+          # libsql tests (3 threads), the 132-test conformance binary (4
+          # threads), the smaller binaries in parallel (1 thread each), and
+          # doctests (on compile miss) concurrently from t=0 (23 sqld workers
+          # total so write-budget tests never starve on a 4-vCPU runner). Once
+          # the CPU-heavy suites finish (~14-15 s), run both quiet timing tests
+          # concurrently while timer_long finishes (~18-19 s).
           "$libsql_bin" --exact "${timer_long[@]}" --test-threads=7 >"$out_timer_long" 2>&1 &
           p_timer_long=$!
-          "$libsql_bin" --exact "${timer_mid[@]}" --test-threads=9 >"$out_timer_mid" 2>&1 &
+          "$libsql_bin" --exact "${timer_mid[@]}" --test-threads=7 >"$out_timer_mid" 2>&1 &
           p_timer_mid=$!
-          "$libsql_bin" "${skip_args[@]}" --test-threads=4 >"$out_libsql" 2>&1 &
+          "$libsql_bin" "${skip_args[@]}" --test-threads=3 >"$out_libsql" 2>&1 &
           p_libsql=$!
           p_conf=""
           if [ -n "$conf_bin" ]; then
-            "$conf_bin" --test-threads=6 >"$out_conf" 2>&1 &
+            "$conf_bin" --test-threads=4 >"$out_conf" 2>&1 &
             p_conf=$!
           fi
           p_others=()
           for b in "${other_bins[@]}"; do
             out_b=$(mktemp)
             out_others+=("$out_b")
-            "$b" --test-threads=2 >"$out_b" 2>&1 &
+            "$b" --test-threads=1 >"$out_b" 2>&1 &
             p_others+=($!)
           done
           p_doc=""
