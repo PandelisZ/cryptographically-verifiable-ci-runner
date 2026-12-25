@@ -244,6 +244,28 @@ pub(crate) fn verify_registry_cached(
         .map_err(|e| format!("{name} {version}: {src_dir} differs from {crate_file}: {e}"))
 }
 
+/// Mirror a verified [`ArchiveTree`] entry from `src_dirs` into `dst_dir` when
+/// not already present there (e.g. from XDG cache into
+/// `<target_dir>/.vci-receipts/v1/crates/` so a subsequent run with an empty
+/// `XDG_CACHE_HOME` verifies `$CARGO_HOME` registry crates without spawning
+/// `tar -xzf`).
+pub(crate) fn mirror_crate_tree_cache(
+    src_dirs: &[Utf8PathBuf],
+    dst_dir: &Utf8Path,
+    checksum: &str,
+) {
+    if checksum.is_empty() || src_dirs.is_empty() {
+        return;
+    }
+    if dst_dir.join(format!("{checksum}.json")).is_file() {
+        return;
+    }
+    let Some(tree) = read_checked_cache::<ArchiveTree>(src_dirs, checksum) else {
+        return;
+    };
+    write_checked_cache(&[dst_dir.to_owned()], checksum, &tree);
+}
+
 /// `actual` has exactly the entries of `expected` (same types, file bytes
 /// and link targets), apart from cargo's own marker files at the top.
 fn compare_trees(expected: &Utf8Path, actual: &Utf8Path) -> Result<(), String> {
@@ -454,6 +476,22 @@ mod tests {
             verify_registry_cached(&src, "foo", "1.0.0", &sum, cache_slice),
             Ok(())
         );
+
+        // Mirroring into an in-target cache dir allows live verification with
+        // an empty XDG cache dir while still catching source tampering.
+        let in_target = home.join("in-target-crates");
+        mirror_crate_tree_cache(cache_slice, &in_target, &sum);
+        assert!(in_target.join(format!("{sum}.json")).is_file());
+        let empty_xdg = home.join("empty-xdg");
+        let combined = [empty_xdg, in_target];
+        assert_eq!(
+            verify_registry_cached(&src, "foo", "1.0.0", &sum, &combined),
+            Ok(())
+        );
+        std::fs::write(src.join("src/lib.rs"), "pub fn f() -> u8 { 7 }\n").unwrap();
+        let e = verify_registry_cached(&src, "foo", "1.0.0", &sum, &combined).unwrap_err();
+        assert!(e.contains("src/lib.rs was modified"), "{e}");
+        std::fs::write(src.join("src/lib.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
     }
 
     #[test]

@@ -548,6 +548,9 @@ struct Workspace {
     meta: Metadata,
     root: Utf8PathBuf,
     target_dir: Utf8PathBuf,
+    /// Raw bytes of `<root>/Cargo.toml` when loaded directly by [`workspace`],
+    /// reused by [`receipt`] to avoid re-reading the root manifest.
+    root_manifest_bytes: Option<Arc<Vec<u8>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1013,13 +1016,15 @@ struct RustcInfoEntry {
     stdout: Option<String>,
 }
 
-/// Parse `.rustc_info.json` once and extract both `(rustc_used, rustc_sysroot)`.
-fn rustc_info(target_dir: &Utf8Path) -> (Option<String>, Option<Utf8PathBuf>) {
+/// Parse `.rustc_info.json` once and return `(raw_bytes, rustc_used, rustc_sysroot)`.
+fn rustc_info_with_bytes(
+    target_dir: &Utf8Path,
+) -> (Option<Vec<u8>>, Option<String>, Option<Utf8PathBuf>) {
     let Ok(bytes) = std::fs::read(target_dir.join(".rustc_info.json")) else {
-        return (None, None);
+        return (None, None, None);
     };
     let Ok(v) = serde_json::from_slice::<RustcInfoFile>(&bytes) else {
-        return (None, None);
+        return (Some(bytes), None, None);
     };
     let used = v
         .outputs
@@ -1045,6 +1050,12 @@ fn rustc_info(target_dir: &Utf8Path) -> (Option<String>, Option<Utf8PathBuf>) {
         (Some(s), None) => Some(s),
         _ => None,
     };
+    (Some(bytes), used, sysroot)
+}
+
+/// Parse `.rustc_info.json` once and extract both `(rustc_used, rustc_sysroot)`.
+fn rustc_info(target_dir: &Utf8Path) -> (Option<String>, Option<Utf8PathBuf>) {
+    let (_, used, sysroot) = rustc_info_with_bytes(target_dir);
     (used, sysroot)
 }
 
@@ -1385,7 +1396,7 @@ impl CargoAdapter {
         if let Some(abs_bin) = direct_native_bin
             && Path::new(abs_bin).is_absolute()
         {
-            let mut c = self.cmd(abs_bin, env);
+            let mut c = self.direct_cmd(abs_bin, env);
             c.arg("-vV").env("PATH", "/dev/null");
             if let Ok(out) = self.output(&mut c, "cargo") {
                 let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -1406,6 +1417,17 @@ impl CargoAdapter {
     fn cmd(&self, program: &OsStr, env: &ChildEnv) -> Command {
         let mut c = Command::new(program);
         c.current_dir(&self.project_dir).stdin(Stdio::null());
+        apply_env(&mut c, env);
+        c
+    }
+
+    /// Command for direct non-rustup `<sysroot>/bin/{rustc,cargo}` probe
+    /// invocations (`-vV`, `--print sysroot --print cfg`), which never inspect
+    /// the working directory. Omitting `current_dir` lets `std::process` stay
+    /// on the fast `posix_spawn` path on Unix.
+    fn direct_cmd(&self, program: &OsStr, env: &ChildEnv) -> Command {
+        let mut c = Command::new(program);
+        c.stdin(Stdio::null());
         apply_env(&mut c, env);
         c
     }
@@ -1589,20 +1611,25 @@ impl CargoAdapter {
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             cmd.spawn().ok().map(|c| (c, desc))
         };
-        let mut sys_cmd = self.cmd(&direct.rustc_bin, env);
-        sys_cmd.args(["--print", "sysroot", "--print", "cfg"]);
-        let mut rvv_cmd = self.cmd(&direct.rustc_bin, env);
-        rvv_cmd.arg("-vV");
-        let mut cvv_cmd = self.cmd(&direct.cargo_bin, env);
+        let mut cvv_cmd = self.direct_cmd(&direct.cargo_bin, env);
         cvv_cmd.arg("-vV");
         #[cfg(unix)]
         if Path::new(&direct.cargo_bin).is_absolute() {
             cvv_cmd.env("PATH", "/dev/null");
         }
+        let mut rvv_cmd = self.direct_cmd(&direct.rustc_bin, env);
+        rvv_cmd.arg("-vV");
+        let mut sys_cmd = self.direct_cmd(&direct.rustc_bin, env);
+        sys_cmd.args(["--print", "sysroot", "--print", "cfg"]);
+        // Spawn slowest child (`cargo -vV`) first so all three execute in
+        // parallel immediately via `posix_spawn` before any thread creation.
+        let cargo_vv = spawn_one(cvv_cmd);
+        let rustc_vv = spawn_one(rvv_cmd);
+        let sysroot_cfg = spawn_one(sys_cmd);
         SpawnedDirectProbe {
-            sysroot_cfg: spawn_one(sys_cmd),
-            rustc_vv: spawn_one(rvv_cmd),
-            cargo_vv: spawn_one(cvv_cmd),
+            sysroot_cfg,
+            rustc_vv,
+            cargo_vv,
         }
     }
 
@@ -1699,6 +1726,7 @@ impl CargoAdapter {
             meta,
             root,
             target_dir,
+            root_manifest_bytes: None,
         };
         let cache_key = cache_key.unwrap_or_else(|| self.workspace_cache_key_with_ctx(env, &ctx));
         if let Some(key) = &cache_key {
@@ -1740,7 +1768,11 @@ impl CargoAdapter {
             }
         };
         let print_cfg = |flags: &[String]| -> Result<Vec<String>, AdapterError> {
-            let mut c = self.cmd(rustc_bin, env);
+            let mut c = if direct.is_some() {
+                self.direct_cmd(rustc_bin, env)
+            } else {
+                self.cmd(rustc_bin, env)
+            };
             c.args(["--print", "cfg"]).args(flags);
             let mut v: Vec<String> = String::from_utf8_lossy(&self.output(&mut c, "rustc")?.stdout)
                 .lines()
@@ -1760,7 +1792,11 @@ impl CargoAdapter {
                     self.wait_child_output(child, desc, "rustc")
                 }
                 None => {
-                    let mut combined = self.cmd(rustc_bin, env);
+                    let mut combined = if direct.is_some() {
+                        self.direct_cmd(rustc_bin, env)
+                    } else {
+                        self.cmd(rustc_bin, env)
+                    };
                     combined.args(["--print", "sysroot", "--print", "cfg"]);
                     let desc = describe(&combined);
                     combined.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1784,7 +1820,11 @@ impl CargoAdapter {
             }
             std::thread::scope(|sc| {
                 let sys = sc.spawn(|| {
-                    let mut c = self.cmd(rustc_bin, env);
+                    let mut c = if direct.is_some() {
+                        self.direct_cmd(rustc_bin, env)
+                    } else {
+                        self.cmd(rustc_bin, env)
+                    };
                     c.args(["--print", "sysroot"]);
                     self.output(&mut c, "rustc")
                         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -1810,9 +1850,10 @@ impl CargoAdapter {
         } else {
             let mut early = if let Some(d) = direct {
                 if !ctx.early_probe_claimed.swap(true, Ordering::AcqRel) {
-                    // `run_probe` won the race against `load_workspace`: spawn all 3
-                    // direct-toolchain probe children right now at `t=0` before
-                    // computing cache keys or reading `NativeBinaryIdentity`.
+                    // `run_probe` won the race against `load_workspace`:
+                    // spawn all 3 direct-toolchain probe children right now
+                    // via `direct_cmd` (no `current_dir` -> `posix_spawn`)
+                    // before creating worker threads or computing cache keys.
                     let spawned = self.spawn_direct_probe(d, env);
                     let _ = ctx.early_probe.set(Mutex::new(None));
                     Some(spawned)
@@ -1828,24 +1869,18 @@ impl CargoAdapter {
 
             // Run `cargo -vV`, `rustc -vV`, and combined `rustc --print sysroot
             // --print cfg` in one parallel scope (reaping early children spawned
-            // at `t=0` whenever available). On the fallback path, reuse `warm()`'s
-            // `cargo -vV` stdout if it already succeeded.
+            // by `load_workspace` whenever available). On the fallback path,
+            // reuse `warm()`'s `cargo -vV` stdout if it already succeeded.
             let warm_cargo = if direct.is_none() {
                 self.warm(env).map(str::to_owned)
             } else {
                 None
             };
-            let cargo_native_bin: Option<OsString> = match direct {
-                Some(d) => Some(d.cargo_bin.clone()),
-                None => ctx
-                    .cargo_id()
-                    .filter(|id| !is_rustup_proxy(id))
-                    .map(|id| OsString::from(&id.canonical_path)),
-            };
+            let direct_cargo_bin = direct.map(|d| d.cargo_bin.as_os_str());
             let mut deferred_key: Option<Option<CargoCacheKey>> = cache_key.take();
             let raw = std::thread::scope(|sc| {
+                let ctx_ref = &ctx;
                 let cargo_spawn = warm_cargo.is_none().then(|| {
-                    let native_ref = cargo_native_bin.as_deref();
                     sc.spawn(move || {
                         if let Some((child, desc)) = early_cargo
                             && let Ok(out) = self.wait_child_output(child, desc, "cargo")
@@ -1855,6 +1890,14 @@ impl CargoAdapter {
                                 return Ok(text);
                             }
                         }
+                        let fallback_native = direct_cargo_bin.is_none().then(|| {
+                            ctx_ref
+                                .cargo_id()
+                                .filter(|id| !is_rustup_proxy(id))
+                                .map(|id| OsString::from(&id.canonical_path))
+                        });
+                        let native_ref = direct_cargo_bin
+                            .or_else(|| fallback_native.as_ref().and_then(|o| o.as_deref()));
                         self.cargo_vv(cargo_bin, native_ref, env)
                     })
                 });
@@ -1864,7 +1907,11 @@ impl CargoAdapter {
                             .wait_child_output(child, desc, "rustc")
                             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
                     }
-                    let mut c = self.cmd(rustc_bin, env);
+                    let mut c = if direct.is_some() {
+                        self.direct_cmd(rustc_bin, env)
+                    } else {
+                        self.cmd(rustc_bin, env)
+                    };
                     c.arg("-vV");
                     self.output(&mut c, "rustc")
                         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -1976,10 +2023,15 @@ impl CargoAdapter {
         config_problems_for(&self.config_files(env))
     }
 
-    fn lock(&self) -> Result<Vec<Locked>, String> {
+    fn lock_with_bytes(&self) -> Result<(Vec<Locked>, Arc<Vec<u8>>), String> {
         let p = self.project_dir.join("Cargo.lock");
         let text = std::fs::read_to_string(&p).map_err(|e| format!("reading {p}: {e}"))?;
-        parse_lock(&text).map_err(|e| format!("parsing {p}: {e}"))
+        let locked = parse_lock(&text).map_err(|e| format!("parsing {p}: {e}"))?;
+        Ok((locked, Arc::new(text.into_bytes())))
+    }
+
+    fn lock(&self) -> Result<Vec<Locked>, String> {
+        self.lock_with_bytes().map(|(l, _)| l)
     }
 
     fn vci_target_dir(&self, env: &ChildEnv) -> Result<Utf8PathBuf, AdapterError> {
@@ -2042,7 +2094,7 @@ impl CargoAdapter {
         } else {
             (self.probe(env)?, self.workspace(env)?)
         };
-        let lock = self.lock().map_err(|e| AdapterError::Parse {
+        let (lock, lock_bytes) = self.lock_with_bytes().map_err(|e| AdapterError::Parse {
             what: "Cargo.lock".into(),
             detail: e,
         })?;
@@ -2092,6 +2144,8 @@ impl CargoAdapter {
         let proxy_env = OnceLock::new();
         if !cargo_exe.1 {
             let _ = proxy_env.set(vec![]);
+        } else if let Some(direct) = self.direct_proxy_env(env, &probe.sysroot, &shared) {
+            let _ = proxy_env.set(direct);
         } else if self.cache_bucket_has_dir(env, CARGO_PROXY_ENV_CACHE_BUCKET)
             && let Some(cached) = self.read_proxy_env_cache(env, &probe.sysroot, &shared)
         {
@@ -2104,18 +2158,26 @@ impl CargoAdapter {
             repo_root.join(".vci/out"),
         ];
         excluded.extend(cargo_home.clone());
+        let target_dir = ws.target_dir.join(VCI_TARGET_SUBDIR);
         let crate_tree_cache_dirs = if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) {
             vec![]
         } else {
-            cargo_xdg_cache_dirs(
+            let mut dirs = cargo_xdg_cache_dirs(
                 &self.project_dir,
                 &self.raw_project_dir,
                 env,
                 CARGO_CRATE_TREE_CACHE_BUCKET,
-            )
+            );
+            if !receipt::build_cache_disabled(env) {
+                let in_target = target_dir.join(receipt::RECEIPT_CRATES_DIR_REL);
+                if in_target.is_dir() && !dirs.contains(&in_target) {
+                    dirs.push(in_target);
+                }
+            }
+            dirs
         };
         Ok(RunCtx {
-            target_dir: ws.target_dir.join(VCI_TARGET_SUBDIR),
+            target_dir,
             has_build_dir: has_bdir,
             crate_tree_cache_dirs,
             excluded,
@@ -2131,6 +2193,7 @@ impl CargoAdapter {
             caches: Caches::default(),
             probe,
             lock,
+            lock_bytes,
             ws,
         })
     }
@@ -2223,13 +2286,17 @@ impl CargoAdapter {
             if src.starts_with("git+") {
                 sources::verify_git(&dir, &p.name, &l.source)
             } else if src.starts_with("registry+") || src.starts_with("sparse+") {
-                sources::verify_registry_cached(
+                let res = sources::verify_registry_cached(
                     &dir,
                     &p.name,
                     &p.version,
                     &l.checksum,
                     &ctx.crate_tree_cache_dirs,
-                )
+                );
+                if res.is_ok() && !l.checksum.is_empty() {
+                    lock(&ctx.caches.verified_crate_checksums).insert(l.checksum.clone());
+                }
+                res
             } else {
                 Err(format!(
                     "{} {}: source {src} cannot be verified against Cargo.lock",
@@ -2357,13 +2424,18 @@ impl CargoAdapter {
                             if src.starts_with("git+") {
                                 sources::verify_git(&dir, &p.name, &l.source)
                             } else if src.starts_with("registry+") || src.starts_with("sparse+") {
-                                sources::verify_registry_cached(
+                                let res = sources::verify_registry_cached(
                                     &dir,
                                     &p.name,
                                     &p.version,
                                     &l.checksum,
                                     &ctx.crate_tree_cache_dirs,
-                                )
+                                );
+                                if res.is_ok() && !l.checksum.is_empty() {
+                                    lock(&ctx.caches.verified_crate_checksums)
+                                        .insert(l.checksum.clone());
+                                }
+                                res
                             } else {
                                 Err(format!(
                                     "{} {}: source {src} cannot be verified against Cargo.lock",
@@ -2612,6 +2684,7 @@ fn merge_findings(into: &mut scan::Findings, from: &scan::Findings) {
             .entry(k.clone())
             .or_insert_with(|| v.clone());
     }
+    into.build_script_dynamic_env |= from.build_script_dynamic_env;
 }
 
 /// The run's exit code from the units': `None` when one was killed by a
@@ -2709,7 +2782,6 @@ impl<K, V> Default for Memo<K, V> {
 impl<K: Eq + Hash, V: Clone> Memo<K, V> {
     /// Return a previously computed value for `key` without triggering
     /// initialization if absent.
-    #[cfg(test)]
     fn get_if_present<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -2738,6 +2810,17 @@ impl<K: Eq + Hash, V: Clone> Memo<K, V> {
         };
         cell.get_or_init(f).clone()
     }
+
+    /// Seed `key` with `val` if nobody has initialized it yet.
+    fn insert(&self, key: K, val: V) {
+        let cell = {
+            let mut m = lock(&self.0);
+            m.entry(key)
+                .or_insert_with(|| Arc::new(OnceLock::new()))
+                .clone()
+        };
+        let _ = cell.set(val);
+    }
 }
 
 /// Run-wide caches of what does not depend on the unit. Repository files do
@@ -2748,11 +2831,14 @@ struct Caches {
     canonical: Memo<Utf8PathBuf, Utf8PathBuf>,
     walks: Memo<Utf8PathBuf, Arc<Walked>>,
     dir_digests: Memo<Utf8PathBuf, Option<receipt::DirDigest>>,
+    file_bytes: Memo<Utf8PathBuf, Arc<Vec<u8>>>,
     dep_info: Memo<Utf8PathBuf, Arc<Result<depinfo::DepInfo, String>>>,
     sources: Memo<(Utf8PathBuf, scan::Roles, Utf8PathBuf), Arc<SourceScan>>,
     manifests: Memo<Utf8PathBuf, Arc<Result<scan::Findings, String>>>,
     /// External source directories checked against Cargo.lock.
     verified: Memo<Utf8PathBuf, Result<(), String>>,
+    /// Cargo.lock checksums of registry crates verified live during this run.
+    verified_crate_checksums: Mutex<BTreeSet<String>>,
 }
 
 /// Per-run context shared by the units (and the threads of the execution
@@ -2761,6 +2847,7 @@ struct RunCtx {
     probe: Probe,
     ws: Workspace,
     lock: Vec<Locked>,
+    lock_bytes: Arc<Vec<u8>>,
     repo_root: Utf8PathBuf,
     target_dir: Utf8PathBuf,
     /// Whether `build.build-dir` or `CARGO_BUILD_BUILD_DIR` is configured.
@@ -2818,10 +2905,19 @@ impl RunCtx {
     }
 
     /// Cryptographic directory-tree content + stat digests of `dir` (memoized
-    /// across receipts in the same run).
+    /// across receipts in the same run). Also seeds `caches.walks` and
+    /// `caches.file_bytes` so `analyse()` reuses the exact directory listing
+    /// and file contents without re-walking or re-reading them.
     fn dir_digest_full(&self, dir: &Utf8Path) -> Option<receipt::DirDigest> {
         self.caches.dir_digests.get(dir, || {
-            receipt::dir_tree_digest_with_stat(dir, &self.repo_root, &self.excluded)
+            let walked = receipt::dir_tree_digest_with_walk(dir, &self.repo_root, &self.excluded)?;
+            self.caches
+                .walks
+                .insert(dir.to_owned(), Arc::new(walked.walked));
+            for (path, bytes) in walked.files {
+                self.caches.file_bytes.insert(path, Arc::new(bytes));
+            }
+            Some(walked.digest)
         })
     }
 
@@ -2831,28 +2927,50 @@ impl RunCtx {
         self.dir_digest_full(dir).map(|d| d.content)
     }
 
-    /// The dep-info file `d`, parsed once.
+    /// The dep-info file `d`, parsed once (reusing verified bytes seeded by
+    /// `receipt::plan_receipts` when present).
     fn dep_info(&self, d: &Utf8Path) -> Arc<Result<depinfo::DepInfo, String>> {
         self.caches.dep_info.get(d, || {
-            Arc::new(
-                std::fs::read_to_string(d)
-                    .map(|t| depinfo::parse(&t, &self.ws.root))
-                    .map_err(|e| format!("cargo: reading {d}: {e}")),
-            )
+            let text = if let Some(bytes) = self.caches.file_bytes.get_if_present(d) {
+                std::str::from_utf8(bytes.as_slice())
+                    .map(str::to_owned)
+                    .map_err(|e| format!("cargo: reading {d}: {e}"))
+            } else {
+                std::fs::read_to_string(d).map_err(|e| format!("cargo: reading {d}: {e}"))
+            };
+            Arc::new(text.map(|t| depinfo::parse(&t, &self.ws.root)))
         })
+    }
+
+    /// Seed `caches.file_bytes` with verified `.d` bytes already read by
+    /// `receipt::plan_receipts` for a package that survived eviction, avoiding
+    /// both a second disk read and serial `.d` parsing before spawning tests.
+    fn seed_verified_file_bytes(&self, p: Utf8PathBuf, bytes: Vec<u8>) {
+        self.caches.file_bytes.insert(p, Arc::new(bytes));
+    }
+
+    /// Seed `caches.dep_info` with an already-parsed verified `.d` entry from
+    /// `receipt::plan_receipts` for a package that survived eviction.
+    fn seed_parsed_dep_info(&self, d: &Utf8Path, parsed: Arc<Result<depinfo::DepInfo, String>>) {
+        self.caches.dep_info.insert(d.to_owned(), parsed);
     }
 
     /// The scan of a package manifest, once per file.
     fn manifest_scan(&self, manifest: &Utf8Path) -> Arc<Result<scan::Findings, String>> {
         self.caches.manifests.get(manifest, || {
-            Arc::new(match std::fs::read_to_string(manifest) {
-                Ok(t) => {
-                    let mut f = scan::Findings::default();
-                    f.scan_manifest(manifest, &t);
-                    Ok(f)
-                }
-                Err(e) => Err(format!("cargo: reading {manifest}: {e}")),
-            })
+            let text = if let Some(bytes) = self.caches.file_bytes.get_if_present(manifest) {
+                std::str::from_utf8(bytes.as_slice())
+                    .map(str::to_owned)
+                    .map_err(|e| format!("cargo: reading {manifest}: {e}"))
+            } else {
+                std::fs::read_to_string(manifest)
+                    .map_err(|e| format!("cargo: reading {manifest}: {e}"))
+            };
+            Arc::new(text.map(|t| {
+                let mut f = scan::Findings::default();
+                f.scan_manifest(manifest, &t);
+                f
+            }))
         })
     }
 
@@ -2866,25 +2984,44 @@ impl RunCtx {
         cacheable: bool,
     ) -> Arc<SourceScan> {
         let scan = || {
-            Arc::new(match std::fs::read(f) {
-                Err(e) => Err(format!("cargo: reading {f}: {e}")),
-                Ok(bytes) => match String::from_utf8(bytes) {
+            let cached = self.caches.file_bytes.get_if_present(f);
+            let res: Result<Option<scan::Findings>, String> = match cached {
+                Some(bytes) => match std::str::from_utf8(bytes.as_slice()) {
                     Err(_) => Ok(None),
                     Ok(t) => {
-                        let t = if matches!(f.extension(), Some("md" | "markdown")) {
-                            // Documentation included as doc comments (its
-                            // doctests run): scanned line by line like `///`
-                            // comments.
-                            t.lines().map(|l| format!("///{l}\n")).collect::<String>()
+                        let md_buf;
+                        let src = if matches!(f.extension(), Some("md" | "markdown")) {
+                            md_buf = t.lines().map(|l| format!("///{l}\n")).collect::<String>();
+                            md_buf.as_str()
                         } else {
                             t
                         };
                         let mut found = scan::Findings::default();
-                        found.scan_source(f, &t, roles, pkg);
+                        found.scan_source(f, src, roles, pkg);
                         Ok(Some(found))
                     }
                 },
-            })
+                None => match std::fs::read(f) {
+                    Err(e) => Err(format!("cargo: reading {f}: {e}")),
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Err(_) => Ok(None),
+                        Ok(t) => {
+                            let t = if matches!(f.extension(), Some("md" | "markdown")) {
+                                // Documentation included as doc comments (its
+                                // doctests run): scanned line by line like `///`
+                                // comments.
+                                t.lines().map(|l| format!("///{l}\n")).collect::<String>()
+                            } else {
+                                t
+                            };
+                            let mut found = scan::Findings::default();
+                            found.scan_source(f, &t, roles, pkg);
+                            Ok(Some(found))
+                        }
+                    },
+                },
+            };
+            Arc::new(res)
         };
         if cacheable {
             self.caches
@@ -3579,6 +3716,7 @@ struct SharedEnvCtx {
     configs: OnceLock<CargoConfigsCtx>,
     direct_tc: OnceLock<Option<DirectToolchain>>,
     direct_tc_hit: OnceLock<DirectTcHit>,
+    sysroot_stat: OnceLock<Option<(Utf8PathBuf, StatFingerprint)>>,
     early_probe_claimed: AtomicBool,
     early_probe: OnceLock<Mutex<Option<SpawnedDirectProbe>>>,
 }
@@ -3656,9 +3794,22 @@ impl SharedEnvCtx {
             configs: OnceLock::new(),
             direct_tc: OnceLock::new(),
             direct_tc_hit: OnceLock::new(),
+            sysroot_stat: OnceLock::new(),
             early_probe_claimed: AtomicBool::new(false),
             early_probe: OnceLock::new(),
         }
+    }
+
+    fn sysroot_stat(&self, sysroot: &Utf8Path) -> Option<StatFingerprint> {
+        let cached = self.sysroot_stat.get_or_init(|| {
+            stat_fingerprint(sysroot.as_std_path()).map(|fp| (sysroot.to_owned(), fp))
+        });
+        if let Some((path, fp)) = cached
+            && path == sysroot
+        {
+            return Some(fp.clone());
+        }
+        stat_fingerprint(sysroot.as_std_path())
     }
 
     fn cargo_id(&self) -> Option<&NativeBinaryIdentity> {
@@ -5350,6 +5501,31 @@ impl CargoAdapter {
         write_checked_cache(&[tc_dir], &key, &entry);
     }
 
+    /// Mirror live-verified `.crate` archive tree manifests into
+    /// `<target_dir>/.vci-receipts/v1/crates/` when receipts exist there, so a
+    /// subsequent run with an empty or different `XDG_CACHE_HOME` verifies
+    /// extracted `$CARGO_HOME` registry crates against their `.crate` SHA-256
+    /// without re-spawning `tar -xzf` / `gzip -d`.
+    fn write_in_target_crate_trees(&self, env: &ChildEnv, ctx: &RunCtx) {
+        if probe_cache_disabled(env, CARGO_PROBE_CACHE_ENV) || receipt::build_cache_disabled(env) {
+            return;
+        }
+        if !ctx.target_dir.join(receipt::RECEIPT_DIR_REL).is_dir() {
+            return;
+        }
+        let checksums: Vec<String> = lock(&ctx.caches.verified_crate_checksums)
+            .iter()
+            .cloned()
+            .collect();
+        if checksums.is_empty() {
+            return;
+        }
+        let dst = ctx.target_dir.join(receipt::RECEIPT_CRATES_DIR_REL);
+        for sum in checksums {
+            sources::mirror_crate_tree_cache(&ctx.crate_tree_cache_dirs, &dst, &sum);
+        }
+    }
+
     fn direct_proxy_env(
         &self,
         env: &ChildEnv,
@@ -5391,7 +5567,7 @@ impl CargoAdapter {
             return None;
         }
         let cargo_id = ctx.cargo_id()?;
-        let sysroot_stat = stat_fingerprint(sysroot.as_std_path())?;
+        let sysroot_stat = ctx.sysroot_stat(sysroot)?;
         let repo_root = &ctx.repo_root;
         let mut portable = !is_inside_clone(
             Path::new(&cargo_id.canonical_path),
@@ -5518,7 +5694,7 @@ impl CargoAdapter {
             exec::proxy_env(self.cargo_cmd(env), raw_path)
         };
         if let Some(ref k) = key
-            && let Some(sysroot_stat) = stat_fingerprint(sysroot.as_std_path())
+            && let Some(sysroot_stat) = ctx.sysroot_stat(sysroot)
         {
             let repo_root = &ctx.repo_root;
             let leaks_clone = k.portable
@@ -5667,6 +5843,7 @@ impl CargoAdapter {
             meta,
             root: self.project_dir.clone(),
             target_dir,
+            root_manifest_bytes: None,
         })
     }
 
@@ -5940,6 +6117,7 @@ impl Adapter for CargoAdapter {
                 &verified_pkgs,
             );
             self.write_in_target_direct_tc(env, &ctx);
+            self.write_in_target_crate_trees(env, &ctx);
         }
         let exit = fold_exit(results.iter().map(|(c, _)| *c));
         Ok(RunOutput {

@@ -257,6 +257,7 @@ pub(crate) fn try_load_direct_workspace(
             meta,
             root: root.clone(),
             target_dir,
+            root_manifest_bytes: Some(std::sync::Arc::new(root_text.into_bytes())),
         })
     }
 }

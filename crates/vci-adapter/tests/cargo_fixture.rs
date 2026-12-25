@@ -1,0 +1,361 @@
+//! End-to-end fixture tests for the Cargo adapter:
+//! - static-env `build.rs` XDG-agnostic receipt reuse, exact input parity, and
+//!   invalidation on sibling file / non-XDG env changes;
+//! - fail-closed strict keying for `build.rs` crates that read `XDG_CACHE_HOME`
+//!   directly, read dynamic env vars, or use `[build-dependencies]`;
+//! - cold probe version parity across uncached, cold-cache, and warm-cache runs.
+
+use std::ffi::OsString;
+use std::process::Command;
+
+use camino::{Utf8Path, Utf8PathBuf};
+use vci_adapter::{Adapter, CargoAdapter, ChildEnv};
+
+fn base_env(extra: &[(&str, &str)]) -> ChildEnv {
+    let mut v: Vec<(OsString, OsString)> = Vec::new();
+    for k in [
+        "PATH",
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "CARGO",
+        "RUSTC",
+    ] {
+        if let Ok(val) = std::env::var(k) {
+            v.push((OsString::from(k), OsString::from(val)));
+        }
+    }
+    for (k, val) in extra {
+        v.retain(|(ek, _)| ek != *k);
+        v.push((OsString::from(k), OsString::from(val)));
+    }
+    Some(v)
+}
+
+fn canonical(p: &Utf8Path) -> Utf8PathBuf {
+    Utf8PathBuf::from_path_buf(std::fs::canonicalize(p).unwrap()).unwrap()
+}
+
+fn find_build_output_file(target_dir: &Utf8Path, crate_prefix: &str) -> Option<Utf8PathBuf> {
+    let build_dir = target_dir.join("debug/build");
+    for ent in build_dir.read_dir_utf8().ok()? {
+        let ent = ent.ok()?;
+        let name = ent.file_name();
+        if !name.starts_with(crate_prefix) {
+            continue;
+        }
+        let classic = ent.path().join("output");
+        if classic.is_file() {
+            return Some(classic);
+        }
+        let new_layout = ent.path().join("run/stdout");
+        if new_layout.is_file() {
+            return Some(new_layout);
+        }
+    }
+    None
+}
+
+#[test]
+fn static_vs_dynamic_and_xdg_build_rs_receipt_reuse_and_invalidation() {
+    if Command::new("cargo").arg("--version").output().is_err() {
+        eprintln!("SKIPPED: cargo is not installed");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+    let ws = root.join("ws");
+    let xdg1 = root.join("xdg-1");
+    let xdg2 = root.join("xdg-2");
+    std::fs::create_dir_all(&xdg1).unwrap();
+    std::fs::create_dir_all(&xdg2).unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    for d in [
+        "shared",
+        "static_c/src",
+        "xdg_c/src",
+        "dyn_c/src",
+        "bdep_helper/src",
+        "bdep_c/src",
+    ] {
+        std::fs::create_dir_all(ws.join(d)).unwrap();
+    }
+
+    std::fs::write(ws.join("shared/val.txt"), "first\n").unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"static_c\", \"xdg_c\", \"dyn_c\", \"bdep_helper\", \"bdep_c\"]\n",
+    )
+    .unwrap();
+
+    // 1) Static-env build.rs (modeled after demo/cargo-app/c/build.rs).
+    std::fs::write(
+        ws.join("static_c/Cargo.toml"),
+        "[package]\nname = \"static_c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("static_c/build.rs"),
+        r#"fn main() {
+    println!("cargo::rerun-if-changed=../shared/val.txt");
+    println!("cargo::rerun-if-env-changed=APP_MODE");
+    let v = std::fs::read_to_string("../shared/val.txt").unwrap();
+    let mode = std::env::var("APP_MODE").unwrap_or_else(|_| "none".into());
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(
+        format!("{out}/gen.rs"),
+        format!(
+            "pub const VAL: &str = {:?};\npub const MODE: &str = {:?};\n",
+            v.trim(),
+            mode
+        ),
+    )
+    .unwrap();
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("static_c/src/lib.rs"),
+        r#"include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+#[test]
+fn matches_disk_and_mode() {
+    let want_val = std::fs::read_to_string("../shared/val.txt").unwrap();
+    assert_eq!(VAL, want_val.trim());
+    let want_mode = std::env::var("APP_MODE").unwrap_or_else(|_| "none".into());
+    assert_eq!(MODE, want_mode);
+}
+"#,
+    )
+    .unwrap();
+
+    // 2) build.rs directly reading XDG_CACHE_HOME and embedding it in generated.rs.
+    //    If a stale receipt were ever reused across XDG changes, the test would fail!
+    std::fs::write(
+        ws.join("xdg_c/Cargo.toml"),
+        "[package]\nname = \"xdg_c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("xdg_c/build.rs"),
+        r#"fn main() {
+    println!("cargo::rerun-if-env-changed=XDG_CACHE_HOME");
+    let xdg = std::env::var("XDG_CACHE_HOME").unwrap_or_default();
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/gen.rs"), format!("pub const XDG: &str = {xdg:?};\n")).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("xdg_c/src/lib.rs"),
+        r#"include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+#[test]
+fn matches_live_xdg() {
+    assert_eq!(XDG, std::env::var("XDG_CACHE_HOME").unwrap_or_default());
+}
+"#,
+    )
+    .unwrap();
+
+    // 3) build.rs reading XDG_CACHE_HOME through a dynamic key (`env::var(&k)`).
+    //    Must fail closed and recompile when XDG_CACHE_HOME changes.
+    std::fs::write(
+        ws.join("dyn_c/Cargo.toml"),
+        "[package]\nname = \"dyn_c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("dyn_c/build.rs"),
+        r#"fn main() {
+    let k = ["XDG", "CACHE", "HOME"].join("_");
+    let xdg = std::env::var(&k).unwrap_or_default();
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/gen.rs"), format!("pub const XDG: &str = {xdg:?};\n")).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("dyn_c/src/lib.rs"),
+        r#"include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+#[test]
+fn matches_live_xdg() {
+    assert_eq!(XDG, std::env::var("XDG_CACHE_HOME").unwrap_or_default());
+}
+"#,
+    )
+    .unwrap();
+
+    // 4) build.rs calling a [build-dependencies] helper that reads XDG_CACHE_HOME.
+    //    Must fail closed and recompile when XDG_CACHE_HOME changes.
+    std::fs::write(
+        ws.join("bdep_helper/Cargo.toml"),
+        "[package]\nname = \"bdep_helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("bdep_helper/src/lib.rs"),
+        "pub fn xdg() -> String { std::env::var(\"XDG_CACHE_HOME\").unwrap_or_default() }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("bdep_c/Cargo.toml"),
+        "[package]\nname = \"bdep_c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[build-dependencies]\nbdep_helper = { path = \"../bdep_helper\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("bdep_c/build.rs"),
+        r#"fn main() {
+    let xdg = bdep_helper::xdg();
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/gen.rs"), format!("pub const XDG: &str = {xdg:?};\n")).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("bdep_c/src/lib.rs"),
+        r#"include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+#[test]
+fn matches_live_xdg() {
+    assert_eq!(XDG, std::env::var("XDG_CACHE_HOME").unwrap_or_default());
+}
+"#,
+    )
+    .unwrap();
+
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let units = vec![
+        "static_c#lib".to_owned(),
+        "xdg_c#lib".to_owned(),
+        "dyn_c#lib".to_owned(),
+        "bdep_c#lib".to_owned(),
+    ];
+
+    // Run 1: populate warm target/vci under xdg1.
+    let env1 = base_env(&[("XDG_CACHE_HOME", xdg1.as_str()), ("APP_MODE", "m1")]);
+    let r1 = CargoAdapter::new(&ws).run_collect(&units, &env1).unwrap();
+    assert_eq!(r1.exit_code, Some(0));
+    let s1 = r1
+        .files
+        .iter()
+        .find(|o| o.test_id == "static_c#lib")
+        .unwrap();
+    assert!(s1.taints.is_empty(), "static_c taints: {:?}", s1.taints);
+
+    let vci_target = ws.join("target/vci");
+    let static_out_before = find_build_output_file(&vci_target, "static_c-").unwrap();
+    let static_meta_before = std::fs::metadata(&static_out_before).unwrap();
+
+    // Run 2: switch to completely empty xdg2 (same APP_MODE).
+    // - `static_c#lib` MUST reuse its receipt (no rebuild of its build script output)
+    //   and report identical observed inputs;
+    // - `xdg_c#lib`, `dyn_c#lib`, `bdep_c#lib` MUST all recompile and pass against xdg2!
+    let env2 = base_env(&[("XDG_CACHE_HOME", xdg2.as_str()), ("APP_MODE", "m1")]);
+    let r2 = CargoAdapter::new(&ws).run_collect(&units, &env2).unwrap();
+    assert_eq!(
+        r2.exit_code,
+        Some(0),
+        "all crates must pass under xdg2 (stale receipt reuse on xdg_c/dyn_c/bdep_c would fail): {:?}",
+        r2.files
+            .iter()
+            .map(|o| (&o.test_id, o.result.as_ref().map(|r| &r.state)))
+            .collect::<Vec<_>>()
+    );
+    let s2 = r2
+        .files
+        .iter()
+        .find(|o| o.test_id == "static_c#lib")
+        .unwrap();
+    assert!(s2.taints.is_empty());
+    assert_eq!(s1.modules, s2.modules);
+    assert_eq!(s1.reads, s2.reads);
+    assert_eq!(s1.readdirs, s2.readdirs);
+    assert_eq!(s1.externals, s2.externals);
+    assert_eq!(s1.env_keys, s2.env_keys);
+    assert_eq!(s1.runner_version, s2.runner_version);
+
+    let static_meta_after = std::fs::metadata(&static_out_before).unwrap();
+    assert_eq!(
+        static_meta_before.modified().unwrap(),
+        static_meta_after.modified().unwrap(),
+        "static_c build.rs output should not have been rebuilt across XDG_CACHE_HOME change"
+    );
+
+    // Run 3: edit sibling file AND change APP_MODE -> static_c MUST invalidate,
+    // recompile, and pass with the new values.
+    std::fs::write(ws.join("shared/val.txt"), "second\n").unwrap();
+    let env3 = base_env(&[("XDG_CACHE_HOME", xdg2.as_str()), ("APP_MODE", "m2")]);
+    let r3 = CargoAdapter::new(&ws)
+        .run_collect(&["static_c#lib".to_owned()], &env3)
+        .unwrap();
+    assert_eq!(r3.exit_code, Some(0));
+    assert!(r3.files[0].taints.is_empty());
+}
+
+#[test]
+fn cold_probe_versions_match_across_uncached_cold_and_warm_xdg() {
+    if Command::new("cargo").arg("--version").output().is_err() {
+        eprintln!("SKIPPED: cargo is not installed");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+    let ws = root.join("ws");
+    let xdg = root.join("xdg");
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::create_dir_all(ws.join("p/src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"p\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("p/Cargo.toml"),
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("p/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let env_nocache = base_env(&[
+        ("XDG_CACHE_HOME", xdg.as_str()),
+        ("VCI_CARGO_PROBE_CACHE", "0"),
+    ]);
+    let env_cached = base_env(&[("XDG_CACHE_HOME", xdg.as_str())]);
+
+    let v_uncached = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_nocache)
+        .unwrap();
+    let v_cold = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_cached)
+        .unwrap();
+    let v_warm = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_cached)
+        .unwrap();
+
+    assert_eq!(v_uncached, v_cold);
+    assert_eq!(v_cold, v_warm);
+}
