@@ -101,26 +101,61 @@ impl ReadDirCache {
     }
 }
 
+/// Returns `(is_canonical, leaf_meta)` when `path` is inside canonical
+/// `project_dir` and every component from `project_dir` down to `path` is a
+/// non-symlink. When `known_leaf_lmeta` is provided (for example from a
+/// non-glob `py_glob` or `addopts` existence check), the leaf component reuses
+/// that `symlink_metadata` instead of issuing a duplicate `statx`.
+fn canonical_lmeta_under(
+    project_dir: &Utf8Path,
+    path: &Utf8Path,
+    known_leaf_lmeta: Option<std::fs::Metadata>,
+) -> (bool, Option<std::fs::Metadata>) {
+    let Ok(rel) = path.strip_prefix(project_dir) else {
+        return (false, None);
+    };
+    let mut comps = rel.components().peekable();
+    if comps.peek().is_none() {
+        let leaf = known_leaf_lmeta.or_else(|| std::fs::symlink_metadata(path.as_std_path()).ok());
+        return (true, leaf);
+    }
+    let mut known_leaf_lmeta = known_leaf_lmeta;
+    let mut cur = project_dir.to_owned();
+    let mut last_meta = None;
+    while let Some(comp) = comps.next() {
+        let camino::Utf8Component::Normal(name) = comp else {
+            return (false, None);
+        };
+        cur.push(name);
+        let is_last = comps.peek().is_none();
+        let meta = if is_last {
+            match known_leaf_lmeta.take() {
+                Some(m) => m,
+                None => match std::fs::symlink_metadata(cur.as_std_path()) {
+                    Ok(m) => m,
+                    Err(_) => return (false, None),
+                },
+            }
+        } else {
+            match std::fs::symlink_metadata(cur.as_std_path()) {
+                Ok(m) => m,
+                Err(_) => return (false, None),
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return (false, None);
+        }
+        if is_last {
+            last_meta = Some(meta);
+        }
+    }
+    (true, last_meta)
+}
+
 /// Returns `true` when `path` is inside canonical `project_dir` and every
 /// component from `project_dir` down to `path` is a non-symlink.
 fn is_canonical_under(project_dir: &Utf8Path, path: &Utf8Path) -> bool {
-    let Ok(rel) = path.strip_prefix(project_dir) else {
-        return false;
-    };
-    let mut cur = project_dir.to_owned();
-    for comp in rel.components() {
-        let camino::Utf8Component::Normal(name) = comp else {
-            return false;
-        };
-        cur.push(name);
-        let Ok(meta) = std::fs::symlink_metadata(cur.as_std_path()) else {
-            return false;
-        };
-        if meta.file_type().is_symlink() {
-            return false;
-        }
-    }
-    true
+    canonical_lmeta_under(project_dir, path, None).0
 }
 
 /// pytest's default `python_files`.
@@ -426,26 +461,25 @@ pub(crate) fn list_with_pyproject_loader(
     let mut dir_cache = ReadDirCache::default();
 
     // The starting points (`Config._decide_args`).
-    let mut args: Vec<Utf8PathBuf> = Vec::new();
+    let mut args: Vec<(Utf8PathBuf, Option<std::fs::Metadata>)> = Vec::new();
     if !opts.paths.is_empty() {
         for p in &opts.paths {
             let file_part = p.split("::").next().unwrap_or(p);
             let abs = absolute(project_dir, file_part);
-            if std::fs::symlink_metadata(&abs).is_err() {
-                return Err(format!("addopts: file or directory not found: {p}"));
-            }
-            args.push(abs);
+            let lmeta = std::fs::symlink_metadata(&abs)
+                .map_err(|_| format!("addopts: file or directory not found: {p}"))?;
+            args.push((abs, Some(lmeta)));
         }
     } else {
         if config.rootdir.as_deref() == Some(project_dir) {
             for t in &testpaths {
-                let mut found = py_glob(project_dir, t, &mut dir_cache);
-                found.sort();
+                let mut found = py_glob_with_lmeta(project_dir, t, &mut dir_cache);
+                found.sort_by(|a, b| a.0.cmp(&b.0));
                 args.extend(found);
             }
         }
         if args.is_empty() {
-            args.push(project_dir.to_owned());
+            args.push((project_dir.to_owned(), None));
         }
     }
 
@@ -470,21 +504,21 @@ pub(crate) fn list_with_pyproject_loader(
         } else {
             opts.doctest_glob
         },
-        initpaths: args.iter().cloned().collect(),
+        initpaths: args.iter().map(|(p, _)| p.clone()).collect(),
         found: BTreeMap::new(),
         walking: Vec::new(),
         dir_cache: &mut dir_cache,
     };
-    for a in &args {
-        let a_is_canonical = is_canonical_under(project_dir, a);
+    for (a, lmeta) in args {
+        let (a_is_canonical, canon_meta) = canonical_lmeta_under(project_dir, &a, lmeta);
         let meta = if a_is_canonical {
-            std::fs::symlink_metadata(a.as_std_path()).ok()
+            canon_meta
         } else {
             std::fs::metadata(a.as_std_path()).ok()
         };
         match meta {
-            Some(m) if m.is_dir() => w.walk(a, a_is_canonical)?,
-            Some(m) if m.is_file() => w.file(a, true, a_is_canonical)?,
+            Some(m) if m.is_dir() => w.walk(&a, a_is_canonical)?,
+            Some(m) if m.is_file() => w.file(&a, true, a_is_canonical)?,
             _ => return Err(format!("file or directory not found: {a}")),
         }
     }
@@ -1217,14 +1251,19 @@ pub(crate) fn fnmatch(pattern: &str, name: &str) -> bool {
 /// `glob.glob(pattern, recursive=True)` relative to `cwd`, as absolute
 /// paths: `*`, `?` and `[...]` within a name (names starting with `.` only
 /// when the pattern's name does), `**` for any number of directories.
-fn py_glob(cwd: &Utf8Path, pattern: &str, dir_cache: &mut ReadDirCache) -> Vec<Utf8PathBuf> {
+/// For literal (non-glob) patterns, also returns the `symlink_metadata` from
+/// the existence check so callers avoid re-statting the same path.
+fn py_glob_with_lmeta(
+    cwd: &Utf8Path,
+    pattern: &str,
+    dir_cache: &mut ReadDirCache,
+) -> Vec<(Utf8PathBuf, Option<std::fs::Metadata>)> {
     let has_magic = |s: &str| s.contains(['*', '?', '[']);
     if !has_magic(pattern) {
         let p = absolute(cwd, pattern);
-        return if std::fs::symlink_metadata(&p).is_ok() {
-            vec![p]
-        } else {
-            vec![]
+        return match std::fs::symlink_metadata(&p) {
+            Ok(meta) => vec![(p, Some(meta))],
+            Err(_) => vec![],
         };
     }
     let (start, rest) = match pattern.strip_prefix('/') {
@@ -1244,7 +1283,7 @@ fn py_glob(cwd: &Utf8Path, pattern: &str, dir_cache: &mut ReadDirCache) -> Vec<U
     );
     out.sort();
     out.dedup();
-    out
+    out.into_iter().map(|p| (p, None)).collect()
 }
 
 fn entry_is_dir(path: &Utf8Path, kind: DirEntryKind) -> bool {
