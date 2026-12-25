@@ -3751,16 +3751,359 @@ impl Reader {
     /// What [`crate::gc::decide`] reads: every attestation key, run link
     /// and object row, values not read.
     pub fn gc_keys(&self) -> Result<crate::gc::Keys, GitError> {
-        Ok(crate::gc::Keys {
-            records: self.attestation_keys_promised()?,
-            run_object_links: self
-                .run_object_links()?
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect(),
-            run_state_links: self.run_state_keys(&format!("{}:", vci_store::RUN_STATE_PREFIX))?,
-            objects: self.object_rows()?,
-        })
+        Ok(self.gc_keys_with_snapshot()?.0)
+    }
+
+    /// Single-pass equivalent of [`Reader::gc_keys`] that reads all
+    /// `vci:*` string rows in ONE scan of `metadata` and captures a
+    /// [`GcDbSnapshot`] for race-free [`AttestStore::stamp_gc_clean`].
+    pub(crate) fn gc_keys_with_snapshot(
+        &self,
+    ) -> Result<(crate::gc::Keys, Option<GcDbSnapshot>), GitError> {
+        let Some((path, db)) = self.borrow_db()? else {
+            return Ok((crate::gc::Keys::default(), None));
+        };
+        READER_QUERIES.with(|n| n.set(n.get() + 1));
+        let (row_count, max_id): (i64, i64) = db
+            .prepare_cached("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM metadata")
+            .map_err(|e| sql_err(path, e))?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| sql_err(path, e))?;
+        let max_log_rowid: i64 = db
+            .prepare_cached("SELECT COALESCE(MAX(rowid), 0) FROM metadata_log")
+            .map_err(|e| sql_err(path, e))?
+            .query_row([], |r| r.get(0))
+            .map_err(|e| sql_err(path, e))?;
+        let prefix = "vci:";
+        let upper = "vci;";
+        let run_obj_prefix = format!("{}:", vci_store::RUN_OBJECT_PREFIX);
+        let run_state_prefix = format!("{}:", vci_store::RUN_STATE_PREFIX);
+        let obj_prefix = format!("{OBJECT_PREFIX}:");
+        let project_ty = TargetType::Project.as_str();
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT target_type, target_value, key, last_timestamp, is_promised
+                 FROM metadata
+                 WHERE key >= ?1 AND key < ?2 AND value_type = 'string'",
+            )
+            .map_err(|e| sql_err(path, e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![prefix, upper], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, bool>(4)?,
+                ))
+            })
+            .map_err(|e| sql_err(path, e))?;
+        let mut keys = crate::gc::Keys::default();
+        for r in rows {
+            let (ty, tv, key, put_at, promised) = r.map_err(|e| sql_err(path, e))?;
+            if ty == project_ty && tv.is_empty() {
+                if key.starts_with(&run_obj_prefix) {
+                    if vci_store::parse_run_object_key(&key).is_some() {
+                        keys.run_object_links.push(key);
+                    }
+                    continue;
+                }
+                if key.starts_with(&run_state_prefix) {
+                    if vci_store::parse_run_state_key(&key).is_some() {
+                        keys.run_state_links.push(key);
+                    }
+                    continue;
+                }
+                if key.starts_with(&obj_prefix) {
+                    if let Some((kind, id)) = parse_object_key(&key) {
+                        keys.objects.push(ObjectRow {
+                            kind,
+                            id: id.to_owned(),
+                            put_at,
+                            fetched: !promised,
+                        });
+                    }
+                    continue;
+                }
+            }
+            if parse_key(&key).is_some() {
+                keys.records.push((key, promised));
+            }
+        }
+        keys.run_state_links.sort();
+        keys.objects
+            .sort_by(|a, b| (a.kind as u8, &a.id).cmp(&(b.kind as u8, &b.id)));
+        Ok((
+            keys,
+            Some(GcDbSnapshot {
+                row_count,
+                max_id,
+                max_log_rowid,
+            }),
+        ))
+    }
+
+    /// Fast O(1) / O(|delta|) pre-push GC clean gate backed by `vci_gc_clean`
+    /// and SQLite triggers on `metadata`. Returns `Ok(Some(Collected))` ONLY
+    /// when it is mathematically provable that `gc::decide` would remove 0
+    /// objects, 0 state objects, and 0 links with identical `(legacy,
+    /// legacy_unread, blocked)` counts; fails closed (`Ok(None)`) on any
+    /// missing table/row, DELETE/UPDATE/REPLACE, TTL/grace expiry, legacy
+    /// record, orphan object, or delta > 2048 rows.
+    pub(crate) fn check_gc_clean(
+        &self,
+        now_secs: i64,
+        ttl: i64,
+        grace_secs: i64,
+        legacy_reads_max: usize,
+    ) -> Result<Option<vci_store::Collected>, GitError> {
+        let Some((path, db)) = self.borrow_db()? else {
+            return Ok(Some(vci_store::Collected::default()));
+        };
+        struct GcCleanRow {
+            state_min_newest: i64,
+            grace_min_issued: i64,
+            legacy: i64,
+            legacy_unread: i64,
+            blocked: i64,
+            saved_legacy_reads_max: i64,
+            clean_max_id: i64,
+            clean_row_count: i64,
+        }
+        let row = match db.query_row(
+            "SELECT state_min_newest, grace_min_issued, legacy, legacy_unread, blocked, \
+                    legacy_reads_max, clean_max_id, clean_row_count \
+             FROM vci_gc_clean WHERE id = 1",
+            [],
+            |r| {
+                Ok(GcCleanRow {
+                    state_min_newest: r.get(0)?,
+                    grace_min_issued: r.get(1)?,
+                    legacy: r.get(2)?,
+                    legacy_unread: r.get(3)?,
+                    blocked: r.get(4)?,
+                    saved_legacy_reads_max: r.get(5)?,
+                    clean_max_id: r.get(6)?,
+                    clean_row_count: r.get(7)?,
+                })
+            },
+        ) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("no such table") =>
+            {
+                None
+            }
+            Err(e) => return Err(sql_err(path, e)),
+        };
+        let Some(GcCleanRow {
+            state_min_newest,
+            grace_min_issued,
+            legacy,
+            legacy_unread,
+            blocked,
+            saved_legacy_reads_max,
+            clean_max_id,
+            clean_row_count,
+        }) = row
+        else {
+            return Ok(None);
+        };
+        let Ok(saved_lrm) = usize::try_from(saved_legacy_reads_max) else {
+            return Ok(None);
+        };
+        if saved_lrm != legacy_reads_max {
+            return Ok(None);
+        }
+        let state_cutoff = now_secs.saturating_sub(ttl);
+        let grace_cutoff = now_secs.saturating_sub(grace_secs);
+        if state_cutoff > state_min_newest || grace_cutoff >= grace_min_issued {
+            return Ok(None);
+        }
+        let Ok(legacy_u) = usize::try_from(legacy) else {
+            return Ok(None);
+        };
+        let Ok(legacy_unread_u) = usize::try_from(legacy_unread) else {
+            return Ok(None);
+        };
+
+        const DELTA_LIMIT: usize = 2048;
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT target_type, target_value, key, value_type, is_promised
+                 FROM metadata WHERE rowid > ?1 LIMIT 2049",
+            )
+            .map_err(|e| sql_err(path, e))?;
+        let mut delta: Vec<(String, String, String, String, bool)> = Vec::new();
+        let rows = stmt
+            .query_map([clean_max_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(|e| sql_err(path, e))?;
+        for r in rows {
+            delta.push(r.map_err(|e| sql_err(path, e))?);
+            if delta.len() > DELTA_LIMIT {
+                return Ok(None);
+            }
+        }
+        // Verify exact row count equality to catch any SQLite `INSERT OR REPLACE`
+        // that evicted a row with `id <= clean_max_id` when `recursive_triggers`
+        // is OFF (where `AFTER DELETE` triggers do not fire on conflict replace).
+        let cur_row_count: i64 = db
+            .prepare_cached("SELECT COUNT(*) FROM metadata")
+            .map_err(|e| sql_err(path, e))?
+            .query_row([], |r| r.get(0))
+            .map_err(|e| sql_err(path, e))?;
+        if cur_row_count != clean_row_count.saturating_add(delta.len() as i64) {
+            return Ok(None);
+        }
+
+        let collected = vci_store::Collected {
+            legacy: legacy_u,
+            legacy_unread: legacy_unread_u,
+            blocked: blocked != 0,
+            ..vci_store::Collected::default()
+        };
+        if delta.is_empty() {
+            return Ok(Some(collected));
+        }
+
+        // Self-contained additive delta proof: verify that every newly inserted
+        // attestation, run-object link, run-state link, and object in `delta`
+        // is provably live, non-legacy, and non-removable.
+        let project_ty = TargetType::Project.as_str();
+        let run_obj_prefix = format!("{}:", vci_store::RUN_OBJECT_PREFIX);
+        let run_state_prefix = format!("{}:", vci_store::RUN_STATE_PREFIX);
+        let obj_prefix = format!("{OBJECT_PREFIX}:");
+
+        let mut delta_records: Vec<&str> = Vec::new();
+        let mut delta_run_obj: Vec<(&str, &str, ObjectKind, &str)> = Vec::new();
+        let mut delta_run_state: Vec<(&str, String, &str)> = Vec::new();
+        let mut delta_objects: Vec<(ObjectKind, &str)> = Vec::new();
+
+        for (ty, tv, key, vtype, _promised) in &delta {
+            if vtype != "string" {
+                continue;
+            }
+            if ty == project_ty && tv.is_empty() {
+                if key.starts_with(&run_obj_prefix) {
+                    if let Some(parsed) = vci_store::parse_run_object_key(key) {
+                        delta_run_obj.push(parsed);
+                    }
+                    continue;
+                }
+                if key.starts_with(&run_state_prefix) {
+                    if let Some((shape, hint, state)) = vci_store::parse_run_state_key(key) {
+                        delta_run_state.push((shape, vci_store::hint_segment(&hint), state));
+                    }
+                    continue;
+                }
+                if key.starts_with(&obj_prefix) {
+                    if let Some((kind, id)) = parse_object_key(key) {
+                        delta_objects.push((kind, id));
+                    }
+                    continue;
+                }
+            }
+            if parse_key(key).is_some() {
+                delta_records.push(key.as_str());
+            }
+        }
+        if delta_records.is_empty()
+            && delta_run_obj.is_empty()
+            && delta_run_state.is_empty()
+            && delta_objects.is_empty()
+        {
+            return Ok(Some(collected));
+        }
+        // If legacy records existed at stamp time, adding a run-object link
+        // could adopt one of them and change `legacy`/`blocked`.
+        if legacy_u > 0 && !delta_run_obj.is_empty() {
+            return Ok(None);
+        }
+
+        let delta_link_families: HashSet<(&str, &str)> = delta_run_obj
+            .iter()
+            .map(|(hint, signer, _, _)| (*hint, *signer))
+            .collect();
+        let mut delta_record_families: HashSet<(String, &str)> = HashSet::new();
+        let mut delta_record_hints: HashSet<String> = HashSet::new();
+        for key in &delta_records {
+            let Some((_, signer, _)) = parse_key(key) else {
+                return Ok(None);
+            };
+            let Some(h) = vci_store::parse_key_hint(key) else {
+                // New legacy record: fail closed.
+                return Ok(None);
+            };
+            let seg = vci_store::hint_segment(&h);
+            if !delta_link_families.contains(&(seg.as_str(), signer)) {
+                // Check if this (hint, signer) family already had a link in `metadata`.
+                let fam_prefix = format!("{}:{seg}:{signer}:", vci_store::RUN_OBJECT_PREFIX);
+                let Some(fam_upper) = prefix_upper(&fam_prefix) else {
+                    return Ok(None);
+                };
+                let exists: bool = db
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM metadata
+                         WHERE target_type = ?1 AND target_value = ''
+                           AND key >= ?2 AND key < ?3 AND value_type = 'string')",
+                    )
+                    .map_err(|e| sql_err(path, e))?
+                    .query_row(rusqlite::params![project_ty, fam_prefix, fam_upper], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| sql_err(path, e))?;
+                if !exists {
+                    return Ok(None);
+                }
+            }
+            delta_record_families.insert((seg.clone(), signer));
+            delta_record_hints.insert(seg);
+        }
+
+        let hint_issued_secs = |seg: &str| -> Option<i64> {
+            let (issued, _) = seg.split_once('.')?;
+            i64::from_str_radix(issued, 16).ok()
+        };
+        let mut delta_named: HashSet<&str> = HashSet::new();
+        let mut delta_state_newest: HashMap<&str, i64> = HashMap::new();
+        for (hint, signer, kind, id) in &delta_run_obj {
+            if !delta_record_families.contains(&((*hint).to_owned(), *signer)) {
+                // Link not backed by a record in this delta (may rely on grace): fail closed.
+                return Ok(None);
+            }
+            delta_named.insert(*id);
+            if *kind == ObjectKind::State {
+                let t = hint_issued_secs(hint).unwrap_or(i64::MAX);
+                let e = delta_state_newest.entry(*id).or_insert(i64::MIN);
+                *e = (*e).max(t);
+            }
+        }
+        for (shape, seg, state) in &delta_run_state {
+            if !delta_record_hints.contains(seg) {
+                return Ok(None);
+            }
+            delta_named.insert(*shape);
+            delta_named.insert(*state);
+            let t = hint_issued_secs(seg).unwrap_or(i64::MAX);
+            let e = delta_state_newest.entry(*state).or_insert(i64::MIN);
+            *e = (*e).max(t);
+        }
+        for (kind, id) in &delta_objects {
+            if !delta_named.contains(*id) {
+                return Ok(None);
+            }
+            if *kind == ObjectKind::State
+                && !delta_state_newest
+                    .get(*id)
+                    .is_some_and(|&t| t >= state_cutoff)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(collected))
     }
 
     /// Every stored attestation's key, on any target, and whether its value
@@ -4311,6 +4654,82 @@ impl Reader {
         out.sort_by(|a, b| (&a.target, &a.key).cmp(&(&b.target, &b.key)));
         Ok(out)
     }
+
+    /// [`Reader::all_reading`] specialized for reading no values (only
+    /// `(target_type, target_value, key)`), skipping allocating `value`,
+    /// `value_type`, `is_git_ref`, and `is_promised` on every row.
+    pub fn all_meta(&self) -> Result<Vec<StoredEnvelope>, GitError> {
+        let _s = vci_core::span!(info, "vci.git_meta", op = "reader.all_meta");
+        let Some((path, db)) = self.borrow_db()? else {
+            return Ok(Vec::new());
+        };
+        READER_QUERIES.with(|n| n.set(n.get() + 1));
+        let prefix = format!("{KEY_PREFIX}:");
+        let upper = format!("{KEY_PREFIX};");
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT target_type, target_value, key FROM metadata \
+                 WHERE key >= ?1 AND key < ?2 AND value_type = 'string'",
+            )
+            .map_err(|e| sql_err(path, e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![prefix, upper], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| sql_err(path, e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (tt, tv, key) = row.map_err(|e| sql_err(path, e))?;
+            let Some((tk, signer, sk)) = parse_key(&key) else {
+                continue;
+            };
+            let Ok(target_type) = TargetType::from_str(&tt) else {
+                continue;
+            };
+            let target = Target::from_parts(target_type, (!tv.is_empty()).then_some(tv));
+            let hint = parse_key_hint(&key);
+            let (test_key, signer, storage_key) = (tk.to_owned(), signer.to_owned(), sk.to_owned());
+            out.push(StoredEnvelope {
+                target: target_label(&target),
+                key,
+                test_key,
+                signer,
+                storage_key,
+                issued: hint.as_ref().map(|h| h.issued),
+                tree: hint.and_then(|h| h.tree),
+                bytes: Vec::new(),
+                error: None,
+            });
+        }
+        out.sort_by(|a, b| (&a.target, &a.key).cmp(&(&b.target, &b.key)));
+        Ok(out)
+    }
+}
+
+/// Point-in-time structural snapshot of `metadata` and `metadata_log` taken
+/// alongside [`Reader::gc_keys_with_snapshot`] so [`AttestStore::stamp_gc_clean`]
+/// can refuse to stamp if any concurrent write occurred in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GcDbSnapshot {
+    pub(crate) row_count: i64,
+    pub(crate) max_id: i64,
+    pub(crate) max_log_rowid: i64,
+}
+
+/// Parameters persisted in the 1-row `vci_gc_clean` cache table after a clean
+/// [`vci_store::AttestationStore::collect_objects`] pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GcCleanStamp {
+    pub(crate) state_min_newest: i64,
+    pub(crate) grace_min_issued: i64,
+    pub(crate) legacy: usize,
+    pub(crate) legacy_unread: usize,
+    pub(crate) blocked: bool,
+    pub(crate) legacy_reads_max: usize,
 }
 
 /// One stored object as [`Reader::objects`] reads it: its id, the kind it is
@@ -4886,11 +5305,507 @@ struct DisjointMergeMeta {
     local_to_merged_diff: Vec<u8>,
 }
 
-/// Overlay of `ours_delta` (`tip -> merged`) on top of `tip`'s already-parsed
-/// [`KeySnapshot`], avoiding a full `ls-tree` walk of the merged tree when a
-/// disjoint merge produces only canonical `100644` value/tombstone changes.
+/// Binary search for `target_path` in raw sorted `git ls-tree -r -z` bytes
+/// (`<mode> <kind> <oid>\t<path>\0`), returning the blob/tree OID slice without
+/// allocating.
+fn ls_tree_lookup_oid<'a>(listing: &'a [u8], target_path: &[u8]) -> Option<&'a str> {
+    if listing.is_empty() {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = listing.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let rec_start = listing[lo..mid]
+            .iter()
+            .rposition(|&b| b == 0)
+            .map_or(lo, |rel| lo + rel + 1);
+        let rec_start = if rec_start >= hi {
+            if mid == lo {
+                break;
+            }
+            listing[lo..mid - 1]
+                .iter()
+                .rposition(|&b| b == 0)
+                .map_or(lo, |rel| lo + rel + 1)
+        } else {
+            rec_start
+        };
+        let rec_end = listing[rec_start..hi]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(hi, |rel| rec_start + rel);
+        let rec = &listing[rec_start..rec_end];
+        let tab = rec.iter().position(|&b| b == b'\t')?;
+        let path = &rec[tab + 1..];
+        match path.cmp(target_path) {
+            std::cmp::Ordering::Equal => {
+                let header = &rec[..tab];
+                let sp2 = header.iter().rposition(|&b| b == b' ')?;
+                return std::str::from_utf8(&header[sp2 + 1..]).ok();
+            }
+            std::cmp::Ordering::Less => {
+                lo = (rec_end + 1).min(hi);
+            }
+            std::cmp::Ordering::Greater => {
+                hi = rec_start;
+            }
+        }
+    }
+    None
+}
+
+/// True when `snap` has only canonical `100644` value/tombstone entries, no
+/// `PathKey::Other`/bad/non-canonical entries, no `project` filter or prune
+/// setting keys, and no key holding both a value and a tombstone.
+fn snapshot_keys_is_all_clean(snap: &KeySnapshot) -> bool {
+    snap.bad.is_empty()
+        && snap.others.is_empty()
+        && snap.non_canonical.is_none()
+        && !snap.values.iter().any(|k| {
+            k.target_type == TargetType::Project
+                && (k.key == "meta:filter"
+                    || k.key == "local:meta:filter"
+                    || PRUNE_KEYS.contains(&k.key.as_str()))
+        })
+        && !snap.tombstones.iter().any(|k| snap.values.contains(k))
+}
+
+/// Single-pass zero-allocation validator proving an `ls-tree -r -z` listing
+/// satisfies the exact same `ALL_CLEAN` invariant as
+/// [`snapshot_keys_is_all_clean`]. Fails closed (`false`) on any malformed,
+/// non-`100644`, non-canonical, `Other`, filter/prune, or value+tombstone
+/// conflicting entry.
+fn listing_is_all_clean(listing: &[u8]) -> bool {
+    let mut parts: Vec<&str> = Vec::with_capacity(8);
+    let mut key_buf = String::with_capacity(96);
+    let mut target_base_cache: HashMap<(TargetType, String), String> = HashMap::new();
+    let mut cur_prefix: &[u8] = &[];
+    let mut cur_vals: HashSet<&[u8]> = HashSet::new();
+    let mut cur_tombs: HashSet<&[u8]> = HashSet::new();
+
+    for (mode, kind, oid, raw_path) in iter_ls_tree(listing) {
+        if kind != b"blob" || mode != b"100644" {
+            return false;
+        }
+        let Ok(oid_str) = std::str::from_utf8(oid) else {
+            return false;
+        };
+        if !is_oid(oid_str) {
+            return false;
+        }
+        let Ok(p) = std::str::from_utf8(raw_path) else {
+            return false;
+        };
+        parts.clear();
+        parts.extend(p.split('/'));
+        let Ok((ty, value, key_parts)) = parse_path_parts(&parts) else {
+            return false;
+        };
+        if !valid_target(&ty, &value) {
+            return false;
+        }
+        let Some(is_tomb) = classify_key_parts_into(key_parts, &mut key_buf) else {
+            return false;
+        };
+        let rest = match strip_canonical_target_prefix(&ty, &value, p) {
+            Some(r) => r,
+            None => {
+                let base_str = target_base_cache
+                    .entry((ty.clone(), value.clone()))
+                    .or_insert_with(|| {
+                        let target = Key {
+                            target_type: ty.clone(),
+                            target_value: value.clone(),
+                            key: String::new(),
+                        }
+                        .to_target();
+                        let mut s = git_meta_lib::tree_paths::tree_base_path(&target);
+                        s.push('/');
+                        s
+                    });
+                let Some(r) = p.strip_prefix(base_str.as_str()) else {
+                    return false;
+                };
+                r
+            }
+        };
+        let prefix_len = p.len() - rest.len();
+        let prefix = &raw_path[..prefix_len];
+        let seg = if is_tomb {
+            let Some(seg) = rest
+                .strip_prefix("__tombstones/")
+                .and_then(|r| r.strip_suffix("/__deleted"))
+            else {
+                return false;
+            };
+            if !(matches_key_segments(seg, &key_buf)
+                && git_meta_lib::types::validate_key(&key_buf).is_ok())
+            {
+                let target = Key {
+                    target_type: ty.clone(),
+                    target_value: value.clone(),
+                    key: String::new(),
+                }
+                .to_target();
+                if git_meta_lib::tree_paths::tombstone_path(&target, &key_buf)
+                    .ok()
+                    .as_deref()
+                    != Some(p)
+                {
+                    return false;
+                }
+            }
+            seg.as_bytes()
+        } else {
+            if ty == TargetType::Project
+                && (key_buf == "meta:filter"
+                    || key_buf == "local:meta:filter"
+                    || PRUNE_KEYS.contains(&key_buf.as_str()))
+            {
+                return false;
+            }
+            let Some(seg) = rest.strip_suffix("/__value") else {
+                return false;
+            };
+            if !(matches_key_segments(seg, &key_buf)
+                && git_meta_lib::types::validate_key(&key_buf).is_ok())
+            {
+                let target = Key {
+                    target_type: ty.clone(),
+                    target_value: value.clone(),
+                    key: String::new(),
+                }
+                .to_target();
+                if git_meta_lib::tree_paths::tree_path(&target, &key_buf)
+                    .ok()
+                    .as_deref()
+                    != Some(p)
+                {
+                    return false;
+                }
+            }
+            seg.as_bytes()
+        };
+        if prefix != cur_prefix {
+            cur_prefix = prefix;
+            cur_vals.clear();
+            cur_tombs.clear();
+        }
+        if is_tomb {
+            if cur_vals.contains(seg) {
+                return false;
+            }
+            cur_tombs.insert(seg);
+        } else {
+            if cur_tombs.contains(seg) {
+                return false;
+            }
+            cur_vals.insert(seg);
+        }
+    }
+    true
+}
+
+/// Incremental `ALL_CLEAN` validator for `patched_listing` derived by applying
+/// `diff_raw` (`git diff-tree -r -z` format) onto a base listing already known
+/// to be `ALL_CLEAN`. Validates only the `O(|diff|)` added/modified entries and
+/// checks each against `patched_listing` via O(log N) binary search for
+/// value+tombstone conflicts.
+fn verify_diff_clean(patched_listing: &[u8], diff_raw: &[u8]) -> bool {
+    let Some(changes) = AttestStore::tree_changes(diff_raw) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = Vec::with_capacity(8);
+    let mut key_buf = String::with_capacity(96);
+    let mut target_base_cache: HashMap<(TargetType, String), String> = HashMap::new();
+    let mut peer_path = String::with_capacity(128);
+
+    for ([status, _old_mode, new_mode, new_oid], raw_path) in changes {
+        if status == "D" {
+            // Deleting an entry from an ALL_CLEAN tree cannot introduce a bad,
+            // non-canonical, filter/prune, or value+tombstone conflict entry.
+            continue;
+        }
+        if status != "A" && status != "M" {
+            return false;
+        }
+        if new_mode != "100644" || !is_oid(new_oid) {
+            return false;
+        }
+        let Ok(p) = std::str::from_utf8(raw_path) else {
+            return false;
+        };
+        parts.clear();
+        parts.extend(p.split('/'));
+        let Ok((ty, value, key_parts)) = parse_path_parts(&parts) else {
+            return false;
+        };
+        if !valid_target(&ty, &value) {
+            return false;
+        }
+        let Some(is_tomb) = classify_key_parts_into(key_parts, &mut key_buf) else {
+            return false;
+        };
+        let rest = match strip_canonical_target_prefix(&ty, &value, p) {
+            Some(r) => r,
+            None => {
+                let base_str = target_base_cache
+                    .entry((ty.clone(), value.clone()))
+                    .or_insert_with(|| {
+                        let target = Key {
+                            target_type: ty.clone(),
+                            target_value: value.clone(),
+                            key: String::new(),
+                        }
+                        .to_target();
+                        let mut s = git_meta_lib::tree_paths::tree_base_path(&target);
+                        s.push('/');
+                        s
+                    });
+                let Some(r) = p.strip_prefix(base_str.as_str()) else {
+                    return false;
+                };
+                r
+            }
+        };
+        let prefix = &p[..p.len() - rest.len()];
+        if is_tomb {
+            let Some(seg) = rest
+                .strip_prefix("__tombstones/")
+                .and_then(|r| r.strip_suffix("/__deleted"))
+            else {
+                return false;
+            };
+            if !(matches_key_segments(seg, &key_buf)
+                && git_meta_lib::types::validate_key(&key_buf).is_ok())
+            {
+                let target = Key {
+                    target_type: ty.clone(),
+                    target_value: value.clone(),
+                    key: String::new(),
+                }
+                .to_target();
+                if git_meta_lib::tree_paths::tombstone_path(&target, &key_buf)
+                    .ok()
+                    .as_deref()
+                    != Some(p)
+                {
+                    return false;
+                }
+            }
+            peer_path.clear();
+            peer_path.push_str(prefix);
+            peer_path.push_str(seg);
+            peer_path.push_str("/__value");
+            if ls_tree_lookup_oid(patched_listing, peer_path.as_bytes()).is_some() {
+                return false;
+            }
+        } else {
+            if ty == TargetType::Project
+                && (key_buf == "meta:filter"
+                    || key_buf == "local:meta:filter"
+                    || PRUNE_KEYS.contains(&key_buf.as_str()))
+            {
+                return false;
+            }
+            let Some(seg) = rest.strip_suffix("/__value") else {
+                return false;
+            };
+            if !(matches_key_segments(seg, &key_buf)
+                && git_meta_lib::types::validate_key(&key_buf).is_ok())
+            {
+                let target = Key {
+                    target_type: ty.clone(),
+                    target_value: value.clone(),
+                    key: String::new(),
+                }
+                .to_target();
+                if git_meta_lib::tree_paths::tree_path(&target, &key_buf)
+                    .ok()
+                    .as_deref()
+                    != Some(p)
+                {
+                    return false;
+                }
+            }
+            peer_path.clear();
+            peer_path.push_str(prefix);
+            peer_path.push_str("__tombstones/");
+            peer_path.push_str(seg);
+            peer_path.push_str("/__deleted");
+            if ls_tree_lookup_oid(patched_listing, peer_path.as_bytes()).is_some() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Representation of the fetched tip's keys: either a fully parsed
+/// [`KeySnapshot`] or a validated `ALL_CLEAN` raw `ls-tree -r -z` listing
+/// queried in O(log N) via [`ls_tree_lookup_oid`], avoiding building 6
+/// `BTreeMap`/`BTreeSet` collections on warm incremental fetches/pushes.
+enum TipKeys {
+    Full(KeySnapshot),
+    CleanListing {
+        commit: String,
+        tree: String,
+        listing: Vec<u8>,
+    },
+}
+
+impl TipKeys {
+    fn is_clean_overlay_base(&self) -> bool {
+        match self {
+            Self::Full(s) => s.others.is_empty() && s.bad.is_empty() && s.non_canonical.is_none(),
+            Self::CleanListing { .. } => true,
+        }
+    }
+
+    fn is_all_clean(&self) -> bool {
+        match self {
+            Self::Full(s) => snapshot_keys_is_all_clean(s),
+            Self::CleanListing { .. } => true,
+        }
+    }
+
+    fn has_value(&self, k: &Key) -> bool {
+        match self {
+            Self::Full(s) => s.values.contains(k),
+            Self::CleanListing { listing, .. } => {
+                git_meta_lib::tree_paths::tree_path(&k.to_target(), &k.key)
+                    .ok()
+                    .and_then(|p| ls_tree_lookup_oid(listing, p.as_bytes()))
+                    .is_some()
+            }
+        }
+    }
+
+    fn has_value_and_tombstone(&self, k: &Key) -> bool {
+        match self {
+            Self::Full(s) => s.values.contains(k) && s.tombstones.contains(k),
+            // CleanListing guarantees no key holds both a value and a tombstone.
+            Self::CleanListing { .. } => false,
+        }
+    }
+
+    fn tombstone_oid(&self, k: &Key) -> Option<&str> {
+        match self {
+            Self::Full(s) => s.tombstone_blobs.get(k).map(String::as_str),
+            Self::CleanListing { listing, .. } => {
+                git_meta_lib::tree_paths::tombstone_path(&k.to_target(), &k.key)
+                    .ok()
+                    .and_then(|p| ls_tree_lookup_oid(listing, p.as_bytes()))
+            }
+        }
+    }
+
+    fn has_filter(&self) -> bool {
+        match self {
+            Self::Full(s) => s.values.iter().any(|k| {
+                k.target_type == TargetType::Project
+                    && (k.key == "meta:filter" || k.key == "local:meta:filter")
+            }),
+            Self::CleanListing { .. } => false,
+        }
+    }
+
+    fn has_settings_or_filter(&self) -> bool {
+        match self {
+            Self::Full(s) => s.values.iter().any(|k| {
+                k.target_type == TargetType::Project
+                    && (PRUNE_KEYS.contains(&k.key.as_str())
+                        || k.key == "meta:filter"
+                        || k.key == "local:meta:filter")
+            }),
+            Self::CleanListing { .. } => false,
+        }
+    }
+
+    fn manifest_blob(&self, root: &str) -> Option<String> {
+        match self {
+            Self::Full(s) => s.manifest_blobs.get(root).cloned(),
+            Self::CleanListing { listing, .. } => {
+                let path = format!("project/vci/manifest/{root}/{VALUE_BLOB}");
+                ls_tree_lookup_oid(listing, path.as_bytes()).map(str::to_owned)
+            }
+        }
+    }
+
+    fn first_other(&self) -> Option<&str> {
+        match self {
+            Self::Full(s) => s.others.first().map(String::as_str),
+            Self::CleanListing { .. } => None,
+        }
+    }
+
+    fn object_blob(&self, key: &str) -> Option<String> {
+        match self {
+            Self::Full(s) => s.object_blobs.get(key).cloned(),
+            Self::CleanListing { listing, .. } => {
+                let path = git_meta_lib::tree_paths::tree_path(&Target::project(), key).ok()?;
+                ls_tree_lookup_oid(listing, path.as_bytes()).map(str::to_owned)
+            }
+        }
+    }
+
+    fn as_listing_for(&self, commit: &str) -> Option<(&str, &str, &[u8])> {
+        match self {
+            Self::CleanListing {
+                commit: c,
+                tree,
+                listing,
+            } if c == commit => Some((c.as_str(), tree.as_str(), listing.as_slice())),
+            _ => None,
+        }
+    }
+
+    fn attestation_count(&self) -> usize {
+        match self {
+            Self::Full(s) => s
+                .values
+                .iter()
+                .filter(|k| parse_key(&k.key).is_some())
+                .count(),
+            Self::CleanListing { listing, .. } => {
+                let mut parts: Vec<&str> = Vec::with_capacity(8);
+                let mut key_buf = String::with_capacity(96);
+                let mut count = 0usize;
+                for (_, _, _, raw_path) in iter_ls_tree(listing) {
+                    if !raw_path.ends_with(b"/__value") {
+                        continue;
+                    }
+                    let Ok(p) = std::str::from_utf8(raw_path) else {
+                        continue;
+                    };
+                    parts.clear();
+                    parts.extend(p.split('/'));
+                    if let Ok((_, _, key_parts)) = parse_path_parts(&parts)
+                        && classify_key_parts_into(key_parts, &mut key_buf) == Some(false)
+                        && parse_key(&key_buf).is_some()
+                    {
+                        count += 1;
+                    }
+                }
+                count
+            }
+        }
+    }
+
+    fn into_full_opt(self) -> Option<KeySnapshot> {
+        match self {
+            Self::Full(s) => Some(s),
+            Self::CleanListing { .. } => None,
+        }
+    }
+}
+
+/// Overlay of `ours_delta` (`tip -> merged`) on top of `tip`'s [`TipKeys`],
+/// avoiding a full `ls-tree` walk of the merged tree when a disjoint merge
+/// produces only canonical `100644` value/tombstone changes.
 struct MergedSnapOverlay<'a> {
-    base: &'a KeySnapshot,
+    base: &'a TipKeys,
     added_values: BTreeMap<Key, String>,
     removed_values: BTreeSet<Key>,
     added_tombstones: BTreeMap<Key, String>,
@@ -4899,10 +5814,10 @@ struct MergedSnapOverlay<'a> {
 
 impl<'a> MergedSnapOverlay<'a> {
     fn from_delta(
-        base: &'a KeySnapshot,
+        base: &'a TipKeys,
         ours_delta: &[crate::gix_read::TreeDeltaEntry],
     ) -> Option<Self> {
-        if !base.others.is_empty() || !base.bad.is_empty() || base.non_canonical.is_some() {
+        if !base.is_clean_overlay_base() {
             return None;
         }
         let mut added_values: BTreeMap<Key, String> = BTreeMap::new();
@@ -5013,7 +5928,7 @@ impl<'a> MergedSnapOverlay<'a> {
         } else if self.removed_values.contains(k) {
             false
         } else {
-            self.base.values.contains(k)
+            self.base.has_value(k)
         }
     }
 
@@ -5023,7 +5938,7 @@ impl<'a> MergedSnapOverlay<'a> {
         } else if self.removed_tombstones.contains(k) {
             None
         } else {
-            self.base.tombstone_blobs.get(k).map(String::as_str)
+            self.base.tombstone_oid(k)
         }
     }
 
@@ -5034,6 +5949,7 @@ impl<'a> MergedSnapOverlay<'a> {
 
 enum MergedView<'a> {
     Snap(&'a KeySnapshot),
+    Tip(&'a TipKeys),
     Overlay(MergedSnapOverlay<'a>),
 }
 
@@ -5041,6 +5957,7 @@ impl<'a> MergedView<'a> {
     fn has_value(&self, k: &Key) -> bool {
         match self {
             Self::Snap(s) => s.values.contains(k),
+            Self::Tip(t) => t.has_value(k),
             Self::Overlay(o) => o.has_value(k),
         }
     }
@@ -5048,6 +5965,7 @@ impl<'a> MergedView<'a> {
     fn has_tombstone(&self, k: &Key) -> bool {
         match self {
             Self::Snap(s) => s.tombstones.contains(k),
+            Self::Tip(t) => t.tombstone_oid(k).is_some(),
             Self::Overlay(o) => o.has_tombstone(k),
         }
     }
@@ -5058,30 +5976,101 @@ impl<'a> MergedView<'a> {
         held: &BTreeMap<Key, Tombstone>,
     ) -> BTreeMap<Key, String> {
         let mut out = BTreeMap::new();
-        let mut check = |k: &Key, oid: &String| {
-            if !self.has_value(k)
-                && !skip.contains(k)
-                && !held
-                    .get(k)
-                    .is_some_and(|t| tombstone_blob_id(t, oid).as_deref() == Some(oid))
-            {
-                out.insert(k.clone(), oid.clone());
+        let mut tomb_hash_memo: HashMap<(i64, &str), Option<String>> = HashMap::new();
+        let mut matches_held = |k: &Key, oid: &str| -> bool {
+            let Some(t) = held.get(k) else {
+                return false;
+            };
+            if oid.len() != 40 {
+                return tombstone_blob_id(t, oid).as_deref() == Some(oid);
             }
+            let cached = tomb_hash_memo
+                .entry((t.timestamp, t.email.as_str()))
+                .or_insert_with(|| tombstone_blob_id(t, oid));
+            cached.as_deref() == Some(oid)
         };
+        let mut scan_listing_tombstones =
+            |listing: &[u8],
+             overlay: Option<&MergedSnapOverlay<'_>>,
+             out: &mut BTreeMap<Key, String>| {
+                let mut parts: Vec<&str> = Vec::with_capacity(8);
+                let mut key_buf = String::with_capacity(96);
+                for (_, _, oid_bytes, raw_path) in iter_ls_tree(listing) {
+                    if !raw_path.ends_with(b"/__deleted") {
+                        continue;
+                    }
+                    let Ok(p) = std::str::from_utf8(raw_path) else {
+                        continue;
+                    };
+                    let Ok(oid) = std::str::from_utf8(oid_bytes) else {
+                        continue;
+                    };
+                    parts.clear();
+                    parts.extend(p.split('/'));
+                    let Ok((ty, value, key_parts)) = parse_path_parts(&parts) else {
+                        continue;
+                    };
+                    if classify_key_parts_into(key_parts, &mut key_buf) != Some(true) {
+                        continue;
+                    }
+                    let k = Key {
+                        target_type: ty,
+                        target_value: value,
+                        key: key_buf.clone(),
+                    };
+                    if let Some(o) = overlay
+                        && (o.removed_tombstones.contains(&k)
+                            || o.added_tombstones.contains_key(&k)
+                            || o.added_values.contains_key(&k))
+                    {
+                        continue;
+                    }
+                    if !skip.contains(&k) && !matches_held(&k, oid) {
+                        out.insert(k, oid.to_owned());
+                    }
+                }
+            };
+
         match self {
             Self::Snap(s) => {
                 for (k, oid) in &s.tombstone_blobs {
-                    check(k, oid);
+                    if !s.values.contains(k) && !skip.contains(k) && !matches_held(k, oid) {
+                        out.insert(k.clone(), oid.clone());
+                    }
                 }
             }
+            Self::Tip(TipKeys::Full(s)) => {
+                for (k, oid) in &s.tombstone_blobs {
+                    if !s.values.contains(k) && !skip.contains(k) && !matches_held(k, oid) {
+                        out.insert(k.clone(), oid.clone());
+                    }
+                }
+            }
+            Self::Tip(TipKeys::CleanListing { listing, .. }) => {
+                scan_listing_tombstones(listing, None, &mut out);
+            }
             Self::Overlay(o) => {
-                for (k, oid) in &o.base.tombstone_blobs {
-                    if !o.removed_tombstones.contains(k) && !o.added_tombstones.contains_key(k) {
-                        check(k, oid);
+                match o.base {
+                    TipKeys::Full(s) => {
+                        for (k, oid) in &s.tombstone_blobs {
+                            if !o.removed_tombstones.contains(k)
+                                && !o.added_tombstones.contains_key(k)
+                                && !o.has_value(k)
+                                && !skip.contains(k)
+                                && !matches_held(k, oid)
+                            {
+                                out.insert(k.clone(), oid.clone());
+                            }
+                        }
+                    }
+                    TipKeys::CleanListing { listing, .. } => {
+                        scan_listing_tombstones(listing, Some(o), &mut out);
                     }
                 }
                 for (k, oid) in &o.added_tombstones {
-                    check(k, oid);
+                    if !o.has_value(k) && !skip.contains(k) && !matches_held(k, oid) {
+                        out.insert(k.clone(), oid.clone());
+                    }
                 }
             }
         }
@@ -7383,29 +8372,242 @@ impl<'a> AttestStore<'a> {
         })
     }
 
-    fn record_prefetch_stamp(&self, local_commit: &str, pack_sig: &str) {
-        let Ok(Some((_, mut db))) = self.db_rw() else {
-            return;
-        };
-        let Ok(tx) = db.transaction() else {
-            return;
-        };
-        let has_table = tx
+    fn gc_clean_schema(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vci_gc_clean (
+               id INTEGER PRIMARY KEY CHECK (id = 1),
+               state_min_newest INTEGER NOT NULL,
+               grace_min_issued INTEGER NOT NULL,
+               legacy INTEGER NOT NULL,
+               legacy_unread INTEGER NOT NULL,
+               blocked INTEGER NOT NULL,
+               legacy_reads_max INTEGER NOT NULL,
+               clean_max_id INTEGER NOT NULL,
+               clean_row_count INTEGER NOT NULL);
+             CREATE TRIGGER IF NOT EXISTS vci_gc_clean_del
+               AFTER DELETE ON metadata WHEN EXISTS (SELECT 1 FROM vci_gc_clean)
+               BEGIN DELETE FROM vci_gc_clean; END;
+             CREATE TRIGGER IF NOT EXISTS vci_gc_clean_upd
+               AFTER UPDATE ON metadata WHEN EXISTS (SELECT 1 FROM vci_gc_clean)
+               BEGIN DELETE FROM vci_gc_clean; END;
+             CREATE TRIGGER IF NOT EXISTS vci_gc_clean_ins
+               AFTER INSERT ON metadata
+               WHEN EXISTS (SELECT 1 FROM vci_gc_clean WHERE NEW.rowid <= clean_max_id)
+               BEGIN DELETE FROM vci_gc_clean; END;",
+        )
+    }
+
+    fn write_gc_clean_on(
+        db: &rusqlite::Connection,
+        snap: GcDbSnapshot,
+        removed_count: usize,
+        stamp: GcCleanStamp,
+    ) -> rusqlite::Result<()> {
+        let (cur_count, cur_max_id): (i64, i64) = db.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM metadata",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let new_logs: i64 = db.query_row(
+            "SELECT COUNT(*) FROM metadata_log WHERE rowid > ?1",
+            [snap.max_log_rowid],
+            |r| r.get(0),
+        )?;
+        let removed_i64 = removed_count as i64;
+        if removed_count == 0 {
+            if cur_count != snap.row_count || cur_max_id != snap.max_id || new_logs != 0 {
+                return Ok(());
+            }
+        } else {
+            if cur_count != snap.row_count.saturating_sub(removed_i64)
+                || cur_max_id > snap.max_id
+                || new_logs != removed_i64
+            {
+                return Ok(());
+            }
+            let has_non_rm: bool = db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM metadata_log WHERE rowid > ?1 AND operation != 'rm')",
+                [snap.max_log_rowid],
+                |r| r.get(0),
+            )?;
+            if has_non_rm {
+                return Ok(());
+            }
+        }
+        let has_table = db
             .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vci_prefetch_stamp'",
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vci_gc_clean'",
                 [],
                 |_| Ok(()),
             )
             .is_ok();
-        if !has_table && Self::prefetch_stamp_schema(&tx).is_err() {
+        if !has_table {
+            Self::gc_clean_schema(db)?;
+        }
+        db.execute(
+            "INSERT OR REPLACE INTO vci_gc_clean \
+             (id, state_min_newest, grace_min_issued, legacy, legacy_unread, blocked, \
+              legacy_reads_max, clean_max_id, clean_row_count) \
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                stamp.state_min_newest,
+                stamp.grace_min_issued,
+                stamp.legacy as i64,
+                stamp.legacy_unread as i64,
+                i64::from(stamp.blocked),
+                stamp.legacy_reads_max as i64,
+                cur_max_id,
+                cur_count,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Record a verified clean GC pass in `vci_gc_clean`, reusing an active
+    /// `BATCH` transaction when one is already open, or using `SHARED_RW` with
+    /// [`Self::checkpoint_rebuildable_markers`] (zero extra fsyncs, `WAL == 0 B`)
+    /// otherwise. Fails closed (skips stamping) if any concurrent write changed
+    /// `metadata` or `metadata_log` since `snap`.
+    pub(crate) fn stamp_gc_clean(
+        &self,
+        snap: GcDbSnapshot,
+        removed_count: usize,
+        stamp: GcCleanStamp,
+    ) {
+        let root = self.repo.root();
+        let handled_in_batch = BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            let Some(c) = b.as_mut() else {
+                return false;
+            };
+            if c.root != root {
+                return false;
+            }
+            let Some((_, db)) = c.db.as_mut() else {
+                return false;
+            };
+            if c.open {
+                let _ = Self::write_gc_clean_on(db, snap, removed_count, stamp);
+                return true;
+            }
+            false
+        });
+        if handled_in_batch {
             return;
         }
-        let _ = tx.execute("DELETE FROM vci_prefetch_stamp", []);
-        let _ = tx.execute(
-            "INSERT INTO vci_prefetch_stamp (local_commit, pack_sig) VALUES (?1, ?2)",
-            rusqlite::params![local_commit, pack_sig],
-        );
-        let _ = tx.commit();
+        let Ok(Some((path, mut db))) = self.db_rw() else {
+            return;
+        };
+        let defer_sync = store_sync_mode() == "NORMAL";
+        if db.pragma_update(None, "wal_autocheckpoint", 0).is_err() {
+            Self::stash_rw(path, db);
+            return;
+        }
+        if defer_sync && db.pragma_update(None, "synchronous", "OFF").is_err() {
+            let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+            Self::stash_rw(path, db);
+            return;
+        }
+        let wal_path = format!("{path}-wal");
+        let had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+        let committed = {
+            if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                let pre_state = (!had_prior_wal)
+                    .then(|| Self::sqlite_structural_state(&tx))
+                    .flatten();
+                let write_ok = Self::write_gc_clean_on(&tx, snap, removed_count, stamp).is_ok();
+                let post_state = pre_state
+                    .is_some()
+                    .then(|| Self::sqlite_structural_state(&tx))
+                    .flatten();
+                let structural_unchanged = pre_state.is_some() && pre_state == post_state;
+                if write_ok && tx.commit().is_ok() {
+                    Some(structural_unchanged)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(structural_unchanged) = committed {
+            Self::checkpoint_rebuildable_markers(
+                &path,
+                &db,
+                defer_sync,
+                had_prior_wal,
+                structural_unchanged,
+            );
+        } else if defer_sync {
+            let _ = db.pragma_update(None, "synchronous", "NORMAL");
+        }
+        let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+        Self::stash_rw(path, db);
+    }
+
+    fn record_prefetch_stamp(&self, local_commit: &str, pack_sig: &str) {
+        let Ok(Some((path, mut db))) = self.db_rw() else {
+            return;
+        };
+        let defer_sync = store_sync_mode() == "NORMAL";
+        if db.pragma_update(None, "wal_autocheckpoint", 0).is_err() {
+            Self::stash_rw(path, db);
+            return;
+        }
+        if defer_sync && db.pragma_update(None, "synchronous", "OFF").is_err() {
+            let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+            Self::stash_rw(path, db);
+            return;
+        }
+        let wal_path = format!("{path}-wal");
+        let had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+        let committed = {
+            if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                let pre_state = (!had_prior_wal)
+                    .then(|| Self::sqlite_structural_state(&tx))
+                    .flatten();
+                let has_table = tx
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vci_prefetch_stamp'",
+                        [],
+                        |_| Ok(()),
+                    )
+                    .is_ok();
+                let write_ok = (has_table || Self::prefetch_stamp_schema(&tx).is_ok())
+                    && tx.execute("DELETE FROM vci_prefetch_stamp", []).is_ok()
+                    && tx
+                        .execute(
+                            "INSERT INTO vci_prefetch_stamp (local_commit, pack_sig) VALUES (?1, ?2)",
+                            rusqlite::params![local_commit, pack_sig],
+                        )
+                        .is_ok();
+                let post_state = pre_state
+                    .is_some()
+                    .then(|| Self::sqlite_structural_state(&tx))
+                    .flatten();
+                let structural_unchanged = pre_state.is_some() && pre_state == post_state;
+                if write_ok && tx.commit().is_ok() {
+                    Some(structural_unchanged)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(structural_unchanged) = committed {
+            Self::checkpoint_rebuildable_markers(
+                &path,
+                &db,
+                defer_sync,
+                had_prior_wal,
+                structural_unchanged,
+            );
+        } else if defer_sync {
+            let _ = db.pragma_update(None, "synchronous", "NORMAL");
+        }
+        let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+        Self::stash_rw(path, db);
     }
 
     fn prefetch_stamp_schema(db: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -7728,8 +8930,6 @@ impl<'a> AttestStore<'a> {
             (true, Some(c)) => c,
             _ => reader.choose_candidates_bulk(&wanted, &choose)?,
         };
-        drop(reader);
-        part("choose the candidates");
         // A small store's later rounds are mostly the wait for the next
         // `git fetch`. Those blobs ride beside the envelopes when there
         // are few of them; a failure leaves them for the rounds below.
@@ -7742,6 +8942,67 @@ impl<'a> AttestStore<'a> {
             })
             .count();
         let prefetch_rest = rest > 0 && rest <= PREFETCH_MANIFESTS_AND_OBJECTS_MAX;
+        // When `rest > PREFETCH_MANIFESTS_AND_OBJECTS_MAX`, predict the exact
+        // format-3 objects (`hdr`, `tables`, `shape`, `state`) named by the
+        // chosen candidates' `(hint, signer)` families via `vci:run-object:`
+        // links in SQLite so Round 1 fetches both envelopes AND their objects
+        // in ONE coalesced promisor pack instead of two sequential fetches.
+        let mut predicted_objects: HashSet<String> = HashSet::new();
+        let budget = BESIDE_COALESCE_MAX.saturating_sub(objects.len());
+        if !prefetch_rest
+            && budget > 0
+            && !chosen_keys.is_empty()
+            && ctx
+                .promised
+                .iter()
+                .any(|k| k.target_type == TargetType::Project && parse_object_key(&k.key).is_some())
+            && let Ok(Some((_, db))) = reader.borrow_db()
+        {
+            let mut families: HashSet<(String, &str)> = HashSet::new();
+            for (_, _, k) in &chosen_keys {
+                if let Some((_, signer, _)) = parse_key(k)
+                    && let Some(h) = parse_key_hint(k)
+                {
+                    families.insert((vci_store::hint_segment(&h), signer));
+                    if families.len() >= 64 {
+                        break;
+                    }
+                }
+            }
+            if !families.is_empty()
+                && let Ok(mut stmt) = db.prepare_cached(
+                    "SELECT key FROM metadata \
+                     WHERE target_type = ?1 AND target_value = '' \
+                       AND key >= ?2 AND key < ?3 AND value_type = 'string'",
+                )
+            {
+                let project_ty = TargetType::Project.as_str();
+                'fam: for (seg, signer) in families {
+                    let prefix = format!("{}:{seg}:{signer}:", vci_store::RUN_OBJECT_PREFIX);
+                    let Some(upper) = prefix_upper(&prefix) else {
+                        continue;
+                    };
+                    if let Ok(rows) = stmt
+                        .query_map(rusqlite::params![project_ty, prefix, upper], |r| {
+                            r.get::<_, String>(0)
+                        })
+                    {
+                        for row in rows.flatten() {
+                            if let Some((_, _, _, id)) = vci_store::parse_run_object_key(&row)
+                                && !objects.contains(id)
+                            {
+                                predicted_objects.insert(id.to_owned());
+                                if predicted_objects.len() >= budget {
+                                    break 'fam;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(reader);
+        part("choose the candidates");
         let wanted_ref: HashSet<(&str, &str, &str)> = wanted
             .iter()
             .map(|(tt, tv, tk)| (tt.as_str(), tv.as_str(), tk.as_str()))
@@ -7767,7 +9028,9 @@ impl<'a> AttestStore<'a> {
                     && ((prefetch_rest
                         && (parse_manifest_key(&k.key).is_some()
                             || parse_object_key(&k.key).is_some()))
-                        || parse_object_key(&k.key).is_some_and(|(_, id)| objects.contains(id)))
+                        || parse_object_key(&k.key).is_some_and(|(_, id)| {
+                            objects.contains(id) || predicted_objects.contains(id)
+                        }))
             },
             |k| {
                 parse_key(&k.key).is_some_and(|(tk, _, _)| {
@@ -8630,23 +9893,27 @@ impl<'a> AttestStore<'a> {
             && let Some((path, db)) = self.db_rw_keeping_ro()?
         {
             // Resolving `is_promised = 0` for blobs already written into
-            // `objects/pack` is a rebuildable cache update: commit under
-            // `wal_autocheckpoint = 0; synchronous = OFF`, restore defaults,
-            // and stash the RW connection so an immediately following write
-            // batch (e.g. `vci prune`) reuses the same connection and flushes
-            // everything in one `wal_checkpoint(TRUNCATE)`. If no batch
-            // follows, dropping `Repo` closes the stashed connection and
-            // SQLite's close-checkpoint truncates the WAL cleanly.
+            // `objects/pack` is a rebuildable cache update: clear
+            // `promised_commit = NULL` alongside setting `value = oid` (same
+            // 40-byte payload size, avoiding B-tree page splits), commit under
+            // `wal_autocheckpoint = 0; synchronous = OFF`, and immediately run
+            // `checkpoint_rebuildable_markers` so `-wal` stays at `0 B` with
+            // zero close-checkpoint fsyncs when structural state is unchanged.
             let restore_sync = store_sync_mode() == "NORMAL";
             if restore_sync {
                 let _ =
                     db.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF;");
             }
+            let wal_path = format!("{path}-wal");
+            let had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
             let tx = db.unchecked_transaction().map_err(|e| sql_err(&path, e))?;
+            let pre_state = (!had_prior_wal)
+                .then(|| Self::sqlite_structural_state(&tx))
+                .flatten();
             {
                 let mut stmt = tx
                     .prepare_cached(
-                        "UPDATE metadata SET value = ?4, value_type = 'string', is_git_ref = 1, is_promised = 0
+                        "UPDATE metadata SET value = ?4, value_type = 'string', is_git_ref = 1, is_promised = 0, promised_commit = NULL
                          WHERE target_type = ?1 AND target_value = ?2 AND key = ?3 AND is_promised = 1",
                     )
                     .map_err(|e| sql_err(&path, e))?;
@@ -8666,13 +9933,25 @@ impl<'a> AttestStore<'a> {
                     }
                 }
             }
+            let post_state = pre_state
+                .is_some()
+                .then(|| Self::sqlite_structural_state(&tx))
+                .flatten();
+            let structural_unchanged = pre_state.is_some() && pre_state == post_state;
             tx.commit().map_err(|e| sql_err(&path, e))?;
             invalidate_hydrate_cache(Some(&path));
-            if restore_sync {
-                let _ = db.execute_batch(
-                    "PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000;",
-                );
-            }
+            Self::checkpoint_rebuildable_markers(
+                &path,
+                &db,
+                restore_sync,
+                had_prior_wal,
+                structural_unchanged,
+            );
+            let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
             Self::stash_rw(path, db);
         }
         let resolved: Vec<Key> = resolve.iter().map(|(k, _)| (*k).clone()).collect();
@@ -10845,7 +12124,8 @@ impl<'a> AttestStore<'a> {
                 .then(|| Self::sqlite_structural_state(&tx))
                 .flatten();
             let _ = tx.execute(
-                "UPDATE sync_state SET last_materialized = MAX(COALESCE(last_materialized, 0), ?1) WHERE id = 1",
+                "INSERT INTO sync_state (id, last_materialized) VALUES (1, MAX(0, ?1)) \
+                 ON CONFLICT(id) DO UPDATE SET last_materialized = MAX(COALESCE(sync_state.last_materialized, 0), excluded.last_materialized)",
                 [serialized_at],
             );
             if let Some(now) = new_oid {
@@ -12929,11 +14209,9 @@ impl<'a> AttestStore<'a> {
             return Ok((snap.as_ref().clone(), None));
         }
         let owned_listing: Option<Vec<u8>>;
+        let mut from_cache = false;
         let (tree, listing): (String, &[u8]) = match preloaded {
             Some((tree, listing)) => {
-                if persist_listing {
-                    self.store_tree_listing(commit, tree, listing);
-                }
                 owned_listing = None;
                 (tree.to_owned(), listing)
             }
@@ -12943,22 +14221,19 @@ impl<'a> AttestStore<'a> {
                 // the difference between the two (2.7.31: `ls-tree -r` of vex's
                 // 50,000 entries took about a second on every fetch; the entries
                 // that change between two fetches are a few hundred).
-                let l = match self.cached_tree_listing(commit, &tree, persist_listing) {
-                    Some(l) => l,
-                    None => {
-                        let l = match crate::gix_read::ls_tree_recursive(self.repo.root(), &tree) {
-                            Some(l) => l,
-                            None => self
-                                .repo
-                                .git()
-                                .args(["ls-tree", "-r", "-z", "--full-tree", &tree])
-                                .run()?,
-                        };
-                        if persist_listing {
-                            self.store_tree_listing(commit, &tree, &l);
-                        }
+                let l = match self.cached_tree_listing(commit, &tree, false) {
+                    Some(l) => {
+                        from_cache = true;
                         l
                     }
+                    None => match crate::gix_read::ls_tree_recursive(self.repo.root(), &tree) {
+                        Some(l) => l,
+                        None => self
+                            .repo
+                            .git()
+                            .args(["ls-tree", "-r", "-z", "--full-tree", &tree])
+                            .run()?,
+                    },
                 };
                 owned_listing = Some(l);
                 (tree, owned_listing.as_deref().unwrap_or(&[]))
@@ -13195,6 +14470,12 @@ impl<'a> AttestStore<'a> {
             clean_tree,
         };
         remember_snapshot(self.repo.root(), commit, &snap);
+        if persist_listing {
+            let clean = snapshot_keys_is_all_clean(&snap);
+            if !from_cache || clean {
+                self.store_tree_listing(commit, &tree_for_defer, listing, clean);
+            }
+        }
         let deferred = if !persist_listing {
             owned_listing.map(|l| (commit.to_owned(), tree_for_defer, l))
         } else {
@@ -13337,7 +14618,7 @@ impl<'a> AttestStore<'a> {
         };
         let out = Self::patch_tree_listing(&listing, &raw)?;
         if persist {
-            self.store_tree_listing(commit, tree, &out);
+            self.store_tree_listing(commit, tree, &out, false);
         }
         Some(out)
     }
@@ -13348,14 +14629,16 @@ impl<'a> AttestStore<'a> {
     /// `TREE_CACHE_MAX_BEHIND` commits of `tip`, a successful local-only
     /// `diff_trees_raw(&at_tree, &tip_tree)` visits every added/modified
     /// subtree in `tip_tree` while every unchanged subtree is already complete
-    /// via `at_commit`. Returns `(tip_tree, patched_listing, listing_fresh)`
-    /// where `listing_fresh` is true when `vci_tree_listing` is within half of
-    /// `TREE_CACHE_MAX_BEHIND` commits of `tip`.
+    /// via `at_commit`. Returns `(tip_tree, patched_listing, listing_fresh,
+    /// diff_clean)` where `listing_fresh` is true when `vci_tree_listing` is
+    /// within half of `TREE_CACHE_MAX_BEHIND` commits of `tip`, and
+    /// `diff_clean` is true when `at_tree` was marked `ALL_CLEAN` and the
+    /// incremental diff `at_tree..tip_tree` preserved `ALL_CLEAN`.
     fn try_complete_tip_from_cached_listing(
         &self,
         tip: &str,
         deferred_local_complete: Option<&str>,
-    ) -> Option<(String, Vec<u8>, bool)> {
+    ) -> Option<(String, Vec<u8>, bool, bool)> {
         let (_, db) = self.db_ro().ok()??;
         let (at_commit, at_tree, listing): (String, String, Vec<u8>) = db
             .query_row(
@@ -13364,6 +14647,7 @@ impl<'a> AttestStore<'a> {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok()?;
+        let base_clean = Self::is_listing_marked_clean(&db, &at_tree);
         drop(db);
         if !is_oid(&at_tree) || listing.is_empty() {
             return None;
@@ -13375,7 +14659,7 @@ impl<'a> AttestStore<'a> {
         }
         let tip_tree = crate::gix_read::commit_tree(self.repo.root(), tip)??;
         if at_tree == tip_tree {
-            return Some((tip_tree, listing, true));
+            return Some((tip_tree, listing, true, base_clean));
         }
         let behind = crate::gix_read::rev_list_count_range(
             self.repo.root(),
@@ -13388,12 +14672,47 @@ impl<'a> AttestStore<'a> {
         }
         let raw = crate::gix_read::diff_trees_raw(self.repo.root(), Some(&at_tree), &tip_tree)?;
         let patched = Self::patch_tree_listing(&listing, &raw)?;
-        Some((tip_tree, patched, behind <= TREE_CACHE_MAX_BEHIND / 2))
+        let diff_clean = base_clean && verify_diff_clean(&patched, &raw);
+        Some((
+            tip_tree,
+            patched,
+            behind <= TREE_CACHE_MAX_BEHIND / 2,
+            diff_clean,
+        ))
+    }
+
+    fn is_listing_marked_clean(db: &rusqlite::Connection, tree: &str) -> bool {
+        db.query_row(
+            "SELECT clean FROM vci_tree_listing_flags WHERE tree = ?1 LIMIT 1",
+            [tree],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+            == Some(1)
+    }
+
+    fn save_listing_clean_flag(tx: &rusqlite::Connection, tree: &str, clean: bool) {
+        if tx
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS vci_tree_listing_flags (
+                   tree TEXT NOT NULL, clean INTEGER NOT NULL);",
+            )
+            .is_err()
+        {
+            return;
+        }
+        let _ = tx.execute("DELETE FROM vci_tree_listing_flags", []);
+        if clean {
+            let _ = tx.execute(
+                "INSERT INTO vci_tree_listing_flags (tree, clean) VALUES (?1, 1)",
+                [tree],
+            );
+        }
     }
 
     /// Keep `tree`'s (`commit`'s) `ls-tree -r -z` listing in the store (see
     /// [`AttestStore::cached_tree_listing`]), replacing the one kept.
-    fn store_tree_listing(&self, commit: &str, tree: &str, listing: &[u8]) {
+    fn store_tree_listing(&self, commit: &str, tree: &str, listing: &[u8], clean: bool) {
         let Ok(Some((_, mut db))) = self.db_rw() else {
             return;
         };
@@ -13413,6 +14732,7 @@ impl<'a> AttestStore<'a> {
                 "INSERT INTO vci_tree_listing (commit_id, tree, listing) VALUES (?1, ?2, ?3)",
                 rusqlite::params![commit, tree, listing],
             );
+            Self::save_listing_clean_flag(&tx, tree, clean);
             let _ = tx.commit();
         }
     }
@@ -13712,7 +15032,8 @@ impl<'a> AttestStore<'a> {
                     }
                     if prior_state_empty && can_mark_materialized {
                         let _ = tx.execute(
-                            "UPDATE sync_state SET last_materialized = ?1 WHERE id = 1",
+                            "INSERT INTO sync_state (id, last_materialized) VALUES (1, ?1) \
+                             ON CONFLICT(id) DO UPDATE SET last_materialized = excluded.last_materialized",
                             [cover_ts],
                         );
                     }
@@ -14358,9 +15679,9 @@ impl<'a> AttestStore<'a> {
         let tx = db.transaction().map_err(e)?;
         if restore {
             tx.execute(
-                "UPDATE sync_state SET last_materialized =
-                     (SELECT marker FROM vci_serialize_pending WHERE id = 1)
-                 WHERE id = 1 AND EXISTS (SELECT 1 FROM vci_serialize_pending WHERE id = 1)",
+                "INSERT INTO sync_state (id, last_materialized)
+                 SELECT 1, marker FROM vci_serialize_pending WHERE id = 1
+                 ON CONFLICT(id) DO UPDATE SET last_materialized = excluded.last_materialized",
                 [],
             )
             .map_err(e)?;
@@ -14430,10 +15751,10 @@ impl<'a> AttestStore<'a> {
         };
         let tx = db.transaction().map_err(e)?;
         tx.execute(
-            "UPDATE sync_state SET last_materialized = CASE
-                 WHEN ?1 IS NULL OR last_materialized IS NULL THEN NULL
-                 ELSE min(last_materialized, ?1) END
-             WHERE id = 1",
+            "INSERT INTO sync_state (id, last_materialized) VALUES (1, NULL)
+             ON CONFLICT(id) DO UPDATE SET last_materialized = CASE
+                 WHEN ?1 IS NULL OR sync_state.last_materialized IS NULL THEN NULL
+                 ELSE min(sync_state.last_materialized, ?1) END",
             [marker],
         )
         .map_err(e)?;
@@ -14636,12 +15957,23 @@ impl<'a> AttestStore<'a> {
             } else {
                 // `prev` exists, `last_materialized` is NULL: compute the exact
                 // minimal diff of `metadata` + `tombstones` against `prev`'s
-                // snapshot in-process, failing closed to `git-meta` on any
-                // foreign/non-canonical tree entries, non-string values,
-                // missing promised values, or genuine value drops without a
-                // deletion record.
-                let all_tombstones = Self::ro_all_tombstones(&db, &db_path)?;
-                let mut all_rows: BTreeMap<Key, MetaRow> = BTreeMap::new();
+                // tree listing in ONE streaming pass (reusing `vci_tree_listing`
+                // directly without allocating a 6-collection `KeySnapshot`),
+                // failing closed to `git-meta` on any foreign/non-canonical
+                // tree entries, non-string values, missing promised values, or
+                // genuine value drops without a deletion record.
+                let cached_listing_row: Option<(String, String, Vec<u8>)> = db
+                    .query_row(
+                        "SELECT commit_id, tree, listing FROM vci_tree_listing LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .ok();
+                let mut all_tombstones: HashMap<MetaKey, (Tombstone, bool)> = HashMap::new();
+                for (k, t) in Self::ro_all_tombstones(&db, &db_path)? {
+                    all_tombstones.insert((k.target_type, k.target_value, k.key), (t, false));
+                }
+                let mut all_rows: HashMap<MetaKey, (String, i64, i64, bool)> = HashMap::new();
                 let mut stmt = db
                     .prepare(
                         "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised \
@@ -14670,108 +16002,203 @@ impl<'a> AttestStore<'a> {
                     if vt != "string" || (promised == 0 && git_ref != 0 && !is_oid(&value)) {
                         return Ok(None);
                     }
-                    all_rows.insert(
-                        Key {
-                            target_type: tt,
-                            target_value: tv,
-                            key,
-                        },
-                        (value, vt, git_ref, promised),
-                    );
+                    all_rows.insert((tt, tv, key), (value, git_ref, promised, false));
                 }
                 drop(stmt);
                 drop(db);
 
-                let before = self.snapshot_keys_deferred(prev_oid)?.0;
-                if !before.others.is_empty()
-                    || !before.bad.is_empty()
-                    || before.non_canonical.is_some()
-                {
-                    return Ok(None);
-                }
-                for (k, (_, _, _, promised)) in &all_rows {
-                    if *promised != 0 && !before.value_blobs.contains_key(k) {
-                        return Ok(None);
+                let prev_listing: Vec<u8> = match cached_listing_row {
+                    Some((c, _t, l)) if c == prev_oid && !l.is_empty() => l,
+                    other => {
+                        let prev_tree = self.commit_tree_oid(prev_oid)?;
+                        match other {
+                            Some((_c, t, l)) if t == prev_tree && !l.is_empty() => l,
+                            _ => match self.cached_tree_listing(prev_oid, &prev_tree, false) {
+                                Some(l) => l,
+                                None => match crate::gix_read::ls_tree_recursive(
+                                    self.repo.root(),
+                                    &prev_tree,
+                                ) {
+                                    Some(l) => l,
+                                    None => self
+                                        .repo
+                                        .git()
+                                        .args(["ls-tree", "-r", "-z", "--full-tree", &prev_tree])
+                                        .run()?,
+                                },
+                            },
+                        }
                     }
-                }
-                for k in &before.values {
-                    if !all_rows.contains_key(k) && !all_tombstones.contains_key(k) {
-                        return Ok(None);
-                    }
-                }
+                };
+
                 let is_sha1 = prev_oid.len() == 40;
-                for (k, (value, _, git_ref, promised)) in &all_rows {
-                    if *promised != 0 {
-                        continue;
+                let mut parts: Vec<&str> = Vec::with_capacity(8);
+                let mut key_buf = String::with_capacity(96);
+                let mut target_base_cache: HashMap<(TargetType, String), String> = HashMap::new();
+                let mut tomb_hash_memo: HashMap<(i64, String), Option<String>> = HashMap::new();
+
+                for (mode, kind, oid_bytes, raw_path) in iter_ls_tree(&prev_listing) {
+                    if kind != b"blob" || mode != b"100644" {
+                        return Ok(None);
                     }
-                    if *git_ref != 0 {
-                        if before.value_blobs.get(k).map(String::as_str) != Some(value.as_str()) {
-                            let Some((vpath, _)) =
-                                target_paths(&k.target_type, &k.target_value, &k.key)
-                            else {
+                    let Ok(oid_str) = std::str::from_utf8(oid_bytes) else {
+                        return Ok(None);
+                    };
+                    if !is_oid(oid_str) {
+                        return Ok(None);
+                    }
+                    let Ok(p) = std::str::from_utf8(raw_path) else {
+                        return Ok(None);
+                    };
+                    parts.clear();
+                    parts.extend(p.split('/'));
+                    let Ok((ty, value, key_parts)) = parse_path_parts(&parts) else {
+                        return Ok(None);
+                    };
+                    if !valid_target(&ty, &value) {
+                        return Ok(None);
+                    }
+                    let Some(is_tomb) = classify_key_parts_into(key_parts, &mut key_buf) else {
+                        return Ok(None);
+                    };
+                    let rest = match strip_canonical_target_prefix(&ty, &value, p) {
+                        Some(r) => r,
+                        None => {
+                            let base_str = target_base_cache
+                                .entry((ty.clone(), value.clone()))
+                                .or_insert_with(|| {
+                                    let target = Key {
+                                        target_type: ty.clone(),
+                                        target_value: value.clone(),
+                                        key: String::new(),
+                                    }
+                                    .to_target();
+                                    let mut s = git_meta_lib::tree_paths::tree_base_path(&target);
+                                    s.push('/');
+                                    s
+                                });
+                            let Some(r) = p.strip_prefix(base_str.as_str()) else {
                                 return Ok(None);
                             };
-                            by_oid.push((vpath, value.clone()));
+                            r
                         }
+                    };
+                    let is_canon = if is_tomb {
+                        rest.strip_prefix("__tombstones/")
+                            .and_then(|r| r.strip_suffix("/__deleted"))
+                            .is_some_and(|seg| {
+                                matches_key_segments(seg, &key_buf)
+                                    && git_meta_lib::types::validate_key(&key_buf).is_ok()
+                            })
+                    } else {
+                        rest.strip_suffix("/__value").is_some_and(|seg| {
+                            matches_key_segments(seg, &key_buf)
+                                && git_meta_lib::types::validate_key(&key_buf).is_ok()
+                        })
+                    };
+                    if !is_canon {
+                        let target = Key {
+                            target_type: ty.clone(),
+                            target_value: value.clone(),
+                            key: String::new(),
+                        }
+                        .to_target();
+                        let canonical = if is_tomb {
+                            git_meta_lib::tree_paths::tombstone_path(&target, &key_buf).ok()
+                        } else {
+                            git_meta_lib::tree_paths::tree_path(&target, &key_buf).ok()
+                        };
+                        if canonical.as_deref() != Some(p) {
+                            return Ok(None);
+                        }
+                    }
+
+                    let lookup = (ty, value, key_buf.clone());
+                    if !is_tomb {
+                        if let Some((row_val, git_ref, promised, seen)) = all_rows.get_mut(&lookup)
+                        {
+                            *seen = true;
+                            if *promised == 0 {
+                                if *git_ref != 0 {
+                                    if row_val.as_str() != oid_str {
+                                        by_oid.push((p.to_owned(), row_val.clone()));
+                                    }
+                                } else {
+                                    let raw = serde_json::from_str::<String>(row_val)
+                                        .unwrap_or_else(|_| row_val.clone());
+                                    let same = is_sha1
+                                        && gix::objs::compute_hash(
+                                            gix::hash::Kind::Sha1,
+                                            gix::objs::Kind::Blob,
+                                            raw.as_bytes(),
+                                        )
+                                        .ok()
+                                        .is_some_and(|id| oid_hex_eq(id, oid_str));
+                                    if !same {
+                                        by_bytes.push((p.to_owned(), raw.into_bytes()));
+                                    }
+                                }
+                            }
+                        } else if !all_tombstones.contains_key(&lookup) {
+                            // Genuine value drop without a deletion record: fail closed.
+                            return Ok(None);
+                        } else {
+                            removed.push(p.to_owned());
+                        }
+                    } else if let Some((t, seen)) = all_tombstones.get_mut(&lookup) {
+                        *seen = true;
+                        let same = if is_sha1 {
+                            let cached = tomb_hash_memo
+                                .entry((t.timestamp, t.email.clone()))
+                                .or_insert_with(|| tombstone_blob_id(t, prev_oid));
+                            cached.as_deref() == Some(oid_str)
+                        } else {
+                            tombstone_blob_id(t, prev_oid).as_deref() == Some(oid_str)
+                        };
+                        if !same {
+                            let Ok(bytes) = serde_json::to_vec(t) else {
+                                return Ok(None);
+                            };
+                            by_bytes.push((p.to_owned(), bytes));
+                        }
+                    } else {
+                        removed.push(p.to_owned());
+                    }
+                }
+
+                for ((tt, tv, key), (value, git_ref, promised, seen)) in &all_rows {
+                    if *seen {
+                        continue;
+                    }
+                    if *promised != 0 {
+                        return Ok(None);
+                    }
+                    let Some((vpath, _)) = target_paths(tt, tv, key) else {
+                        return Ok(None);
+                    };
+                    if *git_ref != 0 {
+                        by_oid.push((vpath, value.clone()));
                     } else {
                         let raw =
                             serde_json::from_str::<String>(value).unwrap_or_else(|_| value.clone());
-                        let same = is_sha1
-                            && before.value_blobs.get(k).is_some_and(|expected_hex| {
-                                gix::objs::compute_hash(
-                                    gix::hash::Kind::Sha1,
-                                    gix::objs::Kind::Blob,
-                                    raw.as_bytes(),
-                                )
-                                .ok()
-                                .is_some_and(|id| oid_hex_eq(id, expected_hex))
-                            });
-                        if !same {
-                            let Some((vpath, _)) =
-                                target_paths(&k.target_type, &k.target_value, &k.key)
-                            else {
-                                return Ok(None);
-                            };
-                            by_bytes.push((vpath, raw.into_bytes()));
-                        }
+                        by_bytes.push((vpath, raw.into_bytes()));
                     }
                 }
-                for k in &before.values {
-                    if !all_rows.contains_key(k) {
-                        let Some((vpath, _)) =
-                            target_paths(&k.target_type, &k.target_value, &k.key)
-                        else {
-                            return Ok(None);
-                        };
-                        removed.push(vpath);
+                for ((tt, tv, key), (t, seen)) in &all_tombstones {
+                    if *seen {
+                        continue;
                     }
+                    let Ok(bytes) = serde_json::to_vec(t) else {
+                        return Ok(None);
+                    };
+                    let Some((_, dpath)) = target_paths(tt, tv, key) else {
+                        return Ok(None);
+                    };
+                    by_bytes.push((dpath, bytes));
                 }
-                for (k, t) in &all_tombstones {
-                    let same = tombstone_blob_id(t, prev_oid).is_some_and(|oid| {
-                        before.tombstone_blobs.get(k).map(String::as_str) == Some(oid.as_str())
-                    });
-                    if !same {
-                        let Ok(bytes) = serde_json::to_vec(t) else {
-                            return Ok(None);
-                        };
-                        let Some((_, dpath)) =
-                            target_paths(&k.target_type, &k.target_value, &k.key)
-                        else {
-                            return Ok(None);
-                        };
-                        by_bytes.push((dpath, bytes));
-                    }
-                }
-                for k in &before.tombstones {
-                    if !all_tombstones.contains_key(k) {
-                        let Some((_, dpath)) =
-                            target_paths(&k.target_type, &k.target_value, &k.key)
-                        else {
-                            return Ok(None);
-                        };
-                        removed.push(dpath);
-                    }
-                }
+                by_oid.sort_by(|a, b| a.0.cmp(&b.0));
+                by_bytes.sort_by(|a, b| a.0.cmp(&b.0));
+                removed.sort();
                 if by_oid.is_empty() && by_bytes.is_empty() && removed.is_empty() {
                     return Ok(Some((0, now, None, log_rowid)));
                 }
@@ -15881,6 +17308,7 @@ impl<'a> AttestStore<'a> {
             fetched_tip = self.read_ref(&tracking)?;
         }
         let mut preloaded_listing_fresh = false;
+        let mut preloaded_listing_clean = false;
         // Verify tip tree completeness; if `try_cold_fetch` already decoded
         // the tip pack's complete tree in memory, reuse it directly without
         // reopening the ODB or re-walking the tree.
@@ -15893,11 +17321,12 @@ impl<'a> AttestStore<'a> {
             if deferred_local_complete.as_deref() == Some(tip.as_str()) || self.known_complete(&tip)
             {
                 tip_complete = true;
-            } else if let Some((tree, listing, fresh)) =
+            } else if let Some((tree, listing, fresh, clean)) =
                 self.try_complete_tip_from_cached_listing(&tip, deferred_local_complete.as_deref())
             {
                 preloaded_listing = Some((tip, tree, listing));
                 preloaded_listing_fresh = fresh;
+                preloaded_listing_clean = clean;
                 tip_complete = true;
             } else if let Some((tree, listing)) =
                 crate::gix_read::commit_ls_tree_recursive(self.repo.root(), &tip)
@@ -15936,7 +17365,7 @@ impl<'a> AttestStore<'a> {
             ));
         }
         let mut session: Option<Session> = None;
-        let mut tip_snap: Option<KeySnapshot> = None;
+        let mut tip_snap: Option<TipKeys> = None;
         let mut deferred_listing: Option<(String, String, Vec<u8>)> = None;
         let mut deferred_listing_fresh = false;
         let raw_tip = if found { fetched_tip } else { None };
@@ -15956,109 +17385,146 @@ impl<'a> AttestStore<'a> {
             && let Some(tip) = raw_tip.clone()
         {
             let t = std::time::Instant::now();
-            let snap = {
-                let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.snapshot_keys");
-                let pre = preloaded_listing
-                    .take()
-                    .and_then(|(c, tree, listing)| (c == tip).then_some((tree, listing)));
-                if !side {
-                    // Defer `vci_tree_listing` persistence so `materialize_lazy`
-                    // either writes it inside `mark_values_gated`'s single
-                    // SQLite txn or skips the rewrite when the cached listing
-                    // is already fresh.
-                    match pre {
-                        Some((tree, listing)) => {
-                            let (snap, _) = self.snapshot_keys_with_preloaded(
-                                &tip,
-                                Some((tree.as_str(), listing.as_slice())),
-                                false,
-                            )?;
-                            deferred_listing = Some((tip.clone(), tree, listing));
-                            deferred_listing_fresh = preloaded_listing_fresh;
-                            snap
-                        }
-                        None => {
-                            let (snap, def) =
-                                self.snapshot_keys_with_preloaded(&tip, None, false)?;
-                            deferred_listing = def;
-                            snap
-                        }
+            let pre = preloaded_listing
+                .take()
+                .and_then(|(c, tree, listing)| (c == tip).then_some((tree, listing)));
+            // On a warm non-side fetch without lookahead, skip constructing the
+            // 6-collection `KeySnapshot` when `try_complete_tip_from_cached_listing`
+            // proved `ALL_CLEAN` via `base_clean && verify_diff_clean` (O(|diff|))
+            // or a fast zero-alloc `listing_is_all_clean` pass confirms it.
+            // Fails closed to full `snapshot_keys_with_preloaded` on any bad,
+            // non-canonical, `Other`, filter/prune, or value+tombstone entry.
+            let clean_listing = if !side && !db_empty_before && ahead.is_none() {
+                match pre {
+                    Some((tree, listing))
+                        if preloaded_listing_clean || listing_is_all_clean(&listing) =>
+                    {
+                        deferred_listing_fresh = preloaded_listing_fresh;
+                        Some(TipKeys::CleanListing {
+                            commit: tip.clone(),
+                            tree,
+                            listing,
+                        })
                     }
-                } else {
-                    self.snapshot_keys_with_preloaded(
-                        &tip,
-                        pre.as_ref().map(|(t, l)| (t.as_str(), l.as_slice())),
-                        true,
-                    )?
-                    .0
+                    other => {
+                        // Put back `pre` via fallthrough below.
+                        preloaded_listing =
+                            other.map(|(tree, listing)| (tip.clone(), tree, listing));
+                        None
+                    }
                 }
+            } else {
+                preloaded_listing = pre.map(|(tree, listing)| (tip.clone(), tree, listing));
+                None
             };
-            step("list the tip's keys", t);
-            if let Some(clean) = &snap.clean_tree {
-                // Merge a copy of the tip without what git-meta cannot read:
-                // a commit on top of it, so a push stays a fast-forward. It is
-                // made the same way every time (same tree, parent, identity
-                // and date), so later fetches merge the same commit.
-                let commit_time = match crate::gix_read::commit_info(self.repo.root(), &tip) {
-                    Some(Some(info)) => Some(info.committer_time),
-                    _ => None,
-                };
-                let commit = match commit_time.and_then(|ts| {
-                    crate::gix_read::write_commit(
-                        self.repo.root(),
-                        clean,
-                        &[tip.as_str()],
-                        "vci: leave out entries git-meta cannot read\n",
-                        ts,
-                    )
-                }) {
-                    Some(c) => c,
-                    None => {
-                        let date = match commit_time {
-                            Some(ts) => format!("@{ts} +0000"),
-                            None => self
-                                .repo
-                                .git()
-                                .args(["log", "-1", "--format=@%ct +0000", &tip])
-                                .run_str()?,
-                        };
-                        let mut git = self.repo.git().args([
-                            "commit-tree",
-                            "--no-gpg-sign",
-                            clean,
-                            "-p",
-                            &tip,
-                            "-m",
-                            "vci: leave out entries git-meta cannot read",
-                        ]);
-                        for (k, v) in IDENTITY {
-                            git = git.env(k, v);
+            if let Some(clean_tip) = clean_listing {
+                step("list the tip's keys", t);
+                tip_snap = Some(clean_tip);
+            } else {
+                let snap = {
+                    let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.snapshot_keys");
+                    let pre = preloaded_listing
+                        .take()
+                        .and_then(|(c, tree, listing)| (c == tip).then_some((tree, listing)));
+                    if !side {
+                        // Defer `vci_tree_listing` persistence so `materialize_lazy`
+                        // either writes it inside `mark_values_gated`'s single
+                        // SQLite txn or skips the rewrite when the cached listing
+                        // is already fresh.
+                        match pre {
+                            Some((tree, listing)) => {
+                                let (snap, _) = self.snapshot_keys_with_preloaded(
+                                    &tip,
+                                    Some((tree.as_str(), listing.as_slice())),
+                                    false,
+                                )?;
+                                deferred_listing = Some((tip.clone(), tree, listing));
+                                deferred_listing_fresh = preloaded_listing_fresh;
+                                snap
+                            }
+                            None => {
+                                let (snap, def) =
+                                    self.snapshot_keys_with_preloaded(&tip, None, false)?;
+                                deferred_listing = def;
+                                snap
+                            }
                         }
-                        let git = git
-                            .env("GIT_AUTHOR_DATE", &date)
-                            .env("GIT_COMMITTER_DATE", &date);
-                        parse_oid(&git.run()?)?
+                    } else {
+                        self.snapshot_keys_with_preloaded(
+                            &tip,
+                            pre.as_ref().map(|(t, l)| (t.as_str(), l.as_slice())),
+                            true,
+                        )?
+                        .0
                     }
                 };
-                self.cas_ref(
-                    &tracking,
-                    Some(&commit),
-                    &tip,
-                    "vci: sanitize fetched metadata",
-                )?;
-                sanitized_tip = Some(commit);
-                report.warn(format!(
-                    "ignored {} entr{} of {name}'s {remote_ref} that git-meta cannot read (first: {}); a vci push publishes the tree without them",
-                    snap.bad.len(),
-                    if snap.bad.len() == 1 { "y" } else { "ies" },
-                    snap.bad[0]
-                ));
+                step("list the tip's keys", t);
+                if let Some(clean) = &snap.clean_tree {
+                    // Merge a copy of the tip without what git-meta cannot read:
+                    // a commit on top of it, so a push stays a fast-forward. It is
+                    // made the same way every time (same tree, parent, identity
+                    // and date), so later fetches merge the same commit.
+                    let commit_time = match crate::gix_read::commit_info(self.repo.root(), &tip) {
+                        Some(Some(info)) => Some(info.committer_time),
+                        _ => None,
+                    };
+                    let commit = match commit_time.and_then(|ts| {
+                        crate::gix_read::write_commit(
+                            self.repo.root(),
+                            clean,
+                            &[tip.as_str()],
+                            "vci: leave out entries git-meta cannot read\n",
+                            ts,
+                        )
+                    }) {
+                        Some(c) => c,
+                        None => {
+                            let date = match commit_time {
+                                Some(ts) => format!("@{ts} +0000"),
+                                None => self
+                                    .repo
+                                    .git()
+                                    .args(["log", "-1", "--format=@%ct +0000", &tip])
+                                    .run_str()?,
+                            };
+                            let mut git = self.repo.git().args([
+                                "commit-tree",
+                                "--no-gpg-sign",
+                                clean,
+                                "-p",
+                                &tip,
+                                "-m",
+                                "vci: leave out entries git-meta cannot read",
+                            ]);
+                            for (k, v) in IDENTITY {
+                                git = git.env(k, v);
+                            }
+                            let git = git
+                                .env("GIT_AUTHOR_DATE", &date)
+                                .env("GIT_COMMITTER_DATE", &date);
+                            parse_oid(&git.run()?)?
+                        }
+                    };
+                    self.cas_ref(
+                        &tracking,
+                        Some(&commit),
+                        &tip,
+                        "vci: sanitize fetched metadata",
+                    )?;
+                    sanitized_tip = Some(commit);
+                    report.warn(format!(
+                        "ignored {} entr{} of {name}'s {remote_ref} that git-meta cannot read (first: {}); a vci push publishes the tree without them",
+                        snap.bad.len(),
+                        if snap.bad.len() == 1 { "y" } else { "ies" },
+                        snap.bad[0]
+                    ));
+                }
+                if !side && let Some((scope, ahead)) = ahead {
+                    let blobs = snap.value_blobs.clone();
+                    scope.spawn(move || self.download_ahead(name, ahead, &blobs));
+                }
+                tip_snap = Some(TipKeys::Full(snap));
             }
-            if !side && let Some((scope, ahead)) = ahead {
-                let blobs = snap.value_blobs.clone();
-                scope.spawn(move || self.download_ahead(name, ahead, &blobs));
-            }
-            tip_snap = Some(snap);
         }
         let full = std::env::var_os("VCI_MATERIALIZE").is_some_and(|v| v == "full");
         let tip_now_pre = if found {
@@ -16072,7 +17538,7 @@ impl<'a> AttestStore<'a> {
             && !unchanged
             && db_empty_before
             && !full
-            && let (Some(local_oid), Some(tip_oid), Some(snap)) =
+            && let (Some(local_oid), Some(tip_oid), Some(TipKeys::Full(snap))) =
                 (local_initial.as_deref(), tip_now_pre, tip_snap.as_ref())
         {
             self.cold_ancestor_ff_check(local_oid, tip_oid, snap)
@@ -16229,7 +17695,7 @@ impl<'a> AttestStore<'a> {
                 let t = std::time::Instant::now();
                 let snap = self.snapshot_keys(tip)?;
                 step("list the tip's keys", t);
-                tip_snap = Some(snap);
+                tip_snap = Some(TipKeys::Full(snap));
             }
             // The merge from paths knows what it dropped; only git-meta's
             // full merge needs the store's attestation keys listed before
@@ -16290,7 +17756,8 @@ impl<'a> AttestStore<'a> {
                     let listing_ref = deferred_listing
                         .as_ref()
                         .filter(|(c, _, _)| c == tip)
-                        .map(|(c, t, l)| (c.as_str(), t.as_str(), l.as_slice()));
+                        .map(|(c, t, l)| (c.as_str(), t.as_str(), l.as_slice()))
+                        .or_else(|| snap.as_listing_for(tip));
                     match self.materialize_lazy(
                         &mut session,
                         name,
@@ -16377,7 +17844,8 @@ impl<'a> AttestStore<'a> {
                     let listing_ref = deferred_listing
                         .as_ref()
                         .filter(|(c, _, _)| c == tip)
-                        .map(|(c, t, l)| (c.as_str(), t.as_str(), l.as_slice()));
+                        .map(|(c, t, l)| (c.as_str(), t.as_str(), l.as_slice()))
+                        .or_else(|| snap.as_listing_for(tip));
                     lazy = self
                         .materialize_lazy(
                             &mut session,
@@ -16403,8 +17871,16 @@ impl<'a> AttestStore<'a> {
             }
             let cold_ff_active = cold_ff.is_some();
             if lazy.is_none() {
+                let tip_clean = tip_snap.as_ref().is_some_and(TipKeys::is_all_clean);
                 if let Some((c, tree, listing)) = deferred_listing.take() {
-                    self.store_tree_listing(&c, &tree, &listing);
+                    self.store_tree_listing(&c, &tree, &listing, tip_clean);
+                } else if let Some(TipKeys::CleanListing {
+                    commit,
+                    tree,
+                    listing,
+                }) = &tip_snap
+                {
+                    self.store_tree_listing(commit, tree, listing, true);
                 }
                 if let Some(tip) = &tip_now {
                     let mut commits = vec![tip.clone()];
@@ -16485,18 +17961,12 @@ impl<'a> AttestStore<'a> {
             let mut restored_refs = 0usize;
             if !side && !skip_restore {
                 let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.restore_referenced");
-                let empty_blobs = BTreeMap::new();
-                let remote_manifest_blobs = tip_snap
-                    .as_ref()
-                    .map_or(&empty_blobs, |s| &s.manifest_blobs);
-                let remote_object_blobs =
-                    tip_snap.as_ref().map_or(&empty_blobs, |s| &s.object_blobs);
                 let back = self.restore_referenced_manifests(
                     &mut session,
                     name,
                     &manifests_before,
                     local_before.as_deref(),
-                    remote_manifest_blobs,
+                    tip_snap.as_ref(),
                 )?;
                 restored_refs += back;
                 if back > 0 {
@@ -16509,7 +17979,7 @@ impl<'a> AttestStore<'a> {
                     name,
                     &objects_before,
                     local_before.as_deref(),
-                    remote_object_blobs,
+                    tip_snap.as_ref(),
                 )?;
                 restored_refs += back;
                 if back > 0 {
@@ -16524,12 +17994,7 @@ impl<'a> AttestStore<'a> {
             // concurrent modifications, no restored refs, and no filter rules,
             // `local_ref` already holds every store row so re-serializing is a
             // guaranteed no-op.
-            let tip_has_filter = tip_snap.as_ref().is_some_and(|s| {
-                s.values.iter().any(|k| {
-                    k.target_type == TargetType::Project
-                        && (k.key == "meta:filter" || k.key == "local:meta:filter")
-                })
-            });
+            let tip_has_filter = tip_snap.as_ref().is_some_and(TipKeys::has_filter);
             let cold_db_synced_to_tip = lazy.is_none()
                 && !side
                 && db_empty_before
@@ -16604,12 +18069,13 @@ impl<'a> AttestStore<'a> {
                 (Some(m), _) => m.without_record,
                 (None, Some(before)) => {
                     let after = self.attestation_keys()?;
-                    let empty_deleted = BTreeSet::new();
-                    let remote_deleted =
-                        tip_snap.as_ref().map_or(&empty_deleted, |s| &s.tombstones);
                     before
                         .difference(&after)
-                        .filter(|k| !remote_deleted.contains(*k))
+                        .filter(|k| {
+                            !tip_snap
+                                .as_ref()
+                                .is_some_and(|s| s.tombstone_oid(k).is_some())
+                        })
                         .count()
                 }
                 (None, None) => 0,
@@ -16641,8 +18107,18 @@ impl<'a> AttestStore<'a> {
                 deferred_local_complete = None;
             }
         } else {
-            if !deferred_listing_fresh && let Some((c, tree, listing)) = deferred_listing.take() {
-                self.store_tree_listing(&c, &tree, &listing);
+            let tip_clean = tip_snap.as_ref().is_some_and(TipKeys::is_all_clean);
+            if !deferred_listing_fresh {
+                if let Some((c, tree, listing)) = deferred_listing.take() {
+                    self.store_tree_listing(&c, &tree, &listing, tip_clean);
+                } else if let Some(TipKeys::CleanListing {
+                    commit,
+                    tree,
+                    listing,
+                }) = &tip_snap
+                {
+                    self.store_tree_listing(commit, tree, listing, true);
+                }
             }
             if found
                 && !side
@@ -16679,14 +18155,9 @@ impl<'a> AttestStore<'a> {
             }
             step("restore values lost without a deletion record", t);
         }
-        let tip_has_settings_or_filter = tip_snap.as_ref().is_some_and(|s| {
-            s.values.iter().any(|k| {
-                k.target_type == TargetType::Project
-                    && (PRUNE_KEYS.contains(&k.key.as_str())
-                        || k.key == "meta:filter"
-                        || k.key == "local:meta:filter")
-            })
-        });
+        let tip_has_settings_or_filter = tip_snap
+            .as_ref()
+            .is_some_and(TipKeys::has_settings_or_filter);
         let t = std::time::Instant::now();
         if !cold_lazy_done || tip_has_settings_or_filter {
             let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.settings_warnings");
@@ -16694,19 +18165,16 @@ impl<'a> AttestStore<'a> {
         }
         step("settings warnings", t);
         let attestation_count = if cold_lazy_done {
-            tip_snap.as_ref().map(|s| {
-                s.values
-                    .iter()
-                    .filter(|k| parse_key(&k.key).is_some())
-                    .count()
-            })
+            tip_snap.as_ref().map(TipKeys::attestation_count)
         } else if !found && store_empty {
             Some(0)
         } else {
             None
         };
         let round_tip_snap = match (tip_now.as_ref(), tip_snap) {
-            (Some(t), Some(s)) if raw_tip.as_deref() == Some(t.as_str()) => Some((t.clone(), s)),
+            (Some(t), Some(s)) if raw_tip.as_deref() == Some(t.as_str()) => {
+                s.into_full_opt().map(|full| (t.clone(), full))
+            }
             _ => None,
         };
         let (tombstone_count, tombstone_min_ts) = if for_push && (!found || materialized) {
@@ -16792,6 +18260,8 @@ impl<'a> AttestStore<'a> {
             }
         }
         let mut chosen: BTreeSet<String> = BTreeSet::new();
+        let mut chosen_families: HashSet<(String, String)> = HashSet::new();
+        let mut chosen_hints: HashSet<String> = HashSet::new();
         for (cands, (target_type, target_value, _)) in by_unit.values().zip(by_unit.keys()) {
             let target = if *target_type == TargetType::Project {
                 Target::project()
@@ -16817,17 +18287,99 @@ impl<'a> AttestStore<'a> {
                 })
                 .collect();
             for i in (units.choose)(&envs) {
-                if let Some((_, oid)) = cands.get(i) {
+                if let Some((k, oid)) = cands.get(i) {
                     chosen.insert((*oid).clone());
+                    if let Some((_, signer, _)) = parse_key(&k.key)
+                        && let Some(h) = parse_key_hint(&k.key)
+                    {
+                        let seg = vci_store::hint_segment(&h);
+                        chosen_families.insert((seg.clone(), signer.to_owned()));
+                        chosen_hints.insert(seg);
+                    }
                 }
             }
         }
-        let Ok((have, _, error)) = self.ensure_blobs_with(remote, &chosen, false) else {
+        // Predict format-3 objects from `vci:run-object:` and `vci:run-state:`
+        // links already present in `blobs` so `chosen` and the objects they
+        // name are fetched in ONE coalesced promisor pack instead of two
+        // sequential fetches.
+        let mut predicted_objects: BTreeSet<String> = BTreeSet::new();
+        if !chosen_families.is_empty() || !chosen_hints.is_empty() {
+            let add_obj = |out: &mut BTreeSet<String>, kind: ObjectKind, id: &str| {
+                if out.len() >= BESIDE_COALESCE_MAX {
+                    return;
+                }
+                let ok = Key {
+                    target_type: TargetType::Project,
+                    target_value: String::new(),
+                    key: object_key(kind, id),
+                };
+                if let Some(oid) = blobs.get(&ok)
+                    && !chosen.contains(oid)
+                {
+                    out.insert(oid.clone());
+                }
+            };
+            if !chosen_families.is_empty() {
+                let start = Key {
+                    target_type: TargetType::Project,
+                    target_value: String::new(),
+                    key: format!("{}:", vci_store::RUN_OBJECT_PREFIX),
+                };
+                let end = Key {
+                    target_type: TargetType::Project,
+                    target_value: String::new(),
+                    key: format!("{};", vci_store::RUN_OBJECT_PREFIX),
+                };
+                for (k, _) in blobs.range(start..end) {
+                    if predicted_objects.len() >= BESIDE_COALESCE_MAX {
+                        break;
+                    }
+                    if let Some((hint, signer, kind, id)) = vci_store::parse_run_object_key(&k.key)
+                        && chosen_families
+                            .iter()
+                            .any(|(h, s)| h == hint && s == signer)
+                    {
+                        add_obj(&mut predicted_objects, kind, id);
+                    }
+                }
+            }
+            if !chosen_hints.is_empty() && predicted_objects.len() < BESIDE_COALESCE_MAX {
+                let start = Key {
+                    target_type: TargetType::Project,
+                    target_value: String::new(),
+                    key: format!("{}:", vci_store::RUN_STATE_PREFIX),
+                };
+                let end = Key {
+                    target_type: TargetType::Project,
+                    target_value: String::new(),
+                    key: format!("{};", vci_store::RUN_STATE_PREFIX),
+                };
+                for (k, _) in blobs.range(start..end) {
+                    if predicted_objects.len() >= BESIDE_COALESCE_MAX {
+                        break;
+                    }
+                    if let Some((shape, hint, state)) = vci_store::parse_run_state_key(&k.key)
+                        && chosen_hints.contains(&vci_store::hint_segment(&hint))
+                    {
+                        add_obj(&mut predicted_objects, ObjectKind::Shape, shape);
+                        add_obj(&mut predicted_objects, ObjectKind::State, state);
+                    }
+                }
+            }
+        }
+        let Ok((have, _, error, _, _)) = self.ensure_blobs_beside_with_local(
+            remote,
+            &chosen,
+            &predicted_objects,
+            &BTreeSet::new(),
+        ) else {
             return;
         };
         let values_secs = started.elapsed().as_secs_f64();
-        // The verdict objects the values name.
-        let read = self.read_blobs(&have).unwrap_or_default();
+        // The verdict objects the values name (any not already fetched above).
+        let chosen_have: BTreeSet<String> = chosen.intersection(&have).cloned().collect();
+        let read = self.read_blobs(&chosen_have).unwrap_or_default();
         let mut objects: BTreeSet<String> = BTreeSet::new();
         for b in read.values() {
             let text = String::from_utf8_lossy(b);
@@ -16843,7 +18395,12 @@ impl<'a> AttestStore<'a> {
                 }
             }
         }
-        let objects_out = self.ensure_blobs_with(remote, &objects, false);
+        let remaining: BTreeSet<String> = objects.difference(&have).cloned().collect();
+        let objects_out = if remaining.is_empty() {
+            Ok((BTreeSet::new(), 0, None))
+        } else {
+            self.ensure_blobs_with(remote, &remaining, false)
+        };
         if vci_core::metrics::on() {
             vci_core::timing_line!(
                 "fetch ahead: {} candidate value(s) of {} unit(s){}: {:.2}s; {} object(s) they name{}: {:.2}s",
@@ -18318,6 +19875,7 @@ impl<'a> AttestStore<'a> {
                     "INSERT INTO vci_tree_listing (commit_id, tree, listing) VALUES (?1, ?2, ?3)",
                     rusqlite::params![c, tree, listing],
                 );
+                Self::save_listing_clean_flag(&tx, tree, listing_is_all_clean(listing));
             }
         }
         if let Some(c) = mark_complete_oid
@@ -18348,7 +19906,8 @@ impl<'a> AttestStore<'a> {
         };
         if !others {
             tx.execute(
-                "UPDATE sync_state SET last_materialized = ?1 WHERE id = 1",
+                "INSERT INTO sync_state (id, last_materialized) VALUES (1, ?1) \
+                 ON CONFLICT(id) DO UPDATE SET last_materialized = excluded.last_materialized",
                 [now],
             )
             .map_err(e)?;
@@ -18383,7 +19942,7 @@ impl<'a> AttestStore<'a> {
         local_ref: &str,
         tracking: &str,
         tip: &str,
-        tip_snap: &KeySnapshot,
+        tip_snap: &TipKeys,
         tip_complete: bool,
         local_complete_hint: Option<&str>,
         store_empty_hint: bool,
@@ -18496,7 +20055,7 @@ impl<'a> AttestStore<'a> {
         // A fast-forward takes only what changed (a changed set or list entry
         // falls back below); taking a whole tree or merging two reads them
         // all.
-        let set_or_list = |first: &String| format!("{first} (a git-meta set or list entry)");
+        let set_or_list = |first: &str| format!("{first} (a git-meta set or list entry)");
         // Each part's time under VCI_TIMING (2.7.4: a merge of 27 changed
         // entries took 23 s on vex's runners, as long as one of thousands).
         let timed = vci_core::metrics::on();
@@ -18518,8 +20077,8 @@ impl<'a> AttestStore<'a> {
             (None, tip.to_owned(), false)
         } else {
             match &local {
-                None if !tip_snap.others.is_empty() => {
-                    return fallback(set_or_list(&tip_snap.others[0]));
+                None if let Some(first) = tip_snap.first_other() => {
+                    return fallback(set_or_list(first));
                 }
                 None => (None, tip.to_owned(), false),
                 Some(l) if self.is_ancestor(l, tip)? => (Some(l.clone()), tip.to_owned(), false),
@@ -18666,16 +20225,20 @@ impl<'a> AttestStore<'a> {
                 MergedView::Snap(&merged_snap)
             }
         } else {
-            MergedView::Snap(tip_snap)
+            MergedView::Tip(tip_snap)
         };
-        let effective_listing: Option<(&str, &str, &[u8])> = merged_deferred_listing
-            .as_ref()
-            .map(|(c, t, l)| (c.as_str(), t.as_str(), l.as_slice()))
-            .or_else(|| {
-                (!(used_overlay && deferred_listing_fresh))
-                    .then_some(deferred_listing)
-                    .flatten()
-            });
+        let (effective_listing, effective_listing_clean) =
+            if let Some((c, t, l)) = merged_deferred_listing.as_ref() {
+                let clean = match &to_view {
+                    MergedView::Snap(s) => snapshot_keys_is_all_clean(s),
+                    _ => false,
+                };
+                (Some((c.as_str(), t.as_str(), l.as_slice())), clean)
+            } else if !(used_overlay && deferred_listing_fresh) {
+                (deferred_listing, tip_snap.is_all_clean())
+            } else {
+                (None, false)
+            };
         part("list the merged tree's keys");
         let mut values: std::borrow::Cow<'_, BTreeMap<Key, String>> =
             std::borrow::Cow::Owned(BTreeMap::new());
@@ -18688,7 +20251,7 @@ impl<'a> AttestStore<'a> {
         // parsed maps directly instead of walking the tree or cloning all keys.
         if from_commit.is_none()
             && !merged
-            && let MergedView::Snap(to_snap) = &to_view
+            && let MergedView::Tip(TipKeys::Full(to_snap)) = &to_view
             && to_snap.bad.is_empty()
             && to_snap.others.is_empty()
             && to_snap.non_canonical.is_none()
@@ -19170,21 +20733,42 @@ impl<'a> AttestStore<'a> {
                                     .as_deref()
                                     == Some(tree);
                             let ok = if same_tree {
-                                tx.execute("UPDATE vci_tree_listing SET commit_id = ?1", [c])
-                                    .is_ok()
+                                let updated = tx
+                                    .execute("UPDATE vci_tree_listing SET commit_id = ?1", [c])
+                                    .is_ok();
+                                if updated && effective_listing_clean {
+                                    Self::save_listing_clean_flag(tx, tree, true);
+                                }
+                                updated
                             } else {
                                 if !schema_init {
                                     let _ = tx.execute("DELETE FROM vci_tree_listing", []);
                                 }
-                                tx.execute(
-                                    "INSERT INTO vci_tree_listing (commit_id, tree, listing) VALUES (?1, ?2, ?3)",
-                                    rusqlite::params![c, tree, listing],
-                                )
-                                .is_ok()
+                                let inserted = tx
+                                    .execute(
+                                        "INSERT INTO vci_tree_listing (commit_id, tree, listing) VALUES (?1, ?2, ?3)",
+                                        rusqlite::params![c, tree, listing],
+                                    )
+                                    .is_ok();
+                                if inserted {
+                                    Self::save_listing_clean_flag(
+                                        tx,
+                                        tree,
+                                        effective_listing_clean,
+                                    );
+                                }
+                                inserted
                             };
                             if ok {
                                 listing_written_in_tx = true;
                             }
+                        }
+                        if !values.is_empty() {
+                            // Pre-create `vci_prefetch_stamp` inside this durable
+                            // `vci fetch` transaction (0 extra fsyncs) so the
+                            // first `vci plan` updates it in-place with
+                            // `structural_unchanged == true` and 0 SQLite fsyncs.
+                            let _ = Self::prefetch_stamp_schema(tx);
                         }
                         let complete_ok = match mark_complete_oid {
                             Some(c) => {
@@ -19247,7 +20831,8 @@ impl<'a> AttestStore<'a> {
                         {
                             let sync_ok = if !others {
                                 tx.execute(
-                                    "UPDATE sync_state SET last_materialized = ?1 WHERE id = 1",
+                                    "INSERT INTO sync_state (id, last_materialized) VALUES (1, ?1) \
+                                     ON CONFLICT(id) DO UPDATE SET last_materialized = excluded.last_materialized",
                                     [now],
                                 )
                                 .is_ok()
@@ -19386,7 +20971,7 @@ impl<'a> AttestStore<'a> {
             self.delete_deletion_records(&dropped_records)?;
         }
         if !listing_written_in_tx && let Some((c, tree, listing)) = effective_listing {
-            self.store_tree_listing(c, tree, listing);
+            self.store_tree_listing(c, tree, listing, effective_listing_clean);
         }
         part(&format!(
             "apply {} deletion record(s), {} restamped, {} deleted, {} dropped",
@@ -19458,7 +21043,7 @@ impl<'a> AttestStore<'a> {
         remote: &str,
         local: &str,
         tip: &str,
-        tip_snap: &KeySnapshot,
+        tip_keys: &TipKeys,
         last_fetched: &[String],
         linear_parent_tip: bool,
     ) -> Result<Result<MergeFromPathsOutcome, String>, GitError> {
@@ -19489,6 +21074,23 @@ impl<'a> AttestStore<'a> {
             }));
         }
         LAST_MERGE.with(|m| m.set(Some("git-meta")));
+        let tip_snap_owned: Option<KeySnapshot>;
+        let tip_snap: &KeySnapshot = match tip_keys {
+            TipKeys::Full(s) => s,
+            TipKeys::CleanListing {
+                commit,
+                tree,
+                listing,
+            } => {
+                let (s, _) = self.snapshot_keys_with_preloaded(
+                    commit,
+                    Some((tree.as_str(), listing.as_slice())),
+                    false,
+                )?;
+                tip_snap_owned = Some(s);
+                tip_snap_owned.as_ref().expect("set above")
+            }
+        };
         let ours = self.snapshot_keys(local)?;
         let base_snap = match &base {
             Some(b) => {
@@ -19716,14 +21318,12 @@ impl<'a> AttestStore<'a> {
         remote: &str,
         merged: &str,
         snap: &KeySnapshot,
-        tip_snap: &KeySnapshot,
+        tip_snap: &TipKeys,
     ) -> Result<Option<(String, usize)>, GitError> {
         let mut drop: Vec<&Key> = Vec::new();
         let mut content: BTreeMap<&Key, &String> = BTreeMap::new();
         for (k, record) in &snap.tombstone_blobs {
-            if !snap.values.contains(k)
-                || (tip_snap.values.contains(k) && tip_snap.tombstones.contains(k))
-            {
+            if !snap.values.contains(k) || tip_snap.has_value_and_tombstone(k) {
                 continue;
             }
             if parse_key(&k.key).is_some() {
@@ -19787,7 +21387,7 @@ impl<'a> AttestStore<'a> {
         remote: &str,
         merged: &str,
         overlay: &MergedSnapOverlay<'_>,
-        tip_snap: &KeySnapshot,
+        tip_snap: &TipKeys,
     ) -> Result<Option<(String, usize)>, GitError> {
         let mut drop: Vec<&Key> = Vec::new();
         let mut content: BTreeMap<&Key, String> = BTreeMap::new();
@@ -19800,9 +21400,7 @@ impl<'a> AttestStore<'a> {
             let Some(record) = overlay.tombstone_oid(k) else {
                 continue;
             };
-            if !overlay.has_value(k)
-                || (tip_snap.values.contains(k) && tip_snap.tombstones.contains(k))
-            {
+            if !overlay.has_value(k) || tip_snap.has_value_and_tombstone(k) {
                 continue;
             }
             if parse_key(&k.key).is_some() {
@@ -20336,7 +21934,7 @@ impl<'a> AttestStore<'a> {
         remote: &str,
         before: &BTreeSet<String>,
         local_before: Option<&str>,
-        tip_blobs: &BTreeMap<String, String>,
+        tip_keys: Option<&TipKeys>,
     ) -> Result<usize, GitError> {
         let timed = vci_core::metrics::on();
         let mut t = std::time::Instant::now();
@@ -20349,7 +21947,7 @@ impl<'a> AttestStore<'a> {
             }
             t = std::time::Instant::now();
         };
-        if before.is_empty() && tip_blobs.is_empty() {
+        if before.is_empty() && tip_keys.is_none() {
             return Ok(0);
         }
         // Range-scan only deleted project manifest tombstones that have no live
@@ -20373,7 +21971,8 @@ impl<'a> AttestStore<'a> {
             for row in rows {
                 let key = row.map_err(|e| sql_err(&db_path, e))?;
                 if let Some(r) = parse_manifest_key(&key)
-                    && (before.contains(r) || tip_blobs.contains_key(r))
+                    && (before.contains(r)
+                        || tip_keys.is_some_and(|tk| tk.manifest_blob(r).is_some()))
                 {
                     candidates.insert(r.to_owned());
                 }
@@ -20436,6 +22035,14 @@ impl<'a> AttestStore<'a> {
                 }
             }
         }
+        let mut tip_blobs: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(tk) = tip_keys {
+            for r in &wanted {
+                if let Some(oid) = tk.manifest_blob(r) {
+                    tip_blobs.insert((*r).clone(), oid);
+                }
+            }
+        }
         let oids: BTreeSet<String> = wanted
             .iter()
             .flat_map(|r| [tip_blobs.get(*r), local_blobs.get(*r)])
@@ -20492,9 +22099,9 @@ impl<'a> AttestStore<'a> {
         remote: &str,
         before: &BTreeSet<String>,
         local_before: Option<&str>,
-        tip_blobs: &BTreeMap<String, String>,
+        tip_keys: Option<&TipKeys>,
     ) -> Result<usize, GitError> {
-        if before.is_empty() && tip_blobs.is_empty() {
+        if before.is_empty() && tip_keys.is_none() {
             return Ok(0);
         }
         let mut candidates: BTreeMap<String, (ObjectKind, String)> = BTreeMap::new();
@@ -20515,7 +22122,8 @@ impl<'a> AttestStore<'a> {
                 .map_err(|e| sql_err(&db_path, e))?;
             for row in rows {
                 let key = row.map_err(|e| sql_err(&db_path, e))?;
-                if (before.contains(&key) || tip_blobs.contains_key(&key))
+                if (before.contains(&key)
+                    || tip_keys.is_some_and(|tk| tk.object_blob(&key).is_some()))
                     && let Some((kind, id)) = parse_object_key(&key)
                     && kind != ObjectKind::State
                 {
@@ -20541,7 +22149,8 @@ impl<'a> AttestStore<'a> {
         // prune` elsewhere is not undone.)
         let legacy_unread =
             !crate::gc::unread_legacy(&keys.records, &keys.run_object_links).is_empty();
-        let own_removal = |k: &String| legacy_unread && tip_blobs.contains_key(k);
+        let own_removal =
+            |k: &String| legacy_unread && tip_keys.is_some_and(|tk| tk.object_blob(k).is_some());
         // Which attestations name them needs every attestation this clone
         // holds read (one it never fetched is not one its plans relied on,
         // as for manifests); one that cannot be read might name any of
@@ -20603,6 +22212,14 @@ impl<'a> AttestStore<'a> {
                         format!("{OBJECT_PREFIX}:{kind}:{id}"),
                         String::from_utf8_lossy(oid).into_owned(),
                     );
+                }
+            }
+        }
+        let mut tip_blobs: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(tk) = tip_keys {
+            for k in &wanted {
+                if let Some(oid) = tk.object_blob(k) {
+                    tip_blobs.insert((*k).clone(), oid);
                 }
             }
         }
@@ -23969,10 +25586,11 @@ mod tests {
             bad: Vec::new(),
             clean_tree: None,
         };
+        let clean_tip = TipKeys::Full(clean_base.clone());
         let oid = "b".repeat(40);
         // Canonical value + tombstone delta succeeds.
         let ok = MergedSnapOverlay::from_delta(
-            &clean_base,
+            &clean_tip,
             &[
                 (
                     b"path/src/a.rs/__target__/vci/k1/__value".to_vec(),
@@ -24003,7 +25621,7 @@ mod tests {
         // Non-100644 mode fails closed.
         assert!(
             MergedSnapOverlay::from_delta(
-                &clean_base,
+                &clean_tip,
                 &[(
                     b"path/src/a.rs/__target__/vci/k1/__value".to_vec(),
                     Some((0o100755, oid.clone())),
@@ -24014,7 +25632,7 @@ mod tests {
         // Non-UTF8 path fails closed.
         assert!(
             MergedSnapOverlay::from_delta(
-                &clean_base,
+                &clean_tip,
                 &[(vec![0xff, 0xfe], Some((0o100644, oid.clone())))],
             )
             .is_none()
@@ -24022,7 +25640,7 @@ mod tests {
         // List/set (`PathKey::Other`) fails closed.
         assert!(
             MergedSnapOverlay::from_delta(
-                &clean_base,
+                &clean_tip,
                 &[(
                     b"path/src/a.rs/__target__/vci/k1/__list/0".to_vec(),
                     Some((0o100644, oid.clone())),
@@ -24035,7 +25653,8 @@ mod tests {
         dirty_base
             .others
             .push("project/vci/k/__set/elem".to_owned());
-        assert!(MergedSnapOverlay::from_delta(&dirty_base, &[]).is_none());
+        let dirty_tip = TipKeys::Full(dirty_base);
+        assert!(MergedSnapOverlay::from_delta(&dirty_tip, &[]).is_none());
     }
 
     #[test]
@@ -24187,6 +25806,7 @@ mod tests {
             )
             .unwrap();
 
+        let tip_keys = TipKeys::Full(tip_snap);
         let mut report = Report::default();
         let m = store_a
             .materialize_lazy(
@@ -24195,7 +25815,7 @@ mod tests {
                 local_ref,
                 tracking,
                 &tip,
-                &tip_snap,
+                &tip_keys,
                 true,
                 None,
                 false,
