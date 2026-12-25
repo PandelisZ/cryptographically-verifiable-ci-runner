@@ -35,12 +35,12 @@
 //! setup, and both when both are present (each file runs with its own
 //! runner, as long as RSpec's file pattern lists no Minitest file).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -575,6 +575,21 @@ pub const RAILS_GLOBAL_FILES: &[&str] = &[
     "Rakefile",
 ];
 
+/// Ruby version-manager files in [`RAILS_GLOBAL_FILES`] that `vci-cli`'s
+/// `rails_observations` unconditionally walks from `project_dir` up to
+/// `repo_root`, so returning them again from `config_candidates_for` would
+/// duplicate every `statx` on those paths for every test file.
+const RAILS_RUBY_VERSION_FILES: &[&str] = &[
+    ".ruby-version",
+    ".tool-versions",
+    "mise.toml",
+    ".mise.toml",
+    "mise.local.toml",
+    ".mise.local.toml",
+    ".mise/config.toml",
+    ".config/mise.toml",
+];
+
 /// `rails_inputs = "loose"` (the default since 2.7.36): what a unit's
 /// manifest leaves out, as globs relative to the Rails root (`dir/**` also
 /// matches `dir` itself, so its listing goes too). Rails reads these while
@@ -655,6 +670,9 @@ fn light_script(rails_app: bool) -> String {
     format!("require \"bundler/setup\"; VciCollector::Probe.light!({rails_app})")
 }
 
+type OptionalFileCache = HashMap<PathBuf, (StatFingerprint, Arc<Vec<u8>>)>;
+type EnvCollectorCacheEntry = (String, Option<PathBuf>, Utf8PathBuf);
+
 /// The Rails adapter.
 #[derive(Debug)]
 pub struct RailsAdapter {
@@ -688,6 +706,19 @@ pub struct RailsAdapter {
     /// (`rspec_in_lockfile`) and `hash_light_probe_inputs_for` to avoid reading
     /// `Gemfile.lock` twice on the same adapter.
     lockfile_cache: std::sync::Mutex<Option<(Utf8PathBuf, StatFingerprint, Vec<u8>)>>,
+    /// Memoized config candidate path lists for Minitest and RSpec test files
+    /// (excluding [`RAILS_RUBY_VERSION_FILES`], which the CLI observes once in
+    /// its ancestor walk starting at `project_dir`).
+    config_candidates_minitest: OnceLock<Vec<Utf8PathBuf>>,
+    config_candidates_rspec: OnceLock<Vec<Utf8PathBuf>>,
+    /// Per-adapter stat-validated directory listing of `project_dir` used to
+    /// skip ENOENT `statx`/`openat` calls on absent top-level files (`gems.rb`,
+    /// `gems.locked`, `.tool-versions`, `mise.toml`, `.mise.toml`, `.bundle`,
+    /// `spec`, `.rspec`).
+    project_dir_entries_cache: std::sync::Mutex<Option<(StatFingerprint, Arc<HashSet<OsString>>)>>,
+    /// Per-adapter stat-validated optional-file byte cache for repeated
+    /// light-probe input hashing within the same adapter instance.
+    optional_file_cache: std::sync::Mutex<OptionalFileCache>,
 }
 
 impl Drop for RailsAdapter {
@@ -740,20 +771,39 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
     if let Ok(v) = std::env::var(RUBY_COLLECTOR_ENV)
         && !v.is_empty()
     {
-        let p = Utf8PathBuf::from(&v);
-        let p = if p.is_absolute() {
-            p
+        static ENV_COLLECTOR_DIR: OnceLock<std::sync::Mutex<Option<EnvCollectorCacheEntry>>> =
+            OnceLock::new();
+        let p_raw = Utf8PathBuf::from(&v);
+        let cwd = if p_raw.is_absolute() {
+            None
         } else {
-            Utf8PathBuf::from_path_buf(std::env::current_dir()?)
+            Some(std::env::current_dir()?)
+        };
+        let cache = ENV_COLLECTOR_DIR.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(g) = cache.lock()
+            && let Some((cached_v, cached_cwd, cached_canon)) = g.as_ref()
+            && cached_v == &v
+            && cached_cwd == &cwd
+            && collector_ok(cached_canon)
+        {
+            return Ok(cached_canon.clone());
+        }
+        let p = match &cwd {
+            None => p_raw,
+            Some(d) => Utf8PathBuf::from_path_buf(d.clone())
                 .map_err(|p| AdapterError::NotFound(format!("non-UTF-8 cwd {p:?}")))?
-                .join(p)
+                .join(p_raw),
         };
         if !collector_ok(&p) {
             return Err(AdapterError::NotFound(format!(
                 "{RUBY_COLLECTOR_ENV}={v} does not contain {COLLECTOR_FILE}; it must name the ruby/vci-collector directory of vci"
             )));
         }
-        return Ok(p.canonicalize_utf8()?);
+        let canon = p.canonicalize_utf8()?;
+        if let Ok(mut g) = cache.lock() {
+            *g = Some((v, cwd, canon.clone()));
+        }
+        return Ok(canon);
     }
     // Process-wide cache for default (non-env, non-project-dir) collector
     // resolution using `get_or_init` so concurrent co-located Ruby/Rails/RSpec
@@ -888,6 +938,78 @@ impl RailsAdapter {
             started: std::sync::Mutex::new(None),
             pending_cache_writes: std::sync::Mutex::new(Vec::new()),
             lockfile_cache: std::sync::Mutex::new(None),
+            config_candidates_minitest: OnceLock::new(),
+            config_candidates_rspec: OnceLock::new(),
+            project_dir_entries_cache: std::sync::Mutex::new(None),
+            optional_file_cache: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Stat-validated immediate directory entries of `self.project_dir`.
+    /// Revalidates `self.project_dir`'s stat on every call and skips caching
+    /// while the directory's mtime/ctime is racy (within the current second)
+    /// so same-second file creations or deletions are always observed.
+    fn project_dir_entries(&self) -> Option<Arc<HashSet<OsString>>> {
+        let now = current_unix_secs();
+        let dir_stat = stat_fingerprint(self.project_dir.as_std_path())?;
+        if !is_stat_racy(&dir_stat, now)
+            && let Ok(g) = self.project_dir_entries_cache.lock()
+            && let Some((cached_st, names)) = g.as_ref()
+            && cached_st == &dir_stat
+        {
+            return Some(Arc::clone(names));
+        }
+        let rd = std::fs::read_dir(self.project_dir.as_std_path()).ok()?;
+        let mut names = HashSet::new();
+        for ent in rd {
+            let ent = ent.ok()?;
+            names.insert(ent.file_name());
+        }
+        let arc = Arc::new(names);
+        if let Ok(mut g) = self.project_dir_entries_cache.lock() {
+            if !is_stat_racy(&dir_stat, now) {
+                *g = Some((dir_stat, Arc::clone(&arc)));
+            } else {
+                *g = None;
+            }
+        }
+        Some(arc)
+    }
+
+    /// Read an optional file with per-adapter stat-validated caching.
+    /// Fails closed on same-second (racy) mtime/ctime or non-`NotFound` errors,
+    /// matching `hash_optional_file` semantics identically.
+    fn read_optional_file_cached(&self, path: &Path) -> std::io::Result<Option<Arc<Vec<u8>>>> {
+        let now = current_unix_secs();
+        let cached = self
+            .optional_file_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(path).cloned());
+        if let Some((cached_st, bytes)) = cached
+            && !is_stat_racy(&cached_st, now)
+            && stat_fingerprint(path).as_ref() == Some(&cached_st)
+        {
+            return Ok(Some(bytes));
+        }
+        if let Some((st, bytes)) = read_regular_file_with_stat(path) {
+            let arc = Arc::new(bytes);
+            if let Ok(mut g) = self.optional_file_cache.lock() {
+                if !is_stat_racy(&st, now) {
+                    g.insert(path.to_path_buf(), (st, Arc::clone(&arc)));
+                } else {
+                    g.remove(path);
+                }
+            }
+            return Ok(Some(arc));
+        }
+        if let Ok(mut g) = self.optional_file_cache.lock() {
+            g.remove(path);
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(Arc::new(bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -963,6 +1085,12 @@ impl RailsAdapter {
     /// RSpec is set up: `rspec-core` is in the lockfile and there is a
     /// `spec/` directory or a `.rspec`.
     fn rspec_set_up(&self) -> bool {
+        if let Some(entries) = self.project_dir_entries()
+            && !entries.contains(OsStr::new("spec"))
+            && !entries.contains(OsStr::new(".rspec"))
+        {
+            return false;
+        }
         if !(self.project_dir.join("spec").is_dir() || self.project_dir.join(".rspec").is_file()) {
             return false;
         }
@@ -1041,6 +1169,12 @@ impl RailsAdapter {
     }
 
     fn gemfile(&self) -> Utf8PathBuf {
+        if let Some(entries) = self.project_dir_entries() {
+            if !entries.contains(OsStr::new("Gemfile")) && entries.contains(OsStr::new("gems.rb")) {
+                return self.project_dir.join("gems.rb");
+            }
+            return self.project_dir.join("Gemfile");
+        }
         let gems_rb = self.project_dir.join("gems.rb");
         if !self.project_dir.join("Gemfile").exists() && gems_rb.exists() {
             gems_rb
@@ -1539,6 +1673,33 @@ impl RailsAdapter {
             None => h.update(b"A\0"),
         }
 
+        let project_entries = self.project_dir_entries();
+        let hash_project_optional_file =
+            |h: &mut Sha256, rel: &str, path: &Path| -> std::io::Result<Option<Vec<u8>>> {
+                h.update(rel.as_bytes());
+                h.update(b"\0");
+                let top = rel.split('/').next().unwrap_or(rel);
+                if let Some(entries) = project_entries.as_ref()
+                    && !entries.contains(OsStr::new(top))
+                {
+                    h.update(b"A\0");
+                    return Ok(None);
+                }
+                match self.read_optional_file_cached(path)? {
+                    Some(bytes) => {
+                        h.update(b"F");
+                        h.update((bytes.len() as u64).to_le_bytes());
+                        h.update(bytes.as_slice());
+                        h.update(b"\0");
+                        Ok(Some((*bytes).clone()))
+                    }
+                    None => {
+                        h.update(b"A\0");
+                        Ok(None)
+                    }
+                }
+            };
+
         let mut ruby_version_bytes: Option<Option<Vec<u8>>> = None;
         let mut project_bundle_config_bytes: Option<Option<Vec<u8>>> = None;
         for rel in [
@@ -1567,12 +1728,12 @@ impl RailsAdapter {
                 h.update(b"\0");
             } else if rel == ".ruby-version" {
                 ruby_version_bytes =
-                    Some(hash_optional_file_capture(h, rel, p.as_std_path()).ok()?);
+                    Some(hash_project_optional_file(h, rel, p.as_std_path()).ok()?);
             } else if rel == ".bundle/config" {
                 project_bundle_config_bytes =
-                    Some(hash_optional_file_capture(h, rel, p.as_std_path()).ok()?);
+                    Some(hash_project_optional_file(h, rel, p.as_std_path()).ok()?);
             } else {
-                hash_optional_file(h, rel, p.as_std_path()).ok()?;
+                hash_project_optional_file(h, rel, p.as_std_path()).ok()?;
             }
         }
         let mut repo_bundle_config_bytes: Option<Option<Vec<u8>>> = None;
@@ -5079,22 +5240,35 @@ impl Adapter for RailsAdapter {
     }
 
     fn config_candidates(&self) -> Vec<Utf8PathBuf> {
-        RAILS_GLOBAL_FILES
-            .iter()
-            .map(|n| self.project_dir.join(n))
-            .collect()
+        self.config_candidates_minitest
+            .get_or_init(|| {
+                RAILS_GLOBAL_FILES
+                    .iter()
+                    .filter(|n| !RAILS_RUBY_VERSION_FILES.contains(n))
+                    .map(|n| self.project_dir.join(n))
+                    .collect()
+            })
+            .clone()
     }
 
-    /// Minitest files: [`RAILS_GLOBAL_FILES`]. RSpec files: the same without
-    /// `test/test_helper.rb`, plus [`RSPEC_GLOBAL_FILES`] (`.rspec`).
+    /// Minitest files: [`RAILS_GLOBAL_FILES`] (minus [`RAILS_RUBY_VERSION_FILES`],
+    /// which the CLI's ancestor walk observes starting at `project_dir`).
+    /// RSpec files: the same without `test/test_helper.rb`, plus
+    /// [`RSPEC_GLOBAL_FILES`] (`.rspec`).
     fn config_candidates_for(&self, test_abs: &Utf8Path) -> Vec<Utf8PathBuf> {
         if self.runner_of_abs(test_abs) == Some(RailsRunner::Rspec) {
-            RAILS_GLOBAL_FILES
-                .iter()
-                .filter(|n| **n != "test/test_helper.rb")
-                .chain(RSPEC_GLOBAL_FILES)
-                .map(|n| self.project_dir.join(n))
-                .collect()
+            self.config_candidates_rspec
+                .get_or_init(|| {
+                    RAILS_GLOBAL_FILES
+                        .iter()
+                        .filter(|n| {
+                            **n != "test/test_helper.rb" && !RAILS_RUBY_VERSION_FILES.contains(n)
+                        })
+                        .chain(RSPEC_GLOBAL_FILES)
+                        .map(|n| self.project_dir.join(n))
+                        .collect()
+                })
+                .clone()
         } else {
             self.config_candidates()
         }
@@ -7147,5 +7321,102 @@ end
             assert_eq!(warm.versions, cold.versions);
             assert_eq!(warm.gems, cold.gems);
         }
+    }
+
+    #[test]
+    fn config_candidates_excludes_ruby_version_files_and_memoizes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        std::fs::create_dir_all(d.join("spec/models")).unwrap();
+        std::fs::create_dir_all(d.join("test/models")).unwrap();
+        std::fs::write(
+            d.join("Gemfile.lock"),
+            "GEM\n  specs:\n    rspec-core (3.13.0)\n",
+        )
+        .unwrap();
+        std::fs::write(d.join(".rspec"), "--format doc\n").unwrap();
+        std::fs::write(d.join("test/models/a_test.rb"), "").unwrap();
+        std::fs::write(d.join("spec/models/b_spec.rb"), "").unwrap();
+
+        let adapter = RailsAdapter::new(&d);
+        let mt = adapter.config_candidates();
+        let rs = adapter.config_candidates_for(&d.join("spec/models/b_spec.rb"));
+        for rv in RAILS_RUBY_VERSION_FILES {
+            assert!(
+                !mt.contains(&d.join(rv)),
+                "minitest candidates must not duplicate {rv}"
+            );
+            assert!(
+                !rs.contains(&d.join(rv)),
+                "rspec candidates must not duplicate {rv}"
+            );
+        }
+        assert!(mt.contains(&d.join("Gemfile.lock")));
+        assert!(mt.contains(&d.join("test/test_helper.rb")));
+        assert!(rs.contains(&d.join(".rspec")));
+        assert!(!rs.contains(&d.join("test/test_helper.rb")));
+        assert_eq!(mt, adapter.config_candidates());
+        assert_eq!(
+            rs,
+            adapter.config_candidates_for(&d.join("spec/models/b_spec.rb"))
+        );
+    }
+
+    #[test]
+    fn project_dir_entries_and_optional_file_cache_invalidate_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let rv = d.join(".ruby-version");
+        let adapter = RailsAdapter::new(&d);
+
+        // Initially absent.
+        let e0 = adapter.project_dir_entries().expect("dir entries");
+        assert!(!e0.contains(OsStr::new(".ruby-version")));
+        assert_eq!(
+            adapter.read_optional_file_cached(rv.as_std_path()).unwrap(),
+            None
+        );
+
+        // Same-second file creation must be observed immediately (fail-closed racy guard).
+        std::fs::write(&rv, b"3.4.9\n").unwrap();
+        let e1 = adapter.project_dir_entries().expect("dir entries");
+        assert!(e1.contains(OsStr::new(".ruby-version")));
+        assert_eq!(
+            adapter
+                .read_optional_file_cached(rv.as_std_path())
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"3.4.9\n".as_slice())
+        );
+
+        // Same-second content modification (even same length) must be observed.
+        std::fs::write(&rv, b"3.4.8\n").unwrap();
+        assert_eq!(
+            adapter
+                .read_optional_file_cached(rv.as_std_path())
+                .unwrap()
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"3.4.8\n".as_slice())
+        );
+
+        // Deletion must invalidate both dir entries and file cache.
+        std::fs::remove_file(&rv).unwrap();
+        let e2 = adapter.project_dir_entries().expect("dir entries");
+        assert!(!e2.contains(OsStr::new(".ruby-version")));
+        assert_eq!(
+            adapter.read_optional_file_cached(rv.as_std_path()).unwrap(),
+            None
+        );
+
+        // Directory at optional file path must fail closed with an I/O error.
+        let dir_path = d.join(".tool-versions");
+        std::fs::create_dir(&dir_path).unwrap();
+        assert!(
+            adapter
+                .read_optional_file_cached(dir_path.as_std_path())
+                .is_err()
+        );
     }
 }
