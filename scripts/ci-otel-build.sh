@@ -4,6 +4,7 @@
 # toolchains and collector binary restore while cargo is still running.
 #
 # Usage:
+#   scripts/ci-otel-build.sh bins-key [prefix]
 #   scripts/ci-otel-build.sh prepare-cache
 #   scripts/ci-otel-build.sh start
 #   scripts/ci-otel-build.sh wait
@@ -14,6 +15,65 @@ dir=${RUNNER_TEMP:-/tmp}/otel-build
 mkdir -p "$dir"
 
 MANIFEST="target/release/.vci-ci-src-manifest.tsv"
+
+bins_key() {
+  local prefix=${1:-otel-bin-v1}
+  python3 - "$prefix" <<'PY'
+import hashlib, os, subprocess, sys
+
+prefix = sys.argv[1]
+
+def git_files(paths):
+    out = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *paths]
+    )
+    files = sorted({p.decode() for p in out.split(b"\0") if p})
+    return [f for f in files if os.path.isfile(f)]
+
+def hash_files(paths):
+    h = hashlib.sha256()
+    for rel in paths:
+        h.update(rel.encode())
+        h.update(b"\0")
+        with open(rel, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+try:
+    ldd_ver = subprocess.check_output(["ldd", "--version"], text=True, stderr=subprocess.STDOUT).splitlines()[0]
+except Exception:
+    ldd_ver = ""
+
+env_h = hashlib.sha256()
+for val in (
+    os.environ.get("RUNNER_OS", "Linux"),
+    os.environ.get("RUNNER_ARCH", "X64"),
+    ldd_ver,
+    os.environ.get("RUSTFLAGS", ""),
+):
+    env_h.update(val.encode())
+    env_h.update(b"\0")
+env_hash = env_h.hexdigest()[:16]
+
+src_inputs = git_files([
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates",
+    "examples",
+    "js/vitest-plugin/src/node-test/list.js",
+])
+src_hash = hash_files(src_inputs)
+
+runner_os = os.environ.get("RUNNER_OS", "Linux")
+runner_arch = os.environ.get("RUNNER_ARCH", "X64")
+print(f"key={prefix}-{runner_os}-{runner_arch}-{env_hash}-{src_hash}")
+PY
+}
 
 prepare_cache() {
   # Remove any stale workspace artifacts restored by Swatinem/rust-cache so
@@ -355,11 +415,12 @@ wait_done() {
 }
 
 case "$cmd" in
+  bins-key) shift; bins_key "$@" ;;
   prepare-cache) prepare_cache ;;
   start) start ;;
   wait) wait_done ;;
   *)
-    echo "usage: scripts/ci-otel-build.sh prepare-cache|start|wait" >&2
+    echo "usage: scripts/ci-otel-build.sh bins-key|prepare-cache|start|wait" >&2
     exit 2
     ;;
 esac

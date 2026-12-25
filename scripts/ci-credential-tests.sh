@@ -98,42 +98,126 @@ fail=0
 
 # When CI restored a GOCACHE that already holds the vci-overlaid Go stdlib for
 # this checkout (VCI_GO_OVERLAY_WARM=1), skip the phase-1 serial gate and
-# launch all three test binaries at t=0. On a cold or unverified GOCACHE, run
-# one short Go-backed test alone first so the overlaid stdlib (internal/testlog
-# + os/time hooks) is compiled once instead of concurrently.
-select_args=(--test-threads=3)
+# launch all buckets at t=0. On a cold or unverified GOCACHE, run one short
+# Go-backed test alone first so the overlaid stdlib (internal/testlog + os/time
+# hooks) is compiled once instead of concurrently.
+warm_skip=""
 if [ "${VCI_GO_OVERLAY_WARM:-0}" != "1" ]; then
   echo "ci-credential-tests: Go overlay cache cold; running phase-1 overlay warmup"
   warm_skip="nothing_configured_is_git_meta"
   "$select_bin" "$warm_skip" --exact || fail=1
-  select_args+=(--skip "$warm_skip")
 else
   echo "ci-credential-tests: Go overlay cache hit; launching credential binaries at t=0"
 fi
 
-# Run store_credential in one process so all 14 tests share a single JWT-checking
-# sqld instance via OnceLock instead of starting 14 servers, and give it enough
-# threads to overlap the 10 fail-open tests' write-retry backoff sleeps and the
-# hang/warm-up sleeps concurrently alongside store_select and libsql.
+# Partition store_select (8 tests) and store_credential (14 tests) dynamically
+# via --list into strictly disjoint LPT buckets so the slowest tests
+# (a_local_file_url_with_a_query_is_refused_and_never_printed in store_select,
+# plus the 2 s-sleeping/multi-run tests in store_credential that otherwise sit
+# alphabetically last in wave 2) start at t=0 at normal priority while the
+# remaining tests run alongside at nice -n 5 without starving them.
+bucket_dir=$(mktemp -d)
 out_libsql=$(mktemp)
-out_cred=$(mktemp)
-out_select=$(mktemp)
-trap 'rm -f "$json" "$err_log" "$out_libsql" "$out_cred" "$out_select"' EXIT
+out_select_heavy=$(mktemp)
+out_select_rest=$(mktemp)
+out_cred_heavy=$(mktemp)
+out_cred_rest=$(mktemp)
+trap 'rm -rf "$bucket_dir" "$json" "$err_log" "$out_libsql" "$out_select_heavy" "$out_select_rest" "$out_cred_heavy" "$out_cred_rest"' EXIT
+
+python3 - "$select_bin" "$cred_bin" "$bucket_dir" "$warm_skip" <<'PY'
+import os, subprocess, sys
+
+select_bin, cred_bin, bucket_dir, warm_skip = sys.argv[1:5]
+
+def list_tests(exe):
+    out = subprocess.check_output([exe, "--list"], text=True)
+    return [line[:-6] for line in out.splitlines() if line.endswith(": test")]
+
+select_heavy_set = {
+    "a_local_file_url_with_a_query_is_refused_and_never_printed",
+}
+cred_heavy_set = {
+    "the_token_command_supplies_the_token_and_nothing_else_sees_it",
+    "an_environment_token_is_never_sent_to_a_url_from_vci_toml",
+    "a_token_command_that_hangs_is_stopped_and_fails_open",
+}
+
+buckets = {
+    "select_heavy": [],
+    "select_rest": [],
+    "cred_heavy": [],
+    "cred_rest": [],
+}
+
+for name in list_tests(select_bin):
+    if warm_skip and name == warm_skip:
+        continue
+    if name in select_heavy_set:
+        buckets["select_heavy"].append(name)
+    else:
+        buckets["select_rest"].append(name)
+
+for name in list_tests(cred_bin):
+    if name in cred_heavy_set:
+        buckets["cred_heavy"].append(name)
+    else:
+        buckets["cred_rest"].append(name)
+
+for key, items in buckets.items():
+    with open(os.path.join(bucket_dir, key), "w", encoding="utf-8") as f:
+        for item in items:
+            f.write(item + "\n")
+PY
+
+mapfile -t select_heavy < "$bucket_dir/select_heavy"
+mapfile -t select_rest < "$bucket_dir/select_rest"
+mapfile -t cred_heavy < "$bucket_dir/cred_heavy"
+mapfile -t cred_rest < "$bucket_dir/cred_rest"
 
 "$libsql_bin" tokens_are_sent_and_never_shown a_token_command_supplies_the_token --nocapture >"$out_libsql" 2>&1 &
 pid_libsql=$!
 
-cred_threads=${CARGO_TEST_CRED_THREADS:-10}
-"$cred_bin" --test-threads="$cred_threads" >"$out_cred" 2>&1 &
-pid_cred=$!
+pid_select_heavy=""
+if [ "${#select_heavy[@]}" -gt 0 ]; then
+  "$select_bin" --exact "${select_heavy[@]}" --test-threads=1 >"$out_select_heavy" 2>&1 &
+  pid_select_heavy=$!
+fi
 
-"$select_bin" "${select_args[@]}" >"$out_select" 2>&1 &
-pid_select=$!
+pid_cred_heavy=""
+if [ "${#cred_heavy[@]}" -gt 0 ]; then
+  "$cred_bin" --exact "${cred_heavy[@]}" --test-threads=3 >"$out_cred_heavy" 2>&1 &
+  pid_cred_heavy=$!
+fi
+
+pid_select_rest=""
+if [ "${#select_rest[@]}" -gt 0 ]; then
+  nice -n 5 "$select_bin" --exact "${select_rest[@]}" --test-threads=4 >"$out_select_rest" 2>&1 &
+  pid_select_rest=$!
+fi
+
+cred_rest_threads=${CARGO_TEST_CRED_REST_THREADS:-8}
+pid_cred_rest=""
+if [ "${#cred_rest[@]}" -gt 0 ]; then
+  nice -n 10 "$cred_bin" --exact "${cred_rest[@]}" --test-threads="$cred_rest_threads" >"$out_cred_rest" 2>&1 &
+  pid_cred_rest=$!
+fi
 
 wait "$pid_libsql" || fail=1
 cat "$out_libsql"
-wait "$pid_select" || fail=1
-cat "$out_select"
-wait "$pid_cred" || fail=1
-cat "$out_cred"
+if [ -n "$pid_select_heavy" ]; then
+  wait "$pid_select_heavy" || fail=1
+  cat "$out_select_heavy"
+fi
+if [ -n "$pid_select_rest" ]; then
+  wait "$pid_select_rest" || fail=1
+  cat "$out_select_rest"
+fi
+if [ -n "$pid_cred_heavy" ]; then
+  wait "$pid_cred_heavy" || fail=1
+  cat "$out_cred_heavy"
+fi
+if [ -n "$pid_cred_rest" ]; then
+  wait "$pid_cred_rest" || fail=1
+  cat "$out_cred_rest"
+fi
 exit "$fail"
