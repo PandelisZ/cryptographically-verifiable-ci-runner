@@ -172,10 +172,10 @@ for bin in "${bins[@]}"; do
   pri=9
   case "$name" in
     store_lazy-*|store_backends-*|store_trait-*|vci_adapter-*) pri=0 ;;
-    store_drop_cost-*|store-*|vci_core-*) pri=1 ;;
+    store_drop_cost-*|store_gix_and_coalesce-*|store-*|vci_core-*) pri=1 ;;
     conformance-*|vci_git-*) pri=2 ;;
     store_objects-*|store_crash_safety-*|store_worktrees-*|sqlite*) pri=3 ;;
-    store_deletion_records_unpublished-*|store_deletion_records-*|store_gix_and_coalesce-*|store_rewrite*) pri=4 ;;
+    store_deletion_records_unpublished-*|store_deletion_records-*|store_rewrite*) pri=4 ;;
     store_robustness-*|repo-*) pri=5 ;;
     store_ref_damage-*|measure_run_state-*) pri=6 ;;
   esac

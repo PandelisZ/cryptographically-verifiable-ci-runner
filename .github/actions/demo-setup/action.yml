@@ -14,66 +14,174 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: astral-sh/setup-uv@v6
-      with:
-        version: "0.11.7"
-
-    # Reuse otel-build's cached Go 1.26.2 toolcache + .complete sentinel so
-    # setup-go hits the toolcache directly instead of downloading and copying
-    # thousands of files into /opt/hostedtoolcache on every run.
-    - uses: actions/cache@v4
-      with:
-        path: |
-          ${{ runner.tool_cache }}/go/1.26.2/x64
-          ${{ runner.tool_cache }}/go/1.26.2/x64.complete
-        key: otel-build-go-1.26.2-${{ runner.os }}-${{ runner.arch }}-v1
-
-    - uses: actions/setup-go@v5
-      with:
-        go-version: "1.26.2"
-        cache-dependency-path: demo/go-app/go.sum
-
-    # Reuse otel-build's cached Rust 1.95.0 toolchain so dtolnay/rust-toolchain
-    # finds it pre-installed instead of downloading 3 components (~6 s).
-    - uses: actions/cache@v4
-      if: inputs.install-rust == 'true'
-      with:
-        path: ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
-        key: otel-build-rust-1.95.0-${{ runner.os }}-v1
-
-    - uses: dtolnay/rust-toolchain@master
-      if: inputs.install-rust == 'true'
-      with:
-        toolchain: "1.95.0" # same as demo/cargo-app/rust-toolchain.toml
-
-    - uses: ruby/setup-ruby@v1
-      with:
-        ruby-version: "3.4.9" # same as demo/rails-app/.ruby-version
-        bundler-cache: true
-        working-directory: demo/rails-app
-
-    - uses: ruby/setup-ruby@v1
-      with:
-        ruby-version: "3.4.9" # same as demo/rspec-app/.ruby-version
-        bundler-cache: true
-        working-directory: demo/rspec-app
-
-    - name: Set up project dependencies
+    - name: Compute demo setup cache key
+      id: demo-key
       shell: bash
       run: |
         set -euo pipefail
+        os_hash=$(sha256sum /etc/os-release | cut -c1-12)
+        files_hash=$(sha256sum \
+          demo/rails-app/.ruby-version \
+          demo/rails-app/Gemfile.lock \
+          demo/rspec-app/.ruby-version \
+          demo/rspec-app/Gemfile.lock \
+          demo/pytest-app/.python-version \
+          demo/pytest-app/pyproject.toml \
+          demo/pytest-app/uv.lock \
+          demo/go-app/go.mod \
+          demo/go-app/go.sum \
+          demo/cargo-app/rust-toolchain.toml \
+          | sha256sum | cut -c1-16)
+        echo "key=demo-setup-v1-${RUNNER_OS}-${RUNNER_ARCH}-${os_hash}-uv0.11.7-go1.26.2-rb3.4.9-b4.0.9-${files_hash}" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/cache/restore@v4
+      id: demo-cache
+      with:
+        path: |
+          ${{ runner.tool_cache }}/uv/0.11.7/x86_64
+          ~/.local/share/uv/python
+          demo/pytest-app/.venv
+          ${{ runner.tool_cache }}/go/1.26.2/x64
+          ${{ runner.tool_cache }}/go/1.26.2/x64.complete
+          ~/go/pkg/mod
+          ~/.cache/go-build
+          ${{ runner.tool_cache }}/Ruby/3.4.9/x64
+          demo/rails-app/vendor/bundle
+          demo/rspec-app/vendor/bundle
+          ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
+        key: ${{ steps.demo-key.outputs.key }}
+
+    - uses: astral-sh/setup-uv@v6
+      if: steps.demo-cache.outputs.cache-hit != 'true'
+      with:
+        version: "0.11.7"
+        enable-cache: false
+
+    - uses: actions/setup-go@v5
+      if: steps.demo-cache.outputs.cache-hit != 'true'
+      with:
+        go-version: "1.26.2"
+        cache: false
+
+    - uses: ruby/setup-ruby@v1
+      if: steps.demo-cache.outputs.cache-hit != 'true'
+      with:
+        ruby-version: "3.4.9" # same as demo/rails-app/.ruby-version and demo/rspec-app/.ruby-version
+        bundler: "4.0.9"
+        bundler-cache: false
+        working-directory: demo/rails-app
+
+    - name: Populate demo toolchains and dependencies (cache miss)
+      if: steps.demo-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        ruby_bin="${{ runner.tool_cache }}/Ruby/3.4.9/x64/bin"
+        export PATH="$ruby_bin:${{ runner.tool_cache }}/go/1.26.2/x64/bin:${{ runner.tool_cache }}/uv/0.11.7/x86_64:$HOME/.local/bin:$PATH"
+        if ! "$ruby_bin/bundle" _4.0.9_ --version >/dev/null 2>&1; then
+          "$ruby_bin/gem" install bundler -v 4.0.9 --no-document
+        fi
+        channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' demo/cargo-app/rust-toolchain.toml)
+        test -n "$channel"
+        (
+          if ! rustup toolchain list | grep -q "^${channel}-"; then
+            rustup toolchain install "$channel" --profile minimal --no-self-update
+          fi
+        ) &
+        p_rust=$!
+        (
+          cd demo/rails-app
+          BUNDLER_VERSION=4.0.9 "$ruby_bin/bundle" config set --local path "$PWD/vendor/bundle"
+          BUNDLER_VERSION=4.0.9 "$ruby_bin/bundle" config set --local deployment true
+          BUNDLER_VERSION=4.0.9 "$ruby_bin/bundle" install --jobs 4
+        ) &
+        p_rails=$!
+        (
+          cd demo/rspec-app
+          BUNDLER_VERSION=4.0.9 "$ruby_bin/bundle" config set --local path "$PWD/vendor/bundle"
+          BUNDLER_VERSION=4.0.9 "$ruby_bin/bundle" config set --local deployment true
+          BUNDLER_VERSION=4.0.9 "$ruby_bin/bundle" install --jobs 4
+        ) &
+        p_rspec=$!
         (cd demo/pytest-app && uv sync --locked) &
         p_py=$!
         (cd demo/go-app && go mod download) &
         p_go=$!
+        fail=0
+        wait "$p_rust" || fail=1
+        wait "$p_rails" || fail=1
+        wait "$p_rspec" || fail=1
+        wait "$p_py" || fail=1
+        wait "$p_go" || fail=1
+        exit "$fail"
+
+    - uses: actions/cache/save@v4
+      if: steps.demo-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      timeout-minutes: 2
+      with:
+        path: |
+          ${{ runner.tool_cache }}/uv/0.11.7/x86_64
+          ~/.local/share/uv/python
+          demo/pytest-app/.venv
+          ${{ runner.tool_cache }}/go/1.26.2/x64
+          ${{ runner.tool_cache }}/go/1.26.2/x64.complete
+          ~/go/pkg/mod
+          ~/.cache/go-build
+          ${{ runner.tool_cache }}/Ruby/3.4.9/x64
+          demo/rails-app/vendor/bundle
+          demo/rspec-app/vendor/bundle
+          ~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu
+        key: ${{ steps.demo-key.outputs.key }}
+
+    - name: Activate demo toolchains and project dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        ruby_bin="${{ runner.tool_cache }}/Ruby/3.4.9/x64/bin"
+        go_bin="${{ runner.tool_cache }}/go/1.26.2/x64/bin"
+        uv_bin="${{ runner.tool_cache }}/uv/0.11.7/x86_64"
+        {
+          echo "$HOME/go/bin"
+          echo "$go_bin"
+          echo "$uv_bin"
+          echo "$HOME/.local/bin"
+          echo "$ruby_bin"
+        } >> "$GITHUB_PATH"
+        export PATH="$ruby_bin:$uv_bin:$go_bin:$HOME/.local/bin:$HOME/go/bin:$PATH"
+
+        for app in demo/rails-app demo/rspec-app; do
+          mkdir -p "$app/.bundle"
+          printf -- '---\nBUNDLE_PATH: "%s/%s/vendor/bundle"\nBUNDLE_DEPLOYMENT: "true"\n' "$PWD" "$app" > "$app/.bundle/config"
+        done
+
+        p_py=""
+        expected_py="$PWD/demo/pytest-app/.venv/bin/python"
+        if [ ! -x "$expected_py" ] || [ "$(head -n1 demo/pytest-app/.venv/bin/pytest 2>/dev/null || true)" != "#!${expected_py}" ]; then
+          (cd demo/pytest-app && uv sync --locked) &
+          p_py=$!
+        fi
+
+        if [ "${{ inputs.install-rust }}" = "true" ]; then
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' demo/cargo-app/rust-toolchain.toml)
+          test -n "$channel"
+          if ! rustup toolchain list | grep -q "^${channel}-"; then
+            rustup toolchain install "$channel" --profile minimal --no-self-update
+          fi
+          rustup default "$channel" --force-non-host >/dev/null
+          echo "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_ENV"
+        fi
+
         p_rs=""
         if [ "${{ inputs.fetch-cargo }}" = "true" ]; then
           (cd demo/cargo-app && cargo fetch --locked) &
           p_rs=$!
         fi
+
         fail=0
-        wait "$p_py" || fail=1
-        wait "$p_go" || fail=1
+        if [ -n "$p_py" ]; then
+          wait "$p_py" || fail=1
+        fi
         if [ -n "$p_rs" ]; then
           wait "$p_rs" || fail=1
         fi
