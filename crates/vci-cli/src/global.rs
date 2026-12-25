@@ -43,9 +43,13 @@ struct Collector<'a> {
 
 impl Collector<'_> {
     fn observe(&mut self, abs: &Utf8Path) -> Result<bool> {
+        self.observe_with_exists(abs, None)
+    }
+
+    fn observe_with_exists(&mut self, abs: &Utf8Path, known_exists: Option<bool>) -> Result<bool> {
         let rp = RepoPath::from_abs(self.repo_root, abs)
             .with_context(|| format!("global input {abs} is outside the repository"))?;
-        let exists = abs.exists();
+        let exists = known_exists.unwrap_or_else(|| abs.exists());
         let obs = if exists {
             Observation::Read
         } else {
@@ -437,6 +441,207 @@ const RUBY_VERSION_FILES: &[&str] = &[
     ".config/mise/config.toml",
 ];
 
+#[cfg(unix)]
+mod dir_stat_cache {
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, OnceLock, RwLock};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum EntryKind {
+        RegularFile,
+        Directory,
+        Other,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct DirFingerprint {
+        dev: u64,
+        ino: u64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
+        ctime_sec: i64,
+        ctime_nsec: i64,
+    }
+
+    impl DirFingerprint {
+        fn from_meta(m: &std::fs::Metadata) -> Self {
+            Self {
+                dev: m.dev(),
+                ino: m.ino(),
+                mtime_sec: m.mtime(),
+                mtime_nsec: m.mtime_nsec(),
+                ctime_sec: m.ctime(),
+                ctime_nsec: m.ctime_nsec(),
+            }
+        }
+
+        /// Mirrors `rails_probe::is_stat_racy`: bypass cross-call caching while
+        /// the directory was modified within the current 1-second granularity
+        /// window (or 2 seconds on coarse `nsec == 0` filesystems).
+        fn is_racy(self, now_sec: i64) -> bool {
+            self.mtime_sec >= now_sec
+                || self.ctime_sec >= now_sec
+                || (self.mtime_nsec == 0 && self.mtime_sec.saturating_add(1) >= now_sec)
+                || (self.ctime_nsec == 0 && self.ctime_sec.saturating_add(1) >= now_sec)
+        }
+    }
+
+    pub(super) type DirSnapshot = Arc<HashMap<OsString, EntryKind>>;
+    type CacheMap = HashMap<PathBuf, (DirFingerprint, DirSnapshot)>;
+
+    const MAX_CACHE_ENTRIES: usize = 256;
+
+    pub(super) fn now_unix_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0)
+    }
+
+    fn cache() -> &'static RwLock<CacheMap> {
+        static CACHE: OnceLock<RwLock<CacheMap>> = OnceLock::new();
+        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    /// Return a live-stat-validated directory listing of `dir` when `dir` is a
+    /// non-symlink directory, skipping cross-call caching during the racy
+    /// mtime/ctime window. When `skip_racy_read_dir` is true and the directory
+    /// is racy, returns `None` so small nested dirs fall back to direct stat.
+    #[cfg(test)]
+    pub(super) fn listing_at(dir: &Path, now_sec: i64) -> Option<DirSnapshot> {
+        listing_at_opts(dir, now_sec, false)
+    }
+
+    pub(super) fn listing_at_opts(
+        dir: &Path,
+        now_sec: i64,
+        skip_racy_read_dir: bool,
+    ) -> Option<DirSnapshot> {
+        let lmeta = std::fs::symlink_metadata(dir).ok()?;
+        if !lmeta.file_type().is_dir() {
+            if let Ok(mut g) = cache().write() {
+                g.remove(dir);
+            }
+            return None;
+        }
+        let fp = DirFingerprint::from_meta(&lmeta);
+        let racy = fp.is_racy(now_sec);
+        if !racy
+            && let Ok(g) = cache().read()
+            && let Some((cached_fp, entries)) = g.get(dir)
+            && *cached_fp == fp
+        {
+            return Some(Arc::clone(entries));
+        }
+        if racy && skip_racy_read_dir {
+            if let Ok(mut g) = cache().write() {
+                g.remove(dir);
+            }
+            return None;
+        }
+
+        let rd = std::fs::read_dir(dir).ok()?;
+        let mut map = HashMap::new();
+        for ent in rd {
+            let ent = ent.ok()?;
+            let kind = match ent.file_type() {
+                Ok(ft) if ft.is_symlink() => EntryKind::Other,
+                Ok(ft) if ft.is_dir() => EntryKind::Directory,
+                Ok(ft) if ft.is_file() => EntryKind::RegularFile,
+                _ => EntryKind::Other,
+            };
+            map.insert(ent.file_name(), kind);
+        }
+        let snap = Arc::new(map);
+        if let Ok(mut g) = cache().write() {
+            if !racy {
+                if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(dir) {
+                    g.clear();
+                }
+                g.insert(dir.to_path_buf(), (fp, Arc::clone(&snap)));
+            } else {
+                g.remove(dir);
+            }
+        }
+        Some(snap)
+    }
+
+    pub(super) struct LocalDirCache {
+        now_sec: i64,
+        entries: Vec<(PathBuf, Option<DirSnapshot>)>,
+    }
+
+    impl LocalDirCache {
+        pub(super) fn new() -> Self {
+            Self {
+                now_sec: now_unix_secs(),
+                entries: Vec::with_capacity(6),
+            }
+        }
+
+        fn get_or_load(&mut self, dir: &Path, skip_racy_read_dir: bool) -> Option<&DirSnapshot> {
+            if let Some(idx) = self.entries.iter().position(|(p, _)| p.as_path() == dir) {
+                return self.entries[idx].1.as_ref();
+            }
+            let snap = listing_at_opts(dir, self.now_sec, skip_racy_read_dir);
+            self.entries.push((dir.to_path_buf(), snap));
+            self.entries.last().and_then(|(_, s)| s.as_ref())
+        }
+
+        /// Resolve whether `base.join(rel)` exists using call-local + live-stat-
+        /// validated directory snapshots. When `nested_filter` is `Some(pred)`,
+        /// nested subdirectories are only read if `pred(first_segment)` is true.
+        /// Returns `None` on symlinks (`EntryKind::Other`), skipped subdirs, or
+        /// I/O errors so the caller falls back fail-closed to `abs.exists()`.
+        pub(super) fn exists_under(
+            &mut self,
+            base: &Path,
+            rel: &str,
+            nested_filter: Option<fn(&str) -> bool>,
+        ) -> Option<bool> {
+            let mut cur_dir = base.to_path_buf();
+            let mut parts = rel.split('/').peekable();
+            let mut depth = 0usize;
+            while let Some(part) = parts.next() {
+                let is_last = parts.peek().is_none();
+                let snap = self.get_or_load(&cur_dir, depth > 0)?;
+                match snap.get(OsStr::new(part)) {
+                    None => return Some(false),
+                    Some(EntryKind::RegularFile) => return Some(is_last),
+                    Some(EntryKind::Directory) => {
+                        if is_last {
+                            return Some(true);
+                        }
+                        if depth == 0
+                            && let Some(allow) = nested_filter
+                            && !allow(part)
+                        {
+                            return None;
+                        }
+                        if depth > 0 && nested_filter.is_some() {
+                            return None;
+                        }
+                        cur_dir.push(part);
+                        depth += 1;
+                    }
+                    Some(EntryKind::Other) => return None,
+                }
+            }
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_cached(dir: &Path) -> bool {
+        cache().read().is_ok_and(|g| g.contains_key(dir))
+    }
+}
+
 /// Global observations for a Rails test file: in the project dir
 /// the files every test boots through (`Gemfile`, `Gemfile.lock`, `gems.rb`,
 /// `gems.locked`, `config/application.rb`, `config/boot.rb`,
@@ -452,20 +657,57 @@ fn rails_observations(
     test_abs: &Utf8Path,
 ) -> Result<()> {
     let project_dir = adapter.project_dir();
-    for p in adapter.config_candidates_for(test_abs) {
-        c.observe(&p)?;
-    }
-    let mut dir = Some(project_dir);
-    while let Some(d) = dir {
-        for n in RUBY_VERSION_FILES {
-            c.observe(&d.join(n))?;
+    #[cfg(unix)]
+    {
+        let mut local = dir_stat_cache::LocalDirCache::new();
+        let candidates = adapter.config_candidates_for(test_abs);
+
+        // Cache-list `project_dir` and `project_dir/config` (which holds 4
+        // candidates), avoiding `read_dir` on single-candidate dirs (`bin/`,
+        // `test/`, `config/environments/`).
+        let allow_config_subdir: fn(&str) -> bool = |seg| seg == "config";
+
+        for p in &candidates {
+            let known = p.strip_prefix(project_dir).ok().and_then(|rel| {
+                local.exists_under(
+                    project_dir.as_std_path(),
+                    rel.as_str(),
+                    Some(allow_config_subdir),
+                )
+            });
+            c.observe_with_exists(p, known)?;
         }
-        if d == repo_root || !d.starts_with(repo_root) {
-            break;
+
+        let mut dir = Some(project_dir);
+        while let Some(d) = dir {
+            for n in RUBY_VERSION_FILES {
+                let known = local.exists_under(d.as_std_path(), n, None);
+                c.observe_with_exists(&d.join(n), known)?;
+            }
+            if d == repo_root || !d.starts_with(repo_root) {
+                break;
+            }
+            dir = d.parent();
         }
-        dir = d.parent();
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        for p in adapter.config_candidates_for(test_abs) {
+            c.observe(&p)?;
+        }
+        let mut dir = Some(project_dir);
+        while let Some(d) = dir {
+            for n in RUBY_VERSION_FILES {
+                c.observe(&d.join(n))?;
+            }
+            if d == repo_root || !d.starts_with(repo_root) {
+                break;
+            }
+            dir = d.parent();
+        }
+        Ok(())
+    }
 }
 
 /// Global observations for a node:test file: `package.json`,
@@ -846,5 +1088,99 @@ mod tests {
     fn finds_relative_literals() {
         let src = r#"import a from "./a"; import b from '../b.js'; const g = "./src/**"; const t = `./x-${n}`; x("react")"#;
         assert_eq!(relative_literals(src), ["./a", "../b.js"]);
+    }
+
+    #[test]
+    fn rails_version_marker_cache_invalidates_on_create_edit_delete_and_symlinks() {
+        let (_t, root) = tmp_repo();
+        write(
+            &root,
+            "demo/app/Gemfile",
+            "source \"https://rubygems.org\"\n",
+        );
+        write(&root, "demo/app/Gemfile.lock", "GEM\n");
+        write(&root, "demo/app/bin/rails", "");
+        write(&root, "demo/app/config/application.rb", "");
+        write(&root, "demo/app/test/test_helper.rb", "");
+        write(&root, "demo/app/test/models/a_test.rb", "");
+        write(&root, "demo/app/test/models/b_test.rb", "");
+
+        let app = root.join("demo/app");
+        let demo = root.join("demo");
+        let test_a = app.join("test/models/a_test.rb");
+        let test_b = app.join("test/models/b_test.rb");
+        let adapter = vci_adapter::RailsAdapter::new(&app);
+
+        // Fresh temp dirs are within the 1s racy window and must not be cached across calls.
+        let obs0 = observations(&root, &adapter, &test_a).unwrap();
+        assert_eq!(find(&obs0, "demo/.ruby-version"), Some(&Observation::Probe));
+        assert_eq!(find(&obs0, "demo/.mise.toml"), Some(&Observation::Probe));
+        assert_eq!(find(&obs0, ".mise/config.toml"), Some(&Observation::Probe));
+        #[cfg(unix)]
+        assert!(!dir_stat_cache::is_cached(demo.as_std_path()));
+
+        // Same-second creation, editing, and deletion of `.ruby-version`,
+        // `.mise.toml`, and nested `.mise/config.toml` must be observed immediately.
+        write(&root, "demo/.ruby-version", "3.4.9\n");
+        write(&root, "demo/.mise.toml", "[tools]\nruby = \"3.4.9\"\n");
+        write(&root, ".mise/config.toml", "[tools]\nruby = \"3.4.9\"\n");
+        let obs1 = observations(&root, &adapter, &test_b).unwrap();
+        assert_eq!(find(&obs1, "demo/.ruby-version"), Some(&Observation::Read));
+        assert_eq!(find(&obs1, "demo/.mise.toml"), Some(&Observation::Read));
+        assert_eq!(find(&obs1, ".mise/config.toml"), Some(&Observation::Read));
+
+        // Editing content preserves `Read`; deleting immediately flips to `Probe`.
+        write(&root, "demo/.ruby-version", "3.4.8\n");
+        std::fs::remove_file(demo.join(".mise.toml")).unwrap();
+        std::fs::remove_file(root.join(".mise/config.toml")).unwrap();
+        let obs2 = observations(&root, &adapter, &test_a).unwrap();
+        assert_eq!(find(&obs2, "demo/.ruby-version"), Some(&Observation::Read));
+        assert_eq!(find(&obs2, "demo/.mise.toml"), Some(&Observation::Probe));
+        assert_eq!(find(&obs2, ".mise/config.toml"), Some(&Observation::Probe));
+
+        std::fs::remove_file(demo.join(".ruby-version")).unwrap();
+        let obs3 = observations(&root, &adapter, &test_b).unwrap();
+        assert_eq!(find(&obs3, "demo/.ruby-version"), Some(&Observation::Probe));
+
+        // Also test the populated non-racy cache path: seed the cache with a
+        // future `now_sec` so `demo/` is cached, verify cache presence, then
+        // create and delete `.ruby-version` and `.mise.toml` and confirm live
+        // `observations()` immediately invalidates on changed parent-dir stat.
+        #[cfg(unix)]
+        {
+            let future_now = dir_stat_cache::now_unix_secs().saturating_add(3600);
+            assert!(dir_stat_cache::listing_at(demo.as_std_path(), future_now).is_some());
+            assert!(dir_stat_cache::is_cached(demo.as_std_path()));
+
+            write(&root, "demo/.ruby-version", "3.4.9\n");
+            write(&root, "demo/.mise.toml", "[tools]\n");
+            let obs4 = observations(&root, &adapter, &test_a).unwrap();
+            assert_eq!(find(&obs4, "demo/.ruby-version"), Some(&Observation::Read));
+            assert_eq!(find(&obs4, "demo/.mise.toml"), Some(&Observation::Read));
+
+            std::fs::remove_file(demo.join(".ruby-version")).unwrap();
+            std::fs::remove_file(demo.join(".mise.toml")).unwrap();
+            let obs5 = observations(&root, &adapter, &test_b).unwrap();
+            assert_eq!(find(&obs5, "demo/.ruby-version"), Some(&Observation::Probe));
+            assert_eq!(find(&obs5, "demo/.mise.toml"), Some(&Observation::Probe));
+
+            // Dangling symlink must fail closed to live `abs.exists()` (`Probe`),
+            // and creating its external target must immediately flip it to `Read`
+            // even while `demo/`'s listing is cached!
+            let external_target = root.join("external_ruby_ver");
+            std::os::unix::fs::symlink(&external_target, demo.join(".ruby-version")).unwrap();
+            assert!(dir_stat_cache::listing_at(demo.as_std_path(), future_now).is_some());
+            assert!(dir_stat_cache::is_cached(demo.as_std_path()));
+            let obs6 = observations(&root, &adapter, &test_a).unwrap();
+            assert_eq!(find(&obs6, "demo/.ruby-version"), Some(&Observation::Probe));
+
+            std::fs::write(&external_target, "3.4.9\n").unwrap();
+            let obs7 = observations(&root, &adapter, &test_b).unwrap();
+            assert_eq!(find(&obs7, "demo/.ruby-version"), Some(&Observation::Read));
+
+            std::fs::remove_file(&external_target).unwrap();
+            let obs8 = observations(&root, &adapter, &test_a).unwrap();
+            assert_eq!(find(&obs8, "demo/.ruby-version"), Some(&Observation::Probe));
+        }
     }
 }

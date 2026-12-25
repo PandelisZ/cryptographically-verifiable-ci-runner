@@ -1184,7 +1184,7 @@ pub(crate) fn read_regular_file_with_stat_max(
     max_bytes: Option<u64>,
 ) -> Option<(StatFingerprint, Vec<u8>)> {
     use std::io::Read as _;
-    let mut f = std::fs::File::open(path).ok()?;
+    let f = std::fs::File::open(path).ok()?;
     let meta = f.metadata().ok()?;
     if !meta.is_file() {
         return None;
@@ -1207,7 +1207,9 @@ pub(crate) fn read_regular_file_with_stat_max(
             return None;
         }
     } else {
-        f.read_to_end(&mut buf).ok()?;
+        // `File::read_to_end` calls `fstat` a second time to size `buf`;
+        // `Take` uses the default `read_to_end` loop into our pre-sized `buf`.
+        f.take(u64::MAX).read_to_end(&mut buf).ok()?;
     }
     Some((st, buf))
 }
@@ -3843,29 +3845,43 @@ fn collect_relocatable_tracked_files_impl(
     Some(out)
 }
 
-/// Deterministic SHA-256 of immediate directory entries (sorted `(name, kind,
-/// size)`), independent of inodes, timestamps, and absolute parent paths.
-pub(crate) fn hash_dir_immediate_entries(dir: &Path) -> Option<String> {
-    let meta = std::fs::metadata(dir).ok()?;
-    if !meta.is_dir() {
-        return None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryFastKind {
+    /// `d_type` confirmed a non-symlink directory (`DT_DIR`), so
+    /// `symlink_metadata` is unnecessary when hashing `D\0`.
+    Dir,
+    /// `d_type` confirmed a non-symlink regular file (`DT_REG`).
+    File,
+    /// Symlink, special file, `DT_UNKNOWN`, or `file_type()` error: must
+    /// fall back fail-closed to `std::fs::symlink_metadata`.
+    Fallback,
+}
+
+fn classify_dir_entry(entry: &std::fs::DirEntry) -> EntryFastKind {
+    match entry.file_type() {
+        Ok(ft) if ft.is_symlink() => EntryFastKind::Fallback,
+        Ok(ft) if ft.is_dir() => EntryFastKind::Dir,
+        Ok(ft) if ft.is_file() => EntryFastKind::File,
+        _ => EntryFastKind::Fallback,
     }
-    let mut entries: Vec<(String, PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(dir).ok()? {
-        let entry = entry.ok()?;
-        let name = entry.file_name().into_string().ok()?;
-        entries.push((name, entry.path()));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+fn hash_dir_immediate_entries_with_kinds(
+    entries: &[(String, PathBuf, EntryFastKind)],
+) -> Option<String> {
     let mut h = Sha256::new();
     h.update(b"vci-dir-entries-v1\0");
     h.update((entries.len() as u64).to_le_bytes());
-    for (name, path) in entries {
-        let lmeta = std::fs::symlink_metadata(&path).ok()?;
-        let ft = lmeta.file_type();
+    for (name, path, fast_kind) in entries {
         h.update((name.len() as u64).to_le_bytes());
         h.update(name.as_bytes());
         h.update(b"\0");
+        if *fast_kind == EntryFastKind::Dir {
+            h.update(b"D\0");
+            continue;
+        }
+        let lmeta = std::fs::symlink_metadata(path).ok()?;
+        let ft = lmeta.file_type();
         if ft.is_dir() {
             h.update(b"D\0");
         } else if ft.is_file() {
@@ -3873,7 +3889,7 @@ pub(crate) fn hash_dir_immediate_entries(dir: &Path) -> Option<String> {
             h.update(lmeta.len().to_le_bytes());
             h.update(b"\0");
         } else if ft.is_symlink() {
-            let target = std::fs::read_link(&path).ok()?;
+            let target = std::fs::read_link(path).ok()?;
             let tstr = target.to_string_lossy();
             h.update(b"L");
             h.update((tstr.len() as u64).to_le_bytes());
@@ -3884,6 +3900,24 @@ pub(crate) fn hash_dir_immediate_entries(dir: &Path) -> Option<String> {
         }
     }
     Some(hex::encode(h.finalize()))
+}
+
+/// Deterministic SHA-256 of immediate directory entries (sorted `(name, kind,
+/// size)`), independent of inodes, timestamps, and absolute parent paths.
+pub(crate) fn hash_dir_immediate_entries(dir: &Path) -> Option<String> {
+    let meta = std::fs::metadata(dir).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let mut entries: Vec<(String, PathBuf, EntryFastKind)> = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        let kind = classify_dir_entry(&entry);
+        entries.push((name, entry.path(), kind));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    hash_dir_immediate_entries_with_kinds(&entries)
 }
 
 pub(crate) fn collect_tracked_file_at(
@@ -3900,15 +3934,21 @@ fn collect_tracked_file_at_with_stat(
     written_at_sec: i64,
     precomputed_stat: Option<&StatFingerprint>,
 ) -> Option<TrackedFileEntry> {
-    if reject_symlinks {
+    let lmeta_stat = if reject_symlinks {
         let lmeta = std::fs::symlink_metadata(path).ok()?;
         if !lmeta.file_type().is_file() {
             return None;
         }
-    }
+        Some(stat_fingerprint_from_meta(&lmeta))
+    } else {
+        None
+    };
     let stat = match precomputed_stat {
         Some(st) => st.clone(),
-        None => stat_fingerprint(path)?,
+        None => match lmeta_stat {
+            Some(st) => st,
+            None => stat_fingerprint(path)?,
+        },
     };
     #[cfg(unix)]
     if (stat.mode & 0o170000) != 0o100000 {
@@ -3936,16 +3976,19 @@ pub(crate) fn verify_tracked_file(
     reject_symlinks: bool,
 ) -> bool {
     let path = Path::new(&entry.path);
-    if reject_symlinks {
+    let st = if reject_symlinks {
         let Ok(lmeta) = std::fs::symlink_metadata(path) else {
             return false;
         };
         if !lmeta.file_type().is_file() {
             return false;
         }
-    }
-    let Some(st) = stat_fingerprint(path) else {
-        return false;
+        stat_fingerprint_from_meta(&lmeta)
+    } else {
+        let Some(st) = stat_fingerprint(path) else {
+            return false;
+        };
+        st
     };
     if st != entry.stat {
         return false;
@@ -9855,6 +9898,11 @@ fn hash_spec_dir_shape_portable(
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
+        if classify_dir_entry(&entry) == EntryFastKind::Dir {
+            // `specifications/` must contain only regular files; reject dirs
+            // from `d_type` immediately without `symlink_metadata`.
+            return None;
+        }
         let name = entry.file_name().into_string().ok()?;
         entries.push((name, entry.path()));
     }
@@ -9879,37 +9927,32 @@ fn is_ext_build_log(name: &str) -> bool {
     matches!(name, "mkmf.log" | "gem_make.out")
 }
 
-fn hash_ext_dir_shape_recursive(
+fn hash_ext_dir_shape_entries(
     h: &mut Sha256,
-    dir: &Path,
+    entries: &[(String, PathBuf, EntryFastKind)],
     tracked_paths: &mut Vec<PathBuf>,
 ) -> Option<()> {
-    let mut entries: Vec<(String, PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(dir).ok()? {
-        let entry = entry.ok()?;
-        let name = entry.file_name().into_string().ok()?;
-        if is_ext_build_log(&name) {
-            continue;
-        }
-        entries.push((name, entry.path()));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
     h.update((entries.len() as u64).to_le_bytes());
-    for (name, path) in entries {
-        let lmeta = std::fs::symlink_metadata(&path).ok()?;
-        let ft = lmeta.file_type();
+    for (name, path, fast_kind) in entries {
         h.update((name.len() as u64).to_le_bytes());
         h.update(name.as_bytes());
         h.update(b"\0");
+        if *fast_kind == EntryFastKind::Dir {
+            h.update(b"D\0");
+            hash_ext_dir_shape_recursive(h, path, tracked_paths)?;
+            continue;
+        }
+        let lmeta = std::fs::symlink_metadata(path).ok()?;
+        let ft = lmeta.file_type();
         if ft.is_dir() {
             h.update(b"D\0");
-            hash_ext_dir_shape_recursive(h, &path, tracked_paths)?;
+            hash_ext_dir_shape_recursive(h, path, tracked_paths)?;
         } else if ft.is_file() {
             if name == "gem.build_complete" {
                 h.update(b"C");
                 h.update(lmeta.len().to_le_bytes());
                 h.update(b"\0");
-                tracked_paths.push(path);
+                tracked_paths.push(path.clone());
             } else {
                 h.update(b"F");
                 h.update(lmeta.len().to_le_bytes());
@@ -9920,6 +9963,25 @@ fn hash_ext_dir_shape_recursive(
         }
     }
     Some(())
+}
+
+fn hash_ext_dir_shape_recursive(
+    h: &mut Sha256,
+    dir: &Path,
+    tracked_paths: &mut Vec<PathBuf>,
+) -> Option<()> {
+    let mut entries: Vec<(String, PathBuf, EntryFastKind)> = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        if is_ext_build_log(&name) {
+            continue;
+        }
+        let kind = classify_dir_entry(&entry);
+        entries.push((name, entry.path(), kind));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    hash_ext_dir_shape_entries(h, &entries, tracked_paths)
 }
 
 fn hash_ext_dir_shape_portable(
@@ -13376,5 +13438,125 @@ end
         assert_eq!(actual.spec_files_by_name, expected.spec_files_by_name);
         assert_eq!(actual.gem_path_stats, expected.gem_path_stats);
         assert_eq!(actual.spec_file_stats, expected.spec_file_stats);
+    }
+
+    #[test]
+    fn hash_dir_immediate_entries_dtype_matches_fallback_and_handles_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir(dir.join("lib")).unwrap();
+        std::fs::create_dir(dir.join("ext")).unwrap();
+        std::fs::write(dir.join("README.md"), b"hello world\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("lib", dir.join("lib_link")).unwrap();
+            std::os::unix::fs::symlink("missing_target", dir.join("dangling_link")).unwrap();
+        }
+
+        let fast_digest = hash_dir_immediate_entries(dir).expect("fast d_type digest");
+
+        // Force `EntryFastKind::Fallback` (simulating `DT_UNKNOWN` on every
+        // entry) and verify byte-for-byte identical SHA-256 digest.
+        let mut fallback_entries: Vec<(String, PathBuf, EntryFastKind)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().into_string().unwrap(),
+                    e.path(),
+                    EntryFastKind::Fallback,
+                )
+            })
+            .collect();
+        fallback_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let fallback_digest =
+            hash_dir_immediate_entries_with_kinds(&fallback_entries).expect("fallback digest");
+
+        assert_eq!(fast_digest, fallback_digest);
+
+        // Changing a file's size or adding a subdirectory must change the digest.
+        std::fs::create_dir(dir.join("sig")).unwrap();
+        assert_ne!(hash_dir_immediate_entries(dir).unwrap(), fast_digest);
+    }
+
+    #[test]
+    fn hash_ext_and_spec_dir_shape_dtype_matches_fallback_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ext = root.join("extensions");
+        let gem_ext = ext.join("x86_64-linux/3.4.0/sqlite3-2.9.6");
+        std::fs::create_dir_all(&gem_ext).unwrap();
+        std::fs::write(gem_ext.join("gem.build_complete"), b"").unwrap();
+        std::fs::write(gem_ext.join("native.so"), b"\x7fELF1234").unwrap();
+        std::fs::write(gem_ext.join("mkmf.log"), b"ignored build log").unwrap();
+        std::fs::write(gem_ext.join("gem_make.out"), b"ignored make out").unwrap();
+
+        let mut h_fast = Sha256::new();
+        let mut tracked_fast = Vec::new();
+        hash_ext_dir_shape_recursive(&mut h_fast, &ext, &mut tracked_fast).expect("fast ext shape");
+
+        // Force `EntryFastKind::Fallback` (`DT_UNKNOWN`) at the top level.
+        let mut top_entries: Vec<(String, PathBuf, EntryFastKind)> = std::fs::read_dir(&ext)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().into_string().unwrap(),
+                    e.path(),
+                    EntryFastKind::Fallback,
+                )
+            })
+            .collect();
+        top_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut h_fb = Sha256::new();
+        let mut tracked_fb = Vec::new();
+        hash_ext_dir_shape_entries(&mut h_fb, &top_entries, &mut tracked_fb)
+            .expect("fallback ext shape");
+
+        assert_eq!(hex::encode(h_fast.finalize()), hex::encode(h_fb.finalize()));
+        assert_eq!(tracked_fast, tracked_fb);
+        assert_eq!(tracked_fast, vec![gem_ext.join("gem.build_complete")]);
+
+        // Symlink inside `extensions/` must fail closed (`None`).
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("native.so", gem_ext.join("alias.so")).unwrap();
+            let mut h_sym = Sha256::new();
+            let mut tracked_sym = Vec::new();
+            assert!(hash_ext_dir_shape_recursive(&mut h_sym, &ext, &mut tracked_sym).is_none());
+        }
+
+        // `hash_spec_dir_shape_portable`: accepts regular files, rejects dirs & symlinks.
+        let specs = root.join("specifications");
+        std::fs::create_dir(&specs).unwrap();
+        std::fs::write(specs.join("a-1.0.gemspec"), b"# spec\n").unwrap();
+        let root_utf8 = Utf8PathBuf::from_path_buf(root.to_path_buf()).unwrap();
+        let roots = RelocatableRoots::new(&root_utf8, &root_utf8);
+        let mut h_spec = Sha256::new();
+        let mut tracked_specs = Vec::new();
+        hash_spec_dir_shape_portable(&mut h_spec, &specs, &roots, &mut tracked_specs)
+            .expect("regular spec dir");
+        assert_eq!(tracked_specs, vec![specs.join("a-1.0.gemspec")]);
+
+        // Adding a subdirectory rejects via `d_type` fail-closed.
+        std::fs::create_dir(specs.join("nested")).unwrap();
+        let mut h_spec_dir = Sha256::new();
+        let mut tracked_dir = Vec::new();
+        assert!(
+            hash_spec_dir_shape_portable(&mut h_spec_dir, &specs, &roots, &mut tracked_dir)
+                .is_none()
+        );
+        std::fs::remove_dir(specs.join("nested")).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("a-1.0.gemspec", specs.join("b-1.0.gemspec")).unwrap();
+            let mut h_spec_sym = Sha256::new();
+            let mut tracked_sym = Vec::new();
+            assert!(
+                hash_spec_dir_shape_portable(&mut h_spec_sym, &specs, &roots, &mut tracked_sym)
+                    .is_none()
+            );
+        }
     }
 }
