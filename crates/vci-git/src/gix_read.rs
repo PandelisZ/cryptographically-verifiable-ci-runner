@@ -9698,6 +9698,264 @@ pub(crate) fn write_commit(
     Some(commit_id.to_hex().to_string())
 }
 
+/// Check which `paths` (slash-separated tree paths) exist in `commit`'s tree,
+/// opening the local ODB once and caching decoded intermediate trees across
+/// lookups. Returns `None` if the commit or any traversed tree cannot be read
+/// locally so the caller falls back fail-closed.
+pub(crate) fn tree_entries_exist(
+    root: &Utf8Path,
+    commit: &str,
+    paths: &[String],
+) -> Option<HashSet<usize>> {
+    let mut found = HashSet::new();
+    if paths.is_empty() {
+        return Some(found);
+    }
+    let commit_id = gix::ObjectId::from_hex(commit.as_bytes()).ok()?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
+    let mut buf = Vec::new();
+    let root_tree = {
+        let data = match odb.try_find(&commit_id, &mut buf) {
+            Ok(Some(d)) if d.kind == Kind::Commit => d,
+            _ => return None,
+        };
+        gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1)
+            .ok()?
+            .tree()
+    };
+    // Cached sorted directory entries: (name, oid, is_tree).
+    type TreeCache = HashMap<gix::ObjectId, Vec<(Vec<u8>, gix::ObjectId, bool)>>;
+    let mut cache: TreeCache = HashMap::new();
+    for (idx, path) in paths.iter().enumerate() {
+        let parts: Vec<&[u8]> = path.as_bytes().split(|&b| b == b'/').collect();
+        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+            continue;
+        }
+        let mut cur_tree = root_tree;
+        let mut exists = true;
+        for (depth, &seg) in parts.iter().enumerate() {
+            if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(cur_tree) {
+                let entries = read_tree_entries(&odb, cur_tree)?;
+                let mut list: Vec<(Vec<u8>, gix::ObjectId, bool)> = entries
+                    .into_iter()
+                    .map(|e| (e.filename, e.oid, e.mode.is_tree()))
+                    .collect();
+                list.sort_by(|a, b| a.0.cmp(&b.0));
+                slot.insert(list);
+            }
+            let entries = cache.get(&cur_tree)?;
+            let Ok(pos) = entries.binary_search_by(|e| e.0.as_slice().cmp(seg)) else {
+                exists = false;
+                break;
+            };
+            let (_, oid, is_tree) = entries[pos];
+            let is_last = depth + 1 == parts.len();
+            if is_last {
+                exists = !is_tree;
+            } else if is_tree {
+                cur_tree = oid;
+            } else {
+                exists = false;
+                break;
+            }
+        }
+        if exists {
+            found.insert(idx);
+        }
+    }
+    Some(found)
+}
+
+/// Walk `commit`'s entire tree in one local ODB open and verify that every
+/// reachable tree and blob object exists locally.
+///
+/// Returns `Some((all_present, is_root_commit))`, or `None` if the commit
+/// cannot be read or contains an unsupported entry mode (e.g. gitlink) so the
+/// caller falls back fail-closed.
+pub(crate) fn all_commit_tree_objects_present(
+    root: &Utf8Path,
+    commit: &str,
+) -> Option<(bool, bool)> {
+    let commit_id = gix::ObjectId::from_hex(commit.as_bytes()).ok()?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
+    let mut buf = Vec::new();
+    let (root_tree, is_root) = {
+        let data = match odb.try_find(&commit_id, &mut buf) {
+            Ok(Some(d)) if d.kind == Kind::Commit => d,
+            _ => return None,
+        };
+        let parsed = gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+        (parsed.tree(), parsed.parents().next().is_none())
+    };
+    let mut seen_trees: HashSet<gix::ObjectId> = HashSet::new();
+    let mut seen_blobs: HashSet<gix::ObjectId> = HashSet::new();
+    let mut stack: Vec<gix::ObjectId> = Vec::new();
+    seen_trees.insert(root_tree);
+    stack.push(root_tree);
+    while let Some(tree_id) = stack.pop() {
+        buf.clear();
+        let data = match odb.try_find(&tree_id, &mut buf) {
+            Ok(Some(d)) if d.kind == Kind::Tree => d,
+            Ok(Some(_)) | Ok(None) => return Some((false, is_root)),
+            Err(_) => return None,
+        };
+        let tree_ref = gix::objs::TreeRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+        for entry in tree_ref.entries {
+            let oid = entry.oid.to_owned();
+            if entry.mode.is_tree() {
+                if seen_trees.insert(oid) {
+                    stack.push(oid);
+                }
+            } else if entry.mode.is_blob() {
+                if seen_blobs.insert(oid) {
+                    match odb.try_header(&oid) {
+                        Ok(Some(h)) if h.kind == Kind::Blob => {}
+                        Ok(Some(_)) | Ok(None) => return Some((false, is_root)),
+                        Err(_) => return None,
+                    }
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+    Some((true, is_root))
+}
+
+fn is_scp_like_url(url: &str) -> bool {
+    if let Some(colon) = url.find(':') {
+        let before = &url[..colon];
+        !before.is_empty() && !before.contains('/')
+    } else {
+        false
+    }
+}
+
+fn percent_decode_file_url(input: &str) -> String {
+    let from_hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Resolve one exact `refs/...` ref against a local-path remote in-process via
+/// `gix`, avoiding `git ls-remote -> sh -> git-upload-pack` subprocesses.
+///
+/// Returns:
+/// - `Some(Some(oid))` when the remote is a standard local SHA-1 repository
+///   and `remote_ref` resolves directly to an existing object.
+/// - `Some(None)` when the remote is a standard local SHA-1 repository and
+///   `remote_ref` does not exist there.
+/// - `None` (fail-closed) for non-local remotes, custom `uploadpack`,
+///   `url.<base>.insteadOf`, `hideRefs`, symbolic refs, non-SHA-1/non-files
+///   repositories, dangling refs, or scrubbed git environments, so the caller
+///   falls back to `git ls-remote`.
+pub(crate) fn ls_remote_local_ref(
+    root: &Utf8Path,
+    remote: &str,
+    remote_ref: &str,
+) -> Option<Option<String>> {
+    if has_scrubbed_git_env() {
+        return None;
+    }
+    if !remote_ref.starts_with("refs/")
+        || remote_ref.contains('*')
+        || remote_ref.contains('?')
+        || remote_ref.contains('[')
+        || remote_ref.contains("..")
+        || remote_ref.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let local_repo = gix::open_opts(root.as_std_path(), full_config_open_options()).ok()?;
+    if local_repo.object_hash() != gix::hash::Kind::Sha1 {
+        return None;
+    }
+    let url = {
+        let cfg = local_repo.config_snapshot();
+        let url_key = format!("remote.{remote}.url");
+        if let Some(u) = cfg.string(url_key.as_str()) {
+            let up_key = format!("remote.{remote}.uploadpack");
+            if cfg.string(up_key.as_str()).is_some() {
+                return None;
+            }
+            u.to_str().ok()?.to_owned()
+        } else {
+            remote.to_owned()
+        }
+    };
+    if has_url_instead_of(root, &url)? {
+        return None;
+    }
+    let remote_path = if let Some(rest) = url.strip_prefix("file://") {
+        let raw_path = if let Some(stripped) = rest.strip_prefix("localhost/") {
+            format!("/{stripped}")
+        } else if rest.starts_with('/') {
+            rest.to_owned()
+        } else {
+            return None;
+        };
+        std::path::PathBuf::from(percent_decode_file_url(&raw_path))
+    } else if !url.contains("://") && !is_scp_like_url(&url) {
+        let p = Path::new(&url);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.as_std_path().join(p)
+        }
+    } else {
+        return None;
+    };
+    if !remote_path.is_dir() {
+        return None;
+    }
+    let remote_repo = gix::open_opts(&remote_path, full_config_open_options()).ok()?;
+    if remote_repo.object_hash() != gix::hash::Kind::Sha1 {
+        return None;
+    }
+    {
+        let cfg = remote_repo.config_snapshot();
+        if cfg.string("uploadpack.hideRefs").is_some()
+            || cfg.string("transfer.hideRefs").is_some()
+            || cfg
+                .string("extensions.refstorage")
+                .is_some_and(|v| &*v != b"files")
+        {
+            return None;
+        }
+    }
+    let Some(r) = remote_repo.try_find_reference(remote_ref).ok()? else {
+        return Some(None);
+    };
+    match r.target() {
+        gix::refs::TargetRef::Object(id) => {
+            remote_repo.objects.try_header(id).ok()??;
+            Some(Some(id.to_hex().to_string()))
+        }
+        gix::refs::TargetRef::Symbolic(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12642,5 +12900,175 @@ mod tests {
                 String::from_utf8_lossy(&fsck.stderr)
             );
         }
+    }
+
+    #[test]
+    fn ls_remote_local_ref_resolves_local_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+        run_git(&work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("a.txt"), "hello\n").unwrap();
+        run_git(&work, &["add", "a.txt"]);
+        run_git(&work, &["commit", "-q", "-m", "init"]);
+        run_git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_git(&work, &["push", "-q", "origin", "HEAD:refs/meta/main"]);
+        let tip = run_git(&bare, &["rev-parse", "refs/meta/main"]);
+        let work_u = Utf8PathBuf::from_path_buf(work.clone()).unwrap();
+
+        // Direct remote name, absolute path, relative path, file://, file://localhost/
+        assert_eq!(
+            ls_remote_local_ref(&work_u, "origin", "refs/meta/main"),
+            Some(Some(tip.clone()))
+        );
+        assert_eq!(
+            ls_remote_local_ref(&work_u, bare.to_str().unwrap(), "refs/meta/main"),
+            Some(Some(tip.clone()))
+        );
+        assert_eq!(
+            ls_remote_local_ref(&work_u, "../remote.git", "refs/meta/main"),
+            Some(Some(tip.clone()))
+        );
+        let file_url = format!("file://{}", bare.display());
+        assert_eq!(
+            ls_remote_local_ref(&work_u, &file_url, "refs/meta/main"),
+            Some(Some(tip.clone()))
+        );
+        let localhost_url = format!("file://localhost{}", bare.display());
+        assert_eq!(
+            ls_remote_local_ref(&work_u, &localhost_url, "refs/meta/main"),
+            Some(Some(tip.clone()))
+        );
+        // Non-bare worktree remote also resolves cleanly.
+        assert_eq!(
+            ls_remote_local_ref(&work_u, work.to_str().unwrap(), "refs/heads/main"),
+            Some(Some(tip.clone()))
+        );
+        // Absent ref returns Some(None).
+        assert_eq!(
+            ls_remote_local_ref(&work_u, "origin", "refs/meta/absent"),
+            Some(None)
+        );
+        // Non-refs / wildcards / non-local URLs fail closed (None).
+        assert_eq!(ls_remote_local_ref(&work_u, "origin", "HEAD"), None);
+        assert_eq!(ls_remote_local_ref(&work_u, "origin", "refs/meta/*"), None);
+        assert_eq!(
+            ls_remote_local_ref(&work_u, "https://example.com/repo.git", "refs/meta/main"),
+            None
+        );
+        assert_eq!(
+            ls_remote_local_ref(&work_u, "git@example.com:o/r.git", "refs/meta/main"),
+            None
+        );
+
+        // Symbolic ref fails closed.
+        run_git(&bare, &["symbolic-ref", "refs/meta/sym", "refs/meta/main"]);
+        assert_eq!(
+            ls_remote_local_ref(&work_u, "origin", "refs/meta/sym"),
+            None
+        );
+
+        // `uploadpack.hideRefs` / `transfer.hideRefs` fail closed.
+        run_git(&bare, &["config", "uploadpack.hideRefs", "refs/meta"]);
+        assert_eq!(
+            ls_remote_local_ref(&work_u, "origin", "refs/meta/main"),
+            None
+        );
+        run_git(&bare, &["config", "--unset", "uploadpack.hideRefs"]);
+        run_git(&bare, &["config", "transfer.hideRefs", "refs/meta"]);
+        assert_eq!(
+            ls_remote_local_ref(&work_u, "origin", "refs/meta/main"),
+            None
+        );
+        run_git(&bare, &["config", "--unset", "transfer.hideRefs"]);
+        assert_eq!(
+            ls_remote_local_ref(&work_u, "origin", "refs/meta/main"),
+            Some(Some(tip.clone()))
+        );
+
+        // Custom `remote.origin.uploadpack` fails closed.
+        run_git(&work, &["config", "remote.origin.uploadpack", "/custom/up"]);
+        assert_eq!(
+            ls_remote_local_ref(&work_u, "origin", "refs/meta/main"),
+            None
+        );
+        run_git(&work, &["config", "--unset", "remote.origin.uploadpack"]);
+
+        // `url.<base>.insteadOf` fails closed.
+        let alias = format!("alias-remote:{}/", tmp.path().display());
+        run_git(
+            &work,
+            &[
+                "config",
+                &format!("url.{}/.insteadOf", tmp.path().display()),
+                "alias-remote:",
+            ],
+        );
+        assert_eq!(
+            ls_remote_local_ref(&work_u, &format!("{alias}remote.git"), "refs/meta/main"),
+            None
+        );
+        let _ = tip;
+    }
+
+    #[test]
+    fn tree_entries_exist_and_all_commit_tree_objects_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(repo.join("a/b")).unwrap();
+        std::fs::write(repo.join("a/b/c.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("top.txt"), "two\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "root"]);
+        let c1 = run_git(&repo, &["rev-parse", "HEAD"]);
+        let repo_u = Utf8PathBuf::from_path_buf(repo.clone()).unwrap();
+
+        let paths = vec![
+            "a/b/c.txt".to_owned(),
+            "top.txt".to_owned(),
+            "a/b".to_owned(),
+            "a/b/missing.txt".to_owned(),
+            "nope/x".to_owned(),
+        ];
+        let found = tree_entries_exist(&repo_u, &c1, &paths).unwrap();
+        assert!(found.contains(&0));
+        assert!(found.contains(&1));
+        assert!(!found.contains(&2), "directory path must not count as blob");
+        assert!(!found.contains(&3));
+        assert!(!found.contains(&4));
+
+        assert_eq!(
+            all_commit_tree_objects_present(&repo_u, &c1),
+            Some((true, true)),
+            "root commit with all objects present"
+        );
+
+        std::fs::write(repo.join("a/b/d.txt"), "three\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "child"]);
+        let c2 = run_git(&repo, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            all_commit_tree_objects_present(&repo_u, &c2),
+            Some((true, false)),
+            "child commit is not a root commit"
+        );
+
+        // Remove the loose blob for `d.txt` and verify `all_commit_tree_objects_present` returns `false`.
+        let d_oid = run_git(&repo, &["rev-parse", "HEAD:a/b/d.txt"]);
+        let loose = repo
+            .join(".git/objects")
+            .join(&d_oid[..2])
+            .join(&d_oid[2..]);
+        std::fs::remove_file(&loose).unwrap();
+        assert_eq!(
+            all_commit_tree_objects_present(&repo_u, &c2),
+            Some((false, false)),
+            "missing blob must be detected"
+        );
     }
 }
