@@ -5,7 +5,9 @@
 #
 # Usage:
 #   scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux|--libsql|--sqlite-postgres|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]
-#   scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
+#   scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>]
+#   scripts/ci-ws-cache.sh clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
+#   scripts/ci-ws-cache.sh prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 set -euo pipefail
@@ -223,25 +225,11 @@ print(f"key={prefix}-{runner_os}-{runner_arch}-{env_hash}-{src_hash}")
 PY
 }
 
-prepare_cache() {
-  local prefix=${1:-}
-  local scope=${2:-}
-  if [ -z "$prefix" ]; then
-    echo "usage: scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
-    exit 2
-  fi
-
-  local mode="all"
-  case "$scope" in
-    --vci-git) mode="vci-git" ;;
-    --unit-linux) mode="unit-linux" ;;
-    --libsql) mode="libsql" ;;
-    --sqlite-postgres) mode="sqlite-postgres" ;;
-  esac
-
-  # Remove any stale workspace artifacts restored by Swatinem/rust-cache so
-  # the workspace cache overlay restores a single clean generation without
-  # old-hash leftovers.
+clean_ws_mode() {
+  local mode=$1
+  # Remove any stale workspace artifacts restored by Swatinem/rust-cache or a
+  # fallback deps cache so the workspace cache overlay restores a single clean
+  # generation without old-hash leftovers.
   if [ "$mode" = "vci-git" ]; then
     rm -rf \
       target/debug/.vci-ci-git-* \
@@ -325,12 +313,74 @@ prepare_cache() {
       target/debug/incremental \
       "$MANIFEST"
   fi
+}
 
-  python3 - "$prefix" "$mode" <<'PY'
+parse_mode_arg() {
+  case "${1:-}" in
+    --vci-git) echo "vci-git" ;;
+    --unit-linux) echo "unit-linux" ;;
+    --libsql) echo "libsql" ;;
+    --sqlite-postgres) echo "sqlite-postgres" ;;
+    *) echo "all" ;;
+  esac
+}
+
+clean_ws() {
+  clean_ws_mode "$(parse_mode_arg "${1:-}")"
+}
+
+prune_deps() {
+  # Strip workspace crates, test binaries, incremental state, and unpacked
+  # registry/src before saving the immutable third-party dependency cache.
+  clean_ws_mode "$(parse_mode_arg "${1:-}")"
+  rm -rf "${CARGO_HOME:-$HOME/.cargo}/registry/src"
+}
+
+prepare_cache() {
+  local prefix=${1:-}
+  if [ -z "$prefix" ]; then
+    echo "usage: scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>]" >&2
+    exit 2
+  fi
+  shift
+
+  local mode="all"
+  local deps_prefix=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --vci-git) mode="vci-git"; shift ;;
+      --unit-linux) mode="unit-linux"; shift ;;
+      --libsql) mode="libsql"; shift ;;
+      --sqlite-postgres) mode="sqlite-postgres"; shift ;;
+      --deps-prefix)
+        deps_prefix=${2:-}
+        if [ -z "$deps_prefix" ]; then
+          echo "ci-ws-cache: --deps-prefix requires a value" >&2
+          exit 2
+        fi
+        shift 2
+        ;;
+      *)
+        echo "usage: scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>]" >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  # When --deps-prefix is omitted, prepare-cache runs after Swatinem/rust-cache
+  # and must clean stale workspace artifacts before ws-cache restore. When
+  # --deps-prefix is provided, prepare-cache runs BEFORE direct deps-cache
+  # restore, and clean-ws runs only on a fallback deps-cache miss.
+  if [ -z "$deps_prefix" ]; then
+    clean_ws_mode "$mode"
+  fi
+
+  python3 - "$prefix" "$mode" "$deps_prefix" <<'PY'
 import hashlib, os, subprocess, sys
 
 prefix = sys.argv[1]
 mode = sys.argv[2]
+deps_prefix = sys.argv[3]
 
 def git_files(paths):
     out = subprocess.check_output(
@@ -417,6 +467,12 @@ lock_hash = hash_files(lock_inputs)
 src_hash = hash_files(src_inputs)
 
 runner_os = os.environ.get("RUNNER_OS", "Linux")
+runner_arch = os.environ.get("RUNNER_ARCH", "X64")
+if deps_prefix:
+    deps_restore_key = f"{deps_prefix}-{runner_os}-{runner_arch}-{env_hash}-"
+    deps_key = f"{deps_restore_key}{lock_hash}"
+    print(f"deps_key={deps_key}")
+    print(f"deps_restore_key={deps_restore_key}")
 restore_key = f"{prefix}-{runner_os}-{env_hash}-{lock_hash}-"
 key = f"{restore_key}{src_hash}"
 print(f"key={key}")
@@ -839,6 +895,14 @@ case "$cmd" in
     shift
     prepare_cache "$@"
     ;;
+  clean-ws)
+    shift
+    clean_ws "$@"
+    ;;
+  prune-deps)
+    shift
+    prune_deps "$@"
+    ;;
   restore-mtimes)
     shift
     restore_mtimes "$@"
@@ -848,7 +912,7 @@ case "$cmd" in
     save_manifest "$@"
     ;;
   *)
-    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux|--libsql|--sqlite-postgres|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
+    echo "usage: scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux|--libsql|--sqlite-postgres|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]|prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>]|clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]|save-manifest [--with-cred-crypto|--vci-git|--unit-linux|--libsql|--sqlite-postgres]" >&2
     exit 2
     ;;
 esac

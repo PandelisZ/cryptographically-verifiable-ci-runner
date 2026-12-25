@@ -26,7 +26,15 @@ out_cargo_receipt=$(mktemp)
 out_cargo_rest=$(mktemp)
 out_adapter_rest=$(mktemp)
 out_core=$(mktemp)
-trap 'rm -f "$out_nodetest" "$out_golang_deps" "$out_golang_rest" "$out_cargo_receipt" "$out_cargo_rest" "$out_adapter_rest" "$out_core"' EXIT
+tmp_gomodcache=""
+cleanup() {
+  rm -f "$out_nodetest" "$out_golang_deps" "$out_golang_rest" "$out_cargo_receipt" "$out_cargo_rest" "$out_adapter_rest" "$out_core"
+  if [ -n "$tmp_gomodcache" ] && [ -d "$tmp_gomodcache" ]; then
+    chmod -R u+w "$tmp_gomodcache" 2>/dev/null || true
+    rm -rf "$tmp_gomodcache"
+  fi
+}
+trap cleanup EXIT
 
 # Mirror rustup's toolchain proxy exports so unit tests that override HOME to
 # a TempDir can still invoke cargo/rustc.
@@ -43,19 +51,47 @@ if [ -z "${RUSTUP_TOOLCHAIN:-}" ] && command -v rustup >/dev/null 2>&1; then
   fi
 fi
 
-"$adapter_bin" nodetest:: --test-threads=3 >"$out_nodetest" 2>&1 &
+# Share a primed Go module cache across golang::tests::go_deps_* subprocesses
+# that override HOME to a TempDir. On CI, store-cli-go-overlay-v1 already
+# restores `go env GOMODCACHE` with golang.org/x/sync@v0.20.0; exporting
+# GOMODCACHE lets go_deps_* reuse it with zero network downloads. If host
+# GOMODCACHE is cold (e.g. local runs or first cache miss), warm an isolated
+# temp GOMODCACHE without mutating tracked repo files and clean it up on exit.
+if command -v go >/dev/null 2>&1; then
+  if [ -z "${GOMODCACHE:-}" ]; then
+    host_gomodcache=$(go env GOMODCACHE 2>/dev/null || true)
+    if [ -n "$host_gomodcache" ] && [ -f "$host_gomodcache/cache/download/golang.org/x/sync/@v/v0.20.0.mod" ]; then
+      export GOMODCACHE="$host_gomodcache"
+    fi
+  fi
+  if [ -z "${GOMODCACHE:-}" ] || [ ! -f "$GOMODCACHE/cache/download/golang.org/x/sync/@v/v0.20.0.mod" ]; then
+    tmp_gomodcache=$(mktemp -d)
+    export GOMODCACHE="$tmp_gomodcache"
+    if [ -f "demo/go-app/go.mod" ]; then
+      (cd demo/go-app && go mod download >/dev/null 2>&1) || true
+    fi
+  fi
+  # Cap per-subprocess Go runtime parallelism so concurrent go test/list
+  # invocations across 7 parallel buckets do not oversubscribe 4 vCPU.
+  export GOMAXPROCS="${GOMAXPROCS:-1}"
+fi
+
+# Prioritize the two longest buckets (golang::tests::go_deps_ and
+# cargo::receipt::) on 4 vCPU and cap nested cargo build jobs inside the
+# cargo:: test buckets so subprocess rustc waves do not thrash 4 vCPU.
+nice -n 3 "$adapter_bin" nodetest:: --test-threads=3 >"$out_nodetest" 2>&1 &
 p_nodetest=$!
 "$adapter_bin" golang::tests::go_deps_ --skip nodetest:: --test-threads=5 >"$out_golang_deps" 2>&1 &
 p_golang_deps=$!
-"$adapter_bin" golang:: --skip nodetest:: --skip golang::tests::go_deps_ --test-threads=2 >"$out_golang_rest" 2>&1 &
+nice -n 4 "$adapter_bin" golang:: --skip nodetest:: --skip golang::tests::go_deps_ --test-threads=2 >"$out_golang_rest" 2>&1 &
 p_golang_rest=$!
-"$adapter_bin" cargo::receipt:: --skip nodetest:: --skip golang:: --test-threads=4 >"$out_cargo_receipt" 2>&1 &
+CARGO_BUILD_JOBS=2 "$adapter_bin" cargo::receipt:: --skip nodetest:: --skip golang:: --test-threads=4 >"$out_cargo_receipt" 2>&1 &
 p_cargo_receipt=$!
-"$adapter_bin" cargo:: --skip nodetest:: --skip golang:: --skip cargo::receipt:: --test-threads=2 >"$out_cargo_rest" 2>&1 &
+CARGO_BUILD_JOBS=2 nice -n 2 "$adapter_bin" cargo:: --skip nodetest:: --skip golang:: --skip cargo::receipt:: --test-threads=2 >"$out_cargo_rest" 2>&1 &
 p_cargo_rest=$!
-"$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo:: --test-threads=2 >"$out_adapter_rest" 2>&1 &
+nice -n 5 "$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo:: --test-threads=2 >"$out_adapter_rest" 2>&1 &
 p_adapter_rest=$!
-"$core_bin" --test-threads=2 >"$out_core" 2>&1 &
+nice -n 5 "$core_bin" --test-threads=2 >"$out_core" 2>&1 &
 p_core=$!
 
 fail=0

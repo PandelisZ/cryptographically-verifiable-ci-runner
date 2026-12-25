@@ -2144,6 +2144,7 @@ jobs:
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
         if: steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -2157,10 +2158,26 @@ jobs:
       # stable rustup toolchain above (cargo::toolchain unit tests inspect its
       # sysroot layout directly), but when vci-core and vci-adapter sources are
       # unchanged we restore the two test binaries directly (~9 MB zstd) and
-      # skip rust-cache + ws-cache + cargo compilation.
+      # skip deps-cache + ws-cache + cargo compilation.
       - name: Prepare prebuilt unit-linux binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key unit-linux-bins-v1 --unit-linux >> "$GITHUB_OUTPUT"
+        run: |
+          if [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+            export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+            export CARGO_INCREMENTAL=0
+            export CARGO_TERM_COLOR=always
+            export CARGO_NET_RETRY=10
+            export RUSTUP_MAX_RETRIES=10
+            {
+              echo "CARGO_HOME=$CARGO_HOME"
+              echo "CARGO_INCREMENTAL=0"
+              echo "CARGO_TERM_COLOR=always"
+              echo "CARGO_NET_RETRY=10"
+              echo "RUSTUP_MAX_RETRIES=10"
+            } >> "$GITHUB_ENV"
+          fi
+          scripts/ci-ws-cache.sh bins-key unit-linux-bins-v2 --unit-linux >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2168,16 +2185,28 @@ jobs:
             target/debug/.vci-ci-unit-adapter
             target/debug/.vci-ci-unit-core
           key: ${{ steps.bins-key.outputs.key }}
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        id: rust-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        with:
-          key: unit-linux-v1
-          cache-on-failure: true
-      - name: Prepare unit-linux workspace cache key
+      - name: Prepare unit-linux dependency and workspace cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v2 --unit-linux >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v3 --unit-linux --deps-prefix unit-linux-deps-v1 >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: deps-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+            v0-rust-unit-linux-v1-unit-linux-Linux-x64-
+      - name: Clean stale workspace artifacts on deps-cache fallback
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh clean-ws --unit-linux
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -2192,17 +2221,17 @@ jobs:
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-adapter-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling unit tests
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           scripts/ci-ws-cache.sh restore-mtimes --unit-linux
           scripts/ci-bg.sh start unit-linux-compile -- bash -euo pipefail -c '
+            sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
             shift 2
@@ -2251,12 +2280,14 @@ jobs:
             ${{ steps.go-overlay-key.outputs.restore_key }}
       - name: Wait for unit test compile
         if: steps.bins-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_SAVE_WS_MANIFEST: ${{ steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           json="${RUNNER_TEMP:-/tmp}/unit-linux-compile.json"
           scripts/ci-bg.sh wait unit-linux-compile
           python3 - "$json" <<'PY'
-          import json, os, shutil, sys
+          import json, os, shutil, subprocess, sys
 
           targets = {}
           with open(sys.argv[1], "r", encoding="utf-8") as f:
@@ -2280,37 +2311,35 @@ jobs:
                   sys.exit(f"unit-linux: missing test binary for {pkg}")
               if os.path.lexists(dst):
                   os.unlink(dst)
-              try:
-                  os.link(src, dst)
-              except OSError:
-                  shutil.copy2(src, dst)
-              # Test binaries are cached in unit-linux-bins-v1; unlink the
-              # build-dir copies so unit-linux-ws-v2 only archives rlibs and
-              # staged copies have link count 1 before stripping.
-              for p in (src, f"{src}.d"):
-                  if os.path.lexists(p):
-                      os.unlink(p)
+              if pkg == "vci_core":
+                  # Keep Cargo's vci_core-* test binary untouched so vci-core
+                  # --lib stays Fresh in unit-linux-ws-v3 on vci-adapter-only
+                  # PRs while staging a stripped copy for unit-linux-bins-v2.
+                  subprocess.check_call(["strip", "-s", "-o", dst, src])
+              else:
+                  try:
+                      os.link(src, dst)
+                  except OSError:
+                      shutil.copy2(src, dst)
+                  # vci_adapter test binary is cached in unit-linux-bins-v2;
+                  # unlink the build-dir copy so unit-linux-ws-v3 stays slim
+                  # and the staged copy has link count 1 before stripping.
+                  for p in (src, f"{src}.d"):
+                      if os.path.lexists(p):
+                          os.unlink(p)
           PY
-          strip -s target/debug/.vci-ci-unit-adapter &
-          p_strip_adapter=$!
-          strip -s target/debug/.vci-ci-unit-core &
-          p_strip_core=$!
-          wait "$p_strip_adapter"
-          wait "$p_strip_core"
+          strip -s target/debug/.vci-ci-unit-adapter
+          if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
+            scripts/ci-ws-cache.sh save-manifest --unit-linux
+          fi
           rm -f "$json"
       # Start the seven disjoint unit-test shards in the background immediately
-      # after staging/stripping so manifest recording plus both cache saves
-      # overlap test execution with zero race on saved paths.
+      # after staging/stripping so both cache saves overlap test execution with
+      # zero race on saved paths.
       - name: Start unit tests of vci-adapter and vci-core
         run: scripts/ci-bg.sh start unit-linux-tests -- scripts/ci-unit-linux-tests.sh
-      - name: Record unit-linux workspace cache manifest
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
-        run: scripts/ci-ws-cache.sh save-manifest --unit-linux
-      # Only save the workspace overlay when rust-cache was a hit so workspace
-      # fingerprints match the cached third-party dependency mtimes rather than
-      # an ephemeral cold build.
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2319,10 +2348,10 @@ jobs:
             target/debug/build/vci-adapter
             target/debug/deps/libvci_core*
             target/debug/deps/libvci_adapter*
+            target/debug/deps/vci_core-*
             target/debug/.fingerprint/vci-core-*
             target/debug/.fingerprint/vci-adapter-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -2335,6 +2364,22 @@ jobs:
           key: ${{ steps.bins-key.outputs.key }}
       - name: Wait for unit tests of vci-adapter and vci-core
         run: scripts/ci-bg.sh wait unit-linux-tests
+      - name: Prune workspace artifacts before saving unit-linux deps cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh prune-deps --unit-linux
+      - uses: actions/cache/save@v4
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
 
   # Optional OpenTelemetry feature graph (docs/OPENTELEMETRY.md): default
   # binaries stay slim; this job proves `otel` compiles and then plans the
@@ -2359,7 +2404,7 @@ jobs:
       # cargo release compilation.
       - name: Prepare OpenTelemetry prebuilt binary cache key
         id: otel-bins-key
-        run: scripts/ci-otel-build.sh bins-key otel-bin-v2 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-otel-build.sh bins-key otel-bin-v3 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: otel-bins-cache
         with:
@@ -2400,7 +2445,7 @@ jobs:
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.otel-bins-cache.outputs.cache-hit != 'true'
+        if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
         if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -2410,19 +2455,49 @@ jobs:
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      # Keep third-party release dependencies in Swatinem/rust-cache (immutable
-      # per Cargo.lock) and cache the 10 workspace crates in a separate lean
-      # source-keyed overlay below with content-hashed mtime restoration so
-      # unchanged crates stay Fresh across commits and actions/checkout.
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        id: rust-cache
-        if: steps.otel-bins-cache.outputs.cache-hit != 'true'
-        with:
-          cache-on-failure: true
-      - name: Prepare OpenTelemetry workspace cache key
+      # Keep third-party release dependencies in a direct immutable cache
+      # (otel-deps-v1, falling back to legacy Swatinem/rust-cache on first run)
+      # and cache the 10 workspace crates in a separate lean source-keyed
+      # overlay below with content-hashed mtime restoration so unchanged crates
+      # stay Fresh across commits and actions/checkout.
+      - name: Prepare OpenTelemetry dependency and workspace cache keys
         id: otel-ws-key
         if: steps.otel-bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-otel-build.sh prepare-cache >> "$GITHUB_OUTPUT"
+        run: |
+          if [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+            export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+            export CARGO_INCREMENTAL=0
+            export CARGO_TERM_COLOR=always
+            export CARGO_NET_RETRY=10
+            export RUSTUP_MAX_RETRIES=10
+            {
+              echo "CARGO_HOME=$CARGO_HOME"
+              echo "CARGO_INCREMENTAL=0"
+              echo "CARGO_TERM_COLOR=always"
+              echo "CARGO_NET_RETRY=10"
+              echo "RUSTUP_MAX_RETRIES=10"
+            } >> "$GITHUB_ENV"
+          fi
+          scripts/ci-otel-build.sh prepare-cache >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: otel-deps-cache
+        if: steps.otel-bins-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/build
+            target/release/deps
+            target/release/.fingerprint
+          key: ${{ steps.otel-ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.otel-ws-key.outputs.deps_restore_key }}
+            v0-rust-otel-build-Linux-x64-
+      - name: Clean stale workspace artifacts on deps-cache fallback
+        if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-otel-build.sh clean-ws
       - uses: actions/cache/restore@v4
         id: otel-ws-cache
         if: steps.otel-bins-cache.outputs.cache-hit != 'true'
@@ -2433,14 +2508,13 @@ jobs:
             target/release/deps/libvci_*
             target/release/.fingerprint/vci-*
             target/release/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.otel-ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.otel-ws-key.outputs.restore_key }}
       - name: Start the OpenTelemetry release build
         if: steps.otel-bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ steps.otel-deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: scripts/ci-otel-build.sh start
 
       # Cache the pinned standalone otelcol-contrib 0.116.1 binary (verified by
@@ -2469,6 +2543,8 @@ jobs:
           fetch-cargo: "false"
       - name: Wait for the OpenTelemetry release build
         if: steps.otel-bins-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_SAVE_WS_MANIFEST: ${{ steps.otel-ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: scripts/ci-otel-build.sh wait
       # Launch the read-only demo fetch, OTLP collector span capture, and
       # smoke-plan check in the background so the prebuilt binary and slim
@@ -2489,11 +2565,8 @@ jobs:
         with:
           path: target/release/vci
           key: ${{ steps.otel-bins-key.outputs.key }}
-      - name: Record OpenTelemetry workspace cache manifest
-        if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
-        run: scripts/ci-otel-build.sh save-manifest
       - uses: actions/cache/save@v4
-        if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2503,7 +2576,6 @@ jobs:
             target/release/deps/libvci_*
             target/release/.fingerprint/vci-*
             target/release/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.otel-ws-key.outputs.key }}
       - name: Wait for smoke plan and span capture
         run: scripts/ci-bg.sh wait otel-smoke
@@ -2516,6 +2588,22 @@ jobs:
             ${{ runner.temp }}/otel/vci-plan.txt
           if-no-files-found: ignore
           retention-days: 14
+      - name: Prune workspace artifacts before saving OpenTelemetry deps cache
+        if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-otel-build.sh prune-deps
+      - uses: actions/cache/save@v4
+        if: steps.otel-bins-cache.outputs.cache-hit != 'true' && steps.otel-deps-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/build
+            target/release/deps
+            target/release/.fingerprint
+          key: ${{ steps.otel-ws-key.outputs.deps_key }}
       - uses: actions/cache/save@v4
         if: success() && steps.otelcol-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -2552,7 +2640,7 @@ jobs:
       # and skip rustup + rust-cache + ws-cache (~683 MB) + cargo compilation.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v3 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v4 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2595,7 +2683,7 @@ jobs:
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -2605,52 +2693,70 @@ jobs:
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      # Keep third-party debug dependencies in Swatinem/rust-cache (immutable
-      # per Cargo.lock) and cache the workspace crates plus the crypto crates
-      # not kept in rust-cache in a lean source-keyed overlay below with
-      # content-hashed mtime restoration so unchanged crates stay Fresh across
-      # commits and actions/checkout.
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        id: rust-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        with:
-          key: store-cli-v3
-          cache-on-failure: true
-      - name: Prepare store-cli workspace cache key
+      # Keep third-party debug dependencies in a direct immutable cache
+      # (store-cli-deps-v1, shared with store-cli-libsql and
+      # store-cli-credential, falling back to legacy Swatinem/rust-cache on
+      # first run) and cache the workspace crates in a slim source-keyed
+      # overlay below with content-hashed mtime restoration.
+      - name: Prepare store-cli dependency and workspace cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v7 >> "$GITHUB_OUTPUT"
+        run: |
+          if [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+            export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+            export CARGO_INCREMENTAL=0
+            export CARGO_TERM_COLOR=always
+            export CARGO_NET_RETRY=10
+            export RUSTUP_MAX_RETRIES=10
+            {
+              echo "CARGO_HOME=$CARGO_HOME"
+              echo "CARGO_INCREMENTAL=0"
+              echo "CARGO_TERM_COLOR=always"
+              echo "CARGO_NET_RETRY=10"
+              echo "RUSTUP_MAX_RETRIES=10"
+            } >> "$GITHUB_ENV"
+          fi
+          scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v8 --deps-prefix store-cli-deps-v1 >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: deps-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+            v0-rust-store-cli-v3-store-cli-Linux-x64-
+      - name: Clean stale workspace artifacts on deps-cache fallback
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh clean-ws
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/build/vci-*
-            target/debug/build/curve25519-dalek
-            target/debug/build/ed25519
-            target/debug/build/ed25519-dalek
-            target/debug/build/ssh-key
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
-            target/debug/deps/libcurve25519_dalek*
-            target/debug/deps/libed25519*
-            target/debug/deps/libssh_key*
             target/debug/.fingerprint/vci-*
-            target/debug/.fingerprint/curve25519-dalek-*
-            target/debug/.fingerprint/ed25519-*
-            target/debug/.fingerprint/ssh-key-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling the store CLI tests
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           scripts/ci-ws-cache.sh restore-mtimes
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
+            sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
             shift 2
@@ -2674,7 +2780,12 @@ jobs:
             else
               cargo "$@" >"$json_out"
             fi
-          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/store-cli-compile.json" test --locked --no-run --message-format=json-render-diagnostics -p vci-cli --test store_backends
+          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/store-cli-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
+            --config profile.dev.package.vci-adapter.codegen-units=64 \
+            --config profile.dev.package.vci-cli.codegen-units=64 \
+            --config profile.dev.package.vci-git.codegen-units=64 \
+            --config profile.dev.package.vci-core.codegen-units=64 \
+            -p vci-cli --test store_backends
       # Select the runner's preinstalled Go (>=1.25.0) directly instead of
       # running actions/setup-go@v5, and manage GOCACHE + GOMODCACHE explicitly
       # keyed on the Go overlay sources so warm runs skip the phase-1 serial
@@ -2700,6 +2811,8 @@ jobs:
           nice -n 10 scripts/ci-warm-gocache.sh --download-mods
       - name: Wait for the store CLI test compile
         if: steps.bins-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_SAVE_WS_MANIFEST: ${{ steps.ws-cache.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait store-cli-compile
@@ -2712,14 +2825,16 @@ jobs:
           test -x "$bin"
           ln -f "$bin" target/debug/.vci-ci-store-backends 2>/dev/null || cp -f "$bin" target/debug/.vci-ci-store-backends
           # target/debug/vci and store_backends are cached separately in
-          # store-cli-bins-v3; unlink Cargo's build-dir/deps copies before
-          # saving store-cli-ws-v7 so workspace cache save/restore skips both
-          # binaries (~15 MB smaller) and staged copies have link count 1.
+          # store-cli-bins-v4; unlink Cargo's build-dir/deps copies before
+          # saving store-cli-ws-v8 so workspace cache save/restore skips both
+          # binaries and staged copies have link count 1.
           rm -f "$bin" "${bin}.d" \
             target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d \
             target/debug/build/vci-cli/*/out/store_backends* \
             target/debug/deps/store_backends-*
-          scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
+          if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
+            scripts/ci-ws-cache.sh save-manifest
+          fi
           rm -f target/debug/deps/vci-*
           strip -s target/debug/vci &
           p_strip_vci=$!
@@ -2736,7 +2851,7 @@ jobs:
         # the complementary 20 libsql tests (including
         # a_shared_input_manifest_the_store_refuses_is_not_relied_on) and
         # store-cli-credential runs store_select in parallel so every test lands
-        # in exactly one job. Overlap the immutable ws-cache save with test
+        # in exactly one job. Overlap the slim ws-cache save with test
         # execution on bins-miss.
         env:
           VCI_PREBUILT_BINS: "1"
@@ -2744,27 +2859,16 @@ jobs:
           GOMAXPROCS: "1"
         run: scripts/ci-bg.sh start store-cli-tests -- scripts/ci-store-cli-tests.sh
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: |
             target/debug/build/vci-*
-            target/debug/build/curve25519-dalek
-            target/debug/build/ed25519
-            target/debug/build/ed25519-dalek
-            target/debug/build/ssh-key
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
-            target/debug/deps/libcurve25519_dalek*
-            target/debug/deps/libed25519*
-            target/debug/deps/libssh_key*
             target/debug/.fingerprint/vci-*
-            target/debug/.fingerprint/curve25519-dalek-*
-            target/debug/.fingerprint/ed25519-*
-            target/debug/.fingerprint/ssh-key-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -2777,6 +2881,22 @@ jobs:
           key: ${{ steps.bins-key.outputs.key }}
       - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
         run: scripts/ci-bg.sh wait store-cli-tests
+      - name: Prune workspace artifacts before saving store-cli deps cache
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh prune-deps
+      - uses: actions/cache/save@v4
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
       - uses: actions/cache/save@v4
         if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -2808,7 +2928,7 @@ jobs:
       # sources skip rustup + rust-cache + ws-cache (~683 MB) + cargo compile.
       - name: Prepare prebuilt binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v3 >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-bins-v4 >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2851,7 +2971,7 @@ jobs:
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -2861,50 +2981,68 @@ jobs:
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      # Share store-cli's third-party dependency cache so its dependency
-      # fingerprints match the store-cli-ws-v7 workspace overlay saved by
+      # Share store-cli's direct third-party dependency cache so its dependency
+      # fingerprints match the store-cli-ws-v8 workspace overlay saved by
       # store-cli (both run the identical store_backends compile).
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        id: rust-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        with:
-          shared-key: store-cli-v3-store-cli
-          cache-on-failure: true
-      - name: Prepare store-cli workspace cache key
+      - name: Prepare store-cli dependency and workspace cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v7 >> "$GITHUB_OUTPUT"
+        run: |
+          if [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+            export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+            export CARGO_INCREMENTAL=0
+            export CARGO_TERM_COLOR=always
+            export CARGO_NET_RETRY=10
+            export RUSTUP_MAX_RETRIES=10
+            {
+              echo "CARGO_HOME=$CARGO_HOME"
+              echo "CARGO_INCREMENTAL=0"
+              echo "CARGO_TERM_COLOR=always"
+              echo "CARGO_NET_RETRY=10"
+              echo "RUSTUP_MAX_RETRIES=10"
+            } >> "$GITHUB_ENV"
+          fi
+          scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v8 --deps-prefix store-cli-deps-v1 >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: deps-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+            v0-rust-store-cli-v3-store-cli-Linux-x64-
+      - name: Clean stale workspace artifacts on deps-cache fallback
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh clean-ws
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/build/vci-*
-            target/debug/build/curve25519-dalek
-            target/debug/build/ed25519
-            target/debug/build/ed25519-dalek
-            target/debug/build/ssh-key
             target/debug/deps/vci_*
             target/debug/deps/libvci_*
-            target/debug/deps/libcurve25519_dalek*
-            target/debug/deps/libed25519*
-            target/debug/deps/libssh_key*
             target/debug/.fingerprint/vci-*
-            target/debug/.fingerprint/curve25519-dalek-*
-            target/debug/.fingerprint/ed25519-*
-            target/debug/.fingerprint/ssh-key-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling the libSQL store CLI tests
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           scripts/ci-ws-cache.sh restore-mtimes
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
+            sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
             shift 2
@@ -2928,7 +3066,12 @@ jobs:
             else
               cargo "$@" >"$json_out"
             fi
-          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/store-cli-compile.json" test --locked --no-run --message-format=json-render-diagnostics -p vci-cli --test store_backends
+          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/store-cli-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
+            --config profile.dev.package.vci-adapter.codegen-units=64 \
+            --config profile.dev.package.vci-cli.codegen-units=64 \
+            --config profile.dev.package.vci-git.codegen-units=64 \
+            --config profile.dev.package.vci-core.codegen-units=64 \
+            -p vci-cli --test store_backends
       - name: Setup Go and overlay cache key
         id: go-overlay-key
         run: >-
@@ -3028,7 +3171,7 @@ jobs:
       # and libsql token tests only execute target/debug/vci, sqld, and go.
       - name: Prepare prebuilt credential binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v3 --cred >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v4 --cred >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -3073,7 +3216,7 @@ jobs:
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true' && steps.rustup-minimal.outputs.cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -3083,19 +3226,47 @@ jobs:
             ${{ steps.rustup-minimal.outputs.rustup_home }}/toolchains/${{ steps.rustup-minimal.outputs.triple }}
             ${{ steps.rustup-minimal.outputs.rustup_home }}/update-hashes/${{ steps.rustup-minimal.outputs.triple }}
           key: ${{ steps.rustup-minimal.outputs.cache_key }}
-      # Share store-cli's third-party dependency cache (without workspace
-      # crates) so restore stays ~350 MB, and restore the workspace + dev-dep
-      # crypto overlay below so unchanged crates stay Fresh across commits.
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        id: rust-cache
-        if: steps.bins-cache.outputs.cache-hit != 'true'
-        with:
-          shared-key: store-cli-v3-store-cli
-          cache-on-failure: true
-      - name: Prepare credential workspace cache key
+      # Share store-cli's direct third-party dependency cache (without
+      # workspace crates) and restore the workspace + dev-dep crypto overlay
+      # below so unchanged crates stay Fresh across commits.
+      - name: Prepare credential dependency and workspace cache keys
         id: ws-key
         if: steps.bins-cache.outputs.cache-hit != 'true'
-        run: scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v6 >> "$GITHUB_OUTPUT"
+        run: |
+          if [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
+            rustup default stable --force-non-host >/dev/null
+            export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+            export CARGO_INCREMENTAL=0
+            export CARGO_TERM_COLOR=always
+            export CARGO_NET_RETRY=10
+            export RUSTUP_MAX_RETRIES=10
+            {
+              echo "CARGO_HOME=$CARGO_HOME"
+              echo "CARGO_INCREMENTAL=0"
+              echo "CARGO_TERM_COLOR=always"
+              echo "CARGO_NET_RETRY=10"
+              echo "RUSTUP_MAX_RETRIES=10"
+            } >> "$GITHUB_ENV"
+          fi
+          scripts/ci-ws-cache.sh prepare-cache store-cli-cred-ws-v7 --deps-prefix store-cli-deps-v1 >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: deps-cache
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.ws-key.outputs.deps_key }}
+          restore-keys: |
+            ${{ steps.ws-key.outputs.deps_restore_key }}
+            v0-rust-store-cli-v3-store-cli-Linux-x64-
+      - name: Clean stale workspace artifacts on deps-cache fallback
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true'
+        run: scripts/ci-ws-cache.sh clean-ws
       - uses: actions/cache/restore@v4
         id: ws-cache
         if: steps.bins-cache.outputs.cache-hit != 'true'
@@ -3117,17 +3288,17 @@ jobs:
             target/debug/.fingerprint/ed25519-*
             target/debug/.fingerprint/ssh-key-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
             ${{ steps.ws-key.outputs.restore_key }}
       - name: Start compiling the credential and store-selection tests
         if: steps.bins-cache.outputs.cache-hit != 'true'
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           scripts/ci-ws-cache.sh restore-mtimes
           scripts/ci-bg.sh start credential-compile -- bash -euo pipefail -c '
+            sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
             offline=$1
             json_out=$2
             shift 2
@@ -3151,7 +3322,12 @@ jobs:
             else
               cargo "$@" >"$json_out"
             fi
-          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/credential-compile.json" test --locked --no-run --message-format=json-render-diagnostics -p vci-store-libsql --test libsql -p vci-cli --test store_credential --test store_select
+          ' _ "${VCI_CARGO_OFFLINE:-0}" "${RUNNER_TEMP:-/tmp}/credential-compile.json" test --locked --no-run --message-format=json-render-diagnostics \
+            --config profile.dev.package.vci-adapter.codegen-units=64 \
+            --config profile.dev.package.vci-cli.codegen-units=64 \
+            --config profile.dev.package.vci-git.codegen-units=64 \
+            --config profile.dev.package.vci-core.codegen-units=64 \
+            -p vci-store-libsql --test libsql -p vci-cli --test store_credential --test store_select
       - name: Setup Go and overlay cache key
         id: go-overlay-key
         run: >-
@@ -3173,6 +3349,8 @@ jobs:
           nice -n 10 scripts/ci-warm-gocache.sh --download-mods
       - name: Wait for the credential test compile
         if: steps.bins-cache.outputs.cache-hit != 'true'
+        env:
+          VCI_SAVE_WS_MANIFEST: ${{ steps.ws-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
           scripts/ci-bg.sh wait credential-compile
@@ -3211,7 +3389,7 @@ jobs:
               if name == "libsql":
                   # Keep Cargo's libsql-* copy untouched so tests/libsql.rs stays
                   # Fresh in ws-cache across PRs that do not touch vci-store-libsql,
-                  # while writing a stripped copy to store-cli-cred-bins-v3.
+                  # while writing a stripped copy to store-cli-cred-bins-v4.
                   subprocess.check_call(["strip", "-s", "-o", dst, src])
               else:
                   try:
@@ -3219,21 +3397,23 @@ jobs:
                   except OSError:
                       shutil.copy2(src, dst)
                   # store_credential and store_select are cached separately in
-                  # store-cli-cred-bins-v3; unlink their build-dir copies before
+                  # store-cli-cred-bins-v4; unlink their build-dir copies before
                   # saving ws-cache so staged copies have link count 1.
                   for p in (src, f"{src}.d"):
                       if os.path.lexists(p):
                           os.unlink(p)
           PY
           # target/debug/vci, store_credential, and store_select are cached
-          # separately in store-cli-cred-bins-v3; unlink any remaining build-dir
-          # or deps copies before saving store-cli-cred-ws-v6.
+          # separately in store-cli-cred-bins-v4; unlink any remaining build-dir
+          # or deps copies before saving store-cli-cred-ws-v7.
           rm -f target/debug/build/vci-cli/*/out/vci target/debug/build/vci-cli/*/out/vci.d \
             target/debug/build/vci-cli/*/out/store_credential* \
             target/debug/build/vci-cli/*/out/store_select* \
             target/debug/deps/store_credential-* \
             target/debug/deps/store_select-*
-          scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
+          if [ "${VCI_SAVE_WS_MANIFEST:-0}" = "1" ]; then
+            scripts/ci-ws-cache.sh save-manifest --with-cred-crypto
+          fi
           rm -f target/debug/deps/vci-*
           printf '%s\0' \
             target/debug/vci \
@@ -3248,14 +3428,14 @@ jobs:
         run: scripts/ci-bg.sh wait go-warm
       - name: Start store selection and libSQL tokens against a server that checks them
         env:
-          VCI_CARGO_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           CARGO_TEST_CRED_REST_THREADS: "3"
           GOMAXPROCS: "1"
         run: scripts/ci-bg.sh start credential-tests -- scripts/ci-credential-tests.sh
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.rust-cache.outputs.cache-hit == 'true'
+        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit == 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3276,7 +3456,6 @@ jobs:
             target/debug/.fingerprint/ed25519-*
             target/debug/.fingerprint/ssh-key-*
             target/debug/.vci-ci-src-manifest.tsv
-            ~/.cargo/registry/index
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
         if: steps.bins-cache.outputs.cache-hit != 'true'
