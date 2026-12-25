@@ -188,9 +188,16 @@ mod linux_x86_64 {
     const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
     const MANIFEST_HEAD_INITIAL: usize = 4 * 1024;
     const MANIFEST_HEAD_WIDEN: usize = 32 * 1024;
+    /// Trailing `[pkg.rustc-dev]` / `[pkg.rustc-docs]` / `[pkg.rustfmt-preview]`
+    /// section bytes that follow `[pkg.rustc]` in official rustup channel
+    /// manifests (`[pkg.rustc]` sits ~44.8 KiB from EOF on 1.83 and
+    /// ~65.5–66.0 KiB from EOF on 1.95–1.101).
+    const MANIFEST_TAIL_SKIP_BYTES: u64 = 40 * 1024;
+    /// Narrow Step 1 sub-band covering `[EOF - 76 KiB .. EOF - 40 KiB]`.
+    const MANIFEST_TAIL_BAND_INITIAL: usize = 36 * 1024;
     const MANIFEST_TAIL_INITIAL: usize = 80 * 1024;
     const MANIFEST_TAIL_WIDEN: usize = 256 * 1024;
-    const MANIFEST_BAND_OVERLAP: usize = 256;
+    const MANIFEST_BAND_OVERLAP: usize = 1024;
     const MAX_SHNUM: usize = 512;
     const MAX_PHNUM: usize = 128;
     const MAX_SHSTRTAB_BYTES: usize = 256 * 1024;
@@ -198,12 +205,17 @@ mod linux_x86_64 {
     const MAX_DYNAMIC_BYTES: usize = 256 * 1024;
     const SMALL_DYNSTR_BYTES: u64 = 4096;
     const MAX_DYNSTR_ENTRY_BYTES: usize = 512;
+    const MAX_DYNSTR_BATCH_BYTES: u64 = 8 * 1024;
     const MAX_CARGO_RODATA_BYTES: u64 = 32 * 1024 * 1024;
     const CARGO_RODATA_FULL_THRESHOLD: u64 = 512 * 1024;
     const CARGO_RODATA_BAND_START_PCT: u64 = 18;
     const CARGO_RODATA_BAND_END_PCT: u64 = 35;
     const CARGO_RODATA_BAND_MAX_BYTES: u64 = 640 * 1024;
+    const CARGO_RODATA_STEP_BYTES: u64 = 128 * 1024;
+    const CARGO_RODATA_STEP_HALF_BYTES: u64 = CARGO_RODATA_STEP_BYTES / 2;
     const CARGO_RODATA_PAGE_SIZE: u64 = 4096;
+    const DRIVER_RODATA_STEP1_BYTES: usize = 64 * 1024;
+    const DRIVER_RODATA_STEP2_BYTES: usize = 128 * 1024;
     const DRIVER_RODATA_SCAN_BYTES: usize = 512 * 1024;
     const RODATA_CHUNK_BYTES: usize = 1024 * 1024;
 
@@ -542,16 +554,71 @@ mod linux_x86_64 {
         fn read_dynamic(&self) -> Option<(Vec<String>, Option<String>)> {
             let dyn_sh = self.find_section_by_type(SHT_DYNAMIC)?;
             let str_sh = *self.shdrs.get(usize::try_from(dyn_sh.link).ok()?)?;
+            if str_sh.offset.checked_add(str_sh.size)? > self.file_len {
+                return None;
+            }
             let dyn_bytes = self.read_section(dyn_sh, MAX_DYNAMIC_BYTES)?;
+            let mut entries: Vec<(i64, u64)> = Vec::new();
+            for chunk in dyn_bytes.as_chunks::<16>().0 {
+                let tag = i64_le(chunk, 0)?;
+                let val = u64_le(chunk, 8)?;
+                match tag {
+                    DT_NULL => break,
+                    DT_NEEDED | DT_RUNPATH | DT_RPATH => entries.push((tag, val)),
+                    _ => {}
+                }
+            }
+            if entries.is_empty() {
+                return Some((Vec::new(), None));
+            }
+
             let small_str = if str_sh.size <= SMALL_DYNSTR_BYTES {
                 Some(self.read_section(str_sh, SMALL_DYNSTR_BYTES as usize)?)
             } else {
                 None
             };
+            // On large `.so`s (e.g. `librustc_driver`), all `DT_NEEDED` and
+            // `DT_RUNPATH` strings typically sit in one ~350-byte span at the
+            // end of `.dynstr`; batch them into one `pread` when tightly packed.
+            let batch_str: Option<(u64, Vec<u8>)> = if small_str.is_none() {
+                let mut min_off = u64::MAX;
+                let mut max_off = 0u64;
+                for &(_, val) in &entries {
+                    if val >= str_sh.size {
+                        return None;
+                    }
+                    min_off = min_off.min(val);
+                    max_off = max_off.max(val);
+                }
+                let span_end = max_off
+                    .saturating_add(MAX_DYNSTR_ENTRY_BYTES as u64)
+                    .min(str_sh.size);
+                let span_len = span_end.saturating_sub(min_off);
+                if span_len > 0 && span_len <= MAX_DYNSTR_BATCH_BYTES {
+                    let buf = pread_vec(
+                        &self.file,
+                        self.file_len,
+                        str_sh.offset.checked_add(min_off)?,
+                        usize::try_from(span_len).ok()?,
+                    )?;
+                    Some((min_off, buf))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let read_str = |val: u64| -> Option<String> {
                 if let Some(buf) = small_str.as_deref() {
                     let off = usize::try_from(val).ok()?;
                     Some(cstr_at(buf, off)?.to_owned())
+                } else if let Some((base, buf)) = &batch_str
+                    && let Some(rel) = val.checked_sub(*base)
+                    && let Ok(off) = usize::try_from(rel)
+                    && let Some(s) = cstr_at(buf, off)
+                {
+                    Some(s.to_owned())
                 } else {
                     self.read_cstr_in_section(str_sh, val)
                 }
@@ -560,20 +627,11 @@ mod linux_x86_64 {
             let mut needed = Vec::new();
             let mut runpath: Option<String> = None;
             let mut rpath: Option<String> = None;
-            for chunk in dyn_bytes.as_chunks::<16>().0 {
-                let tag = i64_le(chunk, 0)?;
-                let val = u64_le(chunk, 8)?;
+            for (tag, val) in entries {
                 match tag {
-                    DT_NULL => break,
-                    DT_NEEDED => {
-                        needed.push(read_str(val)?);
-                    }
-                    DT_RUNPATH => {
-                        runpath = Some(read_str(val)?);
-                    }
-                    DT_RPATH => {
-                        rpath = Some(read_str(val)?);
-                    }
+                    DT_NEEDED => needed.push(read_str(val)?),
+                    DT_RUNPATH => runpath = Some(read_str(val)?),
+                    DT_RPATH => rpath = Some(read_str(val)?),
                     _ => {}
                 }
             }
@@ -882,23 +940,41 @@ mod linux_x86_64 {
             }
         }
 
-        // `[pkg.rustc]` sits ~46-68 KiB from the tail of official manifests.
-        // Start with an 80 KiB tail read and widen fail-closed to 256 KiB -> full file.
+        // `[pkg.rustc]` sits ~44.8–66.0 KiB from EOF on official manifests
+        // (`[pkg.rustc-dev]`, `[pkg.rustc-docs]`, and `[pkg.rustfmt-preview]`
+        // occupy the trailing ~40 KiB). On manifests > 80 KiB, probe the narrow
+        // 36 KiB sub-band `[EOF - 76 KiB .. EOF - 40 KiB]` first, then fall
+        // back fail-closed to the trailing 40 KiB -> widened 256 KiB -> full file.
         let mut rustc_ver = if head_read as u64 == len {
             extract_pkg_version_from_bytes(&head, "[pkg.rustc]", false)
+        } else if len <= MANIFEST_TAIL_INITIAL as u64 {
+            extract_pkg_version_from_bytes(&head, "[pkg.rustc]", false).or_else(|| {
+                let tail_off = (head_read as u64).saturating_sub(MANIFEST_BAND_OVERLAP as u64);
+                let tail_len = usize::try_from(len - tail_off).ok()?;
+                let tail = pread_vec(&file, len, tail_off, tail_len)?;
+                extract_pkg_version_from_bytes(&tail, "[pkg.rustc]", tail_off > 0)
+            })
         } else {
-            let tail_len = usize::try_from(len.min(MANIFEST_TAIL_INITIAL as u64)).ok()?;
-            let tail_off = len - tail_len as u64;
-            let tail = pread_vec(&file, len, tail_off, tail_len)?;
-            let mut found = extract_pkg_version_from_bytes(&tail, "[pkg.rustc]", tail_off > 0);
-            if found.is_none() && tail_off > 0 {
-                let widen_len = usize::try_from(len.min(MANIFEST_TAIL_WIDEN as u64)).ok()?;
-                if widen_len > tail_len {
-                    let widen_off = len - widen_len as u64;
-                    let band_end = (tail_off + MANIFEST_BAND_OVERLAP as u64).min(len);
-                    let band_len = usize::try_from(band_end - widen_off).ok()?;
-                    let band = pread_vec(&file, len, widen_off, band_len)?;
-                    found = extract_pkg_version_from_bytes(&band, "[pkg.rustc]", widen_off > 0);
+            let band_end = len - MANIFEST_TAIL_SKIP_BYTES;
+            let band_start = band_end - MANIFEST_TAIL_BAND_INITIAL as u64;
+            let band = pread_vec(&file, len, band_start, MANIFEST_TAIL_BAND_INITIAL)?;
+            let mut found = extract_pkg_version_from_bytes(&band, "[pkg.rustc]", band_start > 0);
+            if found.is_none() {
+                // Step 2a: trailing `[EOF - 40 KiB - overlap .. EOF]` for
+                // manifests whose `[pkg.rustc]` sits closer to EOF.
+                let tail_off = band_end.saturating_sub(MANIFEST_BAND_OVERLAP as u64);
+                let tail_len = usize::try_from(len - tail_off).ok()?;
+                let tail = pread_vec(&file, len, tail_off, tail_len)?;
+                found = extract_pkg_version_from_bytes(&tail, "[pkg.rustc]", tail_off > 0);
+            }
+            if found.is_none() && band_start > 0 {
+                // Step 2b: widened upper tail `[EOF - 256 KiB .. band_start + overlap]`.
+                let widen_off = len.saturating_sub(MANIFEST_TAIL_WIDEN as u64);
+                if widen_off < band_start {
+                    let upper_end = (band_start + MANIFEST_BAND_OVERLAP as u64).min(len);
+                    let upper_len = usize::try_from(upper_end - widen_off).ok()?;
+                    let upper = pread_vec(&file, len, widen_off, upper_len)?;
+                    found = extract_pkg_version_from_bytes(&upper, "[pkg.rustc]", widen_off > 0);
                 }
             }
             found
@@ -1046,6 +1122,38 @@ mod linux_x86_64 {
         Some((start, usize::try_from(end - start).ok()?))
     }
 
+    /// Compute the tight page-aligned `(rel_offset, len)` Step 1 sub-band
+    /// (up to `128 KiB`) inside [`cargo_rodata_primary_band`] targeting the
+    /// empirical `cargo` crate commit-hash offset across official Rust
+    /// 1.83–1.101 Linux x86_64 builds.
+    fn cargo_rodata_step1_band(rodata_size: u64) -> Option<(u64, usize)> {
+        let (band_start, band_len) = cargo_rodata_primary_band(rodata_size)?;
+        let band_len_u64 = band_len as u64;
+        if rodata_size <= CARGO_RODATA_FULL_THRESHOLD || band_len_u64 <= CARGO_RODATA_STEP_BYTES {
+            return Some((band_start, band_len));
+        }
+        let band_end = band_start.checked_add(band_len_u64)?;
+        let target_center = if rodata_size >= 1536 * 1024 {
+            (rodata_size / 8).saturating_add(368 * 1024)
+        } else {
+            band_start + (band_end - band_start) / 2
+        };
+        let max_start = band_end.saturating_sub(CARGO_RODATA_STEP_BYTES);
+        let raw_start = target_center
+            .saturating_sub(CARGO_RODATA_STEP_HALF_BYTES)
+            .clamp(band_start, max_start);
+        let start = (raw_start & !(CARGO_RODATA_PAGE_SIZE - 1)).max(band_start);
+        let end = (start + CARGO_RODATA_STEP_BYTES).min(band_end);
+        Some((start, usize::try_from(end - start).ok()?))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CargoRodataTier {
+        Step1,
+        PrimaryExpanded,
+        FullSectionFallback,
+    }
+
     /// Scan `rodata[range_start..range_end]` in bounded `RODATA_CHUNK_BYTES`
     /// chunks with a 39-byte carry overlap so every 40-byte window in the
     /// range is visited without re-reading bytes. Returns `Some(true)` if the
@@ -1091,16 +1199,17 @@ mod linux_x86_64 {
     }
 
     /// Scan `cargo`'s `.rodata` for a unique 40-hex lowercase commit hash
-    /// starting with `short_hash`, trying the targeted primary band first
-    /// (~17% of `.rodata`, mirroring `DRIVER_RODATA_SCAN_BYTES`) and falling
-    /// back fail-closed to scanning the remaining prefix and suffix in bounded
-    /// 1 MiB chunks with 39-byte boundary overlap if the primary band misses.
+    /// starting with `short_hash`, starting with the tight `<= 128 KiB`
+    /// Step 1 sub-band, then progressively expanding outward in `128 KiB`
+    /// rings (`64 KiB` left + `64 KiB` right with 39-byte boundary overlaps)
+    /// across the primary band, and finally falling back fail-closed to a
+    /// full-section prefix + suffix uniqueness check if the primary band misses.
     fn find_unique_cargo_commit_hash_with_band(
         elf: &Elf64,
         rodata: Shdr,
         short_hash: &str,
         pre_read_band: Option<(u64, &[u8])>,
-    ) -> Option<(String, bool)> {
+    ) -> Option<(String, CargoRodataTier)> {
         if rodata.size < 40
             || rodata.size > MAX_CARGO_RODATA_BYTES
             || rodata.offset.checked_add(rodata.size)? > elf.file_len
@@ -1108,12 +1217,17 @@ mod linux_x86_64 {
             return None;
         }
         let needle: &[u8; 9] = short_hash.as_bytes().try_into().ok()?;
-        let (band_start, band_len) = match pre_read_band {
+        let (primary_start, primary_len) = cargo_rodata_primary_band(rodata.size)?;
+        let primary_end = primary_start.checked_add(primary_len as u64)?;
+        if primary_end > rodata.size {
+            return None;
+        }
+        let (step1_start, step1_len) = match pre_read_band {
             Some((s, b)) => (s, b.len()),
-            None => cargo_rodata_primary_band(rodata.size)?,
+            None => cargo_rodata_step1_band(rodata.size)?,
         };
-        let band_end = band_start.checked_add(band_len as u64)?;
-        if band_end > rodata.size {
+        let step1_end = step1_start.checked_add(step1_len as u64)?;
+        if step1_end > rodata.size {
             return None;
         }
 
@@ -1125,8 +1239,14 @@ mod linux_x86_64 {
                 }
             }
             None => {
-                if !scan_cargo_rodata_range(elf, rodata, band_start, band_end, needle, &mut found)?
-                {
+                if !scan_cargo_rodata_range(
+                    elf,
+                    rodata,
+                    step1_start,
+                    step1_end,
+                    needle,
+                    &mut found,
+                )? {
                     return None;
                 }
             }
@@ -1135,21 +1255,63 @@ mod linux_x86_64 {
         if let Some(bytes) = found {
             return std::str::from_utf8(&bytes)
                 .ok()
-                .map(|s| (s.to_owned(), true));
+                .map(|s| (s.to_owned(), CargoRodataTier::Step1));
+        }
+
+        // Step 1 missed: expand outward in progressive `<= 128 KiB` rings
+        // (`64 KiB` left + `64 KiB` right) until `[primary_start, primary_end]`
+        // is covered, scanning both wings of each ring so ambiguity across
+        // wings fails closed immediately, with 39-byte boundary overlaps so
+        // straddling hashes cannot be missed.
+        const CARRY: u64 = 39;
+        let expand_lo = primary_start.min(step1_start);
+        let expand_hi = primary_end.max(step1_end);
+        let mut covered_start = step1_start;
+        let mut covered_end = step1_end;
+
+        while covered_start > expand_lo || covered_end < expand_hi {
+            let next_start = covered_start
+                .saturating_sub(CARGO_RODATA_STEP_HALF_BYTES)
+                .max(expand_lo);
+            let next_end = covered_end
+                .saturating_add(CARGO_RODATA_STEP_HALF_BYTES)
+                .min(expand_hi);
+
+            if next_start < covered_start {
+                let left_end = covered_start.saturating_add(CARRY).min(rodata.size);
+                if !scan_cargo_rodata_range(elf, rodata, next_start, left_end, needle, &mut found)?
+                {
+                    return None;
+                }
+            }
+            if next_end > covered_end {
+                let right_start = covered_end.saturating_sub(CARRY);
+                if !scan_cargo_rodata_range(elf, rodata, right_start, next_end, needle, &mut found)?
+                {
+                    return None;
+                }
+            }
+            covered_start = next_start;
+            covered_end = next_end;
+
+            if let Some(bytes) = found {
+                return std::str::from_utf8(&bytes)
+                    .ok()
+                    .map(|s| (s.to_owned(), CargoRodataTier::PrimaryExpanded));
+            }
         }
 
         // Primary band missed: fail-closed full-section fallback over the
         // uninspected prefix and suffix with 39-byte boundary overlap so a
         // 40-byte hash straddling either band edge cannot be missed.
-        const CARRY: u64 = 39;
-        if band_start > 0 {
-            let prefix_end = band_start.saturating_add(CARRY).min(rodata.size);
+        if covered_start > 0 {
+            let prefix_end = covered_start.saturating_add(CARRY).min(rodata.size);
             if !scan_cargo_rodata_range(elf, rodata, 0, prefix_end, needle, &mut found)? {
                 return None;
             }
         }
-        if band_end < rodata.size {
-            let suffix_start = band_end.saturating_sub(CARRY);
+        if covered_end < rodata.size {
+            let suffix_start = covered_end.saturating_sub(CARRY);
             if !scan_cargo_rodata_range(elf, rodata, suffix_start, rodata.size, needle, &mut found)?
             {
                 return None;
@@ -1159,7 +1321,7 @@ mod linux_x86_64 {
         let bytes = found?;
         std::str::from_utf8(&bytes)
             .ok()
-            .map(|s| (s.to_owned(), false))
+            .map(|s| (s.to_owned(), CargoRodataTier::FullSectionFallback))
     }
 
     #[cfg(test)]
@@ -1171,16 +1333,20 @@ mod linux_x86_64 {
         find_unique_cargo_commit_hash_with_band(elf, rodata, short_hash, None).map(|(h, _)| h)
     }
 
-    /// Scan a `.bolt.org.rodata` / `.rodata` buffer for a unique
+    /// Scan a `.bolt.org.rodata` / `.rodata` buffer for every
     /// `/rustc/<40-hex>/` starting with `short_hash`, using baseline x86_64
     /// SSE2 two-byte filtering (`b'r'` at `+1` and `short_hash[8]` at `+15`)
     /// plus dual `u64` verification of the exact 16-byte `/rustc/<9-hex>`
-    /// prefix.
-    fn scan_rustc_commit_hash_slice(buf: &[u8], short_hash: &str) -> Option<String> {
-        let short_bytes: &[u8; 9] = short_hash.as_bytes().try_into().ok()?;
+    /// prefix. Returns `false` immediately if two distinct 40-hex candidates
+    /// are observed (fail closed).
+    fn scan_rustc_commit_hash_slice_into(
+        buf: &[u8],
+        short_bytes: &[u8; 9],
+        found: &mut Option<[u8; 40]>,
+    ) -> bool {
         // `/rustc/` (7) + 40 hex + `/` (1) = 48 bytes.
         if buf.len() < 48 {
-            return None;
+            return true;
         }
         let mut prefix16 = [0u8; 16];
         prefix16[..7].copy_from_slice(b"/rustc/");
@@ -1190,7 +1356,6 @@ mod linux_x86_64 {
         let b_last = short_bytes[8];
         let max_start = buf.len() - 48;
 
-        let mut found: Option<[u8; 40]> = None;
         let mut i = 0usize;
 
         {
@@ -1222,10 +1387,10 @@ mod linux_x86_64 {
                             && buf[pos + 16..pos + 47].iter().all(|&b| is_lower_hex(b))
                         {
                             let cand: [u8; 40] = buf[pos + 7..pos + 47].try_into().unwrap();
-                            match &found {
-                                None => found = Some(cand),
+                            match found {
+                                None => *found = Some(cand),
                                 Some(prev) if prev == &cand => {}
-                                Some(_) => return None,
+                                Some(_) => return false,
                             }
                         }
                     }
@@ -1243,17 +1408,123 @@ mod linux_x86_64 {
                 && buf[i + 16..i + 47].iter().all(|&b| is_lower_hex(b))
             {
                 let cand: [u8; 40] = buf[i + 7..i + 47].try_into().unwrap();
-                match &found {
-                    None => found = Some(cand),
+                match found {
+                    None => *found = Some(cand),
                     Some(prev) if prev == &cand => {}
-                    Some(_) => return None,
+                    Some(_) => return false,
                 }
             }
             i += 1;
         }
+        true
+    }
 
+    #[cfg(test)]
+    fn scan_rustc_commit_hash_slice(buf: &[u8], short_hash: &str) -> Option<String> {
+        let short_bytes: &[u8; 9] = short_hash.as_bytes().try_into().ok()?;
+        let mut found = None;
+        if !scan_rustc_commit_hash_slice_into(buf, short_bytes, &mut found) {
+            return None;
+        }
         let bytes = found?;
         std::str::from_utf8(&bytes).ok().map(str::to_owned)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DriverRodataTier {
+        Step1,
+        Step2,
+        Step3,
+    }
+
+    /// Progressively scan `librustc_driver`'s `.bolt.org.rodata` / `.rodata`
+    /// in stepped sub-bands (`64 KiB` -> `+128 KiB` -> remaining up to `512 KiB`)
+    /// with 47-byte carry overlap so `/rustc/<40-hex>/` strings straddling step
+    /// boundaries are never missed and bytes are never re-read. Fails closed
+    /// (`None`, triggering live `rustc -vV`) on ambiguity or miss past `512 KiB`.
+    fn find_unique_rustc_commit_hash_progressive(
+        elf: &Elf64,
+        rodata: Shdr,
+        short_hash: &str,
+        pre_read_step1: Option<&[u8]>,
+    ) -> Option<(String, DriverRodataTier)> {
+        if rodata.size < 48 || rodata.offset.checked_add(rodata.size)? > elf.file_len {
+            return None;
+        }
+        let short_bytes: &[u8; 9] = short_hash.as_bytes().try_into().ok()?;
+        let max_scan = usize::try_from(rodata.size.min(DRIVER_RODATA_SCAN_BYTES as u64)).ok()?;
+        if max_scan < 48 {
+            return None;
+        }
+        let step1_len = match pre_read_step1 {
+            Some(buf) => buf.len().min(max_scan),
+            None => max_scan.min(DRIVER_RODATA_STEP1_BYTES),
+        };
+        if step1_len == 0 {
+            return None;
+        }
+
+        const CARRY: usize = 47;
+        let mut found: Option<[u8; 40]> = None;
+        let mut carry_buf = [0u8; CARRY];
+        let mut carry_len: usize;
+
+        match pre_read_step1 {
+            Some(buf) => {
+                let slice = &buf[..step1_len];
+                if !scan_rustc_commit_hash_slice_into(slice, short_bytes, &mut found) {
+                    return None;
+                }
+                carry_len = slice.len().min(CARRY);
+                carry_buf[..carry_len].copy_from_slice(&slice[slice.len() - carry_len..]);
+            }
+            None => {
+                let slice = pread_vec(&elf.file, elf.file_len, rodata.offset, step1_len)?;
+                if !scan_rustc_commit_hash_slice_into(&slice, short_bytes, &mut found) {
+                    return None;
+                }
+                carry_len = slice.len().min(CARRY);
+                carry_buf[..carry_len].copy_from_slice(&slice[slice.len() - carry_len..]);
+            }
+        }
+
+        if let Some(bytes) = found {
+            return std::str::from_utf8(&bytes)
+                .ok()
+                .map(|s| (s.to_owned(), DriverRodataTier::Step1));
+        }
+
+        let step2_end = max_scan.min(step1_len.saturating_add(DRIVER_RODATA_STEP2_BYTES));
+        let steps = [
+            (step1_len, step2_end, DriverRodataTier::Step2),
+            (step2_end, max_scan, DriverRodataTier::Step3),
+        ];
+
+        for (start, end, tier) in steps {
+            if end <= start {
+                continue;
+            }
+            let to_read = end - start;
+            let mut buf = vec![0u8; carry_len + to_read];
+            buf[..carry_len].copy_from_slice(&carry_buf[..carry_len]);
+            pread_exact(
+                &elf.file,
+                rodata.offset.checked_add(start as u64)?,
+                &mut buf[carry_len..],
+            )?;
+            if !scan_rustc_commit_hash_slice_into(&buf, short_bytes, &mut found) {
+                return None;
+            }
+            if let Some(bytes) = found {
+                return std::str::from_utf8(&bytes)
+                    .ok()
+                    .map(|s| (s.to_owned(), tier));
+            }
+            carry_len = buf.len().min(CARRY);
+            carry_buf[..carry_len].copy_from_slice(&buf[buf.len() - carry_len..]);
+        }
+
+        None
     }
 
     /// Decode the exact x86_64 machine-code body of `LLVMGetVersion`
@@ -1437,7 +1708,7 @@ mod linux_x86_64 {
             let cargo_handle = sc.spawn(|| -> Option<(String, StatFingerprint)> {
                 let cargo_elf = Elf64::open(cargo_path.as_std_path())?;
                 let rodata = cargo_elf.find_section_by_name(".rodata")?;
-                let (band_start, band_len) = cargo_rodata_primary_band(rodata.size)?;
+                let (band_start, band_len) = cargo_rodata_step1_band(rodata.size)?;
                 let band_off = rodata.offset.checked_add(band_start)?;
                 fadvise_willneed(&cargo_elf.file, band_off, band_len as u64);
                 let cargo_comment = cargo_elf.read_comment()?;
@@ -1474,23 +1745,23 @@ mod linux_x86_64 {
                 let rodata_sh = driver_elf
                     .find_section_by_name(".bolt.org.rodata")
                     .or_else(|| driver_elf.find_section_by_name(".rodata"))?;
-                let scan_len =
-                    usize::try_from(rodata_sh.size.min(DRIVER_RODATA_SCAN_BYTES as u64)).ok()?;
-                if scan_len < 48 {
+                let step1_len =
+                    usize::try_from(rodata_sh.size.min(DRIVER_RODATA_STEP1_BYTES as u64)).ok()?;
+                if step1_len < 48 {
                     return None;
                 }
-                fadvise_willneed(&driver_elf.file, rodata_sh.offset, scan_len as u64);
+                fadvise_willneed(&driver_elf.file, rodata_sh.offset, step1_len as u64);
 
                 let driver_comment = driver_elf.read_comment()?;
                 let (driver_needed, driver_runpath) = driver_elf.read_dynamic()?;
                 if driver_runpath.as_deref() != Some("$ORIGIN/../lib") {
                     return None;
                 }
-                let rodata_buf = pread_vec(
+                let step1_buf = pread_vec(
                     &driver_elf.file,
                     driver_elf.file_len,
                     rodata_sh.offset,
-                    scan_len,
+                    step1_len,
                 )?;
 
                 let m = latch.wait()?;
@@ -1505,7 +1776,12 @@ mod linux_x86_64 {
                     return None;
                 }
                 let llvm_name = llvm_name_ref.to_owned();
-                let rustc_commit_hash = scan_rustc_commit_hash_slice(&rodata_buf, &m.rshort)?;
+                let (rustc_commit_hash, _) = find_unique_rustc_commit_hash_progressive(
+                    &driver_elf,
+                    rodata_sh,
+                    &m.rshort,
+                    Some(&step1_buf),
+                )?;
 
                 let llvm_elf = Elf64::open(lib_dir.join(&llvm_name).as_std_path())?;
                 let (sym_va, sym_size) = llvm_elf.lookup_gnu_hash_symbol("LLVMGetVersion")?;
@@ -2036,7 +2312,7 @@ mod linux_x86_64 {
             let tmp = tempfile::tempdir().unwrap();
             let fake_path = tmp.path().join("fake-cargo-band");
 
-            let run_case = |data: &[u8]| -> Option<(String, bool)> {
+            let run_case = |data: &[u8]| -> Option<(String, CargoRodataTier)> {
                 std::fs::write(&fake_path, data).unwrap();
                 let (file, stat) = open_regular_file_no_symlink(&fake_path).unwrap();
                 let elf = Elf64 {
@@ -2064,54 +2340,97 @@ mod linux_x86_64 {
             let (band_start_u64, band_len) = cargo_rodata_primary_band(total_len as u64).unwrap();
             let band_start = band_start_u64 as usize;
             let band_end = band_start + band_len;
+            let (step1_start_u64, step1_len) = cargo_rodata_step1_band(total_len as u64).unwrap();
+            let step1_start = step1_start_u64 as usize;
+            let step1_end = step1_start + step1_len;
             assert!(band_start > 100_000);
             assert!(band_len < total_len / 4);
+            assert!(step1_start > band_start);
+            assert!(step1_end < band_end);
+            assert_eq!(step1_len, CARGO_RODATA_STEP_BYTES as usize);
             assert!(band_end + RODATA_CHUNK_BYTES + 128 < total_len);
 
-            // 1. Unique hash inside primary band -> fast-path band hit.
+            // 1. Unique hash inside Step 1 sub-band -> fast-path Step1 hit.
             let mut data = vec![b'.'; total_len];
-            let mid = band_start + band_len / 2;
-            data[mid..mid + 40].copy_from_slice(h1);
-            assert_eq!(run_case(&data), Some((h1_str.to_owned(), true)));
+            let step1_mid = step1_start + step1_len / 2;
+            data[step1_mid..step1_mid + 40].copy_from_slice(h1);
+            assert_eq!(
+                run_case(&data),
+                Some((h1_str.to_owned(), CargoRodataTier::Step1))
+            );
 
-            // Duplicate identical hash inside primary band -> still unique band hit.
-            data[band_start + 16..band_start + 56].copy_from_slice(h1);
-            assert_eq!(run_case(&data), Some((h1_str.to_owned(), true)));
+            // Duplicate identical hash inside Step 1 -> still unique Step1 hit.
+            data[step1_start + 16..step1_start + 56].copy_from_slice(h1);
+            assert_eq!(
+                run_case(&data),
+                Some((h1_str.to_owned(), CargoRodataTier::Step1))
+            );
 
-            // 2. Two distinct hashes inside primary band -> fail closed immediately.
-            data[band_end - 80..band_end - 40].copy_from_slice(h2);
+            // 2. Two distinct hashes inside Step 1 -> fail closed immediately.
+            data[step1_end - 80..step1_end - 40].copy_from_slice(h2);
             assert_eq!(run_case(&data), None);
 
-            // 3. Band miss -> prefix fallback hit.
+            // 3. Step 1 miss -> progressive outward ring hit inside primary band
+            // (left wing, right wing, outer primary band, and Step 1 boundary straddles).
+            for pos in [
+                step1_start - 1024,
+                step1_end + 1024,
+                band_start + 16,
+                band_end - 80,
+                step1_start - 15,
+                step1_end - 15,
+            ] {
+                let mut ring = vec![b'.'; total_len];
+                ring[pos..pos + 40].copy_from_slice(h1);
+                assert_eq!(
+                    run_case(&ring),
+                    Some((h1_str.to_owned(), CargoRodataTier::PrimaryExpanded)),
+                    "ring hit at {pos}"
+                );
+            }
+
+            // Cross-wing ambiguity inside progressive expansion ring -> fail closed.
+            let mut ring_ambig = vec![b'.'; total_len];
+            ring_ambig[step1_start - 1024..step1_start - 984].copy_from_slice(h1);
+            ring_ambig[step1_end + 1024..step1_end + 1064].copy_from_slice(h2);
+            assert_eq!(run_case(&ring_ambig), None);
+
+            // 4. Primary band miss -> prefix fallback hit.
             let mut prefix_only = vec![b'.'; total_len];
             prefix_only[1234..1274].copy_from_slice(h1);
-            assert_eq!(run_case(&prefix_only), Some((h1_str.to_owned(), false)));
+            assert_eq!(
+                run_case(&prefix_only),
+                Some((h1_str.to_owned(), CargoRodataTier::FullSectionFallback))
+            );
 
-            // 4. Band miss -> suffix fallback hit (including straddling a 1 MiB chunk boundary).
+            // 5. Primary band miss -> suffix fallback hit (including straddling a 1 MiB chunk boundary).
             let mut suffix_only = vec![b'.'; total_len];
             let suffix_start = band_end - 39;
             let chunk_edge = suffix_start + RODATA_CHUNK_BYTES - 17;
             suffix_only[chunk_edge..chunk_edge + 40].copy_from_slice(h1);
-            assert_eq!(run_case(&suffix_only), Some((h1_str.to_owned(), false)));
+            assert_eq!(
+                run_case(&suffix_only),
+                Some((h1_str.to_owned(), CargoRodataTier::FullSectionFallback))
+            );
 
-            // 5. Hash straddling `band_start` and `band_end` boundaries -> caught by 39-byte overlap.
+            // 6. Hash straddling `band_start` and `band_end` boundaries -> caught by 39-byte overlap.
             for straddle in [band_start - 15, band_end - 15] {
                 let mut s = vec![b'.'; total_len];
                 s[straddle..straddle + 40].copy_from_slice(h1);
                 assert_eq!(
                     run_case(&s),
-                    Some((h1_str.to_owned(), false)),
+                    Some((h1_str.to_owned(), CargoRodataTier::FullSectionFallback)),
                     "straddle at {straddle}"
                 );
             }
 
-            // 6. Cross-region fallback ambiguity (h1 in prefix, h2 in suffix) -> fail closed.
+            // 7. Cross-region fallback ambiguity (h1 in prefix, h2 in suffix) -> fail closed.
             let mut cross_ambig = vec![b'.'; total_len];
             cross_ambig[512..552].copy_from_slice(h1);
             cross_ambig[total_len - 512..total_len - 472].copy_from_slice(h2);
             assert_eq!(run_case(&cross_ambig), None);
 
-            // 7. Live installed rustup `cargo` binary hits the primary band directly.
+            // 8. Live installed rustup `cargo` binaries hit the narrow Step 1 sub-band directly.
             let rustup_home = std::env::var_os("RUSTUP_HOME")
                 .map(std::path::PathBuf::from)
                 .or_else(|| {
@@ -2144,13 +2463,181 @@ mod linux_x86_64 {
                     }
                     let elf = Elf64::open(&cargo_bin).unwrap();
                     let rodata = elf.find_section_by_name(".rodata").unwrap();
-                    let (got, band_hit) =
+                    let (got, tier) =
                         find_unique_cargo_commit_hash_with_band(&elf, rodata, &commit[..9], None)
                             .unwrap_or_else(|| panic!("expected commit hash in {cargo_bin:?}"));
                     assert_eq!(&got, commit);
-                    assert!(
-                        band_hit,
-                        "expected primary .rodata band hit for {name} ({cargo_bin:?})"
+                    assert_eq!(
+                        tier,
+                        CargoRodataTier::Step1,
+                        "expected Step 1 (<=128 KiB) .rodata sub-band hit for {name} ({cargo_bin:?})"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn driver_rodata_progressive_scan_hits_fallbacks_boundaries_and_ambiguity() {
+            let short = "59807616e";
+            let h1 = "59807616e1111111111111111111111111111111";
+            let h2 = "59807616e2222222222222222222222222222222";
+            let pat1 = format!("/rustc/{h1}/");
+            let pat2 = format!("/rustc/{h2}/");
+            let tmp = tempfile::tempdir().unwrap();
+            let fake_path = tmp.path().join("fake-driver-rodata");
+
+            let run_case = |data: &[u8]| -> Option<(String, DriverRodataTier)> {
+                std::fs::write(&fake_path, data).unwrap();
+                let (file, stat) = open_regular_file_no_symlink(&fake_path).unwrap();
+                let elf = Elf64 {
+                    file,
+                    file_len: data.len() as u64,
+                    stat,
+                    phoff: 0,
+                    phentsize: 0,
+                    phnum: 0,
+                    shdrs: Vec::new(),
+                    shstrtab: Vec::new(),
+                };
+                let rodata = Shdr {
+                    name_off: 0,
+                    sh_type: 1,
+                    offset: 0,
+                    size: data.len() as u64,
+                    link: 0,
+                    entsize: 0,
+                };
+                let step1_len = data.len().min(DRIVER_RODATA_STEP1_BYTES);
+                let step1 = pread_vec(&elf.file, elf.file_len, 0, step1_len).unwrap();
+                let res_pre =
+                    find_unique_rustc_commit_hash_progressive(&elf, rodata, short, Some(&step1));
+                let res_direct =
+                    find_unique_rustc_commit_hash_progressive(&elf, rodata, short, None);
+                assert_eq!(res_pre, res_direct);
+                res_pre
+            };
+
+            let total_len = DRIVER_RODATA_SCAN_BYTES + 64 * 1024;
+            let step1_end = DRIVER_RODATA_STEP1_BYTES;
+            let step2_end = DRIVER_RODATA_STEP1_BYTES + DRIVER_RODATA_STEP2_BYTES;
+
+            // 1. Unique hit inside Step 1 (`0..64 KiB`).
+            let mut s1 = vec![b'.'; total_len];
+            s1[195..195 + pat1.len()].copy_from_slice(pat1.as_bytes());
+            assert_eq!(
+                run_case(&s1),
+                Some((h1.to_owned(), DriverRodataTier::Step1))
+            );
+
+            // Ambiguity inside Step 1 -> fail closed.
+            s1[4096..4096 + pat2.len()].copy_from_slice(pat2.as_bytes());
+            assert_eq!(run_case(&s1), None);
+
+            // 2. Miss in Step 1 -> hit in Step 2 (`64..192 KiB`), including boundary straddles.
+            for pos in [
+                step1_end - 47,
+                step1_end - 17,
+                step1_end - 1,
+                step1_end + 512,
+            ] {
+                let mut s2 = vec![b'.'; total_len];
+                s2[pos..pos + pat1.len()].copy_from_slice(pat1.as_bytes());
+                assert_eq!(
+                    run_case(&s2),
+                    Some((h1.to_owned(), DriverRodataTier::Step2)),
+                    "step2 pos={pos}"
+                );
+            }
+
+            // Ambiguity inside Step 2 -> fail closed.
+            let mut s2_ambig = vec![b'.'; total_len];
+            s2_ambig[step1_end + 100..step1_end + 100 + pat1.len()]
+                .copy_from_slice(pat1.as_bytes());
+            s2_ambig[step2_end - 100..step2_end - 100 + pat2.len()]
+                .copy_from_slice(pat2.as_bytes());
+            assert_eq!(run_case(&s2_ambig), None);
+
+            // 3. Miss in Step 1+2 -> hit in Step 3 (`192..512 KiB`), including boundary straddles.
+            for pos in [step2_end - 47, step2_end - 13, step2_end + 1024] {
+                let mut s3 = vec![b'.'; total_len];
+                s3[pos..pos + pat1.len()].copy_from_slice(pat1.as_bytes());
+                assert_eq!(
+                    run_case(&s3),
+                    Some((h1.to_owned(), DriverRodataTier::Step3)),
+                    "step3 pos={pos}"
+                );
+            }
+
+            // Ambiguity inside Step 3 -> fail closed.
+            let mut s3_ambig = vec![b'.'; total_len];
+            s3_ambig[step2_end + 100..step2_end + 100 + pat1.len()]
+                .copy_from_slice(pat1.as_bytes());
+            s3_ambig[DRIVER_RODATA_SCAN_BYTES - 100..DRIVER_RODATA_SCAN_BYTES - 100 + pat2.len()]
+                .copy_from_slice(pat2.as_bytes());
+            assert_eq!(run_case(&s3_ambig), None);
+
+            // 4. Hash past `DRIVER_RODATA_SCAN_BYTES` (512 KiB) -> fail closed (`None` -> live `rustc -vV`).
+            let mut past = vec![b'.'; total_len];
+            past[DRIVER_RODATA_SCAN_BYTES + 128..DRIVER_RODATA_SCAN_BYTES + 128 + pat1.len()]
+                .copy_from_slice(pat1.as_bytes());
+            assert_eq!(run_case(&past), None);
+
+            // 5. Live installed rustup `librustc_driver-*.so` hits Step 1 (`64 KiB`) directly.
+            let rustup_home = std::env::var_os("RUSTUP_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".rustup"))
+                });
+            if let Some(tc_root) = rustup_home.map(|h| h.join("toolchains"))
+                && let Ok(rd) = std::fs::read_dir(&tc_root)
+            {
+                let host = "x86_64-unknown-linux-gnu";
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if !name.ends_with(&format!("-{host}")) {
+                        continue;
+                    }
+                    let rustc_bin = ent.path().join("bin/rustc");
+                    if !rustc_bin.is_file() {
+                        continue;
+                    }
+                    let out = Command::new(&rustc_bin).arg("-vV").output().unwrap();
+                    if !out.status.success() {
+                        continue;
+                    }
+                    let vv = String::from_utf8(out.stdout).unwrap();
+                    let kv = super::super::super::parse_vv_kv(&vv);
+                    let Some(commit) = kv.get("commit-hash") else {
+                        continue;
+                    };
+                    if commit.len() != 40 {
+                        continue;
+                    }
+                    let rustc_elf = Elf64::open(&rustc_bin).unwrap();
+                    let (needed, _) = rustc_elf.read_dynamic().unwrap();
+                    let Some(drv_name) = needed
+                        .into_iter()
+                        .find(|n| n.starts_with("librustc_driver-") && n.ends_with(".so"))
+                    else {
+                        continue;
+                    };
+                    let drv_elf = Elf64::open(&ent.path().join("lib").join(drv_name)).unwrap();
+                    let rodata = drv_elf
+                        .find_section_by_name(".bolt.org.rodata")
+                        .or_else(|| drv_elf.find_section_by_name(".rodata"))
+                        .unwrap();
+                    let (got, tier) = find_unique_rustc_commit_hash_progressive(
+                        &drv_elf,
+                        rodata,
+                        &commit[..9],
+                        None,
+                    )
+                    .unwrap_or_else(|| panic!("expected rustc commit hash for {name}"));
+                    assert_eq!(&got, commit);
+                    assert_eq!(
+                        tier,
+                        DriverRodataTier::Step1,
+                        "expected Step 1 (<=64 KiB) driver .rodata hit for {name}"
                     );
                 }
             }
@@ -2209,13 +2696,14 @@ mod linux_x86_64 {
             let cargo_sec = "[pkg.cargo]\nversion = \"1.95.0 (f2d3ce0bd 2026-03-21)\"\n";
             let rustc_sec = "[pkg.rustc]\nversion = \"1.95.0 (59807616e 2026-04-14)\"\n";
 
-            // Case 1: Normal layout (cargo in first 4 KiB, rustc in last 80 KiB).
+            // Case 1: Official-style layout (cargo in first 4 KiB, rustc in
+            // narrow Step 1 sub-band `[EOF - 76 KiB .. EOF - 40 KiB]`).
             let mut m = String::new();
             m.push_str("manifest-version = \"2\"\n");
             m.push_str(cargo_sec);
             m.push_str(&"# padding\n".repeat(12_000)); // ~120 KiB middle
             m.push_str(rustc_sec);
-            m.push_str(&"# tail\n".repeat(2_000)); // ~14 KiB tail (< 80 KiB)
+            m.push_str(&"# tail\n".repeat(8_000)); // ~56 KiB after [pkg.rustc]
             std::fs::write(&path, &m).unwrap();
             let ((cv, ch, cd, rv, rh, rd), _) = read_manifest_versions(&path).unwrap();
             assert_eq!(
@@ -2226,6 +2714,58 @@ mod linux_x86_64 {
                 (rv.as_str(), rh.as_str(), rd.as_str()),
                 ("1.95.0", "59807616e", "2026-04-14")
             );
+
+            // Case 1b: Trailing-40 KiB fallback (rustc near EOF, plus straddling
+            // both the `EOF - 40 KiB` and `EOF - 76 KiB` sub-band edges).
+            for tail_bytes in [
+                14 * 1024usize,
+                MANIFEST_TAIL_SKIP_BYTES as usize - 20,
+                MANIFEST_TAIL_SKIP_BYTES as usize + MANIFEST_TAIL_BAND_INITIAL - 20,
+            ] {
+                let mut ms = String::new();
+                ms.push_str("manifest-version = \"2\"\n");
+                ms.push_str(cargo_sec);
+                ms.push_str(&"# padding\n".repeat(12_000));
+                ms.push_str(rustc_sec);
+                ms.push_str(&"x".repeat(tail_bytes));
+                std::fs::write(&path, &ms).unwrap();
+                let (got, _) = read_manifest_versions(&path).unwrap();
+                assert_eq!(
+                    got,
+                    (
+                        cv.clone(),
+                        ch.clone(),
+                        cd.clone(),
+                        rv.clone(),
+                        rh.clone(),
+                        rd.clone()
+                    ),
+                    "tail_bytes={tail_bytes}"
+                );
+            }
+
+            // Case 1c: Small manifest (`<= 80 KiB`, both `<= 4 KiB` and `4..80 KiB`).
+            for mid_lines in [10usize, 3_000] {
+                let mut small = String::new();
+                small.push_str("manifest-version = \"2\"\n");
+                small.push_str(cargo_sec);
+                small.push_str(&"# mid\n".repeat(mid_lines));
+                small.push_str(rustc_sec);
+                std::fs::write(&path, &small).unwrap();
+                let (got, _) = read_manifest_versions(&path).unwrap();
+                assert_eq!(
+                    got,
+                    (
+                        cv.clone(),
+                        ch.clone(),
+                        cd.clone(),
+                        rv.clone(),
+                        rh.clone(),
+                        rd.clone()
+                    ),
+                    "mid_lines={mid_lines}"
+                );
+            }
 
             // Case 2: Widened head (> 4 KiB, < 32 KiB) + widened tail (> 80 KiB, < 256 KiB).
             let mut m2 = String::new();
