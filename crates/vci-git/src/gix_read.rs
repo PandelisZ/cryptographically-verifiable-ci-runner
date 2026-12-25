@@ -105,6 +105,7 @@ struct ConfigEnvKey {
     kv: Vec<(Option<std::ffi::OsString>, Option<std::ffi::OsString>)>,
 }
 
+#[derive(Clone)]
 struct CachedConfigRepo {
     stamp: Option<FileStamp>,
     extra_stamps: Vec<(std::path::PathBuf, Option<FileStamp>)>,
@@ -1980,9 +1981,13 @@ pub(crate) fn commit_ls_tree_and_missing_tombstones(
 }
 
 /// Lightweight fingerprint of `<common_dir>/objects/pack/` (`pack` and `idx`
-/// file names, lengths, and nanosecond mtimes). Returns `None` if scrubbed git
-/// env vars are set, alternates exist, or the directory cannot be inspected.
-pub(crate) fn pack_dir_signature_for_common_dir(common_dir: &Path) -> Option<String> {
+/// file names, lengths, and nanosecond mtimes) together with the number of
+/// `.idx` files observed in that same directory scan. Returns `None` if
+/// scrubbed git env vars are set, alternates exist, or the directory cannot be
+/// inspected.
+pub(crate) fn pack_dir_signature_and_count_for_common_dir(
+    common_dir: &Path,
+) -> Option<(String, usize)> {
     if has_scrubbed_git_env() {
         return None;
     }
@@ -1992,13 +1997,18 @@ pub(crate) fn pack_dir_signature_for_common_dir(common_dir: &Path) -> Option<Str
     }
     let pack_dir = objects_dir.join("pack");
     let mut entries: Vec<(String, u64, u128)> = Vec::new();
+    let mut idx_count = 0usize;
     match std::fs::read_dir(&pack_dir) {
         Ok(rd) => {
             for ent in rd {
                 let ent = ent.ok()?;
                 let name = ent.file_name().into_string().ok()?;
-                if !name.ends_with(".idx") && !name.ends_with(".pack") {
+                let is_idx = name.ends_with(".idx");
+                if !is_idx && !name.ends_with(".pack") {
                     continue;
+                }
+                if is_idx {
+                    idx_count += 1;
                 }
                 let meta = ent.metadata().ok()?;
                 let mtime = meta
@@ -2022,7 +2032,14 @@ pub(crate) fn pack_dir_signature_for_common_dir(common_dir: &Path) -> Option<Str
         hasher.update(&mtime.to_le_bytes());
     }
     let digest = hasher.try_finalize().ok()?;
-    Some(digest.to_hex().to_string())
+    Some((digest.to_hex().to_string(), idx_count))
+}
+
+/// Lightweight fingerprint of `<common_dir>/objects/pack/` (`pack` and `idx`
+/// file names, lengths, and nanosecond mtimes). Returns `None` if scrubbed git
+/// env vars are set, alternates exist, or the directory cannot be inspected.
+pub(crate) fn pack_dir_signature_for_common_dir(common_dir: &Path) -> Option<String> {
+    pack_dir_signature_and_count_for_common_dir(common_dir).map(|(sig, _)| sig)
 }
 
 /// Lightweight fingerprint of `.git/objects/pack/` (`pack` and `idx` file names,
@@ -2622,15 +2639,61 @@ pub(crate) fn merge_base(root: &Utf8Path, a: &str, b: &str) -> Option<Option<Str
     merge_base_in_repo(&repo, a, b)
 }
 
+/// Parse only the `parent <40-hex>\n` header lines from a raw SHA-1 commit
+/// object, avoiding full author/committer/message parsing during commit walks.
+fn parse_commit_parents_fast(raw: &[u8], out: &mut Vec<gix::ObjectId>) -> Option<()> {
+    out.clear();
+    // Commit objects always start with `tree <40-hex>\n`.
+    if raw.len() < 46 || !raw.starts_with(b"tree ") || raw[45] != b'\n' {
+        return None;
+    }
+    let mut rest = &raw[46..];
+    while let Some(after) = rest.strip_prefix(b"parent ") {
+        if after.len() < 41 || after[40] != b'\n' {
+            return None;
+        }
+        out.push(gix::ObjectId::from_hex(&after[..40]).ok()?);
+        rest = &after[41..];
+    }
+    Some(())
+}
+
 /// Count commits reachable from `commit_oid` (`git rev-list --count <commit>`),
 /// without ever lazy fetching. Returns `None` if any reachable commit is
 /// missing or unreadable so the caller falls back to `git rev-list`.
 pub(crate) fn rev_list_count(root: &Utf8Path, commit_oid: &str) -> Option<u64> {
     let start = gix::ObjectId::from_hex(commit_oid.as_bytes()).ok()?;
     let odb = open_lazy_local_odb(root.as_std_path())?;
-    let mut seen: HashSet<gix::ObjectId> = HashSet::new();
-    let mut stack = vec![start];
     let mut buf = Vec::new();
+    let mut parents = Vec::with_capacity(2);
+
+    // Fast path for the common linear single-parent chain: walk without
+    // allocating a HashSet until a merge commit is encountered.
+    let mut cur = start;
+    let mut linear_count = 0u64;
+    let merge_start: Option<(gix::ObjectId, Vec<gix::ObjectId>)> = loop {
+        buf.clear();
+        match odb.try_find(&cur, &mut buf) {
+            Ok(Some(data)) if data.kind == Kind::Commit => {
+                parse_commit_parents_fast(data.data, &mut parents)?;
+                linear_count += 1;
+                match parents.as_slice() {
+                    [] => return Some(linear_count),
+                    [p] => cur = *p,
+                    _ => break Some((cur, std::mem::take(&mut parents))),
+                }
+            }
+            _ => return None,
+        }
+    };
+
+    let (merge_id, merge_parents) = merge_start?;
+    // Because git commit DAGs are acyclic, none of the `linear_count - 1`
+    // strict descendants of `merge_id` can be reached from `merge_id`'s
+    // parents; we only need to deduplicate the subgraph rooted at `merge_id`.
+    let mut seen: HashSet<gix::ObjectId> = HashSet::new();
+    seen.insert(merge_id);
+    let mut stack = merge_parents;
     while let Some(id) = stack.pop() {
         if !seen.insert(id) {
             continue;
@@ -2638,9 +2701,8 @@ pub(crate) fn rev_list_count(root: &Utf8Path, commit_oid: &str) -> Option<u64> {
         buf.clear();
         match odb.try_find(&id, &mut buf) {
             Ok(Some(data)) if data.kind == Kind::Commit => {
-                let commit =
-                    gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
-                for parent in commit.parents() {
+                parse_commit_parents_fast(data.data, &mut parents)?;
+                for &parent in &parents {
                     if !seen.contains(&parent) {
                         stack.push(parent);
                     }
@@ -2649,7 +2711,7 @@ pub(crate) fn rev_list_count(root: &Utf8Path, commit_oid: &str) -> Option<u64> {
             _ => return None,
         }
     }
-    Some(seen.len() as u64)
+    Some((linear_count - 1) + seen.len() as u64)
 }
 
 /// Count commits in `exclude..include`, stopping early once `count > limit`.
@@ -5297,9 +5359,7 @@ fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
     };
 
     let threads = if entries.len() >= 64 {
-        std::thread::available_parallelism()
-            .map(|n| n.get().min(4))
-            .unwrap_or(1)
+        available_parallelism_cached().min(4)
     } else {
         1
     };
@@ -5440,9 +5500,7 @@ fn is_dirty_depth(root: &Utf8Path, depth: u8) -> Option<bool> {
         let total_bytes: u64 = need_hash.iter().map(|&(_, sz)| sz).sum();
         let hash_threads =
             if need_hash.len() > 1 && (need_hash.len() >= 8 || total_bytes >= 128 * 1024) {
-                std::thread::available_parallelism()
-                    .map(|n| n.get().min(4).min(need_hash.len()))
-                    .unwrap_or(1)
+                available_parallelism_cached().min(4).min(need_hash.len())
             } else {
                 1
             };
@@ -5576,21 +5634,26 @@ pub(crate) fn config_set_entries(
     // before acquiring any lock. Prefer the already-parsed cached config repo
     // when its local file stamp matches to avoid reading `.git/config` twice
     // (once before the lock and once under the lock) on cold writes.
+    let env_key = config_env_key();
     let cached_hit = {
-        let env_key = config_env_key();
         let target = root.as_std_path();
         ISOLATED_REPO_CACHE.with(|cell| {
             let cache = cell.borrow();
             let entry = cache.iter().rev().find(|e| e.root == target)?;
             let c = entry.config_repo.as_ref()?;
             if cached_config_valid(&entry.config_path, c, &env_key) {
-                Some(c.repo.clone())
+                Some((
+                    c.repo.clone(),
+                    c.stamp,
+                    c.extra_stamps.clone(),
+                    c.has_includes,
+                ))
             } else {
                 None
             }
         })
     };
-    let all_match = if let Some(cfg_repo) = cached_hit {
+    let all_match = if let Some((ref cfg_repo, _, _, _)) = cached_hit {
         let snap = cfg_repo.config_snapshot();
         let plumbing = snap.plumbing();
         entries.iter().all(|(section, sub, key, val)| {
@@ -5638,6 +5701,7 @@ pub(crate) fn config_set_entries(
         None,
     )
     .ok()?;
+    let pre_lock_stamp = file_stamp(&config_path);
     let current_bytes = std::fs::read(&config_path).ok()?;
     let mut cfg = gix::config::File::from_bytes_no_includes(
         &current_bytes,
@@ -5645,19 +5709,19 @@ pub(crate) fn config_set_entries(
         gix::config::file::init::Options::default(),
     )
     .ok()?;
-    let mut changed = false;
-    for (section, sub, key, val) in entries {
+    let mut mutated: Vec<(&str, Option<&str>, &str, &str)> = Vec::new();
+    for &(section, sub, key, val) in entries {
         let sub_bstr = sub.map(|s| s.as_bytes().as_bstr());
         let already = cfg
-            .raw_value_by(*section, sub_bstr, *key)
+            .raw_value_by(section, sub_bstr, key)
             .ok()
             .is_some_and(|v| v.as_bytes() == val.as_bytes());
         if !already {
-            cfg.set_raw_value_by(*section, sub_bstr, *key, *val).ok()?;
-            changed = true;
+            cfg.set_raw_value_by(section, sub_bstr, key, val).ok()?;
+            mutated.push((section, sub, key, val));
         }
     }
-    if !changed {
+    if mutated.is_empty() {
         drop(lock);
         return Some(());
     }
@@ -5665,7 +5729,77 @@ pub(crate) fn config_set_entries(
     cfg.write_to(&mut out).ok()?;
     lock.write_all(&out).ok()?;
     lock.commit().ok()?;
-    refresh_config_scope(root);
+
+    // Update the cached full-config `gix::Repository` in memory when no
+    // concurrent external edit, include directive, worktree config, or
+    // `GIT_CONFIG_COUNT` override can alter precedence — eliminating a third
+    // `.git/config` open immediately after `add_remote` on cold fetch.
+    let patched = if let Some((mut cfg_repo, cached_stamp, extra_stamps, has_includes)) = cached_hit
+        && !has_includes
+        && pre_lock_stamp == cached_stamp
+        && std::env::var_os("GIT_CONFIG_COUNT").is_none()
+        && extra_stamps
+            .iter()
+            .all(|(p, s)| !p.ends_with("config.worktree") || s.is_none())
+        && mutated.iter().all(|(section, sub, key, val)| {
+            !section.eq_ignore_ascii_case("include")
+                && !section.eq_ignore_ascii_case("includeif")
+                && !section
+                    .bytes()
+                    .any(|b| matches!(b, b'=' | b'.' | b'\n' | b'\r' | 0))
+                && !key
+                    .bytes()
+                    .any(|b| matches!(b, b'=' | b'.' | b'\n' | b'\r' | 0))
+                && sub.is_none_or(|s| !s.bytes().any(|b| matches!(b, b'=' | b'\n' | b'\r' | 0)))
+                && !val.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0))
+                && *val == val.trim()
+        }) {
+        let overrides: Vec<String> = mutated
+            .iter()
+            .map(|(section, sub, key, val)| match sub {
+                Some(s) => format!("{section}.{s}.{key}={val}"),
+                None => format!("{section}.{key}={val}"),
+            })
+            .collect();
+        let ok = {
+            let mut snap = cfg_repo.config_snapshot_mut();
+            let appended = snap
+                .append_config(&overrides, gix::config::Source::Local)
+                .is_ok();
+            appended && snap.commit().is_ok()
+        };
+        if ok {
+            let new_stamp = file_stamp(&config_path);
+            let target = root.as_std_path();
+            let updated = CachedConfigRepo {
+                stamp: new_stamp,
+                extra_stamps,
+                has_includes: false,
+                env: env_key,
+                repo: cfg_repo.clone(),
+            };
+            REPO_SCOPE.with(|cell| {
+                let mut scopes = cell.borrow_mut();
+                if let Some(entry) = scopes.iter_mut().find(|e| e.root == target) {
+                    entry.config_repo = Some(cfg_repo);
+                }
+            });
+            ISOLATED_REPO_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                for entry in cache.iter_mut().filter(|e| e.root == target) {
+                    entry.config_repo = Some(updated.clone());
+                }
+            });
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !patched {
+        refresh_config_scope(root);
+    }
     Some(())
 }
 
@@ -5677,12 +5811,92 @@ fn default_vci_signature(when_secs: i64) -> gix::actor::Signature {
     }
 }
 
+/// Fast path for updating an already-existing loose ref (e.g.
+/// `refs/meta/local/main` or `refs/meta/remotes/main`) without locking or
+/// reading `packed-refs`. Falls back to `None` (so callers use `gix`'s full
+/// ref transaction) on new refs, deletes, symrefs, existing reflogs,
+/// `core.logAllRefUpdates=always`, reftable repos, or scrubbed git env vars.
+fn try_update_existing_loose_ref(
+    root: &Utf8Path,
+    repo: &gix::Repository,
+    refname: &str,
+    new_oid: &str,
+    expected_old: Option<&str>,
+) -> Option<Result<(), String>> {
+    use std::io::Write as _;
+    if has_scrubbed_git_env()
+        || !refname.starts_with("refs/")
+        || refname.ends_with('/')
+        || refname.contains("..")
+        || refname.contains('\\')
+        || refname.contains('\0')
+        || gix::refs::FullName::try_from(refname).is_err()
+        || gix::ObjectId::from_hex(new_oid.as_bytes()).is_err()
+    {
+        return None;
+    }
+    let common_dir = repo.common_dir();
+    if common_dir.join("reftable").exists() {
+        return None;
+    }
+    let loose_path = common_dir.join(refname);
+    let meta = std::fs::symlink_metadata(&loose_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if common_dir.join("logs").join(refname).exists() {
+        return None;
+    }
+    if let Some(Some(log_all)) = config_get(root, "core.logAllRefUpdates")
+        && log_all.eq_ignore_ascii_case("always")
+    {
+        return None;
+    }
+
+    let mut lock = match gix::lock::File::acquire_to_update_resource(
+        &loose_path,
+        gix::lock::acquire::Fail::Immediately,
+        None,
+    ) {
+        Ok(lock) => lock,
+        Err(e) => {
+            return Some(Err(format!("cannot lock ref '{refname}': {e}")));
+        }
+    };
+
+    let current_bytes = std::fs::read(&loose_path).ok()?;
+    let current = std::str::from_utf8(&current_bytes).ok()?.trim();
+    if current.len() != 40 || !current.bytes().all(|b| b.is_ascii_hexdigit()) {
+        drop(lock);
+        return None;
+    }
+    if let Some(want_old) = expected_old
+        && current != want_old
+    {
+        drop(lock);
+        return Some(Err(format!(
+            "cannot lock ref '{refname}': is at {current} but expected {want_old}"
+        )));
+    }
+
+    let mut line = [0u8; 41];
+    line[..40].copy_from_slice(new_oid.as_bytes());
+    line[40] = b'\n';
+    if lock.write_all(&line).is_err() || lock.commit().is_err() {
+        return None;
+    }
+    Some(Ok(()))
+}
+
 /// Unconditionally update `refname` to `new_oid` in-process.
 /// Returns `None` if `gix` cannot perform the update (caller falls back to
 /// `git update-ref`).
 pub(crate) fn update_ref(root: &Utf8Path, refname: &str, new_oid: &str, why: &str) -> Option<()> {
     use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
     let repo = open_isolated(root.as_std_path())?;
+    if let Some(Ok(())) = try_update_existing_loose_ref(root, &repo, refname, new_oid, None) {
+        return Some(());
+    }
     let name = gix::refs::FullName::try_from(refname).ok()?;
     let new_id = gix::ObjectId::from_hex(new_oid.as_bytes()).ok()?;
     let edit = RefEdit {
@@ -5740,6 +5954,13 @@ pub(crate) fn cas_ref(
 ) -> Option<Result<(), String>> {
     use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
     let repo = open_isolated(root.as_std_path())?;
+    if let Some(n) = new
+        && !old.is_empty()
+        && old != ZERO_OID
+        && let Some(res) = try_update_existing_loose_ref(root, &repo, refname, n, Some(old))
+    {
+        return Some(res);
+    }
     let name = gix::refs::FullName::try_from(refname).ok()?;
     let expected = if old.is_empty() || old == ZERO_OID {
         if new.is_some() {
@@ -6243,26 +6464,54 @@ fn collect_missing_target_tombstones<O: gix::objs::Find + gix::objs::FindHeader>
             prefix.push(b'/');
         }
         prefix.extend_from_slice(&entry.filename);
-        let child_matched = in_matched_dir || dirs.iter().any(|d| prefix.starts_with(d));
+        let child_matched = if in_matched_dir {
+            true
+        } else {
+            let pos = dirs.partition_point(|d| *d <= prefix.as_slice());
+            let mut matched = false;
+            for &d in dirs[..pos].iter().rev() {
+                if prefix.starts_with(d) {
+                    matched = true;
+                    break;
+                }
+                if !d.is_empty() && !prefix.is_empty() && d[0] != prefix[0] {
+                    break;
+                }
+            }
+            matched
+        };
         if entry.mode.is_tree() {
             let child_tomb = in_tombstones || entry.filename == b"__tombstones";
-            let could_match = child_matched
-                || dirs.iter().any(|d| {
-                    d.starts_with(prefix.as_slice())
-                        && d.get(prefix.len()).is_none_or(|b| *b == b'/')
-                });
-            if could_match {
-                collect_missing_target_tombstones(
-                    odb,
-                    entry.oid,
-                    dirs,
-                    child_matched,
-                    child_tomb,
-                    prefix,
-                    checked_oids,
-                    missing,
-                )?;
-            }
+            let sub_dirs: &[&[u8]] = if child_matched {
+                dirs
+            } else {
+                let start = dirs.partition_point(|d| *d < prefix.as_slice());
+                let mut end = start;
+                while end < dirs.len() {
+                    if dirs[end].starts_with(prefix.as_slice()) {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let has_boundary = dirs[start..end]
+                    .iter()
+                    .any(|d| d.get(prefix.len()).is_none_or(|b| *b == b'/'));
+                if !has_boundary {
+                    continue;
+                }
+                &dirs[start..end]
+            };
+            collect_missing_target_tombstones(
+                odb,
+                entry.oid,
+                sub_dirs,
+                child_matched,
+                child_tomb,
+                prefix,
+                checked_oids,
+                missing,
+            )?;
         } else if !entry.mode.is_commit()
             && child_matched
             && in_tombstones
@@ -6283,7 +6532,10 @@ fn collect_missing_target_tombstones<O: gix::objs::Find + gix::objs::FindHeader>
 
 enum MemTreeNode {
     Unloaded(gix::ObjectId),
-    Dir(BTreeMap<Vec<u8>, MemTreeChild>),
+    Dir {
+        orig: Option<gix::ObjectId>,
+        map: BTreeMap<Vec<u8>, MemTreeChild>,
+    },
 }
 
 enum MemTreeChild {
@@ -6307,10 +6559,13 @@ fn load_mem_dir<'a, O: gix::objs::Find + gix::objs::FindHeader>(
                 map.insert(e.filename, child);
             }
         }
-        *node = MemTreeNode::Dir(map);
+        *node = MemTreeNode::Dir {
+            orig: Some(oid),
+            map,
+        };
     }
     match node {
-        MemTreeNode::Dir(m) => Some(m),
+        MemTreeNode::Dir { map, .. } => Some(map),
         MemTreeNode::Unloaded(_) => unreachable!(),
     }
 }
@@ -6345,7 +6600,10 @@ fn mem_tree_upsert<O: gix::objs::Find + gix::objs::FindHeader>(
     if !matches!(map.get(seg), Some(MemTreeChild::Tree(_))) {
         map.insert(
             seg.to_vec(),
-            MemTreeChild::Tree(MemTreeNode::Dir(BTreeMap::new())),
+            MemTreeChild::Tree(MemTreeNode::Dir {
+                orig: None,
+                map: BTreeMap::new(),
+            }),
         );
     }
     let Some(MemTreeChild::Tree(child)) = map.get_mut(seg) else {
@@ -6382,62 +6640,52 @@ fn hash_git_object(kind: Kind, data: &[u8]) -> Option<gix::ObjectId> {
     hasher.try_finalize().ok()
 }
 
-fn serialize_mem_tree<O: gix::objs::Find + gix::objs::FindHeader>(
-    odb: &O,
+fn serialize_mem_tree(
     node: MemTreeNode,
     is_root: bool,
     seen: &mut HashSet<gix::ObjectId>,
     new_trees: &mut Vec<(gix::ObjectId, Vec<u8>)>,
 ) -> Option<gix::ObjectId> {
-    use gix::objs::WriteTo as _;
     match node {
         MemTreeNode::Unloaded(oid) => Some(oid),
-        MemTreeNode::Dir(map) => {
+        MemTreeNode::Dir { orig, map } => {
             let empty_tree = gix::ObjectId::empty_tree(gix::hash::Kind::Sha1);
-            let mut entries: Vec<gix::objs::tree::Entry> = Vec::with_capacity(map.len());
+            let mut entries: Vec<(gix::objs::tree::EntryMode, Vec<u8>, gix::ObjectId)> =
+                Vec::with_capacity(map.len());
             for (name, child) in map {
                 match child {
                     MemTreeChild::Leaf(mode, oid) => {
-                        entries.push(gix::objs::tree::Entry {
-                            mode,
-                            filename: name.into(),
-                            oid,
-                        });
+                        entries.push((mode, name, oid));
                     }
                     MemTreeChild::Tree(sub) => {
-                        let sub_oid = serialize_mem_tree(odb, sub, false, seen, new_trees)?;
+                        let sub_oid = serialize_mem_tree(sub, false, seen, new_trees)?;
                         if sub_oid != empty_tree {
-                            entries.push(gix::objs::tree::Entry {
-                                mode: gix::objs::tree::EntryKind::Tree.into(),
-                                filename: name.into(),
-                                oid: sub_oid,
-                            });
+                            entries.push((gix::objs::tree::EntryKind::Tree.into(), name, sub_oid));
                         }
                     }
                 }
             }
             if entries.is_empty() {
-                if is_root
-                    && seen.insert(empty_tree)
-                    && !matches!(odb.try_header(&empty_tree), Ok(Some(_)))
-                {
+                if is_root && orig != Some(empty_tree) && seen.insert(empty_tree) {
                     new_trees.push((empty_tree, Vec::new()));
                 }
                 return Some(empty_tree);
             }
             entries.sort_by(|a, b| {
-                cmp_tree_entry(
-                    a.filename.as_ref(),
-                    a.mode.is_tree(),
-                    b.filename.as_ref(),
-                    b.mode.is_tree(),
-                )
+                cmp_tree_entry(a.1.as_slice(), a.0.is_tree(), b.1.as_slice(), b.0.is_tree())
             });
-            let tree = gix::objs::Tree { entries };
-            let mut raw = Vec::new();
-            tree.write_to(&mut raw).ok()?;
+            let est: usize = entries.iter().map(|(_, n, _)| n.len() + 28).sum();
+            let mut raw = Vec::with_capacity(est);
+            let mut mode_buf = [0u8; 6];
+            for (mode, name, oid) in &entries {
+                raw.extend_from_slice(mode.as_bytes(&mut mode_buf));
+                raw.push(b' ');
+                raw.extend_from_slice(name);
+                raw.push(0);
+                raw.extend_from_slice(oid.as_bytes());
+            }
             let oid = hash_git_object(Kind::Tree, &raw)?;
-            if seen.insert(oid) && !matches!(odb.try_header(&oid), Ok(Some(_))) {
+            if orig != Some(oid) && seen.insert(oid) {
                 new_trees.push((oid, raw));
             }
             Some(oid)
@@ -6636,10 +6884,11 @@ pub(crate) fn is_commit_ancestor(
     if anc == desc {
         return Some(true);
     }
-    let odb = open_isolated_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut visited: HashSet<gix::ObjectId> = HashSet::new();
     let mut queue = std::collections::VecDeque::new();
     let mut buf = Vec::new();
+    let mut parents = Vec::with_capacity(2);
     visited.insert(desc);
     queue.push_back(desc);
     while let Some(cur) = queue.pop_front() {
@@ -6651,8 +6900,8 @@ pub(crate) fn is_commit_ancestor(
         if data.kind != Kind::Commit {
             return None;
         }
-        let commit = gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
-        for parent in commit.parents() {
+        parse_commit_parents_fast(data.data, &mut parents)?;
+        for &parent in &parents {
             if parent == anc {
                 return Some(true);
             }
@@ -6679,8 +6928,23 @@ pub(crate) fn build_push_pack(
     max_objects: usize,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
+    build_push_pack_with_commits(root, pushed, exclude_commits, max_objects, max_bytes)
+        .map(|(pack, _)| pack)
+}
+
+/// Like [`build_push_pack`], additionally returning the hex OIDs of every
+/// commit included in the pack so callers overlapping pack creation with
+/// `receive-pack` startup can verify that no other advertised remote ref
+/// intersects the packed commit chain.
+pub(crate) fn build_push_pack_with_commits(
+    root: &Utf8Path,
+    pushed: &str,
+    exclude_commits: &[&str],
+    max_objects: usize,
+    max_bytes: usize,
+) -> Option<(Vec<u8>, Vec<String>)> {
     let pushed_id = gix::ObjectId::from_hex(pushed.as_bytes()).ok()?;
-    let odb = open_isolated_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut exclude_set: HashSet<gix::ObjectId> = HashSet::with_capacity(exclude_commits.len());
     let mut primary_base_tree: Option<gix::ObjectId> = None;
     let mut scratch = Vec::new();
@@ -6772,7 +7036,7 @@ pub(crate) fn build_push_pack(
 
     // Collect new/changed trees and blobs via recursive tree diff.
     struct Collector<'a> {
-        odb: &'a gix::OdbHandleArc,
+        odb: &'a LazyLocalOdb,
         objects: HashMap<gix::ObjectId, (Kind, Vec<u8>)>,
         order: Vec<gix::ObjectId>,
         total_bytes: usize,
@@ -6881,7 +7145,11 @@ pub(crate) fn build_push_pack(
         })
         .collect();
     let (pack, _, _) = encode_pack_v2(&slice)?;
-    Some(pack)
+    let commits_hex: Vec<String> = visited_commits
+        .into_iter()
+        .map(|id| id.to_hex().to_string())
+        .collect();
+    Some((pack, commits_hex))
 }
 
 /// Outcome of a direct in-process local filesystem fetch from a partial-clone
@@ -6964,9 +7232,9 @@ pub(crate) fn direct_local_fetch_pack(
         return Some(DirectLocalFetch::UpToDate { tip: tip_hex });
     }
 
-    let mut remote_odb = remote_repo.objects.clone().into_arc().ok()?;
+    let mut remote_odb = remote_repo.objects.clone();
     remote_odb.refresh_never();
-    let local_odb = open_isolated_odb(root.as_std_path())?;
+    let local_odb = open_lazy_local_odb(root.as_std_path())?;
     let mut have_set: HashSet<gix::ObjectId> = HashSet::with_capacity(have_commits.len());
     for h in have_commits {
         if let Ok(oid) = gix::ObjectId::from_hex(h.as_bytes()) {
@@ -6997,6 +7265,7 @@ pub(crate) fn direct_local_fetch_pack(
 
     // Walk commit chain from `tip_id`, stopping at `have_set`.
     let mut hit_have = false;
+    let track_inc = !have_set.is_empty();
     let mut visited_commits: HashSet<gix::ObjectId> = HashSet::new();
     let mut queue = std::collections::VecDeque::new();
     let mut tip_tree_id: Option<gix::ObjectId> = None;
@@ -7022,19 +7291,23 @@ pub(crate) fn direct_local_fetch_pack(
         if cid == tip_id {
             tip_tree_id = Some(c_tree);
         }
-        let first_parent_tree = if let Some(&p0) = parents.first() {
-            buf.clear();
-            remote_odb
-                .try_find(&p0, &mut buf)
-                .ok()
-                .flatten()
-                .filter(|d| d.kind == Kind::Commit)
-                .and_then(|d| gix::objs::CommitRef::from_bytes(d.data, gix::hash::Kind::Sha1).ok())
-                .map(|c| c.tree())
-        } else {
-            None
-        };
-        inc_commit_trees.push((c_tree, first_parent_tree));
+        if track_inc {
+            let first_parent_tree = if let Some(&p0) = parents.first() {
+                buf.clear();
+                remote_odb
+                    .try_find(&p0, &mut buf)
+                    .ok()
+                    .flatten()
+                    .filter(|d| d.kind == Kind::Commit)
+                    .and_then(|d| {
+                        gix::objs::CommitRef::from_bytes(d.data, gix::hash::Kind::Sha1).ok()
+                    })
+                    .map(|c| c.tree())
+            } else {
+                None
+            };
+            inc_commit_trees.push((c_tree, first_parent_tree));
+        }
         add_if_missing_locally(cid, Kind::Commit, raw)?;
 
         for p in parents {
@@ -7055,8 +7328,8 @@ pub(crate) fn direct_local_fetch_pack(
         // Incremental: pack trees changed by `new_commits` that are not already
         // in `local_odb`, and collect any tombstone blobs inside those trees.
         struct IncWalker<'a> {
-            remote_odb: &'a gix::OdbHandleArc,
-            local_odb: &'a gix::OdbHandleArc,
+            remote_odb: &'a gix::OdbHandle,
+            local_odb: &'a LazyLocalOdb,
             objects: &'a mut HashMap<gix::ObjectId, (Kind, Vec<u8>)>,
             order: &'a mut Vec<gix::ObjectId>,
             total_bytes: &'a mut usize,
@@ -7153,8 +7426,8 @@ pub(crate) fn direct_local_fetch_pack(
         // pass, packing any trees missing locally while producing `(tip_tree_oid,
         // ls_tree_z)` and collecting every tombstone blob OID.
         struct ColdWalker<'a> {
-            remote_odb: &'a gix::OdbHandleArc,
-            local_odb: &'a gix::OdbHandleArc,
+            remote_odb: &'a gix::OdbHandle,
+            local_odb: &'a LazyLocalOdb,
             objects: &'a mut HashMap<gix::ObjectId, (Kind, Vec<u8>)>,
             order: &'a mut Vec<gix::ObjectId>,
             total_bytes: &'a mut usize,
@@ -7170,21 +7443,12 @@ pub(crate) fn direct_local_fetch_pack(
                     return None;
                 }
                 let raw = td.data.to_vec();
-                if !self.objects.contains_key(&tree_id)
-                    && self.local_odb.try_header(&tree_id).ok().flatten().is_none()
-                {
-                    if self.objects.len() >= MAX_OBJECTS
-                        || self.total_bytes.saturating_add(raw.len()) > MAX_BYTES
-                    {
-                        return None;
-                    }
-                    *self.total_bytes += raw.len();
-                    self.objects.insert(tree_id, (Kind::Tree, raw.clone()));
-                    self.order.push(tree_id);
-                }
+                let need_pack = !self.objects.contains_key(&tree_id)
+                    && self.local_odb.try_header(&tree_id).ok().flatten().is_none();
 
                 let tree = gix::objs::TreeRef::from_bytes(&raw, gix::hash::Kind::Sha1).ok()?;
                 let base_len = self.prefix.len();
+                let mut subtrees: Vec<(Vec<u8>, gix::ObjectId, bool)> = Vec::new();
                 for entry in tree.entries {
                     self.prefix.truncate(base_len);
                     if base_len > 0 {
@@ -7194,14 +7458,17 @@ pub(crate) fn direct_local_fetch_pack(
                     if entry.mode.is_tree() {
                         let next_tomb =
                             under_tombstones || entry.filename.as_bytes() == b"__tombstones";
-                        self.walk(entry.oid.to_owned(), next_tomb)?;
+                        subtrees.push((
+                            entry.filename.as_bytes().to_vec(),
+                            entry.oid.to_owned(),
+                            next_tomb,
+                        ));
                     } else {
-                        let hex = entry.oid.to_hex().to_string();
                         self.listing.extend_from_slice(format_mode(entry.mode));
                         self.listing.push(b' ');
                         self.listing.extend_from_slice(format_kind(entry.mode));
                         self.listing.push(b' ');
-                        self.listing.extend_from_slice(hex.as_bytes());
+                        let _ = entry.oid.write_hex_to(&mut self.listing);
                         self.listing.push(b'\t');
                         self.listing.extend_from_slice(&self.prefix);
                         self.listing.push(0);
@@ -7209,6 +7476,26 @@ pub(crate) fn direct_local_fetch_pack(
                             self.tombstone_oids.insert(entry.oid.to_owned());
                         }
                     }
+                }
+                if need_pack {
+                    if self.objects.len() >= MAX_OBJECTS
+                        || self.total_bytes.saturating_add(raw.len()) > MAX_BYTES
+                    {
+                        return None;
+                    }
+                    *self.total_bytes += raw.len();
+                    self.objects.insert(tree_id, (Kind::Tree, raw));
+                    self.order.push(tree_id);
+                } else {
+                    drop(raw);
+                }
+                for (name, sub_id, next_tomb) in subtrees {
+                    self.prefix.truncate(base_len);
+                    if base_len > 0 {
+                        self.prefix.push(b'/');
+                    }
+                    self.prefix.extend_from_slice(&name);
+                    self.walk(sub_id, next_tomb)?;
                 }
                 self.prefix.truncate(base_len);
                 Some(())
@@ -7327,7 +7614,19 @@ pub(crate) fn index_self_contained_pack(
     promisor: bool,
     sync: bool,
 ) -> Option<()> {
-    index_self_contained_pack_inner(root, pack, promisor, sync, false).map(|_| ())
+    index_self_contained_pack_inner(root, pack, promisor, sync, false, false).map(|_| ())
+}
+
+/// Like [`index_self_contained_pack`], additionally returning the set of every
+/// object ID written into the new packfile so callers can verify landing counts
+/// and pack residency in memory without re-scanning `objects/pack` or `.idx`.
+pub(crate) fn index_self_contained_pack_returning_oids(
+    root: &Utf8Path,
+    pack: &[u8],
+    promisor: bool,
+    sync: bool,
+) -> Option<HashSet<gix::ObjectId>> {
+    index_self_contained_pack_inner(root, pack, promisor, sync, false, true).map(|(_, oids)| oids)
 }
 
 /// Like [`index_self_contained_pack`], additionally returning every decoded
@@ -7340,8 +7639,10 @@ pub(crate) fn index_self_contained_pack_returning_blobs(
     promisor: bool,
     sync: bool,
 ) -> Option<HashMap<String, Vec<u8>>> {
-    index_self_contained_pack_inner(root, pack, promisor, sync, true)
+    index_self_contained_pack_inner(root, pack, promisor, sync, true, false).map(|(blobs, _)| blobs)
 }
+
+type IndexedPackResult = (HashMap<String, Vec<u8>>, HashSet<gix::ObjectId>);
 
 fn index_self_contained_pack_inner(
     root: &Utf8Path,
@@ -7349,7 +7650,8 @@ fn index_self_contained_pack_inner(
     promisor: bool,
     sync: bool,
     collect_blobs: bool,
-) -> Option<HashMap<String, Vec<u8>>> {
+    collect_oids: bool,
+) -> Option<IndexedPackResult> {
     const MAX_OBJ_BYTES: u64 = 16 * 1024 * 1024;
     if pack.len() < 32 || &pack[..4] != b"PACK" {
         return None;
@@ -7360,7 +7662,7 @@ fn index_self_contained_pack_inner(
     }
     let count = u32::from_be_bytes([pack[8], pack[9], pack[10], pack[11]]) as usize;
     if count == 0 {
-        return Some(HashMap::new());
+        return Some((HashMap::new(), HashSet::new()));
     }
     let body_end = pack.len().checked_sub(20)?;
 
@@ -7433,6 +7735,11 @@ fn index_self_contained_pack_inner(
     }
 
     persist_preindexed_pack(root, pack, &mut idx_entries, pack_checksum, promisor, sync)?;
+    let oids = if collect_oids {
+        idx_entries.into_iter().map(|(oid, _, _)| oid).collect()
+    } else {
+        HashSet::new()
+    };
     let blobs = if collect_blobs {
         by_oid
             .into_iter()
@@ -7443,7 +7750,7 @@ fn index_self_contained_pack_inner(
     } else {
         HashMap::new()
     };
-    Some(blobs)
+    Some((blobs, oids))
 }
 
 fn write_loose_objects_fast(
@@ -7571,7 +7878,10 @@ pub(crate) fn write_tree_and_commit_with_parent(
     let mut root_node = if prev_commit_id.is_some() {
         MemTreeNode::Unloaded(base_tree_id)
     } else {
-        MemTreeNode::Dir(BTreeMap::new())
+        MemTreeNode::Dir {
+            orig: None,
+            map: BTreeMap::new(),
+        }
     };
     let blob_mode: gix::objs::tree::EntryMode = gix::objs::tree::EntryKind::Blob.into();
 
@@ -7589,14 +7899,14 @@ pub(crate) fn write_tree_and_commit_with_parent(
     for (path, bytes) in by_bytes {
         let parts = split_tree_path(path)?;
         let id = hash_git_object(Kind::Blob, bytes)?;
-        if seen_objects.insert(id) && !matches!(odb.try_header(&id), Ok(Some(_))) {
+        if seen_objects.insert(id) {
             new_blobs.push((id, bytes.as_slice()));
         }
         mem_tree_upsert(&odb, &mut root_node, &parts, blob_mode, id)?;
     }
 
     let mut new_trees: Vec<(gix::ObjectId, Vec<u8>)> = Vec::new();
-    let new_tree_id = serialize_mem_tree(&odb, root_node, true, &mut seen_objects, &mut new_trees)?;
+    let new_tree_id = serialize_mem_tree(root_node, true, &mut seen_objects, &mut new_trees)?;
     if prev_commit_id.is_some() && parent_commit_id == prev_commit_id && new_tree_id == base_tree_id
     {
         return Some(None);
@@ -7624,24 +7934,24 @@ pub(crate) fn write_tree_and_commit_with_parent(
     for (oid, raw) in &new_trees {
         objects.push((Kind::Tree, *oid, raw.as_slice()));
     }
-    if seen_objects.insert(commit_id) && !matches!(odb.try_header(&commit_id), Ok(Some(_))) {
+    if seen_objects.insert(commit_id) {
         objects.push((Kind::Commit, commit_id, commit_raw.as_slice()));
     }
 
-    let objects_dir = odb.store_ref().path();
-    write_objects_auto(root, objects_dir, odb.known_packs_if_loaded(), &objects)?;
+    write_objects_auto(root, &odb, &objects)?;
     Some(Some(commit_id.to_hex().to_string()))
 }
 
 fn write_objects_auto(
     root: &Utf8Path,
-    objects_dir: &Path,
-    known_packs: Option<usize>,
+    odb: &LazyLocalOdb,
     objects: &[(Kind, gix::ObjectId, &[u8])],
 ) -> Option<()> {
     if objects.is_empty() {
         return Some(());
     }
+    let objects_dir = odb.store_ref().path();
+    let known_packs = odb.known_packs_if_loaded();
     const MIN_OBJECTS_FOR_PACK: usize = 40;
     const MAX_PACKS_BEFORE_LOOSE: usize = 20;
     if objects.len() > MIN_OBJECTS_FOR_PACK {
@@ -7662,7 +7972,15 @@ fn write_objects_auto(
             return Some(());
         }
     }
-    write_loose_objects_fast(objects_dir, objects)
+    if known_packs == Some(0) {
+        return write_loose_objects_fast(objects_dir, objects);
+    }
+    let missing: Vec<(Kind, gix::ObjectId, &[u8])> = objects
+        .iter()
+        .copied()
+        .filter(|(_, oid, _)| !matches!(odb.try_header(oid), Ok(Some(_))))
+        .collect();
+    write_loose_objects_fast(objects_dir, &missing)
 }
 
 fn parse_tree_mode(mode: &str) -> Option<gix::objs::tree::EntryMode> {
@@ -7712,9 +8030,12 @@ fn mem_tree_upsert_strict<O: gix::objs::Find + gix::objs::FindHeader>(
     if matches!(map.get(name), Some(MemTreeChild::Leaf(_, _))) {
         return Err(StrictTreeErr::Conflict);
     }
-    let child = map
-        .entry(name.to_vec())
-        .or_insert_with(|| MemTreeChild::Tree(MemTreeNode::Dir(BTreeMap::new())));
+    let child = map.entry(name.to_vec()).or_insert_with(|| {
+        MemTreeChild::Tree(MemTreeNode::Dir {
+            orig: None,
+            map: BTreeMap::new(),
+        })
+    });
     let MemTreeChild::Tree(child_node) = child else {
         return Err(StrictTreeErr::Conflict);
     };
@@ -7768,7 +8089,10 @@ pub(crate) fn write_tree_entries(
             let tree_id = gix::ObjectId::from_hex(tree_hex.as_bytes()).ok()?;
             MemTreeNode::Unloaded(tree_id)
         }
-        None => MemTreeNode::Dir(BTreeMap::new()),
+        None => MemTreeNode::Dir {
+            orig: None,
+            map: BTreeMap::new(),
+        },
     };
     for path in removed {
         let parts = split_tree_path_bytes(path)?;
@@ -7782,13 +8106,12 @@ pub(crate) fn write_tree_entries(
     }
     let mut seen_objects: HashSet<gix::ObjectId> = HashSet::new();
     let mut new_trees: Vec<(gix::ObjectId, Vec<u8>)> = Vec::new();
-    let new_tree_id = serialize_mem_tree(&odb, root_node, true, &mut seen_objects, &mut new_trees)?;
+    let new_tree_id = serialize_mem_tree(root_node, true, &mut seen_objects, &mut new_trees)?;
     let objects: Vec<(Kind, gix::ObjectId, &[u8])> = new_trees
         .iter()
         .map(|(oid, raw)| (Kind::Tree, *oid, raw.as_slice()))
         .collect();
-    let objects_dir = odb.store_ref().path();
-    write_objects_auto(root, objects_dir, odb.known_packs_if_loaded(), &objects)?;
+    write_objects_auto(root, &odb, &objects)?;
     Some(new_tree_id.to_hex().to_string())
 }
 
@@ -7801,13 +8124,12 @@ pub(crate) fn write_blobs(root: &Utf8Path, payloads: &[&[u8]]) -> Option<Vec<Str
     let mut out = Vec::with_capacity(payloads.len());
     for &bytes in payloads {
         let id = hash_git_object(Kind::Blob, bytes)?;
-        if seen.insert(id) && !matches!(odb.try_header(&id), Ok(Some(_))) {
+        if seen.insert(id) {
             new_blobs.push((Kind::Blob, id, bytes));
         }
         out.push(id.to_hex().to_string());
     }
-    let objects_dir = odb.store_ref().path();
-    write_objects_auto(root, objects_dir, odb.known_packs_if_loaded(), &new_blobs)?;
+    write_objects_auto(root, &odb, &new_blobs)?;
     Some(out)
 }
 
@@ -8000,7 +8322,7 @@ pub(crate) fn merge_disjoint_and_commit(
                 mem_tree_upsert_strict(&odb, &mut root_node, &parts, mode, oid).ok()?;
             }
         }
-        serialize_mem_tree(&odb, root_node, true, &mut seen_objects, &mut new_trees)?
+        serialize_mem_tree(root_node, true, &mut seen_objects, &mut new_trees)?
     } else {
         // Apply `theirs \ ours` onto `local_tree_id` (deletions first).
         let mut root_node = MemTreeNode::Unloaded(local_tree_id);
@@ -8018,7 +8340,7 @@ pub(crate) fn merge_disjoint_and_commit(
                 mem_tree_upsert_strict(&odb, &mut root_node, &parts, mode, oid).ok()?;
             }
         }
-        serialize_mem_tree(&odb, root_node, true, &mut seen_objects, &mut new_trees)?
+        serialize_mem_tree(root_node, true, &mut seen_objects, &mut new_trees)?
     };
 
     use gix::objs::WriteTo as _;
@@ -8040,11 +8362,10 @@ pub(crate) fn merge_disjoint_and_commit(
     for (oid, raw) in &new_trees {
         objects.push((Kind::Tree, *oid, raw.as_slice()));
     }
-    if seen_objects.insert(commit_id) && !matches!(odb.try_header(&commit_id), Ok(Some(_))) {
+    if seen_objects.insert(commit_id) {
         objects.push((Kind::Commit, commit_id, commit_raw.as_slice()));
     }
-    let objects_dir = odb.store_ref().path();
-    write_objects_auto(root, objects_dir, odb.known_packs_if_loaded(), &objects)?;
+    write_objects_auto(root, &odb, &objects)?;
 
     let tree_eq_local = merged_tree_id == local_tree_id;
     let tree_listing = {
@@ -10335,5 +10656,184 @@ mod tests {
             "fsck failed: {}",
             String::from_utf8_lossy(&fsck.stderr)
         );
+    }
+
+    #[test]
+    fn config_set_entries_updates_scoped_cache_coherently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        let u = Utf8PathBuf::from_path_buf(dir.clone()).unwrap();
+
+        {
+            let _scope = repo_scope(&u);
+            // Prime cached config repo inside scope.
+            assert_eq!(config_get(&u, "remote.meta.url"), Some(None));
+            assert_eq!(
+                config_set_entries(
+                    &u,
+                    &[
+                        ("remote", Some("meta"), "url", "/tmp/local-bare.git"),
+                        ("remote", Some("meta"), "meta", "true"),
+                        (
+                            "remote",
+                            Some("meta"),
+                            "fetch",
+                            "+refs/meta/main:refs/meta/remotes/main",
+                        ),
+                    ],
+                ),
+                Some(())
+            );
+            // In-memory patched cache must immediately expose the new entries.
+            assert_eq!(
+                config_get(&u, "remote.meta.url"),
+                Some(Some("/tmp/local-bare.git".to_owned()))
+            );
+            assert_eq!(
+                config_get(&u, "remote.meta.meta"),
+                Some(Some("true".to_owned()))
+            );
+            let remotes = remotes_config(&u).unwrap();
+            assert!(
+                remotes
+                    .iter()
+                    .any(|(n, url, meta, _)| n == "meta" && url == "/tmp/local-bare.git" && *meta)
+            );
+        }
+
+        // External edit outside the scope must invalidate the cache via file stamp.
+        run_git(&dir, &["config", "remote.meta.url", "/tmp/other-bare.git"]);
+        assert_eq!(
+            config_get(&u, "remote.meta.url"),
+            Some(Some("/tmp/other-bare.git".to_owned()))
+        );
+    }
+
+    #[test]
+    fn loose_ref_fast_path_handles_cas_mismatch_and_symref_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        let u = Utf8PathBuf::from_path_buf(dir.clone()).unwrap();
+
+        let c1 = write_tree_and_commit(
+            &u,
+            None,
+            &[],
+            &[("project/a/__value".to_owned(), b"\"v1\"".to_vec())],
+            &[],
+            "c1\n",
+            1_700_000_000,
+        )
+        .unwrap()
+        .unwrap();
+        let c2 = write_tree_and_commit(
+            &u,
+            Some(&c1),
+            &[],
+            &[("project/b/__value".to_owned(), b"\"v2\"".to_vec())],
+            &[],
+            "c2\n",
+            1_700_000_001,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Create loose ref, then exercise fast-path CAS match & mismatch.
+        assert_eq!(
+            update_ref(&u, "refs/meta/local/main", &c1, "init"),
+            Some(())
+        );
+        assert!(
+            cas_ref(&u, "refs/meta/local/main", Some(&c2), &c2, "bad-cas")
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(run_git(&dir, &["rev-parse", "refs/meta/local/main"]), c1);
+        assert!(
+            cas_ref(&u, "refs/meta/local/main", Some(&c2), &c1, "good-cas")
+                .unwrap()
+                .is_ok()
+        );
+        assert_eq!(run_git(&dir, &["rev-parse", "refs/meta/local/main"]), c2);
+        assert_eq!(
+            update_ref(&u, "refs/meta/local/main", &c1, "rewind"),
+            Some(())
+        );
+        assert_eq!(run_git(&dir, &["rev-parse", "refs/meta/local/main"]), c1);
+
+        // Symref must fall back to full gix ref transaction rather than overwriting the symref.
+        run_git(
+            &dir,
+            &[
+                "symbolic-ref",
+                "refs/meta/local/alias",
+                "refs/meta/local/main",
+            ],
+        );
+        assert_eq!(
+            update_ref(&u, "refs/meta/local/alias", &c2, "via-symref"),
+            Some(())
+        );
+        assert_eq!(run_git(&dir, &["rev-parse", "refs/meta/local/main"]), c2);
+    }
+
+    #[test]
+    fn index_pack_returning_oids_and_build_push_pack_with_commits_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        run_git(&src, &["init", "-q", "-b", "main"]);
+        run_git(&dst, &["init", "-q", "-b", "main"]);
+        let src_u = Utf8PathBuf::from_path_buf(src.clone()).unwrap();
+        let dst_u = Utf8PathBuf::from_path_buf(dst.clone()).unwrap();
+
+        let c1 = write_tree_and_commit(
+            &src_u,
+            None,
+            &[],
+            &[("project/a/__value".to_owned(), b"\"v1\"".to_vec())],
+            &[],
+            "c1\n",
+            1_700_000_000,
+        )
+        .unwrap()
+        .unwrap();
+        let c2 = write_tree_and_commit(
+            &src_u,
+            Some(&c1),
+            &[],
+            &[("project/b/__value".to_owned(), b"\"v2\"".to_vec())],
+            &[],
+            "c2\n",
+            1_700_000_001,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Full push pack from root -> c2 must report both commits.
+        let (pack, commits) =
+            build_push_pack_with_commits(&src_u, &c2, &[], 1024, 1024 * 1024).unwrap();
+        assert_eq!(commits.len(), 2);
+        assert!(commits.contains(&c1));
+        assert!(commits.contains(&c2));
+
+        // Incremental push pack from c1 -> c2 must report only c2.
+        let (_inc_pack, inc_commits) =
+            build_push_pack_with_commits(&src_u, &c2, &[c1.as_str()], 1024, 1024 * 1024).unwrap();
+        assert_eq!(inc_commits.len(), 1);
+        assert!(inc_commits.contains(&c2));
+
+        // Indexing the self-contained pack in `dst` returns all landed OIDs and updates pack count.
+        let oids = index_self_contained_pack_returning_oids(&dst_u, &pack, true, false).unwrap();
+        assert!(oids.contains(&gix::ObjectId::from_hex(c1.as_bytes()).unwrap()));
+        assert!(oids.contains(&gix::ObjectId::from_hex(c2.as_bytes()).unwrap()));
+        let (_, count) = pack_dir_signature_and_count_for_common_dir(&dst.join(".git")).unwrap();
+        assert_eq!(count, 1);
     }
 }

@@ -5801,17 +5801,48 @@ impl<'a> AttestStore<'a> {
 
     /// Download prefetch blobs: the early advertisement's connection when
     /// that pack holds every wanted id, otherwise `git fetch`.
-    fn fetch_prefetched_blobs(&self, remote: &str, oids: &[&String]) -> Result<(), GitError> {
+    ///
+    /// Returns `Ok(Some(n))` when every wanted object was verified in memory to
+    /// have landed inside the newly indexed packfile under
+    /// `<common_dir>/objects/pack` (avoiding redundant `.idx` scans and loose
+    /// `statx` probes in [`Self::prefetch_ahead_notifying`]), or `Ok(None)`
+    /// when a fallback path handled the download.
+    fn fetch_prefetched_blobs(
+        &self,
+        remote: &str,
+        oids: &[&String],
+    ) -> Result<Option<usize>, GitError> {
         let before = self.pack_idx_paths().unwrap_or_default();
-        if self.fetch_blobs_advertised(remote, oids).is_ok() {
+        if let Ok(indexed_oids) = self.fetch_blobs_advertised(remote, oids) {
+            if let Some(indexed) = indexed_oids {
+                let mut wanted_ids = BTreeSet::new();
+                let mut landed = 0usize;
+                let mut all_valid_hex = true;
+                for o in oids {
+                    if let Ok(id) = gix::ObjectId::from_hex(o.as_bytes()) {
+                        if wanted_ids.insert(id) && indexed.contains(&id) {
+                            landed += 1;
+                        }
+                    } else {
+                        all_valid_hex = false;
+                    }
+                }
+                if all_valid_hex && landed == wanted_ids.len() {
+                    return Ok(Some(landed));
+                }
+            }
             let wanted: BTreeSet<String> = oids.iter().map(|o| (*o).clone()).collect();
             let landed = self.oids_in_new_packs(&wanted, &before).unwrap_or(0);
+            if landed == wanted.len() {
+                return Ok(Some(landed));
+            }
             let present = self.present(&wanted).map(|s| s.len()).unwrap_or(0);
-            if landed == wanted.len() || present == wanted.len() {
-                return Ok(());
+            if present == wanted.len() {
+                return Ok(None);
             }
         }
-        self.fetch_blobs_unpacked(remote, oids, true)
+        self.fetch_blobs_unpacked(remote, oids, true)?;
+        Ok(None)
     }
 
     /// Index a packfile received over protocol v2 into `.git/objects/pack`.
@@ -5836,6 +5867,15 @@ impl<'a> AttestStore<'a> {
         {
             return Ok(());
         }
+        self.index_pack_bytes_git(pack, promisor, sync)
+    }
+
+    fn index_pack_bytes_git(
+        &self,
+        pack: &[u8],
+        promisor: bool,
+        sync: bool,
+    ) -> Result<(), GitError> {
         let fsync_cfg = if sync {
             "core.fsync=-derived-metadata"
         } else {
@@ -5859,8 +5899,14 @@ impl<'a> AttestStore<'a> {
     }
 
     /// Index the pack from the advertisement started by
-    /// [`AttestStore::begin_prefetch_advertisement`].
-    fn fetch_blobs_advertised(&self, remote: &str, oids: &[&String]) -> Result<(), GitError> {
+    /// [`AttestStore::begin_prefetch_advertisement`]. Returns the set of
+    /// indexed object IDs when indexed in-process, or `None` when `git
+    /// index-pack` was used as fallback.
+    fn fetch_blobs_advertised(
+        &self,
+        remote: &str,
+        oids: &[&String],
+    ) -> Result<Option<HashSet<gix::ObjectId>>, GitError> {
         let Some(pending) = crate::fetch_blob::take(self.repo.root()) else {
             return Err(GitError::Meta(
                 "no blob advertisement is waiting".to_owned(),
@@ -5873,7 +5919,16 @@ impl<'a> AttestStore<'a> {
         // Downloaded promisor blobs are a re-fetchable local cache of objects
         // already durable on the remote; atomic rename into `objects/pack`
         // before `.idx` creation preserves consistency without an extra fsync.
-        self.index_pack_bytes_opts(&pack, true, false)
+        if let Some(indexed) = crate::gix_read::index_self_contained_pack_returning_oids(
+            self.repo.root(),
+            &pack,
+            true,
+            false,
+        ) {
+            return Ok(Some(indexed));
+        }
+        self.index_pack_bytes_git(&pack, true, false)?;
+        Ok(None)
     }
 
     /// Drop an advertisement that prefetch will not use.
@@ -5888,6 +5943,8 @@ impl<'a> AttestStore<'a> {
         started: &(dyn Fn() + Sync),
     ) -> Result<Hydration, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "prefetch_ahead");
+        let _ro = self.ro_scope();
+        let _gix = crate::gix_read::repo_scope(self.repo.root());
         // Early returns still have to release a plan that is waiting to
         // start listing and the probes.
         struct NotifyOnDrop<'a> {
@@ -6017,30 +6074,52 @@ impl<'a> AttestStore<'a> {
         // fetch itself, which is meant to overlap them.
         notify.armed = false;
         started();
-        let error = if list.is_empty() {
-            None
+        let (verified_landed, error) = if list.is_empty() {
+            (None, None)
         } else {
             VALUE_ROUND_TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.fetch_prefetched_blobs(&remote, &list)
-                .err()
-                .map(|e| e.to_string())
+            match self.fetch_prefetched_blobs(&remote, &list) {
+                Ok(landed) => (landed, None),
+                Err(e) => (None, Some(e.to_string())),
+            }
         };
-        let fetched = self.oids_in_new_packs(&all, &packs_before).unwrap_or(0);
+        let all_landed_in_new_pack = verified_landed.is_some_and(|n| n == all.len());
+        let fetched = match verified_landed {
+            Some(n) => n,
+            None => self.oids_in_new_packs(&all, &packs_before).unwrap_or(0),
+        };
+        let mut post_sig: Option<String> = None;
         if !list.is_empty() {
-            self.consolidate_packs();
+            if let Ok(store_dir) = self.store_dir()
+                && let Some((sig, pack_count)) =
+                    crate::gix_read::pack_dir_signature_and_count_for_common_dir(
+                        store_dir.as_std_path(),
+                    )
+            {
+                if pack_count >= PACKS_BEFORE_REPACK {
+                    self.consolidate_packs();
+                } else {
+                    post_sig = Some(sig);
+                }
+            } else {
+                self.consolidate_packs();
+            }
         }
         // Hydrate after listing reads these blobs from the object database.
         // Verify they are all inside `.git/objects/pack` and stamp `(local,
         // pack_sig)` so subsequent warm plans skip this scan cleanly.
         if error.is_none()
             && prefetch_rest
-            && crate::gix_read::all_objects_in_packs(self.repo.root(), &all) == Some(true)
-            && let Ok(store_dir) = self.store_dir()
-            && let Some(sig) =
-                crate::gix_read::pack_dir_signature_for_common_dir(store_dir.as_std_path())
+            && (all_landed_in_new_pack
+                || crate::gix_read::all_objects_in_packs(self.repo.root(), &all) == Some(true))
+            && let Some(sig) = post_sig.or_else(|| {
+                self.store_dir().ok().and_then(|d| {
+                    crate::gix_read::pack_dir_signature_for_common_dir(d.as_std_path())
+                })
+            })
         {
             self.record_prefetch_stamp(&local, &sig);
-        } else {
+        } else if !all_landed_in_new_pack {
             let _ = self.present(&all);
         }
         if vci_core::metrics::on() {
@@ -6063,17 +6142,25 @@ impl<'a> AttestStore<'a> {
         let Ok(Some((_, mut db))) = self.db_rw() else {
             return;
         };
-        if Self::prefetch_stamp_schema(&db).is_err() {
+        let Ok(tx) = db.transaction() else {
+            return;
+        };
+        let has_table = tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vci_prefetch_stamp'",
+                [],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if !has_table && Self::prefetch_stamp_schema(&tx).is_err() {
             return;
         }
-        if let Ok(tx) = db.transaction() {
-            let _ = tx.execute("DELETE FROM vci_prefetch_stamp", []);
-            let _ = tx.execute(
-                "INSERT INTO vci_prefetch_stamp (local_commit, pack_sig) VALUES (?1, ?2)",
-                rusqlite::params![local_commit, pack_sig],
-            );
-            let _ = tx.commit();
-        }
+        let _ = tx.execute("DELETE FROM vci_prefetch_stamp", []);
+        let _ = tx.execute(
+            "INSERT INTO vci_prefetch_stamp (local_commit, pack_sig) VALUES (?1, ?2)",
+            rusqlite::params![local_commit, pack_sig],
+        );
+        let _ = tx.commit();
     }
 
     fn prefetch_stamp_schema(db: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -10353,11 +10440,8 @@ impl<'a> AttestStore<'a> {
         }
     }
 
-    fn invalidate_config_cache(&self) {
-        // The stamp check also drops a stale entry. Clearing here covers a
-        // write whose config files this process cannot fingerprint.
+    fn invalidate_meta_config_cache(&self) {
         let root = self.repo.root();
-        crate::gix_read::refresh_config_scope(root);
         let cache = meta_cache();
         cache
             .namespaces
@@ -10376,18 +10460,29 @@ impl<'a> AttestStore<'a> {
             .remove(root);
     }
 
+    fn invalidate_config_cache(&self) {
+        // The stamp check also drops a stale entry. Clearing here covers a
+        // write whose config files this process cannot fingerprint.
+        crate::gix_read::refresh_config_scope(self.repo.root());
+        self.invalidate_meta_config_cache();
+    }
+
     fn config_set_entries(
         &self,
         entries: &[(&str, Option<&str>, &str, &str)],
     ) -> Result<(), GitError> {
-        if crate::gix_read::config_set_entries(self.repo.root(), entries).is_none() {
-            for (section, sub, key, value) in entries {
-                let full_key = match sub {
-                    Some(s) => format!("{section}.{s}.{key}"),
-                    None => format!("{section}.{key}"),
-                };
-                self.repo.git().args(["config", &full_key, value]).run()?;
-            }
+        if crate::gix_read::config_set_entries(self.repo.root(), entries).is_some() {
+            // `gix_read::config_set_entries` already patched the cached
+            // `config_repo` in memory (or invalidated it on fallback).
+            self.invalidate_meta_config_cache();
+            return Ok(());
+        }
+        for (section, sub, key, value) in entries {
+            let full_key = match sub {
+                Some(s) => format!("{section}.{s}.{key}"),
+                None => format!("{section}.{key}"),
+            };
+            self.repo.git().args(["config", &full_key, value]).run()?;
         }
         self.invalidate_config_cache();
         Ok(())
@@ -15020,12 +15115,17 @@ impl<'a> AttestStore<'a> {
         tip: Option<&str>,
         need_remove_paths: bool,
     ) -> Result<PublishedDeletions, GitError> {
-        let mut old_by_target: HashMap<(&str, &str), HashMap<&str, usize>> = HashMap::new();
+        let mut old_by_target: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut target_key_maps: Vec<HashMap<&str, usize>> = Vec::new();
         for (idx, k) in old.iter().enumerate() {
-            old_by_target
+            let tid = *old_by_target
                 .entry((k.target_type.as_str(), k.target_value.as_str()))
-                .or_default()
-                .insert(k.key.as_str(), idx);
+                .or_insert_with(|| {
+                    let id = target_key_maps.len();
+                    target_key_maps.push(HashMap::new());
+                    id
+                });
+            target_key_maps[tid].insert(k.key.as_str(), idx);
         }
         let mut held = vec![false; old.len()];
         let mut local_listing: Option<Vec<u8>> = None;
@@ -15057,6 +15157,12 @@ impl<'a> AttestStore<'a> {
             let listing_base = listing.as_ptr() as usize;
             let mut dir_index: HashMap<&[u8], usize> = HashMap::new();
             let mut parts: Vec<&str> = Vec::with_capacity(8);
+            // Entries in `ls-tree` are sorted by path, so all entries under the
+            // same `<type>/.../<target>/__target__/` prefix are contiguous.
+            // Cache the last resolved target prefix to skip repeated
+            // `parse_path_parts`, `String` allocation, `valid_target`, and
+            // `old_by_target` lookups across adjacent entries.
+            let mut last_target_prefix: Option<(&[u8], Option<usize>)> = None;
             for (_, _, _, path) in iter_ls_tree(&listing) {
                 // Count EVERY entry under any `.../__tombstones/` directory on
                 // `local` (including unexpired, unpublished, set/list, or
@@ -15089,19 +15195,47 @@ impl<'a> AttestStore<'a> {
                 let Ok(p) = std::str::from_utf8(path) else {
                     continue;
                 };
-                parts.clear();
-                parts.extend(p.split('/'));
-                let Ok((ty, value, key_parts)) = parse_path_parts(&parts) else {
-                    continue;
+                let cached_hit = last_target_prefix.and_then(|(pfx, tid)| {
+                    if path.len() > pfx.len() && path.starts_with(pfx) {
+                        Some((tid, &p[pfx.len()..]))
+                    } else {
+                        None
+                    }
+                });
+                let (tid, key_parts_slice) = if let Some((opt_tid, rest)) = cached_hit {
+                    let Some(tid) = opt_tid else {
+                        continue;
+                    };
+                    parts.clear();
+                    parts.extend(rest.split('/'));
+                    (tid, parts.as_slice())
+                } else {
+                    parts.clear();
+                    parts.extend(p.split('/'));
+                    let target_pfx = p
+                        .find("/__target__/")
+                        .map(|i| &path[..i + "/__target__/".len()]);
+                    let Ok((ty, value, key_parts)) = parse_path_parts(&parts) else {
+                        if let Some(pfx) = target_pfx {
+                            last_target_prefix = Some((pfx, None));
+                        }
+                        continue;
+                    };
+                    let opt_tid = if valid_target(&ty, &value) {
+                        old_by_target.get(&(ty.as_str(), value.as_str())).copied()
+                    } else {
+                        None
+                    };
+                    if let Some(pfx) = target_pfx {
+                        last_target_prefix = Some((pfx, opt_tid));
+                    }
+                    let Some(tid) = opt_tid else {
+                        continue;
+                    };
+                    (tid, key_parts)
                 };
-                let Some(keys_for_target) = old_by_target.get(&(ty.as_str(), value.as_str()))
-                else {
-                    continue;
-                };
-                if !valid_target(&ty, &value) {
-                    continue;
-                }
-                match classify_key_parts_into(key_parts, &mut key_buf) {
+                let keys_for_target = &target_key_maps[tid];
+                match classify_key_parts_into(key_parts_slice, &mut key_buf) {
                     Some(false) => {
                         if let Some(&idx) = keys_for_target.get(key_buf.as_str()) {
                             held[idx] = true;
@@ -16288,34 +16422,62 @@ impl<'a> AttestStore<'a> {
                         .filter_map(|(oid, b)| parse_tombstone_json(&b).map(|t| (oid, t)))
                         .collect()
                 };
-            // Fast path: when every required tombstone blob is already decoded
-            // in memory (e.g. `fetch_v2` cold fetch) or no tombstones are
-            // needed, parse inline on the current thread and skip OS thread
-            // spawn/join overhead entirely.
-            let inline_preloaded = if oids.is_empty() {
-                Some((
+            // Fast path: consume any tombstone blobs already decoded in memory
+            // (e.g. `fetch_v2` cold fetch) or already present locally in the
+            // scoped thread-local ODB (`< 1500` blobs) inline on the current
+            // thread. This avoids spawning an OS thread and avoids
+            // `open_isolated_odb()` (`into_arc()` creating a second `gix` ODB
+            // store that re-opens `objects/pack` and every `.idx` file). If any
+            // tombstone blobs are missing locally, only the missing set is
+            // fetched on the background thread overlapping `mark_values_gated`.
+            let mut inline_preloaded = None;
+            let mut partial_local: Option<(
+                HashMap<String, Tombstone>,
+                BTreeSet<String>,
+                std::time::Instant,
+            )> = None;
+            if oids.is_empty() {
+                inline_preloaded = Some((
                     Ok((BTreeSet::new(), 0usize, None)),
                     Some(HashMap::new()),
                     std::time::Duration::ZERO,
-                ))
-            } else if oids.iter().all(|o| preloaded_tombstones.contains_key(o)) {
+                ));
+            } else {
                 let t = std::time::Instant::now();
-                let mut parsed = HashMap::with_capacity(oids.len());
+                let mut parsed: HashMap<String, Tombstone> = HashMap::with_capacity(oids.len());
+                let mut remaining: Vec<&str> = Vec::new();
                 for o in &oids {
-                    if let Some(bytes) = preloaded_tombstones.get(o)
-                        && let Some(ts) = parse_tombstone_json(bytes)
-                    {
-                        parsed.insert(o.clone(), ts);
+                    if let Some(bytes) = preloaded_tombstones.get(o) {
+                        if let Some(ts) = parse_tombstone_json(bytes) {
+                            parsed.insert(o.clone(), ts);
+                        }
+                    } else {
+                        remaining.push(o.as_str());
                     }
                 }
-                Some((Ok((oids.clone(), 0usize, None)), Some(parsed), t.elapsed()))
-            } else {
-                None
-            };
-            // Capture the scoped `OdbHandleArc` on the main thread so the
-            // worker thread reuses already-loaded pack `.idx` mmaps instead of
-            // reopening the repository from scratch.
-            let shared_odb = if inline_preloaded.is_none() {
+                if remaining.is_empty() {
+                    inline_preloaded =
+                        Some((Ok((oids.clone(), 0usize, None)), Some(parsed), t.elapsed()));
+                } else if remaining.len() < 1500
+                    && let Some((local_parsed, missing_vec)) =
+                        crate::gix_read::read_blobs_parallel_map(
+                            self.repo.root(),
+                            &remaining,
+                            &parse_tombstone_json,
+                        )
+                {
+                    parsed.extend(local_parsed);
+                    if missing_vec.is_empty() {
+                        inline_preloaded =
+                            Some((Ok((oids.clone(), 0usize, None)), Some(parsed), t.elapsed()));
+                    } else {
+                        partial_local = Some((parsed, missing_vec.into_iter().collect(), t));
+                    }
+                }
+            }
+            // Capture the scoped `OdbHandleArc` on the main thread only when a
+            // large batch (`>= 1500` blobs) actually runs on the worker thread.
+            let shared_odb = if inline_preloaded.is_none() && partial_local.is_none() {
                 crate::gix_read::open_isolated_odb(self.repo.root().as_std_path())
             } else {
                 None
@@ -16326,6 +16488,20 @@ impl<'a> AttestStore<'a> {
                     let oids_ref = &oids;
                     let parse_ref = &parse_tombstones;
                     Some(s.spawn(move || {
+                        if let Some((mut parsed, missing, t)) = partial_local {
+                            let res = self.ensure_blobs_with(remote, &missing, false).map(
+                                |(mut have, fetched_n, err)| {
+                                    if let Ok(extra) = self.read_blobs(&missing) {
+                                        parsed.extend(parse_ref(extra));
+                                    }
+                                    have.extend(
+                                        oids_ref.iter().filter(|o| !missing.contains(*o)).cloned(),
+                                    );
+                                    (have, fetched_n, err)
+                                },
+                            );
+                            return (res, Some(parsed), t.elapsed());
+                        }
                         let t = std::time::Instant::now();
                         // Consume any tombstone blobs already decoded in memory by
                         // `fetch_v2` (zero ODB I/O, zero second decompression).
@@ -18065,6 +18241,17 @@ impl<'a> AttestStore<'a> {
         new_mode: &str,
         path: &[u8],
     ) -> Result<Option<(Key, bool)>, String> {
+        let mut base_cache = HashMap::new();
+        Self::classify_change_cached(status, old_mode, new_mode, path, &mut base_cache)
+    }
+
+    fn classify_change_cached(
+        status: &str,
+        old_mode: &str,
+        new_mode: &str,
+        path: &[u8],
+        base_cache: &mut HashMap<(TargetType, String), String>,
+    ) -> Result<Option<(Key, bool)>, String> {
         let Ok(p) = std::str::from_utf8(path) else {
             return Err(format!(
                 "{} (name is not UTF-8)",
@@ -18090,10 +18277,16 @@ impl<'a> AttestStore<'a> {
             target_value: value,
             key,
         };
-        let target = key.to_target();
-        let base = git_meta_lib::tree_paths::tree_base_path(&target);
+        let cache_key = (key.target_type.clone(), key.target_value.clone());
+        let base = if let Some(b) = base_cache.get(&cache_key) {
+            b.as_str()
+        } else {
+            let target = key.to_target();
+            let computed = git_meta_lib::tree_paths::tree_base_path(&target);
+            base_cache.entry(cache_key).or_insert(computed).as_str()
+        };
         let is_canon = if tombstone {
-            p.strip_prefix(&base)
+            p.strip_prefix(base)
                 .and_then(|r| r.strip_prefix('/'))
                 .and_then(|r| r.strip_prefix("__tombstones"))
                 .and_then(|r| r.strip_prefix('/'))
@@ -18104,7 +18297,7 @@ impl<'a> AttestStore<'a> {
                         && git_meta_lib::types::validate_key(&key.key).is_ok()
                 })
         } else {
-            p.strip_prefix(&base)
+            p.strip_prefix(base)
                 .and_then(|r| r.strip_prefix('/'))
                 .and_then(|r| r.strip_suffix("__value"))
                 .and_then(|r| r.strip_suffix('/'))
@@ -18114,6 +18307,7 @@ impl<'a> AttestStore<'a> {
                 })
         };
         if !is_canon {
+            let target = key.to_target();
             let canonical = guarded("building a git-meta tree path", || {
                 if tombstone {
                     git_meta_lib::tree_paths::tombstone_path(&target, &key.key)
@@ -19541,12 +19735,19 @@ impl<'a> AttestStore<'a> {
         let Some(changes) = Self::tree_changes(&raw) else {
             return Ok((false, None));
         };
+        let mut base_cache: HashMap<(TargetType, String), String> = HashMap::new();
         for ([status, old_mode, new_mode, _new_oid], path) in changes {
             if (status == "A" || status == "M") && new_mode == "100644" {
                 continue;
             }
             if status == "D" && old_mode == "100644" {
-                match Self::classify_change(status, old_mode, new_mode, path) {
+                match Self::classify_change_cached(
+                    status,
+                    old_mode,
+                    new_mode,
+                    path,
+                    &mut base_cache,
+                ) {
                     Ok(None) | Ok(Some((_, true))) => continue,
                     Ok(Some((key, false))) if deleted_here.contains(&key) => continue,
                     _ => return Ok((false, None)),
@@ -19570,12 +19771,19 @@ impl<'a> AttestStore<'a> {
         let Some(changes) = Self::tree_changes(&raw) else {
             return Ok(false);
         };
+        let mut base_cache: HashMap<(TargetType, String), String> = HashMap::new();
         let mut changed_oids: BTreeSet<String> = BTreeSet::new();
         for ([status, old_mode, new_mode, new_oid], path) in changes {
             if (status == "A" || status == "M") && new_mode == "100644" {
                 changed_oids.insert(new_oid.to_owned());
             } else if status == "D" && old_mode == "100644" {
-                match Self::classify_change(status, old_mode, new_mode, path) {
+                match Self::classify_change_cached(
+                    status,
+                    old_mode,
+                    new_mode,
+                    path,
+                    &mut base_cache,
+                ) {
                     Ok(None) | Ok(Some((_, true))) => {}
                     Ok(Some((key, false))) if deleted_here.contains(&key) => {}
                     _ => return Ok(false),
