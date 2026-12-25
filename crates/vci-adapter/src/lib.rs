@@ -9,6 +9,7 @@
 //! the affected test file (which makes it non-attestable), never a silently
 //! dropped record.
 
+mod cache_util;
 mod cargo;
 mod golang;
 mod jsonl;

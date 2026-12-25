@@ -56,12 +56,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::pytest::{
-    NativeBinaryIdentity, StatFingerprint, env_var_pub, hash_env_matching, hash_optional_file,
-    native_binary_identity_at, probe_cache_dirs, probe_cache_disabled, read_checked_cache,
-    resolve_native_executable, write_checked_cache,
+use crate::cache_util::{
+    NativeBinaryIdentity, StatFingerprint, apply_env, describe, env_var_pub, hash_env_matching,
+    hash_optional_file, native_binary_identity_at, probe_cache_dirs, probe_cache_disabled,
+    read_checked_cache, resolve_native_executable, write_checked_cache,
 };
-use crate::vitest::{apply_env, describe};
 use crate::{
     Adapter, AdapterError, ChildEnv, InstalledExternals, ListedFile, Observed, RunOutput,
     ToolVersions,
