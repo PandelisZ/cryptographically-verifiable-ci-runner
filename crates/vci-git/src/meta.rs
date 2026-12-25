@@ -2816,12 +2816,57 @@ fn valid_target(ty: &TargetType, value: &str) -> bool {
     if *ty == TargetType::Project {
         return true;
     }
-    if value.contains('\0') {
+    if value.len() < 3 || value.contains('\0') {
         return false;
     }
-    let t = Target::from_parts(ty.clone(), Some(value.to_owned()));
-    Target::parse(&t.to_string()).is_ok()
-        && (*ty != TargetType::Commit || value.bytes().all(|b| b.is_ascii_alphanumeric()))
+    *ty != TargetType::Commit || value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Strip the canonical git-meta target base prefix + `'/'` from `p` without
+/// allocating for the common `Project`, unescaped `Path`, and `Commit` targets.
+/// Returns `None` when a target needs full `tree_base_path` (escaped `Path`
+/// segments starting with `~`/`__`, or `Branch`/`ChangeId` SHA-1 sharding) or
+/// when `p` does not match the canonical prefix.
+fn strip_canonical_target_prefix<'a>(ty: &TargetType, value: &str, p: &'a str) -> Option<&'a str> {
+    match ty {
+        TargetType::Project => p.strip_prefix("project/"),
+        TargetType::Path => {
+            if value
+                .split('/')
+                .any(|seg| seg.starts_with('~') || seg.starts_with("__"))
+            {
+                return None;
+            }
+            p.strip_prefix("path/")?
+                .strip_prefix(value)?
+                .strip_prefix("/__target__/")
+        }
+        TargetType::Commit => {
+            if value.len() < 2 || !value.is_ascii() {
+                return None;
+            }
+            p.strip_prefix("commit/")?
+                .strip_prefix(&value[..2])?
+                .strip_prefix('/')?
+                .strip_prefix(value)?
+                .strip_prefix('/')
+        }
+        _ => None,
+    }
+}
+
+fn oid_hex_eq(id: gix::ObjectId, expected_hex: &str) -> bool {
+    let bytes = id.as_bytes();
+    if expected_hex.len() != bytes.len() * 2 {
+        return false;
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 64];
+    for (i, &b) in bytes.iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    &buf[..bytes.len() * 2] == expected_hex.as_bytes()
 }
 
 fn valid_key(k: &Key) -> bool {
@@ -4646,9 +4691,6 @@ static PUT_NS: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
-/// A tree entry's mode, kind and object id, owned.
-type OwnedTreeEntry = (Vec<u8>, Vec<u8>, Vec<u8>);
-
 /// A path's change between two trees: the mode it had, and the blob ids it
 /// had before and after (all zeros: absent).
 type PathChange = (String, String, String);
@@ -4805,6 +4847,22 @@ struct Materialized {
     to_commit: String,
     /// Whether `to_commit` already has `tip` as its sole parent (linearized for push).
     parent_is_tip: bool,
+    /// Post-materialize metadata tombstone count when known (`None` if unknown).
+    tombstone_count: Option<usize>,
+    /// Minimum timestamp among post-materialize metadata tombstones when known.
+    tombstone_min_ts: Option<i64>,
+}
+
+/// Outcome of [`AttestStore::serialize_checked`].
+#[derive(Debug)]
+struct SerializeOutcome {
+    moved: bool,
+    commit: Option<String>,
+    used_fast: bool,
+    /// `MAX(rowid)` of `metadata_log` observed before reading `metadata` and
+    /// `tombstones` when `commit` was proven to hold every store row up to
+    /// that log entry.
+    log_rowid: Option<i64>,
 }
 
 struct PublishedDeletions {
@@ -4821,6 +4879,214 @@ struct DisjointMergeMeta {
     tree_oid: String,
     tree_eq_local: bool,
     tree_listing: Option<Vec<u8>>,
+    /// Exact `(path, Option<(mode, oid_hex)>)` changes applied on top of `tip`'s
+    /// tree to produce the merged tree (`ours \ theirs`).
+    ours_delta: Vec<crate::gix_read::TreeDeltaEntry>,
+    /// Raw `git diff-tree -r -z` bytes for `local -> merged` (`theirs \ ours`).
+    local_to_merged_diff: Vec<u8>,
+}
+
+/// Overlay of `ours_delta` (`tip -> merged`) on top of `tip`'s already-parsed
+/// [`KeySnapshot`], avoiding a full `ls-tree` walk of the merged tree when a
+/// disjoint merge produces only canonical `100644` value/tombstone changes.
+struct MergedSnapOverlay<'a> {
+    base: &'a KeySnapshot,
+    added_values: BTreeMap<Key, String>,
+    removed_values: BTreeSet<Key>,
+    added_tombstones: BTreeMap<Key, String>,
+    removed_tombstones: BTreeSet<Key>,
+}
+
+impl<'a> MergedSnapOverlay<'a> {
+    fn from_delta(
+        base: &'a KeySnapshot,
+        ours_delta: &[crate::gix_read::TreeDeltaEntry],
+    ) -> Option<Self> {
+        if !base.others.is_empty() || !base.bad.is_empty() || base.non_canonical.is_some() {
+            return None;
+        }
+        let mut added_values: BTreeMap<Key, String> = BTreeMap::new();
+        let mut removed_values: BTreeSet<Key> = BTreeSet::new();
+        let mut added_tombstones: BTreeMap<Key, String> = BTreeMap::new();
+        let mut removed_tombstones: BTreeSet<Key> = BTreeSet::new();
+        let mut target_base_cache: HashMap<(TargetType, String), String> = HashMap::new();
+        let mut parts: Vec<&str> = Vec::with_capacity(8);
+
+        for (raw_path, entry) in ours_delta {
+            if let Some((mode, _)) = entry
+                && *mode != 0o100644
+            {
+                return None;
+            }
+            let p = std::str::from_utf8(raw_path).ok()?;
+            parts.clear();
+            parts.extend(p.split('/'));
+            let (ty, value, key_parts) = parse_path_parts(&parts).ok()?;
+            if !valid_target(&ty, &value) {
+                return None;
+            }
+            let (key_str, is_tomb) = match classify_key_parts(key_parts) {
+                PathKey::Value(k) => (k, false),
+                PathKey::Tombstone(k) => (k, true),
+                PathKey::Other => return None,
+            };
+            let k = Key {
+                target_type: ty,
+                target_value: value,
+                key: key_str,
+            };
+            let rest = match strip_canonical_target_prefix(&k.target_type, &k.target_value, p) {
+                Some(r) => r,
+                None => {
+                    let base_str = target_base_cache
+                        .entry((k.target_type.clone(), k.target_value.clone()))
+                        .or_insert_with(|| {
+                            let target = k.to_target();
+                            let mut s = git_meta_lib::tree_paths::tree_base_path(&target);
+                            s.push('/');
+                            s
+                        });
+                    p.strip_prefix(base_str.as_str())?
+                }
+            };
+            let is_canon = if is_tomb {
+                rest.strip_prefix("__tombstones/")
+                    .and_then(|r| r.strip_suffix("/__deleted"))
+                    .is_some_and(|seg| {
+                        matches_key_segments(seg, &k.key)
+                            && git_meta_lib::types::validate_key(&k.key).is_ok()
+                    })
+            } else {
+                rest.strip_suffix("/__value").is_some_and(|seg| {
+                    matches_key_segments(seg, &k.key)
+                        && git_meta_lib::types::validate_key(&k.key).is_ok()
+                })
+            };
+            if !is_canon {
+                let target = k.to_target();
+                let canonical = if is_tomb {
+                    git_meta_lib::tree_paths::tombstone_path(&target, &k.key).ok()?
+                } else {
+                    git_meta_lib::tree_paths::tree_path(&target, &k.key).ok()?
+                };
+                if p != canonical {
+                    return None;
+                }
+            }
+            if !is_tomb {
+                match entry {
+                    Some((_, oid)) => {
+                        removed_values.remove(&k);
+                        added_values.insert(k, oid.clone());
+                    }
+                    None => {
+                        added_values.remove(&k);
+                        removed_values.insert(k);
+                    }
+                }
+            } else {
+                match entry {
+                    Some((_, oid)) => {
+                        removed_tombstones.remove(&k);
+                        added_tombstones.insert(k, oid.clone());
+                    }
+                    None => {
+                        added_tombstones.remove(&k);
+                        removed_tombstones.insert(k);
+                    }
+                }
+            }
+        }
+
+        Some(Self {
+            base,
+            added_values,
+            removed_values,
+            added_tombstones,
+            removed_tombstones,
+        })
+    }
+
+    fn has_value(&self, k: &Key) -> bool {
+        if self.added_values.contains_key(k) {
+            true
+        } else if self.removed_values.contains(k) {
+            false
+        } else {
+            self.base.values.contains(k)
+        }
+    }
+
+    fn tombstone_oid(&self, k: &Key) -> Option<&str> {
+        if let Some(oid) = self.added_tombstones.get(k) {
+            Some(oid.as_str())
+        } else if self.removed_tombstones.contains(k) {
+            None
+        } else {
+            self.base.tombstone_blobs.get(k).map(String::as_str)
+        }
+    }
+
+    fn has_tombstone(&self, k: &Key) -> bool {
+        self.tombstone_oid(k).is_some()
+    }
+}
+
+enum MergedView<'a> {
+    Snap(&'a KeySnapshot),
+    Overlay(MergedSnapOverlay<'a>),
+}
+
+impl<'a> MergedView<'a> {
+    fn has_value(&self, k: &Key) -> bool {
+        match self {
+            Self::Snap(s) => s.values.contains(k),
+            Self::Overlay(o) => o.has_value(k),
+        }
+    }
+
+    fn has_tombstone(&self, k: &Key) -> bool {
+        match self {
+            Self::Snap(s) => s.tombstones.contains(k),
+            Self::Overlay(o) => o.has_tombstone(k),
+        }
+    }
+
+    fn collect_restamp(
+        &self,
+        skip: &BTreeSet<&Key>,
+        held: &BTreeMap<Key, Tombstone>,
+    ) -> BTreeMap<Key, String> {
+        let mut out = BTreeMap::new();
+        let mut check = |k: &Key, oid: &String| {
+            if !self.has_value(k)
+                && !skip.contains(k)
+                && !held
+                    .get(k)
+                    .is_some_and(|t| tombstone_blob_id(t, oid).as_deref() == Some(oid))
+            {
+                out.insert(k.clone(), oid.clone());
+            }
+        };
+        match self {
+            Self::Snap(s) => {
+                for (k, oid) in &s.tombstone_blobs {
+                    check(k, oid);
+                }
+            }
+            Self::Overlay(o) => {
+                for (k, oid) in &o.base.tombstone_blobs {
+                    if !o.removed_tombstones.contains(k) && !o.added_tombstones.contains_key(k) {
+                        check(k, oid);
+                    }
+                }
+                for (k, oid) in &o.added_tombstones {
+                    check(k, oid);
+                }
+            }
+        }
+        out
+    }
 }
 
 struct MergeFromPathsOutcome {
@@ -9014,6 +9280,9 @@ impl<'a> AttestStore<'a> {
             .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
             .map_err(|e| sql_err(&path, e))?;
         if version == 0 && objects == 0 {
+            if expected_rows >= 256 {
+                let _ = db.execute_batch("PRAGMA page_size = 16384;");
+            }
             db.execute_batch(
                 "PRAGMA synchronous = OFF;
                  PRAGMA journal_mode = WAL;
@@ -10736,6 +11005,13 @@ impl<'a> AttestStore<'a> {
             || (store_was_empty
                 && matches!(holds("tombstones"), Ok(false))
                 && matches!(holds("metadata_log"), Ok(false)));
+        let has_list_or_set = !entries.is_empty()
+            && !needs_schema_init
+            && (matches!(holds("list_values"), Ok(true) | Err(_))
+                || matches!(holds("set_values"), Ok(true) | Err(_)));
+        let has_tombstones = !entries.is_empty()
+            && !needs_schema_init
+            && matches!(holds("tombstones"), Ok(true) | Err(_));
         let deletes: Vec<&str> = if entries.is_empty() || needs_schema_init {
             Vec::new()
         } else {
@@ -10766,7 +11042,7 @@ impl<'a> AttestStore<'a> {
         let mut promised = 0;
         if entries.is_empty() {
             // No metadata rows to insert; `gate` still gets the open tx.
-        } else if deletes.is_empty() && entries.len() >= 16 {
+        } else if !has_list_or_set && entries.len() >= 16 {
             const CHUNK: usize = 128;
             let build_upsert_sql = |n: usize| -> String {
                 let mut sql = String::with_capacity(256 + n * 48);
@@ -10867,6 +11143,60 @@ impl<'a> AttestStore<'a> {
                         .map_err(|e| sql_err(&path, e))?
                         .execute(params.as_slice())
                         .map_err(|e| sql_err(&path, e))?;
+                }
+            }
+            if has_tombstones {
+                let build_del_tomb_sql = |n: usize| -> String {
+                    let mut sql = String::with_capacity(128 + n * 16);
+                    sql.push_str(
+                        "DELETE FROM tombstones WHERE tombstone_type = 'metadata' AND (target_type, target_value, key) IN (VALUES ",
+                    );
+                    for i in 0..n {
+                        if i > 0 {
+                            sql.push(',');
+                        }
+                        let b = i * 3;
+                        use std::fmt::Write as _;
+                        let _ = write!(sql, "(?{},?{},?{})", b + 1, b + 2, b + 3);
+                    }
+                    sql.push(')');
+                    sql
+                };
+                let mut full_del_stmt = None;
+                let mut del_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(CHUNK * 3);
+                for chunk in rows.chunks(CHUNK) {
+                    del_params.clear();
+                    for (k, _, _, _) in chunk {
+                        let ty: &&str = match k.target_type.as_str() {
+                            "project" => &"project",
+                            "path" => &"path",
+                            "commit" => &"commit",
+                            "branch" => &"branch",
+                            "change-id" => &"change-id",
+                            _ => &"project",
+                        };
+                        del_params.push(ty);
+                        del_params.push(&k.target_value);
+                        del_params.push(&k.key);
+                    }
+                    if chunk.len() == CHUNK {
+                        if full_del_stmt.is_none() {
+                            full_del_stmt = Some(
+                                tx.prepare(&build_del_tomb_sql(CHUNK))
+                                    .map_err(|e| sql_err(&path, e))?,
+                            );
+                        }
+                        full_del_stmt
+                            .as_mut()
+                            .unwrap()
+                            .execute(del_params.as_slice())
+                            .map_err(|e| sql_err(&path, e))?;
+                    } else {
+                        tx.prepare(&build_del_tomb_sql(chunk.len()))
+                            .map_err(|e| sql_err(&path, e))?
+                            .execute(del_params.as_slice())
+                            .map_err(|e| sql_err(&path, e))?;
+                    }
                 }
             }
         } else {
@@ -12654,7 +12984,6 @@ impl<'a> AttestStore<'a> {
             std::collections::HashMap<String, Option<String>>,
         > = std::collections::HashMap::new();
         for (mode, _, oid, path) in &records {
-            let oid_str = || String::from_utf8_lossy(oid).into_owned();
             let reason = match std::str::from_utf8(path) {
                 Err(_) => Some("name is not UTF-8"),
                 Ok(p) => {
@@ -12662,35 +12991,39 @@ impl<'a> AttestStore<'a> {
                     parts.extend(p.split('/'));
                     match parse_path_parts(&parts) {
                         Ok((ty, value, key_parts)) => {
-                            let base_opt = if let Some(cached) = target_base_cache
-                                .get(&ty)
-                                .and_then(|by_val| by_val.get(value.as_str()))
-                            {
-                                cached.as_deref()
-                            } else {
-                                let computed = if valid_target(&ty, &value) {
-                                    let target = Target::from_parts(
-                                        ty.clone(),
-                                        (!value.is_empty()).then(|| value.clone()),
-                                    );
-                                    Some(git_meta_lib::tree_paths::tree_base_path(&target))
-                                } else {
-                                    None
-                                };
-                                target_base_cache
-                                    .entry(ty.clone())
-                                    .or_default()
-                                    .entry(value.clone())
-                                    .or_insert(computed)
-                                    .as_deref()
-                            };
-                            let Some(base) = base_opt else {
+                            if !valid_target(&ty, &value) {
                                 bad.push(format!(
                                     "{} (target git-meta cannot serialize)",
                                     String::from_utf8_lossy(path)
                                 ));
                                 kept.push(false);
                                 continue;
+                            }
+                            let rest_opt = match strip_canonical_target_prefix(&ty, &value, p) {
+                                Some(r) => Some(r),
+                                None => {
+                                    let base = if let Some(cached) = target_base_cache
+                                        .get(&ty)
+                                        .and_then(|by_val| by_val.get(value.as_str()))
+                                    {
+                                        cached.as_deref()
+                                    } else {
+                                        let target = Target::from_parts(
+                                            ty.clone(),
+                                            (!value.is_empty()).then(|| value.clone()),
+                                        );
+                                        let computed =
+                                            Some(git_meta_lib::tree_paths::tree_base_path(&target));
+                                        target_base_cache
+                                            .entry(ty.clone())
+                                            .or_default()
+                                            .entry(value.clone())
+                                            .or_insert(computed)
+                                            .as_deref()
+                                    };
+                                    base.and_then(|b| p.strip_prefix(b))
+                                        .and_then(|r| r.strip_prefix('/'))
+                                }
                             };
                             let key = |key: String| Key {
                                 target_type: ty.clone(),
@@ -12707,9 +13040,7 @@ impl<'a> AttestStore<'a> {
                                                 String::from_utf8_lossy(mode)
                                             ));
                                         } else {
-                                            let is_canon = p
-                                                .strip_prefix(base)
-                                                .and_then(|r| r.strip_prefix('/'))
+                                            let is_canon = rest_opt
                                                 .and_then(|r| r.strip_suffix("__value"))
                                                 .and_then(|r| r.strip_suffix('/'))
                                                 .is_some_and(|seg| {
@@ -12735,17 +13066,15 @@ impl<'a> AttestStore<'a> {
                                             }
                                         }
                                     }
-                                    if k.target_type == TargetType::Project
-                                        && let Some(root) = parse_manifest_key(&k.key)
-                                    {
-                                        manifest_blobs.insert(root.to_owned(), oid_str());
+                                    let oid_s = String::from_utf8_lossy(oid).into_owned();
+                                    if k.target_type == TargetType::Project {
+                                        if let Some(root) = parse_manifest_key(&k.key) {
+                                            manifest_blobs.insert(root.to_owned(), oid_s.clone());
+                                        } else if parse_object_key(&k.key).is_some() {
+                                            object_blobs.insert(k.key.clone(), oid_s.clone());
+                                        }
                                     }
-                                    if k.target_type == TargetType::Project
-                                        && parse_object_key(&k.key).is_some()
-                                    {
-                                        object_blobs.insert(k.key.clone(), oid_str());
-                                    }
-                                    value_blobs.insert(k.clone(), oid_str());
+                                    value_blobs.insert(k.clone(), oid_s);
                                     values.insert(k);
                                 }
                                 PathKey::Tombstone(k) => {
@@ -12757,9 +13086,7 @@ impl<'a> AttestStore<'a> {
                                                 String::from_utf8_lossy(mode)
                                             ));
                                         } else {
-                                            let is_canon = p
-                                                .strip_prefix(base)
-                                                .and_then(|r| r.strip_prefix('/'))
+                                            let is_canon = rest_opt
                                                 .and_then(|r| r.strip_prefix("__tombstones"))
                                                 .and_then(|r| r.strip_prefix('/'))
                                                 .and_then(|r| r.strip_suffix("__deleted"))
@@ -12787,7 +13114,8 @@ impl<'a> AttestStore<'a> {
                                             }
                                         }
                                     }
-                                    tombstone_blobs.insert(k.clone(), oid_str());
+                                    let oid_s = String::from_utf8_lossy(oid).into_owned();
+                                    tombstone_blobs.insert(k.clone(), oid_s);
                                     tombstones.insert(k);
                                 }
                                 PathKey::Other => others.push(p.to_owned()),
@@ -12882,6 +13210,74 @@ impl<'a> AttestStore<'a> {
     /// commits (2.7.32: a diff across an evening of pushes took 6 s where a
     /// listing takes 0.9), and kept as `tree`'s. `None` when there is none
     /// or the difference is not worth taking: the caller lists the tree.
+    /// Apply raw `diff-tree -r -z` bytes to an existing `ls-tree -r -z`
+    /// listing in a single zero-copy linear pass (no per-entry `Vec<u8>`
+    /// allocations).
+    fn patch_tree_listing(listing: &[u8], diff_raw: &[u8]) -> Option<Vec<u8>> {
+        let changes = Self::tree_changes(diff_raw)?;
+        if changes.is_empty() {
+            return Some(listing.to_vec());
+        }
+        type EntryMeta<'a> = (&'a [u8], &'a [u8], &'a [u8]);
+        let mut updates: HashMap<&[u8], Option<EntryMeta<'_>>> =
+            HashMap::with_capacity(changes.len());
+        let mut added: Vec<(&[u8], EntryMeta<'_>)> = Vec::new();
+        for ([status, _, new_mode, oid], p) in changes {
+            if status == "D" {
+                updates.insert(p, None);
+                continue;
+            }
+            if !is_oid(oid) {
+                return None;
+            }
+            let kind: &[u8] = if new_mode == "160000" {
+                b"commit"
+            } else {
+                b"blob"
+            };
+            let meta = (new_mode.as_bytes(), kind, oid.as_bytes());
+            if status == "A" {
+                added.push((p, meta));
+                // Also mark in `updates` in case `p` was somehow already in
+                // `listing`, so we never emit duplicate entries.
+                updates.insert(p, None);
+            } else {
+                updates.insert(p, Some(meta));
+            }
+        }
+        added.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut out = Vec::with_capacity(listing.len() + added.len() * 96);
+        let push_row = |out: &mut Vec<u8>, m: &[u8], k: &[u8], o: &[u8], p: &[u8]| {
+            out.extend_from_slice(m);
+            out.push(b' ');
+            out.extend_from_slice(k);
+            out.push(b' ');
+            out.extend_from_slice(o);
+            out.push(b'\t');
+            out.extend_from_slice(p);
+            out.push(0);
+        };
+        let mut ai = 0usize;
+        for (m, k, o, p) in iter_ls_tree(listing) {
+            while ai < added.len() && added[ai].0 < p {
+                let (ap, (am, ak, ao)) = added[ai];
+                push_row(&mut out, am, ak, ao, ap);
+                ai += 1;
+            }
+            match updates.get(p) {
+                Some(None) => {}
+                Some(Some((nm, nk, no))) => push_row(&mut out, nm, nk, no, p),
+                None => push_row(&mut out, m, k, o, p),
+            }
+        }
+        while ai < added.len() {
+            let (ap, (am, ak, ao)) = added[ai];
+            push_row(&mut out, am, ak, ao, ap);
+            ai += 1;
+        }
+        Some(out)
+    }
+
     fn cached_tree_listing(&self, commit: &str, tree: &str, persist: bool) -> Option<Vec<u8>> {
         let (_, db) = self.db_ro().ok()??;
         let (at_commit, at_tree, listing): (String, String, Vec<u8>) = db
@@ -12939,49 +13335,60 @@ impl<'a> AttestStore<'a> {
                 .run()
                 .ok()?,
         };
-        let changes = Self::tree_changes(&raw)?;
-        // path -> (mode, kind, oid)
-        let mut rows: BTreeMap<Vec<u8>, OwnedTreeEntry> = split_ls_tree(&listing)
-            .into_iter()
-            .map(|(m, k, o, p)| (p.to_vec(), (m.to_vec(), k.to_vec(), o.to_vec())))
-            .collect();
-        for ([status, _, new_mode, oid], p) in changes {
-            if status == "D" {
-                rows.remove(p);
-                continue;
-            }
-            if !is_oid(oid) {
-                return None;
-            }
-            let kind: &[u8] = if new_mode == "160000" {
-                b"commit"
-            } else {
-                b"blob"
-            };
-            rows.insert(
-                p.to_vec(),
-                (
-                    new_mode.as_bytes().to_vec(),
-                    kind.to_vec(),
-                    oid.as_bytes().to_vec(),
-                ),
-            );
-        }
-        let mut out = Vec::with_capacity(listing.len() + 1024);
-        for (p, (m, k, o)) in &rows {
-            out.extend_from_slice(m);
-            out.push(b' ');
-            out.extend_from_slice(k);
-            out.push(b' ');
-            out.extend_from_slice(o);
-            out.push(b'\t');
-            out.extend_from_slice(p);
-            out.push(0);
-        }
+        let out = Self::patch_tree_listing(&listing, &raw)?;
         if persist {
             self.store_tree_listing(commit, tree, &out);
         }
         Some(out)
+    }
+
+    /// Fast incremental tree-completeness proof + patched listing for `tip`:
+    /// when `vci_tree_listing` holds a commit `at_commit` that is already
+    /// known complete (`vci_complete` or `deferred_local_complete`) and within
+    /// `TREE_CACHE_MAX_BEHIND` commits of `tip`, a successful local-only
+    /// `diff_trees_raw(&at_tree, &tip_tree)` visits every added/modified
+    /// subtree in `tip_tree` while every unchanged subtree is already complete
+    /// via `at_commit`. Returns `(tip_tree, patched_listing, listing_fresh)`
+    /// where `listing_fresh` is true when `vci_tree_listing` is within half of
+    /// `TREE_CACHE_MAX_BEHIND` commits of `tip`.
+    fn try_complete_tip_from_cached_listing(
+        &self,
+        tip: &str,
+        deferred_local_complete: Option<&str>,
+    ) -> Option<(String, Vec<u8>, bool)> {
+        let (_, db) = self.db_ro().ok()??;
+        let (at_commit, at_tree, listing): (String, String, Vec<u8>) = db
+            .query_row(
+                "SELECT commit_id, tree, listing FROM vci_tree_listing LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok()?;
+        drop(db);
+        if !is_oid(&at_tree) || listing.is_empty() {
+            return None;
+        }
+        let at_complete =
+            deferred_local_complete == Some(at_commit.as_str()) || self.known_complete(&at_commit);
+        if !at_complete {
+            return None;
+        }
+        let tip_tree = crate::gix_read::commit_tree(self.repo.root(), tip)??;
+        if at_tree == tip_tree {
+            return Some((tip_tree, listing, true));
+        }
+        let behind = crate::gix_read::rev_list_count_range(
+            self.repo.root(),
+            &at_commit,
+            tip,
+            TREE_CACHE_MAX_BEHIND,
+        )?;
+        if behind > TREE_CACHE_MAX_BEHIND {
+            return None;
+        }
+        let raw = crate::gix_read::diff_trees_raw(self.repo.root(), Some(&at_tree), &tip_tree)?;
+        let patched = Self::patch_tree_listing(&listing, &raw)?;
+        Some((tip_tree, patched, behind <= TREE_CACHE_MAX_BEHIND / 2))
     }
 
     /// Keep `tree`'s (`commit`'s) `ls-tree -r -z` listing in the store (see
@@ -13439,6 +13846,31 @@ impl<'a> AttestStore<'a> {
     /// checked, so a process killed at any instant, or a step that fails,
     /// leaves it at the previous commit or at a checked one (see
     /// [`AttestStore::serialize_with_git_meta`]).
+    fn ro_max_metadata_log_rowid(
+        db: &rusqlite::Connection,
+        path: &Utf8Path,
+    ) -> Result<i64, GitError> {
+        db.query_row(
+            "SELECT COALESCE(MAX(rowid), 0) FROM metadata_log",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| sql_err(path, e))
+    }
+
+    fn tx_has_metadata_log_after(
+        tx: &rusqlite::Connection,
+        path: &Utf8Path,
+        after_rowid: i64,
+    ) -> Result<bool, GitError> {
+        tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM metadata_log WHERE rowid > ?1)",
+            [after_rowid],
+            |r| r.get(0),
+        )
+        .map_err(|e| sql_err(path, e))
+    }
+
     fn serialize_checked(
         &self,
         session: &mut Option<Session>,
@@ -13447,7 +13879,7 @@ impl<'a> AttestStore<'a> {
         local_complete_hint: Option<&str>,
         commit_parent_override: Option<&str>,
         checkpoint_after: bool,
-    ) -> Result<(bool, Option<String>, bool), GitError> {
+    ) -> Result<SerializeOutcome, GitError> {
         let _s = vci_core::span!(info, "vci.git_meta", op = "serialize_checked");
         let _gix_scope = crate::gix_read::repo_scope(self.repo.root());
         self.recover_serialize_journal()?;
@@ -13455,7 +13887,7 @@ impl<'a> AttestStore<'a> {
             Some(p) => Some(p.to_owned()),
             None => self.read_ref(local_ref)?,
         };
-        let (used_fast, fast_serialized_at, fast_commit) =
+        let (used_fast, fast_serialized_at, fast_commit, log_rowid) =
             self.serialize_checked_inner(session, local_ref, prev.clone(), commit_parent_override)?;
         let current = match fast_commit {
             Some(c) => Some(c),
@@ -13510,21 +13942,32 @@ impl<'a> AttestStore<'a> {
                     checkpoint_after,
                 );
             }
-            return Ok((true, current, used_fast));
+            return Ok(SerializeOutcome {
+                moved: true,
+                commit: current,
+                used_fast,
+                log_rowid,
+            });
         }
         if let Some(ts) = fast_serialized_at {
             self.record_post_serialize_meta(ts, None, None, false, None, checkpoint_after);
         }
-        Ok((false, current, false))
+        Ok(SerializeOutcome {
+            moved: false,
+            commit: current,
+            used_fast: false,
+            log_rowid,
+        })
     }
 
+    #[allow(clippy::type_complexity)]
     fn serialize_checked_inner(
         &self,
         session: &mut Option<Session>,
         local_ref: &str,
         prev: Option<String>,
         commit_parent_override: Option<&str>,
-    ) -> Result<(bool, Option<i64>, Option<String>), GitError> {
+    ) -> Result<(bool, Option<i64>, Option<String>, Option<i64>), GitError> {
         // Reuse one RO SQLite connection across filter-rule check, modified-key
         // check, and fast incremental serialization.
         let _ro_scope = self.ro_scope();
@@ -13550,23 +13993,24 @@ impl<'a> AttestStore<'a> {
         // Nothing changed in the store since it was last serialized or
         // materialized: the ref already holds it. (git-meta's serialization
         // with no modified rows rebuilds, and hashes, the whole tree.)
-        let mut pre_keys: Option<BTreeSet<(TargetType, String, String)>> = None;
+        let mut pre_keys: Option<(BTreeSet<(TargetType, String, String)>, i64)> = None;
         if !full
             && prev.is_some()
             && let Some((db_path, ro)) = self.db_ro()?
             && let Some(since) = Self::ro_last_materialized(&ro, &db_path)?
         {
+            let max_log_rowid = Self::ro_max_metadata_log_rowid(&ro, &db_path)?;
             let keys = Self::ro_modified_keys_since(&ro, &db_path, since)?;
             if keys.is_empty() {
-                return Ok((false, None, None));
+                return Ok((false, None, None, Some(max_log_rowid)));
             }
-            pre_keys = Some(keys);
+            pre_keys = Some((keys, max_log_rowid));
         }
         // Cold clone with no local metadata commit yet and an empty SQLite
         // store: nothing to serialize, so skip creating a scratch git dir and
         // running git-meta's serializer.
         if !full && prev.is_none() && self.store_is_empty()? {
-            return Ok((false, None, None));
+            return Ok((false, None, None, None));
         }
         // Incremental: only the targets with rows modified since the last
         // materialization are rebuilt (the rest of the tree is reused by
@@ -13586,7 +14030,7 @@ impl<'a> AttestStore<'a> {
             )
         };
         match fast {
-            Ok(Some((n, serialized_at, commit))) => {
+            Ok(Some((n, serialized_at, commit, log_rowid))) => {
                 if vci_core::metrics::on() {
                     vci_core::timing_line!(
                         "serialize {n} changed entr{} onto the local metadata: {:.2}s",
@@ -13597,7 +14041,7 @@ impl<'a> AttestStore<'a> {
                 // Only keys with a row or a deletion record were written:
                 // no value was dropped without one, and no value not fetched
                 // fell out (the check below is for git-meta's rebuild).
-                return Ok((true, Some(serialized_at), commit));
+                return Ok((true, Some(serialized_at), commit, Some(log_rowid)));
             }
             other => {
                 if let Err(e) = other
@@ -13614,7 +14058,7 @@ impl<'a> AttestStore<'a> {
         let deleted = self.deletion_records_ro()?;
         let promised = self.promised_keys()?;
         self.serialize_with_git_meta(s, local_ref, prev.as_deref(), full, &deleted, &promised)?;
-        Ok((false, None, None))
+        Ok((false, None, None, None))
     }
 
     /// git-meta's serialization of the store (`full`: every target, its
@@ -14043,14 +14487,15 @@ impl<'a> AttestStore<'a> {
     /// git-meta must serialize (a local commit with no marker yet, prune
     /// rules, a set or list value, a value not fetched, a row gone
     /// without a deletion record; or `VCI_SERIALIZE=git-meta`).
+    #[allow(clippy::type_complexity)]
     fn serialize_changed(
         &self,
         session: &mut Option<Session>,
         local_ref: &str,
         prev: Option<&str>,
-        pre_keys: Option<BTreeSet<(TargetType, String, String)>>,
+        pre_keys: Option<(BTreeSet<(TargetType, String, String)>, i64)>,
         commit_parent_override: Option<&str>,
-    ) -> Result<Option<(usize, i64, Option<String>)>, GitError> {
+    ) -> Result<Option<(usize, i64, Option<String>, i64)>, GitError> {
         if std::env::var_os("VCI_SERIALIZE").is_some_and(|v| v == "git-meta") {
             return Ok(None);
         }
@@ -14072,6 +14517,16 @@ impl<'a> AttestStore<'a> {
         // the same wall-clock millisecond after our snapshot still satisfies
         // `metadata_log.timestamp > last_materialized` on the next push.
         let now = now_ms().saturating_sub(1);
+        // Capture `MAX(rowid)` of `metadata_log` before reading `metadata` or
+        // `tombstones` so a subsequent `materialize_lazy` in the same round can
+        // check `EXISTS(SELECT 1 FROM metadata_log WHERE rowid > log_rowid)`
+        // inside its `BEGIN IMMEDIATE` transaction (strictly fail-closed to any
+        // concurrent writer, without the same-ms `timestamp > now_ms() - 1`
+        // false positive).
+        let (pre_keys_only, log_rowid) = match pre_keys {
+            Some((keys, r)) => (Some(keys), r),
+            None => (None, Self::ro_max_metadata_log_rowid(&db, &db_path)?),
+        };
         type MetaKey = (TargetType, String, String);
         type MetaRow = (String, String, i64, i64);
         let mut by_oid: Vec<(String, String)> = Vec::new();
@@ -14092,7 +14547,7 @@ impl<'a> AttestStore<'a> {
         let mut deleted: BTreeMap<MetaKey, Tombstone> = BTreeMap::new();
         let mut rows_map: BTreeMap<MetaKey, MetaRow> = BTreeMap::new();
         let incremental_keys: Option<BTreeSet<MetaKey>> = if let Some(prev_oid) = prev {
-            let keys_opt = match pre_keys {
+            let keys_opt = match pre_keys_only {
                 Some(k) => Some(k),
                 None => match Self::ro_last_materialized(&db, &db_path)? {
                     Some(since) => Some(Self::ro_modified_keys_since(&db, &db_path, since)?),
@@ -14102,7 +14557,7 @@ impl<'a> AttestStore<'a> {
             if let Some(keys) = keys_opt {
                 if keys.is_empty() {
                     drop(db);
-                    return Ok(Some((0, now, None)));
+                    return Ok(Some((0, now, None, log_rowid)));
                 }
                 // Fetch ONLY the modified rows and their tombstones in bulk
                 // (chunks of 250 tuples = 750 bind parameters) rather than
@@ -14249,29 +14704,34 @@ impl<'a> AttestStore<'a> {
                     if *promised != 0 {
                         continue;
                     }
-                    let Some((vpath, _)) = target_paths(&k.target_type, &k.target_value, &k.key)
-                    else {
-                        return Ok(None);
-                    };
                     if *git_ref != 0 {
                         if before.value_blobs.get(k).map(String::as_str) != Some(value.as_str()) {
+                            let Some((vpath, _)) =
+                                target_paths(&k.target_type, &k.target_value, &k.key)
+                            else {
+                                return Ok(None);
+                            };
                             by_oid.push((vpath, value.clone()));
                         }
                     } else {
                         let raw =
                             serde_json::from_str::<String>(value).unwrap_or_else(|_| value.clone());
                         let same = is_sha1
-                            && gix::objs::compute_hash(
-                                gix::hash::Kind::Sha1,
-                                gix::objs::Kind::Blob,
-                                raw.as_bytes(),
-                            )
-                            .ok()
-                            .is_some_and(|id| {
-                                before.value_blobs.get(k).map(String::as_str)
-                                    == Some(id.to_hex().to_string().as_str())
+                            && before.value_blobs.get(k).is_some_and(|expected_hex| {
+                                gix::objs::compute_hash(
+                                    gix::hash::Kind::Sha1,
+                                    gix::objs::Kind::Blob,
+                                    raw.as_bytes(),
+                                )
+                                .ok()
+                                .is_some_and(|id| oid_hex_eq(id, expected_hex))
                             });
                         if !same {
+                            let Some((vpath, _)) =
+                                target_paths(&k.target_type, &k.target_value, &k.key)
+                            else {
+                                return Ok(None);
+                            };
                             by_bytes.push((vpath, raw.into_bytes()));
                         }
                     }
@@ -14313,7 +14773,7 @@ impl<'a> AttestStore<'a> {
                     }
                 }
                 if by_oid.is_empty() && by_bytes.is_empty() && removed.is_empty() {
-                    return Ok(Some((0, now, None)));
+                    return Ok(Some((0, now, None, log_rowid)));
                 }
                 None
             }
@@ -14451,7 +14911,7 @@ impl<'a> AttestStore<'a> {
                 }
             }
             if by_oid.is_empty() && by_bytes.is_empty() && removed.is_empty() {
-                return Ok(Some((0, now, None)));
+                return Ok(Some((0, now, None, log_rowid)));
             }
         }
         let n = by_oid.len() + by_bytes.len() + removed.len();
@@ -14481,7 +14941,7 @@ impl<'a> AttestStore<'a> {
                         "vci: serialize",
                     )?;
                 }
-                return Ok(Some((n, now, res)));
+                return Ok(Some((n, now, res, log_rowid)));
             }
         }
         // One `git fast-import` writes the blobs, the trees on their paths
@@ -14509,10 +14969,10 @@ impl<'a> AttestStore<'a> {
                     prev.unwrap_or(ABSENT_REF),
                     "vci: serialize",
                 )?;
-                return Ok(Some((n, now, Some(commit))));
+                return Ok(Some((n, now, Some(commit), log_rowid)));
             }
             Ok(None) => {
-                return Ok(Some((n, now, None)));
+                return Ok(Some((n, now, None, log_rowid)));
             }
             Err(_) => {}
         }
@@ -14570,7 +15030,7 @@ impl<'a> AttestStore<'a> {
             self.cas_ref(local_ref, Some(&commit), prev, "vci: serialize")?;
             new_commit = Some(commit);
         }
-        Ok(Some((n, now, new_commit)))
+        Ok(Some((n, now, new_commit, log_rowid)))
     }
 
     /// Mark the store serialized as of `now`, once the local ref holds
@@ -15420,6 +15880,7 @@ impl<'a> AttestStore<'a> {
         if found && fetched_tip.is_none() {
             fetched_tip = self.read_ref(&tracking)?;
         }
+        let mut preloaded_listing_fresh = false;
         // Verify tip tree completeness; if `try_cold_fetch` already decoded
         // the tip pack's complete tree in memory, reuse it directly without
         // reopening the ODB or re-walking the tree.
@@ -15431,6 +15892,12 @@ impl<'a> AttestStore<'a> {
             let t = std::time::Instant::now();
             if deferred_local_complete.as_deref() == Some(tip.as_str()) || self.known_complete(&tip)
             {
+                tip_complete = true;
+            } else if let Some((tree, listing, fresh)) =
+                self.try_complete_tip_from_cached_listing(&tip, deferred_local_complete.as_deref())
+            {
+                preloaded_listing = Some((tip, tree, listing));
+                preloaded_listing_fresh = fresh;
                 tip_complete = true;
             } else if let Some((tree, listing)) =
                 crate::gix_read::commit_ls_tree_recursive(self.repo.root(), &tip)
@@ -15471,6 +15938,7 @@ impl<'a> AttestStore<'a> {
         let mut session: Option<Session> = None;
         let mut tip_snap: Option<KeySnapshot> = None;
         let mut deferred_listing: Option<(String, String, Vec<u8>)> = None;
+        let mut deferred_listing_fresh = false;
         let raw_tip = if found { fetched_tip } else { None };
         let db_empty_before = self.store_is_empty()?;
         let store_empty = local_initial.is_none() && db_empty_before;
@@ -15493,16 +15961,29 @@ impl<'a> AttestStore<'a> {
                 let pre = preloaded_listing
                     .take()
                     .and_then(|(c, tree, listing)| (c == tip).then_some((tree, listing)));
-                if !side && let Some((tree, listing)) = pre {
+                if !side {
                     // Defer `vci_tree_listing` persistence so `materialize_lazy`
-                    // writes it inside `mark_values_gated`'s single SQLite txn.
-                    let (snap, _) = self.snapshot_keys_with_preloaded(
-                        &tip,
-                        Some((tree.as_str(), listing.as_slice())),
-                        false,
-                    )?;
-                    deferred_listing = Some((tip.clone(), tree, listing));
-                    snap
+                    // either writes it inside `mark_values_gated`'s single
+                    // SQLite txn or skips the rewrite when the cached listing
+                    // is already fresh.
+                    match pre {
+                        Some((tree, listing)) => {
+                            let (snap, _) = self.snapshot_keys_with_preloaded(
+                                &tip,
+                                Some((tree.as_str(), listing.as_slice())),
+                                false,
+                            )?;
+                            deferred_listing = Some((tip.clone(), tree, listing));
+                            deferred_listing_fresh = preloaded_listing_fresh;
+                            snap
+                        }
+                        None => {
+                            let (snap, def) =
+                                self.snapshot_keys_with_preloaded(&tip, None, false)?;
+                            deferred_listing = def;
+                            snap
+                        }
+                    }
                 } else {
                     self.snapshot_keys_with_preloaded(
                         &tip,
@@ -15672,9 +16153,10 @@ impl<'a> AttestStore<'a> {
         };
         let t = std::time::Instant::now();
         let mut serialized_local: Option<String> = None;
+        let mut serialized_at_local: Option<(String, i64)> = None;
         let mut local_parent_is_tip = false;
         if !store_empty && cold_ff.is_none() {
-            let (moved, new_local, used_parent_override) = self.serialize_checked(
+            let outcome = self.serialize_checked(
                 &mut session,
                 &local_ref,
                 local_initial.as_deref(),
@@ -15682,12 +16164,15 @@ impl<'a> AttestStore<'a> {
                 push_parent_override,
                 !found || unchanged,
             )?;
-            if moved {
+            if outcome.moved {
                 deferred_local_complete = None;
-                serialized_local = new_local;
-                local_parent_is_tip = used_parent_override && push_parent_override.is_some();
-            } else if new_local.is_some() {
-                serialized_local = new_local;
+                serialized_local = outcome.commit;
+                local_parent_is_tip = outcome.used_fast && push_parent_override.is_some();
+            } else if outcome.commit.is_some() {
+                serialized_local = outcome.commit;
+            }
+            if let (Some(c), Some(r)) = (serialized_local.as_ref(), outcome.log_rowid) {
+                serialized_at_local = Some((c.clone(), r));
             }
         }
         step("serialize the local metadata", t);
@@ -15733,6 +16218,10 @@ impl<'a> AttestStore<'a> {
         };
         let mut cold_lazy_done = false;
         let mut lazy_to_commit: Option<String> = None;
+        let mut lazy_tombstone_count: Option<usize> = None;
+        let mut lazy_tombstone_min_ts: Option<i64> = None;
+        let mut post_serialize_moved_outer = false;
+        let mut restored_refs_outer = 0usize;
         if found && !materialized {
             if tip_snap.is_none()
                 && let Some(tip) = &tip_now
@@ -15814,9 +16303,11 @@ impl<'a> AttestStore<'a> {
                         store_empty,
                         cold_ff.as_ref().map(|(l, _, _)| l.as_str()),
                         listing_ref,
+                        deferred_listing_fresh,
                         &preloaded_tombstones,
                         &last_fetched,
                         for_push && !side,
+                        serialized_at_local.as_ref().map(|(c, r)| (c.as_str(), *r)),
                         report,
                     ) {
                         Ok(m) => m,
@@ -15857,7 +16348,7 @@ impl<'a> AttestStore<'a> {
                         if restored == 1 { "y" } else { "ies" }
                     ));
                 }
-                let (moved, _, _) = self.serialize_checked(
+                let retry_ser = self.serialize_checked(
                     &mut session,
                     &local_ref,
                     local_initial.as_deref(),
@@ -15865,8 +16356,11 @@ impl<'a> AttestStore<'a> {
                     None,
                     false,
                 )?;
-                if moved {
+                if retry_ser.moved {
                     deferred_local_complete = None;
+                }
+                if let (Some(c), Some(r)) = (retry_ser.commit.as_ref(), retry_ser.log_rowid) {
+                    serialized_at_local = Some((c.clone(), r));
                 }
                 if let Some((db_path, ro)) = self.db_ro()? {
                     manifests_before = manifest_roots_on(&db_path, &ro)?;
@@ -15897,9 +16391,11 @@ impl<'a> AttestStore<'a> {
                             false,
                             None,
                             listing_ref,
+                            deferred_listing_fresh,
                             &preloaded_tombstones,
                             &last_fetched,
                             for_push && !side,
+                            serialized_at_local.as_ref().map(|(c, r)| (c.as_str(), *r)),
                             report,
                         )
                         .unwrap_or(None);
@@ -16072,17 +16568,18 @@ impl<'a> AttestStore<'a> {
                     false
                 };
             let t = std::time::Instant::now();
+            restored_refs_outer = restored_refs;
             let post_serialize_moved = if !skip_post_serialize {
                 let moved = self
                     .serialize_checked(
                         &mut session,
                         &local_ref,
-                        None,
+                        lazy.as_ref().map(|m| m.to_commit.as_str()),
                         deferred_local_complete.as_deref(),
                         None,
                         true,
                     )?
-                    .0;
+                    .moved;
                 if moved {
                     deferred_local_complete = None;
                 }
@@ -16090,6 +16587,7 @@ impl<'a> AttestStore<'a> {
             } else {
                 false
             };
+            post_serialize_moved_outer = post_serialize_moved;
             step("serialize after the merge", t);
             let t = std::time::Instant::now();
             let adopted_tip = if lazy.as_ref().is_none_or(|m| m.merged)
@@ -16128,6 +16626,8 @@ impl<'a> AttestStore<'a> {
             }
             if let Some(m) = lazy {
                 cold_lazy_done = (store_empty || cold_ff_active) && !m.merged && restored_refs == 0;
+                lazy_tombstone_count = m.tombstone_count;
+                lazy_tombstone_min_ts = m.tombstone_min_ts;
                 if !post_serialize_moved && !adopted_tip && m.parent_is_tip {
                     local_parent_is_tip = true;
                 }
@@ -16141,7 +16641,7 @@ impl<'a> AttestStore<'a> {
                 deferred_local_complete = None;
             }
         } else {
-            if let Some((c, tree, listing)) = deferred_listing.take() {
+            if !deferred_listing_fresh && let Some((c, tree, listing)) = deferred_listing.take() {
                 self.store_tree_listing(&c, &tree, &listing);
             }
             if found
@@ -16211,6 +16711,8 @@ impl<'a> AttestStore<'a> {
         };
         let (tombstone_count, tombstone_min_ts) = if for_push && (!found || materialized) {
             (Some(deleted_here.len()), tombstone_min_ts_ro)
+        } else if for_push && !post_serialize_moved_outer && restored_refs_outer == 0 {
+            (lazy_tombstone_count, lazy_tombstone_min_ts)
         } else {
             (None, None)
         };
@@ -17773,6 +18275,7 @@ impl<'a> AttestStore<'a> {
         &self,
         now: i64,
         since: Option<i64>,
+        serialized_log_rowid: Option<i64>,
         effective_listing: Option<(&str, &str, &[u8])>,
         mark_complete_oid: Option<&str>,
         covered_oid: Option<&str>,
@@ -17786,9 +18289,14 @@ impl<'a> AttestStore<'a> {
         if defer_sync {
             db.pragma_update(None, "synchronous", "OFF").map_err(e)?;
         }
+        let wal_path = format!("{path}-wal");
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(e)?;
+        let had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+        let pre_state = (!had_prior_wal && !schema_init)
+            .then(|| Self::sqlite_structural_state(&tx))
+            .flatten();
         if let Some((c, tree, listing)) = effective_listing
             && (schema_init || Self::tree_cache_schema(&tx).is_ok())
         {
@@ -17828,13 +18336,16 @@ impl<'a> AttestStore<'a> {
         {
             let _ = tx.execute("INSERT INTO vci_cover (local) VALUES (?1)", [c]);
         }
-        let others: bool = tx
-            .query_row(
+        let others: bool = if let (Some(_), Some(r_ser)) = (since, serialized_log_rowid) {
+            Self::tx_has_metadata_log_after(&tx, &path, r_ser)?
+        } else {
+            tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM metadata_log WHERE timestamp > ?1)",
                 [since.unwrap_or(0)],
                 |r| r.get(0),
             )
-            .map_err(e)?;
+            .map_err(e)?
+        };
         if !others {
             tx.execute(
                 "UPDATE sync_state SET last_materialized = ?1 WHERE id = 1",
@@ -17842,8 +18353,19 @@ impl<'a> AttestStore<'a> {
             )
             .map_err(e)?;
         }
+        let post_state = pre_state
+            .is_some()
+            .then(|| Self::sqlite_structural_state(&tx))
+            .flatten();
+        let structural_unchanged = pre_state.is_some() && pre_state == post_state;
         tx.commit().map_err(e)?;
-        Self::checkpoint_wal_durable(&path, &db, defer_sync);
+        Self::checkpoint_rebuildable_markers(
+            &path,
+            &db,
+            defer_sync,
+            had_prior_wal,
+            structural_unchanged,
+        );
         let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
         let _ = db.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -17867,9 +18389,11 @@ impl<'a> AttestStore<'a> {
         store_empty_hint: bool,
         cold_ancestor_ff: Option<&str>,
         deferred_listing: Option<(&str, &str, &[u8])>,
+        deferred_listing_fresh: bool,
         preloaded_tombstones: &HashMap<String, Vec<u8>>,
         last_fetched: &[String],
         linear_parent_tip: bool,
+        serialized_at_local: Option<(&str, i64)>,
         report: &mut Report,
     ) -> Result<Option<Materialized>, GitError> {
         let cold_from_empty = store_empty_hint || cold_ancestor_ff.is_some();
@@ -18022,6 +18546,9 @@ impl<'a> AttestStore<'a> {
                 },
             }
         };
+        let serialized_log_rowid = serialized_at_local
+            .filter(|(ser_oid, _)| local.as_deref() == Some(*ser_oid))
+            .map(|(_, r)| r);
         part(if merged { "merge commit" } else { "base" });
         // Zero-change merge fast-path: when `merge_disjoint_and_commit` proved
         // `merged_tree == local_tree`, returned `tree_listing` directly from
@@ -18050,6 +18577,7 @@ impl<'a> AttestStore<'a> {
             let up_to_date = self.materialize_zero_change_tx(
                 now,
                 since,
+                serialized_log_rowid,
                 effective_listing,
                 mark_complete_oid,
                 covered_oid,
@@ -18066,47 +18594,88 @@ impl<'a> AttestStore<'a> {
                 up_to_date,
                 to_commit,
                 parent_is_tip: linear_parent_tip,
+                tombstone_count: up_to_date.then_some(held.len()),
+                tombstone_min_ts: up_to_date
+                    .then(|| held.values().map(|t| t.timestamp).min())
+                    .flatten(),
             }));
         }
         let merged_snap;
         let mut merged_deferred_listing: Option<(String, String, Vec<u8>)> = None;
+        let mut precomputed_diff: Option<Vec<u8>> = None;
         // How many values the merge left out for their deletion records.
         let mut settled = 0;
-        let to_snap = if merged {
-            let (mut snap, mut deferred) = match merge_meta.take() {
+        let mut used_overlay = false;
+        let to_view: MergedView<'_> = if merged {
+            let meta = merge_meta.take();
+            let overlay_opt = match meta.as_ref() {
                 Some(DisjointMergeMeta {
-                    tree_oid,
-                    tree_listing: Some(listing),
+                    tree_listing: None,
+                    ours_delta,
                     ..
-                }) => {
-                    let (snap, _) = self.snapshot_keys_with_preloaded(
-                        &to_commit,
-                        Some((&tree_oid, &listing)),
-                        false,
-                    )?;
-                    (snap, Some((to_commit.clone(), tree_oid, listing)))
-                }
-                _ => self.snapshot_keys_deferred(&to_commit)?,
+                }) => MergedSnapOverlay::from_delta(tip_snap, ours_delta),
+                _ => None,
             };
-            if let Some((commit, n)) =
-                self.settle_value_and_record(remote, &to_commit, &snap, tip_snap)?
-            {
-                settled = n;
-                to_commit = commit;
-                let (s2, d2) = self.snapshot_keys_deferred(&to_commit)?;
-                snap = s2;
-                deferred = d2;
+            if let Some(overlay) = overlay_opt {
+                if let Some((commit, n)) =
+                    self.settle_value_and_record_overlay(remote, &to_commit, &overlay, tip_snap)?
+                {
+                    // Settling dropped value(s) from the merged tree: fail
+                    // closed to full snapshot + diff on the settled commit.
+                    settled = n;
+                    to_commit = commit;
+                    let (s2, d2) = self.snapshot_keys_deferred(&to_commit)?;
+                    merged_deferred_listing = d2;
+                    merged_snap = s2;
+                    MergedView::Snap(&merged_snap)
+                } else {
+                    used_overlay = true;
+                    precomputed_diff = meta.map(|m| m.local_to_merged_diff);
+                    MergedView::Overlay(overlay)
+                }
+            } else {
+                let (mut snap, mut deferred) = match meta {
+                    Some(DisjointMergeMeta {
+                        tree_oid,
+                        tree_listing: Some(listing),
+                        local_to_merged_diff,
+                        ..
+                    }) => {
+                        let (snap, _) = self.snapshot_keys_with_preloaded(
+                            &to_commit,
+                            Some((&tree_oid, &listing)),
+                            false,
+                        )?;
+                        precomputed_diff = Some(local_to_merged_diff);
+                        (snap, Some((to_commit.clone(), tree_oid, listing)))
+                    }
+                    _ => self.snapshot_keys_deferred(&to_commit)?,
+                };
+                if let Some((commit, n)) =
+                    self.settle_value_and_record(remote, &to_commit, &snap, tip_snap)?
+                {
+                    settled = n;
+                    to_commit = commit;
+                    precomputed_diff = None;
+                    let (s2, d2) = self.snapshot_keys_deferred(&to_commit)?;
+                    snap = s2;
+                    deferred = d2;
+                }
+                merged_deferred_listing = deferred;
+                merged_snap = snap;
+                MergedView::Snap(&merged_snap)
             }
-            merged_deferred_listing = deferred;
-            merged_snap = snap;
-            &merged_snap
         } else {
-            tip_snap
+            MergedView::Snap(tip_snap)
         };
         let effective_listing: Option<(&str, &str, &[u8])> = merged_deferred_listing
             .as_ref()
             .map(|(c, t, l)| (c.as_str(), t.as_str(), l.as_slice()))
-            .or(deferred_listing);
+            .or_else(|| {
+                (!(used_overlay && deferred_listing_fresh))
+                    .then_some(deferred_listing)
+                    .flatten()
+            });
         part("list the merged tree's keys");
         let mut values: std::borrow::Cow<'_, BTreeMap<Key, String>> =
             std::borrow::Cow::Owned(BTreeMap::new());
@@ -18119,6 +18688,7 @@ impl<'a> AttestStore<'a> {
         // parsed maps directly instead of walking the tree or cloning all keys.
         if from_commit.is_none()
             && !merged
+            && let MergedView::Snap(to_snap) = &to_view
             && to_snap.bad.is_empty()
             && to_snap.others.is_empty()
             && to_snap.non_canonical.is_none()
@@ -18126,26 +18696,29 @@ impl<'a> AttestStore<'a> {
             values = std::borrow::Cow::Borrowed(&to_snap.value_blobs);
             changed_tombstones = std::borrow::Cow::Borrowed(&to_snap.tombstone_blobs);
         } else {
-            let raw = {
-                let _s =
-                    vci_core::span!(debug, "vci.git_meta", op = "materialize.diff_commits_raw");
-                match crate::gix_read::diff_commits_raw(
-                    self.repo.root(),
-                    from_commit.as_deref(),
-                    &to_commit,
-                ) {
-                    Some(r) => r,
-                    None => {
-                        let from_tree = match &from_commit {
-                            None => self.empty_tree()?,
-                            Some(l) => format!("{l}^{{tree}}"),
-                        };
-                        self.repo
-                            .git()
-                            .args(["diff-tree", "-r", "-z", "--no-renames", "--no-commit-id"])
-                            .arg(&from_tree)
-                            .arg(format!("{to_commit}^{{tree}}"))
-                            .run()?
+            let raw = match precomputed_diff {
+                Some(r) => r,
+                None => {
+                    let _s =
+                        vci_core::span!(debug, "vci.git_meta", op = "materialize.diff_commits_raw");
+                    match crate::gix_read::diff_commits_raw(
+                        self.repo.root(),
+                        from_commit.as_deref(),
+                        &to_commit,
+                    ) {
+                        Some(r) => r,
+                        None => {
+                            let from_tree = match &from_commit {
+                                None => self.empty_tree()?,
+                                Some(l) => format!("{l}^{{tree}}"),
+                            };
+                            self.repo
+                                .git()
+                                .args(["diff-tree", "-r", "-z", "--no-renames", "--no-commit-id"])
+                                .arg(&from_tree)
+                                .arg(format!("{to_commit}^{{tree}}"))
+                                .run()?
+                        }
                     }
                 }
             };
@@ -18154,9 +18727,15 @@ impl<'a> AttestStore<'a> {
             };
             let values_mut = values.to_mut();
             let tombs_mut = changed_tombstones.to_mut();
+            let mut base_cache: HashMap<(TargetType, String), String> = HashMap::new();
             for ([status, old_mode, new_mode, oid], path) in changes {
-                let (key, tombstone) = match Self::classify_change(status, old_mode, new_mode, path)
-                {
+                let (key, tombstone) = match Self::classify_change_cached(
+                    status,
+                    old_mode,
+                    new_mode,
+                    path,
+                    &mut base_cache,
+                ) {
                     Err(why) => return fallback(why),
                     Ok(None) => continue,
                     Ok(Some(c)) => c,
@@ -18166,20 +18745,20 @@ impl<'a> AttestStore<'a> {
                     // again (the value's own change sets it), or the record was
                     // dropped (2.7.20: a push drops the old ones), and is dropped
                     // here too rather than stamped as a new deletion.
-                    if !to_snap.values.contains(&key) {
+                    if !to_view.has_value(&key) {
                         dropped_records.push(key);
                     }
                 } else if status == "D" {
                     // The tree no longer has the value. Still holding it (under
                     // another spelling of its path) is not something to guess.
-                    if to_snap.values.contains(&key) {
+                    if to_view.has_value(&key) {
                         return fallback(String::from_utf8_lossy(path).into_owned());
                     }
                     removed.push(key);
                 } else if tombstone {
                     tombs_mut.insert(key, oid.to_owned());
                 } else {
-                    if !to_snap.values.contains(&key) {
+                    if !to_view.has_value(&key) {
                         return fallback(String::from_utf8_lossy(path).into_owned());
                     }
                     values_mut.insert(key, oid.to_owned());
@@ -18189,11 +18768,11 @@ impl<'a> AttestStore<'a> {
         // In one tree a value wins over a deletion record of its key.
         if changed_tombstones
             .keys()
-            .any(|k| to_snap.values.contains(k) || values.contains_key(k))
+            .any(|k| to_view.has_value(k) || values.contains_key(k))
         {
             changed_tombstones
                 .to_mut()
-                .retain(|k, _| !to_snap.values.contains(k) && !values.contains_key(k));
+                .retain(|k, _| !to_view.has_value(k) && !values.contains_key(k));
         }
         // git-meta's fast-forward applies every deletion record of the tree,
         // not only the changed ones: a record this store holds with another
@@ -18205,18 +18784,7 @@ impl<'a> AttestStore<'a> {
         part("diff-tree and classify");
         let restamp: BTreeMap<Key, String> = {
             let skip: BTreeSet<&Key> = removed.iter().chain(changed_tombstones.keys()).collect();
-            to_snap
-                .tombstone_blobs
-                .iter()
-                .filter(|(k, oid)| {
-                    !to_snap.values.contains(*k)
-                        && !skip.contains(*k)
-                        && !held
-                            .get(*k)
-                            .is_some_and(|t| tombstone_blob_id(t, oid).as_deref() == Some(oid))
-                })
-                .map(|(k, o)| (k.clone(), o.clone()))
-                .collect()
+            to_view.collect_restamp(&skip, &held)
         };
         let oids: BTreeSet<String> = changed_tombstones
             .values()
@@ -18252,7 +18820,7 @@ impl<'a> AttestStore<'a> {
         // plan, which 2.7.22 makes a cheap update.)
         let legacy: Vec<&Key> = removed
             .iter()
-            .filter(|k| !(merged && to_snap.tombstones.contains(*k)))
+            .filter(|k| !(merged && to_view.has_tombstone(k)))
             .collect();
         let mark_complete_oid = if (tip_complete || self.known_complete(tip))
             && (!merged
@@ -18293,6 +18861,7 @@ impl<'a> AttestStore<'a> {
             let up_to_date = self.materialize_zero_change_tx(
                 now,
                 since,
+                serialized_log_rowid,
                 effective_listing,
                 mark_complete_oid,
                 covered_oid,
@@ -18309,6 +18878,10 @@ impl<'a> AttestStore<'a> {
                 up_to_date,
                 to_commit,
                 parent_is_tip: merged && linear_parent_tip,
+                tombstone_count: up_to_date.then_some(held.len()),
+                tombstone_min_ts: up_to_date
+                    .then(|| held.values().map(|t| t.timestamp).min())
+                    .flatten(),
             }));
         }
 
@@ -18316,6 +18889,7 @@ impl<'a> AttestStore<'a> {
         let mut dropped_applied_in_tx = false;
         let mut listing_written_in_tx = false;
         let mut post_meta_written_in_tx: Option<bool> = None;
+        let mut tx_tombstone_stats: Option<(usize, Option<i64>)> = None;
         let mut records: Option<Records> = None;
         let mut tombstones_count = 0usize;
         let mut restamped_count = 0usize;
@@ -18543,6 +19117,15 @@ impl<'a> AttestStore<'a> {
                             cold_ff_aborted = true;
                             return Ok(false);
                         }
+                        // Check for concurrent writers BEFORE `apply_tombstones_in_tx`
+                        // inserts this merge's own `metadata_log` rows.
+                        let no_concurrent_since_serialize = if prior_state_empty {
+                            true
+                        } else if let (Some(_), Some(r_ser)) = (since, serialized_log_rowid) {
+                            !Self::tx_has_metadata_log_after(tx, db_path, r_ser).unwrap_or(true)
+                        } else {
+                            false
+                        };
                         let batch: Vec<(&Key, &str, i64)> = tomb_refs
                             .iter()
                             .map(|(k, t)| (*k, t.email.as_str(), t.timestamp))
@@ -18627,7 +19210,7 @@ impl<'a> AttestStore<'a> {
                             }
                             None => true,
                         };
-                        let others_res = if prior_state_empty {
+                        let others_res = if no_concurrent_since_serialize {
                             Ok(false)
                         } else if tomb_refs.is_empty()
                             && removed.is_empty()
@@ -18673,6 +19256,33 @@ impl<'a> AttestStore<'a> {
                             };
                             if sync_ok {
                                 post_meta_written_in_tx = Some(!others);
+                                if !others {
+                                    let dropped_set: BTreeSet<&Key> =
+                                        dropped_records.iter().collect();
+                                    let mut batch_map: BTreeMap<&Key, i64> = BTreeMap::new();
+                                    for (k, _, ts) in &batch {
+                                        batch_map.insert(*k, *ts);
+                                    }
+                                    let mut count = 0usize;
+                                    let mut min_ts: Option<i64> = None;
+                                    for (k, t) in &held {
+                                        if !values.contains_key(k)
+                                            && !dropped_set.contains(k)
+                                            && !batch_map.contains_key(k)
+                                        {
+                                            count += 1;
+                                            min_ts =
+                                                Some(min_ts.map_or(t.timestamp, |m| m.min(t.timestamp)));
+                                        }
+                                    }
+                                    for (k, ts) in batch_map {
+                                        if !dropped_set.contains(k) {
+                                            count += 1;
+                                            min_ts = Some(min_ts.map_or(ts, |m| m.min(ts)));
+                                        }
+                                    }
+                                    tx_tombstone_stats = Some((count, min_ts));
+                                }
                             }
                         }
                     }
@@ -18727,7 +19337,7 @@ impl<'a> AttestStore<'a> {
         } else {
             legacy
                 .iter()
-                .filter(|k| !to_snap.tombstones.contains(*k) && parse_key(&k.key).is_some())
+                .filter(|k| !to_view.has_tombstone(k) && parse_key(&k.key).is_some())
                 .count()
         };
         if settled > 0 {
@@ -18830,6 +19440,8 @@ impl<'a> AttestStore<'a> {
             up_to_date,
             to_commit,
             parent_is_tip: merged && linear_parent_tip,
+            tombstone_count: tx_tombstone_stats.map(|(c, _)| c),
+            tombstone_min_ts: tx_tombstone_stats.and_then(|(_, m)| m),
         }))
     }
 
@@ -19165,6 +19777,86 @@ impl<'a> AttestStore<'a> {
         Ok(Some((commit, drop.len())))
     }
 
+    /// Equivalent of [`Self::settle_value_and_record`] over a
+    /// [`MergedSnapOverlay`]: any key that has both a value and a tombstone in
+    /// the merged tree without already having both in `tip_snap` must appear in
+    /// either `overlay.added_values` or `overlay.added_tombstones`, so checking
+    /// only those delta keys is O(|ours_delta|) and mathematically identical.
+    fn settle_value_and_record_overlay(
+        &self,
+        remote: &str,
+        merged: &str,
+        overlay: &MergedSnapOverlay<'_>,
+        tip_snap: &KeySnapshot,
+    ) -> Result<Option<(String, usize)>, GitError> {
+        let mut drop: Vec<&Key> = Vec::new();
+        let mut content: BTreeMap<&Key, String> = BTreeMap::new();
+        let candidates: BTreeSet<&Key> = overlay
+            .added_values
+            .keys()
+            .chain(overlay.added_tombstones.keys())
+            .collect();
+        for k in candidates {
+            let Some(record) = overlay.tombstone_oid(k) else {
+                continue;
+            };
+            if !overlay.has_value(k)
+                || (tip_snap.values.contains(k) && tip_snap.tombstones.contains(k))
+            {
+                continue;
+            }
+            if parse_key(&k.key).is_some() {
+                drop.push(k);
+            } else if k.target_type == TargetType::Project
+                && (parse_manifest_key(&k.key).is_some() || parse_object_key(&k.key).is_some())
+            {
+                content.insert(k, record.to_owned());
+            }
+        }
+        let content_refs: BTreeMap<&Key, &String> = content.iter().map(|(k, v)| (*k, v)).collect();
+        drop.extend(self.deleted_after_written(remote, &content_refs)?);
+        if drop.is_empty() {
+            return Ok(None);
+        }
+        let mut removed = Vec::with_capacity(drop.len());
+        for k in &drop {
+            let Ok(p) = git_meta_lib::tree_paths::tree_path(&k.to_target(), &k.key) else {
+                continue;
+            };
+            removed.push(p);
+        }
+        let tree = self.tree_with(Some(&format!("{merged}^{{tree}}")), &[], &removed)?;
+        let commit = if let Some(Some(info)) =
+            crate::gix_read::commit_info(self.repo.root(), merged)
+            && let Some(c) = crate::gix_read::write_commit(
+                self.repo.root(),
+                &tree,
+                &info.parents.iter().map(String::as_str).collect::<Vec<_>>(),
+                "materialize\n",
+                now_ms() / 1000,
+            ) {
+            c
+        } else {
+            let parents = self
+                .repo
+                .git()
+                .args(["rev-list", "--parents", "-n", "1", merged])
+                .run_str()?;
+            let mut git = self
+                .repo
+                .git()
+                .args(["commit-tree", "--no-gpg-sign", &tree]);
+            for p in parents.split_whitespace().skip(1) {
+                git = git.args(["-p", p]);
+            }
+            for (k, v) in IDENTITY {
+                git = git.env(k, v);
+            }
+            parse_oid(&git.args(["-m", "materialize"]).run()?)?
+        };
+        Ok(Some((commit, drop.len())))
+    }
+
     /// Of `records` (a key of the local metadata and the blob of the
     /// fetched tip's deletion record of it), the keys whose row in the
     /// store was last written (put, or fetched) no later than the record's
@@ -19393,6 +20085,8 @@ impl<'a> AttestStore<'a> {
                     tree_oid,
                     tree_eq_local,
                     tree_listing,
+                    ours_delta,
+                    local_to_merged_diff,
                     both_count,
                     differing_records,
                 } => {
@@ -19408,6 +20102,8 @@ impl<'a> AttestStore<'a> {
                             tree_oid,
                             tree_eq_local,
                             tree_listing,
+                            ours_delta,
+                            local_to_merged_diff,
                         }),
                     )));
                 }
@@ -20222,17 +20918,22 @@ impl<'a> AttestStore<'a> {
             target_value: value,
             key,
         };
-        let cache_key = (key.target_type.clone(), key.target_value.clone());
-        let base = if let Some(b) = base_cache.get(&cache_key) {
-            b.as_str()
-        } else {
-            let target = key.to_target();
-            let computed = git_meta_lib::tree_paths::tree_base_path(&target);
-            base_cache.entry(cache_key).or_insert(computed).as_str()
+        let rest_opt = match strip_canonical_target_prefix(&key.target_type, &key.target_value, p) {
+            Some(r) => Some(r),
+            None => {
+                let cache_key = (key.target_type.clone(), key.target_value.clone());
+                let base = if let Some(b) = base_cache.get(&cache_key) {
+                    b.as_str()
+                } else {
+                    let target = key.to_target();
+                    let computed = git_meta_lib::tree_paths::tree_base_path(&target);
+                    base_cache.entry(cache_key).or_insert(computed).as_str()
+                };
+                p.strip_prefix(base).and_then(|r| r.strip_prefix('/'))
+            }
         };
         let is_canon = if tombstone {
-            p.strip_prefix(base)
-                .and_then(|r| r.strip_prefix('/'))
+            rest_opt
                 .and_then(|r| r.strip_prefix("__tombstones"))
                 .and_then(|r| r.strip_prefix('/'))
                 .and_then(|r| r.strip_suffix("__deleted"))
@@ -20242,8 +20943,7 @@ impl<'a> AttestStore<'a> {
                         && git_meta_lib::types::validate_key(&key.key).is_ok()
                 })
         } else {
-            p.strip_prefix(base)
-                .and_then(|r| r.strip_prefix('/'))
+            rest_opt
                 .and_then(|r| r.strip_suffix("__value"))
                 .and_then(|r| r.strip_suffix('/'))
                 .is_some_and(|seg| {
@@ -23134,9 +23834,10 @@ mod tests {
             .unwrap();
         let mut sess = None;
         let local_ref = "refs/meta/local/main";
-        let (_, first_oid, _) = store
+        let first_oid = store
             .serialize_checked(&mut sess, local_ref, None, None, None, true)
-            .unwrap();
+            .unwrap()
+            .commit;
         let prev = first_oid.expect("first serialize writes commit");
 
         // Delete row directly from SQLite WITHOUT inserting a tombstone.
@@ -23194,6 +23895,324 @@ mod tests {
         assert!(
             err.contains("would drop") && err.contains("no deletion record"),
             "expected check_serialization refusal, got: {err}"
+        );
+    }
+
+    #[test]
+    fn strip_canonical_target_prefix_and_oid_hex_eq_cover_edge_cases() {
+        assert_eq!(
+            strip_canonical_target_prefix(&TargetType::Project, "", "project/vci/a/__value"),
+            Some("vci/a/__value")
+        );
+        assert_eq!(
+            strip_canonical_target_prefix(
+                &TargetType::Path,
+                "src/a.rs",
+                "path/src/a.rs/__target__/vci/k/__value"
+            ),
+            Some("vci/k/__value")
+        );
+        // Escaped `~` or `__` segments must return None so callers fall back to `tree_base_path`.
+        assert_eq!(
+            strip_canonical_target_prefix(
+                &TargetType::Path,
+                "src/__init__.py",
+                "path/src/~__init__.py/__target__/vci/k/__value"
+            ),
+            None
+        );
+        assert_eq!(
+            strip_canonical_target_prefix(
+                &TargetType::Path,
+                "src/~tilde.rs",
+                "path/src/~~tilde.rs/__target__/vci/k/__value"
+            ),
+            None
+        );
+        assert_eq!(
+            strip_canonical_target_prefix(
+                &TargetType::Commit,
+                "abcdef1234",
+                "commit/ab/abcdef1234/vci/k/__value"
+            ),
+            Some("vci/k/__value")
+        );
+        assert_eq!(
+            strip_canonical_target_prefix(
+                &TargetType::Branch,
+                "main",
+                "branch/12/main/vci/k/__value"
+            ),
+            None
+        );
+
+        let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, b"hello")
+            .unwrap();
+        let hex = id.to_hex().to_string();
+        assert!(oid_hex_eq(id, &hex));
+        assert!(!oid_hex_eq(id, "0000000000000000000000000000000000000000"));
+        assert!(!oid_hex_eq(id, "short"));
+    }
+
+    #[test]
+    fn merged_snap_overlay_fails_closed_on_dirty_base_and_non_canonical_deltas() {
+        let clean_base = KeySnapshot {
+            tree: "a".repeat(40),
+            values: BTreeSet::new(),
+            value_blobs: BTreeMap::new(),
+            tombstones: BTreeSet::new(),
+            tombstone_blobs: BTreeMap::new(),
+            manifest_blobs: BTreeMap::new(),
+            object_blobs: BTreeMap::new(),
+            others: Vec::new(),
+            non_canonical: None,
+            bad: Vec::new(),
+            clean_tree: None,
+        };
+        let oid = "b".repeat(40);
+        // Canonical value + tombstone delta succeeds.
+        let ok = MergedSnapOverlay::from_delta(
+            &clean_base,
+            &[
+                (
+                    b"path/src/a.rs/__target__/vci/k1/__value".to_vec(),
+                    Some((0o100644, oid.clone())),
+                ),
+                (
+                    b"path/src/a.rs/__target__/__tombstones/vci/k2/__deleted".to_vec(),
+                    Some((0o100644, oid.clone())),
+                ),
+            ],
+        );
+        let overlay = ok.expect("canonical 100644 delta should build overlay");
+        let k1 = Key {
+            target_type: TargetType::Path,
+            target_value: "src/a.rs".to_owned(),
+            key: "vci:k1".to_owned(),
+        };
+        let k2 = Key {
+            target_type: TargetType::Path,
+            target_value: "src/a.rs".to_owned(),
+            key: "vci:k2".to_owned(),
+        };
+        assert!(overlay.has_value(&k1));
+        assert!(!overlay.has_tombstone(&k1));
+        assert!(overlay.has_tombstone(&k2));
+        assert!(!overlay.has_value(&k2));
+
+        // Non-100644 mode fails closed.
+        assert!(
+            MergedSnapOverlay::from_delta(
+                &clean_base,
+                &[(
+                    b"path/src/a.rs/__target__/vci/k1/__value".to_vec(),
+                    Some((0o100755, oid.clone())),
+                )],
+            )
+            .is_none()
+        );
+        // Non-UTF8 path fails closed.
+        assert!(
+            MergedSnapOverlay::from_delta(
+                &clean_base,
+                &[(vec![0xff, 0xfe], Some((0o100644, oid.clone())))],
+            )
+            .is_none()
+        );
+        // List/set (`PathKey::Other`) fails closed.
+        assert!(
+            MergedSnapOverlay::from_delta(
+                &clean_base,
+                &[(
+                    b"path/src/a.rs/__target__/vci/k1/__list/0".to_vec(),
+                    Some((0o100644, oid.clone())),
+                )],
+            )
+            .is_none()
+        );
+        // Dirty base (`others` non-empty) fails closed.
+        let mut dirty_base = clean_base;
+        dirty_base
+            .others
+            .push("project/vci/k/__set/elem".to_owned());
+        assert!(MergedSnapOverlay::from_delta(&dirty_base, &[]).is_none());
+    }
+
+    #[test]
+    fn patch_tree_listing_applies_adds_modifies_and_deletes_without_duplicates() {
+        let oid_a = "1".repeat(40);
+        let oid_b = "2".repeat(40);
+        let oid_c = "3".repeat(40);
+        let oid_b2 = "4".repeat(40);
+        let oid_d = "5".repeat(40);
+        let base = format!(
+            "100644 blob {oid_a}\ta/__value\0100644 blob {oid_b}\tb/__value\0100644 blob {oid_c}\tc/__value\0"
+        );
+        let diff = format!(
+            ":100644 000000 {oid_a} 0000000000000000000000000000000000000000 D\0a/__value\0\
+             :100644 100644 {oid_b} {oid_b2} M\0b/__value\0\
+             :000000 100644 0000000000000000000000000000000000000000 {oid_d} A\0bb/__value\0"
+        );
+        let patched = AttestStore::patch_tree_listing(base.as_bytes(), diff.as_bytes()).unwrap();
+        let rows: Vec<(String, String)> = iter_ls_tree(&patched)
+            .map(|(_, _, o, p)| {
+                (
+                    std::str::from_utf8(p).unwrap().to_owned(),
+                    std::str::from_utf8(o).unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("b/__value".to_owned(), oid_b2),
+                ("bb/__value".to_owned(), oid_d),
+                ("c/__value".to_owned(), oid_c),
+            ]
+        );
+    }
+
+    #[test]
+    fn materialize_lazy_concurrent_log_after_serialize_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("bare.git");
+        let work_a = tmp.path().join("a");
+        let work_b = tmp.path().join("b");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work_a).unwrap();
+        std::fs::create_dir_all(&work_b).unwrap();
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@e.com")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@e.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+        run_git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+        run_git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        run_git(&work_a, &["init", "-q", "-b", "main"]);
+        run_git(&work_a, &["config", "user.name", "T"]);
+        run_git(&work_a, &["config", "user.email", "t@e.com"]);
+        std::fs::write(work_a.join("README.md"), "hi\n").unwrap();
+        run_git(&work_a, &["add", "."]);
+        run_git(&work_a, &["commit", "-q", "-m", "init"]);
+        run_git(
+            &work_a,
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+        );
+        run_git(&work_a, &["push", "-q", "-u", "origin", "main"]);
+
+        // Seed base commit via A, then clone into B.
+        let repo_a = crate::Repo::discover(Utf8Path::from_path(&work_a).unwrap()).unwrap();
+        let store_a = AttestStore::new(&repo_a);
+        store_a
+            .put(
+                "src/base.rs",
+                "0123456789abcdef",
+                "1".repeat(64).as_str(),
+                br#"{"v":0}"#,
+            )
+            .unwrap();
+        store_a.push(None).unwrap();
+
+        run_git(&work_b, &["clone", "-q", bare.to_str().unwrap(), "."]);
+        run_git(&work_b, &["config", "user.name", "T"]);
+        run_git(&work_b, &["config", "user.email", "t@e.com"]);
+        let repo_b = crate::Repo::discover(Utf8Path::from_path(&work_b).unwrap()).unwrap();
+        let store_b = AttestStore::new(&repo_b);
+        store_b.fetch(None).unwrap();
+        store_b
+            .put(
+                "src/peer.rs",
+                "fedcba9876543210",
+                "2".repeat(64).as_str(),
+                br#"{"v":1}"#,
+            )
+            .unwrap();
+        store_b.push(None).unwrap();
+
+        // A adds local entry, serializes it (capturing `r_ser`), then a concurrent
+        // writer adds another entry to A's SQLite (`rowid > r_ser`) BEFORE
+        // `materialize_lazy` runs.
+        store_a
+            .put(
+                "src/local1.rs",
+                "0123456789abcdef",
+                "3".repeat(64).as_str(),
+                br#"{"v":2}"#,
+            )
+            .unwrap();
+        let mut sess = None;
+        let local_ref = "refs/meta/local/main";
+        let ser = store_a
+            .serialize_checked(&mut sess, local_ref, None, None, None, true)
+            .unwrap();
+        let ser_commit = ser.commit.expect("serialized commit");
+        let r_ser = ser.log_rowid.expect("log_rowid captured");
+
+        // Fetch B's diverged tip onto tracking ref.
+        let tracking = "refs/meta/remotes/origin/main";
+        run_git(
+            &work_a,
+            &[
+                "fetch",
+                "-q",
+                "origin",
+                "+refs/meta/main:refs/meta/remotes/origin/main",
+            ],
+        );
+        let tip = store_a.read_ref(tracking).unwrap().unwrap();
+        let tip_snap = store_a.snapshot_keys(&tip).unwrap();
+
+        // Simulate concurrent writer inserting a new row AFTER `serialize_checked`.
+        store_a
+            .put(
+                "src/concurrent.rs",
+                "0123456789abcdef",
+                "4".repeat(64).as_str(),
+                br#"{"v":3}"#,
+            )
+            .unwrap();
+
+        let mut report = Report::default();
+        let m = store_a
+            .materialize_lazy(
+                &mut sess,
+                "origin",
+                local_ref,
+                tracking,
+                &tip,
+                &tip_snap,
+                true,
+                None,
+                false,
+                None,
+                None,
+                false,
+                &HashMap::new(),
+                &[],
+                true,
+                Some((ser_commit.as_str(), r_ser)),
+                &mut report,
+            )
+            .unwrap()
+            .expect("materialize_lazy succeeds");
+        assert!(
+            !m.up_to_date,
+            "concurrent metadata_log write after r_ser MUST force up_to_date = false (fail closed)"
         );
     }
 }

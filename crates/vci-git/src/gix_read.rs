@@ -6963,6 +6963,9 @@ fn collect_missing_target_tombstones<O: gix::objs::Find + gix::objs::FindHeader>
         };
         if entry.mode.is_tree() {
             let child_tomb = in_tombstones || entry.filename == b"__tombstones";
+            if in_matched_dir && !in_tombstones && !child_tomb {
+                continue;
+            }
             let sub_dirs: &[&[u8]] = if child_matched {
                 dirs
             } else {
@@ -10796,12 +10799,24 @@ pub(crate) fn write_commit_with_tree(
     Some(new_id.to_hex().to_string())
 }
 
+/// One path change in a disjoint merge delta (`(path, Some((mode, oid_hex)))`
+/// for adds/modifications, or `(path, None)` for deletions).
+pub(crate) type TreeDeltaEntry = (Vec<u8>, Option<(u32, String)>);
+
 pub(crate) enum DisjointMergeResult {
     Merged {
         commit_oid: String,
         tree_oid: String,
         tree_eq_local: bool,
         tree_listing: Option<Vec<u8>>,
+        /// Paths changed by `local` relative to `base`: `(path, Some((mode, oid_hex)))`
+        /// for adds/modifications or `(path, None)` for deletions. Since every disjoint
+        /// merge satisfies `merged_tree == apply(tip_tree, ours)`, callers can overlay
+        /// this delta onto `tip_snap` without re-walking `merged_tree`.
+        ours_delta: Vec<TreeDeltaEntry>,
+        /// Raw `diff-tree -r -z --no-renames --no-commit-id` bytes for `local -> merged`
+        /// (`theirs \ ours`), avoiding a redundant `diff_commits_raw` walk.
+        local_to_merged_diff: Vec<u8>,
         both_count: usize,
         differing_records: usize,
     },
@@ -10880,13 +10895,14 @@ pub(crate) fn merge_disjoint_and_commit(
         .map(|p| gix::ObjectId::from_hex(p.as_bytes()).ok())
         .collect::<Option<_>>()?;
 
-    type NewEntry = Option<(gix::objs::tree::EntryMode, gix::ObjectId)>;
+    type TreeSlot = Option<(gix::objs::tree::EntryMode, gix::ObjectId)>;
+    type DiffEntry = (TreeSlot, TreeSlot);
     fn emit_all_entries<O: gix::objs::Find + gix::objs::FindHeader>(
         odb: &O,
         tree_id: gix::ObjectId,
         added: bool,
         prefix: &mut Vec<u8>,
-        out: &mut BTreeMap<Vec<u8>, NewEntry>,
+        out: &mut BTreeMap<Vec<u8>, DiffEntry>,
     ) -> Option<()> {
         let entries = read_tree_entries(odb, tree_id)?;
         let base_len = prefix.len();
@@ -10907,9 +10923,9 @@ pub(crate) fn merge_disjoint_and_commit(
                 ) {
                     return None;
                 }
-                out.insert(prefix.clone(), Some((e.mode, e.oid)));
+                out.insert(prefix.clone(), (None, Some((e.mode, e.oid))));
             } else {
-                out.insert(prefix.clone(), None);
+                out.insert(prefix.clone(), (Some((e.mode, e.oid)), None));
             }
         }
         prefix.truncate(base_len);
@@ -10921,7 +10937,7 @@ pub(crate) fn merge_disjoint_and_commit(
         old_id: gix::ObjectId,
         new_id: gix::ObjectId,
         prefix: &mut Vec<u8>,
-        out: &mut BTreeMap<Vec<u8>, NewEntry>,
+        out: &mut BTreeMap<Vec<u8>, DiffEntry>,
     ) -> Option<()> {
         if old_id == new_id {
             return Some(());
@@ -10950,7 +10966,7 @@ pub(crate) fn merge_disjoint_and_commit(
                     if a.mode.is_tree() {
                         emit_all_entries(odb, a.oid, false, prefix, out)?;
                     } else {
-                        out.insert(prefix.clone(), None);
+                        out.insert(prefix.clone(), (Some((a.mode, a.oid)), None));
                     }
                     i += 1;
                 }
@@ -10971,7 +10987,7 @@ pub(crate) fn merge_disjoint_and_commit(
                         ) {
                             return None;
                         }
-                        out.insert(prefix.clone(), Some((b.mode, b.oid)));
+                        out.insert(prefix.clone(), (None, Some((b.mode, b.oid))));
                     }
                     j += 1;
                 }
@@ -11001,10 +11017,10 @@ pub(crate) fn merge_disjoint_and_commit(
                             ) {
                                 return None;
                             }
-                            out.insert(prefix.clone(), Some((b.mode, b.oid)));
+                            out.insert(prefix.clone(), (None, Some((b.mode, b.oid))));
                         }
                         (false, true) => {
-                            out.insert(prefix.clone(), None);
+                            out.insert(prefix.clone(), (Some((a.mode, a.oid)), None));
                             emit_all_entries(odb, b.oid, true, prefix, out)?;
                         }
                         (false, false) => {
@@ -11016,7 +11032,10 @@ pub(crate) fn merge_disjoint_and_commit(
                             ) {
                                 return None;
                             }
-                            out.insert(prefix.clone(), Some((b.mode, b.oid)));
+                            out.insert(
+                                prefix.clone(),
+                                (Some((a.mode, a.oid)), Some((b.mode, b.oid))),
+                            );
                         }
                     }
                     i += 1;
@@ -11028,7 +11047,7 @@ pub(crate) fn merge_disjoint_and_commit(
         Some(())
     }
 
-    let parse_diff = |to_tree_id: gix::ObjectId| -> Option<BTreeMap<Vec<u8>, NewEntry>> {
+    let parse_diff = |to_tree_id: gix::ObjectId| -> Option<BTreeMap<Vec<u8>, DiffEntry>> {
         let mut m = BTreeMap::new();
         let mut prefix = Vec::new();
         diff_tree_pair_entries(&odb, base_tree_id, to_tree_id, &mut prefix, &mut m)?;
@@ -11044,8 +11063,8 @@ pub(crate) fn merge_disjoint_and_commit(
     let mut both_count = 0usize;
     let mut differing = 0usize;
     let mut conflict = false;
-    for (p, o_new) in &ours {
-        if let Some(t_new) = theirs.get(p) {
+    for (p, (_, o_new)) in &ours {
+        if let Some((_, t_new)) = theirs.get(p) {
             both_count += 1;
             if t_new != o_new {
                 differing += 1;
@@ -11072,13 +11091,13 @@ pub(crate) fn merge_disjoint_and_commit(
         // Apply `ours` onto `tip_tree_id` (deletions first so file/dir swaps work).
         let mut root_node = MemTreeNode::Unloaded(tip_tree_id);
         let mut tree_buf = Vec::new();
-        for (path, entry) in &ours {
+        for (path, (_, entry)) in &ours {
             if entry.is_none() {
                 let parts = split_tree_path_bytes(path)?;
                 mem_tree_remove_strict(&odb, &mut root_node, &parts, &mut tree_buf).ok()?;
             }
         }
-        for (path, entry) in &ours {
+        for (path, (_, entry)) in &ours {
             if let Some((mode, oid)) = *entry {
                 let parts = split_tree_path_bytes(path)?;
                 mem_tree_upsert_strict(&odb, &mut root_node, &parts, mode, oid, &mut tree_buf)
@@ -11090,13 +11109,13 @@ pub(crate) fn merge_disjoint_and_commit(
         // Apply `theirs \ ours` onto `local_tree_id` (deletions first).
         let mut root_node = MemTreeNode::Unloaded(local_tree_id);
         let mut tree_buf = Vec::new();
-        for (path, entry) in &theirs {
+        for (path, (_, entry)) in &theirs {
             if !ours.contains_key(path) && entry.is_none() {
                 let parts = split_tree_path_bytes(path)?;
                 mem_tree_remove_strict(&odb, &mut root_node, &parts, &mut tree_buf).ok()?;
             }
         }
-        for (path, entry) in &theirs {
+        for (path, (_, entry)) in &theirs {
             if !ours.contains_key(path)
                 && let Some((mode, oid)) = *entry
             {
@@ -11133,7 +11152,7 @@ pub(crate) fn merge_disjoint_and_commit(
     write_objects_auto(root, &odb, &objects)?;
 
     let tree_eq_local = merged_tree_id == local_tree_id;
-    let tree_listing = {
+    let tree_listing = if tree_eq_local {
         let mut prefix = Vec::with_capacity(128);
         let mut listing = Vec::new();
         let ok = if new_trees.is_empty() {
@@ -11147,13 +11166,74 @@ pub(crate) fn merge_disjoint_and_commit(
                 .is_some()
         };
         ok.then_some(listing)
+    } else {
+        None
     };
+
+    let mut ours_delta = Vec::new();
+    let mut local_to_merged_diff = Vec::new();
+    if !tree_eq_local {
+        ours_delta.reserve(ours.len());
+        for (path, (_, new_slot)) in &ours {
+            let mapped =
+                new_slot.map(|(mode, oid)| (u32::from(mode.value()), oid.to_hex().to_string()));
+            ours_delta.push((path.clone(), mapped));
+        }
+        local_to_merged_diff.reserve(theirs_only_count.saturating_mul(160));
+        for (path, (old_slot, new_slot)) in &theirs {
+            if ours.contains_key(path) {
+                continue;
+            }
+            match (old_slot, new_slot) {
+                (None, Some((nm, no))) => {
+                    let n_hex = no.to_hex().to_string();
+                    push_diff_record(
+                        &mut local_to_merged_diff,
+                        b"000000",
+                        format_mode(*nm),
+                        ZERO_OID,
+                        &n_hex,
+                        b'A',
+                        path,
+                    );
+                }
+                (Some((om, oo)), None) => {
+                    let o_hex = oo.to_hex().to_string();
+                    push_diff_record(
+                        &mut local_to_merged_diff,
+                        format_mode(*om),
+                        b"000000",
+                        &o_hex,
+                        ZERO_OID,
+                        b'D',
+                        path,
+                    );
+                }
+                (Some((om, oo)), Some((nm, no))) => {
+                    let o_hex = oo.to_hex().to_string();
+                    let n_hex = no.to_hex().to_string();
+                    push_diff_record(
+                        &mut local_to_merged_diff,
+                        format_mode(*om),
+                        format_mode(*nm),
+                        &o_hex,
+                        &n_hex,
+                        b'M',
+                        path,
+                    );
+                }
+                (None, None) => {}
+            }
+        }
+    }
 
     Some(DisjointMergeResult::Merged {
         commit_oid: commit_id.to_hex().to_string(),
         tree_oid: merged_tree_id.to_hex().to_string(),
         tree_eq_local,
         tree_listing,
+        ours_delta,
+        local_to_merged_diff,
         both_count,
         differing_records: differing,
     })
@@ -13449,6 +13529,8 @@ mod tests {
                 tree_oid,
                 tree_eq_local,
                 tree_listing,
+                ours_delta,
+                local_to_merged_diff,
                 both_count,
                 differing_records,
             } => {
@@ -13456,9 +13538,14 @@ mod tests {
                 assert_eq!(differing_records, 1);
                 assert!(!tree_eq_local);
                 assert_eq!(commit_tree(&u, &commit_oid).unwrap().unwrap(), tree_oid);
+                assert!(
+                    tree_listing.is_none(),
+                    "non-zero-change disjoint merge should skip full ls-tree walk"
+                );
+                assert!(!ours_delta.is_empty());
                 assert_eq!(
-                    tree_listing.as_deref(),
-                    ls_tree_recursive(&u, &tree_oid).as_deref()
+                    local_to_merged_diff,
+                    diff_commits_raw(&u, Some(&local), &commit_oid).unwrap()
                 );
                 commit_oid
             }
@@ -13510,7 +13597,20 @@ mod tests {
         )
         .unwrap()
         {
-            DisjointMergeResult::Merged { commit_oid, .. } => commit_oid,
+            DisjointMergeResult::Merged {
+                commit_oid,
+                tree_oid,
+                tree_eq_local,
+                tree_listing,
+                ..
+            } => {
+                assert!(tree_eq_local);
+                assert_eq!(
+                    tree_listing.as_deref(),
+                    ls_tree_recursive(&u, &tree_oid).as_deref()
+                );
+                commit_oid
+            }
             DisjointMergeResult::Conflict { .. } => panic!("expected subset disjoint merge"),
         };
         assert_eq!(
