@@ -36,6 +36,7 @@ use crate::rails::{RailsLightDeps, gemfile_is_dynamic};
 use crate::vitest::apply_env;
 
 const DIRECT_PROBE_ENV: &str = "VCI_RAILS_DIRECT_PROBE";
+const NATIVE_DIRECT_PROBE_ENV: &str = "VCI_RAILS_NATIVE_PROBE";
 const FAST_BUNDLE_ENV: &str = "VCI_RAILS_FAST_BUNDLE";
 const RAILS_DIRECT_PROBE_CACHE_BUCKET: &str = "rails-direct-probe-v2";
 const RAILS_FAST_BUNDLE_CACHE_BUCKET: &str = "rails-fast-bundle-v2";
@@ -3934,9 +3935,25 @@ fn build_direct_ruby_cache_entry(
                 .get_or_insert_with(|| std::fs::canonicalize(p).ok())
                 .as_deref()
                 .unwrap_or(p);
-            let stat = stat_fingerprint(canon_ref)?;
-            let sha = sha256_file_hex_cached(canon_ref, &stat, digest_dirs)?;
             let origin_path = canon_ref.to_string_lossy().into_owned();
+            let stat = match output
+                .precomputed_stats
+                .get(ext)
+                .or_else(|| output.precomputed_stats.get(&origin_path))
+                .cloned()
+            {
+                Some(s) => s,
+                None => stat_fingerprint(canon_ref)?,
+            };
+            let sha = match output
+                .precomputed_sha256s
+                .get(ext)
+                .or_else(|| output.precomputed_sha256s.get(&origin_path))
+                .cloned()
+            {
+                Some(s) => s,
+                None => sha256_file_hex_cached(canon_ref, &stat, digest_dirs)?,
+            };
             precomputed.insert(ext.clone(), sha.clone());
             precomputed.insert(origin_path.clone(), sha.clone());
             precomputed_stats.insert(ext.clone(), stat.clone());
@@ -4193,6 +4210,1914 @@ fn prewarm_sqlite_inproc_digests(
     }
 }
 
+fn native_direct_probe_disabled(env: &ChildEnv) -> bool {
+    env_var_pub(env, NATIVE_DIRECT_PROBE_ENV).is_some_and(|v| {
+        let s = v.to_string_lossy();
+        let t = s.trim();
+        t == "0"
+            || t.eq_ignore_ascii_case("false")
+            || t.eq_ignore_ascii_case("no")
+            || t.eq_ignore_ascii_case("off")
+    })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod native_ruby_elf {
+    use super::*;
+
+    const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
+    const PT_INTERP: u32 = 3;
+
+    const SHT_STRTAB: u32 = 3;
+    const SHT_DYNSYM: u32 = 11;
+
+    const DT_NULL: u64 = 0;
+    const DT_NEEDED: u64 = 1;
+    const DT_STRTAB: u64 = 5;
+    const DT_STRSZ: u64 = 10;
+    const DT_SONAME: u64 = 14;
+    const DT_RPATH: u64 = 15;
+    const DT_RUNPATH: u64 = 29;
+
+    const STB_GLOBAL: u8 = 1;
+    const STB_WEAK: u8 = 2;
+    const STT_OBJECT: u8 = 1;
+    const STT_FUNC: u8 = 2;
+
+    const LD_CACHE_NEW_MAGIC: &[u8; 20] = b"glibc-ld.so.cache1.1";
+    const LD_CACHE_OLD_MAGIC: &[u8; 11] = b"ld.so-1.7.0";
+    const LD_CACHE_FLAG_ELF_LIBC6: u32 = 0x0003;
+    const LD_CACHE_FLAG_X8664_LIB64: u32 = 0x0300;
+    const LD_CACHE_HWCAP_GLIBC_EXT: u64 = 1u64 << 62;
+
+    const DEFAULT_LIB_DIRS: &[&str] = &[
+        "/lib/x86_64-linux-gnu",
+        "/usr/lib/x86_64-linux-gnu",
+        "/lib64",
+        "/usr/lib64",
+        "/lib",
+        "/usr/lib",
+    ];
+
+    fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+        let s = bytes.get(off..off.checked_add(2)?)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+        let s = bytes.get(off..off.checked_add(4)?)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_i32_le(bytes: &[u8], off: usize) -> Option<i32> {
+        let s = bytes.get(off..off.checked_add(4)?)?;
+        Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+        let s = bytes.get(off..off.checked_add(8)?)?;
+        Some(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn read_cstr(bytes: &[u8], off: usize, max_len: usize) -> Option<&str> {
+        if off >= bytes.len() {
+            return None;
+        }
+        let end = bytes.len().min(off.saturating_add(max_len));
+        let slice = &bytes[off..end];
+        let nul = slice.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(&slice[..nul]).ok()
+    }
+
+    #[derive(Clone, Copy)]
+    struct LoadSeg {
+        vaddr: u64,
+        offset: u64,
+        filesz: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Elf64Sym {
+        pub(super) st_value: u64,
+        pub(super) st_size: u64,
+        pub(super) st_info: u8,
+    }
+
+    impl Elf64Sym {
+        pub(super) fn sym_type(self) -> u8 {
+            self.st_info & 0x0f
+        }
+    }
+
+    pub(super) struct Elf64<'a> {
+        bytes: &'a [u8],
+        loads: Vec<LoadSeg>,
+        pub(super) interp: Option<&'a str>,
+        pub(super) soname: Option<&'a str>,
+        pub(super) needed: Vec<&'a str>,
+        pub(super) rpaths: Vec<&'a str>,
+        pub(super) runpaths: Vec<&'a str>,
+        dynsym_off: usize,
+        dynsym_size: usize,
+        dynsym_entsize: usize,
+        dynstr_off: usize,
+        dynstr_size: usize,
+    }
+
+    impl<'a> Elf64<'a> {
+        pub(super) fn parse(bytes: &'a [u8]) -> Option<Self> {
+            if bytes.len() < 64 {
+                return None;
+            }
+            if &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+                return None;
+            }
+            let e_machine = read_u16_le(bytes, 18)?;
+            if e_machine != 62 {
+                return None;
+            }
+            let e_phoff = usize::try_from(read_u64_le(bytes, 32)?).ok()?;
+            let e_shoff = usize::try_from(read_u64_le(bytes, 40)?).ok()?;
+            let e_phentsize = usize::from(read_u16_le(bytes, 54)?);
+            let e_phnum = usize::from(read_u16_le(bytes, 56)?);
+            let e_shentsize = usize::from(read_u16_le(bytes, 58)?);
+            let e_shnum = usize::from(read_u16_le(bytes, 60)?);
+            if e_phentsize < 56 || e_phnum == 0 || e_shentsize < 64 || e_shnum == 0 {
+                return None;
+            }
+
+            let mut loads = Vec::new();
+            let mut interp = None;
+            let mut dyn_seg: Option<(usize, usize)> = None;
+
+            for i in 0..e_phnum {
+                let off = e_phoff.checked_add(i.checked_mul(e_phentsize)?)?;
+                let p_type = read_u32_le(bytes, off)?;
+                let p_offset = read_u64_le(bytes, off + 8)?;
+                let p_vaddr = read_u64_le(bytes, off + 16)?;
+                let p_filesz = read_u64_le(bytes, off + 32)?;
+                match p_type {
+                    PT_LOAD => {
+                        loads.push(LoadSeg {
+                            vaddr: p_vaddr,
+                            offset: p_offset,
+                            filesz: p_filesz,
+                        });
+                    }
+                    PT_INTERP => {
+                        let ioff = usize::try_from(p_offset).ok()?;
+                        let ilen = usize::try_from(p_filesz).ok()?;
+                        interp = read_cstr(bytes, ioff, ilen.min(512));
+                    }
+                    PT_DYNAMIC => {
+                        let doff = usize::try_from(p_offset).ok()?;
+                        let dlen = usize::try_from(p_filesz).ok()?;
+                        dyn_seg = Some((doff, dlen));
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut elf = Elf64 {
+                bytes,
+                loads,
+                interp,
+                soname: None,
+                needed: Vec::new(),
+                rpaths: Vec::new(),
+                runpaths: Vec::new(),
+                dynsym_off: 0,
+                dynsym_size: 0,
+                dynsym_entsize: 0,
+                dynstr_off: 0,
+                dynstr_size: 0,
+            };
+
+            if let Some((doff, dlen)) = dyn_seg {
+                let mut strtab_vaddr: Option<u64> = None;
+                let mut soname_off: Option<usize> = None;
+                let mut needed_offs = Vec::new();
+                let mut rpath_offs = Vec::new();
+                let mut runpath_offs = Vec::new();
+                let mut cur = doff;
+                let end = doff.checked_add(dlen)?.min(bytes.len());
+                while cur.checked_add(16)? <= end {
+                    let tag = read_u64_le(bytes, cur)?;
+                    let val = read_u64_le(bytes, cur + 8)?;
+                    cur += 16;
+                    match tag {
+                        DT_NULL => break,
+                        DT_STRTAB => strtab_vaddr = Some(val),
+                        DT_SONAME => soname_off = Some(usize::try_from(val).ok()?),
+                        DT_NEEDED => needed_offs.push(usize::try_from(val).ok()?),
+                        DT_RPATH => rpath_offs.push(usize::try_from(val).ok()?),
+                        DT_RUNPATH => runpath_offs.push(usize::try_from(val).ok()?),
+                        _ => {}
+                    }
+                }
+                if let Some(sv) = strtab_vaddr {
+                    let soff = elf.vaddr_to_offset(sv, 1)?;
+                    if let Some(so) = soname_off {
+                        elf.soname = Some(read_cstr(bytes, soff.checked_add(so)?, 512)?);
+                    }
+                    for no in needed_offs {
+                        elf.needed
+                            .push(read_cstr(bytes, soff.checked_add(no)?, 512)?);
+                    }
+                    for ro in rpath_offs {
+                        let s = read_cstr(bytes, soff.checked_add(ro)?, 4096)?;
+                        for part in s.split(':').filter(|p| !p.is_empty()) {
+                            elf.rpaths.push(part);
+                        }
+                    }
+                    for ro in runpath_offs {
+                        let s = read_cstr(bytes, soff.checked_add(ro)?, 4096)?;
+                        for part in s.split(':').filter(|p| !p.is_empty()) {
+                            elf.runpaths.push(part);
+                        }
+                    }
+                } else if soname_off.is_some()
+                    || !needed_offs.is_empty()
+                    || !rpath_offs.is_empty()
+                    || !runpath_offs.is_empty()
+                {
+                    return None;
+                }
+            }
+
+            // Locate SHT_DYNSYM and its linked SHT_STRTAB.
+            for i in 0..e_shnum {
+                let off = e_shoff.checked_add(i.checked_mul(e_shentsize)?)?;
+                let sh_type = read_u32_le(bytes, off + 4)?;
+                if sh_type != SHT_DYNSYM {
+                    continue;
+                }
+                let sh_offset = usize::try_from(read_u64_le(bytes, off + 24)?).ok()?;
+                let sh_size = usize::try_from(read_u64_le(bytes, off + 32)?).ok()?;
+                let sh_link = usize::try_from(read_u32_le(bytes, off + 40)?).ok()?;
+                let sh_entsize = usize::try_from(read_u64_le(bytes, off + 56)?).ok()?;
+                if sh_entsize < 24 || sh_link >= e_shnum {
+                    return None;
+                }
+                let str_sh = e_shoff.checked_add(sh_link.checked_mul(e_shentsize)?)?;
+                if read_u32_le(bytes, str_sh + 4)? != SHT_STRTAB {
+                    return None;
+                }
+                let str_off = usize::try_from(read_u64_le(bytes, str_sh + 24)?).ok()?;
+                let str_size = usize::try_from(read_u64_le(bytes, str_sh + 32)?).ok()?;
+                if sh_offset.checked_add(sh_size)? > bytes.len()
+                    || str_off.checked_add(str_size)? > bytes.len()
+                {
+                    return None;
+                }
+                elf.dynsym_off = sh_offset;
+                elf.dynsym_size = sh_size;
+                elf.dynsym_entsize = sh_entsize;
+                elf.dynstr_off = str_off;
+                elf.dynstr_size = str_size;
+                break;
+            }
+
+            Some(elf)
+        }
+
+        pub(super) fn vaddr_to_offset(&self, vaddr: u64, len: usize) -> Option<usize> {
+            let len_u64 = u64::try_from(len).ok()?;
+            for seg in &self.loads {
+                if vaddr >= seg.vaddr {
+                    let delta = vaddr - seg.vaddr;
+                    if delta.checked_add(len_u64)? <= seg.filesz {
+                        let off = usize::try_from(seg.offset.checked_add(delta)?).ok()?;
+                        if off.checked_add(len)? <= self.bytes.len() {
+                            return Some(off);
+                        }
+                    }
+                }
+            }
+            None
+        }
+
+        pub(super) fn find_dynsym(&self, target: &str) -> Option<Elf64Sym> {
+            if self.dynsym_entsize == 0 {
+                return None;
+            }
+            let str_slice = &self.bytes[self.dynstr_off..self.dynstr_off + self.dynstr_size];
+            let mut cur = self.dynsym_off;
+            let end = self.dynsym_off + self.dynsym_size;
+            while cur + self.dynsym_entsize <= end {
+                let st_name = usize::try_from(read_u32_le(self.bytes, cur)?).ok()?;
+                let st_info = *self.bytes.get(cur + 4)?;
+                let st_shndx = read_u16_le(self.bytes, cur + 6)?;
+                let st_value = read_u64_le(self.bytes, cur + 8)?;
+                let st_size = read_u64_le(self.bytes, cur + 16)?;
+                cur += self.dynsym_entsize;
+                let bind = st_info >> 4;
+                if st_shndx == 0 || (bind != STB_GLOBAL && bind != STB_WEAK) {
+                    continue;
+                }
+                if let Some(name) = read_cstr(str_slice, st_name, 256)
+                    && name == target
+                {
+                    return Some(Elf64Sym {
+                        st_value,
+                        st_size,
+                        st_info,
+                    });
+                }
+            }
+            None
+        }
+
+        pub(super) fn any_dynsym_name(&self, mut pred: impl FnMut(&str) -> bool) -> bool {
+            if self.dynsym_entsize == 0 {
+                return false;
+            }
+            let str_slice = &self.bytes[self.dynstr_off..self.dynstr_off + self.dynstr_size];
+            let mut cur = self.dynsym_off;
+            let end = self.dynsym_off + self.dynsym_size;
+            while cur + self.dynsym_entsize <= end {
+                if let Some(st_name) =
+                    read_u32_le(self.bytes, cur).and_then(|v| usize::try_from(v).ok())
+                    && let Some(name) = read_cstr(str_slice, st_name, 256)
+                    && pred(name)
+                {
+                    return true;
+                }
+                cur += self.dynsym_entsize;
+            }
+            false
+        }
+
+        pub(super) fn read_cstr_at_vaddr(&self, vaddr: u64, max_len: usize) -> Option<&'a str> {
+            let off = self.vaddr_to_offset(vaddr, 1)?;
+            read_cstr(self.bytes, off, max_len)
+        }
+
+        pub(super) fn slice_at_vaddr(&self, vaddr: u64, len: usize) -> Option<&'a [u8]> {
+            let off = self.vaddr_to_offset(vaddr, len)?;
+            self.bytes.get(off..off + len)
+        }
+
+        /// Decode a trivial x86_64 constant-C-string getter:
+        /// `[endbr64] lea disp32(%rip), %rax; ret` -> target C-string.
+        pub(super) fn read_x86_64_lea_rip_ret_cstr(&self, func_vaddr: u64) -> Option<&'a str> {
+            let code = self
+                .slice_at_vaddr(func_vaddr, 12)
+                .or_else(|| self.slice_at_vaddr(func_vaddr, 8))?;
+            let mut pos = 0usize;
+            if code.len() >= 4 && &code[0..4] == b"\xf3\x0f\x1e\xfa" {
+                pos = 4;
+            }
+            if code.len() < pos + 8 {
+                return None;
+            }
+            if &code[pos..pos + 3] != b"\x48\x8d\x05" || code[pos + 7] != 0xc3 {
+                return None;
+            }
+            let disp = read_i32_le(code, pos + 3)?;
+            let next_rip = func_vaddr.checked_add((pos + 7) as u64)?;
+            let str_vaddr = next_rip.checked_add_signed(i64::from(disp))?;
+            self.read_cstr_at_vaddr(str_vaddr, 64)
+        }
+
+        /// Extract `SQLITE_LOADED_VERSION` from statically-linked `sqlite3_native.so`'s
+        /// `Init_sqlite3_native` body:
+        /// `call <sqlite3_libversion>; mov %rax,%rdi; call <rb_str_new_cstr>; mov %rax,%rdx; lea "SQLITE_LOADED_VERSION"(%rip),%rsi`.
+        pub(super) fn read_static_sqlite_loaded_version(&self) -> Option<&'a str> {
+            let init = self.find_dynsym("Init_sqlite3_native")?;
+            if init.sym_type() != STT_FUNC {
+                return None;
+            }
+            let sz = usize::try_from(init.st_size).ok()?;
+            if !(32..=16_384).contains(&sz) {
+                return None;
+            }
+            let code = self.slice_at_vaddr(init.st_value, sz)?;
+            let mut found: Option<&'a str> = None;
+            for pos in 16..code.len().saturating_sub(7) {
+                if &code[pos..pos + 3] != b"\x48\x8d\x35" {
+                    continue;
+                }
+                let disp = read_i32_le(code, pos + 3)?;
+                let next_rip = init.st_value.checked_add((pos + 7) as u64)?;
+                let str_vaddr = next_rip.checked_add_signed(i64::from(disp))?;
+                if self.read_cstr_at_vaddr(str_vaddr, 64) != Some("SQLITE_LOADED_VERSION") {
+                    continue;
+                }
+                // Match immediately preceding sequence:
+                // Case 1 (PLT):     e8 <rel32> 48 89 c7 e8 <rel32> 48 89 c2 (16 bytes)
+                // Case 2 (-fno-plt): e8 <rel32> 48 89 c7 ff 15 <disp32> 48 89 c2 (17 bytes)
+                let libver_vaddr = if pos >= 16
+                    && code[pos - 16] == 0xe8
+                    && &code[pos - 11..pos - 8] == b"\x48\x89\xc7"
+                    && code[pos - 8] == 0xe8
+                    && &code[pos - 3..pos] == b"\x48\x89\xc2"
+                {
+                    let rel = read_i32_le(code, pos - 15)?;
+                    let call_end = init.st_value.checked_add((pos - 11) as u64)?;
+                    call_end.checked_add_signed(i64::from(rel))?
+                } else if pos >= 17
+                    && code[pos - 17] == 0xe8
+                    && &code[pos - 12..pos - 9] == b"\x48\x89\xc7"
+                    && &code[pos - 9..pos - 7] == b"\xff\x15"
+                    && &code[pos - 3..pos] == b"\x48\x89\xc2"
+                {
+                    let rel = read_i32_le(code, pos - 16)?;
+                    let call_end = init.st_value.checked_add((pos - 12) as u64)?;
+                    call_end.checked_add_signed(i64::from(rel))?
+                } else {
+                    return None;
+                };
+                let ver = self.read_x86_64_lea_rip_ret_cstr(libver_vaddr)?;
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(ver);
+            }
+            found
+        }
+    }
+
+    /// Targeted ELF64 reader using `FileExt::read_at` (`pread`) so large
+    /// libraries like `libruby.so` (20+ MiB with debug info) and system DSOs
+    /// (`libc.so.6`, `libm.so.6`) only read headers, `PT_DYNAMIC`, and
+    /// optionally `.dynsym`/`.dynstr` (~10–150 KiB instead of tens of MiB).
+    struct Elf64File {
+        file: std::fs::File,
+        file_len: usize,
+        loads: Vec<LoadSeg>,
+        interp: Option<String>,
+        soname: Option<String>,
+        needed: Vec<String>,
+        rpaths: Vec<String>,
+        runpaths: Vec<String>,
+        dynsym: Vec<u8>,
+        dynsym_entsize: usize,
+        dynstr: Vec<u8>,
+    }
+
+    fn read_exact_at(file: &std::fs::File, off: u64, len: usize) -> Option<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        let mut buf = vec![0u8; len];
+        let mut done = 0usize;
+        while done < len {
+            let n = file
+                .read_at(&mut buf[done..], off.checked_add(done as u64)?)
+                .ok()?;
+            if n == 0 {
+                return None;
+            }
+            done += n;
+        }
+        Some(buf)
+    }
+
+    impl Elf64File {
+        fn open(path: &Path, need_dynsym: bool) -> Option<Self> {
+            let file = std::fs::File::open(path).ok()?;
+            let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+            if file_len < 64 {
+                return None;
+            }
+            let ehdr = read_exact_at(&file, 0, 64)?;
+            if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+                return None;
+            }
+            if read_u16_le(&ehdr, 18)? != 62 {
+                return None;
+            }
+            let e_phoff = usize::try_from(read_u64_le(&ehdr, 32)?).ok()?;
+            let e_shoff = usize::try_from(read_u64_le(&ehdr, 40)?).ok()?;
+            let e_phentsize = usize::from(read_u16_le(&ehdr, 54)?);
+            let e_phnum = usize::from(read_u16_le(&ehdr, 56)?);
+            let e_shentsize = usize::from(read_u16_le(&ehdr, 58)?);
+            let e_shnum = usize::from(read_u16_le(&ehdr, 60)?);
+            if e_phentsize < 56 || e_phnum == 0 || e_phnum > 512 {
+                return None;
+            }
+            let ph_bytes_len = e_phnum.checked_mul(e_phentsize)?;
+            if e_phoff.checked_add(ph_bytes_len)? > file_len {
+                return None;
+            }
+            let phdrs = read_exact_at(&file, e_phoff as u64, ph_bytes_len)?;
+
+            let mut loads = Vec::new();
+            let mut interp = None;
+            let mut dyn_seg: Option<(usize, usize)> = None;
+            for i in 0..e_phnum {
+                let off = i * e_phentsize;
+                let p_type = read_u32_le(&phdrs, off)?;
+                let p_offset = read_u64_le(&phdrs, off + 8)?;
+                let p_vaddr = read_u64_le(&phdrs, off + 16)?;
+                let p_filesz = read_u64_le(&phdrs, off + 32)?;
+                match p_type {
+                    PT_LOAD => loads.push(LoadSeg {
+                        vaddr: p_vaddr,
+                        offset: p_offset,
+                        filesz: p_filesz,
+                    }),
+                    PT_INTERP => {
+                        let ioff = usize::try_from(p_offset).ok()?;
+                        let ilen = usize::try_from(p_filesz).ok()?.min(512);
+                        if ilen > 0 && ioff.checked_add(ilen)? <= file_len {
+                            let ibuf = read_exact_at(&file, ioff as u64, ilen)?;
+                            interp = read_cstr(&ibuf, 0, ilen).map(str::to_owned);
+                        }
+                    }
+                    PT_DYNAMIC => {
+                        let doff = usize::try_from(p_offset).ok()?;
+                        let dlen = usize::try_from(p_filesz).ok()?;
+                        dyn_seg = Some((doff, dlen));
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut elf = Elf64File {
+                file,
+                file_len,
+                loads,
+                interp,
+                soname: None,
+                needed: Vec::new(),
+                rpaths: Vec::new(),
+                runpaths: Vec::new(),
+                dynsym: Vec::new(),
+                dynsym_entsize: 0,
+                dynstr: Vec::new(),
+            };
+
+            if let Some((doff, dlen)) = dyn_seg {
+                let capped = dlen.min(file_len.saturating_sub(doff));
+                if capped > 256 * 1024 {
+                    return None;
+                }
+                let dbuf = read_exact_at(&elf.file, doff as u64, capped)?;
+                let mut strtab_vaddr: Option<u64> = None;
+                let mut strtab_sz: Option<usize> = None;
+                let mut soname_off: Option<usize> = None;
+                let mut needed_offs = Vec::new();
+                let mut rpath_offs = Vec::new();
+                let mut runpath_offs = Vec::new();
+                let mut cur = 0usize;
+                while cur + 16 <= dbuf.len() {
+                    let tag = read_u64_le(&dbuf, cur)?;
+                    let val = read_u64_le(&dbuf, cur + 8)?;
+                    cur += 16;
+                    match tag {
+                        DT_NULL => break,
+                        DT_STRTAB => strtab_vaddr = Some(val),
+                        DT_STRSZ => strtab_sz = usize::try_from(val).ok(),
+                        DT_SONAME => soname_off = Some(usize::try_from(val).ok()?),
+                        DT_NEEDED => needed_offs.push(usize::try_from(val).ok()?),
+                        DT_RPATH => rpath_offs.push(usize::try_from(val).ok()?),
+                        DT_RUNPATH => runpath_offs.push(usize::try_from(val).ok()?),
+                        _ => {}
+                    }
+                }
+                let any_str = soname_off.is_some()
+                    || !needed_offs.is_empty()
+                    || !rpath_offs.is_empty()
+                    || !runpath_offs.is_empty();
+                if let Some(sv) = strtab_vaddr {
+                    if any_str {
+                        let soff = elf.vaddr_to_offset(sv, 1)?;
+                        let max_off = soname_off
+                            .into_iter()
+                            .chain(needed_offs.iter().copied())
+                            .chain(rpath_offs.iter().copied())
+                            .chain(runpath_offs.iter().copied())
+                            .max()
+                            .unwrap_or(0);
+                        let want = match strtab_sz {
+                            Some(sz) if sz > max_off => sz,
+                            _ => max_off.checked_add(4096)?,
+                        }
+                        .min(file_len.saturating_sub(soff));
+                        if want > 4 * 1024 * 1024 {
+                            return None;
+                        }
+                        let sbuf = read_exact_at(&elf.file, soff as u64, want)?;
+                        if let Some(so) = soname_off {
+                            elf.soname = Some(read_cstr(&sbuf, so, 512)?.to_owned());
+                        }
+                        for no in needed_offs {
+                            elf.needed.push(read_cstr(&sbuf, no, 512)?.to_owned());
+                        }
+                        for ro in rpath_offs {
+                            let s = read_cstr(&sbuf, ro, 4096)?;
+                            for part in s.split(':').filter(|p| !p.is_empty()) {
+                                elf.rpaths.push(part.to_owned());
+                            }
+                        }
+                        for ro in runpath_offs {
+                            let s = read_cstr(&sbuf, ro, 4096)?;
+                            for part in s.split(':').filter(|p| !p.is_empty()) {
+                                elf.runpaths.push(part.to_owned());
+                            }
+                        }
+                    }
+                } else if any_str {
+                    return None;
+                }
+            }
+
+            if need_dynsym {
+                if e_shentsize < 64 || e_shnum == 0 || e_shnum > 4096 {
+                    return None;
+                }
+                let sh_bytes_len = e_shnum.checked_mul(e_shentsize)?;
+                if e_shoff.checked_add(sh_bytes_len)? > file_len || sh_bytes_len > 512 * 1024 {
+                    return None;
+                }
+                let shdrs = read_exact_at(&elf.file, e_shoff as u64, sh_bytes_len)?;
+                for i in 0..e_shnum {
+                    let off = i * e_shentsize;
+                    if read_u32_le(&shdrs, off + 4)? != SHT_DYNSYM {
+                        continue;
+                    }
+                    let sh_offset = usize::try_from(read_u64_le(&shdrs, off + 24)?).ok()?;
+                    let sh_size = usize::try_from(read_u64_le(&shdrs, off + 32)?).ok()?;
+                    let sh_link = usize::try_from(read_u32_le(&shdrs, off + 40)?).ok()?;
+                    let sh_entsize = usize::try_from(read_u64_le(&shdrs, off + 56)?).ok()?;
+                    if sh_entsize < 24 || sh_link >= e_shnum {
+                        return None;
+                    }
+                    let str_sh = sh_link * e_shentsize;
+                    if read_u32_le(&shdrs, str_sh + 4)? != SHT_STRTAB {
+                        return None;
+                    }
+                    let str_off = usize::try_from(read_u64_le(&shdrs, str_sh + 24)?).ok()?;
+                    let str_size = usize::try_from(read_u64_le(&shdrs, str_sh + 32)?).ok()?;
+                    if sh_offset.checked_add(sh_size)? > file_len
+                        || str_off.checked_add(str_size)? > file_len
+                        || sh_size > 4 * 1024 * 1024
+                        || str_size > 4 * 1024 * 1024
+                    {
+                        return None;
+                    }
+                    elf.dynsym = read_exact_at(&elf.file, sh_offset as u64, sh_size)?;
+                    elf.dynsym_entsize = sh_entsize;
+                    elf.dynstr = read_exact_at(&elf.file, str_off as u64, str_size)?;
+                    break;
+                }
+            }
+
+            Some(elf)
+        }
+
+        fn vaddr_to_offset(&self, vaddr: u64, len: usize) -> Option<usize> {
+            let len_u64 = u64::try_from(len).ok()?;
+            for seg in &self.loads {
+                if vaddr >= seg.vaddr {
+                    let delta = vaddr - seg.vaddr;
+                    if delta.checked_add(len_u64)? <= seg.filesz {
+                        let off = usize::try_from(seg.offset.checked_add(delta)?).ok()?;
+                        if off.checked_add(len)? <= self.file_len {
+                            return Some(off);
+                        }
+                    }
+                }
+            }
+            None
+        }
+
+        fn rpaths_refs(&self) -> Vec<&str> {
+            self.rpaths.iter().map(String::as_str).collect()
+        }
+
+        fn runpaths_refs(&self) -> Vec<&str> {
+            self.runpaths.iter().map(String::as_str).collect()
+        }
+
+        fn find_dynsym(&self, target: &str) -> Option<Elf64Sym> {
+            if self.dynsym_entsize == 0 {
+                return None;
+            }
+            let mut cur = 0usize;
+            while cur + self.dynsym_entsize <= self.dynsym.len() {
+                let st_name = usize::try_from(read_u32_le(&self.dynsym, cur)?).ok()?;
+                let st_info = *self.dynsym.get(cur + 4)?;
+                let st_shndx = read_u16_le(&self.dynsym, cur + 6)?;
+                let st_value = read_u64_le(&self.dynsym, cur + 8)?;
+                let st_size = read_u64_le(&self.dynsym, cur + 16)?;
+                cur += self.dynsym_entsize;
+                let bind = st_info >> 4;
+                if st_shndx == 0 || (bind != STB_GLOBAL && bind != STB_WEAK) {
+                    continue;
+                }
+                if let Some(name) = read_cstr(&self.dynstr, st_name, 256)
+                    && name == target
+                {
+                    return Some(Elf64Sym {
+                        st_value,
+                        st_size,
+                        st_info,
+                    });
+                }
+            }
+            None
+        }
+
+        fn read_cstr_at_vaddr(&self, vaddr: u64, max_len: usize) -> Option<String> {
+            let off = self.vaddr_to_offset(vaddr, 1)?;
+            let want = max_len.min(self.file_len.saturating_sub(off));
+            let buf = read_exact_at(&self.file, off as u64, want)?;
+            read_cstr(&buf, 0, want).map(str::to_owned)
+        }
+
+        fn read_i32_at_vaddr(&self, vaddr: u64) -> Option<i32> {
+            let off = self.vaddr_to_offset(vaddr, 4)?;
+            let buf = read_exact_at(&self.file, off as u64, 4)?;
+            read_i32_le(&buf, 0)
+        }
+
+        fn read_x86_64_lea_rip_ret_cstr(&self, func_vaddr: u64) -> Option<String> {
+            let off = self.vaddr_to_offset(func_vaddr, 8)?;
+            let want = 12usize.min(self.file_len.saturating_sub(off));
+            let code = read_exact_at(&self.file, off as u64, want)?;
+            let mut pos = 0usize;
+            if code.len() >= 4 && &code[0..4] == b"\xf3\x0f\x1e\xfa" {
+                pos = 4;
+            }
+            if code.len() < pos + 8 {
+                return None;
+            }
+            if &code[pos..pos + 3] != b"\x48\x8d\x05" || code[pos + 7] != 0xc3 {
+                return None;
+            }
+            let disp = read_i32_le(&code, pos + 3)?;
+            let next_rip = func_vaddr.checked_add((pos + 7) as u64)?;
+            let str_vaddr = next_rip.checked_add_signed(i64::from(disp))?;
+            self.read_cstr_at_vaddr(str_vaddr, 64)
+        }
+
+        fn read_x86_64_yaml_get_version(&self, func_vaddr: u64) -> Option<(i32, i32, i32)> {
+            let off = self.vaddr_to_offset(func_vaddr, 19)?;
+            let want = 23usize.min(self.file_len.saturating_sub(off));
+            let code = read_exact_at(&self.file, off as u64, want)?;
+            let mut pos = 0usize;
+            if code.len() >= 4 && &code[0..4] == b"\xf3\x0f\x1e\xfa" {
+                pos = 4;
+            }
+            if code.len() < pos + 19 {
+                return None;
+            }
+            if &code[pos..pos + 2] != b"\xc7\x07"
+                || &code[pos + 6..pos + 8] != b"\xc7\x06"
+                || &code[pos + 12..pos + 14] != b"\xc7\x02"
+                || code[pos + 18] != 0xc3
+            {
+                return None;
+            }
+            Some((
+                read_i32_le(&code, pos + 2)?,
+                read_i32_le(&code, pos + 8)?,
+                read_i32_le(&code, pos + 14)?,
+            ))
+        }
+    }
+
+    pub(super) struct LdSoCache {
+        /// soname -> None if ambiguous (e.g. glibc-hwcaps entry present), Some(path) if unique plain entry.
+        entries: HashMap<String, Option<PathBuf>>,
+    }
+
+    impl LdSoCache {
+        pub(super) fn load_default() -> Option<std::sync::Arc<Self>> {
+            type CachedLdSo = Mutex<Option<(StatFingerprint, std::sync::Arc<LdSoCache>)>>;
+            static CACHE: OnceLock<CachedLdSo> = OnceLock::new();
+            let path = Path::new("/etc/ld.so.cache");
+            let st = stat_fingerprint(path)?;
+            let lock = CACHE.get_or_init(|| Mutex::new(None));
+            if let Ok(g) = lock.lock()
+                && let Some((ref prev_st, ref arc)) = *g
+                && *prev_st == st
+            {
+                return Some(std::sync::Arc::clone(arc));
+            }
+            let bytes = std::fs::read(path).ok()?;
+            let parsed = std::sync::Arc::new(Self::parse(&bytes)?);
+            if let Ok(mut g) = lock.lock() {
+                *g = Some((st, std::sync::Arc::clone(&parsed)));
+            }
+            Some(parsed)
+        }
+
+        pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
+            let new_off = if bytes.starts_with(LD_CACHE_NEW_MAGIC) {
+                0usize
+            } else if bytes.starts_with(LD_CACHE_OLD_MAGIC) {
+                let nlibs = usize::try_from(read_u32_le(bytes, 12)?).ok()?;
+                let raw_off = 16usize.checked_add(nlibs.checked_mul(12)?)?;
+                let aligned = (raw_off.checked_add(7)?) & !7usize;
+                if bytes.get(aligned..aligned.checked_add(20)?)? != LD_CACHE_NEW_MAGIC {
+                    return None;
+                }
+                aligned
+            } else {
+                return None;
+            };
+
+            let nlibs = usize::try_from(read_u32_le(bytes, new_off.checked_add(20)?)?).ok()?;
+            let entries_off = new_off.checked_add(48)?;
+            let table_end = entries_off.checked_add(nlibs.checked_mul(24)?)?;
+            if table_end > bytes.len() {
+                return None;
+            }
+            let mut entries: HashMap<String, Option<PathBuf>> = HashMap::new();
+            for i in 0..nlibs {
+                let eoff = entries_off + i * 24;
+                let flags = read_u32_le(bytes, eoff)?;
+                if (flags & 0x0f00) != LD_CACHE_FLAG_X8664_LIB64
+                    || (flags & 0x00ff) != LD_CACHE_FLAG_ELF_LIBC6
+                {
+                    continue;
+                }
+                let key_off = usize::try_from(read_u32_le(bytes, eoff + 4)?).ok()?;
+                let val_off = usize::try_from(read_u32_le(bytes, eoff + 8)?).ok()?;
+                let hwcap = read_u64_le(bytes, eoff + 16)?;
+                let key = read_cstr(bytes, new_off.checked_add(key_off)?, 512)?;
+                let val = read_cstr(bytes, new_off.checked_add(val_off)?, 1024)?;
+                if (hwcap & LD_CACHE_HWCAP_GLIBC_EXT) != 0 {
+                    // CPU-ISA-specific hwcaps entry: mark ambiguous so resolution fails closed.
+                    entries.insert(key.to_owned(), None);
+                } else {
+                    entries
+                        .entry(key.to_owned())
+                        .or_insert_with(|| Some(PathBuf::from(val)));
+                }
+            }
+            Some(LdSoCache { entries })
+        }
+
+        pub(super) fn lookup(&self, soname: &str) -> Option<Option<&Path>> {
+            self.entries.get(soname).map(|opt| opt.as_deref())
+        }
+    }
+
+    fn expand_origin(dir_spec: &str, origin_dir: &Path) -> Option<PathBuf> {
+        if !dir_spec.contains('$') {
+            return Some(PathBuf::from(dir_spec));
+        }
+        let origin_s = origin_dir.to_str()?;
+        let replaced = dir_spec
+            .replace("${ORIGIN}", origin_s)
+            .replace("$ORIGIN", origin_s);
+        if replaced.contains('$') {
+            return None;
+        }
+        Some(PathBuf::from(replaced))
+    }
+
+    pub(super) fn resolve_soname(
+        soname: &str,
+        origin_dir: &Path,
+        rpaths: &[&str],
+        runpaths: &[&str],
+        ld_cache: &LdSoCache,
+    ) -> Option<PathBuf> {
+        if soname.contains('/') {
+            let p = Path::new(soname);
+            return p.is_file().then(|| std::fs::canonicalize(p).ok()).flatten();
+        }
+        if runpaths.is_empty() {
+            for rp in rpaths {
+                let dir = expand_origin(rp, origin_dir)?;
+                let cand = dir.join(soname);
+                if cand.is_file() {
+                    return std::fs::canonicalize(&cand).ok();
+                }
+            }
+        }
+        for rp in runpaths {
+            let dir = expand_origin(rp, origin_dir)?;
+            let cand = dir.join(soname);
+            if cand.is_file() {
+                return std::fs::canonicalize(&cand).ok();
+            }
+        }
+        if let Some(entry) = ld_cache.lookup(soname) {
+            // Fail closed if ld.so.cache had a glibc-hwcaps override for this soname.
+            let cached = entry?;
+            if cached.is_file() {
+                return std::fs::canonicalize(cached).ok();
+            }
+        }
+        for d in DEFAULT_LIB_DIRS {
+            let cand = Path::new(d).join(soname);
+            if cand.is_file() {
+                return std::fs::canonicalize(&cand).ok();
+            }
+        }
+        None
+    }
+
+    fn unquote_rbconfig_literal(s: &str) -> Option<String> {
+        let s = s.trim();
+        if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+            let inner = &s[1..s.len() - 1];
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next()? {
+                        '\\' => out.push('\\'),
+                        '\'' => out.push('\''),
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            return Some(out);
+        }
+        if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+            let inner = &s[1..s.len() - 1];
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '#' && chars.peek() == Some(&'{') {
+                    // Fail closed on Ruby string interpolation.
+                    return None;
+                }
+                if c == '\\' {
+                    match chars.next()? {
+                        '\\' => out.push('\\'),
+                        '"' => out.push('"'),
+                        't' => out.push('\t'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        '#' => out.push('#'),
+                        _ => return None,
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            return Some(out);
+        }
+        None
+    }
+
+    pub(super) struct ParsedRbConfig {
+        raw: HashMap<String, Option<String>>,
+    }
+
+    impl ParsedRbConfig {
+        pub(super) fn parse(path: &Path) -> Option<Self> {
+            let raw_bytes = std::fs::read(path).ok()?;
+            let rbconfig_dir = path.parent()?.to_str()?;
+            let mut topdir: Option<String> = None;
+            let mut saw_topdir = false;
+            let mut in_config = false;
+            let mut saw_makefile_config = false;
+            let mut raw: HashMap<String, Option<String>> = HashMap::new();
+
+            for line_bytes in raw_bytes.split(|&b| b == b'\n') {
+                let Ok(line) = std::str::from_utf8(line_bytes) else {
+                    continue;
+                };
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                if !in_config {
+                    if let Some(rest) = t.strip_prefix("TOPDIR = File.dirname(__FILE__).chomp!(")
+                        && let Some(arg) = rest.strip_suffix(')')
+                    {
+                        let suffix = unquote_rbconfig_literal(arg)?;
+                        topdir = rbconfig_dir.strip_suffix(&suffix).map(str::to_owned);
+                        saw_topdir = true;
+                        continue;
+                    }
+                    if t == "CONFIG = {}" {
+                        in_config = true;
+                    }
+                    continue;
+                }
+                if t == "MAKEFILE_CONFIG = {}" {
+                    saw_makefile_config = true;
+                    break;
+                }
+                let Some(rest) = t.strip_prefix("CONFIG[") else {
+                    continue;
+                };
+                let (key_raw, rhs_raw) = rest.split_once("] = ")?;
+                let key = unquote_rbconfig_literal(key_raw)?;
+                let rhs = rhs_raw.trim();
+                let val = if rhs == "DESTDIR" {
+                    Some(String::new())
+                } else if rhs == "File.dirname(__FILE__)" {
+                    Some(rbconfig_dir.to_owned())
+                } else if let Some(inner) = rhs
+                    .strip_prefix("(TOPDIR || DESTDIR + ")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    let fallback = unquote_rbconfig_literal(inner)?;
+                    Some(topdir.clone().unwrap_or(fallback))
+                } else {
+                    unquote_rbconfig_literal(rhs)
+                };
+                raw.insert(key, val);
+            }
+
+            if !saw_topdir || !in_config || !saw_makefile_config {
+                return None;
+            }
+            Some(ParsedRbConfig { raw })
+        }
+
+        pub(super) fn get_expanded(&self, key: &str) -> Option<String> {
+            let mut visiting = BTreeSet::new();
+            self.expand_key(key, &mut visiting)
+        }
+
+        fn expand_key(&self, key: &str, visiting: &mut BTreeSet<String>) -> Option<String> {
+            if !visiting.insert(key.to_owned()) {
+                return None;
+            }
+            let raw_val = self.raw.get(key)?.as_ref()?;
+            let expanded = self.expand_str(raw_val, visiting)?;
+            visiting.remove(key);
+            Some(expanded)
+        }
+
+        fn expand_str(&self, val: &str, visiting: &mut BTreeSet<String>) -> Option<String> {
+            let bytes = val.as_bytes();
+            let mut out = String::with_capacity(val.len());
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] != b'$' {
+                    let ch = val[i..].chars().next()?;
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    continue;
+                }
+                if i + 1 >= bytes.len() {
+                    out.push('$');
+                    break;
+                }
+                match bytes[i + 1] {
+                    b'$' => {
+                        out.push('$');
+                        i += 2;
+                    }
+                    b'(' | b'{' => {
+                        let close = if bytes[i + 1] == b'(' { b')' } else { b'}' };
+                        let rel_end = bytes[i + 2..].iter().position(|&b| b == close)?;
+                        let var_expr = &val[i + 2..i + 2 + rel_end];
+                        // Fail closed on Makefile `:pat=sub` substitutions.
+                        if var_expr.contains(':') {
+                            return None;
+                        }
+                        if self.raw.contains_key(var_expr) {
+                            let rep = self.expand_key(var_expr, visiting)?;
+                            out.push_str(&rep);
+                        } else {
+                            out.push_str(&val[i..i + 2 + rel_end + 1]);
+                        }
+                        i += 2 + rel_end + 1;
+                    }
+                    _ => {
+                        out.push('$');
+                        i += 1;
+                    }
+                }
+            }
+            Some(out)
+        }
+    }
+
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn contains_word(haystack: &str, word: &str) -> bool {
+        let hb = haystack.as_bytes();
+        let wb = word.as_bytes();
+        if wb.is_empty() || hb.len() < wb.len() {
+            return false;
+        }
+        let mut start = 0usize;
+        while let Some(pos) = haystack[start..].find(word) {
+            let abs = start + pos;
+            let left_ok = abs == 0 || !is_ident_byte(hb[abs - 1]);
+            let right_ok = abs + wb.len() == hb.len() || !is_ident_byte(hb[abs + wb.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+            start = abs + 1;
+        }
+        false
+    }
+
+    const ALLOWED_SQLITE_REQUIRES: &[&str] = &[
+        "sqlite3/sqlite3_native",
+        "sqlite3/#{$1}/sqlite3_native",
+        "sqlite3/database",
+        "sqlite3/version",
+        "sqlite3/version_info",
+        "sqlite3/constants",
+        "sqlite3/errors",
+        "sqlite3/pragmas",
+        "sqlite3/resultset",
+        "sqlite3/statement",
+        "sqlite3/translator",
+        "sqlite3/value",
+    ];
+
+    /// Pure-Rust mirror of `DIRECT_RUBY_SCRIPT`'s `standard_sqlite_loader` check.
+    pub(super) fn is_standard_sqlite_loader(rb_src: &str) -> bool {
+        let mut rb_code = String::with_capacity(rb_src.len());
+        for line in rb_src.lines() {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with('#') {
+                rb_code.push_str(line);
+            }
+            rb_code.push('\n');
+        }
+        if !rb_code.contains("sqlite3_native") {
+            return false;
+        }
+        for forbidden in [
+            "FFI",
+            "Fiddle",
+            "DL",
+            "dlopen",
+            "SQLITE_LOADED_VERSION",
+            "load",
+            "autoload",
+        ] {
+            if contains_word(&rb_code, forbidden) {
+                return false;
+            }
+        }
+        // Every `\brequire(?:_relative)?\b` must match `require(?:_relative)?\s*\(?\s*["']([^"']+)["']`
+        // with an allowed argument.
+        let bytes = rb_code.as_bytes();
+        let mut i = 0usize;
+        let mut req_count = 0usize;
+        while i < bytes.len() {
+            if !rb_code[i..].starts_with("require") {
+                i += 1;
+                continue;
+            }
+            let left_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+            if !left_ok {
+                i += 1;
+                continue;
+            }
+            let mut j = i + "require".len();
+            if rb_code[j..].starts_with("_relative") {
+                j += "_relative".len();
+            }
+            let right_ok = j == bytes.len() || !is_ident_byte(bytes[j]);
+            if !right_ok {
+                i += 1;
+                continue;
+            }
+            req_count += 1;
+            let mut k = j;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'(' {
+                k += 1;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+            }
+            if k >= bytes.len() || (bytes[k] != b'"' && bytes[k] != b'\'') {
+                return false;
+            }
+            let quote = bytes[k];
+            k += 1;
+            let arg_start = k;
+            while k < bytes.len() && bytes[k] != quote && bytes[k] != b'\n' {
+                k += 1;
+            }
+            if k >= bytes.len() || bytes[k] != quote {
+                return false;
+            }
+            let arg = &rb_code[arg_start..k];
+            if !ALLOWED_SQLITE_REQUIRES.contains(&arg) {
+                return false;
+            }
+            i = k + 1;
+        }
+        req_count > 0
+    }
+
+    fn is_dotted_version(s: &str, min_parts: usize, max_parts: usize) -> bool {
+        let mut count = 0usize;
+        for part in s.split('.') {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            count += 1;
+        }
+        (min_parts..=max_parts).contains(&count)
+    }
+
+    fn resolve_sqlite_native_so(
+        sqlite_root: &Path,
+        found_fn: &str,
+        arch: &str,
+        api_ver: &str,
+        minor_ver: &str,
+    ) -> Option<PathBuf> {
+        let lib_dir = sqlite_root.join("gems").join(found_fn).join("lib");
+        let ext_dir = sqlite_root
+            .join("extensions")
+            .join(arch)
+            .join(api_ver)
+            .join(found_fn);
+        let search_dirs: Vec<PathBuf> = if ext_dir.is_dir() {
+            vec![ext_dir, lib_dir]
+        } else {
+            vec![lib_dir]
+        };
+        let minor_rel = PathBuf::from("sqlite3")
+            .join(minor_ver)
+            .join("sqlite3_native.so");
+        for d in &search_dirs {
+            let cand = d.join(&minor_rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        let plain_rel = PathBuf::from("sqlite3").join("sqlite3_native.so");
+        for d in &search_dirs {
+            let cand = d.join(&plain_rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    pub(super) fn try_probe(
+        input: &DirectProbeInput<'_>,
+        ruby_bin: &NativeBinaryIdentity,
+        bundle_cfg: &BundleConfig,
+        sqlite_autoreq: bool,
+        sqlite_candidates: &str,
+        skip_db: bool,
+    ) -> Option<DirectRubyOutput> {
+        let _s = vci_core::span!(
+            info,
+            "vci.adapter.rails.native_probe",
+            outcome = vci_core::trace::Empty
+        );
+        macro_rules! fallback {
+            ($reason:expr) => {{
+                vci_core::record!(_s, "outcome", $reason);
+                return None;
+            }};
+        }
+
+        if native_direct_probe_disabled(input.env) {
+            fallback!("disabled");
+        }
+        if !input.rails_app {
+            fallback!("not_rails_app");
+        }
+        if !skip_db {
+            fallback!("complex_database_yml");
+        }
+
+        // Fail closed when dynamic-linker override env vars are present.
+        for (k, v) in effective_env_vars(input.env) {
+            if v.is_empty() {
+                continue;
+            }
+            if matches!(
+                k.as_str(),
+                "LD_PRELOAD"
+                    | "LD_LIBRARY_PATH"
+                    | "LD_AUDIT"
+                    | "LD_DYNAMIC_WEAK"
+                    | "LD_ORIGIN_PATH"
+                    | "LD_USE_LOAD_BIAS"
+            ) {
+                fallback!("ld_env_dirty");
+            }
+        }
+
+        let Some(ld_cache) = LdSoCache::load_default() else {
+            fallback!("ld_cache_parse");
+        };
+
+        let ruby_path = Path::new(&ruby_bin.canonical_path);
+        let Some(ruby_bin_dir) = ruby_path.parent() else {
+            fallback!("ruby_path_parent");
+        };
+        if ruby_bin_dir.file_name() != Some(OsStr::new("bin")) {
+            fallback!("ruby_not_in_bin");
+        }
+        let Some(ruby_prefix) = ruby_bin_dir.parent() else {
+            fallback!("ruby_prefix");
+        };
+        let Some(ruby_elf) = Elf64File::open(ruby_path, false) else {
+            fallback!("ruby_elf_parse");
+        };
+        let ruby_rpaths = ruby_elf.rpaths_refs();
+        let ruby_runpaths = ruby_elf.runpaths_refs();
+
+        // Resolve libruby.so if dynamically linked; otherwise read symbols from ruby itself.
+        let libruby_soname = ruby_elf
+            .needed
+            .iter()
+            .map(String::as_str)
+            .find(|s| s.starts_with("libruby.so") || s.starts_with("libruby-"));
+        let libruby_owned: Option<(PathBuf, Elf64File)> = if let Some(soname) = libruby_soname {
+            let Some(p) = resolve_soname(
+                soname,
+                ruby_bin_dir,
+                &ruby_rpaths,
+                &ruby_runpaths,
+                &ld_cache,
+            ) else {
+                fallback!("libruby_resolve");
+            };
+            let Some(e) = Elf64File::open(&p, true) else {
+                fallback!("libruby_elf_parse");
+            };
+            Some((p, e))
+        } else {
+            None
+        };
+        let ruby_sym_elf = if libruby_owned.is_none() {
+            match Elf64File::open(ruby_path, true) {
+                Some(e) => Some(e),
+                None => fallback!("ruby_sym_elf_parse"),
+            }
+        } else {
+            None
+        };
+        let sym_elf = libruby_owned
+            .as_ref()
+            .map(|(_, e)| e)
+            .or(ruby_sym_elf.as_ref())
+            .unwrap();
+
+        let Some(ver_sym) = sym_elf
+            .find_dynsym("ruby_version")
+            .filter(|s| s.sym_type() == STT_OBJECT)
+        else {
+            fallback!("sym_ruby_version");
+        };
+        let Some(ruby_version) = sym_elf.read_cstr_at_vaddr(ver_sym.st_value, 64) else {
+            fallback!("read_ruby_version");
+        };
+        if !is_dotted_version(&ruby_version, 3, 3) {
+            fallback!("bad_ruby_version");
+        }
+        let Some(pl_sym) = sym_elf
+            .find_dynsym("ruby_patchlevel")
+            .filter(|s| s.sym_type() == STT_OBJECT)
+        else {
+            fallback!("sym_ruby_patchlevel");
+        };
+        let Some(ruby_patchlevel) = sym_elf.read_i32_at_vaddr(pl_sym.st_value) else {
+            fallback!("read_ruby_patchlevel");
+        };
+        let Some(eng_sym) = sym_elf
+            .find_dynsym("ruby_engine")
+            .filter(|s| s.sym_type() == STT_OBJECT)
+        else {
+            fallback!("sym_ruby_engine");
+        };
+        let Some(ruby_engine) = sym_elf.read_cstr_at_vaddr(eng_sym.st_value, 64) else {
+            fallback!("read_ruby_engine");
+        };
+        if ruby_engine != "ruby" {
+            fallback!("non_mri_engine");
+        }
+        let Some(plat_sym) = sym_elf
+            .find_dynsym("ruby_platform")
+            .filter(|s| s.sym_type() == STT_OBJECT)
+        else {
+            fallback!("sym_ruby_platform");
+        };
+        let Some(ruby_platform) = sym_elf.read_cstr_at_vaddr(plat_sym.st_value, 128) else {
+            fallback!("read_ruby_platform");
+        };
+
+        let mut ver_parts = ruby_version.split('.');
+        let major = ver_parts.next()?;
+        let minor = ver_parts.next()?;
+        let teeny = ver_parts.next()?;
+        let api_ver = format!("{major}.{minor}.0");
+        let minor_ver = format!("{major}.{minor}");
+
+        let rbconfig_path = ruby_prefix
+            .join("lib")
+            .join("ruby")
+            .join(&api_ver)
+            .join(&ruby_platform)
+            .join("rbconfig.rb");
+        if !rbconfig_path.is_file() {
+            fallback!("rbconfig_missing");
+        }
+        let Some(rbcfg) = ParsedRbConfig::parse(&rbconfig_path) else {
+            fallback!("rbconfig_parse");
+        };
+        let Some(cfg_major) = rbcfg.get_expanded("MAJOR") else {
+            fallback!("rbconfig_major");
+        };
+        let Some(cfg_minor) = rbcfg.get_expanded("MINOR") else {
+            fallback!("rbconfig_minor");
+        };
+        let Some(cfg_teeny) = rbcfg.get_expanded("TEENY") else {
+            fallback!("rbconfig_teeny");
+        };
+        let Some(cfg_patchlevel) = rbcfg.get_expanded("PATCHLEVEL") else {
+            fallback!("rbconfig_patchlevel");
+        };
+        let Some(arch) = rbcfg.get_expanded("arch") else {
+            fallback!("rbconfig_arch");
+        };
+        let Some(host_cpu) = rbcfg.get_expanded("host_cpu") else {
+            fallback!("rbconfig_host_cpu");
+        };
+        let Some(host_os) = rbcfg.get_expanded("host_os") else {
+            fallback!("rbconfig_host_os");
+        };
+        let Some(cfg_api_ver) = rbcfg.get_expanded("ruby_version") else {
+            fallback!("rbconfig_api_ver");
+        };
+        let Some(rubylibprefix) = rbcfg.get_expanded("rubylibprefix") else {
+            fallback!("rbconfig_rubylibprefix");
+        };
+        let Some(rubyarchdir) = rbcfg.get_expanded("rubyarchdir") else {
+            fallback!("rbconfig_rubyarchdir");
+        };
+        let Some(libdir) = rbcfg.get_expanded("libdir") else {
+            fallback!("rbconfig_libdir");
+        };
+        let Some(libruby_cfg_name) = rbcfg.get_expanded("LIBRUBY") else {
+            fallback!("rbconfig_libruby");
+        };
+        let Some(enable_shared) = rbcfg.get_expanded("ENABLE_SHARED") else {
+            fallback!("rbconfig_enable_shared");
+        };
+        let Some(ruby_search_path) = rbcfg.get_expanded("RUBY_SEARCH_PATH") else {
+            fallback!("rbconfig_search_path");
+        };
+
+        // Cross-check ELF symbols against rbconfig.rb.
+        if cfg_major != major
+            || cfg_minor != minor
+            || cfg_teeny != teeny
+            || cfg_patchlevel.parse::<i32>().ok() != Some(ruby_patchlevel)
+            || arch != ruby_platform
+            || cfg_api_ver != api_ver
+            || !ruby_search_path.is_empty()
+            || rubylibprefix.is_empty()
+            || rubyarchdir.is_empty()
+        {
+            fallback!("rbconfig_mismatch");
+        }
+        let shared_yes = enable_shared == "yes";
+        if shared_yes != libruby_owned.is_some() {
+            fallback!("enable_shared_mismatch");
+        }
+        if let Some((ref lr_canon, _)) = libruby_owned {
+            let cfg_lr = Path::new(&libdir).join(&libruby_cfg_name);
+            let Ok(cfg_lr_canon) = std::fs::canonicalize(&cfg_lr) else {
+                fallback!("cfg_libruby_canon");
+            };
+            if &cfg_lr_canon != lr_canon {
+                fallback!("cfg_libruby_mismatch");
+            }
+        }
+
+        let default_gem_dir = Path::new(&rubylibprefix)
+            .join("gems")
+            .join(&api_ver)
+            .to_string_lossy()
+            .into_owned();
+
+        // Inspect psych.so -> libyaml for yamlVersion.
+        let psych_path = Path::new(&rubyarchdir).join("psych.so");
+        if !psych_path.is_file() {
+            fallback!("psych_missing");
+        }
+        let Ok(psych_canon) = std::fs::canonicalize(&psych_path) else {
+            fallback!("psych_canon");
+        };
+        let Some(psych_elf) = Elf64File::open(&psych_canon, false) else {
+            fallback!("psych_elf_parse");
+        };
+        let psych_rpaths = psych_elf.rpaths_refs();
+        let psych_runpaths = psych_elf.runpaths_refs();
+        let Some(yaml_soname) = psych_elf
+            .needed
+            .iter()
+            .map(String::as_str)
+            .find(|s| s.starts_with("libyaml-") || s.starts_with("libyaml.so"))
+        else {
+            fallback!("psych_no_libyaml");
+        };
+        let Some(yaml_path) = resolve_soname(
+            yaml_soname,
+            psych_canon.parent().unwrap_or_else(|| Path::new("/")),
+            &psych_rpaths,
+            &psych_runpaths,
+            &ld_cache,
+        ) else {
+            fallback!("libyaml_resolve");
+        };
+        let Some(yaml_elf) = Elf64File::open(&yaml_path, true) else {
+            fallback!("libyaml_elf_parse");
+        };
+        let Some(yvs_sym) = yaml_elf
+            .find_dynsym("yaml_get_version_string")
+            .filter(|s| s.sym_type() == STT_FUNC)
+        else {
+            fallback!("libyaml_sym");
+        };
+        let Some(yaml_ver) = yaml_elf.read_x86_64_lea_rip_ret_cstr(yvs_sym.st_value) else {
+            fallback!("libyaml_decode");
+        };
+        if !is_dotted_version(&yaml_ver, 3, 3) {
+            fallback!("libyaml_bad_ver");
+        }
+        if let Some(yv_sym) = yaml_elf
+            .find_dynsym("yaml_get_version")
+            .filter(|s| s.sym_type() == STT_FUNC)
+            && let Some((maj, min, pat)) = yaml_elf.read_x86_64_yaml_get_version(yv_sym.st_value)
+            && format!("{maj}.{min}.{pat}") != yaml_ver
+        {
+            fallback!("libyaml_ver_mismatch");
+        }
+
+        // Inspect sqlite3_native.so when sqlite3 is autorequired.
+        let mut sqlite_version: Option<String> = None;
+        let mut sqlite_loaded_full_name: Option<String> = None;
+        let mut sqlite_so_paths: Vec<PathBuf> = Vec::new();
+        type DynMeta = (
+            Option<String>,
+            Option<String>,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+        );
+        let mut sqlite_so_meta: Option<(PathBuf, DynMeta)> = None;
+        let mut precomputed_sha256s: BTreeMap<String, String> = BTreeMap::new();
+        let mut precomputed_stats: BTreeMap<String, StatFingerprint> = BTreeMap::new();
+        if sqlite_autoreq {
+            let Some((sqlite_root, found_fn)) = locate_sqlite_gem_root(
+                bundle_cfg,
+                &api_ver,
+                &default_gem_dir,
+                sqlite_candidates,
+                input.env,
+            ) else {
+                fallback!("sqlite_gem_missing");
+            };
+            let rb_path = sqlite_root
+                .join("gems")
+                .join(&found_fn)
+                .join("lib")
+                .join("sqlite3.rb");
+            let Ok(rb_src) = std::fs::read_to_string(&rb_path) else {
+                fallback!("sqlite_rb_read");
+            };
+            if !is_standard_sqlite_loader(&rb_src) {
+                fallback!("sqlite_nonstandard_loader");
+            }
+            let Some(so_raw) =
+                resolve_sqlite_native_so(&sqlite_root, &found_fn, &arch, &api_ver, &minor_ver)
+            else {
+                fallback!("sqlite_so_missing");
+            };
+            let Ok(so_canon) = std::fs::canonicalize(&so_raw) else {
+                fallback!("sqlite_so_canon");
+            };
+            let Ok(so_bytes) = std::fs::read(&so_canon) else {
+                fallback!("sqlite_so_read");
+            };
+            let Some(so_elf) = Elf64::parse(&so_bytes) else {
+                fallback!("sqlite_so_elf_parse");
+            };
+            if so_elf.any_dynsym_name(|n| n.contains("ffi_call") || n.contains("FFI")) {
+                fallback!("sqlite_ffi_symbol");
+            }
+            let ver_str = if let Some(ls_soname) = so_elf
+                .needed
+                .iter()
+                .copied()
+                .find(|s| s.starts_with("libsqlite3.so"))
+            {
+                let Some(ls_path) = resolve_soname(
+                    ls_soname,
+                    so_canon.parent().unwrap_or_else(|| Path::new("/")),
+                    &so_elf.rpaths,
+                    &so_elf.runpaths,
+                    &ld_cache,
+                ) else {
+                    fallback!("libsqlite3_resolve");
+                };
+                let Some(ls_elf) = Elf64File::open(&ls_path, true) else {
+                    fallback!("libsqlite3_elf_parse");
+                };
+                let v = ls_elf
+                    .find_dynsym("sqlite3_version")
+                    .and_then(|s| ls_elf.read_cstr_at_vaddr(s.st_value, 64))
+                    .or_else(|| {
+                        ls_elf
+                            .find_dynsym("sqlite3_libversion")
+                            .and_then(|s| ls_elf.read_x86_64_lea_rip_ret_cstr(s.st_value))
+                    });
+                let Some(v) = v else {
+                    fallback!("libsqlite3_ver_decode");
+                };
+                v
+            } else {
+                let Some(v) = so_elf.read_static_sqlite_loaded_version() else {
+                    fallback!("sqlite_static_ver_decode");
+                };
+                v.to_owned()
+            };
+            if !is_dotted_version(&ver_str, 3, 4) {
+                fallback!("sqlite_bad_ver");
+            }
+            // Reuse already-read sqlite3_native.so bytes for SHA-256 + stat so
+            // cache building doesn't read the 1–2 MiB native extension twice.
+            if let Some(st) = stat_fingerprint(&so_canon) {
+                let sha = hex::encode(Sha256::digest(&so_bytes));
+                let canon_s = so_canon.to_string_lossy().into_owned();
+                precomputed_sha256s.insert(canon_s.clone(), sha.clone());
+                precomputed_stats.insert(canon_s, st.clone());
+                if so_raw != so_canon {
+                    let raw_s = so_raw.to_string_lossy().into_owned();
+                    precomputed_sha256s.insert(raw_s.clone(), sha);
+                    precomputed_stats.insert(raw_s, st);
+                }
+            }
+            sqlite_version = Some(ver_str);
+            sqlite_loaded_full_name = Some(found_fn);
+            sqlite_so_paths.push(so_canon.clone());
+            if so_raw != so_canon {
+                sqlite_so_paths.push(so_raw);
+            }
+            sqlite_so_meta = Some((
+                so_canon,
+                (
+                    so_elf.interp.map(str::to_owned),
+                    so_elf.soname.map(str::to_owned),
+                    so_elf.needed.iter().map(|s| (*s).to_owned()).collect(),
+                    so_elf.rpaths.iter().map(|s| (*s).to_owned()).collect(),
+                    so_elf.runpaths.iter().map(|s| (*s).to_owned()).collect(),
+                ),
+            ));
+        }
+
+        // Collect complete transitive DT_NEEDED + PT_INTERP + boot extensions for ext_files.
+        let mut ext_set: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut loaded_sonames: BTreeSet<String> = BTreeSet::new();
+        let mut queue: VecDeque<PathBuf> = VecDeque::new();
+
+        let enqueue_lib = |p: PathBuf,
+                           ext_set: &mut BTreeSet<PathBuf>,
+                           visited: &mut BTreeSet<PathBuf>,
+                           queue: &mut VecDeque<PathBuf>| {
+            ext_set.insert(p.clone());
+            if visited.insert(p.clone()) {
+                queue.push_back(p);
+            }
+        };
+
+        // Seed from ruby executable (do not include ruby binary itself in ext_files).
+        if let Some(ref interp) = ruby_elf.interp {
+            let ip = Path::new(interp);
+            if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
+                loaded_sonames.insert(name.to_owned());
+            }
+            if ip.is_file()
+                && let Ok(ic) = std::fs::canonicalize(ip)
+            {
+                ext_set.insert(ic);
+            }
+        }
+        if let Some((_, ref le)) = libruby_owned
+            && let Some(ref sn) = le.soname
+        {
+            loaded_sonames.insert(sn.clone());
+        }
+        for soname in &ruby_elf.needed {
+            if soname.starts_with("linux-vdso.so") {
+                continue;
+            }
+            let Some(resolved) = resolve_soname(
+                soname,
+                ruby_bin_dir,
+                &ruby_rpaths,
+                &ruby_runpaths,
+                &ld_cache,
+            ) else {
+                fallback!("ruby_needed_resolve");
+            };
+            loaded_sonames.insert(soname.clone());
+            enqueue_lib(resolved, &mut ext_set, &mut visited, &mut queue);
+        }
+
+        // Boot encoding extensions + psych.so + sqlite3_native.so.
+        for boot_ext in [
+            Path::new(&rubyarchdir).join("enc").join("encdb.so"),
+            Path::new(&rubyarchdir)
+                .join("enc")
+                .join("trans")
+                .join("transdb.so"),
+        ] {
+            if boot_ext.is_file()
+                && let Ok(canon) = std::fs::canonicalize(&boot_ext)
+            {
+                enqueue_lib(canon, &mut ext_set, &mut visited, &mut queue);
+            }
+        }
+        enqueue_lib(psych_canon.clone(), &mut ext_set, &mut visited, &mut queue);
+        for sp in &sqlite_so_paths {
+            ext_set.insert(sp.clone());
+        }
+        if let Some((ref sc, _)) = sqlite_so_meta
+            && visited.insert(sc.clone())
+        {
+            queue.push_back(sc.clone());
+        }
+
+        // Reuse already-parsed ELF dynamic metadata for libruby, psych, libyaml, sqlite3_native.
+        let mut mem_meta: HashMap<PathBuf, DynMeta> = HashMap::new();
+        if let Some((p, e)) = libruby_owned {
+            mem_meta.insert(p, (e.interp, e.soname, e.needed, e.rpaths, e.runpaths));
+        }
+        mem_meta.insert(
+            psych_canon,
+            (
+                psych_elf.interp,
+                psych_elf.soname,
+                psych_elf.needed,
+                psych_elf.rpaths,
+                psych_elf.runpaths,
+            ),
+        );
+        mem_meta.insert(
+            yaml_path,
+            (
+                yaml_elf.interp,
+                yaml_elf.soname,
+                yaml_elf.needed,
+                yaml_elf.rpaths,
+                yaml_elf.runpaths,
+            ),
+        );
+        if let Some((p, meta)) = sqlite_so_meta {
+            mem_meta.insert(p, meta);
+        }
+
+        while let Some(cur_path) = queue.pop_front() {
+            let (interp, soname, needed, rpaths, runpaths) =
+                if let Some(m) = mem_meta.remove(&cur_path) {
+                    m
+                } else {
+                    let Some(e) = Elf64File::open(&cur_path, false) else {
+                        fallback!("dep_elf_parse");
+                    };
+                    (e.interp, e.soname, e.needed, e.rpaths, e.runpaths)
+                };
+            if let Some(sn) = soname {
+                loaded_sonames.insert(sn);
+            }
+            if let Some(ref interp) = interp {
+                let ip = Path::new(interp);
+                if let Some(name) = ip.file_name().and_then(|s| s.to_str()) {
+                    loaded_sonames.insert(name.to_owned());
+                }
+                if ip.is_file()
+                    && let Ok(ic) = std::fs::canonicalize(ip)
+                {
+                    ext_set.insert(ic);
+                }
+            }
+            let origin = cur_path.parent().unwrap_or_else(|| Path::new("/"));
+            let rpaths_refs: Vec<&str> = rpaths.iter().map(String::as_str).collect();
+            let runpaths_refs: Vec<&str> = runpaths.iter().map(String::as_str).collect();
+            for dep_soname in &needed {
+                if dep_soname.starts_with("linux-vdso.so") || loaded_sonames.contains(dep_soname) {
+                    continue;
+                }
+                let Some(resolved) =
+                    resolve_soname(dep_soname, origin, &rpaths_refs, &runpaths_refs, &ld_cache)
+                else {
+                    fallback!("dep_needed_resolve");
+                };
+                loaded_sonames.insert(dep_soname.clone());
+                enqueue_lib(resolved, &mut ext_set, &mut visited, &mut queue);
+            }
+        }
+
+        let ext_files: Vec<String> = ext_set
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+
+        vci_core::record!(_s, "outcome", "hit_elf");
+        Some(DirectRubyOutput {
+            ruby_version: ruby_version.clone(),
+            ruby_patchlevel: i64::from(ruby_patchlevel),
+            ruby_engine,
+            ruby_engine_version: ruby_version,
+            platform: ruby_platform,
+            arch,
+            host_cpu,
+            host_os,
+            ruby_api_version: api_ver,
+            default_gem_dir,
+            encoding: "UTF-8/UTF-8".to_owned(),
+            yaml_version: Some(yaml_ver),
+            sqlite_version,
+            sqlite_loaded_full_name,
+            db_adapters: String::new(),
+            ext_files,
+            precomputed_sha256s,
+            precomputed_stats,
+        })
+    }
+}
+
+fn try_native_direct_ruby(
+    input: &DirectProbeInput<'_>,
+    ruby_bin: &NativeBinaryIdentity,
+    bundle_cfg: &BundleConfig,
+    sqlite_autoreq: bool,
+    sqlite_candidates: &str,
+    skip_db: bool,
+) -> Option<DirectRubyOutput> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        native_ruby_elf::try_probe(
+            input,
+            ruby_bin,
+            bundle_cfg,
+            sqlite_autoreq,
+            sqlite_candidates,
+            skip_db,
+        )
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = (
+            input,
+            ruby_bin,
+            bundle_cfg,
+            sqlite_autoreq,
+            sqlite_candidates,
+            skip_db,
+        );
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn obtain_direct_ruby_output(
+    input: &DirectProbeInput<'_>,
+    ruby_bin: &NativeBinaryIdentity,
+    bundle_cfg: &BundleConfig,
+    sqlite_autoreq: bool,
+    sqlite_candidates: &str,
+    ar_ver: &str,
+    skip_db: bool,
+) -> Option<DirectRubyOutput> {
+    if let Some(native) = try_native_direct_ruby(
+        input,
+        ruby_bin,
+        bundle_cfg,
+        sqlite_autoreq,
+        sqlite_candidates,
+        skip_db,
+    ) {
+        return Some(native);
+    }
+    run_direct_ruby_inner(
+        input,
+        bundle_cfg,
+        sqlite_autoreq,
+        sqlite_candidates,
+        ar_ver,
+        skip_db,
+    )
+}
+
 fn run_direct_ruby_cached(
     input: &DirectProbeInput<'_>,
     ruby_bin: &NativeBinaryIdentity,
@@ -4213,8 +6138,9 @@ fn run_direct_ruby_cached(
     };
 
     if probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE") {
-        let out = run_direct_ruby_inner(
+        let out = obtain_direct_ruby_output(
             input,
+            ruby_bin,
             bundle_cfg,
             sqlite_autoreq,
             sqlite_candidates,
@@ -4323,8 +6249,9 @@ fn run_direct_ruby_cached(
         }
         // Fail-closed: if the shared entry did not verify for this project's
         // bundle/files (or the owner failed), probe this project independently.
-        let out = run_direct_ruby_inner(
+        let out = obtain_direct_ruby_output(
             input,
+            ruby_bin,
             bundle_cfg,
             sqlite_autoreq,
             sqlite_candidates,
@@ -4353,8 +6280,9 @@ fn run_direct_ruby_cached(
         return Some(apply_db(hit));
     }
 
-    let Some(mut out) = run_direct_ruby_inner(
+    let Some(mut out) = obtain_direct_ruby_output(
         input,
+        ruby_bin,
         bundle_cfg,
         sqlite_autoreq,
         sqlite_candidates,
@@ -6658,5 +8586,283 @@ test:
             assert_eq!(a.deps.spec_files, b.deps.spec_files);
             assert_eq!(a.deps.ext_files, b.deps.ext_files);
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn native_direct_ruby_matches_ruby_subprocess_parity_and_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let proj = base.join("app");
+        std::fs::create_dir_all(proj.join("config")).unwrap();
+        let gemfile = proj.join("Gemfile");
+        let loaded = proj.join("vci_probe.rb");
+        std::fs::write(&gemfile, b"source 'https://rubygems.org'\ngem 'rails'\n").unwrap();
+        std::fs::write(&loaded, b"# probe\n").unwrap();
+
+        let base_vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.to_string_lossy().as_ref(),
+                    "VCI_RAILS_NATIVE_PROBE"
+                        | "LD_PRELOAD"
+                        | "LD_LIBRARY_PATH"
+                        | "LD_AUDIT"
+                        | "LD_DYNAMIC_WEAK"
+                        | "LD_ORIGIN_PATH"
+                        | "LD_USE_LOAD_BIAS"
+                )
+            })
+            .collect();
+        let env: ChildEnv = Some(base_vars.clone());
+        let Some(ruby_bin) = resolve_native_executable(OsStr::new("ruby"), &env) else {
+            return;
+        };
+        let input = DirectProbeInput {
+            ruby: OsStr::new("ruby"),
+            project_dir: &proj,
+            raw_project_dir: &proj,
+            repo_root: &base,
+            gemfile: &gemfile,
+            loaded: &loaded,
+            rails_app: true,
+            env: &env,
+        };
+        let bundle_cfg = BundleConfig {
+            path: None,
+            isolated: false,
+        };
+
+        let ruby_out =
+            run_direct_ruby_inner(&input, &bundle_cfg, false, "", "8.1.3.1", true).unwrap();
+        let standard_cruby = ruby_out.ruby_engine == "ruby"
+            && Path::new(&ruby_bin.canonical_path)
+                .parent()
+                .filter(|p| p.file_name() == Some(OsStr::new("bin")))
+                .and_then(Path::parent)
+                .is_some_and(|prefix| {
+                    prefix
+                        .join("lib")
+                        .join("ruby")
+                        .join(&ruby_out.ruby_api_version)
+                        .join(&ruby_out.platform)
+                        .join("rbconfig.rb")
+                        .is_file()
+                });
+        let native_opt = try_native_direct_ruby(&input, &ruby_bin, &bundle_cfg, false, "", true);
+        if standard_cruby {
+            assert!(
+                native_opt.is_some(),
+                "expected native ELF probe to hit on standard CRuby at {}",
+                ruby_bin.canonical_path
+            );
+        }
+        if let Some(native_out) = native_opt {
+            assert_eq!(native_out.ruby_version, ruby_out.ruby_version);
+            assert_eq!(native_out.ruby_patchlevel, ruby_out.ruby_patchlevel);
+            assert_eq!(native_out.ruby_engine, ruby_out.ruby_engine);
+            assert_eq!(native_out.ruby_engine_version, ruby_out.ruby_engine_version);
+            assert_eq!(native_out.platform, ruby_out.platform);
+            assert_eq!(native_out.arch, ruby_out.arch);
+            assert_eq!(native_out.host_cpu, ruby_out.host_cpu);
+            assert_eq!(native_out.host_os, ruby_out.host_os);
+            assert_eq!(native_out.ruby_api_version, ruby_out.ruby_api_version);
+            assert_eq!(native_out.default_gem_dir, ruby_out.default_gem_dir);
+            assert_eq!(native_out.encoding, ruby_out.encoding);
+            assert_eq!(native_out.yaml_version, ruby_out.yaml_version);
+            assert_eq!(native_out.sqlite_version, ruby_out.sqlite_version);
+            assert_eq!(
+                native_out.sqlite_loaded_full_name,
+                ruby_out.sqlite_loaded_full_name
+            );
+            assert_eq!(native_out.db_adapters, ruby_out.db_adapters);
+            // Every .so that the Ruby subprocess loaded must also be tracked by
+            // the native probe (exact set equality on standard glibc builds).
+            for ext in &ruby_out.ext_files {
+                assert!(
+                    native_out.ext_files.contains(ext),
+                    "native ext_files missing {ext}; got {:?}",
+                    native_out.ext_files
+                );
+            }
+        }
+
+        // Fail-closed guards: disabled env, LD_PRELOAD, LD_LIBRARY_PATH, !rails_app, !skip_db.
+        for (k, v) in [
+            (NATIVE_DIRECT_PROBE_ENV, "0"),
+            (NATIVE_DIRECT_PROBE_ENV, "false"),
+            ("LD_PRELOAD", "/tmp/nonexistent.so"),
+            ("LD_LIBRARY_PATH", "/tmp"),
+        ] {
+            let mut vars = base_vars.clone();
+            vars.push((k.into(), v.into()));
+            let dirty_env: ChildEnv = Some(vars);
+            let dirty_input = DirectProbeInput {
+                env: &dirty_env,
+                ..input
+            };
+            assert!(
+                try_native_direct_ruby(&dirty_input, &ruby_bin, &bundle_cfg, false, "", true)
+                    .is_none(),
+                "expected fail-closed None for {k}={v}"
+            );
+        }
+        let plain_input = DirectProbeInput {
+            rails_app: false,
+            ..input
+        };
+        assert!(
+            try_native_direct_ruby(&plain_input, &ruby_bin, &bundle_cfg, false, "", true).is_none()
+        );
+        assert!(try_native_direct_ruby(&input, &ruby_bin, &bundle_cfg, false, "", false).is_none());
+
+        // Full light-probe parity on demo/rails-app & demo/rspec-app when bundled.
+        let repo_root = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let probe_rb = repo_root.join("ruby/vci-collector/vci_probe.rb");
+        for rel in ["demo/rails-app", "demo/rspec-app"] {
+            let app = repo_root.join(rel);
+            if !app.join("vendor/bundle").is_dir() {
+                continue;
+            }
+            let gf = app.join("Gemfile");
+            let mut vars_native = base_vars.clone();
+            vars_native.push(("VCI_RAILS_PROBE_CACHE".into(), "0".into()));
+            let env_native: ChildEnv = Some(vars_native);
+            let mut vars_ruby = base_vars.clone();
+            vars_ruby.push(("VCI_RAILS_PROBE_CACHE".into(), "0".into()));
+            vars_ruby.push((NATIVE_DIRECT_PROBE_ENV.into(), "0".into()));
+            let env_ruby: ChildEnv = Some(vars_ruby);
+
+            let inp_n = DirectProbeInput {
+                ruby: OsStr::new("ruby"),
+                project_dir: &app,
+                raw_project_dir: &app,
+                repo_root: &repo_root,
+                gemfile: &gf,
+                loaded: &probe_rb,
+                rails_app: true,
+                env: &env_native,
+            };
+            let inp_r = DirectProbeInput {
+                env: &env_ruby,
+                ..inp_n
+            };
+            let out_n = try_direct_ruby_light_probe(&inp_n).expect("native direct probe");
+            let out_r = try_direct_ruby_light_probe(&inp_r).expect("ruby direct probe");
+            assert_eq!(
+                out_n.probe_line, out_r.probe_line,
+                "probe_line parity on {rel}"
+            );
+            assert_eq!(out_n.deps.spec_files, out_r.deps.spec_files);
+            assert_eq!(out_n.deps.ext_files, out_r.deps.ext_files);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn native_elf_rbconfig_ld_cache_and_sqlite_loader_fail_closed() {
+        use native_ruby_elf::{Elf64, LdSoCache, ParsedRbConfig, is_standard_sqlite_loader};
+
+        // Elf64::parse rejects empty, non-ELF, wrong class/endian/machine.
+        assert!(Elf64::parse(b"").is_none());
+        assert!(Elf64::parse(&[0u8; 64]).is_none());
+        let mut bad_arch = vec![0u8; 128];
+        bad_arch[0..4].copy_from_slice(b"\x7fELF");
+        bad_arch[4] = 2;
+        bad_arch[5] = 1;
+        bad_arch[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        assert!(Elf64::parse(&bad_arch).is_none());
+
+        // LdSoCache::parse handles new-only format and marks glibc-hwcaps entries ambiguous.
+        let mut cache_buf = Vec::new();
+        cache_buf.extend_from_slice(b"glibc-ld.so.cache1.1");
+        cache_buf.extend_from_slice(&2u32.to_le_bytes()); // nlibs
+        cache_buf.extend_from_slice(&64u32.to_le_bytes()); // len_strings
+        cache_buf.extend_from_slice(&[0u8; 20]); // flags/unused/ext_off/unused
+        let str_base = 48 + 2 * 24;
+        let s_key1 = b"libfoo.so.1\0";
+        let s_val1 = b"/usr/lib/libfoo.so.1\0";
+        let s_key2 = b"libbar.so.1\0";
+        let s_val2 = b"/usr/lib/x86-64-v3/libbar.so.1\0";
+        let k1 = str_base as u32;
+        let v1 = k1 + s_key1.len() as u32;
+        let k2 = v1 + s_val1.len() as u32;
+        let v2 = k2 + s_key2.len() as u32;
+        // Entry 1: plain x86_64 libc6 entry (hwcap = 0)
+        cache_buf.extend_from_slice(&0x0303u32.to_le_bytes());
+        cache_buf.extend_from_slice(&k1.to_le_bytes());
+        cache_buf.extend_from_slice(&v1.to_le_bytes());
+        cache_buf.extend_from_slice(&0u32.to_le_bytes());
+        cache_buf.extend_from_slice(&0u64.to_le_bytes());
+        // Entry 2: glibc-hwcaps entry (bit 62 set)
+        cache_buf.extend_from_slice(&0x0303u32.to_le_bytes());
+        cache_buf.extend_from_slice(&k2.to_le_bytes());
+        cache_buf.extend_from_slice(&v2.to_le_bytes());
+        cache_buf.extend_from_slice(&0u32.to_le_bytes());
+        cache_buf.extend_from_slice(&(1u64 << 62).to_le_bytes());
+        cache_buf.extend_from_slice(s_key1);
+        cache_buf.extend_from_slice(s_val1);
+        cache_buf.extend_from_slice(s_key2);
+        cache_buf.extend_from_slice(s_val2);
+        let parsed = LdSoCache::parse(&cache_buf).expect("parse synthetic ld.so.cache");
+        assert_eq!(
+            parsed.lookup("libfoo.so.1"),
+            Some(Some(Path::new("/usr/lib/libfoo.so.1")))
+        );
+        assert_eq!(parsed.lookup("libbar.so.1"), Some(None));
+        assert_eq!(parsed.lookup("libmissing.so.1"), None);
+
+        // ParsedRbConfig: valid expansion and fail-closed on interpolation / missing markers.
+        let tmp = tempfile::tempdir().unwrap();
+        let arch_dir = tmp.path().join("lib/ruby/3.4.0/x86_64-linux");
+        std::fs::create_dir_all(&arch_dir).unwrap();
+        let rbcfg_path = arch_dir.join("rbconfig.rb");
+        std::fs::write(
+            &rbcfg_path,
+            r##"module RbConfig
+  TOPDIR = File.dirname(__FILE__).chomp!("/lib/ruby/3.4.0/x86_64-linux")
+  CONFIG = {}
+  CONFIG["DESTDIR"] = DESTDIR
+  CONFIG["prefix"] = (TOPDIR || DESTDIR + "/fallback")
+  CONFIG["exec_prefix"] = "$(prefix)"
+  CONFIG["libdir"] = "$(exec_prefix)/lib"
+  CONFIG["RUBY_BASE_NAME"] = "ruby"
+  CONFIG["rubylibprefix"] = "$(libdir)/$(RUBY_BASE_NAME)"
+  CONFIG["DYNAMIC"] = "#{ENV['X']}"
+  CONFIG["SUB"] = "$(libdir:lib=lib64)"
+  MAKEFILE_CONFIG = {}
+end
+"##,
+        )
+        .unwrap();
+        let cfg = ParsedRbConfig::parse(&rbcfg_path).expect("parse rbconfig");
+        assert_eq!(
+            cfg.get_expanded("rubylibprefix").as_deref(),
+            Some(tmp.path().join("lib/ruby").to_string_lossy().as_ref())
+        );
+        assert!(cfg.get_expanded("DYNAMIC").is_none());
+        assert!(cfg.get_expanded("SUB").is_none());
+
+        // is_standard_sqlite_loader: accepts standard sqlite3.rb, rejects FFI/unknown require.
+        assert!(is_standard_sqlite_loader(
+            "# comment with FFI\nbegin\n  RUBY_VERSION =~ /(\\d+\\.\\d+)/\n  require \"sqlite3/#{$1}/sqlite3_native\"\nrescue LoadError\n  require 'sqlite3/sqlite3_native'\nend\nrequire 'sqlite3/database'\n"
+        ));
+        assert!(!is_standard_sqlite_loader(
+            "require 'sqlite3/sqlite3_native'\nrequire 'ffi'\n"
+        ));
+        assert!(!is_standard_sqlite_loader(
+            "require 'sqlite3/sqlite3_native'\nFFI::DynamicLibrary.open('x')\n"
+        ));
+        assert!(!is_standard_sqlite_loader(
+            "require 'sqlite3/sqlite3_native'\nSQLITE_LOADED_VERSION = '9.9.9'\n"
+        ));
+        assert!(!is_standard_sqlite_loader(
+            "require 'sqlite3/sqlite3_native'\nrequire dynamic_path\n"
+        ));
     }
 }

@@ -1572,7 +1572,16 @@ module VciCollector
     # --- require / load ------------------------------------------------
 
     def relative_feature?(f)
-      !(f.start_with?("/") || f.start_with?("./") || f.start_with?("../") || f.start_with?("~"))
+      b = f.getbyte(0)
+      return true if b != 47 && b != 46 && b != 126
+      return false if b == 47 || b == 126
+      !(f.start_with?("./") || f.start_with?("../"))
+    end
+
+    def snapshot_load_path
+      lp = $LOAD_PATH
+      prev = @lp_prev_raw
+      prev && @lp_prev_size == lp.size && prev == lp ? prev : lp.dup
     end
 
     ASCII_UPPER_RE = /[A-Z]/
@@ -2095,7 +2104,7 @@ module VciCollector
         if !@fast_bundle_handled && f == "bundler/setup"
           if FAST_BUNDLE_PATH && !FAST_BUNDLE_PATH.empty?
             @fast_bundle_handled = true
-            lp_raw = relative_feature?(f) ? $LOAD_PATH.dup : nil
+            lp_raw = relative_feature?(f) ? snapshot_load_path : nil
             if (hit = FastBundle.try_apply!(FAST_BUNDLE_PATH))
               lookup(f, hit, lp_raw) if lp_raw
               after_require
@@ -2104,7 +2113,7 @@ module VciCollector
           elsif FAST_BUNDLE_WRITE && !FAST_BUNDLE_WRITE.empty?
             @fast_bundle_handled = true
             pre = FastBundle.snapshot_before
-            lp_raw = relative_feature?(f) ? $LOAD_PATH.dup : nil
+            lp_raw = relative_feature?(f) ? snapshot_load_path : nil
             n = $LOADED_FEATURES.size
             r = Profile::ON ? Profile.require { yield } : yield
             if r
@@ -2118,7 +2127,7 @@ module VciCollector
             return r
           end
         end
-        lp_raw = f && relative_feature?(f) ? $LOAD_PATH.dup : nil
+        lp_raw = f && relative_feature?(f) ? snapshot_load_path : nil
         n = $LOADED_FEATURES.size
         r = Profile::ON ? Profile.require { yield } : yield
         if r
@@ -4652,7 +4661,15 @@ module VciCollector
         inflight = []
         share_data_path = nil
         share_pid = nil
+        parent_warmed = false
         boot_probe_ok = !pending_share.nil?
+        complete_share = lambda do
+          return unless pending_share
+          pending_share[:f_done_r].close unless pending_share[:f_done_r].closed?
+          share_pid = finish_share_async(pending_share, warmed: parent_warmed)
+          share_data_path = pending_share[:data_path]
+          pending_share = nil
+        end
         reap_child = lambda do |cidx, cpid, cf|
           _, st = Process.wait2(cpid)
           results[cidx] = { id: cf, exit: st.exitstatus, ok: st.success? }
@@ -4662,7 +4679,7 @@ module VciCollector
             results[idx] = { id: f, why: why }
             next
           end
-          before = tmp_entries
+          before = idx < files.size - 1 ? tmp_entries : nil
           disconnect
           pipeline = (pending_share || boot_probe_ok || BOOT_PROBE_FILE.nil? || VciCollector.quiet { Real.file?(BOOT_PROBE_FILE) }) &&
                      (ZYGOTE.nil? || !Zygote.on?) && idx < files.size - 1
@@ -4681,11 +4698,11 @@ module VciCollector
             return f
           end
           done_w.close if done_w
-          if pending_share
-            pending_share[:f_done_r].close
+          if pending_share && !parent_warmed
+            parent_warmed = true
             # Overlap Output.warm! + parent GC with share_pid and File #1 so
-            # Files #2..N inherit warmed caches and a swept, CoW-ready heap
-            # without adding parent GC latency before File #1.
+            # subsequent files inherit warmed caches and a swept, CoW-ready
+            # heap without adding parent GC latency before File #1.
             VciCollector.quiet { Output.warm!(warm_db_tasks: false) }
             case gc_mode_for_fork(files.size - 1)
             when :major
@@ -4695,11 +4712,15 @@ module VciCollector
             when :minor
               collect_garbage!(full_mark: false, immediate_sweep: true)
             end
-            share_pid = finish_share_async(pending_share, warmed: true)
-            share_data_path = pending_share[:data_path]
-            pending_share = nil
           end
           if done_r
+            while pending_share
+              ready, = VciCollector.quiet { IO.select([done_r, pending_share[:p_done_r]]) }
+              if ready&.include?(pending_share[:p_done_r])
+                complete_share.call
+              end
+              break if ready&.include?(done_r)
+            end
             sig = VciCollector.quiet { done_r.read(1) }
             done_r.close
             if sig == "D"
@@ -4710,13 +4731,16 @@ module VciCollector
           else
             reap_child.call(idx, pid, f)
           end
-          changed = tmp_cleanup(before)
-          unless changed.empty?
-            why = "the process of #{f} changed #{changed.first(3).join(", ")} in vci's temp directory, which the " \
-                  "files after it in the batch would see: they run on their own"
+          if before
+            changed = tmp_cleanup(before)
+            unless changed.empty?
+              why = "the process of #{f} changed #{changed.first(3).join(", ")} in vci's temp directory, which the " \
+                    "files after it in the batch would see: they run on their own"
+            end
           end
         end
         inflight.each { |cidx, cpid, cf| reap_child.call(cidx, cpid, cf) }
+        complete_share.call if pending_share
         if share_pid
           VciCollector.quiet { Process.wait2(share_pid) rescue nil }
         end
@@ -4867,7 +4891,8 @@ module VciCollector
         # Minitest's at_exit (registered by the driver) sets the exit status
         # only in the process that registered it, unless forks may.
         ::Minitest.allow_fork = true if defined?(::Minitest) && ::Minitest.respond_to?(:allow_fork=)
-        if EXPERIMENT.include?("nomajor") && ::GC.respond_to?(:config)
+        if !@worker && ::GC.respond_to?(:config) &&
+           VciCollector.quiet { ENV["VCI_RAILS_CHILD_FULL_GC"] }.to_s != "1"
           VciCollector.quiet { ::GC.config(rgengc_allow_full_mark: false) }
         end
         Profile.start!(id) if Profile::ON
@@ -9497,11 +9522,25 @@ module VciCollector
       t1 = clock.call
       split = own ? nil : Batch.split(lines)
       t2 = clock.call
-      require "digest/sha2"
+      hex_id = if defined?(::OpenSSL::Digest)
+                 ::OpenSSL::Digest.hexdigest("SHA256", VciCollector.test_id)
+               else
+                 require "digest/sha2"
+                 Digest::SHA256.hexdigest(VciCollector.test_id)
+               end
       sh = Batch.shard
-      name = "#{Digest::SHA256.hexdigest(VciCollector.test_id)}#{sh ? ".shard-#{sh[0]}" : ""}.jsonl"
-      File.open(File.join(OUT, name), "w") do |f|
-        (split || lines).each { |l| f.write(Json.dump(l), "\n") }
+      name = "#{hex_id}#{sh ? ".shard-#{sh[0]}" : ""}.jsonl"
+      out_lines = split || lines
+      buf = String.new(capacity: 32_768, encoding: Encoding::UTF_8)
+      File.open(File.join(OUT, name), "wb") do |f|
+        out_lines.each do |l|
+          Json.append_line(buf, l)
+          if buf.bytesize >= 32_768
+            f.write(buf)
+            buf.clear
+          end
+        end
+        f.write(buf) unless buf.empty?
       end
       t3 = clock.call
       # Each part's milliseconds (2.7.13: a vex file's output took 0.41 s
