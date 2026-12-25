@@ -1913,3 +1913,147 @@ fn warm_promised_reads_resolve_without_populating_full_snapshot_cache() {
         "Reader object/size lookups must not trigger full snapshot_keys()"
     );
 }
+
+/// Round 1 (`hydrate_units_choosing`) folds already-local fallback envelopes
+/// (downloaded into `.git/objects/pack` by `prefetch_ahead`) and `vci:object:*`
+/// rows into R1's single RW SQLite commit so Round 2 takes the RO fast path
+/// with zero RW commits/writes; meanwhile non-local unhinted rows stay
+/// `not_fetched()`, and external SQLite writes invalidate the hydrate cache.
+#[test]
+fn r1_folds_already_local_fallback_envelopes_so_r2_is_ro_noop_and_external_write_invalidates() {
+    use vci_core::ObjectKind;
+    use vci_git::KeyHint;
+
+    let w = lazy_world(1);
+    let rw = repo(&w.clones[0]);
+    let sw = AttestStore::new(&rw);
+
+    let r1 = hex64(0xe6);
+    let r2 = hex64(0xe7);
+    sw.put_manifest(&r1, &manifest("fold-one")).unwrap();
+    sw.put_manifest(&r2, &manifest("fold-two")).unwrap();
+    let obj_id = hex64(0xd6);
+    let obj_text = "ZjEtcm91bmQtb2JqZWN0LXBheWxvYWQ=".to_owned();
+    sw.put_objects(&[(ObjectKind::Hdr, obj_id.clone(), obj_text.clone())])
+        .unwrap();
+
+    // Unit A has two hinted envelopes (older + newer); both are downloaded by
+    // `prefetch_ahead`. Unit B is unhinted and stays absent from the local ODB.
+    let old_hint = KeyHint {
+        issued: 600,
+        tree: Some("1111111111111111".to_owned()),
+    };
+    let new_hint = KeyHint {
+        issued: 700,
+        tree: Some("2222222222222222".to_owned()),
+    };
+    sw.put_hinted(A, S1, &hex64(1), Some(&old_hint), &env("a-old", &r1))
+        .unwrap();
+    sw.put_hinted(A, S2, &hex64(2), Some(&new_hint), &env("a-new", &r2))
+        .unwrap();
+    sw.put(B, S1, &hex64(3), &env("b-unhinted", &r1)).unwrap();
+    assert_eq!(sw.push(Some("origin")).unwrap().status, PushStatus::Pushed);
+
+    let f = fresh_clone(&w, "r1-r2-fold");
+    let rf = repo(&f);
+    let sf = AttestStore::new(&rf);
+    assert!(sf.fetch(Some("origin")).unwrap().found);
+
+    // Cold prefetch brings both hinted envelopes of A, manifests, and object.
+    let pf = sf.prefetch_ahead().unwrap();
+    assert!(pf.error.is_none(), "{pf:?}");
+    assert!(pf.fetched >= 4, "{pf:?}");
+
+    // R1 chooses only A's newest envelope (issued == 700), yet folds A's older
+    // already-local hinted envelope and `vci:object:*` into the same RW commit.
+    let h1 = sf
+        .hydrate_units_choosing([A], |c| {
+            c.iter()
+                .enumerate()
+                .filter(|(_, e)| e.issued == Some(700))
+                .map(|(i, _)| i)
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(
+        (h1.resolved, h1.unresolved, h1.fetched),
+        (1, 0, 0),
+        "{h1:?}"
+    );
+
+    // Both envelopes of A are now readable without another hydration, while
+    // unhinted B was never downloaded and remains `not_fetched()`.
+    let a_after_r1 = sf.list(Some(A)).unwrap();
+    assert_eq!(a_after_r1.len(), 2);
+    assert!(
+        a_after_r1.iter().all(|e| e.error.is_none()),
+        "{a_after_r1:?}"
+    );
+    assert!(sf.list(Some(B)).unwrap()[0].not_fetched());
+
+    // Measure SQLite's header change counter + WAL size after R1.
+    let db_path = f.join(".git/git-meta.sqlite");
+    let wal_path = f.join(".git/git-meta.sqlite-wal");
+    let read_stamp = || -> (u32, u64) {
+        let mut buf = [0u8; 28];
+        use std::io::Read as _;
+        std::fs::File::open(&db_path)
+            .unwrap()
+            .read_exact(&mut buf)
+            .unwrap();
+        let cc = u32::from_be_bytes(buf[24..28].try_into().unwrap());
+        let wal_len = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+        (cc, wal_len)
+    };
+    let stamp_before_r2 = read_stamp();
+
+    // R2 asks for A's older envelope (issued == 600): must hit the RO fast path
+    // with zero RW commits (change counter and WAL length unchanged).
+    let h2 = sf
+        .hydrate_units_choosing([A], |c| {
+            c.iter()
+                .enumerate()
+                .filter(|(_, e)| e.issued == Some(600))
+                .map(|(i, _)| i)
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(
+        (h2.resolved, h2.unresolved, h2.fetched),
+        (0, 0, 0),
+        "{h2:?}"
+    );
+    assert_eq!(
+        read_stamp(),
+        stamp_before_r2,
+        "R2 must not open a RW SQLite commit when R1 already folded local envelopes"
+    );
+
+    // External-write invalidation: if an external connection marks A's older
+    // row promised again, the hydrate cache must detect the change and re-resolve it.
+    let ext = rusqlite::Connection::open(&db_path).unwrap();
+    let flipped = ext
+        .execute(
+            "UPDATE metadata SET is_promised = 1 WHERE key LIKE '%:258.1111111111111111'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(flipped, 1);
+    drop(ext);
+
+    let h3 = sf
+        .hydrate_units_choosing([A], |c| {
+            c.iter()
+                .enumerate()
+                .filter(|(_, e)| e.issued == Some(600))
+                .map(|(i, _)| i)
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(
+        (h3.resolved, h3.unresolved, h3.fetched),
+        (1, 0, 0),
+        "{h3:?}"
+    );
+    assert!(sf.list(Some(A)).unwrap().iter().all(|e| e.error.is_none()));
+}

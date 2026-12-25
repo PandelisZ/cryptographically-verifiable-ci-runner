@@ -2062,3 +2062,106 @@ fn incremental_push_after_delete_and_coalesced_fetch_preserve_parity() {
         .unwrap();
     assert_eq!(complete_b, 1);
 }
+
+/// Bulk removal (`>= 64` items) on an idle warm DB uses the staged copy-on-write
+/// batch path without WAL double-write, preserving exact removal order, 0 B WAL,
+/// `PRAGMA integrity_check == ok`, and clean fallback to in-place WAL when a
+/// concurrent reader holds the live database open.
+#[test]
+fn bulk_remove_staged_warm_batch_preserves_durability_zero_wal_and_concurrent_fallback() {
+    let (_t, root) = init_repo();
+    let r = repo(&root);
+    let st = AttestStore::new(&r);
+
+    // 1. Seed 150 envelopes in one batch and finish so the live DB is warm with 0 B WAL.
+    {
+        let b = st.batch().unwrap();
+        for i in 0..150u32 {
+            let unit = format!("tests/staged_{i:03}.test.ts");
+            st.put(
+                &unit,
+                S1,
+                &hex64(i as u8),
+                &env(&format!("v-{i}"), &hex64(0xe0)),
+            )
+            .unwrap();
+        }
+        assert!(b.finish().unwrap().is_empty());
+    }
+    let db_path = root.join(".git/git-meta.sqlite");
+    let wal_path = root.join(".git/git-meta.sqlite-wal");
+    let shm_path = root.join(".git/git-meta.sqlite-shm");
+    assert_eq!(std::fs::metadata(&wal_path).map_or(0, |m| m.len()), 0);
+
+    // 2. Idle bulk prune of 70 envelopes (>= 64) via `finish_and_compact`:
+    //    staged path publishes atomically with 0 B WAL, no `-shm`, integrity ok,
+    //    and exact `metadata_log` removal order.
+    let all = st.list(None).unwrap();
+    assert_eq!(all.len(), 150);
+    let doomed1: Vec<_> = all.iter().take(70).cloned().collect();
+    let expected_keys: Vec<String> = doomed1.iter().map(|e| e.key.clone()).collect();
+    {
+        let b = st.batch().unwrap();
+        let removed = st.remove_envelopes(doomed1).unwrap();
+        assert_eq!(removed.len(), 70);
+        let (warnings, _outcome) = b.finish_and_compact().unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    assert_eq!(std::fs::metadata(&wal_path).map_or(0, |m| m.len()), 0);
+    assert!(
+        !shm_path.exists(),
+        "staged publish must leave no stale -shm sidecar"
+    );
+    {
+        let check = rusqlite::Connection::open(&db_path).unwrap();
+        let ic: String = check
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ic, "ok");
+        let meta_left: i64 = check
+            .query_row("SELECT count(*) FROM metadata", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(meta_left, 80);
+        let tomb_cnt: i64 = check
+            .query_row(
+                "SELECT count(*) FROM tombstones WHERE tombstone_type = 'metadata'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tomb_cnt, 70);
+        let mut stmt = check
+            .prepare("SELECT key FROM metadata_log WHERE operation = 'rm' ORDER BY rowid ASC")
+            .unwrap();
+        let rm_keys: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rm_keys, expected_keys);
+    }
+
+    // 3. Concurrent-reader fallback: hold an external SQLite read transaction open
+    //    so `-shm` stays active on disk; removing 70 more rows must cleanly fall
+    //    back to in-place WAL and succeed without losing any deletions.
+    let concurrent_reader = rusqlite::Connection::open(&db_path).unwrap();
+    let _: i64 = concurrent_reader
+        .query_row("SELECT count(*) FROM metadata", [], |r| r.get(0))
+        .unwrap();
+    let doomed2: Vec<_> = st.list(None).unwrap().into_iter().take(70).collect();
+    assert_eq!(doomed2.len(), 70);
+    {
+        let b = st.batch().unwrap();
+        let removed = st.remove_envelopes(doomed2).unwrap();
+        assert_eq!(removed.len(), 70);
+        let (warnings, _) = b.finish_and_compact().unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    drop(concurrent_reader);
+    assert_eq!(st.list(None).unwrap().len(), 10);
+    let check = rusqlite::Connection::open(&db_path).unwrap();
+    let ic: String = check
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ic, "ok");
+}
