@@ -58,7 +58,8 @@ use crate::rails_probe::{
     collect_relocatable_tracked_files_parallel_with_roots,
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
     hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy, rails_xdg_cache_dirs,
-    rails_xdg_cache_dirs_for, resolve_ruby_native_executable, verify_paths_exist_batched,
+    rails_xdg_cache_dirs_for, read_probe_file_cached, read_regular_file_with_stat,
+    resolve_ruby_native_executable, verify_paths_exist_batched,
     verify_relocatable_tracked_files_parallel,
 };
 use crate::vitest::{apply_env, describe};
@@ -1516,7 +1517,7 @@ impl RailsAdapter {
         let loaded_bytes = read_probe_file_cached(loaded.as_std_path())?;
         h.update(b"vci_probe.rb\0F");
         h.update((loaded_bytes.len() as u64).to_le_bytes());
-        h.update(&loaded_bytes);
+        h.update(loaded_bytes.as_slice());
         h.update(b"\0");
         h.update(b"gemfile\0F");
         h.update((gemfile_bytes.len() as u64).to_le_bytes());
@@ -4766,89 +4767,6 @@ fn is_minitest_path(rel: &str) -> bool {
         && !matches!(comps[1], "system" | "dummy" | "fixtures")
         && comps.iter().all(|c| !c.is_empty() && !c.starts_with('.'))
         && comps.last().is_some_and(|f| f.ends_with("_test.rb"))
-}
-
-fn stat_fingerprint_from_file_meta(meta: &std::fs::Metadata) -> StatFingerprint {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        StatFingerprint {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.len(),
-            mtime_sec: meta.mtime(),
-            mtime_nsec: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
-            ctime_sec: meta.ctime(),
-            ctime_nsec: u32::try_from(meta.ctime_nsec()).unwrap_or(0),
-            mode: meta.mode(),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .unwrap_or_default();
-        StatFingerprint {
-            dev: 0,
-            ino: 0,
-            size: meta.len(),
-            mtime_sec: i64::try_from(mtime.as_secs()).unwrap_or(0),
-            mtime_nsec: mtime.subsec_nanos(),
-            ctime_sec: 0,
-            ctime_nsec: 0,
-            mode: 0,
-        }
-    }
-}
-
-/// Read a regular file and its [`StatFingerprint`] in a single `open` + `fstat`
-/// + `read` loop (avoiding `File::read_to_end`'s duplicate `fstat` syscall).
-fn read_regular_file_with_stat(path: &Path) -> Option<(StatFingerprint, Vec<u8>)> {
-    use std::io::Read as _;
-    let mut f = std::fs::File::open(path).ok()?;
-    let meta = f.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let st = stat_fingerprint_from_file_meta(&meta);
-    let cap = usize::try_from(meta.len()).unwrap_or(0);
-    let mut buf = Vec::with_capacity(cap);
-    let mut chunk = [0u8; 16 * 1024];
-    loop {
-        match f.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    }
-    Some((st, buf))
-}
-
-/// Process-wide stat-validated cache for `vci_probe.rb` bytes so co-located
-/// Rails/RSpec projects avoid reading the same static probe file twice.
-fn read_probe_file_cached(path: &Path) -> Option<Vec<u8>> {
-    type ProbeCache = std::sync::Mutex<Option<(PathBuf, StatFingerprint, Vec<u8>)>>;
-    static PROBE_FILE_CACHE: OnceLock<ProbeCache> = OnceLock::new();
-    let cache = PROBE_FILE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    let now = current_unix_secs();
-    if let Ok(guard) = cache.lock()
-        && let Some((cached_path, cached_st, bytes)) = guard.as_ref()
-        && cached_path == path
-        && !is_stat_racy(cached_st, now)
-        && stat_fingerprint(path).as_ref() == Some(cached_st)
-    {
-        return Some(bytes.clone());
-    }
-    let (st, bytes) = read_regular_file_with_stat(path)?;
-    if !is_stat_racy(&st, now)
-        && let Ok(mut guard) = cache.lock()
-    {
-        *guard = Some((path.to_path_buf(), st, bytes.clone()));
-    }
-    Some(bytes)
 }
 
 /// Files named like RSpec files (`spec/**/*_spec.rb`), counted for the

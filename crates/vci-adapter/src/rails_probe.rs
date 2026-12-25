@@ -611,7 +611,7 @@ pub(crate) struct PreparedDirectInputs {
     pub gemfile_bytes: Vec<u8>,
     pub lockfile_bytes: Vec<u8>,
     pub db_yml_bytes: Option<Vec<u8>>,
-    pub loaded_bytes: Vec<u8>,
+    pub loaded_bytes: Arc<Vec<u8>>,
     /// Preloaded optional `.ruby-version` (`None` = not preloaded, `Some(None)` = confirmed absent).
     pub ruby_version_bytes: Option<Option<Vec<u8>>>,
     /// Preloaded optional `<project>/.bundle/config`.
@@ -1116,9 +1116,77 @@ fn parse_probe_collector_version(text: &str) -> Option<String> {
     None
 }
 
+/// Read a regular file and its [`StatFingerprint`] in a single `open`, `fstat`,
+/// and `read_to_end` into a pre-sized `Vec` (avoiding zero-filling the buffer
+/// before `read(2)` and avoiding intermediate chunk-buffer copies). Returns
+/// `None` when the file is not a regular file or exceeds `max_bytes` (when `Some`).
+pub(crate) fn read_regular_file_with_stat_max(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> Option<(StatFingerprint, Vec<u8>)> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if let Some(limit) = max_bytes
+        && len > limit
+    {
+        return None;
+    }
+    let st = stat_fingerprint_from_meta(&meta);
+    let init_cap = usize::try_from(len)
+        .ok()?
+        .min(64 * 1024 * 1024)
+        .saturating_add(1);
+    let mut buf = Vec::with_capacity(init_cap);
+    if let Some(limit) = max_bytes {
+        f.take(limit.saturating_add(1)).read_to_end(&mut buf).ok()?;
+        if (buf.len() as u64) > limit {
+            return None;
+        }
+    } else {
+        f.read_to_end(&mut buf).ok()?;
+    }
+    Some((st, buf))
+}
+
+pub(crate) fn read_regular_file_with_stat(path: &Path) -> Option<(StatFingerprint, Vec<u8>)> {
+    read_regular_file_with_stat_max(path, None)
+}
+
+/// Process-wide stat-validated cache for `vci_probe.rb` bytes so co-located
+/// Rails/RSpec projects and repeated probe-key computations share a single
+/// read with zero-copy `Arc` hits and fail-closed stat invalidation.
+pub(crate) fn read_probe_file_cached(path: &Path) -> Option<Arc<Vec<u8>>> {
+    type ProbeCache = Mutex<Option<(PathBuf, StatFingerprint, Arc<Vec<u8>>)>>;
+    static PROBE_FILE_CACHE: OnceLock<ProbeCache> = OnceLock::new();
+    let cache = PROBE_FILE_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let now = current_unix_secs();
+    if let Some((cached_path, cached_st, bytes)) = guard.as_ref()
+        && cached_path == path
+        && !is_stat_racy(cached_st, now)
+        && stat_fingerprint(path).as_ref() == Some(cached_st)
+    {
+        return Some(Arc::clone(bytes));
+    }
+    let (st, bytes) = read_regular_file_with_stat(path)?;
+    let arc = Arc::new(bytes);
+    if !is_stat_racy(&st, now) {
+        *guard = Some((path.to_path_buf(), st, Arc::clone(&arc)));
+    } else if guard.as_ref().is_some_and(|(p, _, _)| p == path) {
+        *guard = None;
+    }
+    Some(arc)
+}
+
 fn read_probe_collector_version(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    parse_probe_collector_version(&text)
+    let bytes = read_probe_file_cached(path)?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    parse_probe_collector_version(text)
 }
 
 fn is_truthy_bundle_bool(v: &str) -> Option<bool> {
@@ -3150,9 +3218,40 @@ fn is_same_inode(_st: &StatFingerprint, _expected: &StatFingerprint) -> bool {
     false
 }
 
+pub(crate) fn insert_inproc_inode_blake3(st: &StatFingerprint, hex: &str) {
+    #[cfg(unix)]
+    if st.ino != 0
+        && !is_stat_racy(st, current_unix_secs())
+        && let Ok(mut m) = inproc_inode_blake3_map().lock()
+    {
+        m.insert((st.dev, st.ino), (st.clone(), hex.to_owned()));
+    }
+    #[cfg(not(unix))]
+    let _ = (st, hex);
+}
+
 fn cached_available_parallelism() -> usize {
     static CPUS: OnceLock<usize> = OnceLock::new();
     *CPUS.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            // Fast single-syscall CPU affinity check avoids `available_parallelism()`'s
+            // `/proc/self/cgroup` + `/sys/fs/cgroup/.../cpu.max` open/read storm on
+            // every cold process startup (~16 syscalls).
+            // SAFETY: zero-initialized `cpu_set_t` passed to `sched_getaffinity(0, ...)`.
+            let n = unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0
+                {
+                    usize::try_from(libc::CPU_COUNT(&set)).unwrap_or(0)
+                } else {
+                    0
+                }
+            };
+            if n > 0 {
+                return n;
+            }
+        }
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
@@ -5687,10 +5786,15 @@ mod native_ruby_elf {
     const DT_NULL: u64 = 0;
     const DT_NEEDED: u64 = 1;
     const DT_STRTAB: u64 = 5;
+    const DT_SYMTAB: u64 = 6;
     const DT_STRSZ: u64 = 10;
+    const DT_SYMENT: u64 = 11;
     const DT_SONAME: u64 = 14;
     const DT_RPATH: u64 = 15;
     const DT_RUNPATH: u64 = 29;
+    const DT_GNU_HASH: u64 = 0x6fff_fef5;
+
+    const SQLITE_INMEM_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
     const STB_GLOBAL: u8 = 1;
     const STB_WEAK: u8 = 2;
@@ -5764,8 +5868,6 @@ mod native_ruby_elf {
         }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub(super) struct Elf64<'a> {
         bytes: &'a [u8],
         loads: Vec<LoadSeg>,
@@ -5781,8 +5883,6 @@ mod native_ruby_elf {
         dynstr_size: usize,
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
     impl<'a> Elf64<'a> {
         pub(super) fn parse(bytes: &'a [u8]) -> Option<Self> {
             if bytes.len() < 64 {
@@ -5801,7 +5901,13 @@ mod native_ruby_elf {
             let e_phnum = usize::from(read_u16_le(bytes, 56)?);
             let e_shentsize = usize::from(read_u16_le(bytes, 58)?);
             let e_shnum = usize::from(read_u16_le(bytes, 60)?);
-            if e_phentsize < 56 || e_phnum == 0 || e_shentsize < 64 || e_shnum == 0 {
+            if e_phentsize < 56
+                || e_phnum == 0
+                || e_phnum > 512
+                || e_shentsize < 64
+                || e_shnum == 0
+                || e_shnum > 4096
+            {
                 return None;
             }
 
@@ -6097,20 +6203,55 @@ mod native_ruby_elf {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum DynsymMode {
+        /// Only `PT_INTERP` + `PT_DYNAMIC` (`DT_NEEDED`/`DT_SONAME`/`DT_RPATH`/`DT_RUNPATH`).
+        None,
+        /// Exact symbol lookup (`find_dynsym`/`find_dynsyms_4`): uses `DT_GNU_HASH` +
+        /// contiguous `DT_SYMTAB..DT_STRTAB` when available (avoiding the 21 MiB
+        /// `e_shoff` seek on `libruby.so`), falling back to `SHT_DYNSYM`.
+        Lookup,
+        /// Full `.dynsym` table (needed for `any_dynsym_name` including `UND` imports).
+        Full,
+    }
+
+    pub(super) struct GnuHashTable {
+        /// Contiguous `.gnu.hash` + `.dynsym` + `.dynstr` buffer from a single
+        /// `pread64`, sliced in place with zero secondary `.to_vec()` copies.
+        blob: Vec<u8>,
+        gh_len: usize,
+        sym_start: usize,
+        sym_end: usize,
+        str_start: usize,
+        nbuckets: usize,
+        symoffset: usize,
+        buckets_off: usize,
+        chains_off: usize,
+    }
+
+    fn gnu_hash_name(name: &str) -> u32 {
+        let mut h: u32 = 5381;
+        for &b in name.as_bytes() {
+            h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+        }
+        h
+    }
+
     /// Targeted ELF64 reader using `FileExt::read_at` (`pread`) so large
     /// libraries like `libruby.so` (20+ MiB with debug info) and system DSOs
     /// (`libc.so.6`, `libm.so.6`) only read headers, `PT_DYNAMIC`, and
     /// optionally `.dynsym`/`.dynstr` (~10–150 KiB instead of tens of MiB).
-    struct Elf64File {
+    pub(super) struct Elf64File {
         file: std::fs::File,
         file_len: usize,
-        stat: StatFingerprint,
+        pub(super) stat: StatFingerprint,
         loads: Vec<LoadSeg>,
-        interp: Option<String>,
-        soname: Option<String>,
-        needed: Vec<String>,
-        rpaths: Vec<String>,
-        runpaths: Vec<String>,
+        pub(super) interp: Option<String>,
+        pub(super) soname: Option<String>,
+        pub(super) needed: Vec<String>,
+        pub(super) rpaths: Vec<String>,
+        pub(super) runpaths: Vec<String>,
+        pub(super) gnu_hash: Option<GnuHashTable>,
         dynsym: Vec<u8>,
         dynsym_entsize: usize,
         dynstr: Vec<u8>,
@@ -6151,8 +6292,28 @@ mod native_ruby_elf {
         Some(buf)
     }
 
+    fn read_range_from_head_or_file(
+        file: &std::fs::File,
+        head: &[u8],
+        off: usize,
+        len: usize,
+    ) -> Option<Vec<u8>> {
+        let end = off.checked_add(len)?;
+        if end <= head.len() {
+            return Some(head[off..end].to_vec());
+        }
+        if off < head.len() {
+            let mut buf = vec![0u8; len];
+            let prefix = head.len() - off;
+            buf[..prefix].copy_from_slice(&head[off..head.len()]);
+            read_exact_at_buf(file, head.len() as u64, &mut buf[prefix..])?;
+            return Some(buf);
+        }
+        read_exact_at(file, off as u64, len)
+    }
+
     impl Elf64File {
-        fn open(path: &Path, need_dynsym: bool) -> Option<Self> {
+        pub(super) fn open(path: &Path, mode: DynsymMode) -> Option<Self> {
             let file = std::fs::File::open(path).ok()?;
             let meta = file.metadata().ok()?;
             let stat = stat_fingerprint_from_meta_unix(&meta);
@@ -6160,13 +6321,14 @@ mod native_ruby_elf {
             if file_len < 64 {
                 return None;
             }
-            // Read the first page (up to 4 KiB) in one `pread` so both the
-            // 64-byte ELF header and the program headers (typically at offset
-            // 64, ~500-800 bytes) are parsed without a second syscall.
+            // Read the first 4 KiB (one page) in one `pread` so the ELF header,
+            // program headers, and small DSO headers/string tables are parsed
+            // without extra `pread64` syscalls or extra page copies.
             let mut head_buf = [0u8; 4096];
             let head_len = file_len.min(head_buf.len());
             read_exact_at_buf(&file, 0, &mut head_buf[..head_len])?;
-            let ehdr = &head_buf[..64];
+            let head = &head_buf[..head_len];
+            let ehdr = &head[..64];
             if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
                 return None;
             }
@@ -6189,7 +6351,7 @@ mod native_ruby_elf {
             }
             let phdrs_owned;
             let phdrs: &[u8] = if ph_end <= head_len {
-                &head_buf[e_phoff..ph_end]
+                &head[e_phoff..ph_end]
             } else {
                 phdrs_owned = read_exact_at(&file, e_phoff as u64, ph_bytes_len)?;
                 &phdrs_owned
@@ -6216,8 +6378,7 @@ mod native_ruby_elf {
                         let iend = ioff.checked_add(ilen)?;
                         if ilen > 0 && iend <= file_len {
                             if iend <= head_len {
-                                interp =
-                                    read_cstr(&head_buf[ioff..iend], 0, ilen).map(str::to_owned);
+                                interp = read_cstr(&head[ioff..iend], 0, ilen).map(str::to_owned);
                             } else {
                                 let mut ibuf = [0u8; 512];
                                 read_exact_at_buf(&file, ioff as u64, &mut ibuf[..ilen])?;
@@ -6244,33 +6405,47 @@ mod native_ruby_elf {
                 needed: Vec::new(),
                 rpaths: Vec::new(),
                 runpaths: Vec::new(),
+                gnu_hash: None,
                 dynsym: Vec::new(),
                 dynsym_entsize: 0,
                 dynstr: Vec::new(),
             };
 
             let mut dynstr_buf: Option<(usize, usize, Vec<u8>)> = None;
+            let mut dynsym_loaded = false;
             if let Some((doff, dlen)) = dyn_seg {
                 let capped = dlen.min(file_len.saturating_sub(doff));
                 if capped > 256 * 1024 {
                     return None;
                 }
-                let dbuf = read_exact_at(&elf.file, doff as u64, capped)?;
+                let dbuf_owned;
+                let dbuf: &[u8] = if doff.checked_add(capped)? <= head_len {
+                    &head[doff..doff + capped]
+                } else {
+                    dbuf_owned = read_exact_at(&elf.file, doff as u64, capped)?;
+                    &dbuf_owned
+                };
                 let mut strtab_vaddr: Option<u64> = None;
                 let mut strtab_sz: Option<usize> = None;
+                let mut symtab_vaddr: Option<u64> = None;
+                let mut syment: Option<usize> = None;
+                let mut gnu_hash_vaddr: Option<u64> = None;
                 let mut soname_off: Option<usize> = None;
                 let mut needed_offs = Vec::new();
                 let mut rpath_offs = Vec::new();
                 let mut runpath_offs = Vec::new();
                 let mut cur = 0usize;
                 while cur + 16 <= dbuf.len() {
-                    let tag = read_u64_le(&dbuf, cur)?;
-                    let val = read_u64_le(&dbuf, cur + 8)?;
+                    let tag = read_u64_le(dbuf, cur)?;
+                    let val = read_u64_le(dbuf, cur + 8)?;
                     cur += 16;
                     match tag {
                         DT_NULL => break,
                         DT_STRTAB => strtab_vaddr = Some(val),
                         DT_STRSZ => strtab_sz = usize::try_from(val).ok(),
+                        DT_SYMTAB => symtab_vaddr = Some(val),
+                        DT_SYMENT => syment = usize::try_from(val).ok(),
+                        DT_GNU_HASH => gnu_hash_vaddr = Some(val),
                         DT_SONAME => soname_off = Some(usize::try_from(val).ok()?),
                         DT_NEEDED => needed_offs.push(usize::try_from(val).ok()?),
                         DT_RPATH => rpath_offs.push(usize::try_from(val).ok()?),
@@ -6282,53 +6457,167 @@ mod native_ruby_elf {
                     || !needed_offs.is_empty()
                     || !rpath_offs.is_empty()
                     || !runpath_offs.is_empty();
-                if let Some(sv) = strtab_vaddr {
-                    if any_str {
-                        let soff = elf.vaddr_to_offset(sv, 1)?;
-                        let max_off = soname_off
-                            .into_iter()
-                            .chain(needed_offs.iter().copied())
-                            .chain(rpath_offs.iter().copied())
-                            .chain(runpath_offs.iter().copied())
-                            .max()
-                            .unwrap_or(0);
-                        let want = match strtab_sz {
-                            Some(sz) if sz > max_off => sz,
-                            _ => max_off.checked_add(4096)?,
-                        }
-                        .min(file_len.saturating_sub(soff));
-                        if want > 4 * 1024 * 1024 {
-                            return None;
-                        }
-                        let sbuf = read_exact_at(&elf.file, soff as u64, want)?;
+
+                let populate_dyn_strings =
+                    |elf: &mut Elf64File, sbuf: &[u8], base_off: usize| -> Option<()> {
                         if let Some(so) = soname_off {
-                            elf.soname = Some(read_cstr(&sbuf, so, 512)?.to_owned());
+                            let rel = so.checked_sub(base_off)?;
+                            elf.soname = Some(read_cstr(sbuf, rel, 512)?.to_owned());
                         }
-                        for no in needed_offs {
-                            elf.needed.push(read_cstr(&sbuf, no, 512)?.to_owned());
+                        for &no in &needed_offs {
+                            let rel = no.checked_sub(base_off)?;
+                            elf.needed.push(read_cstr(sbuf, rel, 512)?.to_owned());
                         }
-                        for ro in rpath_offs {
-                            let s = read_cstr(&sbuf, ro, 4096)?;
+                        for &ro in &rpath_offs {
+                            let rel = ro.checked_sub(base_off)?;
+                            let s = read_cstr(sbuf, rel, 4096)?;
                             for part in s.split(':').filter(|p| !p.is_empty()) {
                                 elf.rpaths.push(part.to_owned());
                             }
                         }
-                        for ro in runpath_offs {
-                            let s = read_cstr(&sbuf, ro, 4096)?;
+                        for &ro in &runpath_offs {
+                            let rel = ro.checked_sub(base_off)?;
+                            let s = read_cstr(sbuf, rel, 4096)?;
                             for part in s.split(':').filter(|p| !p.is_empty()) {
                                 elf.runpaths.push(part.to_owned());
                             }
                         }
-                        if need_dynsym {
-                            dynstr_buf = Some((soff, want, sbuf));
+                        Some(())
+                    };
+
+                // Fast path for `DynsymMode::Lookup`: load contiguous
+                // `.gnu.hash` + `.dynsym` + `.dynstr` in at most 1 `pread`
+                // (0 when inside the 8 KiB head buffer, e.g. `libyaml`),
+                // completely avoiding the far-end `e_shoff` seek on `libruby.so`.
+                if mode == DynsymMode::Lookup
+                    && let (Some(gh_v), Some(sym_v), Some(ent_sz), Some(str_v), Some(str_sz)) = (
+                        gnu_hash_vaddr,
+                        symtab_vaddr,
+                        syment,
+                        strtab_vaddr,
+                        strtab_sz,
+                    )
+                    && ent_sz >= 24
+                    && str_sz > 0
+                    && str_sz <= 4 * 1024 * 1024
+                    && let (Some(gh_off), Some(sym_off), Some(str_off)) = (
+                        elf.vaddr_to_offset(gh_v, 16),
+                        elf.vaddr_to_offset(sym_v, ent_sz),
+                        elf.vaddr_to_offset(str_v, str_sz),
+                    )
+                    && gh_off < sym_off
+                    && sym_off < str_off
+                    && let Some(span_end) = str_off.checked_add(str_sz)
+                    && span_end <= file_len
+                    && span_end - gh_off <= 4 * 1024 * 1024
+                    && let Some(blob) =
+                        read_range_from_head_or_file(&elf.file, head, gh_off, span_end - gh_off)
+                {
+                    let gh_len = sym_off - gh_off;
+                    let sym_rel = gh_len;
+                    let str_rel = str_off - gh_off;
+                    if let (Some(nb), Some(symoff), Some(bsz)) = (
+                        read_u32_le(&blob, 0).map(|v| v as usize),
+                        read_u32_le(&blob, 4).map(|v| v as usize),
+                        read_u32_le(&blob, 8).map(|v| v as usize),
+                    ) && nb > 0
+                        && nb <= 262_144
+                        && bsz > 0
+                        && bsz <= 262_144
+                        && let Some(buckets_off) = 16usize.checked_add(bsz.checked_mul(8)?)
+                        && let Some(chains_off) = buckets_off.checked_add(nb.checked_mul(4)?)
+                        && chains_off <= gh_len
+                    {
+                        if any_str {
+                            populate_dyn_strings(&mut elf, &blob[str_rel..], 0)?;
                         }
+                        elf.gnu_hash = Some(GnuHashTable {
+                            blob,
+                            gh_len,
+                            sym_start: sym_rel,
+                            sym_end: str_rel,
+                            str_start: str_rel,
+                            nbuckets: nb,
+                            symoffset: symoff,
+                            buckets_off,
+                            chains_off,
+                        });
+                        elf.dynsym_entsize = ent_sz;
+                        dynsym_loaded = true;
                     }
-                } else if any_str {
-                    return None;
+                }
+
+                if !dynsym_loaded {
+                    if let Some(sv) = strtab_vaddr {
+                        if any_str {
+                            let soff = elf.vaddr_to_offset(sv, 1)?;
+                            let min_off = soname_off
+                                .into_iter()
+                                .chain(needed_offs.iter().copied())
+                                .chain(rpath_offs.iter().copied())
+                                .chain(runpath_offs.iter().copied())
+                                .min()
+                                .unwrap_or(0);
+                            let max_off = soname_off
+                                .into_iter()
+                                .chain(needed_offs.iter().copied())
+                                .chain(rpath_offs.iter().copied())
+                                .chain(runpath_offs.iter().copied())
+                                .max()
+                                .unwrap_or(0);
+                            if mode == DynsymMode::None {
+                                // Only read the tight window covering the referenced
+                                // DT_SONAME / DT_NEEDED / DT_RPATH / DT_RUNPATH strings
+                                // (cuts libc.so.6 / libgmp / libm `.dynstr` reads 10-100x).
+                                let tail_pad = if rpath_offs.is_empty() && runpath_offs.is_empty() {
+                                    512
+                                } else {
+                                    4096
+                                };
+                                let max_bound = match strtab_sz {
+                                    Some(sz) if sz > max_off => sz,
+                                    _ => max_off.checked_add(tail_pad)?,
+                                };
+                                let win_end_rel = max_off.checked_add(tail_pad)?.min(max_bound);
+                                let win_start = soff.checked_add(min_off)?;
+                                let win_len = win_end_rel
+                                    .checked_sub(min_off)?
+                                    .min(file_len.saturating_sub(win_start));
+                                if win_len > 4 * 1024 * 1024 {
+                                    return None;
+                                }
+                                let sbuf_owned;
+                                let sbuf: &[u8] = if win_start.checked_add(win_len)? <= head_len {
+                                    &head[win_start..win_start + win_len]
+                                } else {
+                                    sbuf_owned = read_range_from_head_or_file(
+                                        &elf.file, head, win_start, win_len,
+                                    )?;
+                                    &sbuf_owned
+                                };
+                                populate_dyn_strings(&mut elf, sbuf, min_off)?;
+                            } else {
+                                let want = match strtab_sz {
+                                    Some(sz) if sz > max_off => sz,
+                                    _ => max_off.checked_add(4096)?,
+                                }
+                                .min(file_len.saturating_sub(soff));
+                                if want > 4 * 1024 * 1024 {
+                                    return None;
+                                }
+                                let sbuf =
+                                    read_range_from_head_or_file(&elf.file, head, soff, want)?;
+                                populate_dyn_strings(&mut elf, &sbuf, 0)?;
+                                dynstr_buf = Some((soff, want, sbuf));
+                            }
+                        }
+                    } else if any_str {
+                        return None;
+                    }
                 }
             }
 
-            if need_dynsym {
+            if mode != DynsymMode::None && !dynsym_loaded {
                 if e_shentsize < 64 || e_shnum == 0 || e_shnum > 4096 {
                     return None;
                 }
@@ -6336,7 +6625,7 @@ mod native_ruby_elf {
                 if e_shoff.checked_add(sh_bytes_len)? > file_len || sh_bytes_len > 512 * 1024 {
                     return None;
                 }
-                let shdrs = read_exact_at(&elf.file, e_shoff as u64, sh_bytes_len)?;
+                let shdrs = read_range_from_head_or_file(&elf.file, head, e_shoff, sh_bytes_len)?;
                 for i in 0..e_shnum {
                     let off = i * e_shentsize;
                     if read_u32_le(&shdrs, off + 4)? != SHT_DYNSYM {
@@ -6362,11 +6651,11 @@ mod native_ruby_elf {
                     {
                         return None;
                     }
-                    elf.dynsym = read_exact_at(&elf.file, sh_offset as u64, sh_size)?;
+                    elf.dynsym = read_range_from_head_or_file(&elf.file, head, sh_offset, sh_size)?;
                     elf.dynsym_entsize = sh_entsize;
                     elf.dynstr = match dynstr_buf.take() {
                         Some((soff, swant, sbuf)) if soff == str_off && swant == str_size => sbuf,
-                        _ => read_exact_at(&elf.file, str_off as u64, str_size)?,
+                        _ => read_range_from_head_or_file(&elf.file, head, str_off, str_size)?,
                     };
                     break;
                 }
@@ -6399,7 +6688,58 @@ mod native_ruby_elf {
             self.runpaths.iter().map(String::as_str).collect()
         }
 
-        fn find_dynsym(&self, target: &str) -> Option<Elf64Sym> {
+        fn find_dynsym_gnu_hash(&self, target: &str) -> Option<Elf64Sym> {
+            let gh = self.gnu_hash.as_ref()?;
+            if self.dynsym_entsize == 0 {
+                return None;
+            }
+            let gh_bytes = &gh.blob[..gh.gh_len];
+            let dynsym = &gh.blob[gh.sym_start..gh.sym_end];
+            let dynstr = &gh.blob[gh.str_start..];
+            let h = gnu_hash_name(target);
+            let bucket_idx = (h as usize) % gh.nbuckets;
+            let start_idx =
+                read_u32_le(gh_bytes, gh.buckets_off.checked_add(bucket_idx * 4)?)? as usize;
+            if start_idx < gh.symoffset {
+                return None;
+            }
+            for sym_idx in (start_idx..).take(4096) {
+                let chain_pos = gh
+                    .chains_off
+                    .checked_add(sym_idx.checked_sub(gh.symoffset)?.checked_mul(4)?)?;
+                let chain = read_u32_le(gh_bytes, chain_pos)?;
+                if (chain | 1) == (h | 1) {
+                    let cur = sym_idx.checked_mul(self.dynsym_entsize)?;
+                    if cur.checked_add(self.dynsym_entsize)? <= dynsym.len() {
+                        let st_name = usize::try_from(read_u32_le(dynsym, cur)?).ok()?;
+                        let st_info = *dynsym.get(cur + 4)?;
+                        let st_shndx = read_u16_le(dynsym, cur + 6)?;
+                        let st_value = read_u64_le(dynsym, cur + 8)?;
+                        let st_size = read_u64_le(dynsym, cur + 16)?;
+                        let bind = st_info >> 4;
+                        if st_shndx != 0
+                            && (bind == STB_GLOBAL || bind == STB_WEAK)
+                            && read_cstr(dynstr, st_name, 256) == Some(target)
+                        {
+                            return Some(Elf64Sym {
+                                st_value,
+                                st_size,
+                                st_info,
+                            });
+                        }
+                    }
+                }
+                if (chain & 1) != 0 {
+                    break;
+                }
+            }
+            None
+        }
+
+        pub(super) fn find_dynsym(&self, target: &str) -> Option<Elf64Sym> {
+            if self.gnu_hash.is_some() {
+                return self.find_dynsym_gnu_hash(target);
+            }
             if self.dynsym_entsize == 0 {
                 return None;
             }
@@ -6428,9 +6768,18 @@ mod native_ruby_elf {
             None
         }
 
-        /// Resolve up to 4 dynamic symbols in a single `.dynsym` pass (avoids
-        /// scanning `libruby.so`'s multi-thousand-entry symbol table 4 times).
-        fn find_dynsyms_4(&self, targets: [&str; 4]) -> [Option<Elf64Sym>; 4] {
+        /// Resolve up to 4 dynamic symbols using O(1) `DT_GNU_HASH` when loaded,
+        /// else a single `.dynsym` pass (avoids scanning `libruby.so`'s
+        /// multi-thousand-entry symbol table 4 times).
+        pub(super) fn find_dynsyms_4(&self, targets: [&str; 4]) -> [Option<Elf64Sym>; 4] {
+            if self.gnu_hash.is_some() {
+                return [
+                    self.find_dynsym_gnu_hash(targets[0]),
+                    self.find_dynsym_gnu_hash(targets[1]),
+                    self.find_dynsym_gnu_hash(targets[2]),
+                    self.find_dynsym_gnu_hash(targets[3]),
+                ];
+            }
             let mut out: [Option<Elf64Sym>; 4] = [None, None, None, None];
             if self.dynsym_entsize == 0 {
                 return out;
@@ -6581,7 +6930,7 @@ mod native_ruby_elf {
             found
         }
 
-        fn read_cstr_at_vaddr(&self, vaddr: u64, max_len: usize) -> Option<String> {
+        pub(super) fn read_cstr_at_vaddr(&self, vaddr: u64, max_len: usize) -> Option<String> {
             let off = self.vaddr_to_offset(vaddr, 1)?;
             let want = max_len.min(self.file_len.saturating_sub(off));
             if want <= 128 {
@@ -6594,19 +6943,74 @@ mod native_ruby_elf {
             }
         }
 
-        fn read_i32_at_vaddr(&self, vaddr: u64) -> Option<i32> {
+        pub(super) fn read_i32_at_vaddr(&self, vaddr: u64) -> Option<i32> {
             let off = self.vaddr_to_offset(vaddr, 4)?;
             let mut buf = [0u8; 4];
             read_exact_at_buf(&self.file, off as u64, &mut buf)?;
             read_i32_le(&buf, 0)
         }
 
-        fn read_x86_64_lea_rip_ret_cstr(&self, func_vaddr: u64) -> Option<String> {
-            let off = self.vaddr_to_offset(func_vaddr, 8)?;
-            let want = 12usize.min(self.file_len.saturating_sub(off));
-            let mut code = [0u8; 12];
-            read_exact_at_buf(&self.file, off as u64, &mut code[..want])?;
-            let code = &code[..want];
+        /// Read `ruby_version`, `ruby_patchlevel`, `ruby_engine`, and
+        /// `ruby_platform` in a single coalesced `pread64` when they sit within
+        /// a 4 KiB `.rodata` window (typical MRI `libruby.so`: ~297 bytes),
+        /// falling back to individual `pread64`s otherwise.
+        pub(super) fn read_ruby_version_symbols(
+            &self,
+            ver_vaddr: u64,
+            pl_vaddr: u64,
+            eng_vaddr: u64,
+            plat_vaddr: u64,
+        ) -> Result<(String, i32, String, String), &'static str> {
+            if let (Some(ver_off), Some(pl_off), Some(eng_off), Some(plat_off)) = (
+                self.vaddr_to_offset(ver_vaddr, 1),
+                self.vaddr_to_offset(pl_vaddr, 4),
+                self.vaddr_to_offset(eng_vaddr, 1),
+                self.vaddr_to_offset(plat_vaddr, 1),
+            ) {
+                let min_off = ver_off.min(pl_off).min(eng_off).min(plat_off);
+                let max_end = ver_off
+                    .saturating_add(64)
+                    .max(pl_off.saturating_add(4))
+                    .max(eng_off.saturating_add(64))
+                    .max(plat_off.saturating_add(128))
+                    .min(self.file_len);
+                let win_len = max_end.saturating_sub(min_off);
+                if win_len > 0 && win_len <= 4096 {
+                    let mut buf = [0u8; 4096];
+                    if read_exact_at_buf(&self.file, min_off as u64, &mut buf[..win_len]).is_some()
+                    {
+                        let win = &buf[..win_len];
+                        let ver = read_cstr(win, ver_off - min_off, 64)
+                            .ok_or("read_ruby_version")?
+                            .to_owned();
+                        let pl =
+                            read_i32_le(win, pl_off - min_off).ok_or("read_ruby_patchlevel")?;
+                        let eng = read_cstr(win, eng_off - min_off, 64)
+                            .ok_or("read_ruby_engine")?
+                            .to_owned();
+                        let plat = read_cstr(win, plat_off - min_off, 128)
+                            .ok_or("read_ruby_platform")?
+                            .to_owned();
+                        return Ok((ver, pl, eng, plat));
+                    }
+                }
+            }
+            let ver = self
+                .read_cstr_at_vaddr(ver_vaddr, 64)
+                .ok_or("read_ruby_version")?;
+            let pl = self
+                .read_i32_at_vaddr(pl_vaddr)
+                .ok_or("read_ruby_patchlevel")?;
+            let eng = self
+                .read_cstr_at_vaddr(eng_vaddr, 64)
+                .ok_or("read_ruby_engine")?;
+            let plat = self
+                .read_cstr_at_vaddr(plat_vaddr, 128)
+                .ok_or("read_ruby_platform")?;
+            Ok((ver, pl, eng, plat))
+        }
+
+        fn decode_x86_64_lea_rip_ret_target(func_vaddr: u64, code: &[u8]) -> Option<u64> {
             let mut pos = 0usize;
             if code.len() >= 4 && &code[0..4] == b"\xf3\x0f\x1e\xfa" {
                 pos = 4;
@@ -6619,16 +7023,10 @@ mod native_ruby_elf {
             }
             let disp = read_i32_le(code, pos + 3)?;
             let next_rip = func_vaddr.checked_add((pos + 7) as u64)?;
-            let str_vaddr = next_rip.checked_add_signed(i64::from(disp))?;
-            self.read_cstr_at_vaddr(str_vaddr, 64)
+            next_rip.checked_add_signed(i64::from(disp))
         }
 
-        fn read_x86_64_yaml_get_version(&self, func_vaddr: u64) -> Option<(i32, i32, i32)> {
-            let off = self.vaddr_to_offset(func_vaddr, 19)?;
-            let want = 23usize.min(self.file_len.saturating_sub(off));
-            let mut code = [0u8; 23];
-            read_exact_at_buf(&self.file, off as u64, &mut code[..want])?;
-            let code = &code[..want];
+        fn decode_x86_64_yaml_get_version_code(code: &[u8]) -> Option<(i32, i32, i32)> {
             let mut pos = 0usize;
             if code.len() >= 4 && &code[0..4] == b"\xf3\x0f\x1e\xfa" {
                 pos = 4;
@@ -6648,6 +7046,68 @@ mod native_ruby_elf {
                 read_i32_le(code, pos + 8)?,
                 read_i32_le(code, pos + 14)?,
             ))
+        }
+
+        fn read_x86_64_lea_rip_ret_cstr(&self, func_vaddr: u64) -> Option<String> {
+            let off = self.vaddr_to_offset(func_vaddr, 8)?;
+            let want = 12usize.min(self.file_len.saturating_sub(off));
+            let mut code = [0u8; 12];
+            read_exact_at_buf(&self.file, off as u64, &mut code[..want])?;
+            let str_vaddr = Self::decode_x86_64_lea_rip_ret_target(func_vaddr, &code[..want])?;
+            self.read_cstr_at_vaddr(str_vaddr, 64)
+        }
+
+        fn read_x86_64_yaml_get_version(&self, func_vaddr: u64) -> Option<(i32, i32, i32)> {
+            let off = self.vaddr_to_offset(func_vaddr, 19)?;
+            let want = 23usize.min(self.file_len.saturating_sub(off));
+            let mut code = [0u8; 23];
+            read_exact_at_buf(&self.file, off as u64, &mut code[..want])?;
+            Self::decode_x86_64_yaml_get_version_code(&code[..want])
+        }
+
+        /// Decode `yaml_get_version_string` and optional `yaml_get_version`
+        /// cross-check in a single coalesced code `pread64` when adjacent
+        /// (typical `libyaml`: 16 bytes apart).
+        #[allow(clippy::type_complexity)]
+        pub(super) fn read_x86_64_yaml_versions(
+            &self,
+            str_fn_vaddr: u64,
+            ver_fn_vaddr: Option<u64>,
+        ) -> Option<(String, Option<(i32, i32, i32)>)> {
+            if let Some(vf_vaddr) = ver_fn_vaddr
+                && let (Some(so), Some(vo)) = (
+                    self.vaddr_to_offset(str_fn_vaddr, 8),
+                    self.vaddr_to_offset(vf_vaddr, 19),
+                )
+            {
+                let min_off = so.min(vo);
+                let max_end = so
+                    .saturating_add(12)
+                    .max(vo.saturating_add(23))
+                    .min(self.file_len);
+                let win_len = max_end.saturating_sub(min_off);
+                if win_len > 0 && win_len <= 256 {
+                    let mut buf = [0u8; 256];
+                    if read_exact_at_buf(&self.file, min_off as u64, &mut buf[..win_len]).is_some()
+                    {
+                        let s_rel = so - min_off;
+                        let s_len = 12usize.min(win_len - s_rel);
+                        let str_vaddr = Self::decode_x86_64_lea_rip_ret_target(
+                            str_fn_vaddr,
+                            &buf[s_rel..s_rel + s_len],
+                        )?;
+                        let v_rel = vo - min_off;
+                        let v_len = 23usize.min(win_len - v_rel);
+                        let tuple =
+                            Self::decode_x86_64_yaml_get_version_code(&buf[v_rel..v_rel + v_len]);
+                        let ver = self.read_cstr_at_vaddr(str_vaddr, 64)?;
+                        return Some((ver, tuple));
+                    }
+                }
+            }
+            let ver = self.read_x86_64_lea_rip_ret_cstr(str_fn_vaddr)?;
+            let tuple = ver_fn_vaddr.and_then(|v| self.read_x86_64_yaml_get_version(v));
+            Some((ver, tuple))
         }
     }
 
@@ -7365,7 +7825,7 @@ mod native_ruby_elf {
         // are canonical directories — seeding them eliminates repeated `readlink`s
         // on the Ruby prefix during libruby/psych/encdb resolution.
         canon_cache.seed_canonical_dir(ruby_bin_dir);
-        let Some(ruby_elf) = Elf64File::open(ruby_path, false) else {
+        let Some(ruby_elf) = Elf64File::open(ruby_path, DynsymMode::None) else {
             return Err("ruby_elf_parse");
         };
         let ruby_rpaths = ruby_elf.rpaths_refs();
@@ -7389,7 +7849,7 @@ mod native_ruby_elf {
                 ) else {
                     return Err("libruby_resolve");
                 };
-                let Some(e) = Elf64File::open(&p, true) else {
+                let Some(e) = Elf64File::open(&p, DynsymMode::Lookup) else {
                     return Err("libruby_elf_parse");
                 };
                 Some((soname.to_owned(), p, e))
@@ -7397,7 +7857,7 @@ mod native_ruby_elf {
                 None
             };
         let ruby_sym_elf = if libruby_owned.is_none() {
-            match Elf64File::open(ruby_path, true) {
+            match Elf64File::open(ruby_path, DynsymMode::Lookup) {
                 Some(e) => Some(e),
                 None => return Err("ruby_sym_elf_parse"),
             }
@@ -7419,33 +7879,28 @@ mod native_ruby_elf {
         let Some(ver_sym) = ver_sym_opt.filter(|s| s.sym_type() == STT_OBJECT) else {
             return Err("sym_ruby_version");
         };
-        let Some(ruby_version) = sym_elf.read_cstr_at_vaddr(ver_sym.st_value, 64) else {
-            return Err("read_ruby_version");
-        };
-        if !is_dotted_version(&ruby_version, 3, 3) {
-            return Err("bad_ruby_version");
-        }
         let Some(pl_sym) = pl_sym_opt.filter(|s| s.sym_type() == STT_OBJECT) else {
             return Err("sym_ruby_patchlevel");
-        };
-        let Some(ruby_patchlevel) = sym_elf.read_i32_at_vaddr(pl_sym.st_value) else {
-            return Err("read_ruby_patchlevel");
         };
         let Some(eng_sym) = eng_sym_opt.filter(|s| s.sym_type() == STT_OBJECT) else {
             return Err("sym_ruby_engine");
         };
-        let Some(ruby_engine) = sym_elf.read_cstr_at_vaddr(eng_sym.st_value, 64) else {
-            return Err("read_ruby_engine");
-        };
-        if ruby_engine != "ruby" {
-            return Err("non_mri_engine");
-        }
         let Some(plat_sym) = plat_sym_opt.filter(|s| s.sym_type() == STT_OBJECT) else {
             return Err("sym_ruby_platform");
         };
-        let Some(ruby_platform) = sym_elf.read_cstr_at_vaddr(plat_sym.st_value, 128) else {
-            return Err("read_ruby_platform");
-        };
+        let (ruby_version, ruby_patchlevel, ruby_engine, ruby_platform) = sym_elf
+            .read_ruby_version_symbols(
+                ver_sym.st_value,
+                pl_sym.st_value,
+                eng_sym.st_value,
+                plat_sym.st_value,
+            )?;
+        if !is_dotted_version(&ruby_version, 3, 3) {
+            return Err("bad_ruby_version");
+        }
+        if ruby_engine != "ruby" {
+            return Err("non_mri_engine");
+        }
 
         let mut ver_parts = ruby_version.split('.');
         let Some(major) = ver_parts.next() else {
@@ -7556,7 +8011,7 @@ mod native_ruby_elf {
         let Some(psych_canon) = canon_cache.canonicalize(&psych_path) else {
             return Err("psych_canon");
         };
-        let Some(psych_elf) = Elf64File::open(&psych_canon, false) else {
+        let Some(psych_elf) = Elf64File::open(&psych_canon, DynsymMode::None) else {
             return Err("psych_elf_parse");
         };
         let psych_rpaths = psych_elf.rpaths_refs();
@@ -7579,7 +8034,7 @@ mod native_ruby_elf {
         ) else {
             return Err("libyaml_resolve");
         };
-        let Some(yaml_elf) = Elf64File::open(&yaml_path, true) else {
+        let Some(yaml_elf) = Elf64File::open(&yaml_path, DynsymMode::Lookup) else {
             return Err("libyaml_elf_parse");
         };
         let Some(yvs_sym) = yaml_elf
@@ -7588,16 +8043,18 @@ mod native_ruby_elf {
         else {
             return Err("libyaml_sym");
         };
-        let Some(yaml_ver) = yaml_elf.read_x86_64_lea_rip_ret_cstr(yvs_sym.st_value) else {
+        let yv_sym = yaml_elf
+            .find_dynsym("yaml_get_version")
+            .filter(|s| s.sym_type() == STT_FUNC);
+        let Some((yaml_ver, yv_tuple)) =
+            yaml_elf.read_x86_64_yaml_versions(yvs_sym.st_value, yv_sym.map(|s| s.st_value))
+        else {
             return Err("libyaml_decode");
         };
         if !is_dotted_version(&yaml_ver, 3, 3) {
             return Err("libyaml_bad_ver");
         }
-        if let Some(yv_sym) = yaml_elf
-            .find_dynsym("yaml_get_version")
-            .filter(|s| s.sym_type() == STT_FUNC)
-            && let Some((maj, min, pat)) = yaml_elf.read_x86_64_yaml_get_version(yv_sym.st_value)
+        if let Some((maj, min, pat)) = yv_tuple
             && format!("{maj}.{min}.{pat}") != yaml_ver
         {
             return Err("libyaml_ver_mismatch");
@@ -7711,7 +8168,7 @@ mod native_ruby_elf {
                 if let Some(m) = mem_meta.remove(&cur_path) {
                     m
                 } else {
-                    let Some(e) = Elf64File::open(&cur_path, false) else {
+                    let Some(e) = Elf64File::open(&cur_path, DynsymMode::None) else {
                         return Err("dep_elf_parse");
                     };
                     base_ext_stats.insert(cur_path.to_string_lossy().into_owned(), e.stat);
@@ -7789,6 +8246,146 @@ mod native_ruby_elf {
         })
     }
 
+    pub(super) struct InspectedSqliteSo {
+        pub(super) stat: StatFingerprint,
+        pub(super) blake3: Option<String>,
+        pub(super) interp: Option<String>,
+        pub(super) soname: Option<String>,
+        pub(super) needed: Vec<String>,
+        pub(super) rpaths: Vec<String>,
+        pub(super) runpaths: Vec<String>,
+        pub(super) static_ver: Option<String>,
+        pub(super) libsqlite_soname: Option<String>,
+    }
+
+    /// Inspect `sqlite3_native.so` in a single pass.
+    ///
+    /// When `need_blake3` is true (in-repo vendored extension and probe caching
+    /// is enabled) and the file is `<= SQLITE_INMEM_MAX_BYTES`, reads the file
+    /// once into an uninitialized pre-sized buffer, parses ELF headers/symbols/
+    /// static version directly from memory (0 `pread64` syscalls, zero TOCTOU),
+    /// and computes + caches its BLAKE3 digest on the hot buffer so
+    /// `write_rails_light_cache` never opens or reads `sqlite3_native.so` a
+    /// second time.
+    ///
+    /// Otherwise (out-of-repo system gem, `> 16 MiB`, or cache disabled), falls
+    /// back to targeted `Elf64File` `pread64` reads.
+    pub(super) fn inspect_sqlite_native_so(
+        so_canon: &Path,
+        need_blake3: bool,
+    ) -> Result<InspectedSqliteSo, &'static str> {
+        if need_blake3 {
+            if let Some((stat, bytes)) =
+                read_regular_file_with_stat_max(so_canon, Some(SQLITE_INMEM_MAX_BYTES))
+            {
+                if bytes.len() as u64 != stat.size {
+                    return Err("sqlite_so_size_changed");
+                }
+                let elf = Elf64::parse(&bytes).ok_or("sqlite_so_elf_parse")?;
+                if elf.any_dynsym_name(|n| n.contains("ffi_call") || n.contains("FFI")) {
+                    return Err("sqlite_ffi_symbol");
+                }
+                let libsqlite_soname = elf
+                    .needed
+                    .iter()
+                    .copied()
+                    .find(|s| s.starts_with("libsqlite3.so"))
+                    .map(str::to_owned);
+                let static_ver = if libsqlite_soname.is_none() {
+                    Some(
+                        elf.read_static_sqlite_loaded_version()
+                            .ok_or("sqlite_static_ver_decode")?
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
+                let interp = elf.interp.map(str::to_owned);
+                let soname = elf.soname.map(str::to_owned);
+                let needed: Vec<String> = elf.needed.into_iter().map(str::to_owned).collect();
+                let rpaths: Vec<String> = elf.rpaths.into_iter().map(str::to_owned).collect();
+                let runpaths: Vec<String> = elf.runpaths.into_iter().map(str::to_owned).collect();
+                let now_sec = current_unix_secs();
+                let mut blake3_got: Option<String> = None;
+                #[cfg(unix)]
+                if stat.ino != 0
+                    && !is_stat_racy(&stat, now_sec)
+                    && let Ok(m) = inproc_inode_blake3_map().lock()
+                    && let Some((cached_st, digest)) = m.get(&(stat.dev, stat.ino))
+                    && cached_st == &stat
+                {
+                    blake3_got = Some(digest.clone());
+                }
+                let b3 = match blake3_got {
+                    Some(d) => d,
+                    None => {
+                        let d = vci_core::blake3_hex(&bytes);
+                        insert_inproc_inode_blake3(&stat, &d);
+                        d
+                    }
+                };
+                return Ok(InspectedSqliteSo {
+                    stat,
+                    blake3: Some(b3),
+                    interp,
+                    soname,
+                    needed,
+                    rpaths,
+                    runpaths,
+                    static_ver,
+                    libsqlite_soname,
+                });
+            }
+            // Fall through to targeted `Elf64File` only when the file exceeded
+            // `SQLITE_INMEM_MAX_BYTES`; otherwise fail closed immediately.
+            let meta = std::fs::metadata(so_canon).map_err(|_| "sqlite_so_elf_parse")?;
+            if !meta.is_file() || meta.len() <= SQLITE_INMEM_MAX_BYTES {
+                return Err("sqlite_so_elf_parse");
+            }
+        }
+
+        let so_elf = Elf64File::open(so_canon, DynsymMode::Full).ok_or("sqlite_so_elf_parse")?;
+        if so_elf.any_dynsym_name(|n| n.contains("ffi_call") || n.contains("FFI")) {
+            return Err("sqlite_ffi_symbol");
+        }
+        let libsqlite_soname = so_elf
+            .needed
+            .iter()
+            .find(|s| s.starts_with("libsqlite3.so"))
+            .cloned();
+        let static_ver = if libsqlite_soname.is_none() {
+            Some(
+                so_elf
+                    .read_static_sqlite_loaded_version()
+                    .ok_or("sqlite_static_ver_decode")?,
+            )
+        } else {
+            None
+        };
+        Ok(InspectedSqliteSo {
+            stat: so_elf.stat,
+            blake3: None,
+            interp: so_elf.interp,
+            soname: so_elf.soname,
+            needed: so_elf.needed,
+            rpaths: so_elf.rpaths,
+            runpaths: so_elf.runpaths,
+            static_ver,
+            libsqlite_soname,
+        })
+    }
+
+    fn sqlite_so_needs_blake3(
+        so_canon: &Path,
+        project_dir: &Utf8Path,
+        repo_root: &Utf8Path,
+        cache_disabled: bool,
+    ) -> bool {
+        !cache_disabled
+            && (so_canon.starts_with(repo_root.as_std_path())
+                || so_canon.starts_with(project_dir.as_std_path()))
+    }
+
     struct SpeculativeWorkArgs<'a> {
         project_dir: &'a Utf8Path,
         repo_root: &'a Utf8Path,
@@ -7796,6 +8393,7 @@ mod native_ruby_elf {
         bundle_cfg: &'a BundleConfig,
         sqlite_autoreq: bool,
         sqlite_candidates: &'a str,
+        cache_disabled: bool,
         env: &'a ChildEnv,
         hint_api_ver: &'a str,
         hint_minor_ver: &'a str,
@@ -7806,8 +8404,7 @@ mod native_ruby_elf {
         located: LocatedSqliteGem,
         so_raw: PathBuf,
         so_canon: PathBuf,
-        so_elf: Elf64File,
-        static_ver: Option<String>,
+        so_elf: InspectedSqliteSo,
         canon_dirs: Vec<(PathBuf, PathBuf)>,
     }
 
@@ -7862,23 +8459,19 @@ mod native_ruby_elf {
                     args.hint_minor_ver,
                     &mut canon_cache,
                 )?;
-                let so_elf = Elf64File::open(&so_canon, true)?;
-                if so_elf.any_dynsym_name(|n| n.contains("ffi_call") || n.contains("FFI")) {
-                    return None;
-                }
-                let needs_libsqlite = so_elf.needed.iter().any(|s| s.starts_with("libsqlite3.so"));
-                let static_ver = if needs_libsqlite {
-                    None
-                } else {
-                    Some(so_elf.read_static_sqlite_loaded_version()?)
-                };
+                let need_blake3 = sqlite_so_needs_blake3(
+                    &so_canon,
+                    args.project_dir,
+                    args.repo_root,
+                    args.cache_disabled,
+                );
+                let so_elf = inspect_sqlite_native_so(&so_canon, need_blake3).ok()?;
                 let canon_dirs = canon_cache.export_dir_mappings();
                 Some(SpeculativeSqliteResult {
                     located,
                     so_raw,
                     so_canon,
                     so_elf,
-                    static_ver,
                     canon_dirs,
                 })
             })()
@@ -7886,9 +8479,9 @@ mod native_ruby_elf {
             None
         };
 
-        // Speculative work runs only `sqlite3` ELF probing while waiting on
-        // `probe_base_ruby`; `verify_specs_on_disk` now uses a single batched
-        // `read_dir` (`getdents64`) pass instead of per-gem `statx` calls.
+        // Speculative work runs only `sqlite3` single-pass ELF + BLAKE3 probing
+        // while overlapping `probe_base_ruby`; `verify_specs_on_disk` uses a
+        // single batched `read_dir` (`getdents64`) pass instead of per-gem `statx`.
         let _ = args.spec_inputs;
 
         if sqlite.is_none() && precomputed_stats.is_empty() {
@@ -8034,15 +8627,43 @@ mod native_ruby_elf {
             guard.complete(None);
             return Err("ld_cache_parse");
         };
-        let resolved = match probe_base_ruby(ruby_bin, &ld_cache) {
-            Ok(r) => Arc::new(r),
-            Err(reason) => {
-                guard.complete(None);
-                return Err(reason);
-            }
+        // Overlap single-pass `sqlite3_native.so` read + in-memory ELF parse +
+        // BLAKE3 hash with `probe_base_ruby` (`libruby.so` / `libyaml` / system
+        // DSO inspection) on a scoped worker thread when at least 2 CPUs are
+        // available and `sqlite3` is autorequired. Wake co-located sibling
+        // probes as soon as `probe_base_ruby` completes.
+        let (resolved, own_spec) = if let Some(sa) = spec_args.filter(|a| a.sqlite_autoreq)
+            && cached_available_parallelism() >= 2
+        {
+            let mut base_out: Result<Arc<BaseRubyResolved>, &'static str> = Err("uninitialized");
+            let mut spec_out: Option<SpeculativeWorkResult> = None;
+            std::thread::scope(|s| {
+                let h = s.spawn(|| run_speculative_work(sa));
+                match probe_base_ruby(ruby_bin, &ld_cache) {
+                    Ok(r) => {
+                        let arc = Arc::new(r);
+                        guard.complete(Some(Arc::clone(&arc)));
+                        base_out = Ok(arc);
+                    }
+                    Err(reason) => {
+                        guard.complete(None);
+                        base_out = Err(reason);
+                    }
+                }
+                spec_out = h.join().ok().flatten();
+            });
+            (base_out?, spec_out)
+        } else {
+            let arc = match probe_base_ruby(ruby_bin, &ld_cache) {
+                Ok(r) => Arc::new(r),
+                Err(reason) => {
+                    guard.complete(None);
+                    return Err(reason);
+                }
+            };
+            guard.complete(Some(Arc::clone(&arc)));
+            (arc, None)
         };
-        // Wake waiting co-located sibling probes immediately before deferring disk write.
-        guard.complete(Some(Arc::clone(&resolved)));
         let pending = (!cache_dirs.is_empty()).then(|| PendingBaseRubyCache {
             cache_dirs,
             cache_key,
@@ -8054,7 +8675,7 @@ mod native_ruby_elf {
             base_ext_stats: resolved.base_ext_stats.clone(),
             data: resolved.data.clone(),
         });
-        Ok((resolved, pending, "hit_elf", None))
+        Ok((resolved, pending, "hit_elf", own_spec))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8114,6 +8735,7 @@ mod native_ruby_elf {
             fallback!("ld_cache_stat");
         };
 
+        let cache_disabled = probe_cache_disabled(input.env, "VCI_RAILS_PROBE_CACHE");
         let spec_args = if (sqlite_autoreq || spec_inputs.is_some())
             && bundle_cfg.path.is_some()
             && let Some((hint_api_ver, hint_minor_ver)) = ruby_version_hint
@@ -8125,6 +8747,7 @@ mod native_ruby_elf {
                 bundle_cfg,
                 sqlite_autoreq,
                 sqlite_candidates,
+                cache_disabled,
                 env: input.env,
                 hint_api_ver,
                 hint_minor_ver,
@@ -8193,47 +8816,44 @@ mod native_ruby_elf {
             }
             canon_cache.seed_dir_mappings(&base_resolved.canon_dirs);
 
-            let (located, so_raw, so_canon, so_elf, predecoded_static_ver) =
-                if let Some(spec) = matched_sqlite {
-                    canon_cache.seed_dir_mappings(&spec.canon_dirs);
-                    (
-                        spec.located,
-                        spec.so_raw,
-                        spec.so_canon,
-                        spec.so_elf,
-                        spec.static_ver,
-                    )
-                } else {
-                    let Some(located) = locate_sqlite_gem_with_stats(
-                        bundle_cfg,
-                        &base.ruby_api_version,
-                        &base.default_gem_dir,
-                        sqlite_candidates,
-                        input.env,
-                    ) else {
-                        fallback!("sqlite_gem_missing");
-                    };
-                    if !is_standard_sqlite_loader(&located.rb_src) {
-                        fallback!("sqlite_nonstandard_loader");
-                    }
-                    let Some((so_raw, so_canon)) = resolve_sqlite_native_so_canonical(
-                        &located.root,
-                        &located.full_name,
-                        &base.arch,
-                        &base.ruby_api_version,
-                        &base.minor_ver,
-                        &mut canon_cache,
-                    ) else {
-                        fallback!("sqlite_so_missing");
-                    };
-                    let Some(so_elf) = Elf64File::open(&so_canon, true) else {
-                        fallback!("sqlite_so_elf_parse");
-                    };
-                    if so_elf.any_dynsym_name(|n| n.contains("ffi_call") || n.contains("FFI")) {
-                        fallback!("sqlite_ffi_symbol");
-                    }
-                    (located, so_raw, so_canon, so_elf, None)
+            let (located, so_raw, so_canon, so_elf) = if let Some(spec) = matched_sqlite {
+                canon_cache.seed_dir_mappings(&spec.canon_dirs);
+                (spec.located, spec.so_raw, spec.so_canon, spec.so_elf)
+            } else {
+                let Some(located) = locate_sqlite_gem_with_stats(
+                    bundle_cfg,
+                    &base.ruby_api_version,
+                    &base.default_gem_dir,
+                    sqlite_candidates,
+                    input.env,
+                ) else {
+                    fallback!("sqlite_gem_missing");
                 };
+                if !is_standard_sqlite_loader(&located.rb_src) {
+                    fallback!("sqlite_nonstandard_loader");
+                }
+                let Some((so_raw, so_canon)) = resolve_sqlite_native_so_canonical(
+                    &located.root,
+                    &located.full_name,
+                    &base.arch,
+                    &base.ruby_api_version,
+                    &base.minor_ver,
+                    &mut canon_cache,
+                ) else {
+                    fallback!("sqlite_so_missing");
+                };
+                let need_blake3 = sqlite_so_needs_blake3(
+                    &so_canon,
+                    input.project_dir,
+                    input.repo_root,
+                    cache_disabled,
+                );
+                let so_elf = match inspect_sqlite_native_so(&so_canon, need_blake3) {
+                    Ok(e) => e,
+                    Err(_reason) => fallback!(_reason),
+                };
+                (located, so_raw, so_canon, so_elf)
+            };
 
             let found_fn = located.full_name;
             precomputed_stats
@@ -8260,14 +8880,9 @@ mod native_ruby_elf {
                 Some(c)
             };
 
-            let so_rpaths = so_elf.rpaths_refs();
-            let so_runpaths = so_elf.runpaths_refs();
-            let ver_str = if let Some(ls_soname) = so_elf
-                .needed
-                .iter()
-                .map(String::as_str)
-                .find(|s| s.starts_with("libsqlite3.so"))
-            {
+            let so_rpaths: Vec<&str> = so_elf.rpaths.iter().map(String::as_str).collect();
+            let so_runpaths: Vec<&str> = so_elf.runpaths.iter().map(String::as_str).collect();
+            let ver_str = if let Some(ls_soname) = so_elf.libsqlite_soname.as_deref() {
                 let Some(ld_cache) = load_ld_cache() else {
                     fallback!("ld_cache_parse");
                 };
@@ -8281,7 +8896,7 @@ mod native_ruby_elf {
                 ) else {
                     fallback!("libsqlite3_resolve");
                 };
-                let Some(ls_elf) = Elf64File::open(&ls_path, true) else {
+                let Some(ls_elf) = Elf64File::open(&ls_path, DynsymMode::Lookup) else {
                     fallback!("libsqlite3_elf_parse");
                 };
                 let v = ls_elf
@@ -8296,24 +8911,28 @@ mod native_ruby_elf {
                     fallback!("libsqlite3_ver_decode");
                 };
                 v
-            } else if let Some(v) = predecoded_static_ver {
+            } else if let Some(v) = so_elf.static_ver {
                 v
             } else {
-                let Some(v) = so_elf.read_static_sqlite_loaded_version() else {
-                    fallback!("sqlite_static_ver_decode");
-                };
-                v
+                fallback!("sqlite_static_ver_decode");
             };
             if !is_dotted_version(&ver_str, 3, 4) {
                 fallback!("sqlite_bad_ver");
             }
 
             let canon_s = so_canon.to_string_lossy().into_owned();
+            if let Some(ref b3) = so_elf.blake3 {
+                precomputed_blake3s.insert(canon_s.clone(), b3.clone());
+            }
             precomputed_stats.insert(canon_s, so_elf.stat.clone());
             extra_ext_paths.push(so_canon.clone());
             if so_raw != so_canon {
                 ext_files_canonical = false;
-                precomputed_stats.insert(so_raw.to_string_lossy().into_owned(), so_elf.stat);
+                let raw_s = so_raw.to_string_lossy().into_owned();
+                if let Some(b3) = so_elf.blake3 {
+                    precomputed_blake3s.insert(raw_s.clone(), b3);
+                }
+                precomputed_stats.insert(raw_s, so_elf.stat);
                 extra_ext_paths.push(so_raw);
             }
 
@@ -8359,7 +8978,7 @@ mod native_ruby_elf {
                         precomputed_stats.insert(cur_path.to_string_lossy().into_owned(), st);
                         m
                     } else {
-                        let Some(e) = Elf64File::open(&cur_path, false) else {
+                        let Some(e) = Elf64File::open(&cur_path, DynsymMode::None) else {
                             fallback!("dep_elf_parse");
                         };
                         let m: DynMeta = (e.interp, e.soname, e.needed, e.rpaths, e.runpaths);
@@ -11081,7 +11700,7 @@ test:
                 gemfile_bytes,
                 lockfile_bytes,
                 db_yml_bytes: Some(db_yml_bytes),
-                loaded_bytes,
+                loaded_bytes: Arc::new(loaded_bytes),
                 ruby_version_bytes: None,
                 project_bundle_config_bytes: None,
                 repo_bundle_config_bytes: None,
@@ -12039,5 +12658,231 @@ end
         let id3 = resolve_ruby_native_executable(fake.as_os_str(), &env)
             .expect("resolve after replace should succeed");
         assert_ne!(id1.edge_sha256, id3.edge_sha256);
+    }
+
+    #[test]
+    fn read_probe_file_cached_deduplicates_and_invalidates_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = tmp.path().join("vci_probe.rb");
+        let v1 = b"# frozen_string_literal: true\nVERSION = \"2.12.0\"\n".repeat(700);
+        std::fs::write(&probe, &v1).unwrap();
+
+        // Freshly written file is stat-racy (`ctime_sec >= now`): fail-closed
+        // skips populating the cache until the clock advances past the write.
+        let racy = read_probe_file_cached(&probe).expect("racy read");
+        assert_eq!(racy.as_slice(), v1.as_slice());
+
+        // Advance past the racy-stat window (`ctime_sec + 1 < now`) so the
+        // file becomes cacheable.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+
+        let first = read_probe_file_cached(&probe).expect("first non-racy read");
+        assert_eq!(first.as_slice(), v1.as_slice());
+        assert!(!Arc::ptr_eq(&racy, &first));
+        let second = read_probe_file_cached(&probe).expect("cached hit");
+        assert_eq!(second.as_slice(), v1.as_slice());
+        // Zero-copy Arc hit on non-racy repeated read.
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Concurrent readers share the same Arc without duplicating bytes.
+        let conc: Vec<Arc<Vec<u8>>> = std::thread::scope(|s| {
+            (0..4)
+                .map(|_| s.spawn(|| read_probe_file_cached(&probe).unwrap()))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        for item in &conc {
+            assert!(Arc::ptr_eq(&first, item));
+        }
+
+        // Overwriting `vci_probe.rb` invalidates the cache fail-closed immediately.
+        let v2 = b"# frozen_string_literal: true\nVERSION = \"2.13.0\"\n".to_vec();
+        std::fs::write(&probe, &v2).unwrap();
+        let third = read_probe_file_cached(&probe).expect("read after edit");
+        assert_eq!(third.as_slice(), v2.as_slice());
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(
+            read_probe_collector_version(&probe).as_deref(),
+            Some("2.13.0")
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn elf64_file_gnu_hash_and_targeted_dynstr_match_full_scan() {
+        use native_ruby_elf::{DynsymMode, Elf64File};
+
+        // Verify targeted `DynsymMode::None` DT_STRTAB window matches `DynsymMode::Full`
+        // on real host DSOs (including large `.dynstr` like `libc.so.6`).
+        let self_exe = std::env::current_exe().unwrap();
+        let full_self = Elf64File::open(&self_exe, DynsymMode::Full).unwrap();
+        let none_self = Elf64File::open(&self_exe, DynsymMode::None).unwrap();
+        assert_eq!(full_self.interp, none_self.interp);
+        assert_eq!(full_self.soname, none_self.soname);
+        assert_eq!(full_self.needed, none_self.needed);
+        assert_eq!(full_self.rpaths, none_self.rpaths);
+        assert_eq!(full_self.runpaths, none_self.runpaths);
+
+        for cand in [
+            "/usr/lib/x86_64-linux-gnu/libc.so.6",
+            "/lib/x86_64-linux-gnu/libc.so.6",
+        ] {
+            let p = Path::new(cand);
+            if !p.is_file() {
+                continue;
+            }
+            let full = Elf64File::open(p, DynsymMode::Full).unwrap();
+            let lookup = Elf64File::open(p, DynsymMode::Lookup).unwrap();
+            let none = Elf64File::open(p, DynsymMode::None).unwrap();
+            assert_eq!(full.soname, none.soname);
+            assert_eq!(full.needed, none.needed);
+            assert_eq!(full.soname, lookup.soname);
+            assert_eq!(full.needed, lookup.needed);
+            assert!(lookup.gnu_hash.is_some());
+            for sym in ["malloc", "free", "strlen", "definitely_not_a_libc_symbol"] {
+                let a = full.find_dynsym(sym);
+                let b = lookup.find_dynsym(sym);
+                assert_eq!(
+                    a.map(|s| (s.st_value, s.st_size, s.st_info)),
+                    b.map(|s| (s.st_value, s.st_size, s.st_info)),
+                    "symbol mismatch for {sym}"
+                );
+            }
+            break;
+        }
+
+        // If Ruby is installed on this host, verify `libruby.so` O(1) DT_GNU_HASH
+        // + coalesced 4-symbol read matches full section-header scan + individual reads.
+        let env: ChildEnv = None;
+        if let Some(ruby_bin) = resolve_ruby_native_executable(OsStr::new("ruby"), &env) {
+            let ruby_path = Path::new(&ruby_bin.canonical_path);
+            let ruby_elf = Elf64File::open(ruby_path, DynsymMode::None).unwrap();
+            if let Some(lr_soname) = ruby_elf
+                .needed
+                .iter()
+                .find(|s| s.starts_with("libruby.so") || s.starts_with("libruby-"))
+            {
+                let cand = ruby_path
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|p| p.join("lib").join(lr_soname));
+                if let Some(lr_path) = cand.filter(|p| p.is_file()) {
+                    let full = Elf64File::open(&lr_path, DynsymMode::Full).unwrap();
+                    let lookup = Elf64File::open(&lr_path, DynsymMode::Lookup).unwrap();
+                    assert_eq!(full.needed, lookup.needed);
+                    assert_eq!(full.soname, lookup.soname);
+                    let targets = [
+                        "ruby_version",
+                        "ruby_patchlevel",
+                        "ruby_engine",
+                        "ruby_platform",
+                    ];
+                    let f4 = full.find_dynsyms_4(targets);
+                    let l4 = lookup.find_dynsyms_4(targets);
+                    for i in 0..4 {
+                        assert_eq!(
+                            f4[i].map(|s| (s.st_value, s.st_size, s.st_info)),
+                            l4[i].map(|s| (s.st_value, s.st_size, s.st_info))
+                        );
+                    }
+                    let [Some(v), Some(pl), Some(eng), Some(plat)] = l4 else {
+                        panic!("expected all 4 ruby version symbols");
+                    };
+                    let coalesced = lookup
+                        .read_ruby_version_symbols(
+                            v.st_value,
+                            pl.st_value,
+                            eng.st_value,
+                            plat.st_value,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        coalesced.0,
+                        full.read_cstr_at_vaddr(v.st_value, 64).unwrap()
+                    );
+                    assert_eq!(coalesced.1, full.read_i32_at_vaddr(pl.st_value).unwrap());
+                    assert_eq!(
+                        coalesced.2,
+                        full.read_cstr_at_vaddr(eng.st_value, 64).unwrap()
+                    );
+                    assert_eq!(
+                        coalesced.3,
+                        full.read_cstr_at_vaddr(plat.st_value, 128).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn inspect_sqlite_native_so_single_pass_matches_targeted_and_fails_closed() {
+        use native_ruby_elf::inspect_sqlite_native_so;
+
+        // Fail-closed on corrupt / non-ELF file in both modes.
+        let tmp = tempfile::tempdir().unwrap();
+        let bad = tmp.path().join("bad_sqlite3_native.so");
+        std::fs::write(&bad, b"not an elf binary").unwrap();
+        assert_eq!(
+            inspect_sqlite_native_so(&bad, true).err(),
+            Some("sqlite_so_elf_parse")
+        );
+        assert_eq!(
+            inspect_sqlite_native_so(&bad, false).err(),
+            Some("sqlite_so_elf_parse")
+        );
+
+        // If the repo demo Rails bundle has `sqlite3_native.so`, assert exact parity
+        // between single-pass in-memory ELF + BLAKE3 and targeted `Elf64File` reads.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let gems_dir = repo_root.join("demo/rails-app/vendor/bundle/ruby");
+        if let Ok(rd) = std::fs::read_dir(&gems_dir) {
+            let mut found_so = None;
+            for ent in rd.flatten() {
+                let gdir = ent.path().join("gems");
+                if let Ok(grd) = std::fs::read_dir(gdir) {
+                    for g in grd.flatten() {
+                        if g.file_name().to_string_lossy().starts_with("sqlite3-") {
+                            for rel in [
+                                "lib/sqlite3/3.4/sqlite3_native.so",
+                                "lib/sqlite3/sqlite3_native.so",
+                            ] {
+                                let cand = g.path().join(rel);
+                                if cand.is_file() {
+                                    found_so = Some(cand);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(so) = found_so {
+                let inmem = inspect_sqlite_native_so(&so, true).expect("in-memory inspect");
+                let targeted = inspect_sqlite_native_so(&so, false).expect("targeted inspect");
+                assert_eq!(inmem.stat, targeted.stat);
+                assert_eq!(inmem.interp, targeted.interp);
+                assert_eq!(inmem.soname, targeted.soname);
+                assert_eq!(inmem.needed, targeted.needed);
+                assert_eq!(inmem.rpaths, targeted.rpaths);
+                assert_eq!(inmem.runpaths, targeted.runpaths);
+                assert_eq!(inmem.static_ver, targeted.static_ver);
+                assert_eq!(inmem.libsqlite_soname, targeted.libsqlite_soname);
+                assert!(targeted.blake3.is_none());
+                let raw = std::fs::read(&so).unwrap();
+                let expected_b3 = vci_core::blake3_hex(&raw);
+                assert_eq!(inmem.blake3.as_deref(), Some(expected_b3.as_str()));
+                if !is_stat_racy(&inmem.stat, current_unix_secs()) {
+                    let cached = inspect_sqlite_native_so(&so, true).expect("cached inspect");
+                    assert_eq!(cached.blake3.as_deref(), Some(expected_b3.as_str()));
+                }
+            }
+        }
     }
 }
