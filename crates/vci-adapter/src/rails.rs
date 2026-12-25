@@ -49,14 +49,16 @@ use sha2::{Digest as _, Sha256};
 
 use crate::pytest::{
     OneRun, StatFingerprint, env_var_pub, hash_env_matching, hash_optional_file,
-    hash_required_file, per_file_jobs, probe_cache_disabled, read_checked_cache,
-    resolve_native_executable, stat_fingerprint, write_checked_cache,
+    hash_required_file, per_file_jobs, probe_cache_disabled, read_checked_cache, stat_fingerprint,
+    write_checked_cache,
 };
 use crate::rails_probe::{
     PreparedDirectInputs, RelocatablePath, RelocatableRoots, RelocatableTrackedFile,
-    collect_relocatable_tracked_file_at, collect_relocatable_tracked_files_parallel_with_roots,
+    collect_relocatable_tracked_file_at, collect_relocatable_tracked_files_blake3_with_roots_hint,
+    collect_relocatable_tracked_files_parallel_with_roots,
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
     hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy, rails_xdg_cache_dirs,
+    rails_xdg_cache_dirs_for, resolve_ruby_native_executable, verify_paths_exist_batched,
     verify_relocatable_tracked_files_parallel,
 };
 use crate::vitest::{apply_env, describe};
@@ -681,6 +683,10 @@ pub struct RailsAdapter {
     /// `resolve_toolchain` critical path never blocks on SHA-256 / atomic disk
     /// writes while preventing temp-file leaks on exit.
     pending_cache_writes: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// Adapter-local stat-validated lockfile bytes shared between `detect_mode`
+    /// (`rspec_in_lockfile`) and `hash_light_probe_inputs_for` to avoid reading
+    /// `Gemfile.lock` twice on the same adapter.
+    lockfile_cache: std::sync::Mutex<Option<(Utf8PathBuf, StatFingerprint, Vec<u8>)>>,
 }
 
 impl Drop for RailsAdapter {
@@ -749,37 +755,40 @@ pub fn find_ruby_collector(project_dir: &Utf8Path) -> Result<Utf8PathBuf, Adapte
         return Ok(p.canonicalize_utf8()?);
     }
     // Process-wide cache for default (non-env, non-project-dir) collector
-    // resolution so co-located Ruby/Rails/RSpec projects avoid repeating
-    // `/proc/self/exe` canonicalization and ancestor `statx` walks.
-    static DEFAULT_COLLECTOR_DIR: OnceLock<Utf8PathBuf> = OnceLock::new();
-    if let Some(cached) = DEFAULT_COLLECTOR_DIR.get()
-        && collector_ok(cached)
-    {
-        return Ok(cached.clone());
-    }
-
-    let mut global_candidates: Vec<Utf8PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Ok(exe) = exe.canonicalize()
-        && let Ok(exe) = Utf8PathBuf::from_path_buf(exe)
-    {
-        for d in exe.ancestors().skip(1) {
-            global_candidates.push(d.join("ruby/vci-collector"));
-            global_candidates.push(d.join("share/vci/ruby-collector"));
+    // resolution using `get_or_init` so concurrent co-located Ruby/Rails/RSpec
+    // projects never race on `/proc/self/exe` canonicalization and ancestor
+    // `statx` walks.
+    static DEFAULT_COLLECTOR_DIR: OnceLock<Option<Utf8PathBuf>> = OnceLock::new();
+    let cached = DEFAULT_COLLECTOR_DIR.get_or_init(|| {
+        let mut global_candidates: Vec<Utf8PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Ok(exe) = exe.canonicalize()
+            && let Ok(exe) = Utf8PathBuf::from_path_buf(exe)
+        {
+            for d in exe.ancestors().skip(1) {
+                global_candidates.push(d.join("ruby/vci-collector"));
+                global_candidates.push(d.join("share/vci/ruby-collector"));
+            }
         }
-    }
-    if let Some(src) = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Utf8Path::parent)
-    {
-        global_candidates.push(src.join("ruby/vci-collector"));
-    }
-    for c in global_candidates {
-        if collector_ok(&c) {
-            let canon = c.canonicalize_utf8()?;
-            let _ = DEFAULT_COLLECTOR_DIR.set(canon.clone());
-            return Ok(canon);
+        if let Some(src) = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Utf8Path::parent)
+        {
+            global_candidates.push(src.join("ruby/vci-collector"));
         }
+        for c in global_candidates {
+            if collector_ok(&c)
+                && let Ok(canon) = c.canonicalize_utf8()
+            {
+                return Some(canon);
+            }
+        }
+        None
+    });
+    if let Some(dir) = cached.as_ref()
+        && collector_ok(dir)
+    {
+        return Ok(dir.clone());
     }
     for d in project_dir.ancestors() {
         let c = d.join("ruby/vci-collector");
@@ -877,6 +886,7 @@ impl RailsAdapter {
             boot_checked: OnceLock::new(),
             started: std::sync::Mutex::new(None),
             pending_cache_writes: std::sync::Mutex::new(Vec::new()),
+            lockfile_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -952,8 +962,28 @@ impl RailsAdapter {
     /// RSpec is set up: `rspec-core` is in the lockfile and there is a
     /// `spec/` directory or a `.rspec`.
     fn rspec_set_up(&self) -> bool {
-        rspec_in_lockfile(&self.project_dir)
-            && (self.project_dir.join("spec").is_dir() || self.project_dir.join(".rspec").is_file())
+        if !(self.project_dir.join("spec").is_dir() || self.project_dir.join(".rspec").is_file()) {
+            return false;
+        }
+        self.rspec_in_project_lockfile()
+    }
+
+    fn rspec_in_project_lockfile(&self) -> bool {
+        for n in ["Gemfile.lock", "gems.locked"] {
+            let p = self.project_dir.join(n);
+            let Some((st, bytes)) = read_regular_file_with_stat(p.as_std_path()) else {
+                continue;
+            };
+            let has_rspec = std::str::from_utf8(&bytes)
+                .is_ok_and(|t| t.lines().any(|l| l.starts_with("    rspec-core (")));
+            if let Ok(mut guard) = self.lockfile_cache.lock() {
+                *guard = Some((p, st, bytes));
+            }
+            if has_rspec {
+                return true;
+            }
+        }
+        false
     }
 
     /// The runner of a project-relative test file (`None`: the project's
@@ -1216,15 +1246,17 @@ impl RailsAdapter {
         let gemfile = self.gemfile();
         let mut prepared = self
             .light_probe_cache_key_with_inputs_for(env, rails_app, &loaded, &repo_root, &gemfile);
-        let cache_dirs = if prepared.is_some() {
-            rails_xdg_cache_dirs(
+        let (cache_dirs, existing_cache_dirs) = if prepared.is_some() {
+            rails_xdg_cache_dirs_for(
                 &self.project_dir,
                 &self.raw_project_dir,
+                &repo_root,
+                self.project_dir_canonical,
                 env,
                 RAILS_LIGHT_CACHE_BUCKET,
             )
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         if let Some((_, pre)) = prepared.as_mut() {
             pre.light_cache_dirs = cache_dirs.clone();
@@ -1232,8 +1264,9 @@ impl RailsAdapter {
         let cache_key = prepared.as_ref().map(|(k, _)| k.as_str());
         let preloaded_inputs = prepared.as_ref().map(|(_, p)| p);
         if let Some(key) = cache_key
+            && !existing_cache_dirs.is_empty()
             && let Some(p) = read_rails_light_cache(
-                &cache_dirs,
+                &existing_cache_dirs,
                 key,
                 &self.project_dir,
                 &repo_root,
@@ -1377,20 +1410,8 @@ impl RailsAdapter {
         if loaded.file_name() != Some(RUBY_PROBE_FILE) {
             return None;
         }
-        let ruby_bin = resolve_native_executable(&self.ruby, env)?;
+        let ruby_bin = resolve_ruby_native_executable(&self.ruby, env)?;
 
-        let read_regular_file = |path: &Path| -> Option<Vec<u8>> {
-            use std::io::Read as _;
-            let mut f = std::fs::File::open(path).ok()?;
-            let meta = f.metadata().ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            let cap = usize::try_from(meta.len().saturating_add(1)).unwrap_or(0);
-            let mut buf = Vec::with_capacity(cap);
-            f.read_to_end(&mut buf).ok()?;
-            Some(buf)
-        };
         let hash_optional_file_capture =
             |h: &mut Sha256, label: &str, path: &Path| -> std::io::Result<Option<Vec<u8>>> {
                 h.update(label.as_bytes());
@@ -1411,13 +1432,30 @@ impl RailsAdapter {
                 }
             };
 
-        let gemfile_bytes = read_regular_file(gemfile.as_std_path())?;
+        let (_, gemfile_bytes) = read_regular_file_with_stat(gemfile.as_std_path())?;
         let lockfile = if gemfile.file_name() == Some("gems.rb") {
             self.project_dir.join("gems.locked")
         } else {
             self.project_dir.join("Gemfile.lock")
         };
-        let lockfile_bytes = read_regular_file(lockfile.as_std_path())?;
+        let lockfile_bytes = {
+            let now = current_unix_secs();
+            let cached = self.lockfile_cache.lock().ok().and_then(|g| {
+                let (p, st, bytes) = g.as_ref()?;
+                if p == &lockfile
+                    && !is_stat_racy(st, now)
+                    && stat_fingerprint(lockfile.as_std_path()).as_ref() == Some(st)
+                {
+                    Some(bytes.clone())
+                } else {
+                    None
+                }
+            });
+            match cached {
+                Some(bytes) => bytes,
+                None => read_regular_file_with_stat(lockfile.as_std_path())?.1,
+            }
+        };
         let gemfile_str = std::str::from_utf8(&gemfile_bytes).ok()?;
         if gemfile_is_dynamic(gemfile_str) {
             return None;
@@ -1446,10 +1484,25 @@ impl RailsAdapter {
         h.update(b"\0");
         h.update(if rails_app { b"rails\0" } else { b"plain\0" });
         if portable {
-            RelocatablePath::from_path(self.project_dir.as_std_path(), repo_root, repo_root)?
+            let repo_roots = RelocatableRoots::new_with_canonical(
+                repo_root,
+                repo_root,
+                self.project_dir_canonical
+                    && self
+                        .project_dir
+                        .as_std_path()
+                        .starts_with(repo_root.as_std_path()),
+                &[],
+            );
+            RelocatablePath::from_path_with_roots(self.project_dir.as_std_path(), &repo_roots)?
                 .hash_into(h);
-            RelocatablePath::from_path(gemfile.as_std_path(), &self.project_dir, repo_root)?
-                .hash_into(h);
+            let proj_roots = RelocatableRoots::new_with_canonical(
+                &self.project_dir,
+                repo_root,
+                self.project_dir_canonical,
+                &[],
+            );
+            RelocatablePath::from_path_with_roots(gemfile.as_std_path(), &proj_roots)?.hash_into(h);
         } else {
             h.update(self.project_dir.as_str().as_bytes());
             h.update(b"\0");
@@ -1460,7 +1513,7 @@ impl RailsAdapter {
         }
         ruby_bin.hash_into(h);
 
-        let loaded_bytes = std::fs::read(loaded.as_std_path()).ok()?;
+        let loaded_bytes = read_probe_file_cached(loaded.as_std_path())?;
         h.update(b"vci_probe.rb\0F");
         h.update((loaded_bytes.len() as u64).to_le_bytes());
         h.update(&loaded_bytes);
@@ -3055,34 +3108,44 @@ fn read_batch_outputs(out: &Utf8Path) -> Result<BatchOutputs, AdapterError> {
             Err(why) => Err((parse_jsonl_text(&text, p), why)),
         })
     };
-    let jobs = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .clamp(1, names.len().max(1));
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    let jobs = if names.len() < 8 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .clamp(1, names.len())
+    };
     let mut parsed: Vec<Option<Result<ReadOutput, AdapterError>>> =
         (0..names.len()).map(|_| None).collect();
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..jobs)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(p) = names.get(i) else { break };
-                        done.push((i, read(p)));
-                    }
-                    done
+    if jobs <= 1 {
+        for (i, p) in names.iter().enumerate() {
+            parsed[i] = Some(read(p));
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..jobs)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(p) = names.get(i) else { break };
+                            done.push((i, read(p)));
+                        }
+                        done
+                    })
                 })
-            })
-            .collect();
-        for w in workers {
-            if let Ok(done) = w.join() {
-                for (i, r) in done {
-                    parsed[i] = Some(r);
+                .collect();
+            for w in workers {
+                if let Ok(done) = w.join() {
+                    for (i, r) in done {
+                        parsed[i] = Some(r);
+                    }
                 }
             }
-        }
-    });
+        });
+    }
     for (p, r) in names.iter().zip(parsed) {
         let r = match r {
             Some(r) => r?,
@@ -3493,6 +3556,8 @@ pub(crate) struct RailsLightDeps {
     #[serde(skip)]
     pub(crate) precomputed_sha256s: BTreeMap<String, String>,
     #[serde(skip)]
+    pub(crate) precomputed_blake3s: BTreeMap<String, String>,
+    #[serde(skip)]
     pub(crate) precomputed_stats: BTreeMap<String, StatFingerprint>,
     #[serde(skip)]
     pub(crate) ext_files_canonical: bool,
@@ -3518,8 +3583,8 @@ struct RailsLightCacheEntry {
     gemfile: RelocatablePath,
     from_direct_probe: bool,
     probe_line: String,
-    gem_paths: Vec<(RelocatablePath, StatFingerprint)>,
-    spec_files: Vec<(RelocatablePath, StatFingerprint)>,
+    gem_paths: Vec<(RelocatablePath, Option<StatFingerprint>)>,
+    spec_files: Vec<(RelocatablePath, Option<StatFingerprint>)>,
     ext_files: Vec<RelocatableTrackedFile>,
     #[serde(default)]
     extra_verified_files: Vec<RelocatableTrackedFile>,
@@ -3639,25 +3704,33 @@ fn read_rails_light_cache(
     let digest_dirs = inode_sha256_cache_dirs(dirs);
 
     let verify_dirs_specs_zones = || -> bool {
+        let mut batched_exist: Vec<(PathBuf, bool)> = Vec::new();
         for (rp, expected) in &entry.gem_paths {
             let p = rp.resolve(project_dir, repo_root);
-            if same_clone || !rp.is_in_repo() {
-                if stat_fingerprint(&p).as_ref() != Some(expected) {
+            if let Some(exp) = expected.as_ref()
+                && (same_clone || !rp.is_in_repo())
+            {
+                if stat_fingerprint(&p).as_ref() != Some(exp) {
                     return false;
                 }
-            } else if !p.is_dir() {
-                return false;
+            } else {
+                batched_exist.push((p, true));
             }
         }
         for (rp, expected) in &entry.spec_files {
             let p = rp.resolve(project_dir, repo_root);
-            if same_clone || !rp.is_in_repo() {
-                if stat_fingerprint(&p).as_ref() != Some(expected) {
+            if let Some(exp) = expected.as_ref()
+                && (same_clone || !rp.is_in_repo())
+            {
+                if stat_fingerprint(&p).as_ref() != Some(exp) {
                     return false;
                 }
-            } else if !p.is_file() {
-                return false;
+            } else {
+                batched_exist.push((p, false));
             }
+        }
+        if !verify_paths_exist_batched(&batched_exist) {
+            return false;
         }
         for zf in &entry.zoneinfo_files {
             let p = Path::new(&zf.path);
@@ -3713,7 +3786,7 @@ fn read_rails_light_cache(
             !entry
                 .spec_files
                 .iter()
-                .any(|(rp, st)| rp == &f.path && st == &f.stat)
+                .any(|(rp, st)| rp == &f.path && st.as_ref() == Some(&f.stat))
         }))
         .map(|f| (f, false))
         .collect();
@@ -3759,13 +3832,23 @@ fn write_rails_light_cache(
     let written_at_sec = current_unix_secs();
     let collect_rel_stats = |paths: &[String],
                              cached: &BTreeMap<String, StatFingerprint>|
-     -> Option<Vec<(RelocatablePath, StatFingerprint)>> {
+     -> Option<Vec<(RelocatablePath, Option<StatFingerprint>)>> {
         let mut out = Vec::with_capacity(paths.len());
         for p in paths {
             let rp = RelocatablePath::from_path_with_roots(Path::new(p), &roots)?;
-            let st = match cached.get(p) {
-                Some(s) => s.clone(),
-                None => stat_fingerprint(Path::new(p))?,
+            // For direct-probe in-repo vendored gems, light_probe depends only
+            // on each gem dir / gemspec existing (any gem whose content is read
+            // — sqlite3.gemspec, sqlite3.rb, sqlite3_native.so, tzinfo-data —
+            // is individually stat+hash tracked in `ext_files` /
+            // `extra_verified_files`). Storing `None` avoids 96–112 per-gem
+            // `statx` calls on both cache write and cache read.
+            let st = if from_direct_probe && rp.is_in_repo() {
+                None
+            } else {
+                Some(match cached.get(p) {
+                    Some(s) => s.clone(),
+                    None => stat_fingerprint(Path::new(p))?,
+                })
             };
             out.push((rp, st));
         }
@@ -3777,48 +3860,93 @@ fn write_rails_light_cache(
     let Some(spec_files) = collect_rel_stats(&deps.spec_files, &deps.spec_file_stats) else {
         return;
     };
-    let digest_dirs = inode_sha256_cache_dirs(dirs);
     let precomputed_stats = (!deps.precomputed_stats.is_empty()).then_some(&deps.precomputed_stats);
-    let ext_items: Vec<(&Path, bool, Option<&str>)> = deps
-        .ext_files
-        .iter()
-        .map(|p| {
-            (
-                Path::new(p.as_str()),
-                false,
-                deps.precomputed_sha256s.get(p).map(String::as_str),
-            )
-        })
-        .collect();
-    let Some(ext_files) = collect_relocatable_tracked_files_parallel_with_roots_hint(
-        &ext_items,
-        &roots,
-        written_at_sec,
-        &digest_dirs,
-        precomputed_stats,
-        deps.ext_files_canonical,
-    ) else {
-        return;
-    };
-    let extra_items: Vec<(&Path, bool, Option<&str>)> = deps
-        .extra_verified_files
-        .iter()
-        .map(|p| {
-            (
-                Path::new(p.as_str()),
-                false,
-                deps.precomputed_sha256s.get(p).map(String::as_str),
-            )
-        })
-        .collect();
-    let Some(extra_verified_files) = collect_relocatable_tracked_files_parallel_with_roots(
-        &extra_items,
-        &roots,
-        written_at_sec,
-        &digest_dirs,
-        precomputed_stats,
-    ) else {
-        return;
+    let (ext_files, extra_verified_files) = if from_direct_probe {
+        let ext_items: Vec<(&Path, bool, Option<&str>)> = deps
+            .ext_files
+            .iter()
+            .map(|p| {
+                (
+                    Path::new(p.as_str()),
+                    false,
+                    deps.precomputed_blake3s.get(p).map(String::as_str),
+                )
+            })
+            .collect();
+        let Some(ext_files) = collect_relocatable_tracked_files_blake3_with_roots_hint(
+            &ext_items,
+            &roots,
+            written_at_sec,
+            precomputed_stats,
+            deps.ext_files_canonical,
+        ) else {
+            return;
+        };
+        let extra_items: Vec<(&Path, bool, Option<&str>)> = deps
+            .extra_verified_files
+            .iter()
+            .map(|p| {
+                (
+                    Path::new(p.as_str()),
+                    false,
+                    deps.precomputed_blake3s.get(p).map(String::as_str),
+                )
+            })
+            .collect();
+        let Some(extra_verified_files) = collect_relocatable_tracked_files_blake3_with_roots_hint(
+            &extra_items,
+            &roots,
+            written_at_sec,
+            precomputed_stats,
+            false,
+        ) else {
+            return;
+        };
+        (ext_files, extra_verified_files)
+    } else {
+        let digest_dirs = inode_sha256_cache_dirs(dirs);
+        let ext_items: Vec<(&Path, bool, Option<&str>)> = deps
+            .ext_files
+            .iter()
+            .map(|p| {
+                (
+                    Path::new(p.as_str()),
+                    false,
+                    deps.precomputed_sha256s.get(p).map(String::as_str),
+                )
+            })
+            .collect();
+        let Some(ext_files) = collect_relocatable_tracked_files_parallel_with_roots_hint(
+            &ext_items,
+            &roots,
+            written_at_sec,
+            &digest_dirs,
+            precomputed_stats,
+            deps.ext_files_canonical,
+        ) else {
+            return;
+        };
+        let extra_items: Vec<(&Path, bool, Option<&str>)> = deps
+            .extra_verified_files
+            .iter()
+            .map(|p| {
+                (
+                    Path::new(p.as_str()),
+                    false,
+                    deps.precomputed_sha256s.get(p).map(String::as_str),
+                )
+            })
+            .collect();
+        let Some(extra_verified_files) = collect_relocatable_tracked_files_parallel_with_roots(
+            &extra_items,
+            &roots,
+            written_at_sec,
+            &digest_dirs,
+            precomputed_stats,
+        ) else {
+            return;
+        };
+        (ext_files, extra_verified_files)
     };
     let mut zoneinfo_files = Vec::with_capacity(deps.zoneinfo_files.len());
     for p in &deps.zoneinfo_files {
@@ -4366,11 +4494,15 @@ fn write_boot_check_cache(
             dir_digest,
         })
     };
-    let gem_jobs = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, deps.gem_paths.len().max(1));
-    let gem_paths = if deps.gem_paths.len() < 4 || gem_jobs <= 1 {
+    let gem_jobs = if deps.gem_paths.len() < 16 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, deps.gem_paths.len())
+    };
+    let gem_paths = if gem_jobs <= 1 {
         let mut out = Vec::with_capacity(deps.gem_paths.len());
         for p in &deps.gem_paths {
             let Some(gd) = collect_gem_dir(p) else {
@@ -4380,35 +4512,40 @@ fn write_boot_check_cache(
         }
         out
     } else {
-        let slots: Vec<std::sync::Mutex<Option<RelocatableGemDir>>> = (0..deps.gem_paths.len())
-            .map(|_| std::sync::Mutex::new(None))
-            .collect();
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
+        let mut slots: Vec<Option<RelocatableGemDir>> =
+            (0..deps.gem_paths.len()).map(|_| None).collect();
         std::thread::scope(|s| {
-            for _ in 0..gem_jobs {
-                s.spawn(|| {
-                    loop {
-                        if failed.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(p) = deps.gem_paths.get(idx) else {
-                            return;
-                        };
-                        match collect_gem_dir(p) {
-                            Some(gd) => {
-                                if let Ok(mut g) = slots[idx].lock() {
-                                    *g = Some(gd);
+            let workers: Vec<_> = (0..gem_jobs)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            if failed.load(Ordering::Relaxed) {
+                                return done;
+                            }
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(p) = deps.gem_paths.get(idx) else {
+                                return done;
+                            };
+                            match collect_gem_dir(p) {
+                                Some(gd) => done.push((idx, gd)),
+                                None => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    return done;
                                 }
                             }
-                            None => {
-                                failed.store(true, Ordering::Relaxed);
-                                return;
-                            }
                         }
+                    })
+                })
+                .collect();
+            for w in workers {
+                if let Ok(done) = w.join() {
+                    for (idx, gd) in done {
+                        slots[idx] = Some(gd);
                     }
-                });
+                }
             }
         });
         if failed.load(Ordering::Relaxed) {
@@ -4416,7 +4553,7 @@ fn write_boot_check_cache(
         }
         let mut out = Vec::with_capacity(deps.gem_paths.len());
         for slot in slots {
-            let Ok(Some(gd)) = slot.into_inner() else {
+            let Some(gd) = slot else {
                 return;
             };
             out.push(gd);
@@ -4631,13 +4768,87 @@ fn is_minitest_path(rel: &str) -> bool {
         && comps.last().is_some_and(|f| f.ends_with("_test.rb"))
 }
 
-/// `rspec-core` is a spec of the project's lockfile (`Gemfile.lock`, or
-/// `gems.locked` beside `gems.rb`).
-fn rspec_in_lockfile(project_dir: &Utf8Path) -> bool {
-    ["Gemfile.lock", "gems.locked"].iter().any(|n| {
-        std::fs::read_to_string(project_dir.join(n))
-            .is_ok_and(|t| t.lines().any(|l| l.starts_with("    rspec-core (")))
-    })
+fn stat_fingerprint_from_file_meta(meta: &std::fs::Metadata) -> StatFingerprint {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        StatFingerprint {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: u32::try_from(meta.ctime_nsec()).unwrap_or(0),
+            mode: meta.mode(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        StatFingerprint {
+            dev: 0,
+            ino: 0,
+            size: meta.len(),
+            mtime_sec: i64::try_from(mtime.as_secs()).unwrap_or(0),
+            mtime_nsec: mtime.subsec_nanos(),
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            mode: 0,
+        }
+    }
+}
+
+/// Read a regular file and its [`StatFingerprint`] in a single `open` + `fstat`
+/// + `read` loop (avoiding `File::read_to_end`'s duplicate `fstat` syscall).
+fn read_regular_file_with_stat(path: &Path) -> Option<(StatFingerprint, Vec<u8>)> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let st = stat_fingerprint_from_file_meta(&meta);
+    let cap = usize::try_from(meta.len()).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match f.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some((st, buf))
+}
+
+/// Process-wide stat-validated cache for `vci_probe.rb` bytes so co-located
+/// Rails/RSpec projects avoid reading the same static probe file twice.
+fn read_probe_file_cached(path: &Path) -> Option<Vec<u8>> {
+    type ProbeCache = std::sync::Mutex<Option<(PathBuf, StatFingerprint, Vec<u8>)>>;
+    static PROBE_FILE_CACHE: OnceLock<ProbeCache> = OnceLock::new();
+    let cache = PROBE_FILE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let now = current_unix_secs();
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_path, cached_st, bytes)) = guard.as_ref()
+        && cached_path == path
+        && !is_stat_racy(cached_st, now)
+        && stat_fingerprint(path).as_ref() == Some(cached_st)
+    {
+        return Some(bytes.clone());
+    }
+    let (st, bytes) = read_regular_file_with_stat(path)?;
+    if !is_stat_racy(&st, now)
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = Some((path.to_path_buf(), st, bytes.clone()));
+    }
+    Some(bytes)
 }
 
 /// Files named like RSpec files (`spec/**/*_spec.rb`), counted for the
