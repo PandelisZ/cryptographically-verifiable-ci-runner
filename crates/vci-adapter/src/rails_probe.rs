@@ -629,6 +629,11 @@ pub(crate) struct PreparedDirectInputs {
     /// sibling bucket directories (`rails-base-ruby-v1`, `rails-direct-probe-v2`)
     /// without re-walking `.git` or re-canonicalizing cache roots.
     pub light_cache_dirs: Vec<Utf8PathBuf>,
+    /// Per-entry existence flags for the parent `vci/` root of each directory
+    /// in `light_cache_dirs`, captured in the same `run_light` pass so sibling
+    /// bucket lookups (`rails-base-ruby-v1`) skip doomed `ENOENT` `statx` calls
+    /// when a parent `vci/` root does not exist yet.
+    pub light_cache_parent_exists: Vec<bool>,
 }
 
 pub(crate) struct DirectProbeInput<'a> {
@@ -942,6 +947,9 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
     let light_cache_dirs = preloaded
         .filter(|p| !p.light_cache_dirs.is_empty())
         .map(|p| p.light_cache_dirs.as_slice());
+    let light_cache_parent_exists = preloaded
+        .filter(|p| p.light_cache_parent_exists.len() == p.light_cache_dirs.len())
+        .map(|p| p.light_cache_parent_exists.as_slice());
 
     // Reuse XDG-first cached direct Ruby probe across fresh clones/worktrees
     // when ruby/env/database.yml/sqlite3 and loaded shared libs match fail-closed,
@@ -960,6 +968,7 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         Some((&static_gemfile, &lock)),
         project_dir_canonical,
         light_cache_dirs,
+        light_cache_parent_exists,
     )?;
 
     if ruby_out.ruby_engine != "ruby" {
@@ -1287,34 +1296,132 @@ pub(crate) fn read_regular_file_with_stat(path: &Path) -> Option<(StatFingerprin
     read_regular_file_with_stat_max(path, None)
 }
 
-/// Process-wide stat-validated cache for `vci_probe.rb` bytes + parsed
-/// collector version so co-located Rails/RSpec projects and repeated probe-key
-/// computations share a single read and version scan with zero-copy `Arc` hits
-/// and fail-closed stat invalidation.
+/// Process-wide singleflight + stat-validated cache for `vci_probe.rb` bytes +
+/// parsed collector version so co-located Rails/RSpec projects share a single
+/// read and version scan with zero-copy `Arc` hits, no lock held across disk
+/// I/O, no redundant `statx` for waiters joining an active flight, and
+/// fail-closed stat invalidation on subsequent calls.
 pub(crate) fn read_probe_file_cached_with_version(
     path: &Path,
 ) -> Option<(Arc<Vec<u8>>, Option<String>)> {
-    type ProbeCache = Mutex<Option<(PathBuf, StatFingerprint, Arc<Vec<u8>>, Option<String>)>>;
-    static PROBE_FILE_CACHE: OnceLock<ProbeCache> = OnceLock::new();
-    let cache = PROBE_FILE_CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let now = current_unix_secs();
-    if let Some((cached_path, cached_st, bytes, ver)) = guard.as_ref()
-        && cached_path == path
-        && !is_stat_racy(cached_st, now)
-        && stat_fingerprint(path).as_ref() == Some(cached_st)
-    {
-        return Some((Arc::clone(bytes), ver.clone()));
+    enum ProbeFlight {
+        InFlight,
+        Ready(StatFingerprint, Arc<Vec<u8>>, Option<String>),
+        Failed,
     }
+    type ProbeSlot = Arc<(Mutex<ProbeFlight>, Condvar)>;
+    type ProbeCacheMap = Mutex<HashMap<PathBuf, ProbeSlot>>;
+    static PROBE_FILE_CACHE: OnceLock<ProbeCacheMap> = OnceLock::new();
+
+    struct ProbeFlightGuard {
+        slot: ProbeSlot,
+        done: bool,
+    }
+    impl Drop for ProbeFlightGuard {
+        fn drop(&mut self) {
+            if !self.done {
+                let (lock, cv) = &*self.slot;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*st, ProbeFlight::InFlight) {
+                    *st = ProbeFlight::Failed;
+                    cv.notify_all();
+                }
+            }
+        }
+    }
+
+    let now = current_unix_secs();
+    let (slot, is_owner, cached_ready) = {
+        let mut map = PROBE_FILE_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 16 && !map.contains_key(path) {
+            map.clear();
+        }
+        match map.get(path) {
+            Some(existing) => {
+                let (lock, _) = &**existing;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                match &*st {
+                    ProbeFlight::Ready(cst, bytes, ver) => (
+                        Arc::clone(existing),
+                        false,
+                        Some((cst.clone(), Arc::clone(bytes), ver.clone())),
+                    ),
+                    ProbeFlight::InFlight => (Arc::clone(existing), false, None),
+                    ProbeFlight::Failed => {
+                        *st = ProbeFlight::InFlight;
+                        (Arc::clone(existing), true, None)
+                    }
+                }
+            }
+            None => {
+                let fresh = Arc::new((Mutex::new(ProbeFlight::InFlight), Condvar::new()));
+                map.insert(path.to_path_buf(), Arc::clone(&fresh));
+                (fresh, true, None)
+            }
+        }
+    };
+
+    if let Some((cached_st, bytes, ver)) = cached_ready {
+        if !is_stat_racy(&cached_st, now) && stat_fingerprint(path).as_ref() == Some(&cached_st) {
+            return Some((bytes, ver));
+        }
+        let (st, fresh_bytes) = read_regular_file_with_stat(path)?;
+        let fresh_ver = std::str::from_utf8(&fresh_bytes)
+            .ok()
+            .and_then(parse_probe_collector_version);
+        let arc = Arc::new(fresh_bytes);
+        let (lock, cv) = &*slot;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_stat_racy(&st, now) {
+            *state = ProbeFlight::Ready(st, Arc::clone(&arc), fresh_ver.clone());
+        } else {
+            *state = ProbeFlight::Failed;
+        }
+        cv.notify_all();
+        return Some((arc, fresh_ver));
+    }
+
+    if !is_owner {
+        let (lock, cv) = &*slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while matches!(*st, ProbeFlight::InFlight) {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if let ProbeFlight::Ready(_, bytes, ver) = &*st {
+            // The owner just read and validated this file moments ago on this
+            // exact flight; return it directly without a redundant `statx`.
+            return Some((Arc::clone(bytes), ver.clone()));
+        }
+        drop(st);
+        let (_, bytes) = read_regular_file_with_stat(path)?;
+        let ver = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(parse_probe_collector_version);
+        return Some((Arc::new(bytes), ver));
+    }
+
+    let mut guard = ProbeFlightGuard {
+        slot: Arc::clone(&slot),
+        done: false,
+    };
     let (st, bytes) = read_regular_file_with_stat(path)?;
     let ver = std::str::from_utf8(&bytes)
         .ok()
         .and_then(parse_probe_collector_version);
     let arc = Arc::new(bytes);
-    if !is_stat_racy(&st, now) {
-        *guard = Some((path.to_path_buf(), st, Arc::clone(&arc), ver.clone()));
-    } else if guard.as_ref().is_some_and(|(p, _, _, _)| p == path) {
-        *guard = None;
+    {
+        let (lock, cv) = &*slot;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_stat_racy(&st, now) {
+            *state = ProbeFlight::Ready(st, Arc::clone(&arc), ver.clone());
+        } else {
+            *state = ProbeFlight::Failed;
+        }
+        cv.notify_all();
+        guard.done = true;
     }
     Some((arc, ver))
 }
@@ -4107,6 +4214,39 @@ pub(crate) fn verify_tracked_file(
     true
 }
 
+enum RubyNativeExecFlightState {
+    InFlight,
+    Ready(NativeBinaryIdentity),
+    Failed,
+}
+
+type RubyNativeExecKey = (OsString, Option<OsString>);
+type RubyNativeExecSlot = Arc<(Mutex<RubyNativeExecFlightState>, Condvar)>;
+
+fn ruby_native_exec_cache() -> &'static Mutex<HashMap<RubyNativeExecKey, RubyNativeExecSlot>> {
+    static CACHE: OnceLock<Mutex<HashMap<RubyNativeExecKey, RubyNativeExecSlot>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Non-blocking check whether another thread is actively resolving `program`
+/// on the current `PATH` inside [`resolve_ruby_native_executable`]. Sibling
+/// projects use this to overlap their own `Gemfile`/`Gemfile.lock`/`database.yml`
+/// reads instead of immediately stalling on the singleflight condvar.
+pub(crate) fn ruby_native_executable_is_in_flight(program: &OsStr, env: &ChildEnv) -> bool {
+    let key: RubyNativeExecKey = (program.to_os_string(), env_var_pub(env, "PATH"));
+    let Ok(map) = ruby_native_exec_cache().try_lock() else {
+        return true;
+    };
+    let Some(slot) = map.get(&key) else {
+        return false;
+    };
+    let (lock, _) = &**slot;
+    match lock.try_lock() {
+        Ok(st) => matches!(*st, RubyNativeExecFlightState::InFlight),
+        Err(_) => true,
+    }
+}
+
 /// Process-wide singleflight + stat-validated cache for Ruby native executable
 /// identity (`PATH` + program -> `NativeBinaryIdentity`). Avoids repeating
 /// `canonicalize` (`readlink` chain) + binary edge-SHA256 reads when multiple
@@ -4116,21 +4256,11 @@ pub(crate) fn resolve_ruby_native_executable(
     program: &OsStr,
     env: &ChildEnv,
 ) -> Option<NativeBinaryIdentity> {
-    enum FlightState {
-        InFlight,
-        Ready(NativeBinaryIdentity),
-        Failed,
-    }
-    type Key = (OsString, Option<OsString>);
-    type Slot = Arc<(Mutex<FlightState>, Condvar)>;
-    static CACHE: OnceLock<Mutex<HashMap<Key, Slot>>> = OnceLock::new();
-
-    let key: Key = (program.to_os_string(), env_var_pub(env, "PATH"));
+    let key: RubyNativeExecKey = (program.to_os_string(), env_var_pub(env, "PATH"));
     let now = current_unix_secs();
 
     let (slot, is_owner, cached_ready) = {
-        let mut map = CACHE
-            .get_or_init(|| Mutex::new(HashMap::new()))
+        let mut map = ruby_native_exec_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match map.get(&key) {
@@ -4138,16 +4268,21 @@ pub(crate) fn resolve_ruby_native_executable(
                 let (lock, _) = &**existing;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 match &*st {
-                    FlightState::Ready(id) => (Arc::clone(existing), false, Some(id.clone())),
-                    FlightState::Failed => {
-                        *st = FlightState::InFlight;
+                    RubyNativeExecFlightState::Ready(id) => {
+                        (Arc::clone(existing), false, Some(id.clone()))
+                    }
+                    RubyNativeExecFlightState::Failed => {
+                        *st = RubyNativeExecFlightState::InFlight;
                         (Arc::clone(existing), true, None)
                     }
-                    FlightState::InFlight => (Arc::clone(existing), false, None),
+                    RubyNativeExecFlightState::InFlight => (Arc::clone(existing), false, None),
                 }
             }
             None => {
-                let new_slot = Arc::new((Mutex::new(FlightState::InFlight), Condvar::new()));
+                let new_slot = Arc::new((
+                    Mutex::new(RubyNativeExecFlightState::InFlight),
+                    Condvar::new(),
+                ));
                 map.insert(key, Arc::clone(&new_slot));
                 (new_slot, true, None)
             }
@@ -4164,8 +4299,8 @@ pub(crate) fn resolve_ruby_native_executable(
         let (lock, cv) = &*slot;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         *st = match &fresh {
-            Some(id) => FlightState::Ready(id.clone()),
-            None => FlightState::Failed,
+            Some(id) => RubyNativeExecFlightState::Ready(id.clone()),
+            None => RubyNativeExecFlightState::Failed,
         };
         cv.notify_all();
         return fresh;
@@ -4174,10 +4309,10 @@ pub(crate) fn resolve_ruby_native_executable(
     if !is_owner {
         let (lock, cv) = &*slot;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while matches!(*st, FlightState::InFlight) {
+        while matches!(*st, RubyNativeExecFlightState::InFlight) {
             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        if let FlightState::Ready(id) = &*st {
+        if let RubyNativeExecFlightState::Ready(id) = &*st {
             return Some(id.clone());
         }
         drop(st);
@@ -4188,8 +4323,8 @@ pub(crate) fn resolve_ruby_native_executable(
     let (lock, cv) = &*slot;
     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
     *st = match &fresh {
-        Some(id) => FlightState::Ready(id.clone()),
-        None => FlightState::Failed,
+        Some(id) => RubyNativeExecFlightState::Ready(id.clone()),
+        None => RubyNativeExecFlightState::Failed,
     };
     cv.notify_all();
     fresh
@@ -4360,8 +4495,11 @@ fn stat_fingerprint_from_meta(meta: &std::fs::Metadata) -> StatFingerprint {
 struct RailsExternalCacheRoots {
     working_tree_roots: Vec<Utf8PathBuf>,
     primary_user: Option<Utf8PathBuf>,
+    primary_user_exists: bool,
     primary_checked: Option<(Utf8PathBuf, Option<StatFingerprint>)>,
     git_common: Option<Utf8PathBuf>,
+    git_common_exists: bool,
+    git_common_checked: Option<(Utf8PathBuf, Option<StatFingerprint>)>,
 }
 
 impl RailsExternalCacheRoots {
@@ -4396,27 +4534,29 @@ impl RailsExternalCacheRoots {
         push_unique(&mut working_tree_roots, project_dir.to_owned());
         push_unique(&mut working_tree_roots, raw_project_dir.to_owned());
 
-        let check_vci_dir =
-            |root: Utf8PathBuf| -> Option<(Utf8PathBuf, (Utf8PathBuf, Option<StatFingerprint>))> {
-                let vci_dir = root.join("vci");
-                if rails_is_inside_any(&vci_dir, &working_tree_roots) {
-                    return None;
-                }
-                let (check_path, st) = match std::fs::symlink_metadata(vci_dir.as_std_path()) {
-                    Ok(m) if !m.file_type().is_symlink() => {
-                        (vci_dir.clone(), Some(stat_fingerprint_from_meta(&m)))
-                    }
-                    Ok(_) => (vci_dir.clone(), None),
-                    Err(_) => {
-                        let st = std::fs::symlink_metadata(root.as_std_path())
-                            .ok()
-                            .filter(|m| !m.file_type().is_symlink())
-                            .map(|m| stat_fingerprint_from_meta(&m));
-                        (root, st)
-                    }
+        let check_vci_dir = |root: Utf8PathBuf| -> Option<(
+            Utf8PathBuf,
+            bool,
+            (Utf8PathBuf, Option<StatFingerprint>),
+        )> {
+            let vci_dir = root.join("vci");
+            let (exists, st, check_containment_on) =
+                match std::fs::symlink_metadata(vci_dir.as_std_path()) {
+                    Ok(m) if !m.file_type().is_symlink() => (
+                        m.file_type().is_dir(),
+                        Some(stat_fingerprint_from_meta(&m)),
+                        &root,
+                    ),
+                    Ok(_) => (true, None, &vci_dir),
+                    Err(_) => (false, None, &root),
                 };
-                Some((vci_dir, (check_path, st)))
-            };
+            if rails_is_inside_any(check_containment_on, &working_tree_roots)
+                || working_tree_roots.iter().any(|r| vci_dir.starts_with(r))
+            {
+                return None;
+            }
+            Some((vci_dir.clone(), exists, (vci_dir, st)))
+        };
 
         let explicit_xdg = env_var_pub(env, "XDG_CACHE_HOME")
             .and_then(|v| Utf8PathBuf::from_path_buf(v.into()).ok())
@@ -4438,80 +4578,122 @@ impl RailsExternalCacheRoots {
             base.and_then(check_vci_dir)
         });
 
-        let (primary_user, primary_checked) = match primary {
-            Some((dir, checked)) => (Some(dir), Some(checked)),
-            None => (None, None),
+        let (primary_user, primary_user_exists, primary_checked) = match primary {
+            Some((dir, exists, checked)) => (Some(dir), exists, Some(checked)),
+            None => (None, false, None),
         };
-        let git_common = git_repo.map(|g| g.common_dir.join("vci"));
+        let (git_common, git_common_exists, git_common_checked) = match git_repo {
+            Some(g) => {
+                let vci_dir = g.common_dir.join("vci");
+                let (exists, st) = match std::fs::symlink_metadata(vci_dir.as_std_path()) {
+                    Ok(m) if !m.file_type().is_symlink() => {
+                        (m.file_type().is_dir(), Some(stat_fingerprint_from_meta(&m)))
+                    }
+                    Ok(_) => (true, None),
+                    Err(_) => (false, None),
+                };
+                (Some(vci_dir.clone()), exists, Some((vci_dir, st)))
+            }
+            None => (None, false, None),
+        };
 
         Self {
             working_tree_roots,
             primary_user,
+            primary_user_exists,
             primary_checked,
             git_common,
+            git_common_exists,
+            git_common_checked,
         }
     }
 
     fn still_valid(&self) -> bool {
-        if let Some((ref path, ref expected_st)) = self.primary_checked {
-            match std::fs::symlink_metadata(path.as_std_path()) {
-                Ok(m) if !m.file_type().is_symlink() => {
-                    if let Some(exp) = expected_st
-                        && stat_fingerprint_from_meta(&m) != *exp
-                    {
-                        return false;
+        let check_entry = |entry: &Option<(Utf8PathBuf, Option<StatFingerprint>)>| -> bool {
+            if let Some((path, expected_st)) = entry {
+                match std::fs::symlink_metadata(path.as_std_path()) {
+                    Ok(m) if !m.file_type().is_symlink() => {
+                        let Some(exp) = expected_st else {
+                            return false;
+                        };
+                        if stat_fingerprint_from_meta(&m) != *exp {
+                            return false;
+                        }
+                    }
+                    Ok(_) => return false,
+                    Err(_) if expected_st.is_some() => return false,
+                    Err(_) => {}
+                }
+            }
+            true
+        };
+        check_entry(&self.primary_checked) && check_entry(&self.git_common_checked)
+    }
+
+    fn xdg_first_dirs_with_existing_and_parent_status(
+        &self,
+        bucket: &str,
+    ) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>, Vec<bool>) {
+        let mut all = Vec::with_capacity(2);
+        let mut existing = Vec::with_capacity(2);
+        let mut parent_exists_flags = Vec::with_capacity(2);
+        let mut push_checked =
+            |base: &Utf8Path, base_exists: bool, check_symlink_containment: bool| {
+                let dir = base.join(bucket);
+                if all.contains(&dir) {
+                    return;
+                }
+                if !base_exists {
+                    // Parent `vci/` root was just confirmed absent; `<base>/<bucket>`
+                    // cannot exist yet, avoiding doomed `ENOENT` `statx` calls.
+                    all.push(dir);
+                    parent_exists_flags.push(false);
+                    return;
+                }
+                match std::fs::symlink_metadata(dir.as_std_path()) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        if check_symlink_containment
+                            && rails_is_inside_any(&dir, &self.working_tree_roots)
+                        {
+                            return;
+                        }
+                        if dir.is_dir() {
+                            existing.push(dir.clone());
+                        }
+                        all.push(dir);
+                        parent_exists_flags.push(true);
+                    }
+                    Ok(m) if m.file_type().is_dir() => {
+                        existing.push(dir.clone());
+                        all.push(dir);
+                        parent_exists_flags.push(true);
+                    }
+                    Ok(_) => {
+                        all.push(dir);
+                        parent_exists_flags.push(true);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        all.push(dir);
+                        parent_exists_flags.push(true);
+                    }
+                    Err(_) => {
+                        all.push(dir);
+                        parent_exists_flags.push(true);
                     }
                 }
-                Ok(_) => return false,
-                Err(_) if expected_st.is_some() => return false,
-                Err(_) => {}
-            }
+            };
+
+        if let Some(ref d) = self.primary_user {
+            push_checked(d, self.primary_user_exists, true);
         }
-        true
+        if let Some(ref d) = self.git_common {
+            push_checked(d, self.git_common_exists, false);
+        }
+        (all, existing, parent_exists_flags)
     }
 
     fn xdg_first_dirs_with_existing(&self, bucket: &str) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>) {
-        let mut all = Vec::with_capacity(2);
-        let mut existing = Vec::with_capacity(2);
-        let mut push_checked = |base: &Utf8Path, check_symlink_containment: bool| {
-            let dir = base.join(bucket);
-            if all.contains(&dir) {
-                return;
-            }
-            match std::fs::symlink_metadata(dir.as_std_path()) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    if check_symlink_containment
-                        && rails_is_inside_any(&dir, &self.working_tree_roots)
-                    {
-                        return;
-                    }
-                    if dir.is_dir() {
-                        existing.push(dir.clone());
-                    }
-                    all.push(dir);
-                }
-                Ok(m) if m.file_type().is_dir() => {
-                    existing.push(dir.clone());
-                    all.push(dir);
-                }
-                Ok(_) => {
-                    all.push(dir);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    all.push(dir);
-                }
-                Err(_) => {
-                    all.push(dir);
-                }
-            }
-        };
-
-        if let Some(ref d) = self.primary_user {
-            push_checked(d, true);
-        }
-        if let Some(ref d) = self.git_common {
-            push_checked(d, false);
-        }
+        let (all, existing, _) = self.xdg_first_dirs_with_existing_and_parent_status(bucket);
         (all, existing)
     }
 }
@@ -4622,6 +4804,7 @@ fn cached_rails_external_cache_roots(
 /// `repo_root` and canonicalization state. Returns `(all_dirs, existing_dirs)`
 /// where `existing_dirs` contains only directories confirmed to exist on disk
 /// so cold cache reads avoid doomed `ENOENT` `openat` syscalls.
+#[cfg(test)]
 pub(crate) fn rails_xdg_cache_dirs_for(
     project_dir: &Utf8Path,
     raw_project_dir: &Utf8Path,
@@ -4638,6 +4821,28 @@ pub(crate) fn rails_xdg_cache_dirs_for(
         env,
     )
     .xdg_first_dirs_with_existing(bucket)
+}
+
+/// Like [`rails_xdg_cache_dirs_for`], additionally returning per-entry parent
+/// `vci/` existence flags so sibling bucket lookups (`rails-base-ruby-v1`)
+/// within the same probe pass skip doomed `ENOENT` `statx` calls when a parent
+/// `vci/` root does not exist yet.
+pub(crate) fn rails_xdg_cache_dirs_with_parent_status_for(
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    repo_root: &Utf8Path,
+    project_dir_canonical: bool,
+    env: &ChildEnv,
+    bucket: &str,
+) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>, Vec<bool>) {
+    cached_rails_external_cache_roots(
+        project_dir,
+        raw_project_dir,
+        Some(repo_root),
+        project_dir_canonical,
+        env,
+    )
+    .xdg_first_dirs_with_existing_and_parent_status(bucket)
 }
 
 /// XDG-first cache directories for Rails/RSpec adapter caches:
@@ -4667,6 +4872,7 @@ pub(crate) fn rails_xdg_cache_dirs(
 /// non-directory so fail-closed containment semantics are exact.
 fn sibling_rails_cache_dirs_with_existing(
     light_cache_dirs: Option<&[Utf8PathBuf]>,
+    light_cache_parent_exists: Option<&[bool]>,
     project_dir: &Utf8Path,
     raw_project_dir: &Utf8Path,
     env: &ChildEnv,
@@ -4678,12 +4884,19 @@ fn sibling_rails_cache_dirs_with_existing(
         let mut all = Vec::with_capacity(base_dirs.len());
         let mut existing = Vec::with_capacity(base_dirs.len());
         let mut all_safe = true;
-        for dir in base_dirs {
+        for (idx, dir) in base_dirs.iter().enumerate() {
             let Some(parent) = dir.parent() else {
                 all_safe = false;
                 break;
             };
             let cand = parent.join(bucket);
+            if light_cache_parent_exists.and_then(|flags| flags.get(idx)) == Some(&false) {
+                // Parent `vci/` root was just confirmed absent in this same
+                // `run_light` pass, so `<parent>/<bucket>` cannot exist or be
+                // a symlink.
+                all.push(cand);
+                continue;
+            }
             match std::fs::symlink_metadata(cand.as_std_path()) {
                 Ok(m) if !m.file_type().is_symlink() && m.file_type().is_dir() => {
                     existing.push(cand.clone());
@@ -4715,6 +4928,7 @@ fn sibling_rails_cache_dirs(
 ) -> Vec<Utf8PathBuf> {
     sibling_rails_cache_dirs_with_existing(
         light_cache_dirs,
+        None,
         project_dir,
         raw_project_dir,
         env,
@@ -7549,8 +7763,9 @@ mod native_ruby_elf {
         }
 
         /// Resolve up to 4 dynamic symbols using O(1) `DT_GNU_HASH` when loaded
-        /// (clustering nearby `.dynstr` name checks in `Sparse` mode into `<= 512 B`
-        /// stack-buffered `pread64`s), else a single `.dynsym` pass.
+        /// (batching same-4KiB-page `.dynsym` entries and nearby `.dynstr` name
+        /// checks in `Sparse` mode into stack-buffered `pread64`s), else a single
+        /// `.dynsym` pass.
         pub(super) fn find_dynsyms_4(&self, targets: [&str; 4]) -> [Option<Elf64Sym>; 4] {
             if let Some(gh) = self.gnu_hash.as_ref() {
                 if let GnuHashStorage::Sparse {
@@ -7562,15 +7777,13 @@ mod native_ruby_elf {
                 } = &gh.storage
                     && self.dynsym_entsize >= 24
                 {
-                    struct SparseCand {
+                    struct RawSymCand {
                         slot: usize,
                         order: usize,
-                        st_name: usize,
                         need_len: usize,
-                        sym: Elf64Sym,
+                        sym_file_off: usize,
                     }
-                    let mut cands: Vec<SparseCand> = Vec::with_capacity(8);
-                    let mut sym_buf = [0u8; 24];
+                    let mut raw_cands: Vec<RawSymCand> = Vec::with_capacity(8);
                     for (slot, &target) in targets.iter().enumerate() {
                         if target.len() >= 256 {
                             continue;
@@ -7607,38 +7820,13 @@ mod native_ruby_elf {
                                 && sym_file_off
                                     .checked_add(self.dynsym_entsize)
                                     .is_some_and(|e| e <= *sym_end_off)
-                                && read_exact_at_buf(&self.file, sym_file_off as u64, &mut sym_buf)
-                                    .is_some()
-                                && let (
-                                    Some(st_name),
-                                    Some(st_shndx),
-                                    Some(st_value),
-                                    Some(st_size),
-                                ) = (
-                                    read_u32_le(&sym_buf, 0).and_then(|v| usize::try_from(v).ok()),
-                                    read_u16_le(&sym_buf, 6),
-                                    read_u64_le(&sym_buf, 8),
-                                    read_u64_le(&sym_buf, 16),
-                                )
                             {
-                                let st_info = sym_buf[4];
-                                let bind = st_info >> 4;
-                                if st_shndx != 0
-                                    && (bind == STB_GLOBAL || bind == STB_WEAK)
-                                    && st_name.checked_add(need_len).is_some_and(|e| e <= *str_sz)
-                                {
-                                    cands.push(SparseCand {
-                                        slot,
-                                        order,
-                                        st_name,
-                                        need_len,
-                                        sym: Elf64Sym {
-                                            st_value,
-                                            st_size,
-                                            st_info,
-                                        },
-                                    });
-                                }
+                                raw_cands.push(RawSymCand {
+                                    slot,
+                                    order,
+                                    need_len,
+                                    sym_file_off,
+                                });
                             }
                             if (chain & 1) != 0 {
                                 break;
@@ -7647,12 +7835,87 @@ mod native_ruby_elf {
                     }
 
                     let mut out: [Option<Elf64Sym>; 4] = [None, None, None, None];
+                    if raw_cands.is_empty() {
+                        return out;
+                    }
+                    raw_cands.sort_by_key(|c| c.sym_file_off);
+
+                    struct SparseCand {
+                        slot: usize,
+                        order: usize,
+                        st_name: usize,
+                        need_len: usize,
+                        sym: Elf64Sym,
+                    }
+                    let mut cands: Vec<SparseCand> = Vec::with_capacity(raw_cands.len());
+                    let mut sym_win = [0u8; 4096];
+                    let mut ri = 0usize;
+                    while ri < raw_cands.len() {
+                        let start = raw_cands[ri].sym_file_off;
+                        let mut end = start + 24;
+                        let mut rj = ri + 1;
+                        while rj < raw_cands.len() {
+                            let next_end = end.max(raw_cands[rj].sym_file_off + 24);
+                            let same_page = (start >> 12) == ((next_end - 1) >> 12);
+                            if (same_page || next_end - start <= 512)
+                                && next_end - start <= sym_win.len()
+                            {
+                                end = next_end;
+                                rj += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let len = end - start;
+                        if read_exact_at_buf(&self.file, start as u64, &mut sym_win[..len])
+                            .is_some()
+                        {
+                            for rc in &raw_cands[ri..rj] {
+                                let rel = rc.sym_file_off - start;
+                                let sym_buf = &sym_win[rel..rel + 24];
+                                if let (
+                                    Some(st_name),
+                                    Some(st_shndx),
+                                    Some(st_value),
+                                    Some(st_size),
+                                ) = (
+                                    read_u32_le(sym_buf, 0).and_then(|v| usize::try_from(v).ok()),
+                                    read_u16_le(sym_buf, 6),
+                                    read_u64_le(sym_buf, 8),
+                                    read_u64_le(sym_buf, 16),
+                                ) {
+                                    let st_info = sym_buf[4];
+                                    let bind = st_info >> 4;
+                                    if st_shndx != 0
+                                        && (bind == STB_GLOBAL || bind == STB_WEAK)
+                                        && st_name
+                                            .checked_add(rc.need_len)
+                                            .is_some_and(|e| e <= *str_sz)
+                                    {
+                                        cands.push(SparseCand {
+                                            slot: rc.slot,
+                                            order: rc.order,
+                                            st_name,
+                                            need_len: rc.need_len,
+                                            sym: Elf64Sym {
+                                                st_value,
+                                                st_size,
+                                                st_info,
+                                            },
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        ri = rj;
+                    }
+
                     let mut best_order = [usize::MAX; 4];
                     if cands.is_empty() {
                         return out;
                     }
                     cands.sort_by_key(|c| c.st_name);
-                    let mut win_buf = [0u8; 512];
+                    let mut win_buf = [0u8; 4096];
                     let mut i = 0usize;
                     while i < cands.len() {
                         let start = cands[i].st_name;
@@ -7660,7 +7923,11 @@ mod native_ruby_elf {
                         let mut j = i + 1;
                         while j < cands.len() {
                             let next_end = end.max(cands[j].st_name + cands[j].need_len);
-                            if next_end - start <= win_buf.len() {
+                            let same_page =
+                                (str_off + start) >> 12 == (str_off + next_end - 1) >> 12;
+                            if (same_page || next_end - start <= 512)
+                                && next_end - start <= win_buf.len()
+                            {
                                 end = next_end;
                                 j += 1;
                             } else {
@@ -7923,16 +8190,18 @@ mod native_ruby_elf {
             if want <= 128 {
                 let mut buf = [0u8; 128];
                 read_exact_at_buf(&self.file, off as u64, &mut buf[..want])?;
+                let s = read_cstr(&buf[..want], 0, want)?;
                 if let Some(w) = witness {
-                    w.record(off as u64, &buf[..want]);
+                    w.record(off as u64, &buf[..=s.len()]);
                 }
-                read_cstr(&buf[..want], 0, want).map(str::to_owned)
+                Some(s.to_owned())
             } else {
                 let buf = read_exact_at(&self.file, off as u64, want)?;
+                let s = read_cstr(&buf, 0, want)?;
                 if let Some(w) = witness {
-                    w.record(off as u64, &buf);
+                    w.record(off as u64, &buf[..=s.len()]);
                 }
-                read_cstr(&buf, 0, want).map(str::to_owned)
+                Some(s.to_owned())
             }
         }
 
@@ -8127,19 +8396,62 @@ mod native_ruby_elf {
 
     impl LdSoCache {
         pub(super) fn load_with_stat(st: &StatFingerprint) -> Option<std::sync::Arc<Self>> {
-            type CachedLdSo = Mutex<Option<(StatFingerprint, std::sync::Arc<LdSoCache>)>>;
-            static CACHE: OnceLock<CachedLdSo> = OnceLock::new();
-            let lock = CACHE.get_or_init(|| Mutex::new(None));
-            if let Ok(g) = lock.lock()
-                && let Some((ref prev_st, ref arc)) = *g
-                && prev_st == st
-            {
-                return Some(std::sync::Arc::clone(arc));
+            enum LdFlight {
+                Empty,
+                InFlight(StatFingerprint),
+                Ready(StatFingerprint, std::sync::Arc<LdSoCache>),
             }
+            static CACHE: OnceLock<(Mutex<LdFlight>, Condvar)> = OnceLock::new();
+            struct LdFlightGuard<'a> {
+                cell: &'a (Mutex<LdFlight>, Condvar),
+                done: bool,
+            }
+            impl Drop for LdFlightGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.done {
+                        let mut g = self.cell.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if matches!(*g, LdFlight::InFlight(_)) {
+                            *g = LdFlight::Empty;
+                            self.cell.1.notify_all();
+                        }
+                    }
+                }
+            }
+
+            let cell = CACHE.get_or_init(|| (Mutex::new(LdFlight::Empty), Condvar::new()));
+            let is_owner = {
+                let mut g = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    match &*g {
+                        LdFlight::Ready(prev_st, arc) if prev_st == st => {
+                            return Some(std::sync::Arc::clone(arc));
+                        }
+                        LdFlight::InFlight(inflight_st) if inflight_st == st => {
+                            g = cell.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                        LdFlight::InFlight(_) => {
+                            // Different stat in flight; read directly without blocking.
+                            break false;
+                        }
+                        LdFlight::Empty | LdFlight::Ready(_, _) => {
+                            *g = LdFlight::InFlight(st.clone());
+                            break true;
+                        }
+                    }
+                }
+            };
+            if !is_owner {
+                let bytes = std::fs::read(Path::new("/etc/ld.so.cache")).ok()?;
+                return Some(std::sync::Arc::new(Self::from_bytes(bytes)?));
+            }
+            let mut guard = LdFlightGuard { cell, done: false };
             let bytes = std::fs::read(Path::new("/etc/ld.so.cache")).ok()?;
             let parsed = std::sync::Arc::new(Self::from_bytes(bytes)?);
-            if let Ok(mut g) = lock.lock() {
-                *g = Some((st.clone(), std::sync::Arc::clone(&parsed)));
+            {
+                let mut g = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+                *g = LdFlight::Ready(st.clone(), std::sync::Arc::clone(&parsed));
+                cell.1.notify_all();
+                guard.done = true;
             }
             Some(parsed)
         }
@@ -8361,13 +8673,41 @@ mod native_ruby_elf {
     pub(super) struct CanonCache {
         /// path -> (canonical_path, is_regular_file, stat_of_canonical_target)
         entries: HashMap<PathBuf, (PathBuf, bool, Option<StatFingerprint>)>,
+        /// Cached directory filenames for `RPATH`/`RUNPATH` dirs so repeated
+        /// `DT_NEEDED` probes avoid per-soname `ENOENT` `statx` calls.
+        rpath_dir_names: HashMap<PathBuf, Option<std::collections::HashSet<OsString>>>,
     }
 
     impl CanonCache {
         pub(super) fn new() -> Self {
             let mut entries = HashMap::new();
             entries.insert(PathBuf::from("/"), (PathBuf::from("/"), false, None));
-            Self { entries }
+            Self {
+                entries,
+                rpath_dir_names: HashMap::new(),
+            }
+        }
+
+        pub(super) fn rpath_dir_contains(&mut self, dir: &Path, name: &str) -> bool {
+            let entry = self
+                .rpath_dir_names
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| {
+                    let rd = std::fs::read_dir(dir).ok()?;
+                    let mut set = std::collections::HashSet::new();
+                    for item in rd {
+                        let Ok(de) = item else {
+                            return None;
+                        };
+                        set.insert(de.file_name());
+                    }
+                    Some(set)
+                });
+            match entry {
+                Some(set) => set.contains(OsStr::new(name)),
+                // Fail open to direct `statx` when `read_dir` cannot list `dir`.
+                None => true,
+            }
         }
 
         pub(super) fn seed_canonical_dir(&mut self, dir: &Path) {
@@ -8529,17 +8869,21 @@ mod native_ruby_elf {
         if runpaths.is_empty() {
             for rp in rpaths {
                 let dir = expand_origin(rp, origin_dir)?;
-                let cand = dir.join(soname);
-                if let Some(canon) = canon_cache.canonicalize_file(&cand) {
-                    return Some(canon);
+                if canon_cache.rpath_dir_contains(&dir, soname) {
+                    let cand = dir.join(soname);
+                    if let Some(canon) = canon_cache.canonicalize_file(&cand) {
+                        return Some(canon);
+                    }
                 }
             }
         }
         for rp in runpaths {
             let dir = expand_origin(rp, origin_dir)?;
-            let cand = dir.join(soname);
-            if let Some(canon) = canon_cache.canonicalize_file(&cand) {
-                return Some(canon);
+            if canon_cache.rpath_dir_contains(&dir, soname) {
+                let cand = dir.join(soname);
+                if let Some(canon) = canon_cache.canonicalize_file(&cand) {
+                    return Some(canon);
+                }
             }
         }
         if let Some(entry) = ld_cache.lookup(soname) {
@@ -8605,7 +8949,9 @@ mod native_ruby_elf {
             let mut found = None;
             if expanded_runpaths.is_empty() {
                 for dir in &expanded_rpaths {
-                    if let Some(canon) = canon_cache.canonicalize_file(&dir.join(soname)) {
+                    if canon_cache.rpath_dir_contains(dir, soname)
+                        && let Some(canon) = canon_cache.canonicalize_file(&dir.join(soname))
+                    {
                         found = Some(canon);
                         break;
                     }
@@ -8613,7 +8959,9 @@ mod native_ruby_elf {
             }
             if found.is_none() {
                 for dir in &expanded_runpaths {
-                    if let Some(canon) = canon_cache.canonicalize_file(&dir.join(soname)) {
+                    if canon_cache.rpath_dir_contains(dir, soname)
+                        && let Some(canon) = canon_cache.canonicalize_file(&dir.join(soname))
+                    {
                         found = Some(canon);
                         break;
                     }
@@ -8713,7 +9061,9 @@ mod native_ruby_elf {
     }
 
     pub(super) struct ParsedRbConfig<'a> {
-        raw: HashMap<std::borrow::Cow<'a, str>, Option<std::borrow::Cow<'a, str>>>,
+        rbconfig_dir: &'a str,
+        topdir: Option<&'a str>,
+        entries: Vec<(std::borrow::Cow<'a, str>, &'a str)>,
     }
 
     impl<'a> ParsedRbConfig<'a> {
@@ -8724,7 +9074,7 @@ mod native_ruby_elf {
             let mut saw_topdir = false;
             let mut in_config = false;
             let mut saw_makefile_config = false;
-            let mut raw: HashMap<Cow<'a, str>, Option<Cow<'a, str>>> = HashMap::with_capacity(384);
+            let mut entries: Vec<(Cow<'a, str>, &'a str)> = Vec::with_capacity(384);
 
             for line_bytes in raw_bytes.split(|&b| b == b'\n') {
                 let Ok(line) = std::str::from_utf8(line_bytes) else {
@@ -8756,31 +9106,55 @@ mod native_ruby_elf {
                     continue;
                 };
                 let (key_raw, rhs_raw) = rest.split_once("] = ")?;
-                let key = unquote_rbconfig_literal(key_raw)?;
-                let rhs = rhs_raw.trim();
-                let val = if rhs == "DESTDIR" {
-                    Some(Cow::Borrowed(""))
-                } else if rhs == "File.dirname(__FILE__)" {
-                    Some(Cow::Borrowed(rbconfig_dir))
-                } else if let Some(inner) = rhs
-                    .strip_prefix("(TOPDIR || DESTDIR + ")
-                    .and_then(|s| s.strip_suffix(')'))
+                // Fast path for plain double-quoted ASCII keys (almost all ~350
+                // lines in MRI rbconfig.rb) without unquoting unused values.
+                let key = if key_raw.len() >= 2
+                    && key_raw.starts_with('"')
+                    && key_raw.ends_with('"')
+                    && !key_raw.contains('\\')
+                    && !key_raw.contains("#{")
                 {
-                    let fallback = unquote_rbconfig_literal(inner)?;
-                    Some(match topdir {
-                        Some(td) => Cow::Borrowed(td),
-                        None => fallback,
-                    })
+                    Cow::Borrowed(&key_raw[1..key_raw.len() - 1])
                 } else {
-                    unquote_rbconfig_literal(rhs)
+                    unquote_rbconfig_literal(key_raw)?
                 };
-                raw.insert(key, val);
+                entries.push((key, rhs_raw.trim()));
             }
 
             if !saw_topdir || !in_config || !saw_makefile_config {
                 return None;
             }
-            Some(ParsedRbConfig { raw })
+            Some(ParsedRbConfig {
+                rbconfig_dir,
+                topdir,
+                entries,
+            })
+        }
+
+        fn lookup_raw(&self, key: &str) -> Option<(&str, Option<std::borrow::Cow<'a, str>>)> {
+            use std::borrow::Cow;
+            let (stored_key, rhs) = self
+                .entries
+                .iter()
+                .rev()
+                .find(|(k, _)| k.len() == key.len() && k.as_ref() == key)?;
+            let val = if *rhs == "DESTDIR" {
+                Some(Cow::Borrowed(""))
+            } else if *rhs == "File.dirname(__FILE__)" {
+                Some(Cow::Borrowed(self.rbconfig_dir))
+            } else if let Some(inner) = rhs
+                .strip_prefix("(TOPDIR || DESTDIR + ")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                let fallback = unquote_rbconfig_literal(inner)?;
+                Some(match self.topdir {
+                    Some(td) => Cow::Borrowed(td),
+                    None => fallback,
+                })
+            } else {
+                unquote_rbconfig_literal(rhs)
+            };
+            Some((stored_key.as_ref(), val))
         }
 
         pub(super) fn get_expanded(&self, key: &str) -> Option<String> {
@@ -8796,17 +9170,14 @@ mod native_ruby_elf {
             if !visiting.insert(key) {
                 return None;
             }
-            let raw_val = self.raw.get(key)?.as_ref()?;
+            let (_, raw_val) = self.lookup_raw(key)?;
+            let raw_val = raw_val?;
             let expanded = self.expand_str(raw_val.as_ref(), visiting)?;
             visiting.remove(key);
             Some(expanded)
         }
 
-        fn expand_str<'k>(
-            &'k self,
-            val: &'k str,
-            visiting: &mut BTreeSet<&'k str>,
-        ) -> Option<String> {
+        fn expand_str<'k>(&'k self, val: &str, visiting: &mut BTreeSet<&'k str>) -> Option<String> {
             if !val.contains('$') {
                 return Some(val.to_owned());
             }
@@ -8837,7 +9208,12 @@ mod native_ruby_elf {
                         if var_expr.contains(':') {
                             return None;
                         }
-                        if let Some((stored_key, _)) = self.raw.get_key_value(var_expr) {
+                        if let Some((stored_key, _)) = self
+                            .entries
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k.len() == var_expr.len() && k.as_ref() == var_expr)
+                        {
                             let rep = self.expand_key(stored_key.as_ref(), visiting)?;
                             out.push_str(&rep);
                         } else {
@@ -8986,14 +9362,28 @@ mod native_ruby_elf {
         (min_parts..=max_parts).contains(&count)
     }
 
-    fn resolve_sqlite_native_so_canonical(
+    #[cfg(target_os = "linux")]
+    fn canonicalize_open_file_linux(file: &std::fs::File) -> Option<PathBuf> {
+        use std::os::unix::io::AsRawFd;
+        let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let resolved = std::fs::read_link(fd_path).ok()?;
+        let bytes = resolved.as_os_str().as_encoded_bytes();
+        if !bytes.starts_with(b"/") || bytes.ends_with(b" (deleted)") {
+            return None;
+        }
+        Some(resolved)
+    }
+
+    type OpenedSqliteSo = (PathBuf, PathBuf, Option<(std::fs::File, StatFingerprint)>);
+
+    fn resolve_sqlite_native_so_open(
         sqlite_root: &Path,
         found_fn: &str,
         arch: &str,
         api_ver: &str,
         minor_ver: &str,
         canon_cache: &mut CanonCache,
-    ) -> Option<(PathBuf, PathBuf)> {
+    ) -> Option<OpenedSqliteSo> {
         let lib_dir = sqlite_root.join("gems").join(found_fn).join("lib");
         let ext_dir = sqlite_root
             .join("extensions")
@@ -9005,20 +9395,41 @@ mod native_ruby_elf {
         } else {
             vec![lib_dir]
         };
+        let try_open_cand =
+            |cand: PathBuf, canon_cache: &mut CanonCache| -> Option<OpenedSqliteSo> {
+                #[cfg(target_os = "linux")]
+                {
+                    if let Ok(file) = std::fs::File::open(&cand) {
+                        if let Ok(meta) = file.metadata()
+                            && meta.is_file()
+                            && let Some(canon) = canonicalize_open_file_linux(&file)
+                        {
+                            let st = stat_fingerprint_from_meta_unix(&meta);
+                            if let Some(parent) = canon.parent() {
+                                canon_cache.seed_canonical_dir(parent);
+                            }
+                            return Some((cand, canon, Some((file, st))));
+                        }
+                        return None;
+                    }
+                }
+                if let Some(canon) = canon_cache.canonicalize_file(&cand) {
+                    return Some((cand, canon, None));
+                }
+                None
+            };
         let minor_rel = PathBuf::from("sqlite3")
             .join(minor_ver)
             .join("sqlite3_native.so");
         for d in &search_dirs {
-            let cand = d.join(&minor_rel);
-            if let Some(canon) = canon_cache.canonicalize_file(&cand) {
-                return Some((cand, canon));
+            if let Some(found) = try_open_cand(d.join(&minor_rel), canon_cache) {
+                return Some(found);
             }
         }
         let plain_rel = PathBuf::from("sqlite3").join("sqlite3_native.so");
         for d in &search_dirs {
-            let cand = d.join(&plain_rel);
-            if let Some(canon) = canon_cache.canonicalize_file(&cand) {
-                return Some((cand, canon));
+            if let Some(found) = try_open_cand(d.join(&plain_rel), canon_cache) {
+                return Some(found);
             }
         }
         None
@@ -9828,6 +10239,149 @@ mod native_ruby_elf {
             .or_insert(0) += 1;
     }
 
+    enum SqliteContentFlightState {
+        InFlight,
+        Done,
+    }
+
+    type SqliteContentFlightKey = (usize, String);
+    type SqliteContentFlightSlot = Arc<(Mutex<SqliteContentFlightState>, Condvar)>;
+    type SqliteContentFlightMap = Mutex<HashMap<SqliteContentFlightKey, SqliteContentFlightSlot>>;
+
+    fn sqlite_content_flight_map() -> &'static SqliteContentFlightMap {
+        static MAP: OnceLock<SqliteContentFlightMap> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    struct SqliteContentFlightGuard {
+        key: SqliteContentFlightKey,
+        slot: SqliteContentFlightSlot,
+        done: bool,
+    }
+
+    impl SqliteContentFlightGuard {
+        fn finish(mut self) {
+            self.release();
+        }
+
+        fn release(&mut self) {
+            if self.done {
+                return;
+            }
+            {
+                let mut map = sqlite_content_flight_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if map
+                    .get(&self.key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
+                {
+                    map.remove(&self.key);
+                }
+            }
+            let (lock, cv) = &*self.slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = SqliteContentFlightState::Done;
+            cv.notify_all();
+            self.done = true;
+        }
+    }
+
+    impl Drop for SqliteContentFlightGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    type SqliteBlake3FlightSlot = Arc<(Mutex<SqliteContentFlightState>, Condvar)>;
+    type SqliteBlake3FlightMap = Mutex<HashMap<String, SqliteBlake3FlightSlot>>;
+
+    fn sqlite_blake3_flight_map() -> &'static SqliteBlake3FlightMap {
+        static MAP: OnceLock<SqliteBlake3FlightMap> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    struct SqliteBlake3FlightGuard {
+        key: String,
+        slot: SqliteBlake3FlightSlot,
+        done: bool,
+    }
+
+    impl SqliteBlake3FlightGuard {
+        fn finish(mut self) {
+            self.release();
+        }
+
+        fn release(&mut self) {
+            if self.done {
+                return;
+            }
+            {
+                let mut map = sqlite_blake3_flight_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if map
+                    .get(&self.key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
+                {
+                    map.remove(&self.key);
+                }
+            }
+            let (lock, cv) = &*self.slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = SqliteContentFlightState::Done;
+            cv.notify_all();
+            self.done = true;
+        }
+    }
+
+    impl Drop for SqliteBlake3FlightGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn sqlite_so_content_flight_wait_count(path: &Path) -> usize {
+        sqlite_so_content_flight_wait_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn sqlite_so_content_flight_wait_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    fn record_sqlite_so_content_flight_wait(path: &Path) {
+        *sqlite_so_content_flight_wait_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(path.to_path_buf())
+            .or_insert(0) += 1;
+    }
+
+    #[cfg(test)]
+    type SqliteContentFlightHook = Box<dyn Fn(&Path) + Send + Sync>;
+
+    #[cfg(test)]
+    fn sqlite_content_flight_hook() -> &'static Mutex<Option<SqliteContentFlightHook>> {
+        static HOOK: OnceLock<Mutex<Option<SqliteContentFlightHook>>> = OnceLock::new();
+        HOOK.get_or_init(|| Mutex::new(None))
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_sqlite_content_flight_hook(hook: Option<SqliteContentFlightHook>) {
+        *sqlite_content_flight_hook()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
     fn verify_sqlite_exact_witness(
         file: &std::fs::File,
         file_len: usize,
@@ -9850,16 +10404,45 @@ mod native_ruby_elf {
         }
         let mut verify_buf = [0u8; SQLITE_WITNESS_MAX_SLICE];
         'cand: for w in candidates {
-            for (off, expected) in &w.extra_slices {
-                let len = expected.len();
-                if len > verify_buf.len() {
+            let slices = &w.extra_slices;
+            let mut i = 0usize;
+            while i < slices.len() {
+                let batch_start = slices[i].0;
+                let mut batch_end = batch_start.saturating_add(slices[i].1.len() as u64);
+                let mut j = i + 1;
+                // Coalesce consecutive slices that lie within the exact same
+                // 4 KiB page into one `pread64` (zero extra cold page faults)
+                // while still checking EVERY recorded slice byte-for-byte.
+                while j < slices.len() {
+                    let next_start = slices[j].0;
+                    let next_end = next_start.saturating_add(slices[j].1.len() as u64);
+                    let merged_end = batch_end.max(next_end);
+                    let same_page = next_start >= batch_start
+                        && merged_end > batch_start
+                        && (batch_start >> 12) == ((merged_end - 1) >> 12)
+                        && (merged_end - batch_start) <= verify_buf.len() as u64;
+                    if same_page {
+                        batch_end = merged_end;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let batch_len = usize::try_from(batch_end.saturating_sub(batch_start)).ok()?;
+                if batch_len > verify_buf.len() {
                     continue 'cand;
                 }
-                if read_exact_at_buf(file, *off, &mut verify_buf[..len]).is_none()
-                    || &verify_buf[..len] != expected.as_slice()
-                {
+                if read_exact_at_buf(file, batch_start, &mut verify_buf[..batch_len]).is_none() {
                     continue 'cand;
                 }
+                for (off, expected) in &slices[i..j] {
+                    let rel = usize::try_from(off.saturating_sub(batch_start)).ok()?;
+                    let end = rel.checked_add(expected.len())?;
+                    if end > batch_len || &verify_buf[rel..end] != expected.as_slice() {
+                        continue 'cand;
+                    }
+                }
+                i = j;
             }
             return Some(w.meta.clone());
         }
@@ -9869,9 +10452,11 @@ mod native_ruby_elf {
     fn store_sqlite_exact_witness(
         file_len: usize,
         head: &[u8],
-        extra_slices: Vec<(u64, Vec<u8>)>,
+        mut extra_slices: Vec<(u64, Vec<u8>)>,
         meta: InspectedSqliteMeta,
     ) {
+        extra_slices.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.len().cmp(&b.1.len())));
+        extra_slices.dedup();
         let mut list = sqlite_exact_witness_list()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -9897,6 +10482,7 @@ mod native_ruby_elf {
     fn inspect_sqlite_native_so_uncached(
         so_canon: &Path,
         need_blake3: bool,
+        preopened: Option<(std::fs::File, StatFingerprint)>,
     ) -> Result<InspectedSqliteSo, &'static str> {
         if need_blake3 {
             if let Some((stat, bytes)) =
@@ -9934,6 +10520,55 @@ mod native_ruby_elf {
                     record_sqlite_so_blake3_reuse(so_canon);
                     return Ok(meta.into_inspected(stat, Some(b3)));
                 }
+
+                // Cross-inode concurrent singleflight keyed on full 256-bit
+                // BLAKE3 so concurrent distinct inodes with identical bytes
+                // parse ELF once.
+                let b3_flight_guard = {
+                    let (slot, is_owner) = {
+                        let mut map = sqlite_blake3_flight_map()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        match map.get(&b3) {
+                            Some(existing) => (Arc::clone(existing), false),
+                            None => {
+                                let fresh = Arc::new((
+                                    Mutex::new(SqliteContentFlightState::InFlight),
+                                    Condvar::new(),
+                                ));
+                                map.insert(b3.clone(), Arc::clone(&fresh));
+                                (fresh, true)
+                            }
+                        }
+                    };
+                    if !is_owner {
+                        #[cfg(test)]
+                        record_sqlite_so_content_flight_wait(so_canon);
+                        let (lock, cv) = &*slot;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while matches!(*st, SqliteContentFlightState::InFlight) {
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        drop(st);
+                        if let Some(meta) = sqlite_elf_by_blake3_map()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&b3)
+                            .cloned()
+                        {
+                            #[cfg(test)]
+                            record_sqlite_so_blake3_reuse(so_canon);
+                            return Ok(meta.into_inspected(stat, Some(b3)));
+                        }
+                        None
+                    } else {
+                        Some(SqliteBlake3FlightGuard {
+                            key: b3.clone(),
+                            slot,
+                            done: false,
+                        })
+                    }
+                };
 
                 #[cfg(test)]
                 record_sqlite_so_elf_parse(so_canon);
@@ -9975,6 +10610,9 @@ mod native_ruby_elf {
                     m.insert(b3.clone(), meta.clone());
                     SQLITE_BLAKE3_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
                 }
+                if let Some(g) = b3_flight_guard {
+                    g.finish();
+                }
                 return Ok(meta.into_inspected(stat, Some(b3)));
             }
             // Fall through to targeted `Elf64File` only when the file exceeded
@@ -9985,10 +10623,19 @@ mod native_ruby_elf {
             }
         }
 
-        let file = std::fs::File::open(so_canon).map_err(|_| "sqlite_so_elf_parse")?;
-        let fmeta = file.metadata().map_err(|_| "sqlite_so_elf_parse")?;
-        let stat = stat_fingerprint_from_meta_unix(&fmeta);
-        let file_len = usize::try_from(fmeta.len()).map_err(|_| "sqlite_so_elf_parse")?;
+        let (file, stat, file_len) = match preopened {
+            Some((f, st)) => {
+                let len = usize::try_from(st.size).map_err(|_| "sqlite_so_elf_parse")?;
+                (f, st, len)
+            }
+            None => {
+                let f = std::fs::File::open(so_canon).map_err(|_| "sqlite_so_elf_parse")?;
+                let fmeta = f.metadata().map_err(|_| "sqlite_so_elf_parse")?;
+                let st = stat_fingerprint_from_meta_unix(&fmeta);
+                let len = usize::try_from(fmeta.len()).map_err(|_| "sqlite_so_elf_parse")?;
+                (f, st, len)
+            }
+        };
         if file_len < 64 {
             #[cfg(test)]
             record_sqlite_so_elf_parse(so_canon);
@@ -10033,6 +10680,64 @@ mod native_ruby_elf {
             return Ok(meta.into_inspected(stat, None));
         }
 
+        // Concurrent cross-inode singleflight keyed on `(file_len, BLAKE3(head))`:
+        // when sibling threads (e.g. co-located `rails` and `rspec`) inspect
+        // identical `sqlite3_native.so` copies on distinct inodes before the
+        // witness list is populated, waiters join the active owner and then
+        // fail-closed verify EVERY recorded witness slice against their OWN
+        // open fd. Differing same-size binaries with an identical 8 KiB head
+        // miss witness verification and fall through to independent ELF parse.
+        let head_key: SqliteContentFlightKey = (file_len, vci_core::blake3_hex(head));
+        let content_flight_guard = {
+            let (slot, is_owner) = {
+                let mut map = sqlite_content_flight_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match map.get(&head_key) {
+                    Some(existing) => (Arc::clone(existing), false),
+                    None => {
+                        let fresh = Arc::new((
+                            Mutex::new(SqliteContentFlightState::InFlight),
+                            Condvar::new(),
+                        ));
+                        map.insert(head_key.clone(), Arc::clone(&fresh));
+                        (fresh, true)
+                    }
+                }
+            };
+            if !is_owner {
+                #[cfg(test)]
+                record_sqlite_so_content_flight_wait(so_canon);
+                let (lock, cv) = &*slot;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while matches!(*st, SqliteContentFlightState::InFlight) {
+                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                drop(st);
+                if let Some(meta) = verify_sqlite_exact_witness(&file, file_len, head) {
+                    #[cfg(test)]
+                    record_sqlite_so_witness_hit(so_canon);
+                    return Ok(meta.into_inspected(stat, None));
+                }
+                None
+            } else {
+                Some(SqliteContentFlightGuard {
+                    key: head_key,
+                    slot,
+                    done: false,
+                })
+            }
+        };
+
+        #[cfg(test)]
+        {
+            if let Ok(hook) = sqlite_content_flight_hook().lock()
+                && let Some(ref f) = *hook
+            {
+                f(so_canon);
+            }
+        }
+
         #[cfg(test)]
         record_sqlite_so_elf_parse(so_canon);
         let mut witness = WitnessRecorder::new();
@@ -10075,6 +10780,9 @@ mod native_ruby_elf {
         if witness.eligible {
             store_sqlite_exact_witness(file_len, head, witness.slices, meta.clone());
         }
+        if let Some(g) = content_flight_guard {
+            g.finish();
+        }
         Ok(meta.into_inspected(so_elf.stat, None))
     }
 
@@ -10085,6 +10793,7 @@ mod native_ruby_elf {
     /// may pass `known_stat` already gathered during canonicalization to avoid
     /// a duplicate `statx`. Racy stats (modified within the current second)
     /// and mid-read mutations bypass the cache fail-closed.
+    #[cfg(test)]
     pub(super) fn inspect_sqlite_native_so_with_stat(
         so_canon: &Path,
         known_stat: Option<&StatFingerprint>,
@@ -10093,15 +10802,45 @@ mod native_ruby_elf {
         inspect_sqlite_native_so_at(so_canon, known_stat, need_blake3, current_unix_secs())
     }
 
+    pub(super) fn inspect_sqlite_native_so_open(
+        so_canon: &Path,
+        known_stat: Option<&StatFingerprint>,
+        preopened: Option<(std::fs::File, StatFingerprint)>,
+        need_blake3: bool,
+    ) -> Result<InspectedSqliteSo, &'static str> {
+        inspect_sqlite_native_so_at_inner(
+            so_canon,
+            known_stat,
+            preopened,
+            need_blake3,
+            current_unix_secs(),
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn inspect_sqlite_native_so_at(
         so_canon: &Path,
         known_stat: Option<&StatFingerprint>,
         need_blake3: bool,
         now_sec: i64,
     ) -> Result<InspectedSqliteSo, &'static str> {
-        let cur_stat = known_stat.cloned().or_else(|| stat_fingerprint(so_canon));
+        inspect_sqlite_native_so_at_inner(so_canon, known_stat, None, need_blake3, now_sec)
+    }
+
+    fn inspect_sqlite_native_so_at_inner(
+        so_canon: &Path,
+        known_stat: Option<&StatFingerprint>,
+        preopened: Option<(std::fs::File, StatFingerprint)>,
+        need_blake3: bool,
+        now_sec: i64,
+    ) -> Result<InspectedSqliteSo, &'static str> {
+        let cur_stat = preopened
+            .as_ref()
+            .map(|(_, st)| st.clone())
+            .or_else(|| known_stat.cloned())
+            .or_else(|| stat_fingerprint(so_canon));
         let Some(key_stat) = cur_stat.filter(|st| st.ino != 0 && !is_stat_racy(st, now_sec)) else {
-            return inspect_sqlite_native_so_uncached(so_canon, need_blake3);
+            return inspect_sqlite_native_so_uncached(so_canon, need_blake3, preopened);
         };
 
         let cache_key = StatCacheKey::from(&key_stat);
@@ -10146,7 +10885,7 @@ mod native_ruby_elf {
                 Ok(val) if !need_blake3 || val.blake3.is_some() => return Ok(val),
                 Ok(_) => {
                     // Upgrade targeted-only entry with BLAKE3 digest when requested.
-                    let upgraded = inspect_sqlite_native_so_uncached(so_canon, true)?;
+                    let upgraded = inspect_sqlite_native_so_uncached(so_canon, true, preopened)?;
                     if upgraded.stat == key_stat && !is_stat_racy(&upgraded.stat, now_sec) {
                         let (lock, cv) = &*slot;
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -10171,7 +10910,7 @@ mod native_ruby_elf {
                 }
                 SqliteElfFlight::Ready(_) => {
                     drop(st);
-                    let upgraded = inspect_sqlite_native_so_uncached(so_canon, true)?;
+                    let upgraded = inspect_sqlite_native_so_uncached(so_canon, true, preopened)?;
                     if upgraded.stat == key_stat && !is_stat_racy(&upgraded.stat, now_sec) {
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                         *st = SqliteElfFlight::Ready(Box::new(upgraded.clone()));
@@ -10182,13 +10921,13 @@ mod native_ruby_elf {
                 SqliteElfFlight::Failed(Some(reason)) => return Err(*reason),
                 SqliteElfFlight::Failed(None) | SqliteElfFlight::InFlight => {
                     drop(st);
-                    return inspect_sqlite_native_so_uncached(so_canon, need_blake3);
+                    return inspect_sqlite_native_so_uncached(so_canon, need_blake3, preopened);
                 }
             }
         }
 
         let guard = SqliteElfGuard { slot, done: false };
-        match inspect_sqlite_native_so_uncached(so_canon, need_blake3) {
+        match inspect_sqlite_native_so_uncached(so_canon, need_blake3, preopened) {
             Ok(res) => {
                 if res.stat == key_stat && !is_stat_racy(&res.stat, now_sec) {
                     guard.complete_ok(res.clone());
@@ -10278,7 +11017,7 @@ mod native_ruby_elf {
                 canon_cache.seed_canonical_dir(repo_root);
             }
         }
-        let (so_raw, so_canon) = resolve_sqlite_native_so_canonical(
+        let (so_raw, so_canon, preopened) = resolve_sqlite_native_so_open(
             &located.root,
             &located.full_name,
             HINT_ARCH,
@@ -10288,7 +11027,7 @@ mod native_ruby_elf {
         )?;
         let known_stat = canon_cache.cached_stat(&so_canon);
         let so_elf =
-            inspect_sqlite_native_so_with_stat(&so_canon, known_stat.as_ref(), false).ok()?;
+            inspect_sqlite_native_so_open(&so_canon, known_stat.as_ref(), preopened, false).ok()?;
         let canon_dirs = canon_cache.export_dir_mappings();
         Some((
             SpeculativeSqliteResult {
@@ -10475,6 +11214,7 @@ mod native_ruby_elf {
         ruby_bin: &NativeBinaryIdentity,
         ld_so_cache_stat: &StatFingerprint,
         light_cache_dirs: Option<&[Utf8PathBuf]>,
+        light_cache_parent_exists: Option<&[bool]>,
         spec_args: Option<&SpeculativeWorkArgs<'_>>,
     ) -> Result<
         (
@@ -10582,6 +11322,7 @@ mod native_ruby_elf {
         };
         let (cache_dirs, existing_cache_dirs) = sibling_rails_cache_dirs_with_existing(
             light_cache_dirs,
+            light_cache_parent_exists,
             input.project_dir,
             input.raw_project_dir,
             input.env,
@@ -10634,6 +11375,7 @@ mod native_ruby_elf {
         spec_inputs: Option<(&StaticGemfile, &ParsedLockfile)>,
         project_dir_canonical: bool,
         light_cache_dirs: Option<&[Utf8PathBuf]>,
+        light_cache_parent_exists: Option<&[bool]>,
     ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
         let _s = vci_core::span!(
             info,
@@ -10702,6 +11444,7 @@ mod native_ruby_elf {
                 ruby_bin,
                 &ld_so_cache_stat,
                 light_cache_dirs,
+                light_cache_parent_exists,
                 spec_args.as_ref(),
             ) {
                 Ok(ok) => ok,
@@ -10771,7 +11514,7 @@ mod native_ruby_elf {
                 if !is_standard_sqlite_loader(&located.rb_src) {
                     fallback!("sqlite_nonstandard_loader");
                 }
-                let Some((so_raw, so_canon)) = resolve_sqlite_native_so_canonical(
+                let Some((so_raw, so_canon, preopened)) = resolve_sqlite_native_so_open(
                     &located.root,
                     &located.full_name,
                     &base.arch,
@@ -10782,12 +11525,15 @@ mod native_ruby_elf {
                     fallback!("sqlite_so_missing");
                 };
                 let known_stat = canon_cache.cached_stat(&so_canon);
-                let so_elf =
-                    match inspect_sqlite_native_so_with_stat(&so_canon, known_stat.as_ref(), false)
-                    {
-                        Ok(e) => e,
-                        Err(_reason) => fallback!(_reason),
-                    };
+                let so_elf = match inspect_sqlite_native_so_open(
+                    &so_canon,
+                    known_stat.as_ref(),
+                    preopened,
+                    false,
+                ) {
+                    Ok(e) => e,
+                    Err(_reason) => fallback!(_reason),
+                };
                 (located, so_raw, so_canon, so_elf)
             };
 
@@ -11019,6 +11765,7 @@ fn try_native_direct_ruby(
     spec_inputs: Option<(&StaticGemfile, &ParsedLockfile)>,
     project_dir_canonical: bool,
     light_cache_dirs: Option<&[Utf8PathBuf]>,
+    light_cache_parent_exists: Option<&[bool]>,
 ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
@@ -11033,6 +11780,7 @@ fn try_native_direct_ruby(
             spec_inputs,
             project_dir_canonical,
             light_cache_dirs,
+            light_cache_parent_exists,
         )
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -11048,6 +11796,7 @@ fn try_native_direct_ruby(
             spec_inputs,
             project_dir_canonical,
             light_cache_dirs,
+            light_cache_parent_exists,
         );
         None
     }
@@ -11066,6 +11815,7 @@ fn obtain_direct_ruby_output(
     spec_inputs: Option<(&StaticGemfile, &ParsedLockfile)>,
     project_dir_canonical: bool,
     light_cache_dirs: Option<&[Utf8PathBuf]>,
+    light_cache_parent_exists: Option<&[bool]>,
 ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
     if let Some(native) = try_native_direct_ruby(
         input,
@@ -11078,6 +11828,7 @@ fn obtain_direct_ruby_output(
         spec_inputs,
         project_dir_canonical,
         light_cache_dirs,
+        light_cache_parent_exists,
     ) {
         return Some(native);
     }
@@ -11114,6 +11865,7 @@ fn run_direct_ruby_cached(
         None,
         false,
         None,
+        None,
     )?;
     if let Some(p) = pending_base {
         p.write();
@@ -11134,6 +11886,7 @@ fn run_direct_ruby_cached_with_pending(
     spec_inputs: Option<(&StaticGemfile, &ParsedLockfile)>,
     project_dir_canonical: bool,
     light_cache_dirs: Option<&[Utf8PathBuf]>,
+    light_cache_parent_exists: Option<&[bool]>,
 ) -> Option<(DirectRubyOutput, Option<PendingBaseRubyCache>)> {
     let parsed_db_adapters =
         parse_simple_database_yml(input.rails_app, db_yml_bytes, ar_ver, input.env);
@@ -11161,6 +11914,7 @@ fn run_direct_ruby_cached_with_pending(
             spec_inputs,
             project_dir_canonical,
             light_cache_dirs,
+            light_cache_parent_exists,
         )
     {
         return Some((apply_db(native), pending_base));
@@ -11179,6 +11933,7 @@ fn run_direct_ruby_cached_with_pending(
             spec_inputs,
             project_dir_canonical,
             light_cache_dirs,
+            light_cache_parent_exists,
         )?;
         return Some((apply_db(out), pending_base));
     }
@@ -11295,6 +12050,7 @@ fn run_direct_ruby_cached_with_pending(
             spec_inputs,
             project_dir_canonical,
             light_cache_dirs,
+            light_cache_parent_exists,
         )?;
         return Some((apply_db(out), pending_base));
     }
@@ -11330,6 +12086,7 @@ fn run_direct_ruby_cached_with_pending(
         spec_inputs,
         project_dir_canonical,
         light_cache_dirs,
+        light_cache_parent_exists,
     ) else {
         guard.complete(None);
         return None;
@@ -13654,6 +14411,7 @@ test:
                 home_bundle_config_bytes: None,
                 project_dir_canonical: false,
                 light_cache_dirs: Vec::new(),
+                light_cache_parent_exists: Vec::new(),
             }),
         );
         assert_eq!(unpreloaded.is_some(), preloaded.is_some());
@@ -13736,6 +14494,7 @@ test:
             None,
             false,
             None,
+            None,
         );
         if standard_cruby {
             assert!(
@@ -13800,6 +14559,7 @@ test:
                     None,
                     false,
                     None,
+                    None,
                 )
                 .is_none(),
                 "expected fail-closed None for {k}={v}"
@@ -13821,6 +14581,7 @@ test:
                 None,
                 false,
                 None,
+                None,
             )
             .is_none()
         );
@@ -13835,6 +14596,7 @@ test:
                 None,
                 None,
                 false,
+                None,
                 None,
             )
             .is_none()
@@ -14181,6 +14943,7 @@ end
                     None,
                     false,
                     None,
+                    None,
                 )
             });
             let h2 = s.spawn(|| {
@@ -14204,6 +14967,7 @@ end
                     None,
                     None,
                     false,
+                    None,
                     None,
                 )
             });
@@ -15816,5 +16580,497 @@ end
             parse_simple_database_yml(true, Some(b"test:\n  adapter: sqlite3\n"), "8.0.0", &env_db)
                 .is_none()
         );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn sqlite_so_concurrent_cross_inode_singleflight_and_fail_closed_tamper() {
+        use native_ruby_elf::{
+            inspect_sqlite_native_so_at, set_sqlite_content_flight_hook,
+            sqlite_so_blake3_reuse_count, sqlite_so_content_flight_wait_count,
+            sqlite_so_elf_parse_count, sqlite_so_witness_hit_count,
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        // Serialize hook usage across tests in case another test ever installs one.
+        static HOOK_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _hook_guard = HOOK_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                set_sqlite_content_flight_hook(None);
+            }
+        }
+        let _reset = ResetHook;
+
+        // Distinct `total_len` (0x6200) so no prior test witness shares our key.
+        // Also places `Init_sqlite3_native` (0x4000) & `sqlite3_libversion` (0x4200)
+        // on the SAME 4 KiB page AND `"SQLITE_LOADED_VERSION"` (0x5000) & version
+        // string (0x5080) on the SAME 4 KiB page, exercising same-page witness
+        // slice coalescing alongside concurrent cross-inode singleflight.
+        let build_synth = |version: &[u8; 6], needed_lib: &str| -> (Vec<u8>, usize, usize, usize) {
+            let total_len = 0x6200usize;
+            let mut img = vec![0u8; total_len];
+            img[0..4].copy_from_slice(b"\x7fELF");
+            img[4] = 2;
+            img[5] = 1;
+            img[6] = 1;
+            img[16..18].copy_from_slice(&3u16.to_le_bytes());
+            img[18..20].copy_from_slice(&62u16.to_le_bytes());
+            img[20..24].copy_from_slice(&1u32.to_le_bytes());
+            img[32..40].copy_from_slice(&64u64.to_le_bytes());
+            let sh_off = 0x5800usize;
+            img[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+            img[54..56].copy_from_slice(&56u16.to_le_bytes());
+            img[56..58].copy_from_slice(&2u16.to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&3u16.to_le_bytes());
+
+            let p0 = 64;
+            img[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+            img[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes());
+            img[p0 + 32..p0 + 40].copy_from_slice(&(total_len as u64).to_le_bytes());
+            img[p0 + 40..p0 + 48].copy_from_slice(&(total_len as u64).to_le_bytes());
+
+            let dyn_off = 0x3000usize;
+            let p1 = 64 + 56;
+            img[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes());
+            img[p1 + 8..p1 + 16].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+            img[p1 + 16..p1 + 24].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+            img[p1 + 32..p1 + 40].copy_from_slice(&0x100u64.to_le_bytes());
+
+            let gh_off = 0x200usize;
+            let sym_off = 0x240usize;
+            let str_off = 0x280usize;
+            let mut dynstr = vec![0u8];
+            let init_name_off = dynstr.len() as u32;
+            dynstr.extend_from_slice(b"Init_sqlite3_native\0");
+            let needed_name_off = dynstr.len() as u32;
+            dynstr.extend_from_slice(needed_lib.as_bytes());
+            dynstr.push(0);
+            img[str_off..str_off + dynstr.len()].copy_from_slice(&dynstr);
+
+            let mut h: u32 = 5381;
+            for &b in b"Init_sqlite3_native" {
+                h = h.wrapping_mul(33).wrapping_add(u32::from(b));
+            }
+            img[gh_off..gh_off + 4].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 4..gh_off + 8].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 8..gh_off + 12].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 12..gh_off + 16].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 16..gh_off + 24].copy_from_slice(&u64::MAX.to_le_bytes());
+            img[gh_off + 24..gh_off + 28].copy_from_slice(&1u32.to_le_bytes());
+            img[gh_off + 28..gh_off + 32].copy_from_slice(&(h | 1).to_le_bytes());
+
+            let init_vaddr = 0x4000usize;
+            let s1 = sym_off + 24;
+            img[s1..s1 + 4].copy_from_slice(&init_name_off.to_le_bytes());
+            img[s1 + 4] = (1 << 4) | 2;
+            img[s1 + 6..s1 + 8].copy_from_slice(&1u16.to_le_bytes());
+            img[s1 + 8..s1 + 16].copy_from_slice(&(init_vaddr as u64).to_le_bytes());
+            img[s1 + 16..s1 + 24].copy_from_slice(&64u64.to_le_bytes());
+
+            for (idx, (tag, val)) in [
+                (1u64, u64::from(needed_name_off)),
+                (5, str_off as u64),
+                (10, dynstr.len() as u64),
+                (6, sym_off as u64),
+                (11, 24),
+                (0x6ffffef5, gh_off as u64),
+                (0, 0),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let o = dyn_off + idx * 16;
+                img[o..o + 8].copy_from_slice(&tag.to_le_bytes());
+                img[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
+            }
+
+            let const_str_vaddr = 0x5000usize;
+            img[const_str_vaddr..const_str_vaddr + 22].copy_from_slice(b"SQLITE_LOADED_VERSION\0");
+            let ver_str_vaddr = 0x5080usize;
+            img[ver_str_vaddr..ver_str_vaddr + 6].copy_from_slice(version);
+            img[ver_str_vaddr + 6] = 0;
+
+            let libver_vaddr = 0x4200usize;
+            let lv_disp = (ver_str_vaddr as i64 - (libver_vaddr as i64 + 7)) as i32;
+            img[libver_vaddr..libver_vaddr + 3].copy_from_slice(b"\x48\x8d\x05");
+            img[libver_vaddr + 3..libver_vaddr + 7].copy_from_slice(&lv_disp.to_le_bytes());
+            img[libver_vaddr + 7] = 0xc3;
+
+            let call_rel = (libver_vaddr as i64 - (init_vaddr as i64 + 5)) as i32;
+            img[init_vaddr] = 0xe8;
+            img[init_vaddr + 1..init_vaddr + 5].copy_from_slice(&call_rel.to_le_bytes());
+            img[init_vaddr + 5..init_vaddr + 8].copy_from_slice(b"\x48\x89\xc7");
+            img[init_vaddr + 8] = 0xe8;
+            img[init_vaddr + 13..init_vaddr + 16].copy_from_slice(b"\x48\x89\xc2");
+            let str_disp = (const_str_vaddr as i64 - (init_vaddr as i64 + 23)) as i32;
+            img[init_vaddr + 16..init_vaddr + 19].copy_from_slice(b"\x48\x8d\x35");
+            img[init_vaddr + 19..init_vaddr + 23].copy_from_slice(&str_disp.to_le_bytes());
+
+            let sh1 = sh_off + 64;
+            img[sh1 + 4..sh1 + 8].copy_from_slice(&11u32.to_le_bytes());
+            img[sh1 + 24..sh1 + 32].copy_from_slice(&(sym_off as u64).to_le_bytes());
+            img[sh1 + 32..sh1 + 40].copy_from_slice(&48u64.to_le_bytes());
+            img[sh1 + 40..sh1 + 44].copy_from_slice(&2u32.to_le_bytes());
+            img[sh1 + 56..sh1 + 64].copy_from_slice(&24u64.to_le_bytes());
+
+            let sh2 = sh_off + 128;
+            img[sh2 + 4..sh2 + 8].copy_from_slice(&3u32.to_le_bytes());
+            img[sh2 + 24..sh2 + 32].copy_from_slice(&(str_off as u64).to_le_bytes());
+            img[sh2 + 32..sh2 + 40].copy_from_slice(&(dynstr.len() as u64).to_le_bytes());
+
+            (img, ver_str_vaddr, const_str_vaddr, dyn_off)
+        };
+
+        // 1) Concurrent identical copies on distinct inodes (`need_blake3 = false`):
+        //    owner enters ELF parse and holds via hook while sibling joins
+        //    `SQLITE_CONTENT_FLIGHT`, then sibling verifies exact witness with 0 ELF parses.
+        let tmp = tempfile::tempdir().unwrap();
+        let (bytes_id, ver_off, const_off, dyn_off) = build_synth(b"3.88.1", "libc.so.6");
+        let p_a = tmp.path().join("conc_a.so");
+        let p_b = tmp.path().join("conc_b.so");
+        std::fs::write(&p_a, &bytes_id).unwrap();
+        std::fs::write(&p_b, &bytes_id).unwrap();
+        let st_a = stat_fingerprint(&p_a).unwrap();
+        let st_b = stat_fingerprint(&p_b).unwrap();
+        assert_ne!(st_a.ino, st_b.ino);
+        let non_racy = st_a.ctime_sec.max(st_b.ctime_sec) + 10;
+
+        let owner_entered = Arc::new(AtomicBool::new(false));
+        let release_owner = Arc::new(AtomicBool::new(false));
+        {
+            let entered = Arc::clone(&owner_entered);
+            let release = Arc::clone(&release_owner);
+            let expected_owner = p_a.clone();
+            set_sqlite_content_flight_hook(Some(Box::new(move |p| {
+                if p == expected_owner {
+                    entered.store(true, Ordering::Release);
+                    while !release.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                }
+            })));
+        }
+
+        let (res_a, res_b) = std::thread::scope(|s| {
+            let ha = s.spawn(|| inspect_sqlite_native_so_at(&p_a, Some(&st_a), false, non_racy));
+            while !owner_entered.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let hb = s.spawn(|| inspect_sqlite_native_so_at(&p_b, Some(&st_b), false, non_racy));
+            while sqlite_so_content_flight_wait_count(&p_b) == 0 {
+                std::thread::yield_now();
+            }
+            release_owner.store(true, Ordering::Release);
+            (ha.join().unwrap(), hb.join().unwrap())
+        });
+        set_sqlite_content_flight_hook(None);
+
+        let got_a = res_a.expect("owner parse");
+        let got_b = res_b.expect("waiter witness hit");
+        assert_eq!(got_a.static_ver.as_deref(), Some("3.88.1"));
+        assert_eq!(got_b.static_ver, got_a.static_ver);
+        assert_eq!(got_b.needed, got_a.needed);
+        assert_eq!(got_b.stat, st_b);
+        assert_eq!(sqlite_so_content_flight_wait_count(&p_b), 1);
+        assert_eq!(sqlite_so_elf_parse_count(&p_a), 1);
+        assert_eq!(
+            sqlite_so_elf_parse_count(&p_b),
+            0,
+            "concurrent identical inode must share ELF parse via singleflight + exact witness"
+        );
+        assert_eq!(sqlite_so_witness_hit_count(&p_b), 1);
+
+        // 2) Concurrent DIFFERING same-size, same-head binaries MUST NEVER share!
+        //    Use a fresh `needed_lib` so head hash is distinct from (1) and no witness
+        //    exists yet when owner + 3 tampered siblings all overlap on the exact same
+        //    `(file_len, SHA-256(head))` singleflight slot.
+        let (bytes_base, _, _, _) = build_synth(b"3.87.1", "libm.so.6");
+        let p_owner = tmp.path().join("diff_owner.so");
+        let p_vt = tmp.path().join("diff_ver_tamper.so");
+        let p_ct = tmp.path().join("diff_const_tamper.so");
+        let p_dt = tmp.path().join("diff_dyn_tamper.so");
+        std::fs::write(&p_owner, &bytes_base).unwrap();
+
+        let mut b_vt = bytes_base.clone();
+        b_vt[ver_off + 5] = b'9'; // "3.87.1" -> "3.87.9"
+        std::fs::write(&p_vt, &b_vt).unwrap();
+
+        let mut b_ct = bytes_base.clone();
+        b_ct[const_off] = b'Z'; // corrupt "SQLITE_LOADED_VERSION"
+        std::fs::write(&p_ct, &b_ct).unwrap();
+
+        let mut b_dt = bytes_base.clone();
+        b_dt[dyn_off] = 0; // wipe DT_NEEDED -> DT_NULL
+        std::fs::write(&p_dt, &b_dt).unwrap();
+
+        // Confirm all 4 share identical file_len and identical [0..8192) head!
+        assert_eq!(bytes_base[..8192], b_vt[..8192]);
+        assert_eq!(bytes_base[..8192], b_ct[..8192]);
+        assert_eq!(bytes_base[..8192], b_dt[..8192]);
+
+        let st_o = stat_fingerprint(&p_owner).unwrap();
+        let st_vt = stat_fingerprint(&p_vt).unwrap();
+        let st_ct = stat_fingerprint(&p_ct).unwrap();
+        let st_dt = stat_fingerprint(&p_dt).unwrap();
+        let nr2 = st_o
+            .ctime_sec
+            .max(st_vt.ctime_sec)
+            .max(st_ct.ctime_sec)
+            .max(st_dt.ctime_sec)
+            + 10;
+
+        let entered2 = Arc::new(AtomicBool::new(false));
+        let release2 = Arc::new(AtomicBool::new(false));
+        {
+            let e = Arc::clone(&entered2);
+            let r = Arc::clone(&release2);
+            let own = p_owner.clone();
+            set_sqlite_content_flight_hook(Some(Box::new(move |p| {
+                if p == own {
+                    e.store(true, Ordering::Release);
+                    while !r.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                }
+            })));
+        }
+
+        let (ro, rvt, rct, rdt) = std::thread::scope(|s| {
+            let ho = s.spawn(|| inspect_sqlite_native_so_at(&p_owner, Some(&st_o), false, nr2));
+            while !entered2.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let hvt = s.spawn(|| inspect_sqlite_native_so_at(&p_vt, Some(&st_vt), false, nr2));
+            let hct = s.spawn(|| inspect_sqlite_native_so_at(&p_ct, Some(&st_ct), false, nr2));
+            let hdt = s.spawn(|| inspect_sqlite_native_so_at(&p_dt, Some(&st_dt), false, nr2));
+            while sqlite_so_content_flight_wait_count(&p_vt) == 0
+                || sqlite_so_content_flight_wait_count(&p_ct) == 0
+                || sqlite_so_content_flight_wait_count(&p_dt) == 0
+            {
+                std::thread::yield_now();
+            }
+            release2.store(true, Ordering::Release);
+            (
+                ho.join().unwrap(),
+                hvt.join().unwrap(),
+                hct.join().unwrap(),
+                hdt.join().unwrap(),
+            )
+        });
+        set_sqlite_content_flight_hook(None);
+
+        let go = ro.expect("owner ok");
+        assert_eq!(go.static_ver.as_deref(), Some("3.87.1"));
+        assert_eq!(go.needed, vec!["libm.so.6"]);
+
+        let gvt = rvt.expect("version-tampered binary must decode its own version");
+        assert_eq!(gvt.static_ver.as_deref(), Some("3.87.9"));
+        assert_eq!(sqlite_so_witness_hit_count(&p_vt), 0);
+        assert_eq!(sqlite_so_elf_parse_count(&p_vt), 1);
+
+        assert_eq!(
+            rct.err(),
+            Some("sqlite_static_ver_decode"),
+            "const-tampered binary must fail closed"
+        );
+        assert_eq!(sqlite_so_witness_hit_count(&p_ct), 0);
+
+        let gdt = rdt.expect("PT_DYNAMIC-tampered binary must parse its own DT_NEEDED");
+        assert!(gdt.needed.is_empty());
+        assert_eq!(sqlite_so_witness_hit_count(&p_dt), 0);
+        assert_eq!(sqlite_so_elf_parse_count(&p_dt), 1);
+
+        // 3) Concurrent `need_blake3 = true` cross-inode dedup on distinct identical inodes
+        //    + differing same-size binary never colliding.
+        let (bytes_b3, _, _, _) = build_synth(b"3.86.1", "libz.so.1");
+        let p_b3a = tmp.path().join("b3_conc_a.so");
+        let p_b3b = tmp.path().join("b3_conc_b.so");
+        let p_b3d = tmp.path().join("b3_conc_diff.so");
+        std::fs::write(&p_b3a, &bytes_b3).unwrap();
+        std::fs::write(&p_b3b, &bytes_b3).unwrap();
+        let mut bytes_b3d = bytes_b3.clone();
+        bytes_b3d[ver_off + 5] = b'5';
+        std::fs::write(&p_b3d, &bytes_b3d).unwrap();
+        let st_b3a = stat_fingerprint(&p_b3a).unwrap();
+        let st_b3b = stat_fingerprint(&p_b3b).unwrap();
+        let st_b3d = stat_fingerprint(&p_b3d).unwrap();
+        let nr3 = st_b3a.ctime_sec.max(st_b3b.ctime_sec).max(st_b3d.ctime_sec) + 10;
+
+        let barrier = std::sync::Barrier::new(3);
+        let (rb3a, rb3b, rb3d) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                barrier.wait();
+                inspect_sqlite_native_so_at(&p_b3a, Some(&st_b3a), true, nr3).unwrap()
+            });
+            let h2 = s.spawn(|| {
+                barrier.wait();
+                inspect_sqlite_native_so_at(&p_b3b, Some(&st_b3b), true, nr3).unwrap()
+            });
+            let h3 = s.spawn(|| {
+                barrier.wait();
+                inspect_sqlite_native_so_at(&p_b3d, Some(&st_b3d), true, nr3).unwrap()
+            });
+            (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap())
+        });
+        assert_eq!(rb3a.static_ver.as_deref(), Some("3.86.1"));
+        assert_eq!(rb3b.static_ver.as_deref(), Some("3.86.1"));
+        assert_eq!(rb3d.static_ver.as_deref(), Some("3.86.5"));
+        assert_eq!(
+            sqlite_so_elf_parse_count(&p_b3a) + sqlite_so_elf_parse_count(&p_b3b),
+            1,
+            "identical concurrent need_blake3 inodes must parse ELF exactly once"
+        );
+        assert_eq!(
+            sqlite_so_blake3_reuse_count(&p_b3a) + sqlite_so_blake3_reuse_count(&p_b3b),
+            1
+        );
+        assert_eq!(sqlite_so_elf_parse_count(&p_b3d), 1);
+        assert_eq!(sqlite_so_blake3_reuse_count(&p_b3d), 0);
+    }
+
+    #[test]
+    fn rails_xdg_cache_dirs_parent_status_tracks_creation_and_sibling_derivation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let repo = root.join("repo");
+        let proj = repo.join("app");
+        let xdg = root.join("xdg");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+
+        let env: ChildEnv = Some(vec![("XDG_CACHE_HOME".into(), xdg.as_str().into())]);
+
+        // Initially neither `<xdg>/vci` nor `<repo>/.git/vci` exists.
+        let (all1, existing1, parent_exists1) = rails_xdg_cache_dirs_with_parent_status_for(
+            &proj,
+            &proj,
+            &repo,
+            true,
+            &env,
+            "rails-light-v3",
+        );
+        assert_eq!(all1.len(), 2);
+        assert!(existing1.is_empty());
+        assert_eq!(parent_exists1, vec![false, false]);
+
+        let (sib_all1, sib_ex1) = sibling_rails_cache_dirs_with_existing(
+            Some(&all1),
+            Some(&parent_exists1),
+            &proj,
+            &proj,
+            &env,
+            RAILS_BASE_RUBY_CACHE_BUCKET,
+        );
+        assert_eq!(sib_all1.len(), 2);
+        assert!(sib_ex1.is_empty());
+
+        // Creating `<xdg>/vci/rails-base-ruby-v1` (even within the same fs tick)
+        // must immediately invalidate `RailsExternalCacheRoots::still_valid()`.
+        let base_bucket = xdg.join("vci").join(RAILS_BASE_RUBY_CACHE_BUCKET);
+        std::fs::create_dir_all(&base_bucket).unwrap();
+
+        let (all2, existing2, parent_exists2) = rails_xdg_cache_dirs_with_parent_status_for(
+            &proj,
+            &proj,
+            &repo,
+            true,
+            &env,
+            "rails-light-v3",
+        );
+        assert!(existing2.is_empty());
+        assert_eq!(parent_exists2, vec![true, false]);
+
+        let (_sib_all2, sib_ex2) = sibling_rails_cache_dirs_with_existing(
+            Some(&all2),
+            Some(&parent_exists2),
+            &proj,
+            &proj,
+            &env,
+            RAILS_BASE_RUBY_CACHE_BUCKET,
+        );
+        assert_eq!(sib_ex2, vec![base_bucket]);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn read_probe_file_and_ld_so_cache_concurrent_singleflight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = tmp.path().join("vci_probe_conc.rb");
+        std::fs::write(&probe, b"VERSION = \"9.9.9\"\nputs :ok\n").unwrap();
+
+        let barrier = std::sync::Barrier::new(4);
+        let results: Vec<_> = std::thread::scope(|s| {
+            (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        read_probe_file_cached_with_version(&probe).unwrap()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        for (bytes, ver) in &results {
+            assert_eq!(ver.as_deref(), Some("9.9.9"));
+            assert_eq!(bytes.as_slice(), b"VERSION = \"9.9.9\"\nputs :ok\n");
+        }
+
+        // On a non-racy file (the shipped `ruby/vci_probe.rb`), concurrent threads
+        // share the exact same `Arc<Vec<u8>>` via singleflight.
+        let repo_probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ruby/vci_probe.rb");
+        if repo_probe.is_file() {
+            let b_real = std::sync::Barrier::new(4);
+            let real_res: Vec<_> = std::thread::scope(|s| {
+                (0..4)
+                    .map(|_| {
+                        s.spawn(|| {
+                            b_real.wait();
+                            read_probe_file_cached_with_version(&repo_probe).unwrap()
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect()
+            });
+            for (bytes, ver) in &real_res[1..] {
+                assert_eq!(ver, &real_res[0].1);
+                assert!(std::sync::Arc::ptr_eq(bytes, &real_res[0].0));
+            }
+        }
+
+        // Verify `LdSoCache::load_with_stat` concurrent singleflight returns shared Arc.
+        if let Some(st) = stat_fingerprint(Path::new("/etc/ld.so.cache")) {
+            let b2 = std::sync::Barrier::new(4);
+            let ld_res: Vec<_> = std::thread::scope(|s| {
+                (0..4)
+                    .map(|_| {
+                        s.spawn(|| {
+                            b2.wait();
+                            native_ruby_elf::LdSoCache::load_with_stat(&st).unwrap()
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect()
+            });
+            for c in &ld_res[1..] {
+                assert!(std::sync::Arc::ptr_eq(c, &ld_res[0]));
+            }
+        }
     }
 }
