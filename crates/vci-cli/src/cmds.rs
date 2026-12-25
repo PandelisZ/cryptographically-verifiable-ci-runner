@@ -2186,6 +2186,130 @@ fn fetch_messages_ahead_with_repo(
     Ok(lines)
 }
 
+/// Capacity for batched stdout output on multi-row commands (`prune`, `store info`).
+const STDOUT_BUF_CAPACITY: usize = 64 * 1024;
+
+fn ignore_broken_pipe(res: std::io::Result<()>) -> std::io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn with_buffered_writer<W: std::io::Write>(
+    writer: W,
+    f: impl FnOnce(&mut std::io::BufWriter<W>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut out = std::io::BufWriter::with_capacity(STDOUT_BUF_CAPACITY, writer);
+    let res = f(&mut out).and_then(|()| out.flush());
+    ignore_broken_pipe(res)
+}
+
+fn with_buffered_stdout(
+    f: impl FnOnce(&mut std::io::BufWriter<std::io::StdoutLock<'_>>) -> std::io::Result<()>,
+) -> Result<()> {
+    with_buffered_writer(std::io::stdout().lock(), f)?;
+    Ok(())
+}
+
+fn with_buffered_stderr(
+    f: impl FnOnce(&mut std::io::BufWriter<std::io::StderrLock<'_>>) -> std::io::Result<()>,
+) {
+    use std::io::Write as _;
+
+    let mut err = std::io::BufWriter::with_capacity(4 * 1024, std::io::stderr().lock());
+    let _ = f(&mut err).and_then(|()| err.flush());
+}
+
+fn write_removal_lines<'a>(
+    out: &mut impl std::io::Write,
+    verb: &str,
+    rows: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+) -> std::io::Result<()> {
+    for (target, key, note) in rows {
+        writeln!(out, "{verb} {target} {key}{note}")?;
+    }
+    Ok(())
+}
+
+fn write_manifest_removal_lines(
+    out: &mut impl std::io::Write,
+    verb: &str,
+    roots: &[String],
+) -> std::io::Result<()> {
+    for root in roots {
+        let key = vci_git::manifest_key(root);
+        writeln!(out, "{verb} project {key} (unreferenced manifest)")?;
+    }
+    Ok(())
+}
+
+fn write_orphan_object_lines(
+    out: &mut impl std::io::Write,
+    verb: &str,
+    ids: &[String],
+) -> std::io::Result<()> {
+    for id in ids {
+        writeln!(out, "{verb} project object {id} (unreferenced object)")?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_store_info_text(
+    out: &mut impl std::io::Write,
+    kind: &str,
+    location: &str,
+    settings: &[vci_store::select::SettingLine],
+    caps: vci_store::Caps,
+    exchange: Option<&str>,
+    status: &Result<StoreStatus, StoreError>,
+    count: Option<usize>,
+) -> std::io::Result<()> {
+    let yes = |b: bool| if b { "yes" } else { "no" };
+    writeln!(out, "store: {kind}")?;
+    writeln!(out, "location: {location}")?;
+    if settings.is_empty() {
+        writeln!(out, "settings: not resolved (see the error)")?;
+    } else {
+        writeln!(out, "settings:")?;
+        for l in settings {
+            writeln!(out, "  {}: {} ({})", l.name, l.value, l.source)?;
+        }
+    }
+    writeln!(
+        out,
+        "capabilities: shared writes {}, lazy values {}, keeps hints {}",
+        yes(caps.shared_writes),
+        yes(caps.lazy_values),
+        yes(caps.keeps_hints)
+    )?;
+    match exchange {
+        Some(point) => writeln!(out, "exchange: vci fetch and vci push, on {point}")?,
+        None => writeln!(
+            out,
+            "exchange: none (vci fetch and vci push have nothing to do)"
+        )?,
+    }
+    match status {
+        Ok(StoreStatus::Ready {
+            schema_version: Some(v),
+        }) => writeln!(out, "status: ready (schema version {v})")?,
+        Ok(StoreStatus::Ready { .. }) => writeln!(out, "status: ready")?,
+        Ok(StoreStatus::Absent { advice }) => {
+            writeln!(out, "status: absent: nothing is stored yet ({advice})")?
+        }
+        Err(_) => writeln!(out, "status: unavailable")?,
+    }
+    if let Some(n) = count {
+        writeln!(out, "attestations: {n}")?;
+    }
+    Ok(())
+}
+
 /// `vci store info`: which store this repository uses, each setting with
 /// where it came from (secrets redacted), what the store can do, whether it
 /// exists and how many attestations it holds, as text or JSON on stdout.
@@ -2208,7 +2332,6 @@ pub fn store_info(json_out: bool) -> Result<i32> {
         Err(_) => (None, None),
     };
     let error = status.as_ref().err().or(count_error.as_ref());
-    let yes = |b: bool| if b { "yes" } else { "no" };
     if json_out {
         let (state, advice, version) = match &status {
             Ok(StoreStatus::Ready { schema_version }) => ("ready", None, *schema_version),
@@ -2240,41 +2363,25 @@ pub fn store_info(json_out: bool) -> Result<i32> {
             })),
             "warnings": sel.as_ref().map(|s| s.warnings.clone()).unwrap_or_default(),
         });
-        println!("{}", serde_json::to_string_pretty(&doc)?);
+        let rendered = serde_json::to_string_pretty(&doc)?;
+        with_buffered_stdout(|out| {
+            use std::io::Write as _;
+            writeln!(out, "{rendered}")
+        })?;
     } else {
-        println!("store: {}", store.kind());
-        println!("location: {}", store.location());
-        if settings.is_empty() {
-            println!("settings: not resolved (see the error)");
-        } else {
-            println!("settings:");
-            for l in &settings {
-                println!("  {}: {} ({})", l.name, l.value, l.source);
-            }
-        }
-        println!(
-            "capabilities: shared writes {}, lazy values {}, keeps hints {}",
-            yes(caps.shared_writes),
-            yes(caps.lazy_values),
-            yes(caps.keeps_hints)
-        );
-        match &exchange {
-            Some(point) => println!("exchange: vci fetch and vci push, on {point}"),
-            None => println!("exchange: none (vci fetch and vci push have nothing to do)"),
-        }
-        match &status {
-            Ok(StoreStatus::Ready {
-                schema_version: Some(v),
-            }) => println!("status: ready (schema version {v})"),
-            Ok(StoreStatus::Ready { .. }) => println!("status: ready"),
-            Ok(StoreStatus::Absent { advice }) => {
-                println!("status: absent: nothing is stored yet ({advice})")
-            }
-            Err(_) => println!("status: unavailable"),
-        }
-        if let Some(n) = count {
-            println!("attestations: {n}");
-        }
+        let location = store.location();
+        with_buffered_stdout(|out| {
+            write_store_info_text(
+                out,
+                store.kind(),
+                &location,
+                &settings,
+                caps,
+                exchange.as_deref(),
+                &status,
+                count,
+            )
+        })?;
     }
     match error {
         Some(e) => Err(anyhow::anyhow!("{e}")),
@@ -2676,14 +2783,37 @@ pub fn prune(args: PruneArgs) -> Result<i32> {
             }
         }
         if let Some(p) = pruned_att {
-            for (target, key, note) in att_labels {
-                println!("removed {target} {key}{note}");
-            }
-            if planned_manifests.is_some() {
-                for (chunk, n) in manifest_chunks {
-                    report_manifest_chunk(&*store, chunk, n)?;
+            if !att_labels.is_empty()
+                || (planned_manifests.is_some() && !manifest_chunks.is_empty())
+            {
+                use std::io::Write as _;
+
+                let mut out = std::io::BufWriter::with_capacity(
+                    STDOUT_BUF_CAPACITY,
+                    std::io::stdout().lock(),
+                );
+                let mut broken_pipe = false;
+                if !att_labels.is_empty() {
+                    match write_removal_lines(
+                        &mut out,
+                        "removed",
+                        att_labels
+                            .iter()
+                            .map(|(target, key, note)| (target.as_str(), key.as_str(), *note)),
+                    ) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => broken_pipe = true,
+                        Err(e) => return Err(e.into()),
+                    }
                 }
-            } else {
+                if planned_manifests.is_some() {
+                    for (chunk, n) in manifest_chunks {
+                        report_manifest_chunk_to(&*store, chunk, n, &mut out, &mut broken_pipe)?;
+                    }
+                }
+                ignore_broken_pipe(out.flush())?;
+            }
+            if planned_manifests.is_none() {
                 eprintln!(
                     "vci prune: an attestation could not be read{fetch_hint}, so no input manifest is removed"
                 );
@@ -2701,13 +2831,20 @@ pub fn prune(args: PruneArgs) -> Result<i32> {
             removed += p.expired + p.older + p.aged + p.format_one + manifests_removed;
         }
         if store.caps().objects {
-            for id in &orphan_ids {
-                println!("removed project object {id} (unreferenced object)");
+            if !orphan_ids.is_empty() {
+                with_buffered_stdout(|out| write_orphan_object_lines(out, "removed", &orphan_ids))?;
             }
-            eprintln!("vci prune: {orphans_removed} unreferenced object(s) removed");
-            eprintln!(
-                "vci prune: {state_removed} state object(s) older than {days} day(s) removed"
-            );
+            with_buffered_stderr(|err| {
+                use std::io::Write as _;
+                writeln!(
+                    err,
+                    "vci prune: {orphans_removed} unreferenced object(s) removed"
+                )?;
+                writeln!(
+                    err,
+                    "vci prune: {state_removed} state object(s) older than {days} day(s) removed"
+                )
+            });
             removed += orphans_removed + state_removed;
         } else if objects_only {
             eprintln!(
@@ -2793,17 +2930,25 @@ pub fn prune(args: PruneArgs) -> Result<i32> {
             _ => store.compact(),
         };
         match compacted {
-            Ok(Some((before, after))) => eprintln!(
-                "vci prune: compacted the {} store's file from {} to {}",
-                store.kind(),
-                megabytes(before),
-                megabytes(after)
-            ),
+            Ok(Some((before, after))) => with_buffered_stderr(|err| {
+                use std::io::Write as _;
+                writeln!(
+                    err,
+                    "vci prune: compacted the {} store's file from {} to {}",
+                    store.kind(),
+                    megabytes(before),
+                    megabytes(after)
+                )
+            }),
             Ok(None) => {}
-            Err(e) => eprintln!(
-                "vci prune: warning: could not compact the {} store's file: {e}",
-                store.kind()
-            ),
+            Err(e) => with_buffered_stderr(|err| {
+                use std::io::Write as _;
+                writeln!(
+                    err,
+                    "vci prune: warning: could not compact the {} store's file: {e}",
+                    store.kind()
+                )
+            }),
         }
     }
     // A store with an exchange (git-meta) publishes its deletions on push;
@@ -2842,8 +2987,16 @@ fn apply_removals(
     doomed: Vec<(StoredEnvelope, &'static str)>,
 ) -> Result<()> {
     if dry_run {
-        for (e, note) in &doomed {
-            println!("would remove {} {}{note}", e.target, e.key);
+        if !doomed.is_empty() {
+            with_buffered_stdout(|out| {
+                write_removal_lines(
+                    out,
+                    "would remove",
+                    doomed
+                        .iter()
+                        .map(|(e, note)| (e.target.as_str(), e.key.as_str(), *note)),
+                )
+            })?;
         }
         return Ok(());
     }
@@ -2861,9 +3014,15 @@ fn apply_removals(
     for w in warnings {
         eprintln!("vci prune: warning: {w}");
     }
-    for (target, key, note) in labels {
-        println!("removed {target} {key}{note}");
-    }
+    with_buffered_stdout(|out| {
+        write_removal_lines(
+            out,
+            "removed",
+            labels
+                .iter()
+                .map(|(target, key, note)| (target.as_str(), key.as_str(), *note)),
+        )
+    })?;
     Ok(())
 }
 
@@ -2888,16 +3047,26 @@ fn report_dropped_deletion_records(
     match res {
         Ok(d) => {
             let hours = d.window_secs as f64 / 3600.0;
-            eprintln!(
-                "vci prune: {} of {} deletion record(s) older than {hours} hour(s) dropped ([store] deletion_records_hours){}",
-                d.dropped,
-                d.total,
-                waiting(d.unpublished, "more past the window")
-            );
+            with_buffered_stderr(|err| {
+                use std::io::Write as _;
+                writeln!(
+                    err,
+                    "vci prune: {} of {} deletion record(s) older than {hours} hour(s) dropped ([store] deletion_records_hours){}",
+                    d.dropped,
+                    d.total,
+                    waiting(d.unpublished, "more past the window")
+                )
+            });
             d.dropped
         }
         Err(e) => {
-            eprintln!("vci prune: warning: could not drop the old deletion records: {e}");
+            with_buffered_stderr(|err| {
+                use std::io::Write as _;
+                writeln!(
+                    err,
+                    "vci prune: warning: could not drop the old deletion records: {e}"
+                )
+            });
             0
         }
     }
@@ -2916,17 +3085,27 @@ fn prune_deletion_records(gm: &AttestStore<'_>, dry_run: bool) -> usize {
         let counts = match gm.deletion_record_counts() {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("vci prune: warning: could not count the deletion records: {e}");
+                with_buffered_stderr(|err| {
+                    use std::io::Write as _;
+                    writeln!(
+                        err,
+                        "vci prune: warning: could not count the deletion records: {e}"
+                    )
+                });
                 return 0;
             }
         };
         let hours = counts.window_secs as f64 / 3600.0;
-        eprintln!(
-            "vci prune: {} of {} deletion record(s) are older than {hours} hour(s) ([store] deletion_records_hours): dropped on a run without --dry-run{}",
-            counts.old - counts.unpublished,
-            counts.total,
-            waiting(counts.unpublished, "more past the window would be")
-        );
+        with_buffered_stderr(|err| {
+            use std::io::Write as _;
+            writeln!(
+                err,
+                "vci prune: {} of {} deletion record(s) are older than {hours} hour(s) ([store] deletion_records_hours): dropped on a run without --dry-run{}",
+                counts.old - counts.unpublished,
+                counts.total,
+                waiting(counts.unpublished, "more past the window would be")
+            )
+        });
         return 0;
     }
     report_dropped_deletion_records(gm.drop_deletion_records())
@@ -3606,67 +3785,76 @@ fn report_attestation_summary(
     manifests: usize,
 ) {
     let dry = if dry_run { " (dry run)" } else { "" };
-    eprintln!(
-        "vci prune: {} expired{}{dry}, {} current, {} unreadable (left alone){}",
-        p.expired,
-        if superseded {
-            format!(", {} superseded", p.older)
+    with_buffered_stderr(|err| {
+        use std::io::Write as _;
+
+        writeln!(
+            err,
+            "vci prune: {} expired{}{dry}, {} current, {} unreadable (left alone){}",
+            p.expired,
+            if superseded {
+                format!(", {} superseded", p.older)
+            } else {
+                String::new()
+            },
+            p.kept,
+            p.unreadable,
+            if p.unconfirmed > 0 {
+                format!(", {} unconfirmed (left alone)", p.unconfirmed)
+            } else {
+                String::new()
+            }
+        )?;
+        writeln!(
+            err,
+            "vci prune: attestations by rule{dry}: {} expired, {} beyond the {keep} newest of their unit and signer, {} older than {} (not their unit's newest), {} format-1 (older than their unit's newest format-3 attestation by the same signer){}",
+            p.expired,
+            p.older,
+            p.aged,
+            if max_age_days > 0 {
+                format!("{max_age_days} day(s)")
+            } else {
+                "max_age_days (0: none)".to_owned()
+            },
+            p.format_one,
+            if policy.used.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; kept whatever the rules: the {} attestation(s) a plan of the checked-out commit used",
+                    policy.used.len()
+                )
+            }
+        )?;
+        writeln!(
+            err,
+            "vci prune: {manifests} unreferenced input manifest(s){}",
+            if dry_run { " (dry run)" } else { " removed" }
+        )?;
+        if p.format_one_left == 0 {
+            writeln!(
+                err,
+                "vci prune: no format-1 attestation remains{} (`vci store upgrade --finish` says so too{})",
+                if dry_run { " after this prune" } else { "" },
+                if store.caps().columns {
+                    ", and ends the format-3 migration"
+                } else {
+                    ""
+                }
+            )
         } else {
-            String::new()
-        },
-        p.kept,
-        p.unreadable,
-        if p.unconfirmed > 0 {
-            format!(", {} unconfirmed (left alone)", p.unconfirmed)
-        } else {
-            String::new()
-        }
-    );
-    eprintln!(
-        "vci prune: attestations by rule{dry}: {} expired, {} beyond the {keep} newest of their unit and signer, {} older than {} (not their unit's newest), {} format-1 (older than their unit's newest format-3 attestation by the same signer){}",
-        p.expired,
-        p.older,
-        p.aged,
-        if max_age_days > 0 {
-            format!("{max_age_days} day(s)")
-        } else {
-            "max_age_days (0: none)".to_owned()
-        },
-        p.format_one,
-        if policy.used.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "; kept whatever the rules: the {} attestation(s) a plan of the checked-out commit used",
-                policy.used.len()
+            writeln!(
+                err,
+                "vci prune: {} format-1 attestation(s) remain{}",
+                p.format_one_left,
+                if policy.format_rule {
+                    " (none older than a format-3 attestation of their unit by the same signer, or made within max_age_days on a tree some branch or tag has at its tip, or a plan of the checked-out commit used them)"
+                } else {
+                    " ([store] record_format = 1 keeps them)"
+                }
             )
         }
-    );
-    eprintln!(
-        "vci prune: {manifests} unreferenced input manifest(s){}",
-        if dry_run { " (dry run)" } else { " removed" }
-    );
-    if p.format_one_left == 0 {
-        eprintln!(
-            "vci prune: no format-1 attestation remains{} (`vci store upgrade --finish` says so too{})",
-            if dry_run { " after this prune" } else { "" },
-            if store.caps().columns {
-                ", and ends the format-3 migration"
-            } else {
-                ""
-            }
-        );
-    } else {
-        eprintln!(
-            "vci prune: {} format-1 attestation(s) remain{}",
-            p.format_one_left,
-            if policy.format_rule {
-                " (none older than a format-3 attestation of their unit by the same signer, or made within max_age_days on a tree some branch or tag has at its tip, or a plan of the checked-out commit used them)"
-            } else {
-                " ([store] record_format = 1 keeps them)"
-            }
-        );
-    }
+    });
 }
 
 /// Read-only planning phase for manifest pruning: prefetches referenced
@@ -3731,12 +3919,41 @@ fn report_manifest_chunk(
     chunk: &[String],
     removed: usize,
 ) -> Result<()> {
+    use std::io::Write as _;
+
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    let mut out = std::io::BufWriter::with_capacity(STDOUT_BUF_CAPACITY, std::io::stdout().lock());
+    let mut broken_pipe = false;
+    report_manifest_chunk_to(store, chunk, removed, &mut out, &mut broken_pipe)?;
+    ignore_broken_pipe(out.flush())?;
+    Ok(())
+}
+
+fn report_manifest_chunk_to(
+    store: &dyn AttestationStore,
+    chunk: &[String],
+    removed: usize,
+    out: &mut impl std::io::Write,
+    broken_pipe: &mut bool,
+) -> Result<()> {
     if removed == chunk.len() {
-        for root in chunk {
-            let key = vci_git::manifest_key(root);
-            println!("removed project {key} (unreferenced manifest)");
+        if !*broken_pipe {
+            match write_manifest_removal_lines(out, "removed", chunk) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => *broken_pipe = true,
+                Err(e) => return Err(e.into()),
+            }
         }
     } else if removed == 0 {
+        if !*broken_pipe {
+            match out.flush() {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => *broken_pipe = true,
+                Err(e) => return Err(e.into()),
+            }
+        }
         for root in chunk {
             let key = vci_git::manifest_key(root);
             // The backend's own rule kept it: a referrer it knows
@@ -3752,12 +3969,25 @@ fn report_manifest_chunk(
         for root in chunk {
             let key = vci_git::manifest_key(root);
             if remaining.contains(root) {
+                if !*broken_pipe {
+                    match out.flush() {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                            *broken_pipe = true;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
                 eprintln!(
                     "vci prune: project {key}: kept by the {} store (referenced, or put within its grace period)",
                     store.kind()
                 );
-            } else {
-                println!("removed project {key} (unreferenced manifest)");
+            } else if !*broken_pipe {
+                match writeln!(out, "removed project {key} (unreferenced manifest)") {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => *broken_pipe = true,
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
     }
@@ -3775,10 +4005,11 @@ fn prune_manifests(
     match plan_manifest_removals(store, referenced, fetch_hint)? {
         Some(unreferenced) => {
             if dry_run {
-                for root in &unreferenced {
-                    let key = vci_git::manifest_key(root);
-                    manifests += 1;
-                    println!("would remove project {key} (unreferenced manifest)");
+                manifests = unreferenced.len();
+                if !unreferenced.is_empty() {
+                    with_buffered_stdout(|out| {
+                        write_manifest_removal_lines(out, "would remove", &unreferenced)
+                    })?;
                 }
             } else {
                 for chunk in unreferenced.chunks(MANIFEST_REMOVE_BATCH) {
@@ -3839,27 +4070,39 @@ fn prune_objects(
         };
         (orphans, removed)
     };
-    for id in &orphans {
-        println!(
-            "{} project object {id} (unreferenced object)",
-            if dry_run { "would remove" } else { "removed" }
-        );
+    if !orphans.is_empty() {
+        let verb = if dry_run { "would remove" } else { "removed" };
+        with_buffered_stdout(|out| write_orphan_object_lines(out, verb, &orphans))?;
     }
-    eprintln!(
-        "vci prune: {} unreferenced object(s){}",
-        if dry_run { orphans.len() } else { removed },
-        if dry_run { " (dry run)" } else { " removed" }
-    );
+    with_buffered_stderr(|err| {
+        use std::io::Write as _;
+        writeln!(
+            err,
+            "vci prune: {} unreferenced object(s){}",
+            if dry_run { orphans.len() } else { removed },
+            if dry_run { " (dry run)" } else { " removed" }
+        )
+    });
     let state = if dry_run {
-        eprintln!(
-            "vci prune: state objects older than {days} day(s): removed on a run without --dry-run"
-        );
+        with_buffered_stderr(|err| {
+            use std::io::Write as _;
+            writeln!(
+                err,
+                "vci prune: state objects older than {days} day(s): removed on a run without --dry-run"
+            )
+        });
         0
     } else {
         let n = store.prune_state_objects(std::time::Duration::from_secs(
             u64::from(days) * 24 * 60 * 60,
         ))?;
-        eprintln!("vci prune: {n} state object(s) older than {days} day(s) removed");
+        with_buffered_stderr(|err| {
+            use std::io::Write as _;
+            writeln!(
+                err,
+                "vci prune: {n} state object(s) older than {days} day(s) removed"
+            )
+        });
         n
     };
     Ok(removed + state)
@@ -6519,5 +6762,176 @@ mod tests {
         let (bad_info, bad_refs) = prune_record_info_with_buf(bad_f3.as_bytes(), &mut scratch);
         assert!(bad_info.is_none());
         assert!(matches!(bad_refs, vci_store::key::ObjectRefs::Unknown));
+    }
+
+    #[test]
+    fn buffered_stdout_batches_writes_with_exact_parity_and_handles_errors() {
+        use std::io;
+
+        struct CountingWriter {
+            buf: Vec<u8>,
+            writes: usize,
+        }
+        impl io::Write for CountingWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // 549 attestation removals + 20 manifest removals + 10 orphan object removals
+        // (matching the multi-hundred-row prune workload) must emit byte-for-byte
+        // identical output in <= 2 underlying writes instead of 579.
+        let att_rows: Vec<(String, String, &'static str)> = (0..549)
+            .map(|i| {
+                (
+                    format!("target/{i:04}"),
+                    format!("vci:test:unit-{i:04}"),
+                    if i % 3 == 0 { " (superseded)" } else { "" },
+                )
+            })
+            .collect();
+        let manifests: Vec<String> = (0..20).map(|i| format!("{i:064x}")).collect();
+        let orphans: Vec<String> = (0..10).map(|i| format!("{:064x}", i + 1000)).collect();
+
+        let mut expected = String::new();
+        for (target, key, note) in &att_rows {
+            expected.push_str(&format!("removed {target} {key}{note}\n"));
+        }
+        for root in &manifests {
+            let key = vci_git::manifest_key(root);
+            expected.push_str(&format!("removed project {key} (unreferenced manifest)\n"));
+        }
+        for id in &orphans {
+            expected.push_str(&format!(
+                "removed project object {id} (unreferenced object)\n"
+            ));
+        }
+
+        let mut sink = CountingWriter {
+            buf: Vec::new(),
+            writes: 0,
+        };
+        with_buffered_writer(&mut sink, |out| {
+            write_removal_lines(
+                out,
+                "removed",
+                att_rows
+                    .iter()
+                    .map(|(t, k, n)| (t.as_str(), k.as_str(), *n)),
+            )?;
+            write_manifest_removal_lines(out, "removed", &manifests)?;
+            write_orphan_object_lines(out, "removed", &orphans)
+        })
+        .unwrap();
+        assert_eq!(sink.buf, expected.as_bytes());
+        assert!(
+            sink.writes <= expected.len().div_ceil(STDOUT_BUF_CAPACITY),
+            "expected batched writes, got {} for {} bytes",
+            sink.writes,
+            expected.len()
+        );
+
+        // Dry-run verb parity.
+        let mut dry_sink = CountingWriter {
+            buf: Vec::new(),
+            writes: 0,
+        };
+        with_buffered_writer(&mut dry_sink, |out| {
+            write_removal_lines(
+                out,
+                "would remove",
+                att_rows
+                    .iter()
+                    .take(3)
+                    .map(|(t, k, n)| (t.as_str(), k.as_str(), *n)),
+            )?;
+            write_manifest_removal_lines(out, "would remove", &manifests[..2])?;
+            write_orphan_object_lines(out, "would remove", &orphans[..2])
+        })
+        .unwrap();
+        let expected_dry = expected
+            .lines()
+            .take(3)
+            .chain(expected.lines().skip(549).take(2))
+            .chain(expected.lines().skip(569).take(2))
+            .map(|l| format!("would remove{}\n", l.strip_prefix("removed").unwrap()))
+            .collect::<String>();
+        assert_eq!(dry_sink.buf, expected_dry.as_bytes());
+        assert_eq!(dry_sink.writes, 1);
+
+        // `store info` text output batches into a single write.
+        let settings = vci_store::select::Selection::for_backend("git-meta").describe();
+        let status = Ok(StoreStatus::Ready {
+            schema_version: Some(2),
+        });
+        let mut info_sink = CountingWriter {
+            buf: Vec::new(),
+            writes: 0,
+        };
+        with_buffered_writer(&mut info_sink, |out| {
+            write_store_info_text(
+                out,
+                "git-meta",
+                ".git/meta",
+                &settings,
+                vci_store::Caps::default(),
+                Some("refs/meta/main"),
+                &status,
+                Some(42),
+            )
+        })
+        .unwrap();
+        let info_text = String::from_utf8(info_sink.buf).unwrap();
+        assert_eq!(info_sink.writes, 1);
+        assert!(info_text.starts_with("store: git-meta\nlocation: .git/meta\nsettings:\n"));
+        assert!(info_text.contains("exchange: vci fetch and vci push, on refs/meta/main\n"));
+        assert!(info_text.ends_with("status: ready (schema version 2)\nattestations: 42\n"));
+
+        // BrokenPipe on flush and mid-stream write (>64 KiB) is ignored cleanly.
+        struct ErrorWriter(io::ErrorKind);
+        impl io::Write for ErrorWriter {
+            fn write(&mut self, _data: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "synthetic io error"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        with_buffered_writer(ErrorWriter(io::ErrorKind::BrokenPipe), |out| {
+            write_removal_lines(out, "removed", [("t", "k", "")])
+        })
+        .expect("BrokenPipe on flush must succeed");
+
+        let big_rows: Vec<(String, String, &'static str)> = (0..2_000)
+            .map(|i| {
+                (
+                    format!("target/{i:04}"),
+                    format!("vci:test:unit-{i:04}"),
+                    " (superseded)",
+                )
+            })
+            .collect();
+        with_buffered_writer(ErrorWriter(io::ErrorKind::BrokenPipe), |out| {
+            write_removal_lines(
+                out,
+                "removed",
+                big_rows
+                    .iter()
+                    .map(|(t, k, n)| (t.as_str(), k.as_str(), *n)),
+            )
+        })
+        .expect("BrokenPipe mid-stream must succeed");
+
+        // Non-BrokenPipe I/O errors are propagated.
+        let err = with_buffered_writer(ErrorWriter(io::ErrorKind::PermissionDenied), |out| {
+            write_removal_lines(out, "removed", [("t", "k", "")])
+        })
+        .expect_err("non-BrokenPipe I/O error must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
