@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Manage otel-build's lean workspace-crate cache (content-hashed mtime
-# restoration) and start or wait for the release compile + collector image pull
-# so the demo toolchains install while cargo is still running.
+# restoration) and start or wait for the release compile so the demo
+# toolchains and collector binary restore while cargo is still running.
 #
 # Usage:
 #   scripts/ci-otel-build.sh prepare-cache
@@ -289,7 +289,7 @@ PY
 start() {
   restore_mtimes
   : >"$dir/build.log"
-  rm -f "$dir/build.status" "$dir/pull.status"
+  rm -f "$dir/build.status"
   # nohup: GitHub Actions ends the step's process group when the step exits.
   # Keep third-party dependencies and core hashing/store crates at release
   # opt-level=3 (preserving Swatinem/rust-cache reuse and near-release
@@ -324,9 +324,6 @@ start() {
     echo "$rc" >"$status_file"
   ' _ "$dir/build.status" "$dir/build.log" "${VCI_CARGO_OFFLINE:-0}" >"$dir/build.log" 2>&1 &
   echo $! >"$dir/build.pid"
-  nohup bash -c 'set +e; docker pull otel/opentelemetry-collector-contrib:0.116.1; echo $? >"$1"' \
-    _ "$dir/pull.status" >"$dir/pull.log" 2>&1 &
-  echo $! >"$dir/pull.pid"
   echo "ci-otel-build: started release build pid $(cat "$dir/build.pid") (offline=${VCI_CARGO_OFFLINE:-0})"
 }
 
@@ -352,16 +349,6 @@ wait_done() {
   if [ "$build_status" -ne 0 ]; then
     echo "ci-otel-build: release build failed ($build_status)" >&2
     exit "$build_status"
-  fi
-  # Collector setup is continue-on-error; a failed pull must not fail the job.
-  # The smoke plan itself is checked afterwards.
-  if wait_file "$dir/pull.status" "collector image pull"; then
-    cat "$dir/pull.log"
-    local pull_status
-    pull_status=$(cat "$dir/pull.status")
-    if [ "$pull_status" -ne 0 ]; then
-      echo "ci-otel-build: collector image pull failed ($pull_status); capture will retry" >&2
-    fi
   fi
   test -x target/release/vci
   save_manifest
