@@ -41,19 +41,27 @@ fn canonical(p: &Utf8Path) -> Utf8PathBuf {
 
 fn find_build_output_file(target_dir: &Utf8Path, crate_prefix: &str) -> Option<Utf8PathBuf> {
     let build_dir = target_dir.join("debug/build");
+    let crate_name = crate_prefix.strip_suffix('-').unwrap_or(crate_prefix);
     for ent in build_dir.read_dir_utf8().ok()? {
         let ent = ent.ok()?;
         let name = ent.file_name();
-        if !name.starts_with(crate_prefix) {
-            continue;
-        }
-        let classic = ent.path().join("output");
-        if classic.is_file() {
-            return Some(classic);
-        }
-        let new_layout = ent.path().join("run/stdout");
-        if new_layout.is_file() {
-            return Some(new_layout);
+        if name.starts_with(crate_prefix) {
+            let classic = ent.path().join("output");
+            if classic.is_file() {
+                return Some(classic);
+            }
+            let new_layout = ent.path().join("run/stdout");
+            if new_layout.is_file() {
+                return Some(new_layout);
+            }
+        } else if name == crate_name && ent.path().is_dir() {
+            for sub in ent.path().read_dir_utf8().ok()? {
+                let sub = sub.ok()?;
+                let stdout = sub.path().join("run/stdout");
+                if stdout.is_file() {
+                    return Some(stdout);
+                }
+            }
         }
     }
     None
@@ -358,4 +366,86 @@ fn cold_probe_versions_match_across_uncached_cold_and_warm_xdg() {
 
     assert_eq!(v_uncached, v_cold);
     assert_eq!(v_cold, v_warm);
+}
+
+#[test]
+fn cold_probe_direct_inspection_matches_forced_subprocess_and_falls_back_cleanly() {
+    if Command::new("cargo").arg("--version").output().is_err() {
+        eprintln!("SKIPPED: cargo is not installed");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+    let ws = root.join("ws");
+    let xdg_direct = root.join("xdg-direct");
+    let xdg_fallback = root.join("xdg-fallback");
+    let xdg_flags = root.join("xdg-flags");
+    std::fs::create_dir_all(&xdg_direct).unwrap();
+    std::fs::create_dir_all(&xdg_fallback).unwrap();
+    std::fs::create_dir_all(&xdg_flags).unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::create_dir_all(ws.join("p/src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"p\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("p/Cargo.toml"),
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("p/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 1. Cold uncached probe (uses direct manifest + ELF inspection on Linux x86_64).
+    let env_direct = base_env(&[
+        ("XDG_CACHE_HOME", xdg_direct.as_str()),
+        ("VCI_CARGO_PROBE_CACHE", "0"),
+    ]);
+    let v_direct = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_direct)
+        .unwrap();
+
+    // 2. Forced subprocess fallback via `CARGO=cargo` (disables direct toolchain).
+    let env_fallback = base_env(&[
+        ("XDG_CACHE_HOME", xdg_fallback.as_str()),
+        ("VCI_CARGO_PROBE_CACHE", "0"),
+        ("CARGO", "cargo"),
+    ]);
+    let v_fallback = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_fallback)
+        .unwrap();
+    assert_eq!(
+        v_direct, v_fallback,
+        "direct rustup inspection must match live cargo -vV / rustc -vV byte-for-byte"
+    );
+
+    // 3. Forced subprocess fallback via custom RUSTFLAGS: runner/cargo/host match,
+    //    and custom `--cfg` is reflected in `rust_cfg`.
+    let env_flags = base_env(&[
+        ("XDG_CACHE_HOME", xdg_flags.as_str()),
+        ("VCI_CARGO_PROBE_CACHE", "0"),
+        ("RUSTFLAGS", "--cfg vci_direct_inspect_fallback_test"),
+    ]);
+    let v_flags = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env_flags)
+        .unwrap();
+    assert_eq!(v_flags.runner, v_direct.runner);
+    assert_eq!(v_flags.cargo, v_direct.cargo);
+    assert_eq!(v_flags.rust_host, v_direct.rust_host);
+    assert!(
+        v_flags
+            .rust_cfg
+            .iter()
+            .any(|c| c == "vci_direct_inspect_fallback_test")
+    );
 }
