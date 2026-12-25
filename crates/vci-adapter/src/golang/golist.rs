@@ -1825,6 +1825,292 @@ pub(crate) fn validate_gomod_for_fast_list(content: &str) -> Result<(), &'static
     Ok(())
 }
 
+/// Parsed clean `go.mod` eligible for fail-closed direct module resolution
+/// without spawning `go list -m -json all`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DirectGoMod {
+    pub module_path: String,
+    pub go_version: Option<(u32, u32, Option<u32>)>,
+    pub requires: BTreeMap<String, String>,
+}
+
+fn parse_u32_no_leading_zero(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+/// Parse a strict numeric Go version (`MAJOR.MINOR` or `MAJOR.MINOR.PATCH`).
+/// Rejects rc/beta/devel/non-numeric suffixes fail-closed. Tuple ordering
+/// `(major, minor, patch)` matches `cmd/go/internal/gover.Compare`
+/// (`None < Some(0)`, so `1.25 < 1.25.0`).
+pub(crate) fn parse_go_version(s: &str) -> Option<(u32, u32, Option<u32>)> {
+    let mut parts = s.split('.');
+    let major = parse_u32_no_leading_zero(parts.next()?)?;
+    let minor = parse_u32_no_leading_zero(parts.next()?)?;
+    let patch = match parts.next() {
+        Some(p) => Some(parse_u32_no_leading_zero(p)?),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Parse `GOVERSION` (e.g. `go1.26.11` or `go1.20`) strictly.
+pub(crate) fn parse_runner_go_version(goversion: &str) -> Option<(u32, u32, Option<u32>)> {
+    let rest = goversion.strip_prefix("go")?;
+    parse_go_version(rest)
+}
+
+fn is_valid_direct_mod_path(mp: &str) -> bool {
+    !mp.is_empty()
+        && !mp.starts_with('/')
+        && !mp.ends_with('/')
+        && !mp.starts_with('.')
+        && mp.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'-' | b'/')
+        })
+        && !mp
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+fn is_valid_direct_mod_version(ver: &str) -> bool {
+    ver.starts_with('v')
+        && ver.len() >= 2
+        && !ver.contains("..")
+        && ver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// Escape a Go module path or version for `$GOMODCACHE/cache/download/`
+/// (`golang.org/x/mod/module.EscapePath` / `EscapeVersion`): every ASCII
+/// uppercase letter `A-Z` becomes `!` + lowercase `a-z`. Rejects any string
+/// containing `!`, `\`, non-ASCII, or `..` segments fail-closed.
+pub(crate) fn escape_go_module_str(s: &str) -> Result<String, &'static str> {
+    if s.is_empty() || s.starts_with('/') || s.ends_with('/') {
+        return Err("invalid module string");
+    }
+    if s.split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err("unsafe module path segment");
+    }
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'-' | b'/')) {
+            return Err("non-trivial module string char");
+        }
+        if b.is_ascii_uppercase() {
+            out.push('!');
+            out.push(b.to_ascii_lowercase() as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    Ok(out)
+}
+
+/// Strictly fail-closed `go.mod` parser for direct module resolution without
+/// spawning `go list -m -json all`.
+///
+/// For the root `go.mod` (`allow_retract = false`), accepts ONLY `module`,
+/// optional `go`, and optional `require` directives (no `replace`, `exclude`,
+/// `retract`, `toolchain`, `tool`, `ignore`, `godebug`, duplicates, or
+/// malformed syntax). For cached dependency `.mod` files (`allow_retract =
+/// true`), also ignores `retract` directives (which Go ignores on non-main
+/// modules).
+pub(crate) fn parse_direct_gomod(
+    content: &str,
+    allow_retract: bool,
+) -> Result<DirectGoMod, &'static str> {
+    if content.as_bytes().contains(&0) || content.starts_with('\u{FEFF}') {
+        return Err("go.mod binary or BOM");
+    }
+    let mut module_path: Option<String> = None;
+    let mut go_version: Option<(u32, u32, Option<u32>)> = None;
+    let mut requires: BTreeMap<String, String> = BTreeMap::new();
+    let mut in_block: Option<&'static str> = None;
+
+    let mut handle_entry = |kind: &str, spec: &[String]| -> Result<(), &'static str> {
+        match kind {
+            "require" => {
+                if spec.len() != 2 {
+                    return Err("go.mod require entry");
+                }
+                let (path, ver) = (&spec[0], &spec[1]);
+                if !is_valid_direct_mod_path(path) || !is_valid_direct_mod_version(ver) {
+                    return Err("go.mod require path/version");
+                }
+                if requires.insert(path.clone(), ver.clone()).is_some() {
+                    return Err("go.mod duplicate require");
+                }
+                Ok(())
+            }
+            "retract" if allow_retract => {
+                if spec.is_empty() || spec.len() > 2 {
+                    return Err("go.mod retract entry");
+                }
+                Ok(())
+            }
+            _ => Err("go.mod unsupported block"),
+        }
+    };
+
+    for line in content.lines() {
+        let tokens = super::lex_gomod_line(line).map_err(|_| "go.mod lex error")?;
+        if tokens.is_empty() {
+            continue;
+        }
+        if let Some(kind) = in_block {
+            if tokens.first().map(String::as_str) == Some(")") {
+                if tokens.len() != 1 {
+                    return Err("go.mod trailing tokens after )");
+                }
+                in_block = None;
+                continue;
+            }
+            let (spec, closes) = if tokens.last().map(String::as_str) == Some(")") {
+                (&tokens[..tokens.len() - 1], true)
+            } else {
+                (&tokens[..], false)
+            };
+            if !spec.is_empty() {
+                handle_entry(kind, spec)?;
+            }
+            if closes {
+                in_block = None;
+            }
+            continue;
+        }
+
+        match tokens[0].as_str() {
+            "module" => {
+                if tokens.len() != 2 || module_path.is_some() {
+                    return Err("go.mod module directive");
+                }
+                let mp = &tokens[1];
+                if !is_valid_direct_mod_path(mp) {
+                    return Err("go.mod invalid module path");
+                }
+                module_path = Some(mp.clone());
+            }
+            "go" => {
+                if tokens.len() != 2 || go_version.is_some() {
+                    return Err("go.mod go directive");
+                }
+                let parsed = parse_go_version(&tokens[1]).ok_or("go.mod non-trivial go version")?;
+                go_version = Some(parsed);
+            }
+            "require" => {
+                if tokens.get(1).map(String::as_str) == Some("(") {
+                    if tokens.last().map(String::as_str) == Some(")") && tokens.len() >= 3 {
+                        let inner = &tokens[2..tokens.len() - 1];
+                        if !inner.is_empty() {
+                            handle_entry("require", inner)?;
+                        }
+                    } else if tokens.len() == 2 {
+                        in_block = Some("require");
+                    } else {
+                        return Err("go.mod malformed require block");
+                    }
+                } else {
+                    handle_entry("require", &tokens[1..])?;
+                }
+            }
+            "retract" if allow_retract => {
+                if tokens.get(1).map(String::as_str) == Some("(") {
+                    if tokens.last().map(String::as_str) == Some(")") && tokens.len() >= 3 {
+                        let inner = &tokens[2..tokens.len() - 1];
+                        if !inner.is_empty() {
+                            handle_entry("retract", inner)?;
+                        }
+                    } else if tokens.len() == 2 {
+                        in_block = Some("retract");
+                    } else {
+                        return Err("go.mod malformed retract block");
+                    }
+                } else {
+                    handle_entry("retract", &tokens[1..])?;
+                }
+            }
+            _ => return Err("go.mod directive requires go list -m"),
+        }
+    }
+
+    if in_block.is_some() {
+        return Err("go.mod unclosed block");
+    }
+    let module_path = module_path.ok_or("go.mod missing module directive")?;
+    if requires.contains_key(&module_path) {
+        return Err("go.mod self-require");
+    }
+    Ok(DirectGoMod {
+        module_path,
+        go_version,
+        requires,
+    })
+}
+
+/// Parse `go.sum` strictly: every non-empty line must have exactly 3
+/// whitespace-separated fields `<module> <version> h1:<hash>`.
+pub(crate) fn parse_go_sum(
+    bytes: &[u8],
+) -> Result<BTreeMap<(String, String), BTreeSet<String>>, &'static str> {
+    if bytes.contains(&0) {
+        return Err("go.sum nul byte");
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| "go.sum non-utf8")?;
+    let mut out: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let Some(mod_path) = fields.next() else {
+            continue;
+        };
+        let Some(ver) = fields.next() else {
+            return Err("go.sum wrong field count");
+        };
+        let Some(hash) = fields.next() else {
+            return Err("go.sum wrong field count");
+        };
+        if fields.next().is_some() {
+            return Err("go.sum too many fields");
+        }
+        if !hash.starts_with("h1:") {
+            return Err("go.sum unsupported hash algorithm");
+        }
+        out.entry((mod_path.to_owned(), ver.to_owned()))
+            .or_default()
+            .insert(hash.to_owned());
+    }
+    Ok(out)
+}
+
+/// Compute Go's `h1:` hash of a single cached `.mod` file (`<mod> <ver>/go.mod`
+/// entry in `go.sum`): `h1:` + base64(SHA-256(`"<sha256_hex(bytes)>  go.mod\n"`)).
+pub(crate) fn gomod_h1_hash(mod_bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+
+    let file_hex = hex::encode(Sha256::digest(mod_bytes));
+    let summary = format!("{file_hex}  go.mod\n");
+    format!(
+        "h1:{}",
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(summary.as_bytes()))
+    )
+}
+
 /// Fail-closed pure-Rust scanner for `go list -json=... ./...`: returns the
 /// sorted list of canonical package directories under `root` that contain
 /// `_test.go` files, or `Err(reason)` whenever any non-trivial condition holds
@@ -2343,5 +2629,87 @@ mod tests {
             .map(|p| (p.import_path.as_str(), p))
             .collect();
         assert!(reachable_for_pattern(&with_err, &by_err, "./a").is_none());
+    }
+
+    #[test]
+    fn direct_gomod_parser_versions_escaping_and_gosum() {
+        assert_eq!(parse_go_version("1.25"), Some((1, 25, None)));
+        assert_eq!(parse_go_version("1.25.0"), Some((1, 25, Some(0))));
+        assert!(parse_go_version("1.25").unwrap() < parse_go_version("1.25.0").unwrap());
+        assert_eq!(
+            parse_runner_go_version("go1.26.11"),
+            Some((1, 26, Some(11)))
+        );
+        assert_eq!(parse_go_version("1.25rc1"), None);
+        assert_eq!(parse_go_version("1.02"), None);
+        assert_eq!(parse_runner_go_version("devel"), None);
+
+        assert_eq!(
+            escape_go_module_str("github.com/BurntSushi/toml").unwrap(),
+            "github.com/!burnt!sushi/toml"
+        );
+        assert!(escape_go_module_str("example.com/!bad").is_err());
+        assert!(escape_go_module_str("example.com/../escape").is_err());
+
+        let m = parse_direct_gomod(
+            "module example.com/abcd\n\ngo 1.25.0\n\nrequire golang.org/x/sync v0.20.0\n",
+            false,
+        )
+        .unwrap();
+        assert_eq!(m.module_path, "example.com/abcd");
+        assert_eq!(m.go_version, Some((1, 25, Some(0))));
+        assert_eq!(
+            m.requires.get("golang.org/x/sync").map(String::as_str),
+            Some("v0.20.0")
+        );
+
+        let block = parse_direct_gomod(
+            "module example.com/m\n\ngo 1.24.0\n\nrequire (\n\ta.com/x v1.0.0\n\tb.com/y v2.1.0 // indirect\n)\n",
+            false,
+        )
+        .unwrap();
+        assert_eq!(block.requires.len(), 2);
+
+        // Root go.mod must bail out on replace, exclude, retract, toolchain, tool, ignore, godebug, duplicates, self-require.
+        for bad in [
+            "module example.com/a\ngo 1.25.0\nreplace x => ./x\n",
+            "module example.com/a\ngo 1.25.0\nexclude x v1.0.0\n",
+            "module example.com/a\ngo 1.25.0\nretract v1.0.0\n",
+            "module example.com/a\ngo 1.25.0\ntoolchain go1.25.1\n",
+            "module example.com/a\ngo 1.25.0\ntool example.com/cmd\n",
+            "module example.com/a\ngo 1.25.0\nignore ./tmp\n",
+            "module example.com/a\ngo 1.25.0\ngodebug default=go1.21\n",
+            "module example.com/a\ngo 1.25.0\nrequire x v1.0.0\nrequire x v1.1.0\n",
+            "module example.com/a\ngo 1.25.0\nrequire example.com/a v1.0.0\n",
+            "go 1.25.0\n",
+            "module example.com/a\ngo 1.25rc1\n",
+        ] {
+            assert!(
+                parse_direct_gomod(bad, false).is_err(),
+                "must reject: {bad:?}"
+            );
+        }
+        // Cached dep .mod allows retract.
+        assert!(
+            parse_direct_gomod("module example.com/dep\ngo 1.25.0\nretract v0.1.0\n", true).is_ok()
+        );
+
+        let sum = parse_go_sum(
+            b"golang.org/x/sync v0.20.0 h1:e0PTpb7pjO8GAtTs2dQ6jYa5BWYlMuX047Dco/pItO4=\n\
+              golang.org/x/sync v0.20.0/go.mod h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=\n",
+        )
+        .unwrap();
+        assert_eq!(
+            sum[&("golang.org/x/sync".to_owned(), "v0.20.0/go.mod".to_owned())]
+                .iter()
+                .next()
+                .map(String::as_str),
+            Some("h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=")
+        );
+        assert!(parse_go_sum(b"malformed line\n").is_err());
+        assert_eq!(
+            gomod_h1_hash(b"module golang.org/x/sync\n\ngo 1.25.0\n"),
+            "h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0="
+        );
     }
 }

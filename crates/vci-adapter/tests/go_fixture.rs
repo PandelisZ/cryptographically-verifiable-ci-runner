@@ -476,7 +476,7 @@ func main() {{
     assert_eq!(
         log2,
         vec!["test".to_owned()],
-        "warm run_collect must hit go-probe-v2 and go-deps-v1 and only spawn `go test`, got: {log2:?}"
+        "warm run_collect must hit go-probe-v2 and go-deps-v2 and only spawn `go test`, got: {log2:?}"
     );
     for (o1, o2) in out1.files.iter().zip(&out2.files) {
         assert_eq!(o1.test_id, o2.test_id);
@@ -486,10 +486,15 @@ func main() {{
         assert_eq!(o1.taints, o2.taints, "{}", o1.test_id);
     }
 
-    // Run 3 (after editing b/b.go): invalidates go-deps-v1 fail-closed and runs `go list` again.
+    // Run 3 (comment + body-only edit to b/b.go): hits header-keyed go-deps-v2 with 0 `go list`!
     let b_go = dir.join("b/b.go");
     let orig_b = std::fs::read_to_string(&b_go).unwrap();
-    std::fs::write(&b_go, format!("{orig_b}\n// edit invalidates go-deps-v1\n")).unwrap();
+    let body_edited = orig_b.replace(
+        "func Greet(greeting string) string { return text.Shout(greeting) }",
+        "// body/comment edit hits go-deps-v2\nfunc Greet(greeting string) string {\n\ts := text.Shout(greeting)\n\treturn s\n}",
+    );
+    assert_ne!(body_edited, orig_b);
+    std::fs::write(&b_go, &body_edited).unwrap();
     std::fs::write(&inv_log, "").unwrap();
     let out3 = make_adapter().run_collect(&files, &run_env).unwrap();
     assert_eq!(out3.exit_code, Some(0));
@@ -498,9 +503,51 @@ func main() {{
         .lines()
         .map(str::to_owned)
         .collect();
-    assert!(
-        log3.iter().any(|l| l == "list"),
-        "editing b/b.go must invalidate go-deps-v1 and re-run `go list`, got: {log3:?}"
+    assert_eq!(
+        log3,
+        vec!["test".to_owned()],
+        "comment/body-only edit to b/b.go must hit go-deps-v2 with 0 `go list`, got: {log3:?}"
     );
-    assert!(log3.iter().any(|l| l == "test"), "{log3:?}");
+    for (o1, o3) in out1.files.iter().zip(&out3.files) {
+        assert_eq!(o1.test_id, o3.test_id);
+        assert_eq!(o1.modules, o3.modules, "{}", o1.test_id);
+        assert_eq!(o1.readdirs, o3.readdirs, "{}", o1.test_id);
+        assert_eq!(o1.externals, o3.externals, "{}", o1.test_id);
+        assert_eq!(o1.taints, o3.taints, "{}", o1.test_id);
+    }
+
+    // Run 4 (import edit to b/b.go): invalidates go-deps-v2 fail-closed and re-runs `go list`.
+    let import_edited = "// Package b turns a greeting into a shout.\npackage b\n\nimport (\n\t\"strings\"\n\n\t\"example.com/abcd/internal/text\"\n)\n\n// Greet shouts the greeting.\nfunc Greet(greeting string) string { return strings.TrimSpace(text.Shout(greeting)) }\n";
+    std::fs::write(&b_go, import_edited).unwrap();
+    std::fs::write(&inv_log, "").unwrap();
+    let out4 = make_adapter().run_collect(&files, &run_env).unwrap();
+    assert_eq!(out4.exit_code, Some(0));
+    let log4: Vec<String> = std::fs::read_to_string(&inv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        log4.iter().any(|l| l == "list"),
+        "import edit to b/b.go must invalidate go-deps-v2 and re-run `go list`, got: {log4:?}"
+    );
+    assert!(log4.iter().any(|l| l == "test"), "{log4:?}");
+
+    // Run 5 (directive edit to b/b.go with identical imports): invalidates go-deps-v2 fail-closed and re-runs `go list`.
+    let directive_edited = import_edited.replace("func Greet(", "//go:noinline\nfunc Greet(");
+    assert_ne!(directive_edited, import_edited);
+    std::fs::write(&b_go, directive_edited).unwrap();
+    std::fs::write(&inv_log, "").unwrap();
+    let out5 = make_adapter().run_collect(&files, &run_env).unwrap();
+    assert_eq!(out5.exit_code, Some(0));
+    let log5: Vec<String> = std::fs::read_to_string(&inv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        log5.iter().any(|l| l == "list"),
+        "directive edit to b/b.go must invalidate go-deps-v2 and re-run `go list`, got: {log5:?}"
+    );
+    assert!(log5.iter().any(|l| l == "test"), "{log5:?}");
 }
