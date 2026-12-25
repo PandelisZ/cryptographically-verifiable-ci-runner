@@ -76,6 +76,12 @@ if command -v go >/dev/null 2>&1; then
   export GOMAXPROCS="${GOMAXPROCS:-1}"
 fi
 
+# Outrank concurrent actions/cache/save@v4 tar/zstd workers (nice 0) across all
+# seven disjoint test buckets so overlapped ws-cache and bins-cache saves use
+# subprocess I/O-wait slack instead of preempting nice +2..+5 test buckets.
+sudo -n renice -n -8 -p $$ >/dev/null 2>&1 || true
+ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+
 # Prioritize the two longest buckets (golang::tests::go_deps_ and
 # cargo::receipt::) on 4 vCPU and cap nested cargo build jobs inside the
 # cargo:: test buckets so subprocess rustc waves do not thrash 4 vCPU.

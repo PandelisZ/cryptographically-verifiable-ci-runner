@@ -4,8 +4,9 @@
 # workspace crates stay Fresh across commits and actions/checkout.
 #
 # Usage:
+#   scripts/ci-ws-cache.sh rustup-minimal
 #   scripts/ci-ws-cache.sh bins-key <prefix> [--cred|--unit-linux|--libsql|--sqlite-postgres|--vci-git-main|--vci-git-conformance|--vci-git-rewrite|--vci-git-lazy]
-#   scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>]
+#   scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]
 #   scripts/ci-ws-cache.sh clean-ws [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh prune-deps [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
 #   scripts/ci-ws-cache.sh restore-mtimes [--vci-git|--unit-linux|--libsql|--sqlite-postgres]
@@ -14,6 +15,49 @@ set -euo pipefail
 
 cmd=${1:-}
 MANIFEST="target/debug/.vci-ci-src-manifest.tsv"
+
+rustup_minimal() {
+  if ! command -v rustup >/dev/null 2>&1; then
+    return 0
+  fi
+  rustup set profile minimal >/dev/null
+  local out line triple target rhome
+  rhome=$(rustup show home)
+  out=$(rustup check --no-self-update 2>/dev/null || true)
+  line=$(printf '%s\n' "$out" | grep '^stable-' | head -n1 || true)
+  triple=""
+  target=""
+  if printf '%s\n' "$line" | grep -qi 'update available'; then
+    triple=${line%% *}
+    target=$(printf '%s\n' "$line" | sed -n 's/.*-> *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+    if [ -n "$triple" ] && [ -n "$target" ]; then
+      echo "rustup_home=$rhome"
+      echo "triple=$triple"
+      echo "target=$target"
+      echo "rustup_cache_key=rustup-stable-minimal-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${target}"
+      rustup toolchain uninstall stable >/dev/null 2>&1 || true
+      rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+      return 0
+    else
+      rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+    fi
+  elif printf '%s\n' "$line" | grep -qi 'up to date'; then
+    triple=${line%% *}
+    target=$(printf '%s\n' "$line" | sed -n 's/.*: *\([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p')
+  else
+    rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true
+  fi
+  if [ -z "$triple" ]; then
+    triple=$(rustup show active-toolchain 2>/dev/null | awk '{print $1}' || true)
+  fi
+  if [ -z "$target" ]; then
+    target=$(rustc -V 2>/dev/null | sed -n 's/^rustc \([0-9][0-9.]*\) (\([0-9a-f]\{7,\}\).*/\1-\2/p' || true)
+  fi
+  echo "rustup_home=$rhome"
+  echo "triple=$triple"
+  echo "target=$target"
+  echo "rustup_cache_key="
+}
 
 bins_key() {
   local prefix=${1:-}
@@ -346,6 +390,7 @@ prepare_cache() {
 
   local mode="all"
   local deps_prefix=""
+  local toolchain_target=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --vci-git) mode="vci-git"; shift ;;
@@ -360,8 +405,16 @@ prepare_cache() {
         fi
         shift 2
         ;;
+      --toolchain-target)
+        toolchain_target=${2:-}
+        if [ -z "$toolchain_target" ]; then
+          echo "ci-ws-cache: --toolchain-target requires a value" >&2
+          exit 2
+        fi
+        shift 2
+        ;;
       *)
-        echo "usage: scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>]" >&2
+        echo "usage: scripts/ci-ws-cache.sh prepare-cache <prefix> [--vci-git|--unit-linux|--libsql|--sqlite-postgres] [--deps-prefix <deps-prefix>] [--toolchain-target <target>]" >&2
         exit 2
         ;;
     esac
@@ -375,12 +428,13 @@ prepare_cache() {
     clean_ws_mode "$mode"
   fi
 
-  python3 - "$prefix" "$mode" "$deps_prefix" <<'PY'
+  python3 - "$prefix" "$mode" "$deps_prefix" "$toolchain_target" <<'PY'
 import hashlib, os, subprocess, sys
 
 prefix = sys.argv[1]
 mode = sys.argv[2]
 deps_prefix = sys.argv[3]
+toolchain_target = sys.argv[4]
 
 def git_files(paths):
     out = subprocess.check_output(
@@ -403,9 +457,12 @@ def hash_files(paths):
         h.update(b"\0")
     return h.hexdigest()[:16]
 
-rustc_vv = subprocess.check_output(["rustc", "-vV"])
 env_h = hashlib.sha256()
-env_h.update(rustc_vv)
+if toolchain_target:
+    env_h.update(toolchain_target.encode())
+else:
+    rustc_vv = subprocess.check_output(["rustc", "-vV"])
+    env_h.update(rustc_vv)
 env_h.update(b"\0")
 env_h.update(os.environ.get("CARGO_INCREMENTAL", "").encode())
 env_h.update(b"\0")
@@ -887,6 +944,9 @@ PY
 }
 
 case "$cmd" in
+  rustup-minimal)
+    rustup_minimal
+    ;;
   bins-key)
     shift
     bins_key "$@"

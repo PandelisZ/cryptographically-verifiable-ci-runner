@@ -5,7 +5,8 @@
 #
 # Usage:
 #   scripts/ci-otel-build.sh bins-key [prefix]
-#   scripts/ci-otel-build.sh prepare-cache
+#   scripts/ci-otel-build.sh demo-key
+#   scripts/ci-otel-build.sh prepare-cache [--toolchain-target <target>]
 #   scripts/ci-otel-build.sh clean-ws
 #   scripts/ci-otel-build.sh prune-deps
 #   scripts/ci-otel-build.sh start
@@ -79,6 +80,24 @@ print(f"key={prefix}-{runner_os}-{runner_arch}-{env_hash}-{src_hash}")
 PY
 }
 
+demo_key() {
+  local os_hash files_hash
+  os_hash=$(sha256sum /etc/os-release | cut -c1-12)
+  files_hash=$(sha256sum \
+    demo/rails-app/.ruby-version \
+    demo/rails-app/Gemfile.lock \
+    demo/rspec-app/.ruby-version \
+    demo/rspec-app/Gemfile.lock \
+    demo/pytest-app/.python-version \
+    demo/pytest-app/pyproject.toml \
+    demo/pytest-app/uv.lock \
+    demo/go-app/go.mod \
+    demo/go-app/go.sum \
+    demo/cargo-app/rust-toolchain.toml \
+    | sha256sum | cut -c1-16)
+  echo "demo_key=demo-setup-v1-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${os_hash}-uv0.11.7-go1.26.2-rb3.4.9-b4.0.9-${files_hash}"
+}
+
 clean_ws() {
   # Remove any stale workspace artifacts restored by a fallback deps cache so
   # the workspace cache layer restores a single clean generation of the 10
@@ -103,8 +122,28 @@ prune_deps() {
 }
 
 prepare_cache() {
-  python3 - <<'PY'
-import hashlib, os, subprocess
+  local toolchain_target=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --toolchain-target)
+        toolchain_target=${2:-}
+        if [ -z "$toolchain_target" ]; then
+          echo "ci-otel-build: --toolchain-target requires a value" >&2
+          exit 2
+        fi
+        shift 2
+        ;;
+      *)
+        echo "usage: scripts/ci-otel-build.sh prepare-cache [--toolchain-target <target>]" >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  python3 - "$toolchain_target" <<'PY'
+import hashlib, os, subprocess, sys
+
+toolchain_target = sys.argv[1]
 
 def git_files(paths):
     out = subprocess.check_output(
@@ -127,9 +166,6 @@ def hash_files(paths):
         h.update(b"\0")
     return h.hexdigest()[:16]
 
-rustc_vv = subprocess.check_output(["rustc", "-vV"])
-rustc_hash = hashlib.sha256(rustc_vv).hexdigest()[:16]
-
 lock_inputs = ["Cargo.toml", "Cargo.lock"]
 for entry in sorted(os.listdir("crates")):
     manifest = os.path.join("crates", entry, "Cargo.toml")
@@ -148,10 +184,18 @@ src_hash = hash_files(src_inputs)
 
 runner_os = os.environ.get("RUNNER_OS", "Linux")
 runner_arch = os.environ.get("RUNNER_ARCH", "X64")
-deps_restore_key = f"otel-deps-v1-{runner_os}-{runner_arch}-{rustc_hash}-"
-deps_key = f"{deps_restore_key}{lock_hash}"
-restore_key = f"otel-ws-v8-{runner_os}-{rustc_hash}-{lock_hash}-"
-key = f"{restore_key}{src_hash}"
+if toolchain_target:
+    deps_restore_key = f"otel-toolchain-deps-v1-{runner_os}-{runner_arch}-{toolchain_target}-"
+    deps_key = f"{deps_restore_key}{lock_hash}"
+    restore_key = f"otel-ws-v9-{runner_os}-{toolchain_target}-{lock_hash}-"
+    key = f"{restore_key}{src_hash}"
+else:
+    rustc_vv = subprocess.check_output(["rustc", "-vV"])
+    rustc_hash = hashlib.sha256(rustc_vv).hexdigest()[:16]
+    deps_restore_key = f"otel-deps-v1-{runner_os}-{runner_arch}-{rustc_hash}-"
+    deps_key = f"{deps_restore_key}{lock_hash}"
+    restore_key = f"otel-ws-v8-{runner_os}-{rustc_hash}-{lock_hash}-"
+    key = f"{restore_key}{src_hash}"
 print(f"deps_key={deps_key}")
 print(f"deps_restore_key={deps_restore_key}")
 print(f"key={key}")
@@ -380,7 +424,8 @@ start() {
   # incomplete.
   nohup bash -c '
     set +e
-    sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
+    sudo -n renice -n -10 -p $$ >/dev/null 2>&1 || true
+    ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
     status_file=$1
     log_file=$2
     offline=$3
@@ -447,6 +492,26 @@ wait_done() {
   fi
 }
 
+activate_demo() {
+  local tool_cache="${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}"
+  local ruby_bin="${tool_cache}/Ruby/3.4.9/x64/bin"
+  local go_bin="${tool_cache}/go/1.26.2/x64/bin"
+  local uv_bin="${tool_cache}/uv/0.11.7/x86_64"
+  export PATH="$ruby_bin:$uv_bin:$go_bin:$HOME/.local/bin:$HOME/go/bin:$PATH"
+  export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+
+  local app
+  for app in demo/rails-app demo/rspec-app; do
+    mkdir -p "$app/.bundle"
+    printf -- '---\nBUNDLE_PATH: "%s/%s/vendor/bundle"\nBUNDLE_DEPLOYMENT: "true"\n' "$PWD" "$app" > "$app/.bundle/config"
+  done
+
+  local expected_py="$PWD/demo/pytest-app/.venv/bin/python"
+  if [ ! -x "$expected_py" ] || [ "$(head -n1 demo/pytest-app/.venv/bin/pytest 2>/dev/null || true)" != "#!${expected_py}" ]; then
+    (cd demo/pytest-app && uv sync --locked)
+  fi
+}
+
 smoke() {
   local otelcol_dir=${1:-}
   if [ -z "$otelcol_dir" ]; then
@@ -454,6 +519,8 @@ smoke() {
     exit 2
   fi
   test -x target/release/vci
+  sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
+  activate_demo
 
   # Populate demo/cargo-app's Cargo cache and the local git-meta store from
   # origin's refs/meta/main (read-only: fetch never pushes) in parallel.
@@ -535,7 +602,8 @@ YAML
 
 case "$cmd" in
   bins-key) shift; bins_key "$@" ;;
-  prepare-cache) prepare_cache ;;
+  demo-key) demo_key ;;
+  prepare-cache) shift; prepare_cache "$@" ;;
   clean-ws) clean_ws ;;
   prune-deps) prune_deps ;;
   start) start ;;
@@ -543,7 +611,7 @@ case "$cmd" in
   save-manifest) save_manifest ;;
   smoke) shift; smoke "$@" ;;
   *)
-    echo "usage: scripts/ci-otel-build.sh bins-key|prepare-cache|clean-ws|prune-deps|start|wait|save-manifest|smoke" >&2
+    echo "usage: scripts/ci-otel-build.sh bins-key|demo-key|prepare-cache|clean-ws|prune-deps|start|wait|save-manifest|smoke" >&2
     exit 2
     ;;
 esac
