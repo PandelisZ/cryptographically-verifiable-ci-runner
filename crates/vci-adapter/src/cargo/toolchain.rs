@@ -190,11 +190,15 @@ mod linux_x86_64 {
     const MANIFEST_HEAD_WIDEN: usize = 32 * 1024;
     /// Trailing `[pkg.rustc-dev]` / `[pkg.rustc-docs]` / `[pkg.rustfmt-preview]`
     /// section bytes that follow `[pkg.rustc]` in official rustup channel
-    /// manifests (`[pkg.rustc]` sits ~44.8 KiB from EOF on 1.83 and
-    /// ~65.5–66.0 KiB from EOF on 1.95–1.101).
-    const MANIFEST_TAIL_SKIP_BYTES: u64 = 40 * 1024;
-    /// Narrow Step 1 sub-band covering `[EOF - 76 KiB .. EOF - 40 KiB]`.
-    const MANIFEST_TAIL_BAND_INITIAL: usize = 36 * 1024;
+    /// manifests (`[pkg.rustc]` sits ~65.5–66.0 KiB from EOF on 1.95–1.101 and
+    /// ~44.8 KiB from EOF on 1.83).
+    const MANIFEST_TAIL_SKIP_BYTES: u64 = 60 * 1024;
+    /// Narrow Step 1 sub-band covering `[EOF - 72 KiB .. EOF - 60 KiB]`.
+    const MANIFEST_TAIL_BAND_INITIAL: usize = 12 * 1024;
+    /// Step 2a legacy tail boundary covering `[EOF - 60 KiB .. EOF - 40 KiB]`
+    /// (catches older toolchains such as 1.83 where `[pkg.rustc]` sits at
+    /// ~44.8 KiB from EOF).
+    const MANIFEST_TAIL_LEGACY_SKIP_BYTES: u64 = 40 * 1024;
     const MANIFEST_TAIL_INITIAL: usize = 80 * 1024;
     const MANIFEST_TAIL_WIDEN: usize = 256 * 1024;
     const MANIFEST_BAND_OVERLAP: usize = 1024;
@@ -211,11 +215,12 @@ mod linux_x86_64 {
     const CARGO_RODATA_BAND_START_PCT: u64 = 18;
     const CARGO_RODATA_BAND_END_PCT: u64 = 35;
     const CARGO_RODATA_BAND_MAX_BYTES: u64 = 640 * 1024;
-    const CARGO_RODATA_STEP_BYTES: u64 = 128 * 1024;
+    const CARGO_RODATA_STEP_BYTES: u64 = 24 * 1024;
     const CARGO_RODATA_STEP_HALF_BYTES: u64 = CARGO_RODATA_STEP_BYTES / 2;
+    const CARGO_RODATA_EXPAND_HALF_BYTES: u64 = 64 * 1024;
     const CARGO_RODATA_PAGE_SIZE: u64 = 4096;
-    const DRIVER_RODATA_STEP1_BYTES: usize = 64 * 1024;
-    const DRIVER_RODATA_STEP2_BYTES: usize = 128 * 1024;
+    const DRIVER_RODATA_STEP1_BYTES: usize = 16 * 1024;
+    const DRIVER_RODATA_STEP2_BYTES: usize = 64 * 1024;
     const DRIVER_RODATA_SCAN_BYTES: usize = 512 * 1024;
     const RODATA_CHUNK_BYTES: usize = 1024 * 1024;
 
@@ -916,9 +921,26 @@ mod linux_x86_64 {
 
     type ManifestVersionTuple = (String, String, String, String, String, String);
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ManifestRustcTier {
+        SmallFile,
+        Step1,
+        LegacyTail,
+        NearEofTail,
+        UpperTail,
+        FullFallback,
+    }
+
     fn read_manifest_versions(
         manifest_path: &Path,
     ) -> Option<(ManifestVersionTuple, StatFingerprint)> {
+        let (versions, stat, _) = read_manifest_versions_with_tier(manifest_path)?;
+        Some((versions, stat))
+    }
+
+    fn read_manifest_versions_with_tier(
+        manifest_path: &Path,
+    ) -> Option<(ManifestVersionTuple, StatFingerprint, ManifestRustcTier)> {
         let (file, stat) = open_regular_file_no_symlink(manifest_path)?;
         let len = stat.size;
         if !(64..=MAX_MANIFEST_BYTES).contains(&len) {
@@ -940,11 +962,17 @@ mod linux_x86_64 {
             }
         }
 
-        // `[pkg.rustc]` sits ~44.8–66.0 KiB from EOF on official manifests
+        // `[pkg.rustc]` sits ~65.5–66.0 KiB from EOF on modern official
+        // manifests (1.95–1.101) and ~44.8 KiB from EOF on legacy 1.83
         // (`[pkg.rustc-dev]`, `[pkg.rustc-docs]`, and `[pkg.rustfmt-preview]`
-        // occupy the trailing ~40 KiB). On manifests > 80 KiB, probe the narrow
-        // 36 KiB sub-band `[EOF - 76 KiB .. EOF - 40 KiB]` first, then fall
-        // back fail-closed to the trailing 40 KiB -> widened 256 KiB -> full file.
+        // occupy the trailing ~40–60 KiB). On manifests > 80 KiB, probe the
+        // narrow 12 KiB Step 1 sub-band `[EOF - 72 KiB .. EOF - 60 KiB]` first,
+        // then widen fail-closed:
+        //   Step 2a (`LegacyTail`): `[EOF - 60 KiB - overlap .. EOF - 40 KiB]`
+        //   Step 2b (`NearEofTail`): `[EOF - 40 KiB - overlap .. EOF]`
+        //   Step 2c (`UpperTail`): `[EOF - 256 KiB .. EOF - 72 KiB + overlap]`
+        //   Step 3 (`FullFallback`): full file.
+        let mut rustc_tier = ManifestRustcTier::SmallFile;
         let mut rustc_ver = if head_read as u64 == len {
             extract_pkg_version_from_bytes(&head, "[pkg.rustc]", false)
         } else if len <= MANIFEST_TAIL_INITIAL as u64 {
@@ -959,22 +987,43 @@ mod linux_x86_64 {
             let band_start = band_end - MANIFEST_TAIL_BAND_INITIAL as u64;
             let band = pread_vec(&file, len, band_start, MANIFEST_TAIL_BAND_INITIAL)?;
             let mut found = extract_pkg_version_from_bytes(&band, "[pkg.rustc]", band_start > 0);
+            if found.is_some() {
+                rustc_tier = ManifestRustcTier::Step1;
+            }
+            let legacy_end = len - MANIFEST_TAIL_LEGACY_SKIP_BYTES;
+            if found.is_none() && band_end < legacy_end {
+                // Step 2a: `[EOF - 60 KiB - overlap .. EOF - 40 KiB]` for
+                // legacy manifests (e.g. Rust 1.83 at ~44.8 KiB from EOF).
+                let legacy_off = band_end.saturating_sub(MANIFEST_BAND_OVERLAP as u64);
+                let legacy_len = usize::try_from(legacy_end - legacy_off).ok()?;
+                let legacy = pread_vec(&file, len, legacy_off, legacy_len)?;
+                found = extract_pkg_version_from_bytes(&legacy, "[pkg.rustc]", legacy_off > 0);
+                if found.is_some() {
+                    rustc_tier = ManifestRustcTier::LegacyTail;
+                }
+            }
             if found.is_none() {
-                // Step 2a: trailing `[EOF - 40 KiB - overlap .. EOF]` for
+                // Step 2b: trailing `[EOF - 40 KiB - overlap .. EOF]` for
                 // manifests whose `[pkg.rustc]` sits closer to EOF.
-                let tail_off = band_end.saturating_sub(MANIFEST_BAND_OVERLAP as u64);
+                let tail_off = legacy_end.saturating_sub(MANIFEST_BAND_OVERLAP as u64);
                 let tail_len = usize::try_from(len - tail_off).ok()?;
                 let tail = pread_vec(&file, len, tail_off, tail_len)?;
                 found = extract_pkg_version_from_bytes(&tail, "[pkg.rustc]", tail_off > 0);
+                if found.is_some() {
+                    rustc_tier = ManifestRustcTier::NearEofTail;
+                }
             }
             if found.is_none() && band_start > 0 {
-                // Step 2b: widened upper tail `[EOF - 256 KiB .. band_start + overlap]`.
+                // Step 2c: widened upper tail `[EOF - 256 KiB .. band_start + overlap]`.
                 let widen_off = len.saturating_sub(MANIFEST_TAIL_WIDEN as u64);
                 if widen_off < band_start {
                     let upper_end = (band_start + MANIFEST_BAND_OVERLAP as u64).min(len);
                     let upper_len = usize::try_from(upper_end - widen_off).ok()?;
                     let upper = pread_vec(&file, len, widen_off, upper_len)?;
                     found = extract_pkg_version_from_bytes(&upper, "[pkg.rustc]", widen_off > 0);
+                    if found.is_some() {
+                        rustc_tier = ManifestRustcTier::UpperTail;
+                    }
                 }
             }
             found
@@ -999,11 +1048,16 @@ mod linux_x86_64 {
                     r.short_hash.to_owned(),
                     r.date.to_owned(),
                 ));
+                rustc_tier = ManifestRustcTier::FullFallback;
             }
         }
 
         let (cargo, rustc) = (cargo_ver?, rustc_ver?);
-        Some(((cargo.0, cargo.1, cargo.2, rustc.0, rustc.1, rustc.2), stat))
+        Some((
+            (cargo.0, cargo.1, cargo.2, rustc.0, rustc.1, rustc.2),
+            stat,
+            rustc_tier,
+        ))
     }
 
     fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1123,7 +1177,7 @@ mod linux_x86_64 {
     }
 
     /// Compute the tight page-aligned `(rel_offset, len)` Step 1 sub-band
-    /// (up to `128 KiB`) inside [`cargo_rodata_primary_band`] targeting the
+    /// (up to `24 KiB`) inside [`cargo_rodata_primary_band`] targeting the
     /// empirical `cargo` crate commit-hash offset across official Rust
     /// 1.83–1.101 Linux x86_64 builds.
     fn cargo_rodata_step1_band(rodata_size: u64) -> Option<(u64, usize)> {
@@ -1133,8 +1187,10 @@ mod linux_x86_64 {
             return Some((band_start, band_len));
         }
         let band_end = band_start.checked_add(band_len_u64)?;
-        let target_center = if rodata_size >= 1536 * 1024 {
-            (rodata_size / 8).saturating_add(368 * 1024)
+        let target_center = if rodata_size >= 2466 * 1024 {
+            (rodata_size * 7) / 100 + 534 * 1024
+        } else if rodata_size >= 1536 * 1024 {
+            (rodata_size / 4).saturating_add(90 * 1024)
         } else {
             band_start + (band_end - band_start) / 2
         };
@@ -1142,7 +1198,11 @@ mod linux_x86_64 {
         let raw_start = target_center
             .saturating_sub(CARGO_RODATA_STEP_HALF_BYTES)
             .clamp(band_start, max_start);
-        let start = (raw_start & !(CARGO_RODATA_PAGE_SIZE - 1)).max(band_start);
+        let start = (raw_start
+            .saturating_add(CARGO_RODATA_PAGE_SIZE / 2)
+            .min(max_start)
+            & !(CARGO_RODATA_PAGE_SIZE - 1))
+            .max(band_start);
         let end = (start + CARGO_RODATA_STEP_BYTES).min(band_end);
         Some((start, usize::try_from(end - start).ok()?))
     }
@@ -1199,7 +1259,7 @@ mod linux_x86_64 {
     }
 
     /// Scan `cargo`'s `.rodata` for a unique 40-hex lowercase commit hash
-    /// starting with `short_hash`, starting with the tight `<= 128 KiB`
+    /// starting with `short_hash`, starting with the tight `<= 24 KiB`
     /// Step 1 sub-band, then progressively expanding outward in `128 KiB`
     /// rings (`64 KiB` left + `64 KiB` right with 39-byte boundary overlaps)
     /// across the primary band, and finally falling back fail-closed to a
@@ -1271,10 +1331,10 @@ mod linux_x86_64 {
 
         while covered_start > expand_lo || covered_end < expand_hi {
             let next_start = covered_start
-                .saturating_sub(CARGO_RODATA_STEP_HALF_BYTES)
+                .saturating_sub(CARGO_RODATA_EXPAND_HALF_BYTES)
                 .max(expand_lo);
             let next_end = covered_end
-                .saturating_add(CARGO_RODATA_STEP_HALF_BYTES)
+                .saturating_add(CARGO_RODATA_EXPAND_HALF_BYTES)
                 .min(expand_hi);
 
             if next_start < covered_start {
@@ -2470,7 +2530,7 @@ mod linux_x86_64 {
                     assert_eq!(
                         tier,
                         CargoRodataTier::Step1,
-                        "expected Step 1 (<=128 KiB) .rodata sub-band hit for {name} ({cargo_bin:?})"
+                        "expected Step 1 (<=24 KiB) .rodata sub-band hit for {name} ({cargo_bin:?})"
                     );
                 }
             }
@@ -2582,7 +2642,8 @@ mod linux_x86_64 {
                 .copy_from_slice(pat1.as_bytes());
             assert_eq!(run_case(&past), None);
 
-            // 5. Live installed rustup `librustc_driver-*.so` hits Step 1 (`64 KiB`) directly.
+            // 5. Live installed rustup `librustc_driver-*.so` hits Step 1 (`16 KiB`)
+            // on modern toolchains (1.90+) and Step 1 or Step 2 (`<=80 KiB`) on older ones.
             let rustup_home = std::env::var_os("RUSTUP_HOME")
                 .map(std::path::PathBuf::from)
                 .or_else(|| {
@@ -2613,6 +2674,10 @@ mod linux_x86_64 {
                     if commit.len() != 40 {
                         continue;
                     }
+                    let minor: Option<u32> = kv
+                        .get("release")
+                        .and_then(|r| r.split('.').nth(1))
+                        .and_then(|m| m.parse().ok());
                     let rustc_elf = Elf64::open(&rustc_bin).unwrap();
                     let (needed, _) = rustc_elf.read_dynamic().unwrap();
                     let Some(drv_name) = needed
@@ -2634,11 +2699,126 @@ mod linux_x86_64 {
                     )
                     .unwrap_or_else(|| panic!("expected rustc commit hash for {name}"));
                     assert_eq!(&got, commit);
-                    assert_eq!(
-                        tier,
-                        DriverRodataTier::Step1,
-                        "expected Step 1 (<=64 KiB) driver .rodata hit for {name}"
-                    );
+                    if minor.is_some_and(|m| m >= 90) {
+                        assert_eq!(
+                            tier,
+                            DriverRodataTier::Step1,
+                            "expected Step 1 (<=16 KiB) driver .rodata hit for {name}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(tier, DriverRodataTier::Step1 | DriverRodataTier::Step2),
+                            "expected Step 1 or Step 2 (<=80 KiB) driver .rodata hit for {name}, got {tier:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn manifest_narrow_step1_and_fail_closed_widening_tiers() {
+            let tmp = tempfile::tempdir().unwrap();
+            let manifest_path = tmp.path().join("multirust-channel-manifest.toml");
+            let total_len: usize = 512 * 1024;
+            let cargo_sec = b"manifest-version = \"2\"\n\n[pkg.cargo]\nversion = \"1.95.0 (c78a21d47 2026-04-10)\"\n";
+            let rustc_sec = b"\n[pkg.rustc]\nversion = \"1.95.0 (59807616e 2026-04-14)\"\n";
+            let expected = (
+                "1.95.0".to_owned(),
+                "c78a21d47".to_owned(),
+                "2026-04-10".to_owned(),
+                "1.95.0".to_owned(),
+                "59807616e".to_owned(),
+                "2026-04-14".to_owned(),
+            );
+
+            let run_at_tail_offset = |from_eof: usize| -> ManifestRustcTier {
+                let mut buf = vec![b'#'; total_len];
+                for chunk in buf.chunks_mut(80) {
+                    if let Some(last) = chunk.last_mut() {
+                        *last = b'\n';
+                    }
+                }
+                buf[..cargo_sec.len()].copy_from_slice(cargo_sec);
+                let pos = total_len - from_eof;
+                buf[pos..pos + rustc_sec.len()].copy_from_slice(rustc_sec);
+                std::fs::write(&manifest_path, &buf).unwrap();
+                let (got, _, tier) = read_manifest_versions_with_tier(&manifest_path)
+                    .unwrap_or_else(|| panic!("expected manifest match at from_eof={from_eof}"));
+                assert_eq!(got, expected, "mismatch at from_eof={from_eof}");
+                tier
+            };
+
+            // Step 1 (`[EOF - 72 KiB .. EOF - 60 KiB]`): modern 1.95-1.101 range (~65.5-66.0 KiB).
+            assert_eq!(run_at_tail_offset(66 * 1024), ManifestRustcTier::Step1);
+            assert_eq!(run_at_tail_offset(65 * 1024), ManifestRustcTier::Step1);
+
+            // Boundary straddle across `EOF - 60 KiB` widens cleanly into Step 2a (`LegacyTail`).
+            assert_eq!(
+                run_at_tail_offset(60 * 1024 + 8),
+                ManifestRustcTier::LegacyTail
+            );
+            // Step 2a (`[EOF - 60 KiB .. EOF - 40 KiB]`): legacy 1.83 range (~44.8 KiB).
+            assert_eq!(run_at_tail_offset(45 * 1024), ManifestRustcTier::LegacyTail);
+
+            // Boundary straddle across `EOF - 40 KiB` & near-EOF widen into Step 2b (`NearEofTail`).
+            assert_eq!(
+                run_at_tail_offset(40 * 1024 + 8),
+                ManifestRustcTier::NearEofTail
+            );
+            assert_eq!(run_at_tail_offset(8 * 1024), ManifestRustcTier::NearEofTail);
+
+            // Boundary straddle across `EOF - 72 KiB` & upper tail widen into Step 2c (`UpperTail`).
+            assert_eq!(
+                run_at_tail_offset(72 * 1024 + 12),
+                ManifestRustcTier::UpperTail
+            );
+            assert_eq!(run_at_tail_offset(160 * 1024), ManifestRustcTier::UpperTail);
+
+            // Past 256 KiB from EOF falls back fail-closed to Step 3 (`FullFallback`).
+            assert_eq!(
+                run_at_tail_offset(400 * 1024),
+                ManifestRustcTier::FullFallback
+            );
+
+            // Live installed rustup toolchains: 1.90+ hit Step 1 (`12 KiB`), older hit Step 1 or LegacyTail.
+            let rustup_home = std::env::var_os("RUSTUP_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".rustup"))
+                });
+            if let Some(tc_root) = rustup_home.map(|h| h.join("toolchains"))
+                && let Ok(rd) = std::fs::read_dir(&tc_root)
+            {
+                let host = "x86_64-unknown-linux-gnu";
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if !name.ends_with(&format!("-{host}")) {
+                        continue;
+                    }
+                    let mp = ent
+                        .path()
+                        .join("lib/rustlib/multirust-channel-manifest.toml");
+                    if !mp.is_file() {
+                        continue;
+                    }
+                    let (vers, _, tier) = read_manifest_versions_with_tier(&mp)
+                        .unwrap_or_else(|| panic!("expected manifest versions for {name}"));
+                    let minor: Option<u32> = vers.3.split('.').nth(1).and_then(|m| m.parse().ok());
+                    if minor.is_some_and(|m| m >= 90) {
+                        assert_eq!(
+                            tier,
+                            ManifestRustcTier::Step1,
+                            "expected Step 1 (12 KiB) manifest band hit for {name}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(
+                                tier,
+                                ManifestRustcTier::Step1 | ManifestRustcTier::LegacyTail
+                            ),
+                            "expected Step 1 or LegacyTail manifest hit for {name}, got {tier:?}"
+                        );
+                    }
                 }
             }
         }
