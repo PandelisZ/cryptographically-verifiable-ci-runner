@@ -8,6 +8,7 @@
 #   scripts/ci-otel-build.sh prepare-cache
 #   scripts/ci-otel-build.sh start
 #   scripts/ci-otel-build.sh wait
+#   scripts/ci-otel-build.sh smoke <otelcol-dir>
 set -euo pipefail
 
 cmd=${1:-}
@@ -17,7 +18,7 @@ mkdir -p "$dir"
 MANIFEST="target/release/.vci-ci-src-manifest.tsv"
 
 bins_key() {
-  local prefix=${1:-otel-bin-v1}
+  local prefix=${1:-otel-bin-v2}
   python3 - "$prefix" <<'PY'
 import hashlib, os, subprocess, sys
 
@@ -133,7 +134,7 @@ src_inputs = git_files([
 src_hash = hash_files(src_inputs)
 
 runner_os = os.environ.get("RUNNER_OS", "Linux")
-restore_key = f"otel-ws-v6-{runner_os}-{rustc_hash}-{lock_hash}-"
+restore_key = f"otel-ws-v7-{runner_os}-{rustc_hash}-{lock_hash}-"
 key = f"{restore_key}{src_hash}"
 print(f"key={key}")
 print(f"restore_key={restore_key}")
@@ -310,9 +311,6 @@ for rel in sorted(p for p in src_files if os.path.isfile(p)):
 
 art_paths = set()
 for pat in (
-    "target/release/vci",
-    "target/release/vci.d",
-    "target/release/deps/vci-*",
     "target/release/deps/vci_*",
     "target/release/deps/libvci_*",
 ):
@@ -353,12 +351,15 @@ start() {
   # nohup: GitHub Actions ends the step's process group when the step exits.
   # Keep third-party dependencies and core hashing/store crates at release
   # opt-level=3 (preserving Swatinem/rust-cache reuse and near-release
-  # vci.plan OTel span timings) while lowering LLVM optimization on the three
-  # large, frequently edited workspace crates (vci-cli, vci-adapter, vci-git)
-  # so incremental builds finish while demo toolchains install. Pass --offline
-  # when rust-cache hit to avoid crates.io index stalls, falling back online if
-  # the cached registry is incomplete.
-  nohup bash -c '
+  # vci.plan OTel span timings) while lowering LLVM optimization, raising
+  # codegen-units=256 on the three large, frequently edited workspace crates
+  # (vci-cli, vci-adapter, vci-git), and stripping symbols from vci-cli so
+  # incremental builds finish faster and otel-bin-v2 stays slim. Run at
+  # nice -n 5 so demo-setup's Node TLS download and zstd untar are not
+  # starved into multi-second stalls while cargo still gets idle cores and
+  # 100% CPU as soon as demo-setup completes. Pass --offline when rust-cache
+  # hit to avoid crates.io index stalls, falling back online if incomplete.
+  nohup nice -n 5 bash -c '
     set +e
     status_file=$1
     log_file=$2
@@ -366,8 +367,12 @@ start() {
     args=(
       build --locked --release -p vci-cli --features otel
       --config profile.release.package.vci-cli.opt-level=0
+      --config profile.release.package.vci-cli.codegen-units=256
+      --config '\''profile.release.package.vci-cli.strip="symbols"'\''
       --config profile.release.package.vci-adapter.opt-level=0
+      --config profile.release.package.vci-adapter.codegen-units=256
       --config profile.release.package.vci-git.opt-level=0
+      --config profile.release.package.vci-git.codegen-units=256
     )
     if [ "$offline" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
       cargo "${args[@]}" --offline
@@ -410,8 +415,100 @@ wait_done() {
     echo "ci-otel-build: release build failed ($build_status)" >&2
     exit "$build_status"
   fi
+  test ! -L target/release/vci
+  test -x target/release/vci
+  # target/release/vci is cached separately in otel-bin-v2; unlink Cargo's
+  # build-dir copy before saving otel-ws-v7 so only workspace rlibs (~25 MB
+  # instead of ~49 MB) are archived there.
+  rm -f target/release/build/vci-cli/*/out/vci target/release/build/vci-cli/*/out/vci.d
   test -x target/release/vci
   save_manifest
+}
+
+smoke() {
+  local otelcol_dir=${1:-}
+  if [ -z "$otelcol_dir" ]; then
+    echo "usage: scripts/ci-otel-build.sh smoke <otelcol-dir>" >&2
+    exit 2
+  fi
+  test -x target/release/vci
+
+  # Populate demo/cargo-app's Cargo cache and the local git-meta store from
+  # origin's refs/meta/main (read-only: fetch never pushes) in parallel.
+  # Try --offline first so concurrent otel-ws-cache archival does not race
+  # with ~/.cargo/registry/index writes when rust-cache already has hex.
+  (
+    cd demo/cargo-app
+    cargo fetch --locked --offline 2>/dev/null || cargo fetch --locked
+  ) &
+  local p_cargo=$!
+  target/release/vci fetch --remote origin &
+  local p_vci=$!
+  local fail=0
+  wait "$p_cargo" || fail=1
+  wait "$p_vci" || fail=1
+  if [ "$fail" -ne 0 ]; then
+    exit "$fail"
+  fi
+
+  local out="${RUNNER_TEMP:-/tmp}/otel"
+  mkdir -p "$out"
+  rm -f "$out/vci-plan.txt" "$out/vci-plan.status" "$out/vci-traces.jsonl"
+
+  local otelcol_bin="$otelcol_dir/otelcol-contrib"
+  if [ ! -x "$otelcol_bin" ]; then
+    scripts/ci-bg.sh wait otelcol-install || scripts/ci-install-otelcol.sh "$otelcol_dir" || true
+  fi
+
+  if [ -x "$otelcol_bin" ]; then
+    cat > "$out/config.yaml" <<YAML
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  file:
+    path: $out/vci-traces.jsonl
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [file]
+YAML
+    "$otelcol_bin" --config "$out/config.yaml" >"$out/otelcol.log" 2>&1 &
+    local otelcol_pid=$!
+    local i
+    for i in $(seq 50); do
+      if bash -c 'echo >/dev/tcp/127.0.0.1/4317' 2>/dev/null; then
+        break
+      fi
+      sleep 0.05
+    done
+    set +e
+    OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317 OTEL_SERVICE_NAME=vci-ci \
+      target/release/vci plan --base-ref HEAD^1 | tee "$out/vci-plan.txt"
+    echo "${PIPESTATUS[0]}" > "$out/vci-plan.status"
+    set -e
+    for i in $(seq 20); do
+      if [ -s "$out/vci-traces.jsonl" ]; then
+        break
+      fi
+      sleep 0.1
+    done
+    kill -TERM "$otelcol_pid" 2>/dev/null || true
+    wait "$otelcol_pid" 2>/dev/null || true
+    tail -n 20 "$out/otelcol.log" || true
+    ls -l "$out"
+  fi
+
+  if [ ! -s "$out/vci-plan.txt" ] || [ ! -f "$out/vci-plan.status" ]; then
+    set +e
+    target/release/vci plan --base-ref HEAD^1 | tee "$out/vci-plan.txt"
+    echo "${PIPESTATUS[0]}" > "$out/vci-plan.status"
+    set -e
+  fi
+  scripts/ci-otel-plan-check.sh "$out/vci-plan.txt" "$out/vci-plan.status"
 }
 
 case "$cmd" in
@@ -419,8 +516,9 @@ case "$cmd" in
   prepare-cache) prepare_cache ;;
   start) start ;;
   wait) wait_done ;;
+  smoke) shift; smoke "$@" ;;
   *)
-    echo "usage: scripts/ci-otel-build.sh bins-key|prepare-cache|start|wait" >&2
+    echo "usage: scripts/ci-otel-build.sh bins-key|prepare-cache|start|wait|smoke" >&2
     exit 2
     ;;
 esac

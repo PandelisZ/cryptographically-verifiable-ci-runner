@@ -4,9 +4,28 @@
 # standard library from scratch at once (which stalls the first wave for
 # 90-120 s and trips the 60 s fail-open timeout assertions).
 #
-# When actions/setup-go restored a populated GOCACHE (>=500 cached build
-# objects), skip the non-overlaid warmup (~0.01 s instead of 6-10 s).
+# When actions/setup-go or the Go overlay cache restored a populated GOCACHE
+# (>=500 cached build objects), skip the non-overlaid warmup (~0.01 s instead
+# of 6-14 s).
+#
+# Usage:
+#   scripts/ci-warm-gocache.sh [--download-mods]
 set -euo pipefail
+
+download_mods=0
+for arg in "$@"; do
+  case "$arg" in
+    --download-mods) download_mods=1 ;;
+    *)
+      echo "usage: scripts/ci-warm-gocache.sh [--download-mods]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$download_mods" -eq 1 ]; then
+  (cd fixtures/go-abcd && go mod download)
+fi
 
 gocache=$(go env GOCACHE)
 count=0
