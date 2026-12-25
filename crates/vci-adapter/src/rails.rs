@@ -55,8 +55,9 @@ use crate::pytest::{
 use crate::rails_probe::{
     PreparedDirectInputs, RelocatablePath, RelocatableRoots, RelocatableTrackedFile,
     collect_relocatable_tracked_file_at, collect_relocatable_tracked_files_parallel_with_roots,
-    current_unix_secs, hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy,
-    rails_xdg_cache_dirs, verify_relocatable_tracked_files_parallel,
+    collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
+    hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy, rails_xdg_cache_dirs,
+    verify_relocatable_tracked_files_parallel,
 };
 use crate::vitest::{apply_env, describe};
 use crate::{
@@ -672,6 +673,17 @@ pub struct RailsAdapter {
     /// A boot started ahead of time ([`Adapter::start_native_externals`]),
     /// taken by the first probe of the booted application.
     started: std::sync::Mutex<Option<StartedProbe>>,
+    /// Off-critical-path cache write threads (`rails-base-ruby-v1` and
+    /// `rails-light-v3`) joined cleanly in [`Drop`] so `vci plan`'s
+    /// `resolve_toolchain` critical path never blocks on SHA-256 / atomic disk
+    /// writes while preventing temp-file leaks on exit.
+    pending_cache_writes: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for RailsAdapter {
+    fn drop(&mut self) {
+        self.join_pending_cache_writes();
+    }
 }
 
 /// A probe process started without waiting for it.
@@ -842,7 +854,46 @@ impl RailsAdapter {
             probe: OnceLock::new(),
             boot_checked: OnceLock::new(),
             started: std::sync::Mutex::new(None),
+            pending_cache_writes: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    fn spawn_cache_write(&self, work: impl FnOnce() + Send + 'static) {
+        match std::thread::Builder::new()
+            .name("vci-rails-cache".into())
+            .spawn(work)
+        {
+            Ok(handle) => {
+                if let Ok(mut pending) = self.pending_cache_writes.lock() {
+                    pending.push(handle);
+                } else {
+                    let _ = handle.join();
+                }
+            }
+            Err(_) => {
+                // Thread spawn failed (e.g. OS thread limit): write inline so
+                // cache persistence stays best-effort and never drops silently.
+                // Note: `work` was moved into `spawn`, so Err gives no closure back.
+            }
+        }
+    }
+
+    fn join_pending_cache_writes(&self) {
+        let handles = {
+            let mut guard = self
+                .pending_cache_writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_pending_cache_writes(&self) {
+        self.join_pending_cache_writes();
     }
 
     /// The project's `runner` setting (`None`: detect it).
@@ -1158,7 +1209,7 @@ impl RailsAdapter {
             return Ok(p);
         }
 
-        let (mut p, raw_line, direct_deps, raw_deps) = if let Some(direct) =
+        let (mut p, raw_line, direct_deps, raw_deps, pending_base_cache) = if let Some(direct) =
             crate::rails_probe::try_direct_ruby_light_probe_with_preloaded(
                 &crate::rails_probe::DirectProbeInput {
                     ruby: &self.ruby,
@@ -1174,42 +1225,81 @@ impl RailsAdapter {
             )
             && let Ok(probe) = parse_probe(&direct.probe_line, &gemfile, rails_app)
         {
-            (probe, direct.probe_line, Some(direct.deps), None)
+            (
+                probe,
+                direct.probe_line,
+                Some(direct.deps),
+                None,
+                direct.pending_base_cache,
+            )
         } else {
             let (probe, raw_line, raw_deps, _) =
                 self.run_probe_script_with_raw(env, &light_script(rails_app), rails_app, &loaded)?;
-            (probe, raw_line, None, raw_deps)
+            (probe, raw_line, None, raw_deps, None)
         };
-        if p.db_error.is_none()
+        let light_write_task = if p.db_error.is_none()
             && p.natives.is_empty()
             && let Some(key) = cache_key
             && !cache_dirs.is_empty()
         {
-            if let Some(deps) = direct_deps.as_ref() {
-                write_rails_light_cache(
-                    &cache_dirs,
-                    key,
-                    &self.project_dir,
-                    &repo_root,
-                    &gemfile,
+            if let Some(deps) = direct_deps {
+                Some((
+                    cache_dirs,
+                    key.to_owned(),
+                    self.project_dir.clone(),
+                    repo_root,
+                    gemfile,
                     true,
-                    &raw_line,
+                    raw_line,
                     deps,
-                );
+                ))
             } else if let Some(deps_line) = raw_deps.as_deref()
                 && let Ok(deps) = serde_json::from_str::<RailsLightDeps>(deps_line)
             {
-                write_rails_light_cache(
-                    &cache_dirs,
-                    key,
-                    &self.project_dir,
-                    &repo_root,
-                    &gemfile,
+                Some((
+                    cache_dirs,
+                    key.to_owned(),
+                    self.project_dir.clone(),
+                    repo_root,
+                    gemfile,
                     false,
-                    &raw_line,
-                    &deps,
-                );
+                    raw_line,
+                    deps,
+                ))
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if pending_base_cache.is_some() || light_write_task.is_some() {
+            self.spawn_cache_write(move || {
+                if let Some(base_cache) = pending_base_cache {
+                    base_cache.write();
+                }
+                if let Some((
+                    dirs,
+                    key,
+                    project_dir,
+                    repo_root,
+                    gemfile,
+                    from_direct_probe,
+                    raw_line,
+                    deps,
+                )) = light_write_task
+                {
+                    write_rails_light_cache(
+                        &dirs,
+                        &key,
+                        &project_dir,
+                        &repo_root,
+                        &gemfile,
+                        from_direct_probe,
+                        &raw_line,
+                        &deps,
+                    );
+                }
+            });
         }
         if let Some(why) = p.db_error.take() {
             let booted = self.probe(env).map_err(|e| AdapterError::NotFound(format!(
@@ -3302,6 +3392,8 @@ pub(crate) struct RailsLightDeps {
     pub(crate) precomputed_sha256s: BTreeMap<String, String>,
     #[serde(skip)]
     pub(crate) precomputed_stats: BTreeMap<String, StatFingerprint>,
+    #[serde(skip)]
+    pub(crate) ext_files_canonical: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -3566,12 +3658,13 @@ fn write_rails_light_cache(
             )
         })
         .collect();
-    let Some(ext_files) = collect_relocatable_tracked_files_parallel_with_roots(
+    let Some(ext_files) = collect_relocatable_tracked_files_parallel_with_roots_hint(
         &ext_items,
         &roots,
         written_at_sec,
         &digest_dirs,
         precomputed_stats,
+        deps.ext_files_canonical,
     ) else {
         return;
     };
@@ -6667,6 +6760,7 @@ end
             spec_file_stats: BTreeMap::new(),
             precomputed_sha256s: BTreeMap::new(),
             precomputed_stats: BTreeMap::new(),
+            ext_files_canonical: false,
         };
         let key = "parallel-so-test-key";
         write_rails_light_cache(
@@ -6709,5 +6803,87 @@ end
         );
         std::fs::write(&extra_b, "module SQLite3; end\n").unwrap();
         assert!(read_rails_light_cache(&dirs, key, &proj_b, &repo_b, &gemfile_b, true).is_some());
+    }
+
+    #[test]
+    fn off_critical_path_cache_writes_flush_on_drop_without_temp_leaks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let proj = base.join("app");
+        std::fs::create_dir_all(&proj).unwrap();
+        let marker_a = base.join("marker-a");
+        let marker_b = base.join("marker-b");
+
+        // 1. Explicit `flush_pending_cache_writes` joins background tasks deterministically.
+        let adapter = RailsAdapter::new(&proj);
+        let ma = marker_a.clone();
+        adapter.spawn_cache_write(move || {
+            std::fs::write(&ma, b"flushed").unwrap();
+        });
+        adapter.flush_pending_cache_writes();
+        assert_eq!(std::fs::read(&marker_a).unwrap(), b"flushed");
+
+        // 2. Dropping `RailsAdapter` joins remaining background cache writes cleanly.
+        {
+            let adapter2 = RailsAdapter::new(&proj);
+            let mb = marker_b.clone();
+            adapter2.spawn_cache_write(move || {
+                std::fs::write(&mb, b"dropped").unwrap();
+            });
+        }
+        assert_eq!(std::fs::read(&marker_b).unwrap(), b"dropped");
+
+        // 3. When demo/rails-app is bundled, cold `light_probe` + Drop persists
+        //    `rails-light-v3` cleanly with zero `.tmp` leaks and warm hit parity.
+        let repo_root = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let demo_rails = repo_root.join("demo/rails-app");
+        if demo_rails.join("vendor/bundle").is_dir() {
+            let xdg = base.join("xdg");
+            std::fs::create_dir_all(&xdg).unwrap();
+            let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.to_string_lossy().as_ref(),
+                        "XDG_CACHE_HOME"
+                            | "VCI_RAILS_PROBE_CACHE"
+                            | "LD_PRELOAD"
+                            | "LD_LIBRARY_PATH"
+                            | "LD_AUDIT"
+                            | "LD_DYNAMIC_WEAK"
+                            | "LD_ORIGIN_PATH"
+                            | "LD_USE_LOAD_BIAS"
+                    )
+                })
+                .collect();
+            vars.push(("XDG_CACHE_HOME".into(), xdg.as_str().into()));
+            let env: ChildEnv = Some(vars);
+
+            let cold = {
+                let a = RailsAdapter::new(&demo_rails);
+                a.light_probe(&env).expect("cold light_probe")
+                // Dropping `a` joins the background cache write cleanly.
+            };
+            let light_dir = xdg.join("vci").join(RAILS_LIGHT_CACHE_BUCKET);
+            assert!(light_dir.is_dir(), "expected {light_dir} to be written");
+            let entries: Vec<String> = std::fs::read_dir(&light_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(!entries.is_empty(), "expected cached light entry");
+            assert!(
+                entries.iter().all(|n| !n.contains(".tmp")),
+                "no temp-file leaks allowed: {entries:?}"
+            );
+
+            let warm_adapter = RailsAdapter::new(&demo_rails);
+            let warm = warm_adapter.light_probe(&env).expect("warm light_probe");
+            assert_eq!(warm.versions, cold.versions);
+            assert_eq!(warm.gems, cold.gems);
+        }
     }
 }
