@@ -2256,3 +2256,261 @@ fn push_truncates_wal_to_zero_with_and_without_deferred_checkpoint() {
     git(&clone, &["fsck", "--full"]);
     git(&bare, &["fsck", "--full"]);
 }
+
+/// Target #3: multi-commit cold fetch with tombstones combines `tree:0` and
+/// tombstone wants into one pass, coalesces `vci-no-lazy-fetch` config setup,
+/// refreshes newly written packfiles in place without evicting `gix` handles,
+/// keeps `SHARED_RW` alive across nested `Repo::discover` drops and lazy
+/// `batch()` reads-before-writes, and preserves `WAL == 0 B` everywhere.
+#[test]
+fn cold_fetch_combines_history_and_tombstones_and_reuses_single_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let bare = dir.path().join("bare.git");
+    git(dir.path(), &["init", "--bare", bare.to_str().unwrap()]);
+
+    let seed = dir.path().join("seed");
+    git(dir.path(), &["init", seed.to_str().unwrap()]);
+    git(&seed, &["config", "user.email", "t@example.com"]);
+    git(&seed, &["config", "user.name", "Test"]);
+    std::fs::write(seed.join("a.txt"), "hello\n").unwrap();
+    git(&seed, &["add", "a.txt"]);
+    git(&seed, &["commit", "-m", "init"]);
+    git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&seed, &["push", "origin", "HEAD"]);
+
+    // Build a 3-commit metadata history with >40 objects (triggers packfile
+    // writes via `write_objects_auto` + `notify_pack_added`) and tombstones.
+    let seed_repo = Repo::discover(Utf8Path::from_path(&seed).unwrap()).unwrap();
+    let seed_store = AttestStore::new(&seed_repo);
+    {
+        let b = seed_store.batch().unwrap();
+        for i in 0..45usize {
+            seed_store
+                .put(
+                    &format!("tests/u{i}.test.ts"),
+                    "0123456789abcdef",
+                    &format!("{i:064x}"),
+                    format!("payload-{i}").as_bytes(),
+                )
+                .unwrap();
+        }
+        assert!(b.finish().unwrap().is_empty());
+    }
+    assert_eq!(
+        seed_store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    // Commit 2: delete 15 entries (creates tombstones) and add 5 new ones.
+    {
+        let b = seed_store.batch().unwrap();
+        for i in 0..15usize {
+            for e in seed_store
+                .list(Some(&format!("tests/u{i}.test.ts")))
+                .unwrap()
+            {
+                assert!(seed_store.remove(&e).unwrap());
+            }
+        }
+        for i in 45..50usize {
+            seed_store
+                .put(
+                    &format!("tests/u{i}.test.ts"),
+                    "0123456789abcdef",
+                    &format!("{i:064x}"),
+                    format!("payload-{i}").as_bytes(),
+                )
+                .unwrap();
+        }
+        assert!(b.finish().unwrap().is_empty());
+    }
+    assert_eq!(
+        seed_store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    // Commit 3: delete 5 more entries so multi-commit history + tombstones exist.
+    {
+        let b = seed_store.batch().unwrap();
+        for i in 15..20usize {
+            for e in seed_store
+                .list(Some(&format!("tests/u{i}.test.ts")))
+                .unwrap()
+            {
+                assert!(seed_store.remove(&e).unwrap());
+            }
+        }
+        assert!(b.finish().unwrap().is_empty());
+    }
+    assert_eq!(
+        seed_store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    // Fresh `--no-local` clone so zero metadata objects/tombstones exist locally.
+    let clone = dir.path().join("clone");
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "--no-local",
+            bare.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    git(&clone, &["config", "user.email", "t@example.com"]);
+    git(&clone, &["config", "user.name", "Test"]);
+
+    let clone_root = Utf8Path::from_path(&clone).unwrap();
+    let repo = Repo::discover(clone_root).unwrap();
+    let store = AttestStore::new(&repo);
+    let wal_path = clone.join(".git/git-meta.sqlite-wal");
+    let wal_len = || std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+    // Cold fetch: combines `tree:0` + tombstones and coalesces promisor config.
+    let fetched = store.fetch(Some("origin")).unwrap();
+    assert!(fetched.found);
+    assert_eq!(wal_len(), 0, "cold fetch must leave WAL == 0 B");
+    assert_eq!(
+        git(
+            &clone,
+            &["config", "--get", "remote.vci-no-lazy-fetch.promisor"]
+        )
+        .trim(),
+        "true"
+    );
+    assert_eq!(store.list(None).unwrap().len(), 30);
+
+    // Warm no-op fetch must keep WAL == 0 B.
+    let warm = store.fetch(Some("origin")).unwrap();
+    assert!(warm.found);
+    assert_eq!(wal_len(), 0, "warm no-op fetch must leave WAL == 0 B");
+
+    // Nested `Repo::discover` + drop while outer `repo` stays alive (as in
+    // `drop_superseded` before `push`) + read-before-write inside a lazy batch.
+    {
+        let inner_repo = Repo::discover(clone_root).unwrap();
+        let inner_store = AttestStore::new(&inner_repo);
+        let batch = inner_store.batch().unwrap();
+        // Read while batch is open before first write (must reuse cached handle).
+        let listed = inner_store.list(Some("tests/u20.test.ts")).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(inner_store.remove(&listed[0]).unwrap());
+        assert!(batch.finish_without_checkpoint().unwrap().is_empty());
+    }
+    assert_eq!(
+        store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+    assert_eq!(
+        wal_len(),
+        0,
+        "push after nested prune must leave WAL == 0 B"
+    );
+
+    // No-op push must keep WAL == 0 B.
+    assert_eq!(
+        store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::UpToDate
+    );
+    assert_eq!(wal_len(), 0, "no-op push must leave WAL == 0 B");
+
+    // Verify a second fresh `--no-local` clone observes the exact 29 keys.
+    let verify = dir.path().join("verify");
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "--no-local",
+            bare.to_str().unwrap(),
+            verify.to_str().unwrap(),
+        ],
+    );
+    let verify_repo = Repo::discover(Utf8Path::from_path(&verify).unwrap()).unwrap();
+    let verify_store = AttestStore::new(&verify_repo);
+    assert!(verify_store.fetch(Some("origin")).unwrap().found);
+    assert_eq!(verify_store.list(None).unwrap().len(), 29);
+    assert!(
+        verify_store
+            .list(Some("tests/u20.test.ts"))
+            .unwrap()
+            .is_empty()
+    );
+
+    git(&clone, &["fsck", "--full"]);
+    git(&verify, &["fsck", "--full"]);
+    git(&bare, &["fsck", "--full"]);
+}
+
+/// Target #3: single-commit cold fetch skips the `tree:0` pass, and read-only
+/// SQLite queries fall back cleanly from `O_RDWR` to `O_RDONLY` on a `0444`
+/// store file.
+#[test]
+fn single_commit_cold_fetch_and_readonly_sqlite_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let bare = dir.path().join("bare.git");
+    git(dir.path(), &["init", "--bare", bare.to_str().unwrap()]);
+
+    let seed = dir.path().join("seed");
+    git(dir.path(), &["init", seed.to_str().unwrap()]);
+    git(&seed, &["config", "user.email", "t@example.com"]);
+    git(&seed, &["config", "user.name", "Test"]);
+    std::fs::write(seed.join("a.txt"), "hello\n").unwrap();
+    git(&seed, &["add", "a.txt"]);
+    git(&seed, &["commit", "-m", "init"]);
+    git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&seed, &["push", "origin", "HEAD"]);
+
+    let seed_repo = Repo::discover(Utf8Path::from_path(&seed).unwrap()).unwrap();
+    let seed_store = AttestStore::new(&seed_repo);
+    {
+        let b = seed_store.batch().unwrap();
+        for i in 0..4usize {
+            seed_store
+                .put(
+                    &format!("tests/s{i}.test.ts"),
+                    "0123456789abcdef",
+                    &format!("{i:064x}"),
+                    format!("single-{i}").as_bytes(),
+                )
+                .unwrap();
+        }
+        assert!(b.finish().unwrap().is_empty());
+    }
+    assert_eq!(
+        seed_store.push(Some("origin")).unwrap().status,
+        vci_git::PushStatus::Pushed
+    );
+
+    let clone = dir.path().join("clone");
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "--no-local",
+            bare.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    let clone_root = Utf8Path::from_path(&clone).unwrap();
+    let repo = Repo::discover(clone_root).unwrap();
+    let store = AttestStore::new(&repo);
+    assert!(store.fetch(Some("origin")).unwrap().found);
+    assert_eq!(store.list(None).unwrap().len(), 4);
+    git(&clone, &["fsck", "--full"]);
+    drop(repo);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let db = clone.join(".git/git-meta.sqlite");
+        let orig = std::fs::metadata(&db).unwrap().permissions();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let ro_repo = Repo::discover(clone_root).unwrap();
+        let ro_store = AttestStore::new(&ro_repo);
+        let read_back = ro_store.list(None).unwrap();
+        assert_eq!(read_back.len(), 4);
+        drop(ro_repo);
+        std::fs::set_permissions(&db, orig).unwrap();
+    }
+}

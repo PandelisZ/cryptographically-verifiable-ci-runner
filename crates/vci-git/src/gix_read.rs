@@ -38,10 +38,27 @@ pub(crate) struct DiscoveredRepo {
     pub git_dir: Utf8PathBuf,
     pub linked_common: Option<Utf8PathBuf>,
     pub bare: bool,
-    pub gix_repo: gix::ThreadSafeRepository,
+    pub gix_repo: gix::Repository,
+    pub has_full_config: bool,
 }
 
 const THREAD_REPO_CACHE_MAX: usize = 8;
+
+/// Pre-allocate enough ODB pack-index slots to avoid `gix`'s initial throwaway
+/// `read_dir(objects/pack)` during `open_opts` while still comfortably covering
+/// large repositories (falling back to stock `git` on `InsufficientSlots`).
+const ODB_DEFAULT_SLOTS: u16 = 512;
+
+fn isolated_open_options() -> gix::open::Options {
+    gix::open::Options::isolated()
+        .object_store_slots(gix::odb::store::init::Slots::Given(ODB_DEFAULT_SLOTS))
+}
+
+fn full_config_open_options() -> gix::open::Options {
+    gix::open::Options::default()
+        .strict_config(true)
+        .object_store_slots(gix::odb::store::init::Slots::Given(ODB_DEFAULT_SLOTS))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -77,34 +94,136 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     }
 }
 
-type ConfigEnvKey = (
-    Option<std::ffi::OsString>,
-    Option<std::ffi::OsString>,
-    Option<std::ffi::OsString>,
-);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigEnvKey {
+    global: Option<std::ffi::OsString>,
+    system: Option<std::ffi::OsString>,
+    no_system: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    xdg: Option<std::ffi::OsString>,
+    count: Option<std::ffi::OsString>,
+    kv: Vec<(Option<std::ffi::OsString>, Option<std::ffi::OsString>)>,
+}
 
 struct CachedConfigRepo {
     stamp: Option<FileStamp>,
+    extra_stamps: Vec<(std::path::PathBuf, Option<FileStamp>)>,
+    has_includes: bool,
     env: ConfigEnvKey,
     repo: gix::Repository,
 }
 
 fn config_env_key() -> ConfigEnvKey {
-    (
-        std::env::var_os("GIT_CONFIG_GLOBAL"),
-        std::env::var_os("GIT_CONFIG_NOSYSTEM"),
-        std::env::var_os("GIT_CONFIG_COUNT"),
-    )
+    let count = std::env::var_os("GIT_CONFIG_COUNT");
+    let mut kv = Vec::new();
+    if let Some(c) = count.as_ref().and_then(|s| s.to_str())
+        && let Ok(n) = c.parse::<usize>()
+    {
+        let cap = n.min(64);
+        kv.reserve(cap);
+        for i in 0..cap {
+            kv.push((
+                std::env::var_os(format!("GIT_CONFIG_KEY_{i}")),
+                std::env::var_os(format!("GIT_CONFIG_VALUE_{i}")),
+            ));
+        }
+    }
+    ConfigEnvKey {
+        global: std::env::var_os("GIT_CONFIG_GLOBAL"),
+        system: std::env::var_os("GIT_CONFIG_SYSTEM"),
+        no_system: std::env::var_os("GIT_CONFIG_NOSYSTEM"),
+        home: std::env::var_os("HOME"),
+        xdg: std::env::var_os("XDG_CONFIG_HOME"),
+        count,
+        kv,
+    }
+}
+
+fn extra_config_stamps(
+    git_dir: &Path,
+    common_dir: &Path,
+) -> Vec<(std::path::PathBuf, Option<FileStamp>)> {
+    let mut paths = Vec::with_capacity(5);
+    if git_dir != common_dir {
+        paths.push(git_dir.join("config"));
+    }
+    paths.push(git_dir.join("config.worktree"));
+    if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
+        if let Some(sys) = std::env::var_os("GIT_CONFIG_SYSTEM") {
+            if !sys.is_empty() {
+                paths.push(std::path::PathBuf::from(sys));
+            }
+        } else {
+            paths.push(std::path::PathBuf::from("/etc/gitconfig"));
+        }
+    }
+    if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        if !global.is_empty() {
+            paths.push(std::path::PathBuf::from(global));
+        }
+    } else {
+        if let Some(home) = std::env::var_os("HOME") {
+            paths.push(std::path::PathBuf::from(&home).join(".gitconfig"));
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            paths.push(std::path::PathBuf::from(xdg).join("git/config"));
+        } else if let Some(home) = std::env::var_os("HOME") {
+            paths.push(std::path::PathBuf::from(home).join(".config/git/config"));
+        }
+    }
+    paths
+        .into_iter()
+        .map(|p| {
+            let s = file_stamp(&p);
+            (p, s)
+        })
+        .collect()
+}
+
+fn config_has_includes(repo: &gix::Repository) -> bool {
+    let snap = repo.config_snapshot();
+    let plumbing = snap.plumbing();
+    plumbing.sections_by_name("include").is_some()
+        || plumbing.sections_by_name("includeIf").is_some()
+}
+
+fn cached_config_valid(
+    config_path: &Path,
+    cached: &CachedConfigRepo,
+    env_key: &ConfigEnvKey,
+) -> bool {
+    !cached.has_includes
+        && cached.env == *env_key
+        && file_stamp(config_path) == cached.stamp
+        && cached.extra_stamps.iter().all(|(p, s)| file_stamp(p) == *s)
+}
+
+fn build_cached_config_repo(repo: gix::Repository, env: ConfigEnvKey) -> CachedConfigRepo {
+    let common_dir = repo.common_dir();
+    let git_dir = repo.git_dir();
+    let config_path = common_dir.join("config");
+    let stamp = file_stamp(&config_path);
+    let extra_stamps = extra_config_stamps(git_dir, common_dir);
+    let has_includes = config_has_includes(&repo);
+    CachedConfigRepo {
+        stamp,
+        extra_stamps,
+        has_includes,
+        env,
+        repo,
+    }
 }
 
 struct IsolatedCacheEntry {
     cache_id: u64,
     root: std::path::PathBuf,
+    git_dir: std::path::PathBuf,
     pack_dir: std::path::PathBuf,
     pack_stamp: Option<FileStamp>,
     config_path: std::path::PathBuf,
     repo: Option<gix::Repository>,
     odb: Option<gix::OdbHandleArc>,
+    odb_dirty: bool,
     config_repo: Option<CachedConfigRepo>,
 }
 
@@ -113,6 +232,7 @@ struct ScopedRepoEntry {
     depth: usize,
     repo: Option<gix::Repository>,
     odb: Option<gix::OdbHandleArc>,
+    odb_dirty: bool,
     config_repo: Option<gix::Repository>,
 }
 
@@ -129,6 +249,8 @@ thread_local! {
     static ISOLATED_REPO_CACHE: std::cell::RefCell<Vec<IsolatedCacheEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static REPO_SCOPE: std::cell::RefCell<Vec<ScopedRepoEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static ODB_DIRTY_PROBE: std::cell::RefCell<Vec<(std::path::PathBuf, gix::ObjectId)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -171,6 +293,7 @@ pub(crate) fn repo_scope(root: &Utf8Path) -> RepoScopeGuard {
                 depth: 1,
                 repo: None,
                 odb: None,
+                odb_dirty: false,
                 config_repo: None,
             });
         }
@@ -187,6 +310,7 @@ pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
         if let Some(entry) = scopes.iter_mut().find(|e| e.root == target) {
             entry.repo = None;
             entry.odb = None;
+            entry.odb_dirty = false;
         }
     });
     ISOLATED_REPO_CACHE.with(|cell| {
@@ -194,9 +318,222 @@ pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
         for entry in cache.iter_mut().filter(|e| e.root == target) {
             entry.repo = None;
             entry.odb = None;
+            entry.odb_dirty = false;
             entry.pack_stamp = None;
         }
     });
+    let _ = take_odb_dirty_probe(target);
+}
+
+/// Notify cached `gix` handles for `root` that `vci-git` itself appended a
+/// new packfile to `objects/pack`. Keeps the open `gix::Repository` (and its
+/// already-mmapped `.idx` slots) alive so ref updates never reopen `.git/config`
+/// and subsequent ODB lookups incrementally consolidate only the new `.idx`.
+pub(crate) fn notify_pack_added(root: &Utf8Path, sample_oid: Option<gix::ObjectId>) {
+    let target = root.as_std_path();
+    let mut needs_refresh = false;
+    REPO_SCOPE.with(|cell| {
+        let mut scopes = cell.borrow_mut();
+        if let Some(entry) = scopes.iter_mut().find(|e| e.root == target) {
+            entry.odb = None;
+            if entry
+                .repo
+                .as_ref()
+                .is_some_and(|r| r.objects.store_ref().metrics().num_refreshes > 0)
+            {
+                entry.odb_dirty = true;
+                needs_refresh = true;
+            }
+        }
+    });
+    ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for entry in cache.iter_mut().filter(|e| e.root == target) {
+            entry.pack_stamp = file_stamp(&entry.pack_dir);
+            entry.odb = None;
+            let loaded = entry
+                .repo
+                .as_ref()
+                .is_some_and(|r| r.objects.store_ref().metrics().num_refreshes > 0);
+            if loaded || needs_refresh {
+                entry.odb_dirty = true;
+                needs_refresh = true;
+            }
+        }
+    });
+    if needs_refresh && let Some(oid) = sample_oid {
+        ODB_DIRTY_PROBE.with(|cell| {
+            let mut probes = cell.borrow_mut();
+            if let Some(entry) = probes.iter_mut().find(|(p, _)| p == target) {
+                entry.1 = oid;
+            } else {
+                probes.push((target.to_path_buf(), oid));
+            }
+        });
+    }
+}
+
+fn take_odb_dirty_probe(root: &Path) -> Option<gix::ObjectId> {
+    ODB_DIRTY_PROBE.with(|cell| {
+        let mut probes = cell.borrow_mut();
+        let pos = probes.iter().position(|(p, _)| p == root)?;
+        Some(probes.remove(pos).1)
+    })
+}
+
+fn is_odb_dirty(root: &Path) -> bool {
+    let scoped = REPO_SCOPE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|e| e.root == root)
+            .is_some_and(|e| e.odb_dirty)
+    });
+    if scoped {
+        return true;
+    }
+    ISOLATED_REPO_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .rev()
+            .find(|e| e.root == root)
+            .is_some_and(|e| e.odb_dirty)
+    })
+}
+
+fn clear_odb_dirty(root: &Path) {
+    REPO_SCOPE.with(|cell| {
+        let mut scopes = cell.borrow_mut();
+        if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
+            entry.odb_dirty = false;
+        }
+    });
+    ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for entry in cache.iter_mut().filter(|e| e.root == root) {
+            entry.odb_dirty = false;
+        }
+    });
+    let _ = take_odb_dirty_probe(root);
+}
+
+fn refresh_odb_in_place(root: &Path, repo: &gix::Repository, probe: &gix::hash::oid) {
+    let known_probe = take_odb_dirty_probe(root);
+    let effective = known_probe.as_deref().unwrap_or(probe);
+    let h = repo.objects.clone();
+    let _ = h.try_header(effective);
+    clear_odb_dirty(root);
+}
+
+/// Local ODB handle with `refresh_never()` that performs at most one in-place
+/// `gix_odb::Store` disk consolidation on first miss when `vci-git` itself
+/// appended a new packfile earlier in the same session. Objects already present
+/// in previously loaded `.idx` slots hit without scanning `objects/pack`.
+struct LazyLocalOdb {
+    root: std::path::PathBuf,
+    repo: gix::Repository,
+    odb: std::cell::RefCell<gix::OdbHandle>,
+    dirty: std::cell::Cell<bool>,
+}
+
+impl LazyLocalOdb {
+    fn store_ref(&self) -> &gix::odb::Store {
+        self.repo.objects.store_ref()
+    }
+
+    fn known_packs_if_loaded(&self) -> Option<usize> {
+        let m = self.store_ref().metrics();
+        (m.num_refreshes > 0).then_some(m.known_packs)
+    }
+
+    fn refresh_once(&self, probe: &gix::hash::oid) {
+        self.dirty.set(false);
+        refresh_odb_in_place(&self.root, &self.repo, probe);
+        let mut fresh = self.repo.objects.clone();
+        fresh.refresh_never();
+        *self.odb.borrow_mut() = fresh;
+    }
+}
+
+impl gix::objs::FindHeader for LazyLocalOdb {
+    fn try_header(
+        &self,
+        id: &gix::hash::oid,
+    ) -> Result<Option<gix::objs::Header>, gix::objs::find::Error> {
+        let first = self.odb.borrow().try_header(id)?;
+        match first {
+            Some(h) => Ok(Some(h)),
+            None if self.dirty.get() => {
+                self.refresh_once(id);
+                self.odb.borrow().try_header(id)
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl gix::objs::Find for LazyLocalOdb {
+    fn try_find<'a>(
+        &self,
+        id: &gix::hash::oid,
+        buffer: &'a mut Vec<u8>,
+    ) -> Result<Option<gix::objs::Data<'a>>, gix::objs::find::Error> {
+        let lookup = |buf: &mut Vec<u8>| -> Result<
+            Option<(Kind, gix::hash::Kind, usize, usize)>,
+            gix::objs::find::Error,
+        > {
+            let found = {
+                let odb = self.odb.borrow();
+                odb.try_find(id, buf)?.map(|d| {
+                    (
+                        d.kind,
+                        d.object_hash,
+                        d.data.as_ptr() as usize,
+                        d.data.len(),
+                    )
+                })
+            };
+            match found {
+                Some((kind, object_hash, ptr, len)) => {
+                    let base = buf.as_ptr() as usize;
+                    let start = ptr.saturating_sub(base);
+                    debug_assert!(start + len <= buf.len());
+                    Ok(Some((kind, object_hash, start, len)))
+                }
+                None => Ok(None),
+            }
+        };
+        if let Some((kind, object_hash, start, len)) = lookup(buffer)? {
+            return Ok(Some(gix::objs::Data {
+                kind,
+                object_hash,
+                data: &buffer[start..start + len],
+            }));
+        }
+        if self.dirty.get() {
+            self.refresh_once(id);
+            if let Some((kind, object_hash, start, len)) = lookup(buffer)? {
+                return Ok(Some(gix::objs::Data {
+                    kind,
+                    object_hash,
+                    data: &buffer[start..start + len],
+                }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn open_lazy_local_odb(root: &Path) -> Option<LazyLocalOdb> {
+    let repo = open_isolated(root)?;
+    let dirty = is_odb_dirty(root);
+    let mut odb = repo.objects.clone();
+    odb.refresh_never();
+    Some(LazyLocalOdb {
+        root: root.to_path_buf(),
+        repo,
+        odb: std::cell::RefCell::new(odb),
+        dirty: std::cell::Cell::new(dirty),
+    })
 }
 
 /// Evict any cached config-bearing `gix` repository handle for `root` after a
@@ -218,27 +555,45 @@ pub(crate) fn refresh_config_scope(root: &Utf8Path) {
     crate::meta::clear_config_stamp_cache();
 }
 
-fn sync_common_dir(repo: &gix::ThreadSafeRepository) -> &Path {
-    repo.common_dir.as_deref().unwrap_or_else(|| repo.git_dir())
-}
-
 pub(crate) fn open_isolated_local_odb(root: &Path) -> Option<gix::OdbHandle> {
     let repo = open_isolated(root)?;
+    if is_odb_dirty(root) {
+        refresh_odb_in_place(root, &repo, &gix::ObjectId::null(gix::hash::Kind::Sha1));
+    }
     let mut odb = repo.objects.clone();
     odb.refresh_never();
     Some(odb)
 }
 
-/// Insert an already-opened isolated `ThreadSafeRepository` into the current
-/// thread's cache for `cache_id` (populated by `Repo::discover`).
-pub(crate) fn cache_isolated_repo(cache_id: u64, root: &Utf8Path, repo: gix::ThreadSafeRepository) {
-    let common_dir = sync_common_dir(&repo);
+/// Insert an already-opened `gix::Repository` into the current thread's cache
+/// for `cache_id` (populated by `Repo::discover`). When `has_full_config` is
+/// true, the same handle also seeds `config_repo` so `open_with_config` needs
+/// zero additional `.git/config` opens.
+pub(crate) fn cache_isolated_repo(
+    cache_id: u64,
+    root: &Utf8Path,
+    repo: gix::Repository,
+    has_full_config: bool,
+) {
+    let common_dir = repo.common_dir().to_path_buf();
+    let git_dir =
+        std::fs::canonicalize(repo.git_dir()).unwrap_or_else(|_| repo.git_dir().to_path_buf());
     let pack_dir = common_dir.join("objects").join("pack");
     let pack_stamp = file_stamp(&pack_dir);
     let config_path = common_dir.join("config");
-    let local_repo = repo.to_thread_local();
+    let config_repo = if has_full_config {
+        Some(build_cached_config_repo(repo.clone(), config_env_key()))
+    } else {
+        None
+    };
+    let root_buf = root.as_std_path().to_path_buf();
     ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
+        let inherited_odb_dirty = cache
+            .iter()
+            .rev()
+            .find(|e| e.root == root_buf)
+            .is_some_and(|e| e.odb_dirty);
         if let Some(pos) = cache.iter().position(|e| e.cache_id == cache_id) {
             cache.remove(pos);
         } else if cache.len() >= THREAD_REPO_CACHE_MAX {
@@ -246,26 +601,42 @@ pub(crate) fn cache_isolated_repo(cache_id: u64, root: &Utf8Path, repo: gix::Thr
         }
         cache.push(IsolatedCacheEntry {
             cache_id,
-            root: root.as_std_path().to_path_buf(),
+            root: root_buf,
+            git_dir,
             pack_dir,
             pack_stamp,
             config_path,
-            repo: Some(local_repo),
+            repo: Some(repo),
             odb: None,
-            config_repo: None,
+            odb_dirty: inherited_odb_dirty,
+            config_repo,
         });
     });
 }
 
 /// Evict `cache_id` from the current thread's cache (called when the last
-/// clone of a `Repo` is dropped).
-pub(crate) fn evict_isolated_repo(cache_id: u64) {
-    ISOLATED_REPO_CACHE.with(|cell| {
+/// clone of a `Repo` is dropped). Returns `true` when no other cached `Repo`
+/// handle or active `REPO_SCOPE` for `root` remains on this thread, signaling
+/// that thread-local SQLite caches for `root` should be closed.
+pub(crate) fn evict_isolated_repo(cache_id: u64, root: &Utf8Path) -> bool {
+    let target = root.as_std_path();
+    let remaining_in_cache = ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if let Some(pos) = cache.iter().position(|e| e.cache_id == cache_id) {
             cache.remove(pos);
         }
+        cache.iter().any(|e| e.root == target)
     });
+    if remaining_in_cache {
+        return false;
+    }
+    let active_scope = REPO_SCOPE.with(|cell| cell.borrow().iter().any(|e| e.root == target));
+    if !active_scope {
+        let _ = take_odb_dirty_probe(target);
+        true
+    } else {
+        false
+    }
 }
 
 /// Return a thread-local `gix::Repository` for `(cache_id, root)`, reusing the
@@ -288,6 +659,8 @@ pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Re
             Some(repo.clone())
         } else {
             entry.repo = None;
+            entry.odb = None;
+            entry.odb_dirty = false;
             entry.pack_stamp = None;
             None
         }
@@ -297,17 +670,21 @@ pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Re
     }
     let opened = open_isolated(root)?;
     let common_dir = opened.common_dir();
+    let git_dir =
+        std::fs::canonicalize(opened.git_dir()).unwrap_or_else(|_| opened.git_dir().to_path_buf());
     let pack_dir = common_dir.join("objects").join("pack");
     let pack_stamp = file_stamp(&pack_dir);
     let config_path = common_dir.join("config");
     ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if let Some(entry) = cache.iter_mut().find(|e| e.cache_id == cache_id) {
+            entry.git_dir = git_dir;
             entry.pack_dir = pack_dir;
             entry.pack_stamp = pack_stamp;
             entry.config_path = config_path;
             entry.repo = Some(opened.clone());
             entry.odb = None;
+            entry.odb_dirty = false;
         } else {
             if cache.len() >= THREAD_REPO_CACHE_MAX {
                 cache.remove(0);
@@ -315,11 +692,13 @@ pub(crate) fn get_or_open_isolated(cache_id: u64, root: &Path) -> Option<gix::Re
             cache.push(IsolatedCacheEntry {
                 cache_id,
                 root: root.to_path_buf(),
+                git_dir,
                 pack_dir,
                 pack_stamp,
                 config_path,
                 repo: Some(opened.clone()),
                 odb: None,
+                odb_dirty: false,
                 config_repo: None,
             });
         }
@@ -497,26 +876,28 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
         let entry = cache.iter_mut().rev().find(|e| e.root == root)?;
         let repo = entry.repo.as_ref()?;
         if file_stamp(&entry.pack_dir) == entry.pack_stamp {
-            Some(repo.clone())
+            Some((repo.clone(), entry.odb_dirty))
         } else {
             entry.repo = None;
             entry.odb = None;
+            entry.odb_dirty = false;
             entry.pack_stamp = None;
             None
         }
     });
-    if let Some(repo) = from_repo_cache {
+    if let Some((repo, dirty)) = from_repo_cache {
         if in_scope {
             REPO_SCOPE.with(|cell| {
                 let mut scopes = cell.borrow_mut();
                 if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
                     entry.repo = Some(repo.clone());
+                    entry.odb_dirty |= dirty;
                 }
             });
         }
         return Some(repo);
     }
-    let repo = gix::open_opts(root, gix::open::Options::isolated()).ok()?;
+    let repo = gix::open_opts(root, isolated_open_options()).ok()?;
     if repo.object_hash() != gix::hash::Kind::Sha1 {
         return None;
     }
@@ -525,6 +906,7 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
             let mut scopes = cell.borrow_mut();
             if let Some(entry) = scopes.iter_mut().find(|e| e.root == root) {
                 entry.repo = Some(repo.clone());
+                entry.odb_dirty = false;
             }
         });
     }
@@ -536,6 +918,7 @@ fn open_isolated(root: &Path) -> Option<gix::Repository> {
             entry.pack_dir = pack_dir;
             entry.repo = Some(repo.clone());
             entry.odb = None;
+            entry.odb_dirty = false;
         }
     });
     Some(repo)
@@ -555,7 +938,11 @@ pub(crate) fn open_isolated_odb(root: &Path) -> Option<gix::OdbHandleArc> {
         let scopes = cell.borrow();
         if let Some(entry) = scopes.iter().find(|e| e.root == root) {
             in_scope = true;
-            entry.odb.clone()
+            if entry.odb_dirty {
+                None
+            } else {
+                entry.odb.clone()
+            }
         } else {
             None
         }
@@ -566,12 +953,17 @@ pub(crate) fn open_isolated_odb(root: &Path) -> Option<gix::OdbHandleArc> {
     let from_repo_cache = ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         let entry = cache.iter_mut().rev().find(|e| e.root == root)?;
+        if entry.odb_dirty {
+            entry.odb = None;
+            return None;
+        }
         let odb = entry.odb.as_ref()?;
         if file_stamp(&entry.pack_dir) == entry.pack_stamp {
             Some(odb.clone())
         } else {
             entry.repo = None;
             entry.odb = None;
+            entry.odb_dirty = false;
             entry.pack_stamp = None;
             None
         }
@@ -588,6 +980,9 @@ pub(crate) fn open_isolated_odb(root: &Path) -> Option<gix::OdbHandleArc> {
         return Some(odb);
     }
     let repo = open_isolated(root)?;
+    if is_odb_dirty(root) {
+        refresh_odb_in_place(root, &repo, &gix::ObjectId::null(gix::hash::Kind::Sha1));
+    }
     let mut odb = repo.objects.into_arc().ok()?;
     odb.refresh_never();
     if in_scope {
@@ -613,7 +1008,7 @@ pub(crate) fn present_blob_sizes(
     root: &Utf8Path,
     oids: &BTreeSet<String>,
 ) -> Option<BTreeMap<String, u64>> {
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut out = BTreeMap::new();
     for o in oids {
         let id = gix::ObjectId::from_hex(o.as_bytes()).ok()?;
@@ -634,6 +1029,7 @@ fn open_with_config(root: &Path) -> Option<gix::Repository> {
     if has_scrubbed_git_env() || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some() {
         return None;
     }
+    let env_key = config_env_key();
     let mut in_scope = false;
     let cached = REPO_SCOPE.with(|cell| {
         let scopes = cell.borrow();
@@ -647,12 +1043,11 @@ fn open_with_config(root: &Path) -> Option<gix::Repository> {
     if let Some(repo) = cached {
         return Some(repo);
     }
-    let env_key = config_env_key();
     let from_repo_cache = ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         let entry = cache.iter_mut().rev().find(|e| e.root == root)?;
         let cached = entry.config_repo.as_ref()?;
-        if cached.env == env_key && file_stamp(&entry.config_path) == cached.stamp {
+        if cached_config_valid(&entry.config_path, cached, &env_key) {
             Some(cached.repo.clone())
         } else {
             entry.config_repo = None;
@@ -688,12 +1083,7 @@ fn open_with_config(root: &Path) -> Option<gix::Repository> {
     ISOLATED_REPO_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if let Some(entry) = cache.iter_mut().rev().find(|e| e.root == root) {
-            let stamp = file_stamp(&entry.config_path);
-            entry.config_repo = Some(CachedConfigRepo {
-                stamp,
-                env: env_key,
-                repo: repo.clone(),
-            });
+            entry.config_repo = Some(build_cached_config_repo(repo.clone(), env_key));
         }
     });
     Some(repo)
@@ -751,12 +1141,98 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         return None;
     }
     let canon_dir = std::fs::canonicalize(dir.as_std_path()).ok()?;
+    let env_key = config_env_key();
+    let allow_full_config = std::env::var_os("GIT_CONFIG_PARAMETERS").is_none();
+
+    // Fast path: reuse an already-open thread-local repository handle when
+    // re-discovering the exact same repository root (e.g. `drop_superseded`
+    // calling `open_repo()` while `vci push` already holds a `Repo` handle).
+    let cached_root = ISOLATED_REPO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let entry = cache.iter_mut().rev().find(|e| e.root == canon_dir)?;
+        if !entry.git_dir.exists() {
+            return None;
+        }
+        let repo = entry.repo.as_ref()?;
+        if file_stamp(&entry.pack_dir) != entry.pack_stamp {
+            entry.repo = None;
+            entry.odb = None;
+            entry.odb_dirty = false;
+            entry.pack_stamp = None;
+            return None;
+        }
+        let has_full_config = allow_full_config
+            && entry
+                .config_repo
+                .as_ref()
+                .is_some_and(|c| cached_config_valid(&entry.config_path, c, &env_key));
+        Some((repo.clone(), has_full_config))
+    });
+    if let Some((repo, has_full_config)) = cached_root {
+        let bare = repo.is_bare();
+        let git_dir_path = std::fs::canonicalize(repo.git_dir()).ok()?;
+        if !bare && canon_dir.starts_with(&git_dir_path) {
+            return None;
+        }
+        let git_dir = Utf8PathBuf::from_path_buf(git_dir_path).ok()?;
+        let common_dir =
+            Utf8PathBuf::from_path_buf(std::fs::canonicalize(repo.common_dir()).ok()?).ok()?;
+        let root = if bare {
+            git_dir.clone()
+        } else {
+            let wt = repo.workdir()?;
+            Utf8PathBuf::from_path_buf(std::fs::canonicalize(wt).ok()?).ok()?
+        };
+        let linked_common = (git_dir != common_dir).then_some(common_dir);
+        return Some(DiscoveredRepo {
+            root,
+            git_dir,
+            linked_common,
+            bare,
+            gix_repo: repo,
+            has_full_config,
+        });
+    }
+
     let (git_path, _trust) = gix::discover::upwards(&canon_dir).ok()?;
     let inside_git_dir = matches!(git_path, gix::discover::repository::Path::Repository(_));
-    let sync_repo =
-        gix::ThreadSafeRepository::open_opts(git_path.as_ref(), gix::open::Options::isolated())
-            .ok()?;
-    let repo = sync_repo.to_thread_local();
+    let git_dir_cand = std::fs::canonicalize(git_path.as_ref()).ok();
+    let cached_git_dir = git_dir_cand.as_deref().and_then(|gd| {
+        ISOLATED_REPO_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let entry = cache.iter_mut().rev().find(|e| e.git_dir == gd)?;
+            let repo = entry.repo.as_ref()?;
+            if file_stamp(&entry.pack_dir) != entry.pack_stamp {
+                entry.repo = None;
+                entry.odb = None;
+                entry.odb_dirty = false;
+                entry.pack_stamp = None;
+                return None;
+            }
+            let has_full_config = allow_full_config
+                && entry
+                    .config_repo
+                    .as_ref()
+                    .is_some_and(|c| cached_config_valid(&entry.config_path, c, &env_key));
+            Some((repo.clone(), has_full_config))
+        })
+    });
+    let (repo, has_full_config) = if let Some(hit) = cached_git_dir {
+        hit
+    } else if allow_full_config {
+        match gix::open_opts(git_path.as_ref(), full_config_open_options()) {
+            Ok(r) => (r, true),
+            Err(_) => (
+                gix::open_opts(git_path.as_ref(), isolated_open_options()).ok()?,
+                false,
+            ),
+        }
+    } else {
+        (
+            gix::open_opts(git_path.as_ref(), isolated_open_options()).ok()?,
+            false,
+        )
+    };
     if repo.object_hash() != gix::hash::Kind::Sha1 {
         return None;
     }
@@ -780,7 +1256,8 @@ pub(crate) fn discover(dir: &Utf8Path) -> Option<DiscoveredRepo> {
         git_dir,
         linked_common,
         bare,
-        gix_repo: sync_repo,
+        gix_repo: repo,
+        has_full_config,
     })
 }
 
@@ -1026,7 +1503,7 @@ fn peel_to_commit_in_odb<O: gix::objs::Find + gix::objs::FindHeader>(
 /// Equivalent of `git rev-parse --verify --quiet <refname>^{commit}`.
 pub(crate) fn read_ref_commit(root: &Utf8Path, refname: &str) -> Option<Option<String>> {
     let repo = open_isolated(root.as_std_path())?;
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let r = match repo.try_find_reference(refname) {
         Ok(Some(r)) => r,
         Ok(None) => return Some(None),
@@ -1045,7 +1522,7 @@ pub(crate) fn read_ref_commit(root: &Utf8Path, refname: &str) -> Option<Option<S
 /// Resolve multiple refs to commit OIDs in a single isolated `gix` open.
 pub(crate) fn read_refs_commits(root: &Utf8Path, refnames: &[&str]) -> Option<Vec<Option<String>>> {
     let repo = open_isolated(root.as_std_path())?;
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let mut out = Vec::with_capacity(refnames.len());
     for &refname in refnames {
@@ -1074,7 +1551,7 @@ pub(crate) fn read_refs_commits(root: &Utf8Path, refnames: &[&str]) -> Option<Ve
 /// commit (matching `AttestStore::drop_unreadable_refs`).
 pub(crate) fn unreadable_refs(root: &Utf8Path, refnames: &[&str]) -> Option<Vec<(String, String)>> {
     let repo = open_isolated(root.as_std_path())?;
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let mut bad = Vec::new();
     for &refname in refnames {
@@ -1130,7 +1607,7 @@ pub(crate) fn refs_under(root: &Utf8Path, prefix: &str) -> Option<BTreeMap<Strin
 /// lazy fetching.
 pub(crate) fn commit_info(root: &Utf8Path, oid_hex: &str) -> Option<Option<CommitInfo>> {
     let id = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let data = match odb.try_find(&id, &mut buf) {
         Ok(Some(d)) if d.kind == Kind::Commit => d,
@@ -1164,7 +1641,7 @@ pub(crate) fn present_objects<'a>(
     if std::env::var_os("VCI_PRESENT_WITH_GIT").is_some() {
         return None;
     }
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut out = BTreeSet::new();
     for o in oids {
         let Ok(id) = gix::ObjectId::from_hex(o.as_bytes()) else {
@@ -1187,7 +1664,7 @@ pub(crate) fn read_blobs(
     root: &Utf8Path,
     oids: &BTreeSet<String>,
 ) -> Option<BTreeMap<String, Vec<u8>>> {
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let mut out = BTreeMap::new();
     for o in oids {
@@ -1222,7 +1699,7 @@ pub(crate) fn read_blobs_parallel_map<T: Send>(
         return Some((HashMap::new(), Vec::new()));
     }
     if oids.len() < 1500 {
-        let odb = open_isolated_local_odb(root.as_std_path())?;
+        let odb = open_lazy_local_odb(root.as_std_path())?;
         return read_blobs_map_single_thread(&odb, oids, map);
     }
     let base_odb = open_isolated_odb(root.as_std_path())?;
@@ -1365,7 +1842,7 @@ pub(crate) fn present_sizes_and_read_small(
     oids: &BTreeSet<String>,
     inline_max: usize,
 ) -> Option<PresentAndSmall> {
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut sizes = BTreeMap::new();
     let mut small = BTreeMap::new();
     let mut buf = Vec::new();
@@ -1396,7 +1873,7 @@ pub(crate) fn present_sizes_and_read_small(
 /// are missing from the local object database. Blobs are never read.
 pub(crate) fn missing_trees(root: &Utf8Path, tree_oid: &str) -> Option<BTreeSet<String>> {
     let root_id = gix::ObjectId::from_hex(tree_oid.as_bytes()).ok()?;
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut visited: HashSet<gix::ObjectId> = HashSet::new();
     let mut stack = vec![root_id];
     let mut missing = BTreeSet::new();
@@ -1449,7 +1926,7 @@ fn format_kind(mode: gix::objs::tree::EntryMode) -> &'static [u8] {
 /// Returns `None` if any reachable subtree is missing or unreadable.
 pub(crate) fn ls_tree_recursive(root: &Utf8Path, tree_oid: &str) -> Option<Vec<u8>> {
     let root_id = gix::ObjectId::from_hex(tree_oid.as_bytes()).ok()?;
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut out = Vec::new();
     let mut prefix = Vec::new();
     ls_tree_walk(&odb, root_id, &mut prefix, &mut out)?;
@@ -1475,7 +1952,7 @@ pub(crate) fn commit_ls_tree_and_missing_tombstones(
     check_tombstones: bool,
 ) -> Option<(String, Vec<u8>, Vec<String>)> {
     let cid = gix::ObjectId::from_hex(commit_oid.as_bytes()).ok()?;
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let tree_id = match odb.try_find(&cid, &mut buf) {
         Ok(Some(d)) if d.kind == Kind::Commit => {
@@ -1565,7 +2042,7 @@ pub(crate) fn all_objects_in_packs(root: &Utf8Path, oids: &BTreeSet<String>) -> 
     if oids.is_empty() {
         return Some(true);
     }
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let objects_dir = odb.store_ref().path();
     if objects_dir.join("info").join("alternates").exists() {
         return Some(false);
@@ -1678,7 +2155,7 @@ fn ls_tree_walk_with_tombstones<O: gix::objs::Find + gix::objs::FindHeader>(
 /// without allocating a full `ls-tree` buffer.
 pub(crate) fn tombstone_blobs_in_tree(root: &Utf8Path, tree_oid: &str) -> Option<BTreeSet<String>> {
     let root_id = gix::ObjectId::from_hex(tree_oid.as_bytes()).ok()?;
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut out = BTreeSet::new();
     tombstone_walk(&odb, root_id, false, &mut out)?;
     Some(out)
@@ -1977,7 +2454,7 @@ pub(crate) fn diff_trees_raw(
         Some(t) => Some(gix::ObjectId::from_hex(t.as_bytes()).ok()?),
         None => None,
     };
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut out = Vec::new();
     let mut prefix = Vec::new();
     match old_id {
@@ -2010,7 +2487,7 @@ pub(crate) fn diff_commits_raw(
     old_commit: Option<&str>,
     new_commit: &str,
 ) -> Option<Vec<u8>> {
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let new_tree = resolve_to_tree(&odb, new_commit)?;
     let old_tree = match old_commit {
         Some(c) => Some(resolve_to_tree(&odb, c)?),
@@ -2150,7 +2627,7 @@ pub(crate) fn merge_base(root: &Utf8Path, a: &str, b: &str) -> Option<Option<Str
 /// missing or unreadable so the caller falls back to `git rev-list`.
 pub(crate) fn rev_list_count(root: &Utf8Path, commit_oid: &str) -> Option<u64> {
     let start = gix::ObjectId::from_hex(commit_oid.as_bytes()).ok()?;
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut seen: HashSet<gix::ObjectId> = HashSet::new();
     let mut stack = vec![start];
     let mut buf = Vec::new();
@@ -2184,7 +2661,7 @@ pub(crate) fn rev_list_count_range(
 ) -> Option<u64> {
     let exc_id = gix::ObjectId::from_hex(exclude.as_bytes()).ok()?;
     let inc_id = gix::ObjectId::from_hex(include.as_bytes()).ok()?;
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     match (odb.try_header(&exc_id), odb.try_header(&inc_id)) {
         (Ok(Some(h1)), Ok(Some(h2))) if h1.kind == Kind::Commit && h2.kind == Kind::Commit => {}
         _ => return None,
@@ -2252,7 +2729,7 @@ pub(crate) fn missing_objects_direct_child(
 ) -> Option<Vec<String>> {
     let tip_id = gix::ObjectId::from_hex(tip.as_bytes()).ok()?;
     let pushed_id = gix::ObjectId::from_hex(pushed.as_bytes()).ok()?;
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let pushed_tree = {
         let pushed_data = match odb.try_find(&pushed_id, &mut buf) {
@@ -5096,20 +5573,60 @@ pub(crate) fn config_set_entries(
     let config_path = repo.common_dir().join("config");
 
     // Fast path: check whether all requested keys already hold exact values
-    // before acquiring any lock.
-    let existing_bytes = std::fs::read(&config_path).ok()?;
-    let existing_cfg = gix::config::File::from_bytes_no_includes(
-        &existing_bytes,
-        gix::config::file::Metadata::api(),
-        gix::config::file::init::Options::default(),
-    )
-    .ok()?;
-    let all_match = entries.iter().all(|(section, sub, key, val)| {
-        existing_cfg
-            .raw_value_by(*section, sub.map(|s| s.as_bytes().as_bstr()), *key)
-            .ok()
-            .is_some_and(|v| v.as_bytes() == val.as_bytes())
-    });
+    // before acquiring any lock. Prefer the already-parsed cached config repo
+    // when its local file stamp matches to avoid reading `.git/config` twice
+    // (once before the lock and once under the lock) on cold writes.
+    let cached_hit = {
+        let env_key = config_env_key();
+        let target = root.as_std_path();
+        ISOLATED_REPO_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            let entry = cache.iter().rev().find(|e| e.root == target)?;
+            let c = entry.config_repo.as_ref()?;
+            if cached_config_valid(&entry.config_path, c, &env_key) {
+                Some(c.repo.clone())
+            } else {
+                None
+            }
+        })
+    };
+    let all_match = if let Some(cfg_repo) = cached_hit {
+        let snap = cfg_repo.config_snapshot();
+        let plumbing = snap.plumbing();
+        entries.iter().all(|(section, sub, key, val)| {
+            let local_val = plumbing.sections_by_name(*section).and_then(|secs| {
+                let mut last = None;
+                for sec in secs {
+                    if sec.meta().source != gix::config::Source::Local {
+                        continue;
+                    }
+                    let sec_sub = sec.header().subsection_name().map(|s| s.as_bytes());
+                    if sec_sub != sub.map(str::as_bytes) {
+                        continue;
+                    }
+                    if let Some(v) = sec.body().values(key).last() {
+                        last = Some(v.to_owned());
+                    }
+                }
+                last
+            });
+            local_val.is_some_and(|v| v.as_bytes() == val.as_bytes())
+        })
+    } else {
+        let existing_bytes = std::fs::read(&config_path).ok()?;
+        let existing_cfg = gix::config::File::from_bytes_no_includes(
+            &existing_bytes,
+            gix::config::file::Metadata::api(),
+            gix::config::file::init::Options::default(),
+        )
+        .ok()?;
+        entries.iter().all(|(section, sub, key, val)| {
+            existing_cfg
+                .raw_value_by(*section, sub.map(|s| s.as_bytes().as_bstr()), *key)
+                .ok()
+                .is_some_and(|v| v.as_bytes() == val.as_bytes())
+        })
+    };
     if all_match {
         return Some(());
     }
@@ -5297,7 +5814,7 @@ pub(crate) fn missing_objects_for_push(
         Some(t) => Some(gix::ObjectId::from_hex(t.as_bytes()).ok()?),
         None => None,
     };
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
 
     let mut buf = Vec::new();
     let mut missing = BTreeSet::new();
@@ -5398,7 +5915,7 @@ pub(crate) fn push_missing_objects(
         Some(t) => Some(gix::ObjectId::from_hex(t.as_bytes()).ok()?),
         None => None,
     };
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
 
     let mut buf = Vec::new();
     let mut missing = BTreeSet::new();
@@ -5568,7 +6085,7 @@ pub(crate) fn incremental_push_diff_and_missing(
     if local_id == stop_id {
         return Some((Vec::new(), true, BTreeSet::new()));
     }
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
 
     let mut buf = Vec::new();
     let mut chain_trees: Vec<gix::ObjectId> = Vec::new();
@@ -6141,7 +6658,8 @@ pub(crate) fn persist_preindexed_pack(
         &idx,
         false,
     )?;
-    refresh_repo_scope(root);
+    let probe = idx_entries.first().map(|(id, _, _)| *id);
+    notify_pack_added(root, probe);
     Some(())
 }
 
@@ -6367,7 +6885,7 @@ pub(crate) fn write_tree_and_commit_with_parent(
     when_secs: i64,
 ) -> Option<Option<String>> {
     use gix::objs::WriteTo as _;
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let (prev_commit_id, base_tree_id) = match prev {
         Some(p) => {
             let cid = gix::ObjectId::from_hex(p.as_bytes()).ok()?;
@@ -6456,13 +6974,14 @@ pub(crate) fn write_tree_and_commit_with_parent(
     }
 
     let objects_dir = odb.store_ref().path();
-    write_objects_auto(root, objects_dir, &objects)?;
+    write_objects_auto(root, objects_dir, odb.known_packs_if_loaded(), &objects)?;
     Some(Some(commit_id.to_hex().to_string()))
 }
 
 fn write_objects_auto(
     root: &Utf8Path,
     objects_dir: &Path,
+    known_packs: Option<usize>,
     objects: &[(Kind, gix::ObjectId, &[u8])],
 ) -> Option<()> {
     if objects.is_empty() {
@@ -6471,17 +6990,20 @@ fn write_objects_auto(
     const MIN_OBJECTS_FOR_PACK: usize = 40;
     const MAX_PACKS_BEFORE_LOOSE: usize = 20;
     if objects.len() > MIN_OBJECTS_FOR_PACK {
-        let existing_packs = std::fs::read_dir(objects_dir.join("pack"))
-            .ok()
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".idx")))
-                    .count()
-            })
-            .unwrap_or(0);
+        let existing_packs = known_packs.unwrap_or_else(|| {
+            std::fs::read_dir(objects_dir.join("pack"))
+                .ok()
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".idx")))
+                        .count()
+                })
+                .unwrap_or(0)
+        });
         if existing_packs < MAX_PACKS_BEFORE_LOOSE {
             write_pack_v2(objects_dir, objects)?;
-            refresh_repo_scope(root);
+            let probe = objects.first().map(|(_, id, _)| *id);
+            notify_pack_added(root, probe);
             return Some(());
         }
     }
@@ -6584,7 +7106,7 @@ pub(crate) fn write_tree_entries(
     upserts: &[(&[u8], &str, &str)],
     removed: &[&[u8]],
 ) -> Option<String> {
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut root_node = match base_commit_or_tree {
         Some(spec) => {
             let tree_hex = resolve_to_tree(&odb, spec)?;
@@ -6611,14 +7133,14 @@ pub(crate) fn write_tree_entries(
         .map(|(oid, raw)| (Kind::Tree, *oid, raw.as_slice()))
         .collect();
     let objects_dir = odb.store_ref().path();
-    write_objects_auto(root, objects_dir, &objects)?;
+    write_objects_auto(root, objects_dir, odb.known_packs_if_loaded(), &objects)?;
     Some(new_tree_id.to_hex().to_string())
 }
 
 /// Write one or more blobs directly into the local ODB (loose or packed) and
 /// return their SHA-1 hex OIDs in input order.
 pub(crate) fn write_blobs(root: &Utf8Path, payloads: &[&[u8]]) -> Option<Vec<String>> {
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut seen: HashSet<gix::ObjectId> = HashSet::new();
     let mut new_blobs: Vec<(Kind, gix::ObjectId, &[u8])> = Vec::new();
     let mut out = Vec::with_capacity(payloads.len());
@@ -6630,7 +7152,7 @@ pub(crate) fn write_blobs(root: &Utf8Path, payloads: &[&[u8]]) -> Option<Vec<Str
         out.push(id.to_hex().to_string());
     }
     let objects_dir = odb.store_ref().path();
-    write_objects_auto(root, objects_dir, &new_blobs)?;
+    write_objects_auto(root, objects_dir, odb.known_packs_if_loaded(), &new_blobs)?;
     Some(out)
 }
 
@@ -6644,7 +7166,7 @@ pub(crate) fn write_commit_with_tree(
 ) -> Option<String> {
     let cid = gix::ObjectId::from_hex(commit_oid.as_bytes()).ok()?;
     let new_tree = gix::ObjectId::from_hex(new_tree_oid.as_bytes()).ok()?;
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
     let mut buf = Vec::new();
     let data = match odb.try_find(&cid, &mut buf) {
         Ok(Some(d)) if d.kind == Kind::Commit => d,
@@ -6735,7 +7257,7 @@ pub(crate) fn merge_disjoint_and_commit(
     message: &str,
     when_secs: i64,
 ) -> Option<DisjointMergeResult> {
-    let odb = open_isolated_local_odb(root.as_std_path())?;
+    let odb = open_lazy_local_odb(root.as_std_path())?;
 
     let base_tree_hex = resolve_to_tree(&odb, base)?;
     let local_tree_hex = resolve_to_tree(&odb, local)?;
@@ -6867,7 +7389,7 @@ pub(crate) fn merge_disjoint_and_commit(
         objects.push((Kind::Commit, commit_id, commit_raw.as_slice()));
     }
     let objects_dir = odb.store_ref().path();
-    write_objects_auto(root, objects_dir, &objects)?;
+    write_objects_auto(root, objects_dir, odb.known_packs_if_loaded(), &objects)?;
 
     let tree_eq_local = merged_tree_id == local_tree_id;
     let tree_listing = {

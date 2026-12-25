@@ -32,8 +32,9 @@ impl GixCacheToken {
 
 impl Drop for GixCacheToken {
     fn drop(&mut self) {
-        gix_read::evict_isolated_repo(self.id);
-        crate::meta::clear_thread_sqlite_caches_for_root(&self.root);
+        if gix_read::evict_isolated_repo(self.id, &self.root) {
+            crate::meta::clear_thread_sqlite_caches_for_root(&self.root);
+        }
     }
 }
 
@@ -193,7 +194,12 @@ impl Repo {
         let _s = vci_core::span!(debug, "vci.git.discover");
         if let Some(found) = gix_read::discover(dir) {
             let token = GixCacheToken::new(&found.root);
-            gix_read::cache_isolated_repo(token.id, &found.root, found.gix_repo);
+            gix_read::cache_isolated_repo(
+                token.id,
+                &found.root,
+                found.gix_repo,
+                found.has_full_config,
+            );
             let repo = Repo {
                 root: found.root,
                 git_dir: std::sync::OnceLock::new(),
