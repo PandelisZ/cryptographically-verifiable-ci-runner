@@ -228,6 +228,17 @@ struct IsolatedCacheEntry {
     config_repo: Option<CachedConfigRepo>,
 }
 
+struct RecentSerializedPack {
+    commit_id: gix::ObjectId,
+    base_commit_id: Option<gix::ObjectId>,
+    referenced_by_oid: Vec<gix::ObjectId>,
+    pack: Vec<u8>,
+    idx: Vec<u8>,
+    pack_checksum: gix::ObjectId,
+    object_count: usize,
+    total_bytes: usize,
+}
+
 struct ScopedRepoEntry {
     root: std::path::PathBuf,
     depth: usize,
@@ -235,6 +246,7 @@ struct ScopedRepoEntry {
     odb: Option<gix::OdbHandleArc>,
     odb_dirty: bool,
     config_repo: Option<gix::Repository>,
+    recent_pack: Option<RecentSerializedPack>,
 }
 
 fn available_parallelism_cached() -> usize {
@@ -296,10 +308,47 @@ pub(crate) fn repo_scope(root: &Utf8Path) -> RepoScopeGuard {
                 odb: None,
                 odb_dirty: false,
                 config_repo: None,
+                recent_pack: None,
             });
         }
     });
     RepoScopeGuard { root: root_buf }
+}
+
+fn has_active_repo_scope(root: &Utf8Path) -> bool {
+    let target = root.as_std_path();
+    REPO_SCOPE.with(|cell| cell.borrow().iter().any(|e| e.root == target))
+}
+
+fn stash_recent_serialized_pack(root: &Utf8Path, pack: RecentSerializedPack) {
+    let target = root.as_std_path();
+    REPO_SCOPE.with(|cell| {
+        let mut scopes = cell.borrow_mut();
+        if let Some(entry) = scopes.iter_mut().find(|e| e.root == target) {
+            entry.recent_pack = Some(pack);
+        }
+    });
+}
+
+fn with_matching_recent_pack<R>(
+    root: &Utf8Path,
+    commit_id: gix::ObjectId,
+    base_commit_id: Option<gix::ObjectId>,
+    f: impl FnOnce(&RecentSerializedPack) -> R,
+) -> Option<R> {
+    let target = root.as_std_path();
+    REPO_SCOPE.with(|cell| {
+        let scopes = cell.borrow();
+        let pack = scopes
+            .iter()
+            .find(|e| e.root == target)
+            .and_then(|e| e.recent_pack.as_ref())?;
+        if pack.commit_id == commit_id && pack.base_commit_id == base_commit_id {
+            Some(f(pack))
+        } else {
+            None
+        }
+    })
 }
 
 /// Evict any cached scoped `gix` repository handle for `root` so the next
@@ -312,6 +361,7 @@ pub(crate) fn refresh_repo_scope(root: &Utf8Path) {
             entry.repo = None;
             entry.odb = None;
             entry.odb_dirty = false;
+            entry.recent_pack = None;
         }
     });
     ISOLATED_REPO_CACHE.with(|cell| {
@@ -7330,13 +7380,48 @@ fn encode_pack_v2_sequential(objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option
     Some((pack, entries, pack_checksum))
 }
 
+fn split_pack_chunks<'a>(
+    objects: &'a [(Kind, gix::ObjectId, &'a [u8])],
+    workers: usize,
+) -> Vec<&'a [(Kind, gix::ObjectId, &'a [u8])]> {
+    if workers <= 1 || objects.len() <= 1 {
+        return vec![objects];
+    }
+    // Weight each object by `data.len() + 64` so contiguous chunks balance
+    // zlib deflation work across workers even when large blobs precede many
+    // small trees, while preserving exact object order (bit-for-bit identical
+    // packfile to sequential encoding).
+    const PER_OBJ_OVERHEAD: u64 = 64;
+    let total_weight: u64 = objects
+        .iter()
+        .map(|(_, _, d)| d.len() as u64 + PER_OBJ_OVERHEAD)
+        .sum();
+    let target = (total_weight / workers as u64).max(1);
+    let mut chunks = Vec::with_capacity(workers);
+    let mut start = 0usize;
+    let mut acc = 0u64;
+    for (i, (_, _, d)) in objects.iter().enumerate() {
+        acc += d.len() as u64 + PER_OBJ_OVERHEAD;
+        let remaining_workers = workers - chunks.len();
+        let remaining_objs = objects.len() - (i + 1);
+        if remaining_workers > 1 && remaining_objs > 0 && acc >= target {
+            chunks.push(&objects[start..=i]);
+            start = i + 1;
+            acc = 0;
+        }
+    }
+    if start < objects.len() {
+        chunks.push(&objects[start..]);
+    }
+    chunks
+}
+
 fn encode_pack_v2_parallel(
     objects: &[(Kind, gix::ObjectId, &[u8])],
     workers: usize,
 ) -> Option<EncodedPackV2> {
     let count = u32::try_from(objects.len()).ok()?;
-    let chunk_len = objects.len().div_ceil(workers);
-    let chunks: Vec<&[(Kind, gix::ObjectId, &[u8])]> = objects.chunks(chunk_len).collect();
+    let chunks = split_pack_chunks(objects, workers);
 
     let encoded_chunks: Vec<Option<EncodedPackChunk>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(chunks.len().saturating_sub(1));
@@ -7407,9 +7492,7 @@ fn encode_pack_v2_parallel(
 
 pub(crate) fn encode_pack_v2(objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option<EncodedPackV2> {
     if objects.len() >= PARALLEL_PACK_MIN_OBJECTS {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
+        let workers = available_parallelism_cached()
             .min(PARALLEL_PACK_MAX_WORKERS)
             .min(objects.len() / 16)
             .max(1);
@@ -7420,9 +7503,19 @@ pub(crate) fn encode_pack_v2(objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option
     encode_pack_v2_sequential(objects)
 }
 
-fn write_pack_v2(objects_dir: &Path, objects: &[(Kind, gix::ObjectId, &[u8])]) -> Option<()> {
+struct WrittenPackV2 {
+    pack: Vec<u8>,
+    idx: Vec<u8>,
+    pack_checksum: gix::ObjectId,
+}
+
+fn write_pack_v2(
+    objects_dir: &Path,
+    objects: &[(Kind, gix::ObjectId, &[u8])],
+    keep_pack: bool,
+) -> Option<Option<WrittenPackV2>> {
     if objects.is_empty() {
-        return Some(());
+        return Some(None);
     }
     let (pack, mut entries, pack_checksum) = encode_pack_v2(objects)?;
     let idx = build_pack_idx_v2(&mut entries, pack_checksum)?;
@@ -7442,7 +7535,11 @@ fn write_pack_v2(objects_dir: &Path, objects: &[(Kind, gix::ObjectId, &[u8])]) -
         &idx,
         false,
     )?;
-    Some(())
+    Some(keep_pack.then_some(WrittenPackV2 {
+        pack,
+        idx,
+        pack_checksum,
+    }))
 }
 
 /// Check whether `ancestor` is an ancestor of `descendant` in `root`'s local
@@ -7803,8 +7900,18 @@ impl FastObjectLookup {
         if !self.loose_fanout[first] {
             return false;
         }
-        let hex = oid.to_hex().to_string();
-        self.objects_dir.join(&hex[..2]).join(&hex[2..]).exists()
+        let mut hex_buf = [0u8; 40];
+        let mut cursor = &mut hex_buf[..];
+        if oid.write_hex_to(&mut cursor).is_err() {
+            return false;
+        }
+        let Ok(hex) = std::str::from_utf8(&hex_buf) else {
+            return false;
+        };
+        let mut path = self.objects_dir.clone();
+        path.push(&hex[..2]);
+        path.push(&hex[2..]);
+        path.exists()
     }
 }
 
@@ -7877,6 +7984,15 @@ pub(crate) fn direct_local_fetch_pack(
     let mut remote_odb = remote_repo.objects.clone();
     remote_odb.refresh_never();
     let local_odb = open_lazy_local_odb(root.as_std_path())?;
+    let local_lookup = FastObjectLookup::for_objects_dir(local_odb.store_ref().path());
+    let local_has = |oid: &gix::ObjectId| -> bool {
+        if let Some(lu) = local_lookup.as_ref()
+            && !lu.contains(oid)
+        {
+            return false;
+        }
+        local_odb.try_header(oid).ok().flatten().is_some()
+    };
     let mut have_set: HashSet<gix::ObjectId> = HashSet::with_capacity(have_commits.len());
     for h in have_commits {
         if let Ok(oid) = gix::ObjectId::from_hex(h.as_bytes()) {
@@ -7893,7 +8009,7 @@ pub(crate) fn direct_local_fetch_pack(
             if objects.contains_key(&oid) {
                 return Some(());
             }
-            if local_odb.try_header(&oid).ok().flatten().is_some() {
+            if local_has(&oid) {
                 return Some(());
             }
             if objects.len() >= MAX_OBJECTS || total_bytes.saturating_add(data.len()) > MAX_BYTES {
@@ -7972,12 +8088,22 @@ pub(crate) fn direct_local_fetch_pack(
         struct IncWalker<'a> {
             remote_odb: &'a gix::OdbHandle,
             local_odb: &'a LazyLocalOdb,
+            local_lookup: Option<&'a FastObjectLookup>,
             objects: &'a mut HashMap<gix::ObjectId, (Kind, Vec<u8>)>,
             order: &'a mut Vec<gix::ObjectId>,
             total_bytes: &'a mut usize,
             tombstone_oids: &'a mut BTreeSet<gix::ObjectId>,
         }
         impl IncWalker<'_> {
+            fn local_has(&self, oid: &gix::ObjectId) -> bool {
+                if let Some(lu) = self.local_lookup
+                    && !lu.contains(oid)
+                {
+                    return false;
+                }
+                self.local_odb.try_header(oid).ok().flatten().is_some()
+            }
+
             fn walk(
                 &mut self,
                 tree_id: gix::ObjectId,
@@ -7986,7 +8112,7 @@ pub(crate) fn direct_local_fetch_pack(
             ) -> Option<()> {
                 if base_tree == Some(tree_id)
                     || self.objects.contains_key(&tree_id)
-                    || self.local_odb.try_header(&tree_id).ok().flatten().is_some()
+                    || self.local_has(&tree_id)
                 {
                     return Some(());
                 }
@@ -8054,6 +8180,7 @@ pub(crate) fn direct_local_fetch_pack(
         let mut walker = IncWalker {
             remote_odb: &remote_odb,
             local_odb: &local_odb,
+            local_lookup: local_lookup.as_ref(),
             objects: &mut objects,
             order: &mut order,
             total_bytes: &mut total_bytes,
@@ -8070,6 +8197,7 @@ pub(crate) fn direct_local_fetch_pack(
         struct ColdWalker<'a> {
             remote_odb: &'a gix::OdbHandle,
             local_odb: &'a LazyLocalOdb,
+            local_lookup: Option<&'a FastObjectLookup>,
             objects: &'a mut HashMap<gix::ObjectId, (Kind, Vec<u8>)>,
             order: &'a mut Vec<gix::ObjectId>,
             total_bytes: &'a mut usize,
@@ -8078,6 +8206,15 @@ pub(crate) fn direct_local_fetch_pack(
             listing: Vec<u8>,
         }
         impl ColdWalker<'_> {
+            fn local_has(&self, oid: &gix::ObjectId) -> bool {
+                if let Some(lu) = self.local_lookup
+                    && !lu.contains(oid)
+                {
+                    return false;
+                }
+                self.local_odb.try_header(oid).ok().flatten().is_some()
+            }
+
             fn walk(&mut self, tree_id: gix::ObjectId, under_tombstones: bool) -> Option<()> {
                 let mut tbuf = Vec::new();
                 let td = self.remote_odb.try_find(&tree_id, &mut tbuf).ok()??;
@@ -8085,8 +8222,7 @@ pub(crate) fn direct_local_fetch_pack(
                     return None;
                 }
                 let raw = td.data.to_vec();
-                let need_pack = !self.objects.contains_key(&tree_id)
-                    && self.local_odb.try_header(&tree_id).ok().flatten().is_none();
+                let need_pack = !self.objects.contains_key(&tree_id) && !self.local_has(&tree_id);
 
                 let tree = gix::objs::TreeRef::from_bytes(&raw, gix::hash::Kind::Sha1).ok()?;
                 let base_len = self.prefix.len();
@@ -8146,6 +8282,7 @@ pub(crate) fn direct_local_fetch_pack(
         let mut walker = ColdWalker {
             remote_odb: &remote_odb,
             local_odb: &local_odb,
+            local_lookup: local_lookup.as_ref(),
             objects: &mut objects,
             order: &mut order,
             total_bytes: &mut total_bytes,
@@ -8160,7 +8297,7 @@ pub(crate) fn direct_local_fetch_pack(
     let mut tombstone_blobs: HashMap<String, Vec<u8>> = HashMap::new();
     if fetch_tombstones && !tombstone_oids.is_empty() {
         for oid in tombstone_oids {
-            if objects.contains_key(&oid) || local_odb.try_header(&oid).ok().flatten().is_some() {
+            if objects.contains_key(&oid) || local_has(&oid) {
                 continue;
             }
             buf.clear();
@@ -8280,8 +8417,6 @@ pub(crate) fn direct_local_push_pack(
     force_with_lease: bool,
     sync: bool,
 ) -> Option<DirectLocalPush> {
-    use std::io::Write as _;
-
     const MAX_COMMITS: usize = 256;
     const MAX_OBJECTS: usize = 16_384;
     const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -8426,6 +8561,59 @@ pub(crate) fn direct_local_push_pack(
             Ok(Some(hdr)) if hdr.kind == expected_kind
         )
     };
+
+    // Zero-recompression fast path: when `write_tree_and_commit_with_parent`
+    // just built a self-contained v2 pack + idx for `pushed_id` on top of
+    // `existing_ref` inside this same `RepoScope`, and every `by_oid` blob it
+    // referenced (plus `existing_ref`, if any) is already present on the
+    // remote, persist that exact pack + idx directly to the remote instead of
+    // re-walking the tree, inflating every object, re-hashing, and re-deflating.
+    let reused_pack = with_matching_recent_pack(root, pushed_id, existing_ref, |recent| {
+        let base_ok = existing_ref.is_none_or(|base| remote_has(base, Kind::Commit));
+        let refs_ok = base_ok
+            && recent.object_count <= MAX_OBJECTS
+            && recent.total_bytes <= MAX_BYTES
+            && recent
+                .referenced_by_oid
+                .iter()
+                .all(|&oid| remote_has(oid, Kind::Blob));
+        if !refs_ok {
+            return Some(false);
+        }
+        let pack_dir = remote_common.join("objects").join("pack");
+        std::fs::create_dir_all(&pack_dir).ok()?;
+        let hex = recent.pack_checksum.to_hex().to_string();
+        persist_pack_file(
+            &pack_dir,
+            pack_dir.join(format!("pack-{hex}.pack")),
+            &recent.pack,
+            sync,
+        )?;
+        persist_pack_file(
+            &pack_dir,
+            pack_dir.join(format!("pack-{hex}.idx")),
+            &recent.idx,
+            false,
+        )?;
+        Some(true)
+    });
+    match reused_pack {
+        Some(Some(true)) => {
+            return direct_local_push_update_ref(
+                &remote_repo,
+                remote_common,
+                remote_ref,
+                remote_ref_name,
+                existing_ref,
+                &advertised_old,
+                pushed,
+                pushed_id,
+                log_all_always,
+            );
+        }
+        Some(None) => return None,
+        Some(Some(false)) | None => {}
+    }
 
     let mut objects: HashMap<gix::ObjectId, (Kind, Vec<u8>)> = HashMap::new();
     let mut order: Vec<gix::ObjectId> = Vec::new();
@@ -8691,6 +8879,33 @@ pub(crate) fn direct_local_push_pack(
             )?;
         }
     }
+
+    direct_local_push_update_ref(
+        &remote_repo,
+        remote_common,
+        remote_ref,
+        remote_ref_name,
+        existing_ref,
+        &advertised_old,
+        pushed,
+        pushed_id,
+        log_all_always,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn direct_local_push_update_ref(
+    remote_repo: &gix::Repository,
+    remote_common: &Path,
+    remote_ref: &str,
+    remote_ref_name: gix::refs::FullName,
+    existing_ref: Option<gix::ObjectId>,
+    advertised_old: &str,
+    pushed: &str,
+    pushed_id: gix::ObjectId,
+    log_all_always: bool,
+) -> Option<DirectLocalPush> {
+    use std::io::Write as _;
 
     // Atomic CAS ref update on the remote.
     // Fast path: existing loose ref without reflog (common incremental push).
@@ -9132,9 +9347,14 @@ pub(crate) fn write_tree_and_commit_with_parent(
         let parts = split_tree_path(path)?;
         mem_tree_remove(&odb, &mut root_node, &parts, &mut tree_buf)?;
     }
+    let mut referenced_by_oid: Vec<gix::ObjectId> = Vec::with_capacity(by_oid.len());
+    let mut seen_by_oid: HashSet<gix::ObjectId> = HashSet::new();
     for (path, oid) in by_oid {
         let parts = split_tree_path(path)?;
         let id = gix::ObjectId::from_hex(oid.as_bytes()).ok()?;
+        if seen_by_oid.insert(id) {
+            referenced_by_oid.push(id);
+        }
         mem_tree_upsert(&odb, &mut root_node, &parts, blob_mode, id, &mut tree_buf)?;
     }
     let mut seen_objects: HashSet<gix::ObjectId> = HashSet::new();
@@ -9181,7 +9401,24 @@ pub(crate) fn write_tree_and_commit_with_parent(
         objects.push((Kind::Commit, commit_id, commit_raw.as_slice()));
     }
 
-    write_objects_auto(root, &odb, &objects)?;
+    let keep_pack = prev_commit_id == parent_commit_id && has_active_repo_scope(root);
+    let written_pack = write_objects_auto_opts(root, &odb, &objects, keep_pack)?;
+    if let Some(written) = written_pack {
+        let total_bytes: usize = objects.iter().map(|(_, _, b)| b.len()).sum();
+        stash_recent_serialized_pack(
+            root,
+            RecentSerializedPack {
+                commit_id,
+                base_commit_id: prev_commit_id,
+                referenced_by_oid,
+                pack: written.pack,
+                idx: written.idx,
+                pack_checksum: written.pack_checksum,
+                object_count: objects.len(),
+                total_bytes,
+            },
+        );
+    }
     Some(Some(commit_id.to_hex().to_string()))
 }
 
@@ -9190,8 +9427,17 @@ fn write_objects_auto(
     odb: &LazyLocalOdb,
     objects: &[(Kind, gix::ObjectId, &[u8])],
 ) -> Option<()> {
+    write_objects_auto_opts(root, odb, objects, false).map(|_| ())
+}
+
+fn write_objects_auto_opts(
+    root: &Utf8Path,
+    odb: &LazyLocalOdb,
+    objects: &[(Kind, gix::ObjectId, &[u8])],
+    keep_pack: bool,
+) -> Option<Option<WrittenPackV2>> {
     if objects.is_empty() {
-        return Some(());
+        return Some(None);
     }
     let objects_dir = odb.store_ref().path();
     let known_packs = odb.known_packs_if_loaded();
@@ -9209,14 +9455,15 @@ fn write_objects_auto(
                 .unwrap_or(0)
         });
         if existing_packs < MAX_PACKS_BEFORE_LOOSE {
-            write_pack_v2(objects_dir, objects)?;
+            let written = write_pack_v2(objects_dir, objects, keep_pack)?;
             let probe = objects.first().map(|(_, id, _)| *id);
             notify_pack_added(root, probe);
-            return Some(());
+            return Some(written);
         }
     }
     if known_packs == Some(0) {
-        return write_loose_objects_fast(objects_dir, objects);
+        write_loose_objects_fast(objects_dir, objects)?;
+        return Some(None);
     }
     let fast_lookup = FastObjectLookup::for_objects_dir(objects_dir);
     let missing: Vec<(Kind, gix::ObjectId, &[u8])> = objects
@@ -9227,7 +9474,8 @@ fn write_objects_auto(
             None => !matches!(odb.try_header(oid), Ok(Some(_))),
         })
         .collect();
-    write_loose_objects_fast(objects_dir, &missing)
+    write_loose_objects_fast(objects_dir, &missing)?;
+    Some(None)
 }
 
 fn parse_tree_mode(mode: &str) -> Option<gix::objs::tree::EntryMode> {
@@ -9519,29 +9767,157 @@ pub(crate) fn merge_disjoint_and_commit(
         .collect::<Option<_>>()?;
 
     type NewEntry = Option<(gix::objs::tree::EntryMode, gix::ObjectId)>;
-    let parse_diff = |to_tree_id: gix::ObjectId| -> Option<BTreeMap<Vec<u8>, NewEntry>> {
-        let mut raw = Vec::new();
-        let mut prefix = Vec::new();
-        diff_tree_pair(&odb, base_tree_id, to_tree_id, &mut prefix, &mut raw)?;
-        let mut m = BTreeMap::new();
-        let mut it = raw.split(|&b| b == 0).filter(|p| !p.is_empty());
-        while let Some(meta) = it.next() {
-            let path = it.next()?;
-            let meta = std::str::from_utf8(meta).ok()?;
-            let mut f = meta.split_whitespace();
-            let _old_mode = f.next()?;
-            let new_mode = f.next()?;
-            let _old_oid = f.next()?;
-            let new_oid = f.next()?;
-            let new_entry = if new_oid.bytes().all(|b| b == b'0') {
-                None
+    fn emit_all_entries<O: gix::objs::Find + gix::objs::FindHeader>(
+        odb: &O,
+        tree_id: gix::ObjectId,
+        added: bool,
+        prefix: &mut Vec<u8>,
+        out: &mut BTreeMap<Vec<u8>, NewEntry>,
+    ) -> Option<()> {
+        let entries = read_tree_entries(odb, tree_id)?;
+        let base_len = prefix.len();
+        for e in entries {
+            prefix.truncate(base_len);
+            if base_len > 0 {
+                prefix.push(b'/');
+            }
+            prefix.extend_from_slice(&e.filename);
+            if e.mode.is_tree() {
+                emit_all_entries(odb, e.oid, added, prefix, out)?;
+            } else if added {
+                if !matches!(
+                    e.mode.kind(),
+                    gix::objs::tree::EntryKind::Blob
+                        | gix::objs::tree::EntryKind::BlobExecutable
+                        | gix::objs::tree::EntryKind::Link
+                ) {
+                    return None;
+                }
+                out.insert(prefix.clone(), Some((e.mode, e.oid)));
             } else {
-                let mode = parse_tree_mode(new_mode)?;
-                let oid = gix::ObjectId::from_hex(new_oid.as_bytes()).ok()?;
-                Some((mode, oid))
-            };
-            m.insert(path.to_vec(), new_entry);
+                out.insert(prefix.clone(), None);
+            }
         }
+        prefix.truncate(base_len);
+        Some(())
+    }
+
+    fn diff_tree_pair_entries<O: gix::objs::Find + gix::objs::FindHeader>(
+        odb: &O,
+        old_id: gix::ObjectId,
+        new_id: gix::ObjectId,
+        prefix: &mut Vec<u8>,
+        out: &mut BTreeMap<Vec<u8>, NewEntry>,
+    ) -> Option<()> {
+        if old_id == new_id {
+            return Some(());
+        }
+        let old_entries = read_tree_entries(odb, old_id)?;
+        let new_entries = read_tree_entries(odb, new_id)?;
+        let base_len = prefix.len();
+        let (mut i, mut j) = (0, 0);
+        while i < old_entries.len() || j < new_entries.len() {
+            let ord = match (old_entries.get(i), new_entries.get(j)) {
+                (Some(a), Some(b)) => {
+                    cmp_tree_entry(&a.filename, a.mode.is_tree(), &b.filename, b.mode.is_tree())
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => break,
+            };
+            prefix.truncate(base_len);
+            match ord {
+                Ordering::Less => {
+                    let a = &old_entries[i];
+                    if base_len > 0 {
+                        prefix.push(b'/');
+                    }
+                    prefix.extend_from_slice(&a.filename);
+                    if a.mode.is_tree() {
+                        emit_all_entries(odb, a.oid, false, prefix, out)?;
+                    } else {
+                        out.insert(prefix.clone(), None);
+                    }
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    let b = &new_entries[j];
+                    if base_len > 0 {
+                        prefix.push(b'/');
+                    }
+                    prefix.extend_from_slice(&b.filename);
+                    if b.mode.is_tree() {
+                        emit_all_entries(odb, b.oid, true, prefix, out)?;
+                    } else {
+                        if !matches!(
+                            b.mode.kind(),
+                            gix::objs::tree::EntryKind::Blob
+                                | gix::objs::tree::EntryKind::BlobExecutable
+                                | gix::objs::tree::EntryKind::Link
+                        ) {
+                            return None;
+                        }
+                        out.insert(prefix.clone(), Some((b.mode, b.oid)));
+                    }
+                    j += 1;
+                }
+                Ordering::Equal => {
+                    let a = &old_entries[i];
+                    let b = &new_entries[j];
+                    if a.mode == b.mode && a.oid == b.oid {
+                        i += 1;
+                        j += 1;
+                        continue;
+                    }
+                    if base_len > 0 {
+                        prefix.push(b'/');
+                    }
+                    prefix.extend_from_slice(&a.filename);
+                    match (a.mode.is_tree(), b.mode.is_tree()) {
+                        (true, true) => {
+                            diff_tree_pair_entries(odb, a.oid, b.oid, prefix, out)?;
+                        }
+                        (true, false) => {
+                            emit_all_entries(odb, a.oid, false, prefix, out)?;
+                            if !matches!(
+                                b.mode.kind(),
+                                gix::objs::tree::EntryKind::Blob
+                                    | gix::objs::tree::EntryKind::BlobExecutable
+                                    | gix::objs::tree::EntryKind::Link
+                            ) {
+                                return None;
+                            }
+                            out.insert(prefix.clone(), Some((b.mode, b.oid)));
+                        }
+                        (false, true) => {
+                            out.insert(prefix.clone(), None);
+                            emit_all_entries(odb, b.oid, true, prefix, out)?;
+                        }
+                        (false, false) => {
+                            if !matches!(
+                                b.mode.kind(),
+                                gix::objs::tree::EntryKind::Blob
+                                    | gix::objs::tree::EntryKind::BlobExecutable
+                                    | gix::objs::tree::EntryKind::Link
+                            ) {
+                                return None;
+                            }
+                            out.insert(prefix.clone(), Some((b.mode, b.oid)));
+                        }
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        prefix.truncate(base_len);
+        Some(())
+    }
+
+    let parse_diff = |to_tree_id: gix::ObjectId| -> Option<BTreeMap<Vec<u8>, NewEntry>> {
+        let mut m = BTreeMap::new();
+        let mut prefix = Vec::new();
+        diff_tree_pair_entries(&odb, base_tree_id, to_tree_id, &mut prefix, &mut m)?;
         Some(m)
     };
 
@@ -13069,6 +13445,181 @@ mod tests {
             all_commit_tree_objects_present(&repo_u, &c2),
             Some((false, false)),
             "missing blob must be detected"
+        );
+    }
+
+    #[test]
+    fn encode_pack_v2_byte_balanced_chunks_match_sequential_under_skewed_sizes() {
+        // Reproduce the exact size skew of large pushes: 200 larger blobs
+        // followed by 200 tiny trees.
+        let mut payloads: Vec<(Kind, gix::ObjectId, Vec<u8>)> = Vec::with_capacity(400);
+        for i in 0..200usize {
+            let bytes = format!("large attestation blob payload #{i:04} ")
+                .repeat(64)
+                .into_bytes();
+            let oid = hash_git_object(Kind::Blob, &bytes).unwrap();
+            payloads.push((Kind::Blob, oid, bytes));
+        }
+        for i in 0..200usize {
+            let bytes = format!("tiny tree {i:04}").into_bytes();
+            let oid = hash_git_object(Kind::Tree, &bytes).unwrap();
+            payloads.push((Kind::Tree, oid, bytes));
+        }
+        let slice: Vec<(Kind, gix::ObjectId, &[u8])> = payloads
+            .iter()
+            .map(|(k, oid, b)| (*k, *oid, b.as_slice()))
+            .collect();
+
+        let seq = encode_pack_v2_sequential(&slice).unwrap();
+        for workers in [2usize, 4, 8] {
+            let chunks = split_pack_chunks(&slice, workers);
+            assert!(chunks.len() > 1 && chunks.len() <= workers);
+            let par = encode_pack_v2_parallel(&slice, workers).unwrap();
+            assert_eq!(seq.0, par.0, "pack bytes mismatch for workers={workers}");
+            assert_eq!(seq.1, par.1, "pack entries mismatch for workers={workers}");
+            assert_eq!(seq.2, par.2, "pack checksum mismatch for workers={workers}");
+        }
+    }
+
+    #[test]
+    fn scoped_recent_pack_reuse_matches_fresh_push_and_fails_closed_when_by_oid_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let bare_reused = tmp.path().join("bare-reused.git");
+        let bare_fresh = tmp.path().join("bare-fresh.git");
+        for p in [&src, &bare_reused, &bare_fresh] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        run_git(&src, &["init", "-q", "-b", "main"]);
+        run_git(&bare_reused, &["init", "--bare", "-q"]);
+        run_git(&bare_fresh, &["init", "--bare", "-q"]);
+        let src_u = Utf8PathBuf::from_path_buf(src.clone()).unwrap();
+
+        // Build >40 blobs so `write_tree_and_commit_with_parent` writes a v2 pack.
+        let root_blobs: Vec<(String, Vec<u8>)> = (0..60usize)
+            .map(|i| {
+                (
+                    format!("path/pkg{i:03}/src/lib.rs/__target__/k{i}"),
+                    format!("payload-{i:04}-{}", "x".repeat(120)).into_bytes(),
+                )
+            })
+            .collect();
+
+        // Root push inside a RepoScope (exercises zero-recompression pack reuse).
+        let c1 = {
+            let _scope = repo_scope(&src_u);
+            let c1 = write_tree_and_commit_with_parent(
+                &src_u,
+                None,
+                None,
+                &[],
+                &root_blobs,
+                &[],
+                "root",
+                1_700_000_001,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                with_matching_recent_pack(
+                    &src_u,
+                    gix::ObjectId::from_hex(c1.as_bytes()).unwrap(),
+                    None,
+                    |p| p.object_count > 40,
+                )
+                .unwrap_or(false),
+                "expected RecentSerializedPack to be stashed inside RepoScope"
+            );
+            assert!(matches!(
+                direct_local_push_pack(
+                    &src_u,
+                    &bare_reused,
+                    &c1,
+                    "refs/meta/main",
+                    None,
+                    false,
+                    true,
+                ),
+                Some(DirectLocalPush::Pushed)
+            ));
+            c1
+        };
+
+        // Outside the scope, RecentSerializedPack is cleared; push same commit to
+        // `bare_fresh` via the standard walker and verify tree OID + fsck parity.
+        assert!(
+            with_matching_recent_pack(
+                &src_u,
+                gix::ObjectId::from_hex(c1.as_bytes()).unwrap(),
+                None,
+                |_| true,
+            )
+            .is_none(),
+            "RecentSerializedPack must drop when RepoScopeGuard exits"
+        );
+        assert!(matches!(
+            direct_local_push_pack(
+                &src_u,
+                &bare_fresh,
+                &c1,
+                "refs/meta/main",
+                None,
+                false,
+                true,
+            ),
+            Some(DirectLocalPush::Pushed)
+        ));
+        assert_eq!(
+            run_git(&bare_reused, &["rev-parse", "refs/meta/main^{tree}"]),
+            run_git(&bare_fresh, &["rev-parse", "refs/meta/main^{tree}"]),
+        );
+        run_git(&bare_reused, &["fsck", "--full", "--no-dangling"]);
+        run_git(&bare_fresh, &["fsck", "--full", "--no-dangling"]);
+
+        // Incremental push inside a RepoScope referencing a local-only `by_oid`
+        // blob that is NOT on `bare_reused`: reuse MUST fail closed to the walker
+        // so the missing blob is still packed and `git fsck` passes.
+        let orphan_file = tmp.path().join("orphan.txt");
+        std::fs::write(&orphan_file, "local-only-blob-content\n").unwrap();
+        let orphan_oid = run_git(&src, &["hash-object", "-w", orphan_file.to_str().unwrap()]);
+        let inc_blobs: Vec<(String, Vec<u8>)> = (60..120usize)
+            .map(|i| {
+                (
+                    format!("path/pkg{i:03}/src/lib.rs/__target__/k{i}"),
+                    format!("inc-payload-{i:04}-{}", "y".repeat(120)).into_bytes(),
+                )
+            })
+            .collect();
+        let by_oid = vec![("project/external_ref".to_owned(), orphan_oid.clone())];
+        let _scope = repo_scope(&src_u);
+        let c2 = write_tree_and_commit_with_parent(
+            &src_u,
+            Some(&c1),
+            None,
+            &by_oid,
+            &inc_blobs,
+            &[],
+            "inc-with-by-oid",
+            1_700_000_002,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            direct_local_push_pack(
+                &src_u,
+                &bare_reused,
+                &c2,
+                "refs/meta/main",
+                None,
+                false,
+                true,
+            ),
+            Some(DirectLocalPush::Pushed)
+        ));
+        run_git(&bare_reused, &["fsck", "--full", "--no-dangling"]);
+        assert_eq!(
+            run_git(&bare_reused, &["cat-file", "-p", &orphan_oid]),
+            "local-only-blob-content"
         );
     }
 }

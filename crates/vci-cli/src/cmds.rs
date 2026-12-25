@@ -3875,30 +3875,44 @@ fn plan_manifest_removals(
         if !roots.is_empty() {
             let _ = store.prefetch(Prefetch::Manifests { roots: &roots });
         }
+        // Read referenced manifests in batches so stores can use a single SQL
+        // lookup / shared reader borrow instead of one round-trip per root,
+        // while keeping peak memory bounded and failing closed on the first
+        // unreadable manifest in deterministic sorted order.
+        const MANIFEST_READ_BATCH: usize = 250;
         let mut bases = BTreeSet::new();
-        for r in set.iter() {
-            let stored = store.manifest(r)?;
-            if stored.is_none() {
-                continue;
+        let mut failed_root: Option<String> = None;
+        'chunks: for chunk in roots.chunks(MANIFEST_READ_BATCH) {
+            let stored_batch = store.manifests(chunk)?;
+            if stored_batch.len() != chunk.len() {
+                failed_root = Some(chunk[0].to_owned());
+                break 'chunks;
             }
-            let base = stored
-                .filter(|m| m.error.is_none())
-                .map(|m| vci_core::InputManifest::compact_base(&m.bytes));
-            match base {
-                Some(Ok(Some(b))) => {
-                    bases.insert(b);
+            for (&r, stored) in chunk.iter().zip(stored_batch) {
+                if stored.is_none() {
+                    continue;
                 }
-                Some(Ok(None)) => {}
-                _ => {
-                    eprintln!(
-                        "vci prune: input manifest {r} could not be read{fetch_hint}, so no input manifest is removed"
-                    );
-                    referenced = None;
-                    break;
+                let base = stored
+                    .filter(|m| m.error.is_none())
+                    .map(|m| vci_core::InputManifest::compact_base(&m.bytes));
+                match base {
+                    Some(Ok(Some(b))) => {
+                        bases.insert(b);
+                    }
+                    Some(Ok(None)) => {}
+                    _ => {
+                        failed_root = Some(r.to_owned());
+                        break 'chunks;
+                    }
                 }
             }
         }
-        if let Some(set) = referenced.as_mut() {
+        if let Some(r) = failed_root {
+            eprintln!(
+                "vci prune: input manifest {r} could not be read{fetch_hint}, so no input manifest is removed"
+            );
+            referenced = None;
+        } else if let Some(set) = referenced.as_mut() {
             set.extend(bases);
         }
     }
@@ -6202,6 +6216,170 @@ mod tests {
         assert_eq!(n, 0);
         assert_eq!(s.calls.load(Ordering::SeqCst), 1);
         assert_eq!(s.manifest_roots().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn plan_manifest_removals_batches_manifests_and_fails_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BatchCountingStore {
+            inner: crate::store::mem::MemStore,
+            single_calls: AtomicUsize,
+            batch_calls: AtomicUsize,
+            batch_sizes: std::sync::Mutex<Vec<usize>>,
+            error_root: Option<String>,
+            truncate_batch: bool,
+        }
+
+        impl AttestationStore for BatchCountingStore {
+            fn kind(&self) -> &'static str {
+                self.inner.kind()
+            }
+            fn location(&self) -> String {
+                self.inner.location()
+            }
+            fn caps(&self) -> vci_store::Caps {
+                self.inner.caps()
+            }
+            fn status(&self) -> Result<vci_store::StoreStatus, vci_store::StoreError> {
+                self.inner.status()
+            }
+            fn list_units(
+                &self,
+                test_ids: &[&str],
+            ) -> Result<Vec<Vec<StoredEnvelope>>, vci_store::StoreError> {
+                self.inner.list_units(test_ids)
+            }
+            fn list_all(&self) -> Result<Vec<StoredEnvelope>, vci_store::StoreError> {
+                self.inner.list_all()
+            }
+            fn read_values(
+                &self,
+                envs: &mut [&mut StoredEnvelope],
+            ) -> Result<(), vci_store::StoreError> {
+                self.inner.read_values(envs)
+            }
+            fn manifest(
+                &self,
+                root: &str,
+            ) -> Result<Option<vci_store::StoredManifest>, vci_store::StoreError> {
+                self.single_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.manifest(root)
+            }
+            fn manifests(
+                &self,
+                roots: &[&str],
+            ) -> Result<Vec<Option<vci_store::StoredManifest>>, vci_store::StoreError> {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                self.batch_sizes.lock().unwrap().push(roots.len());
+                let mut out = self.inner.manifests(roots)?;
+                if let Some(err_root) = self.error_root.as_deref() {
+                    for (r, slot) in roots.iter().zip(out.iter_mut()) {
+                        if *r == err_root {
+                            *slot = Some(vci_store::StoredManifest {
+                                root: (*r).to_owned(),
+                                key: format!("vci:manifest:{r}"),
+                                bytes: Vec::new(),
+                                error: Some("simulated unreadable manifest".to_owned()),
+                            });
+                        }
+                    }
+                }
+                if self.truncate_batch && !out.is_empty() {
+                    out.pop();
+                }
+                Ok(out)
+            }
+            fn manifest_roots(&self) -> Result<Vec<String>, vci_store::StoreError> {
+                self.inner.manifest_roots()
+            }
+            fn put(
+                &self,
+                att: &vci_store::NewAttestation<'_>,
+            ) -> Result<StoredEnvelope, vci_store::StoreError> {
+                self.inner.put(att)
+            }
+            fn put_manifest(
+                &self,
+                root: &str,
+                bytes: &[u8],
+            ) -> Result<bool, vci_store::StoreError> {
+                self.inner.put_manifest(root, bytes)
+            }
+            fn remove(
+                &self,
+                doomed: Vec<StoredEnvelope>,
+            ) -> Result<Vec<StoredEnvelope>, vci_store::StoreError> {
+                self.inner.remove(doomed)
+            }
+            fn remove_manifests(&self, roots: &[&str]) -> Result<usize, vci_store::StoreError> {
+                self.inner.remove_manifests(roots)
+            }
+        }
+
+        // 260 referenced roots + 1 missing referenced root + 1 compact base +
+        // 2 unreferenced roots -> chunks as [250, 11] with zero single-root
+        // `manifest()` calls.
+        let root_hex = |n: u32| format!("{n:064x}");
+        let base_root = root_hex(900);
+        let orphan_a = root_hex(901);
+        let orphan_b = root_hex(902);
+        let missing_ref = root_hex(903);
+
+        let build_store = |error_root: Option<String>, truncate_batch: bool| {
+            let inner = crate::store::mem::MemStore::new();
+            inner.put_manifest(&base_root, br#"{"v":2}"#).unwrap();
+            inner.put_manifest(&orphan_a, br#"{"v":2}"#).unwrap();
+            inner.put_manifest(&orphan_b, br#"{"v":2}"#).unwrap();
+            for i in 1u32..=260 {
+                let r = root_hex(i);
+                if i == 255 {
+                    let delta = format!(r#"{{"v":2,"base":"{base_root}"}}"#);
+                    inner.put_manifest(&r, delta.as_bytes()).unwrap();
+                } else {
+                    inner.put_manifest(&r, br#"{"v":2}"#).unwrap();
+                }
+            }
+            BatchCountingStore {
+                inner,
+                single_calls: AtomicUsize::new(0),
+                batch_calls: AtomicUsize::new(0),
+                batch_sizes: std::sync::Mutex::new(Vec::new()),
+                error_root,
+                truncate_batch,
+            }
+        };
+
+        let mut referenced: BTreeSet<String> = (1u32..=260).map(root_hex).collect();
+        referenced.insert(missing_ref);
+        let s = build_store(None, false);
+        let planned = plan_manifest_removals(&s, Some(referenced.clone()), "")
+            .unwrap()
+            .expect("missing manifest must not fail closed");
+        assert_eq!(s.single_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(s.batch_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*s.batch_sizes.lock().unwrap(), vec![250, 11]);
+        assert_eq!(planned, vec![orphan_a.clone(), orphan_b.clone()]);
+
+        // Fail-closed: an unreadable manifest in chunk 2 stops all removals.
+        let s_err = build_store(Some(root_hex(255)), false);
+        let planned = plan_manifest_removals(&s_err, Some(referenced.clone()), "").unwrap();
+        assert_eq!(s_err.single_calls.load(Ordering::SeqCst), 0);
+        assert!(planned.is_none(), "unreadable manifest must fail closed");
+
+        // Fail-closed: corrupted JSON manifest stops all removals.
+        let s_bad = build_store(None, false);
+        s_bad
+            .inner
+            .put_manifest(&root_hex(12), b"not-json")
+            .unwrap();
+        let planned = plan_manifest_removals(&s_bad, Some(referenced.clone()), "").unwrap();
+        assert!(planned.is_none(), "corrupt manifest must fail closed");
+
+        // Fail-closed: short batch length stops all removals.
+        let s_short = build_store(None, true);
+        let planned = plan_manifest_removals(&s_short, Some(referenced), "").unwrap();
+        assert!(planned.is_none(), "short batch response must fail closed");
     }
 
     #[test]

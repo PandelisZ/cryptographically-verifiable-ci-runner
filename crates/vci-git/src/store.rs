@@ -1666,7 +1666,7 @@ impl AttestationStore for GitMetaStore {
     }
 
     fn manifests(&self, roots: &[&str]) -> Result<Vec<Option<StoredManifest>>, StoreError> {
-        self.with_reader(|r| roots.iter().map(|root| r.manifest(root)).collect())
+        self.with_reader(|r| r.manifests_batch(roots))
     }
 
     /// vci's supersession clean-up as it was (`drop_orphan_manifests`):
