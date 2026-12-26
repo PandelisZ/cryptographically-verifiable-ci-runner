@@ -133,10 +133,15 @@ pub fn declare_with(
     bundle_gemfile: Option<&str>,
     var: &dyn Fn(&str) -> Option<String>,
 ) -> Declared {
+    #[cfg(unix)]
+    let project_snap = crate::global::cached_dir_snapshot(project_dir.as_std_path());
     let redirected = mise_redirected(var);
     let (ruby, mise_env) = match &redirected {
         Err(e) => (Err(e.clone()), Err(e.clone())),
         Ok(()) => {
+            #[cfg(unix)]
+            let found = declared_ruby_and_mise_env(root, project_dir, project_snap.as_ref());
+            #[cfg(not(unix))]
             let found = declared_ruby_and_mise_env(root, project_dir);
             (
                 found.ruby.and_then(|r| ruby_from_env(r, var)),
@@ -144,6 +149,28 @@ pub fn declare_with(
             )
         }
     };
+    #[cfg(unix)]
+    let config_dir = project_dir.join("config");
+    #[cfg(unix)]
+    let rails_app =
+        match crate::global::cached_dir_entry_if_loaded(config_dir.as_std_path(), "environment.rb")
+        {
+            Some(Some(crate::global::EntryKind::RegularFile)) => true,
+            Some(Some(crate::global::EntryKind::Directory) | None) => false,
+            _ => config_dir.join("environment.rb").is_file(),
+        };
+    #[cfg(not(unix))]
+    let rails_app = project_dir.join("config/environment.rb").is_file();
+
+    #[cfg(unix)]
+    let db_env =
+        match crate::global::cached_dir_entry_if_loaded(config_dir.as_std_path(), "database.yml") {
+            Some(None) => Ok(Vec::new()),
+            _ => database_env(project_dir),
+        };
+    #[cfg(not(unix))]
+    let db_env = database_env(project_dir);
+
     Declared {
         ruby,
         mise_env,
@@ -151,11 +178,14 @@ pub fn declare_with(
             Some(g) => Err(format!(
                 "BUNDLE_GEMFILE is set ({g}): the early plan reads only the project's own lockfile"
             )),
+            #[cfg(unix)]
+            None => read_lockfile(project_dir, project_snap.as_ref()),
+            #[cfg(not(unix))]
             None => read_lockfile(project_dir),
         },
         collector: collector_version(project_dir),
-        rails_app: project_dir.join("config/environment.rb").is_file(),
-        db_env: database_env(project_dir),
+        rails_app,
+        db_env,
     }
 }
 
@@ -354,12 +384,23 @@ struct RubyAndMiseEnv {
 /// and mise `[env]` keys from the same stat-validated directory listings, UTF-8
 /// file reads, and parsed mise TOML tables. Preserves independent error
 /// semantics for each result.
-fn declared_ruby_and_mise_env(root: &Utf8Path, project_dir: &Utf8Path) -> RubyAndMiseEnv {
+fn declared_ruby_and_mise_env(
+    root: &Utf8Path,
+    project_dir: &Utf8Path,
+    #[cfg(unix)] project_snap: Option<&crate::global::DirSnapshot>,
+) -> RubyAndMiseEnv {
     let mut ruby_found: Result<Vec<(String, String)>, String> = Ok(Vec::new());
     let mut mise_out: Result<Vec<(String, String)>, String> = Ok(Vec::new());
     let mut dir = Some(project_dir);
     while let Some(d) = dir {
-        let files = match version_files_with_kind_in(d) {
+        #[cfg(unix)]
+        let files_res = version_files_with_kind_in_with_snap(
+            d,
+            if d == project_dir { project_snap } else { None },
+        );
+        #[cfg(not(unix))]
+        let files_res = version_files_with_kind_in(d);
+        let files = match files_res {
             Ok(fs) => fs,
             Err(e) => {
                 if ruby_found.is_ok() {
@@ -474,18 +515,42 @@ fn mise_file_name(n: &str) -> bool {
 /// pairs so callers can skip redundant `stat` calls when `global::dir_stat_cache`
 /// already proved the entry is a regular file. An error when a directory
 /// cannot be listed or holds too many entries.
+#[cfg_attr(unix, allow(dead_code))]
 fn version_files_with_kind_in(dir: &Utf8Path) -> Result<Vec<(Utf8PathBuf, bool)>, String> {
-    let mut out: Vec<(Utf8PathBuf, bool)> = Vec::new();
     #[cfg(unix)]
-    let root_snap = crate::global::cached_dir_snapshot(dir.as_std_path())
-        .filter(|s| s.keys().all(|k| k.to_str().is_some()));
+    {
+        version_files_with_kind_in_with_snap(dir, None)
+    }
     #[cfg(not(unix))]
-    let root_snap: Option<()> = None;
+    {
+        let mut out: Vec<(Utf8PathBuf, bool)> = Vec::new();
+        out.extend(RUBY_VERSION_FILES.iter().map(|n| (dir.join(n), false)));
+        for d in [dir.to_owned(), dir.join(".config")] {
+            collect_mise_files_direct(&d, &mut out)?;
+        }
+        for sub in MISE_CONFIG_DIRS {
+            let mut sub_files = Vec::new();
+            collect_toml_under(&dir.join(sub), &mut sub_files)?;
+            sub_files.sort();
+            out.extend(sub_files.into_iter().map(|p| (p, true)));
+        }
+        Ok(out)
+    }
+}
 
-    #[cfg(unix)]
+#[cfg(unix)]
+fn version_files_with_kind_in_with_snap(
+    dir: &Utf8Path,
+    preloaded_snap: Option<&crate::global::DirSnapshot>,
+) -> Result<Vec<(Utf8PathBuf, bool)>, String> {
+    let mut out: Vec<(Utf8PathBuf, bool)> = Vec::new();
+    let root_snap = preloaded_snap
+        .cloned()
+        .or_else(|| crate::global::cached_dir_snapshot(dir.as_std_path()))
+        .filter(|s| s.keys().all(|k| k.to_str().is_some()));
+
     let mut config_snap: Option<crate::global::DirSnapshot> = None;
 
-    #[cfg(unix)]
     if let Some(ref snap) = root_snap {
         for n in RUBY_VERSION_FILES {
             match snap.get(std::ffi::OsStr::new(n)) {
@@ -953,9 +1018,22 @@ pub fn declared_ruby(root: &Utf8Path, project_dir: &Utf8Path) -> Result<Declared
     })
 }
 
-fn lockfile_name(project_dir: &Utf8Path) -> &'static str {
+fn lockfile_name(
+    project_dir: &Utf8Path,
+    #[cfg(unix)] project_snap: Option<&crate::global::DirSnapshot>,
+) -> &'static str {
     #[cfg(unix)]
-    if let Some(snap) = crate::global::cached_dir_snapshot(project_dir.as_std_path()) {
+    let loaded_snap;
+    #[cfg(unix)]
+    let snap = match project_snap {
+        Some(s) => Some(s),
+        None => {
+            loaded_snap = crate::global::cached_dir_snapshot(project_dir.as_std_path());
+            loaded_snap.as_ref()
+        }
+    };
+    #[cfg(unix)]
+    if let Some(snap) = snap {
         let gemfile_is_file = match snap.get(std::ffi::OsStr::new("Gemfile")) {
             Some(crate::global::EntryKind::RegularFile) => true,
             Some(crate::global::EntryKind::Other) => project_dir.join("Gemfile").is_file(),
@@ -984,7 +1062,13 @@ fn lockfile_name(project_dir: &Utf8Path) -> &'static str {
 
 /// The project's lockfile (`Gemfile.lock`, or `gems.locked` beside a
 /// `gems.rb` without a `Gemfile`), parsed.
-fn read_lockfile(project_dir: &Utf8Path) -> Result<Lockfile, String> {
+fn read_lockfile(
+    project_dir: &Utf8Path,
+    #[cfg(unix)] project_snap: Option<&crate::global::DirSnapshot>,
+) -> Result<Lockfile, String> {
+    #[cfg(unix)]
+    let name = lockfile_name(project_dir, project_snap);
+    #[cfg(not(unix))]
     let name = lockfile_name(project_dir);
     let path = project_dir.join(name);
     early_cache::read_lockfile(&path, name)
@@ -1088,7 +1172,8 @@ mod early_cache {
     use super::{Lockfile, erb_env, parse_collector_version, parse_lockfile};
     use crate::externals::file_cache::{
         FileFingerprint, Singleflight, evict_shared_utf8, lookup_shared_utf8_with_fp,
-        normalized_path_cow, now_unix_secs, read_file_to_string_sized, store_shared_utf8,
+        normalized_path_cow, now_unix_secs, read_file_to_string_sized, read_regular_file_direct,
+        store_shared_utf8,
     };
 
     const MAX_EARLY_CACHE_ENTRIES: usize = 128;
@@ -1139,13 +1224,58 @@ mod early_cache {
     ) -> Result<Lockfile, String> {
         let std_path = path.as_std_path();
         let norm = normalized_path_cow(std_path);
-        let meta = match std::fs::metadata(std_path) {
+        let has_mem_entry = lockfile_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(norm.as_ref()));
+        if !has_mem_entry {
+            match read_regular_file_direct(std_path) {
+                Ok((open_meta, text)) => {
+                    let open_fp = FileFingerprint::from_meta(&open_meta);
+                    let parsed = parse_lockfile(&text).map_err(|e| format!("{name}: {e}"))?;
+                    if !open_fp.is_racy(now_sec) {
+                        store_shared_utf8(norm.as_ref(), open_fp, Arc::from(text), now_sec);
+                        if let Ok(mut g) = lockfile_cache().write() {
+                            if g.len() >= MAX_EARLY_CACHE_ENTRIES && !g.contains_key(norm.as_ref())
+                            {
+                                g.clear();
+                            }
+                            g.insert(norm.to_path_buf(), (open_fp, Arc::new(parsed.clone())));
+                        }
+                    } else {
+                        evict_shared_utf8(norm.as_ref());
+                    }
+                    return Ok(parsed);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    evict_shared_utf8(norm.as_ref());
+                    return Err(format!("{name}: {e}"));
+                }
+                Err(_) => {
+                    // Symlink (`ELOOP`), non-regular file, or other error: fall
+                    // through to `symlink_metadata` / `metadata`.
+                }
+            }
+        }
+        let lmeta = match std::fs::symlink_metadata(std_path) {
             Ok(m) => m,
             Err(e) => {
                 evict_if_present(lockfile_cache(), norm.as_ref());
                 evict_shared_utf8(norm.as_ref());
                 return Err(format!("{name}: {e}"));
             }
+        };
+        let meta = if lmeta.file_type().is_symlink() {
+            match std::fs::metadata(std_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    evict_if_present(lockfile_cache(), norm.as_ref());
+                    evict_shared_utf8(norm.as_ref());
+                    return Err(format!("{name}: {e}"));
+                }
+            }
+        } else {
+            lmeta
         };
         if !meta.file_type().is_file() {
             evict_if_present(lockfile_cache(), norm.as_ref());
@@ -1212,13 +1342,53 @@ mod early_cache {
     ) -> Result<String, String> {
         let std_path = path.as_std_path();
         let norm = normalized_path_cow(std_path);
-        let meta = match std::fs::metadata(std_path) {
+        let has_mem_entry = collector_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(norm.as_ref()));
+        if !has_mem_entry {
+            match read_regular_file_direct(std_path) {
+                Ok((open_meta, text)) => {
+                    let open_fp = FileFingerprint::from_meta(&open_meta);
+                    let ver: Arc<str> = Arc::from(parse_collector_version(&text, dir)?);
+                    if !open_fp.is_racy(now_sec)
+                        && let Ok(mut g) = collector_cache().write()
+                    {
+                        if g.len() >= MAX_EARLY_CACHE_ENTRIES && !g.contains_key(norm.as_ref()) {
+                            g.clear();
+                        }
+                        g.insert(norm.to_path_buf(), (open_fp, Arc::clone(&ver)));
+                    }
+                    return Ok(ver.to_string());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!("{dir}/vci_collector.rb: {e}"));
+                }
+                Err(_) => {
+                    // Symlink (`ELOOP`), non-regular file, or other error: fall
+                    // through to `symlink_metadata` / `metadata`.
+                }
+            }
+        }
+        let lmeta = match std::fs::symlink_metadata(std_path) {
             Ok(m) => m,
             Err(e) => {
                 evict_if_present(collector_cache(), norm.as_ref());
                 evict_shared_utf8(norm.as_ref());
                 return Err(format!("{dir}/vci_collector.rb: {e}"));
             }
+        };
+        let meta = if lmeta.file_type().is_symlink() {
+            match std::fs::metadata(std_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    evict_if_present(collector_cache(), norm.as_ref());
+                    evict_shared_utf8(norm.as_ref());
+                    return Err(format!("{dir}/vci_collector.rb: {e}"));
+                }
+            }
+        } else {
+            lmeta
         };
         if !meta.file_type().is_file() {
             evict_if_present(collector_cache(), norm.as_ref());
@@ -1295,7 +1465,40 @@ mod early_cache {
     ) -> Result<Vec<String>, String> {
         let std_path = path.as_std_path();
         let norm = normalized_path_cow(std_path);
-        let meta = match std::fs::metadata(std_path) {
+        let has_mem_entry = db_env_cache()
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(norm.as_ref()));
+        if !has_mem_entry {
+            match read_regular_file_direct(std_path) {
+                Ok((open_meta, text)) => {
+                    let open_fp = FileFingerprint::from_meta(&open_meta);
+                    let vars = erb_env(&text).map_err(|e| format!("config/database.yml: {e}"))?;
+                    if !open_fp.is_racy(now_sec) {
+                        store_shared_utf8(norm.as_ref(), open_fp, Arc::from(text), now_sec);
+                        if let Ok(mut g) = db_env_cache().write() {
+                            if g.len() >= MAX_EARLY_CACHE_ENTRIES && !g.contains_key(norm.as_ref())
+                            {
+                                g.clear();
+                            }
+                            g.insert(norm.to_path_buf(), (open_fp, Arc::from(vars.as_slice())));
+                        }
+                    } else {
+                        evict_shared_utf8(norm.as_ref());
+                    }
+                    return Ok(vars);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    evict_shared_utf8(norm.as_ref());
+                    return Ok(Vec::new());
+                }
+                Err(_) => {
+                    // Symlink (`ELOOP`), non-regular file, or other error: fall
+                    // through to `symlink_metadata` / `metadata`.
+                }
+            }
+        }
+        let lmeta = match std::fs::symlink_metadata(std_path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 evict_if_present(db_env_cache(), norm.as_ref());
@@ -1307,6 +1510,23 @@ mod early_cache {
                 evict_shared_utf8(norm.as_ref());
                 return Err(format!("config/database.yml: {e}"));
             }
+        };
+        let meta = if lmeta.file_type().is_symlink() {
+            match std::fs::metadata(std_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    evict_if_present(db_env_cache(), norm.as_ref());
+                    evict_shared_utf8(norm.as_ref());
+                    return Ok(Vec::new());
+                }
+                Err(e) => {
+                    evict_if_present(db_env_cache(), norm.as_ref());
+                    evict_shared_utf8(norm.as_ref());
+                    return Err(format!("config/database.yml: {e}"));
+                }
+            }
+        } else {
+            lmeta
         };
         if !meta.file_type().is_file() {
             evict_if_present(db_env_cache(), norm.as_ref());
