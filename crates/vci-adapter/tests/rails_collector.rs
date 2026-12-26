@@ -173,21 +173,59 @@ fn rails_probe_script_xdg_cache_and_concurrent_light_probe_parity() {
         (h_rails.join().unwrap(), h_rspec.join().unwrap())
     });
 
+    let base_ruby_dir = xdg.join("vci/rails-base-ruby-v1");
     let probe_script_dir = xdg.join("vci/rails-probe-script-v1");
+    let has_base_ruby =
+        base_ruby_dir.is_dir() && std::fs::read_dir(&base_ruby_dir).unwrap().next().is_some();
+    let has_probe_script = probe_script_dir.is_dir()
+        && std::fs::read_dir(&probe_script_dir)
+            .unwrap()
+            .next()
+            .is_some();
+    // Cold base-Ruby owner coalesces `probe_script` inside `rails-base-ruby-v1`
+    // (avoiding a separate `rails-probe-script-v1` file); when another test in
+    // this process already warmed the in-process base-Ruby singleflight, the
+    // standalone `rails-probe-script-v1` fallback is written instead.
     assert!(
-        probe_script_dir.is_dir()
-            && std::fs::read_dir(&probe_script_dir)
-                .unwrap()
-                .next()
-                .is_some(),
-        "expected rails-probe-script-v1 XDG entry after cold probe"
+        has_base_ruby || has_probe_script,
+        "expected coalesced rails-base-ruby-v1 or standalone rails-probe-script-v1 XDG entry after cold probe"
     );
+    if has_base_ruby {
+        let first = std::fs::read_dir(&base_ruby_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(
+            envelope
+                .get("payload")
+                .and_then(|v| v.as_str())
+                .expect("expected checked-cache payload"),
+        )
+        .unwrap();
+        assert!(
+            entry.get("probe_script").is_some_and(|v| !v.is_null()),
+            "expected coalesced probe_script inside rails-base-ruby-v1"
+        );
+        assert!(
+            !has_probe_script,
+            "expected zero standalone rails-probe-script-v1 files when coalesced into rails-base-ruby-v1"
+        );
+    }
 
-    // 2) Delete all other XDG buckets so only `rails-probe-script-v1` is warm,
-    //    and verify a fresh probe produces identical tool versions.
+    // 2) Delete `rails-light-v3` so only the probe-script / base-ruby bucket is
+    //    warm, and verify a fresh probe produces identical tool versions.
+    let keep_bucket = if has_base_ruby {
+        "rails-base-ruby-v1"
+    } else {
+        "rails-probe-script-v1"
+    };
     for entry in std::fs::read_dir(xdg.join("vci")).unwrap() {
         let p = entry.unwrap().path();
-        if p.file_name().and_then(|n| n.to_str()) != Some("rails-probe-script-v1") {
+        if p.file_name().and_then(|n| n.to_str()) != Some(keep_bucket) {
             let _ = std::fs::remove_dir_all(&p);
         }
     }
@@ -334,28 +372,62 @@ fn colocated_rails_rspec_ld_cache_rbconfig_xdg_and_spec_walk_parity() {
     // Wait >1s so newly written XDG entries are strictly non-racy.
     std::thread::sleep(std::time::Duration::from_millis(1_100));
 
+    let base_ruby_bucket = xdg.join("vci/rails-base-ruby-v1");
     let ld_bucket = xdg.join("vci/rails-ld-cache-v1");
     let rbcfg_bucket = xdg.join("vci/rails-rbconfig-v1");
+    let probe_script_bucket = xdg.join("vci/rails-probe-script-v1");
     // When this test owned the process-wide base-Ruby singleflight (always true
     // when run standalone, and true for whichever parallel test wins the cold
-    // flight), `rails-ld-cache-v1` and `rails-rbconfig-v1` must both be written.
-    if xdg.join("vci/rails-base-ruby-v1").is_dir() {
+    // flight), `ld_so_cache`, `rbconfig_extracted`, and `probe_script` must be
+    // coalesced inside `rails-base-ruby-v1` with zero standalone sub-bucket
+    // file writes.
+    if base_ruby_bucket.is_dir() {
+        let first = std::fs::read_dir(&base_ruby_bucket)
+            .unwrap()
+            .next()
+            .expect("expected rails-base-ruby-v1 entry")
+            .unwrap()
+            .path();
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(
+            envelope
+                .get("payload")
+                .and_then(|v| v.as_str())
+                .expect("expected checked-cache payload"),
+        )
+        .unwrap();
         assert!(
-            ld_bucket.is_dir() && std::fs::read_dir(&ld_bucket).unwrap().next().is_some(),
-            "expected rails-ld-cache-v1 XDG entry alongside rails-base-ruby-v1"
+            entry.get("ld_so_cache").is_some_and(|v| !v.is_null()),
+            "expected coalesced ld_so_cache inside rails-base-ruby-v1"
         );
         assert!(
-            rbcfg_bucket.is_dir() && std::fs::read_dir(&rbcfg_bucket).unwrap().next().is_some(),
-            "expected rails-rbconfig-v1 XDG entry alongside rails-base-ruby-v1"
+            entry
+                .get("rbconfig_extracted")
+                .is_some_and(|v| !v.is_null()),
+            "expected coalesced rbconfig_extracted inside rails-base-ruby-v1"
+        );
+        assert!(
+            !ld_bucket.is_dir(),
+            "expected no standalone rails-ld-cache-v1 dir when coalesced into rails-base-ruby-v1"
+        );
+        assert!(
+            !rbcfg_bucket.is_dir(),
+            "expected no standalone rails-rbconfig-v1 dir when coalesced into rails-base-ruby-v1"
+        );
+        assert!(
+            !probe_script_bucket.is_dir(),
+            "expected no standalone rails-probe-script-v1 dir when coalesced into rails-base-ruby-v1"
         );
     }
 
-    // 2) Keep ONLY `rails-ld-cache-v1` and `rails-rbconfig-v1` warm, drop all
-    //    higher-level buckets, and verify exact ToolVersions parity.
+    // 2) Keep ONLY the coalesced `rails-base-ruby-v1` bucket (drop
+    //    `rails-light-v3` and any other buckets) and verify exact ToolVersions
+    //    parity.
     for entry in std::fs::read_dir(xdg.join("vci")).unwrap() {
         let p = entry.unwrap().path();
         let name = p.file_name().and_then(|n| n.to_str());
-        if name != Some("rails-ld-cache-v1") && name != Some("rails-rbconfig-v1") {
+        if name != Some("rails-base-ruby-v1") {
             let _ = std::fs::remove_dir_all(&p);
         }
     }

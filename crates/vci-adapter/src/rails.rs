@@ -52,9 +52,9 @@ use crate::cache_util::{
     find_git_repo_with_raw_root, stat_fingerprint_from_meta,
 };
 use crate::pytest::{
-    OneRun, StatFingerprint, env_var_pub, hash_env_matching, hash_optional_file,
-    hash_required_file, per_file_jobs, probe_cache_disabled, read_checked_cache, stat_fingerprint,
-    write_checked_cache,
+    NativeBinaryIdentity, OneRun, StatFingerprint, env_var_pub, hash_env_matching,
+    hash_optional_file, hash_required_file, per_file_jobs, probe_cache_disabled,
+    read_checked_cache, stat_fingerprint, write_checked_cache,
 };
 use crate::rails_probe::{
     DirectProbeData, PendingProbeScriptCache, PreparedDirectInputs, ProbeScriptMeta,
@@ -64,12 +64,13 @@ use crate::rails_probe::{
     collect_relocatable_tracked_files_blake3_with_roots_hint_and_witnesses,
     collect_relocatable_tracked_files_parallel_with_roots,
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
-    hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy, rails_xdg_cache_dirs,
-    rails_xdg_cache_roots_for_git_repo, read_probe_script_meta_cached,
-    read_probe_script_meta_cached_with_roots, read_regular_file_with_stat,
-    read_regular_file_with_stat_or_missing, read_shared_optional_file_cached,
-    resolve_ruby_native_executable, ruby_native_executable_is_in_flight,
-    stat_fingerprints_batch_inflight, verify_paths_exist_batched,
+    hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy,
+    probe_script_meta_is_in_flight, rails_xdg_cache_dirs, rails_xdg_cache_roots_for_git_repo,
+    read_probe_script_meta_cached, read_probe_script_meta_cached_with_roots_for_ruby,
+    read_regular_file_with_stat, read_regular_file_with_stat_or_missing,
+    read_shared_optional_file_cached, resolve_ruby_native_executable,
+    ruby_native_executable_is_in_flight, stat_fingerprints_batch_inflight,
+    try_deposit_coalesced_probe_script_for_ruby, verify_paths_exist_batched,
     verify_relocatable_tracked_files_parallel,
 };
 use crate::vitest::{apply_env, describe};
@@ -716,11 +717,12 @@ pub struct RailsAdapter {
     /// A boot started ahead of time ([`Adapter::start_native_externals`]),
     /// taken by the first probe of the booted application.
     started: std::sync::Mutex<Option<StartedProbe>>,
-    /// Off-critical-path cache write threads (`rails-base-ruby-v1` and
-    /// `rails-light-v3`) joined cleanly in [`Drop`] so `vci plan`'s
-    /// `resolve_toolchain` critical path never blocks on SHA-256 / atomic disk
-    /// writes while preventing temp-file leaks on exit.
-    pending_cache_writes: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// Highest sequence number enqueued on the shared lazy `"vci-rails-cache"`
+    /// background worker thread (`0` if none), awaited in [`Drop`] so `vci plan`'s
+    /// `resolve_toolchain` critical path never blocks on atomic disk writes
+    /// while preventing temp-file leaks on exit and avoiding spawning one OS
+    /// thread per sibling `rails`/`rspec` project.
+    pending_cache_write_seq: std::sync::atomic::AtomicU64,
     /// Adapter-local stat-validated lockfile bytes shared between `detect_mode`
     /// (`rspec_in_lockfile`) and `hash_light_probe_inputs_for` to avoid reading
     /// `Gemfile.lock` twice on the same adapter.
@@ -742,6 +744,86 @@ pub struct RailsAdapter {
     /// Per-adapter stat-validated optional-file byte cache for repeated
     /// light-probe input hashing within the same adapter instance.
     optional_file_cache: std::sync::Mutex<OptionalFileCache>,
+}
+
+type RailsCacheWriteJob = (u64, Box<dyn FnOnce() + Send>);
+
+#[derive(Default)]
+struct RailsCacheWriterState {
+    queue: std::collections::VecDeque<RailsCacheWriteJob>,
+    next_seq: u64,
+    completed_seq: u64,
+    worker_started: bool,
+}
+
+struct RailsCacheWriter {
+    state: std::sync::Mutex<RailsCacheWriterState>,
+    work_cv: std::sync::Condvar,
+    done_cv: std::sync::Condvar,
+}
+
+fn rails_cache_writer() -> &'static RailsCacheWriter {
+    static WRITER: OnceLock<RailsCacheWriter> = OnceLock::new();
+    WRITER.get_or_init(|| RailsCacheWriter {
+        state: std::sync::Mutex::new(RailsCacheWriterState::default()),
+        work_cv: std::sync::Condvar::new(),
+        done_cv: std::sync::Condvar::new(),
+    })
+}
+
+fn enqueue_rails_cache_write(work: impl FnOnce() + Send + 'static) -> Option<u64> {
+    let writer = rails_cache_writer();
+    let mut boxed: Option<Box<dyn FnOnce() + Send>> = Some(Box::new(work));
+    let mut st = writer.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !st.worker_started {
+        let spawned = std::thread::Builder::new()
+            .name("vci-rails-cache".into())
+            .spawn(move || {
+                let w = rails_cache_writer();
+                loop {
+                    let job = {
+                        let mut g = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while g.queue.is_empty() {
+                            g = w.work_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                        g.queue.pop_front()
+                    };
+                    if let Some((seq, task)) = job {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                        let mut g = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if seq > g.completed_seq {
+                            g.completed_seq = seq;
+                        }
+                        w.done_cv.notify_all();
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => st.worker_started = true,
+            Err(_) => {
+                drop(st);
+                if let Some(task) = boxed.take() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                }
+                return None;
+            }
+        }
+    }
+    st.next_seq = st.next_seq.saturating_add(1);
+    let seq = st.next_seq;
+    if let Some(task) = boxed.take() {
+        st.queue.push_back((seq, task));
+        writer.work_cv.notify_one();
+    }
+    Some(seq)
+}
+
+fn wait_for_rails_cache_write(target_seq: u64) {
+    let writer = rails_cache_writer();
+    let mut st = writer.state.lock().unwrap_or_else(|e| e.into_inner());
+    while st.completed_seq < target_seq {
+        st = writer.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 impl Drop for RailsAdapter {
@@ -840,7 +922,36 @@ fn canonicalize_utf8_with_known_canonical_ancestor(
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if let Some(canon) = canonicalize_dir_via_proc_self_fd(path) {
+        return Ok(canon);
+    }
     canonicalize_utf8_cached(path)
+}
+
+#[cfg(target_os = "linux")]
+fn canonicalize_dir_via_proc_self_fd(path: &Utf8Path) -> Option<Utf8PathBuf> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path.as_std_path())
+        .ok()?;
+    let link = std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()?;
+    let s = link.to_str()?;
+    if !s.starts_with('/') || s.ends_with(" (deleted)") {
+        return None;
+    }
+    Some(Utf8PathBuf::from(s))
+}
+
+static EXPLICIT_COLLECTOR_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn explicit_collector_is_in_flight() -> bool {
+    EXPLICIT_COLLECTOR_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0
 }
 
 /// (both `$VCI_RUBY_COLLECTOR` and `RailsAdapter::with_collector`) so
@@ -870,6 +981,11 @@ fn resolve_explicit_collector_dir(
         done: bool,
     }
     impl ExplicitCollectorGuard {
+        fn new(slot: ExplicitCollectorSlot) -> Self {
+            EXPLICIT_COLLECTOR_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Self { slot, done: false }
+        }
+
         fn complete(mut self, canon: Option<Utf8PathBuf>) {
             let (lock, cv) = &*self.slot;
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -877,6 +993,7 @@ fn resolve_explicit_collector_dir(
                 Some(c) => ExplicitCollectorFlight::Ready(c),
                 None => ExplicitCollectorFlight::Failed,
             };
+            EXPLICIT_COLLECTOR_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             cv.notify_all();
             self.done = true;
         }
@@ -890,6 +1007,7 @@ fn resolve_explicit_collector_dir(
                     *st = ExplicitCollectorFlight::Failed;
                     cv.notify_all();
                 }
+                EXPLICIT_COLLECTOR_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             }
         }
     }
@@ -982,7 +1100,7 @@ fn resolve_explicit_collector_dir(
             .map_err(|e| AdapterError::NotFound(canon_err(e)));
     }
 
-    let guard = ExplicitCollectorGuard { slot, done: false };
+    let guard = ExplicitCollectorGuard::new(slot);
     let p = resolve_path()?;
     if !collector_ok(&p) {
         guard.complete(None);
@@ -1237,7 +1355,7 @@ impl RailsAdapter {
             probe: OnceLock::new(),
             boot_checked: OnceLock::new(),
             started: std::sync::Mutex::new(None),
-            pending_cache_writes: std::sync::Mutex::new(Vec::new()),
+            pending_cache_write_seq: std::sync::atomic::AtomicU64::new(0),
             lockfile_cache: std::sync::Mutex::new(None),
             config_candidates_minitest: OnceLock::new(),
             config_candidates_rspec: OnceLock::new(),
@@ -1372,35 +1490,18 @@ impl RailsAdapter {
     }
 
     fn spawn_cache_write(&self, work: impl FnOnce() + Send + 'static) {
-        match std::thread::Builder::new()
-            .name("vci-rails-cache".into())
-            .spawn(work)
-        {
-            Ok(handle) => {
-                if let Ok(mut pending) = self.pending_cache_writes.lock() {
-                    pending.push(handle);
-                } else {
-                    let _ = handle.join();
-                }
-            }
-            Err(_) => {
-                // Thread spawn failed (e.g. OS thread limit): write inline so
-                // cache persistence stays best-effort and never drops silently.
-                // Note: `work` was moved into `spawn`, so Err gives no closure back.
-            }
+        if let Some(seq) = enqueue_rails_cache_write(work) {
+            self.pending_cache_write_seq
+                .fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
         }
     }
 
     fn join_pending_cache_writes(&self) {
-        let handles = {
-            let mut guard = self
-                .pending_cache_writes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard)
-        };
-        for handle in handles {
-            let _ = handle.join();
+        let target = self
+            .pending_cache_write_seq
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        if target > 0 {
+            wait_for_rails_cache_write(target);
         }
     }
 
@@ -1824,11 +1925,13 @@ impl RailsAdapter {
     /// issues a separate `is_file()` `statx` before `read_probe_file_cached`.
     /// Return the path to `vci_probe.rb` (falling back to `vci_collector.rb`)
     /// along with its stat-validated `(size, blake3, collector_version)` metadata
-    /// from `rails-probe-script-v1` (skipping the ~30 KiB file read on warm XDG
-    /// hits) and any deferred background XDG cache write.
+    /// from the coalesced `rails-base-ruby-v1` entry or legacy
+    /// `rails-probe-script-v1` (skipping the ~30 KiB file read on warm XDG hits)
+    /// and any deferred background XDG cache write.
     fn light_probe_file_with_cached_meta(
         &self,
         cache_roots: Option<&RailsExternalCacheRoots>,
+        ruby_bin: Option<&NativeBinaryIdentity>,
     ) -> Result<
         (
             Utf8PathBuf,
@@ -1839,9 +1942,11 @@ impl RailsAdapter {
     > {
         let collector = self.collector_file()?;
         let helper = collector.with_file_name(RUBY_PROBE_FILE);
-        if let Some((meta, pending)) =
-            read_probe_script_meta_cached_with_roots(helper.as_std_path(), cache_roots)
-        {
+        if let Some((meta, pending)) = read_probe_script_meta_cached_with_roots_for_ruby(
+            helper.as_std_path(),
+            cache_roots,
+            ruby_bin,
+        ) {
             Ok((helper, Some(meta), pending))
         } else {
             Ok((collector, None, None))
@@ -1852,7 +1957,7 @@ impl RailsAdapter {
     fn light_probe_file_with_cached(
         &self,
     ) -> Result<(Utf8PathBuf, Option<PreloadedProbeFile>), AdapterError> {
-        let (path, meta, _) = self.light_probe_file_with_cached_meta(None)?;
+        let (path, meta, _) = self.light_probe_file_with_cached_meta(None, None)?;
         Ok((path, meta))
     }
 
@@ -1911,11 +2016,18 @@ impl RailsAdapter {
         });
 
         let preloaded_files = (!cache_disabled
-            && (default_collector_is_in_flight() || any_base_ruby_flight_in_flight()))
+            && (default_collector_is_in_flight()
+                || explicit_collector_is_in_flight()
+                || probe_script_meta_is_in_flight()
+                || ruby_native_executable_is_in_flight(&self.ruby, env)
+                || any_base_ruby_flight_in_flight()))
         .then(|| self.read_project_light_files(&gemfile))
         .flatten();
-        let (loaded, preloaded_probe, pending_probe_script_cache) =
-            self.light_probe_file_with_cached_meta(cache_roots.as_deref())?;
+        let preloaded_ruby = (!cache_disabled)
+            .then(|| resolve_ruby_native_executable(&self.ruby, env))
+            .flatten();
+        let (loaded, preloaded_probe, pending_probe_script_cache) = self
+            .light_probe_file_with_cached_meta(cache_roots.as_deref(), preloaded_ruby.as_ref())?;
 
         let mut prepared = self.light_probe_cache_key_with_inputs_for(
             env,
@@ -1926,6 +2038,7 @@ impl RailsAdapter {
             &gemfile,
             project_entries.as_deref(),
             preloaded_files,
+            preloaded_ruby.clone(),
         );
         let (cache_dirs, cache_roots) = if prepared.is_some()
             && let Some(roots) = cache_roots
@@ -2045,21 +2158,42 @@ impl RailsAdapter {
         } else {
             None
         };
+        let (pending_probe_script_cache, pending_sqlite_cache, pending_base_cache) =
+            if let Some(mut base_cache) = pending_base_cache {
+                if base_cache.has_base_payload() {
+                    let probe_rem = pending_probe_script_cache
+                        .and_then(|pc| base_cache.attach_probe_script(pc));
+                    let sqlite_rem =
+                        pending_sqlite_cache.and_then(|sc| base_cache.attach_sqlite_dso(sc));
+                    (probe_rem, sqlite_rem, Some(base_cache))
+                } else {
+                    (
+                        pending_probe_script_cache,
+                        pending_sqlite_cache,
+                        Some(base_cache),
+                    )
+                }
+            } else {
+                let probe_rem = match (pending_probe_script_cache, preloaded_ruby.as_ref()) {
+                    (Some(pc), Some(ruby_bin)) => {
+                        try_deposit_coalesced_probe_script_for_ruby(ruby_bin, pc)
+                    }
+                    (pc, _) => pc,
+                };
+                (probe_rem, pending_sqlite_cache, None)
+            };
+
         if pending_probe_script_cache.is_some()
             || pending_base_cache.is_some()
             || pending_sqlite_cache.is_some()
             || light_write_task.is_some()
         {
             self.spawn_cache_write(move || {
-                if let Some(probe_cache) = pending_probe_script_cache {
-                    probe_cache.write();
-                }
-                if let Some(base_cache) = pending_base_cache {
-                    base_cache.write();
-                }
-                if let Some(sqlite_cache) = pending_sqlite_cache {
-                    sqlite_cache.write();
-                }
+                // Write the per-project `rails-light-v3` file first so any
+                // concurrent sibling project (`rails` / `rspec`) finishing
+                // right behind us can deposit its `sqlite3_dso` / `probe_script`
+                // / `ld_sonames` before `base_cache.write()` atomically sweeps
+                // and persists the single coalesced `rails-base-ruby-v1` file.
                 if let Some((
                     dirs,
                     key,
@@ -2070,14 +2204,11 @@ impl RailsAdapter {
                     payload,
                     deps,
                 )) = light_write_task
+                    && let Some(raw_line) = match payload {
+                        LightWritePayload::Direct(data) => data.to_probe_line(),
+                        LightWritePayload::Raw(line) => Some(line),
+                    }
                 {
-                    let raw_line = match payload {
-                        LightWritePayload::Direct(data) => match data.to_probe_line() {
-                            Some(line) => line,
-                            None => return,
-                        },
-                        LightWritePayload::Raw(line) => line,
-                    };
                     write_rails_light_cache(
                         &dirs,
                         &key,
@@ -2088,6 +2219,15 @@ impl RailsAdapter {
                         &raw_line,
                         &deps,
                     );
+                }
+                if let Some(probe_cache) = pending_probe_script_cache {
+                    probe_cache.write();
+                }
+                if let Some(base_cache) = pending_base_cache {
+                    base_cache.write();
+                }
+                if let Some(sqlite_cache) = pending_sqlite_cache {
+                    sqlite_cache.write();
                 }
             });
         }
@@ -2122,6 +2262,7 @@ impl RailsAdapter {
             &gemfile,
             project_entries.as_deref(),
             None,
+            None,
         )
     }
 
@@ -2138,6 +2279,7 @@ impl RailsAdapter {
         gemfile: &Utf8Path,
         preloaded_project_entries: Option<&HashSet<OsString>>,
         preloaded_files: Option<PreloadedProjectLightFiles>,
+        preloaded_ruby: Option<NativeBinaryIdentity>,
     ) -> Option<PreparedDirectInputs> {
         if probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE") {
             return None;
@@ -2154,7 +2296,14 @@ impl RailsAdapter {
                 db_yml_bytes,
             },
         ) = if let Some(files) = preloaded_files {
-            (resolve_ruby_native_executable(&self.ruby, env)?, files)
+            let ruby_bin = match preloaded_ruby {
+                Some(rb) => rb,
+                None => resolve_ruby_native_executable(&self.ruby, env)?,
+            };
+            (ruby_bin, files)
+        } else if let Some(ruby_bin) = preloaded_ruby {
+            let files = self.read_project_light_files(gemfile)?;
+            (ruby_bin, files)
         } else if ruby_native_executable_is_in_flight(&self.ruby, env)
             || any_base_ruby_flight_in_flight()
         {
@@ -2429,6 +2578,7 @@ impl RailsAdapter {
         gemfile: &Utf8Path,
         project_entries: Option<&HashSet<OsString>>,
         preloaded_files: Option<PreloadedProjectLightFiles>,
+        preloaded_ruby: Option<NativeBinaryIdentity>,
     ) -> Option<(String, PreparedDirectInputs)> {
         let mut h = Sha256::new();
         let inputs = self.hash_light_probe_inputs_for(
@@ -2442,6 +2592,7 @@ impl RailsAdapter {
             gemfile,
             project_entries,
             preloaded_files,
+            preloaded_ruby,
         )?;
         Some((hex::encode(h.finalize()), inputs))
     }
@@ -2464,6 +2615,7 @@ impl RailsAdapter {
             &repo_root,
             &gemfile,
             project_entries.as_deref(),
+            None,
             None,
         )
         .map(|(k, _)| k)
@@ -9225,6 +9377,7 @@ end
             &gemfile,
             entries.as_deref(),
             None,
+            None,
         );
         let pre = adapter.light_probe_cache_key_with_inputs_for(
             &env,
@@ -9235,6 +9388,7 @@ end
             &gemfile,
             entries.as_deref(),
             preloaded_files,
+            None,
         );
         assert_eq!(
             unpre.as_ref().map(|(k, _)| k.as_str()),
