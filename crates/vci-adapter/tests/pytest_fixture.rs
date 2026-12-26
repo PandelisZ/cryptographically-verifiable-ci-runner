@@ -1201,3 +1201,98 @@ fn pytest_adapter_coalesced_elf_and_memo_parity_live() {
         "coalesced pure-Rust ELF probe must match real Python subprocess probe byte-for-byte"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn pytest_adapter_uv_lock_same_tick_invalidation_and_worktree_commondir() {
+    if !uv_available() {
+        return;
+    }
+    let Some((_tmp, dir)) = copy_fixture() else {
+        return;
+    };
+
+    // Set up a linked-worktree `.git` pointer + `commondir` pointing to an
+    // external common git dir so `cache_util::find_git_repo_from_canonical`
+    // and its `commondir` cache are exercised end-to-end.
+    let git_parent = tempfile::tempdir().unwrap();
+    let git_base =
+        Utf8PathBuf::from_path_buf(std::fs::canonicalize(git_parent.path()).unwrap()).unwrap();
+    let common_git_1 = git_base.join("common1.git");
+    let common_git_2 = git_base.join("common2.git");
+    let wt_git = common_git_1.join("worktrees/wt1");
+    std::fs::create_dir_all(&wt_git).unwrap();
+    std::fs::create_dir_all(&common_git_2).unwrap();
+    std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+    std::fs::write(dir.join(".git"), format!("gitdir: {wt_git}\n")).unwrap();
+
+    let blocked_xdg = git_base.join("blocked-xdg");
+    std::fs::create_dir_all(&blocked_xdg).unwrap();
+    std::fs::write(blocked_xdg.join("vci"), b"not-a-dir").unwrap();
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            k != "VIRTUAL_ENV"
+                && k != "XDG_CACHE_HOME"
+                && k != "PYTHONPYCACHEPREFIX"
+                && k != "VCI_PYTEST_PRECOMPILE"
+                && k != "VCI_PYTEST_PROBE_CACHE"
+                && k != "VCI_PROBE_CACHE"
+                && k != "LD_LIBRARY_PATH"
+        })
+        .collect();
+    vars.push(("XDG_CACHE_HOME".into(), blocked_xdg.into_os_string()));
+    let mut vars2 = vars.clone();
+    vars2.push(("PYTHONUTF8".into(), "1".into()));
+    let env = Some(vars);
+    let env2 = Some(vars2);
+
+    let wait_for_dir = |p: &Utf8Path| {
+        for _ in 0..50 {
+            if p.as_std_path().is_dir() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        p.as_std_path().is_dir()
+    };
+
+    let tv1 = adapter(&dir).tool_versions_with_env(&env).unwrap();
+    let tv2 = adapter(&dir).tool_versions_with_env(&env).unwrap();
+    assert_eq!(tv1, tv2);
+    assert!(
+        wait_for_dir(&common_git_1.join("vci")),
+        "worktree commondir must route repo-scoped cache to common_git_1/vci"
+    );
+
+    // Mutate `commondir` to point at `common_git_2` (after > 20 ms so directory
+    // mtime advances) and verify `cache_util`'s commondir cache invalidates and
+    // routes subsequent cache writes to `common_git_2/vci`.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    std::fs::write(wt_git.join("commondir"), format!("{common_git_2}\n")).unwrap();
+    let tv_wt2 = adapter(&dir).tool_versions_with_env(&env2).unwrap();
+    assert_eq!(tv_wt2, tv1);
+    assert!(
+        wait_for_dir(&common_git_2.join("vci")),
+        "mutated commondir must invalidate commondir cache and populate common_git_2/vci"
+    );
+
+    // Same-tick same-length corruption of `uv.lock` must invalidate the probe
+    // cache and `verify_direct_venv` fail-closed rather than serving stale bytes.
+    let lock_path = dir.join("uv.lock");
+    let orig_lock = std::fs::read(&lock_path).unwrap();
+    assert!(orig_lock.len() >= 16);
+    let mut mutated = orig_lock.clone();
+    mutated[0] = b'!';
+    mutated[1] = b'!';
+    std::fs::write(&lock_path, &mutated).unwrap();
+
+    assert!(
+        adapter(&dir).tool_versions_with_env(&env).is_err(),
+        "same-tick same-length uv.lock corruption must invalidate fail-closed"
+    );
+
+    // Restore original `uv.lock` and confirm recovery.
+    std::fs::write(&lock_path, &orig_lock).unwrap();
+    let tv3 = adapter(&dir).tool_versions_with_env(&env).unwrap();
+    assert_eq!(tv3, tv1);
+}
