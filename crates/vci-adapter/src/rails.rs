@@ -60,7 +60,7 @@ use crate::rails_probe::{
     DirectProbeData, PendingProbeScriptCache, PreparedDirectInputs, ProbeScriptMeta,
     RailsExternalCacheRoots, RelocatablePath, RelocatableRoots, RelocatableTrackedFile,
     SqliteTrackedWitness, any_base_ruby_flight_in_flight, collect_relocatable_tracked_file_at,
-    collect_relocatable_tracked_files_blake3_with_roots_hint,
+    collect_relocatable_tracked_files_blake3_with_roots_and_nonsymlink,
     collect_relocatable_tracked_files_blake3_with_roots_hint_and_witnesses,
     collect_relocatable_tracked_files_parallel_with_roots,
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
@@ -4715,22 +4715,45 @@ fn write_rails_light_cache(
     };
     let written_at_sec = current_unix_secs();
     let collect_rel_stats = |paths: &[String],
-                             cached: &BTreeMap<String, StatFingerprint>|
+                             cached: &BTreeMap<String, StatFingerprint>,
+                             is_dir: bool|
      -> Option<Vec<(RelocatablePath, Option<StatFingerprint>)>> {
         let mut out = Vec::with_capacity(paths.len());
+        let proj_path = project_dir.as_std_path();
+        let repo_path = repo_root.as_std_path();
         for p in paths {
-            let rp = if deps.non_symlink_gem_and_spec_paths.contains(p) {
-                RelocatablePath::from_non_symlink_path_with_roots(Path::new(p), &roots)?
+            let path = Path::new(p);
+            let rp = if let Ok(rel) = path.strip_prefix(proj_path) {
+                RelocatablePath::Project(rel.to_str()?.to_owned())
+            } else if repo_path != proj_path
+                && let Ok(rel) = path.strip_prefix(repo_path)
+            {
+                RelocatablePath::Repo(rel.to_str()?.to_owned())
+            } else if deps.non_symlink_gem_and_spec_paths.contains(p) {
+                if is_dir
+                    && deps
+                        .extra_verified_files
+                        .iter()
+                        .any(|ef| ef.starts_with(p.as_str()))
+                {
+                    RelocatablePath::from_non_symlink_dir_with_roots(path, &roots)?
+                } else {
+                    RelocatablePath::from_non_symlink_path_with_roots(path, &roots)?
+                }
             } else {
-                RelocatablePath::from_path_with_roots(Path::new(p), &roots)?
+                RelocatablePath::from_path_with_roots(path, &roots)?
             };
-            // For direct-probe in-repo vendored gems, light_probe depends only
-            // on each gem dir / gemspec existing (any gem whose content is read
-            // — sqlite3.gemspec, sqlite3.rb, sqlite3_native.so, tzinfo-data —
-            // is individually stat+hash tracked in `ext_files` /
-            // `extra_verified_files`). Storing `None` avoids 96–112 per-gem
-            // `statx` calls on both cache write and cache read.
-            let st = if from_direct_probe && rp.is_in_repo() {
+            // For direct-probe gems (both in-repo and external `BUNDLE_PATH` /
+            // `GEM_HOME`), `try_direct_probe` depends only on each gem dir /
+            // gemspec existing with the expected type (any gem whose content is
+            // read — `sqlite3.gemspec`, `sqlite3.rb`, `sqlite3_native.so`,
+            // `tzinfo-data/lib/tzinfo/data.rb` — is individually stat+hash
+            // tracked in `ext_files` / `extra_verified_files`). Storing `None`
+            // unless a stat was already precomputed (e.g. symlink `Other`
+            // entries, `bundler` in `default_gem_dir`, or `sqlite3.gemspec`)
+            // eliminates ~206 redundant `statx` calls on cold cache write AND
+            // ~208 on warm cache read (batched via `read_dir_kinds`).
+            let st = if from_direct_probe && (rp.is_in_repo() || !cached.contains_key(p)) {
                 None
             } else {
                 Some(match cached.get(p) {
@@ -4742,13 +4765,15 @@ fn write_rails_light_cache(
         }
         Some(out)
     };
-    let Some(gem_paths) = collect_rel_stats(&deps.gem_paths, &deps.gem_path_stats) else {
+    let Some(gem_paths) = collect_rel_stats(&deps.gem_paths, &deps.gem_path_stats, true) else {
         return;
     };
-    let Some(spec_files) = collect_rel_stats(&deps.spec_files, &deps.spec_file_stats) else {
+    let Some(spec_files) = collect_rel_stats(&deps.spec_files, &deps.spec_file_stats, false) else {
         return;
     };
     let precomputed_stats = (!deps.precomputed_stats.is_empty()).then_some(&deps.precomputed_stats);
+    let non_symlink_paths = (!deps.non_symlink_gem_and_spec_paths.is_empty())
+        .then_some(&deps.non_symlink_gem_and_spec_paths);
     let (ext_files, extra_verified_files) = if from_direct_probe {
         let ext_items: Vec<(&Path, bool, Option<&str>)> = deps
             .ext_files
@@ -4786,13 +4811,16 @@ fn write_rails_light_cache(
                 )
             })
             .collect();
-        let Some(extra_verified_files) = collect_relocatable_tracked_files_blake3_with_roots_hint(
-            &extra_items,
-            &roots,
-            written_at_sec,
-            precomputed_stats,
-            false,
-        ) else {
+        let Some(extra_verified_files) =
+            collect_relocatable_tracked_files_blake3_with_roots_and_nonsymlink(
+                &extra_items,
+                &roots,
+                written_at_sec,
+                precomputed_stats,
+                non_symlink_paths,
+                false,
+            )
+        else {
             return;
         };
         (ext_files, extra_verified_files)
@@ -9468,5 +9496,139 @@ end
             canonicalize_utf8_with_known_canonical_ancestor(&link_dir, Some(proj.as_path()))
                 .unwrap();
         assert_eq!(got_link, real_target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rails_light_cache_external_bundle_path_direct_probe_verifies_and_invalidates() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(t.path().canonicalize().unwrap()).unwrap();
+        let repo = base.join("repo");
+        let proj = repo.join("demo/rails-app");
+        let ext_vb = base.join("shared-vb/ruby/3.4.0");
+        let cache_dir = base.join("cache");
+        let dirs = vec![cache_dir];
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(ext_vb.join("gems")).unwrap();
+        std::fs::create_dir_all(ext_vb.join("specifications")).unwrap();
+        let gf = proj.join("Gemfile");
+        std::fs::write(&gf, "source 'https://rubygems.org'\n").unwrap();
+
+        let mut gem_paths = Vec::new();
+        let mut spec_files = Vec::new();
+        let mut non_symlink = std::collections::HashSet::new();
+        for i in 0..8 {
+            let gdir = ext_vb.join(format!("gems/gem{i}-1.0.0"));
+            let sfile = ext_vb.join(format!("specifications/gem{i}-1.0.0.gemspec"));
+            std::fs::create_dir_all(&gdir).unwrap();
+            std::fs::write(&sfile, format!("# spec {i}\n")).unwrap();
+            gem_paths.push(gdir.to_string());
+            spec_files.push(sfile.to_string());
+            non_symlink.insert(gdir.to_string());
+            non_symlink.insert(sfile.to_string());
+        }
+        // Add a tracked `extra_verified_files` entry (like `tzinfo-data/lib/tzinfo/data.rb`).
+        let data_rb = ext_vb.join("gems/gem0-1.0.0/lib/tzinfo/data.rb");
+        std::fs::create_dir_all(data_rb.parent().unwrap()).unwrap();
+        std::fs::write(&data_rb, b"module TZInfo; end\n").unwrap();
+        non_symlink.insert(data_rb.to_string());
+
+        // Add a symlinked external gem that retains a precomputed StatFingerprint.
+        let sym_target = base.join("sym-target");
+        std::fs::create_dir_all(&sym_target).unwrap();
+        let sym_spec_target = base.join("sym-target.gemspec");
+        std::fs::write(&sym_spec_target, b"# sym spec v1\n").unwrap();
+        let sym_gem = ext_vb.join("gems/symgem-1.0.0");
+        let sym_spec = ext_vb.join("specifications/symgem-1.0.0.gemspec");
+        symlink(sym_target.as_std_path(), sym_gem.as_std_path()).unwrap();
+        symlink(sym_spec_target.as_std_path(), sym_spec.as_std_path()).unwrap();
+        gem_paths.push(sym_gem.to_string());
+        spec_files.push(sym_spec.to_string());
+        let mut gem_path_stats = BTreeMap::new();
+        let mut spec_file_stats = BTreeMap::new();
+        gem_path_stats.insert(
+            sym_gem.to_string(),
+            stat_fingerprint(sym_gem.as_std_path()).unwrap(),
+        );
+        spec_file_stats.insert(
+            sym_spec.to_string(),
+            stat_fingerprint(sym_spec.as_std_path()).unwrap(),
+        );
+
+        let line = serde_json::json!({
+            "ruby": "3.4.9p82",
+            "engine": "ruby 3.4.9",
+            "rails": "8.1.3.1",
+            "bundler": "4.0.9",
+            "runner": "minitest 5.25.0",
+            "libs": "tz=tzinfo-data",
+            "db": "sqlite3",
+            "gems": [{"name": "gem0", "version": "1.0.0"}],
+            "gemfile": gf.as_str(),
+            "taints": [],
+            "natives": [],
+        })
+        .to_string();
+
+        let deps = RailsLightDeps {
+            has_path_gem: false,
+            gem_paths: gem_paths.clone(),
+            spec_files: spec_files.clone(),
+            extra_verified_files: vec![data_rb.to_string()],
+            gem_path_stats,
+            spec_file_stats,
+            non_symlink_gem_and_spec_paths: non_symlink,
+            project_dir_canonical: true,
+            ..Default::default()
+        };
+
+        // 1) Direct-probe cache hits for external `BUNDLE_PATH` without per-gem statx.
+        write_rails_light_cache(&dirs, "ext-dp", &proj, &repo, &gf, true, &line, &deps);
+        let hit = read_rails_light_cache(&dirs, "ext-dp", &proj, &repo, &gf, true)
+            .expect("external direct-probe cache hit");
+        assert_eq!(hit.versions.ruby, "3.4.9p82");
+
+        // 2) Deleting a single external gem dir invalidates immediately.
+        let gem3_dir = ext_vb.join("gems/gem3-1.0.0");
+        std::fs::remove_dir(&gem3_dir).unwrap();
+        assert!(read_rails_light_cache(&dirs, "ext-dp", &proj, &repo, &gf, true).is_none());
+
+        // 3) Replacing a gem dir with a regular file invalidates immediately (wrong kind).
+        std::fs::write(&gem3_dir, b"not a dir").unwrap();
+        assert!(read_rails_light_cache(&dirs, "ext-dp", &proj, &repo, &gf, true).is_none());
+        std::fs::remove_file(&gem3_dir).unwrap();
+        std::fs::create_dir(&gem3_dir).unwrap();
+        assert!(read_rails_light_cache(&dirs, "ext-dp", &proj, &repo, &gf, true).is_some());
+
+        // 4) Mutating `extra_verified_files` (`data.rb`) invalidates immediately.
+        std::fs::write(&data_rb, b"module TZInfo; VERSION = '2'; end\n").unwrap();
+        assert!(read_rails_light_cache(&dirs, "ext-dp", &proj, &repo, &gf, true).is_none());
+        std::fs::write(&data_rb, b"module TZInfo; end\n").unwrap();
+        write_rails_light_cache(&dirs, "ext-dp", &proj, &repo, &gf, true, &line, &deps);
+        assert!(read_rails_light_cache(&dirs, "ext-dp", &proj, &repo, &gf, true).is_some());
+
+        // 5) Mutating the symlinked external gemspec invalidates immediately (retains StatFingerprint).
+        std::fs::write(&sym_spec_target, b"# sym spec v2 mutated size\n").unwrap();
+        assert!(read_rails_light_cache(&dirs, "ext-dp", &proj, &repo, &gf, true).is_none());
+
+        // 6) Non-direct-probe (`from_direct_probe == false`) STILL enforces full
+        //    `StatFingerprint` on every external gemspec.
+        let live_deps = RailsLightDeps {
+            gem_paths,
+            spec_files,
+            ..Default::default()
+        };
+        write_rails_light_cache(
+            &dirs, "ext-live", &proj, &repo, &gf, false, &line, &live_deps,
+        );
+        assert!(read_rails_light_cache(&dirs, "ext-live", &proj, &repo, &gf, false).is_some());
+        std::fs::write(
+            ext_vb.join("specifications/gem1-1.0.0.gemspec"),
+            b"# spec 1 mutated content\n",
+        )
+        .unwrap();
+        assert!(read_rails_light_cache(&dirs, "ext-live", &proj, &repo, &gf, false).is_none());
     }
 }

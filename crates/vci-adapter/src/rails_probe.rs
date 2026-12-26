@@ -778,9 +778,11 @@ struct SpeculativeBundleWork {
     vendor_spec_files_by_name: BTreeMap<String, PathBuf>,
     vendor_gem_path_stats: BTreeMap<String, StatFingerprint>,
     vendor_spec_file_stats: BTreeMap<String, StatFingerprint>,
+    vendor_non_symlink_paths: HashSet<String>,
     remaining_spec_names: Vec<String>,
     tz_result: Option<(String, Vec<String>)>,
     tz_stats: BTreeMap<String, StatFingerprint>,
+    tz_non_symlink_paths: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -810,6 +812,8 @@ struct DirectRubyOutput {
     precomputed_elf_witnesses: BTreeMap<String, SqliteTrackedWitness>,
     #[serde(skip)]
     precomputed_stats: BTreeMap<String, StatFingerprint>,
+    #[serde(skip)]
+    non_symlink_paths: HashSet<String>,
     #[serde(skip)]
     ext_files_canonical: bool,
     #[serde(skip)]
@@ -1113,12 +1117,12 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
     }
 
     // Verify every selected spec exists on disk and gather cache_deps.
-    let (verified, precomputed_tz) = if let Some(sb) = spec_bundle_for_verify {
+    let (mut verified, precomputed_tz) = if let Some(sb) = spec_bundle_for_verify {
         for (k, v) in sb.tz_stats {
             ruby_out.precomputed_stats.entry(k).or_insert(v);
         }
         let tz_opt = sb.tz_result;
-        let verified = finish_verify_specs_on_disk(
+        let mut verified = finish_verify_specs_on_disk(
             &selected,
             sb.vendor_gem_paths,
             sb.vendor_spec_files,
@@ -1126,6 +1130,7 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
             sb.vendor_spec_files_by_name,
             sb.vendor_gem_path_stats,
             sb.vendor_spec_file_stats,
+            sb.vendor_non_symlink_paths,
             &sb.remaining_spec_names,
             &bundle_cfg,
             &ruby_out.ruby_api_version,
@@ -1133,6 +1138,7 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
             input.env,
             &ruby_out.precomputed_stats,
         )?;
+        verified.non_symlink_paths.extend(sb.tz_non_symlink_paths);
         (verified, tz_opt)
     } else {
         let verified = verify_specs_on_disk(
@@ -1145,6 +1151,9 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
         )?;
         (verified, None)
     };
+    verified
+        .non_symlink_paths
+        .extend(ruby_out.non_symlink_paths);
 
     // Compute Rails, runner, tz, and libs strings matching vci_probe.rb.
     let rails_version = selected
@@ -1161,6 +1170,7 @@ pub(crate) fn try_direct_ruby_light_probe_with_preloaded(
                 &selected,
                 &verified.gem_dirs_by_name,
                 &mut ruby_out.precomputed_stats,
+                &mut verified.non_symlink_paths,
             )?
         }
     } else {
@@ -1370,6 +1380,55 @@ pub(crate) fn read_regular_file_with_stat_max(
 
 pub(crate) fn read_regular_file_with_stat(path: &Path) -> Option<(StatFingerprint, Vec<u8>)> {
     read_regular_file_with_stat_max(path, None)
+}
+
+/// Like [`read_regular_file_with_stat`], also returning whether `path`'s leaf
+/// component is guaranteed not to be a symlink. On Unix this opens with
+/// `O_NOFOLLOW` first (1 `openat` + 1 `fstat` for the common non-symlink case)
+/// and falls back to following the symlink on `ELOOP` (`is_non_symlink = false`),
+/// avoiding a separate leaf `statx(AT_SYMLINK_NOFOLLOW)` later.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn read_regular_file_with_stat_nonsymlink(path: &Path) -> Option<(StatFingerprint, Vec<u8>, bool)> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let (mut f, is_non_symlink) = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(f) => (f, true),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => (std::fs::File::open(path).ok()?, false),
+        Err(_) => return None,
+    };
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let st = stat_fingerprint_from_meta(&meta);
+    let init_cap = usize::try_from(len)
+        .ok()?
+        .min(64 * 1024 * 1024)
+        .saturating_add(1);
+    let mut buf = vec![0u8; init_cap];
+    let mut pos = 0usize;
+    loop {
+        if pos == buf.len() {
+            let next_len = buf.len().saturating_mul(2).max(pos.saturating_add(4096));
+            buf.resize(next_len, 0);
+        }
+        match f.read(&mut buf[pos..]) {
+            Ok(0) => {
+                buf.truncate(pos);
+                break;
+            }
+            Ok(n) => pos += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some((st, buf, is_non_symlink))
 }
 
 /// Like [`read_regular_file_with_stat`], distinguishing `NotFound` (`Some(None)`)
@@ -2949,7 +3008,91 @@ enum DirEntryKind {
     Other,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+fn read_dir_kinds(dir: &Path) -> Option<HashMap<OsString, DirEntryKind>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+
+    let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+
+    // Direct `SYS_getdents64` into an 8 KiB aligned stack buffer avoids glibc
+    // `opendir`'s `fstat` syscall + 32 KiB heap allocation with 0 `fcntl`.
+    // Kernel ABI layout on all Linux architectures:
+    //   0..8   d_ino    (u64)
+    //   8..16  d_off    (i64)
+    //   16..18 d_reclen (u16, native endian)
+    //   18     d_type   (u8)
+    //   19..   d_name   (NUL-terminated byte string)
+    const DIRENT64_HEADER_LEN: usize = 19;
+    let mut buf = std::mem::MaybeUninit::<[u64; 1024]>::uninit();
+    let buf_len = std::mem::size_of_val(&buf);
+    let raw_fd = file.as_raw_fd();
+    let mut map = HashMap::with_capacity(64);
+    loop {
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                raw_fd as libc::c_uint,
+                buf.as_mut_ptr(),
+                buf_len as libc::size_t,
+            )
+        };
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        let nread = usize::try_from(n).ok()?;
+        if nread > buf_len {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), nread) };
+        let mut offset = 0usize;
+        while offset + DIRENT64_HEADER_LEN <= nread {
+            let reclen = usize::from(u16::from_ne_bytes([bytes[offset + 16], bytes[offset + 17]]));
+            if reclen < DIRENT64_HEADER_LEN || offset + reclen > nread {
+                return None;
+            }
+            let d_type = bytes[offset + 18];
+            let name_field = &bytes[offset + DIRENT64_HEADER_LEN..offset + reclen];
+            let name_len = name_field
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_field.len());
+            let name_bytes = &name_field[..name_len];
+            if name_bytes != b"." && name_bytes != b".." {
+                // Only `DT_REG` and `DT_DIR` guarantee a non-symlink entry.
+                // `DT_LNK`, `DT_UNKNOWN`, and special files map to `Other`
+                // so callers fall back to `statx` fail-closed.
+                let kind = match d_type {
+                    libc::DT_REG => DirEntryKind::RegularFile,
+                    libc::DT_DIR => DirEntryKind::Directory,
+                    _ => DirEntryKind::Other,
+                };
+                map.insert(OsString::from_vec(name_bytes.to_vec()), kind);
+            }
+            offset += reclen;
+        }
+    }
+    Some(map)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn read_dir_kinds(dir: &Path) -> Option<HashMap<OsString, DirEntryKind>> {
     let rd = std::fs::read_dir(dir).ok()?;
     let mut map = HashMap::new();
@@ -2965,6 +3108,77 @@ fn read_dir_kinds(dir: &Path) -> Option<HashMap<OsString, DirEntryKind>> {
         map.insert(entry.file_name(), kind);
     }
     Some(map)
+}
+
+/// Active-flight-only singleflight wrapper around [`read_dir_kinds`] so
+/// concurrent `rails` + `rspec` probes sharing a `BUNDLE_PATH` or `GEM_HOME`
+/// coalesce overlapping `<root>/{gems,specifications}` scans into one
+/// `getdents64` pass.
+///
+/// The in-flight slot is removed unconditionally on completion (including on
+/// panic via `Drop`), so zero state is retained across sequential calls and
+/// any filesystem mutation between calls always observes fresh entries.
+#[cfg(unix)]
+fn read_dir_kinds_inflight(dir: &Path) -> Option<Arc<HashMap<OsString, DirEntryKind>>> {
+    type DirKindsResult = Option<Arc<HashMap<OsString, DirEntryKind>>>;
+    type DirKindsSlot = Arc<(Mutex<Option<DirKindsResult>>, Condvar)>;
+    static INFLIGHT: OnceLock<Mutex<HashMap<PathBuf, DirKindsSlot>>> = OnceLock::new();
+
+    struct Cleanup {
+        key: PathBuf,
+        slot: DirKindsSlot,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(map) = INFLIGHT.get() {
+                let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+                if g.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+                    g.remove(&self.key);
+                }
+            }
+            let (lock, cv) = &*self.slot;
+            let mut res = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if res.is_none() {
+                *res = Some(None);
+            }
+            cv.notify_all();
+        }
+    }
+
+    let key = dir.to_path_buf();
+    let (slot, is_owner) = {
+        let map = INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = g.get(&key) {
+            (Arc::clone(existing), false)
+        } else {
+            let s: DirKindsSlot = Arc::new((Mutex::new(None), Condvar::new()));
+            g.insert(key.clone(), Arc::clone(&s));
+            (s, true)
+        }
+    };
+
+    if is_owner {
+        let _cleanup = Cleanup {
+            key,
+            slot: Arc::clone(&slot),
+        };
+        let result = read_dir_kinds(dir).map(Arc::new);
+        let (lock, cv) = &*slot;
+        {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *g = Some(result.clone());
+        }
+        cv.notify_all();
+        result
+    } else {
+        let (lock, cv) = &*slot;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while g.is_none() {
+            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.as_ref().cloned().flatten()
+    }
 }
 
 /// Verify that a batch of paths exist with the expected kind (`expect_dir`),
@@ -2983,7 +3197,8 @@ pub(crate) fn verify_paths_exist_batched(paths: &[(PathBuf, bool)]) -> bool {
                 *counts.entry(parent).or_insert(0) += 1;
             }
         }
-        let mut dir_cache: HashMap<&Path, Option<HashMap<OsString, DirEntryKind>>> = HashMap::new();
+        let mut dir_cache: HashMap<&Path, Option<Arc<HashMap<OsString, DirEntryKind>>>> =
+            HashMap::new();
         for (p, expect_dir) in paths {
             let Some(parent) = p.parent() else {
                 let ok = if *expect_dir { p.is_dir() } else { p.is_file() };
@@ -3002,7 +3217,7 @@ pub(crate) fn verify_paths_exist_batched(paths: &[(PathBuf, bool)]) -> bool {
             if counts.get(parent).copied().unwrap_or(0) >= DIR_SCAN_MIN_ENTRIES {
                 let listing = dir_cache
                     .entry(parent)
-                    .or_insert_with(|| read_dir_kinds(parent));
+                    .or_insert_with(|| read_dir_kinds_inflight(parent));
                 if let Some(map) = listing.as_ref() {
                     match map.get(name) {
                         Some(DirEntryKind::Directory) if *expect_dir => continue,
@@ -3061,6 +3276,7 @@ fn finish_verify_specs_on_disk(
     mut spec_files_by_name: BTreeMap<String, PathBuf>,
     mut gem_path_stats: BTreeMap<String, StatFingerprint>,
     mut spec_file_stats: BTreeMap<String, StatFingerprint>,
+    mut non_symlink_paths: HashSet<String>,
     remaining_spec_names: &[String],
     bundle_cfg: &BundleConfig,
     api_ver: &str,
@@ -3071,7 +3287,6 @@ fn finish_verify_specs_on_disk(
     if api_ver.is_empty() || default_gem_dir.is_empty() {
         return None;
     }
-    let mut non_symlink_paths = HashSet::new();
     if !remaining_spec_names.is_empty() {
         let mut remaining = BTreeMap::new();
         for name in remaining_spec_names {
@@ -3107,34 +3322,36 @@ fn finish_verify_specs_on_disk(
 }
 
 /// Minimum number of probed entries sharing a directory before `read_dir`
-/// (`openat` + `fstat` + `getdents64` + `close` + map build) beats direct
-/// `statx` calls.
+/// (`openat` + `getdents64` + `close` + map build) beats direct `statx` calls.
 #[cfg(unix)]
 const DIR_SCAN_MIN_ENTRIES: usize = 6;
 
+#[cfg(unix)]
+struct PreverifiedVendorRoot {
+    gem_paths: BTreeSet<String>,
+    spec_files: BTreeSet<String>,
+    gem_dirs_by_name: BTreeMap<String, PathBuf>,
+    spec_files_by_name: BTreeMap<String, PathBuf>,
+    gem_path_stats: BTreeMap<String, StatFingerprint>,
+    spec_file_stats: BTreeMap<String, StatFingerprint>,
+    non_symlink_paths: HashSet<String>,
+    remaining_spec_names: Vec<String>,
+}
+
 /// Pre-verify specs present under `<bundle_path>/ruby/<api_ver>` via batched
-/// `read_dir_kinds` so a waiting sibling probe (`rspec`) can finish its
+/// `read_dir_kinds_inflight` so a waiting sibling probe (`rspec`) can finish its
 /// vendored-bundle verification while blocked on `BASE_RUBY_INFLIGHT`.
 #[cfg(unix)]
-#[allow(clippy::type_complexity)]
 fn preverify_vendor_root_specs(
     selected: &BTreeMap<String, LockSpec>,
     vendor_root: &Path,
     precomputed_stats: &BTreeMap<String, StatFingerprint>,
-) -> Option<(
-    BTreeSet<String>,
-    BTreeSet<String>,
-    BTreeMap<String, PathBuf>,
-    BTreeMap<String, PathBuf>,
-    BTreeMap<String, StatFingerprint>,
-    BTreeMap<String, StatFingerprint>,
-    Vec<String>,
-)> {
+) -> Option<PreverifiedVendorRoot> {
     if selected.len() < DIR_SCAN_MIN_ENTRIES {
         return None;
     }
-    let smap = read_dir_kinds(&vendor_root.join("specifications"))?;
-    let gmap = read_dir_kinds(&vendor_root.join("gems"));
+    let smap = read_dir_kinds_inflight(&vendor_root.join("specifications"))?;
+    let gmap = read_dir_kinds_inflight(&vendor_root.join("gems"));
 
     let mut gem_paths_set = BTreeSet::new();
     let mut spec_files_set = BTreeSet::new();
@@ -3142,6 +3359,7 @@ fn preverify_vendor_root_specs(
     let mut spec_files_by_name = BTreeMap::new();
     let mut gem_path_stats = BTreeMap::new();
     let mut spec_file_stats = BTreeMap::new();
+    let mut non_symlink_paths = HashSet::with_capacity(selected.len() * 2);
     let mut remaining_spec_names = Vec::new();
 
     for spec in selected.values() {
@@ -3150,11 +3368,11 @@ fn preverify_vendor_root_specs(
         let spec_file = vendor_root.join("specifications").join(&spec_filename);
         let gem_dir = vendor_root.join("gems").join(&full_name);
 
-        let spec_ok_and_stat: Option<Option<StatFingerprint>> =
+        let spec_ok_and_stat: Option<(Option<StatFingerprint>, bool)> =
             match smap.get(OsStr::new(&spec_filename)) {
                 Some(DirEntryKind::RegularFile) => {
                     let spec_s_cand = spec_file.to_string_lossy();
-                    Some(precomputed_stats.get(spec_s_cand.as_ref()).cloned())
+                    Some((precomputed_stats.get(spec_s_cand.as_ref()).cloned(), true))
                 }
                 Some(DirEntryKind::Other) => {
                     let spec_s_cand = spec_file.to_string_lossy();
@@ -3162,40 +3380,52 @@ fn preverify_vendor_root_specs(
                         .get(spec_s_cand.as_ref())
                         .cloned()
                         .or_else(|| stat_fingerprint(&spec_file));
-                    st.filter(|s| stat_is_regular_file(s, &spec_file)).map(Some)
+                    st.filter(|s| stat_is_regular_file(s, &spec_file))
+                        .map(|s| (Some(s), false))
                 }
                 _ => None,
             };
         let mut matched = false;
-        if let Some(spec_st_opt) = spec_ok_and_stat {
-            let dir_ok_and_stat: Option<Option<StatFingerprint>> = if let Some(gmap) = gmap.as_ref()
-            {
-                match gmap.get(OsStr::new(&full_name)) {
-                    Some(DirEntryKind::Directory) => {
-                        let dir_s_cand = gem_dir.to_string_lossy();
-                        Some(precomputed_stats.get(dir_s_cand.as_ref()).cloned())
+        if let Some((spec_st_opt, spec_non_symlink)) = spec_ok_and_stat {
+            let dir_ok_and_stat: Option<(Option<StatFingerprint>, bool)> =
+                if let Some(gmap) = gmap.as_ref() {
+                    match gmap.get(OsStr::new(&full_name)) {
+                        Some(DirEntryKind::Directory) => {
+                            let dir_s_cand = gem_dir.to_string_lossy();
+                            Some((precomputed_stats.get(dir_s_cand.as_ref()).cloned(), true))
+                        }
+                        Some(DirEntryKind::Other) => {
+                            let dir_s_cand = gem_dir.to_string_lossy();
+                            let st = precomputed_stats
+                                .get(dir_s_cand.as_ref())
+                                .cloned()
+                                .or_else(|| stat_fingerprint(&gem_dir));
+                            st.filter(|s| stat_is_directory(s, &gem_dir))
+                                .map(|s| (Some(s), false))
+                        }
+                        _ => None,
                     }
-                    Some(DirEntryKind::Other) => {
-                        let dir_s_cand = gem_dir.to_string_lossy();
-                        let st = precomputed_stats
-                            .get(dir_s_cand.as_ref())
-                            .cloned()
-                            .or_else(|| stat_fingerprint(&gem_dir));
-                        st.filter(|s| stat_is_directory(s, &gem_dir)).map(Some)
-                    }
-                    _ => None,
-                }
-            } else {
-                let dir_s_cand = gem_dir.to_string_lossy();
-                let st = precomputed_stats
-                    .get(dir_s_cand.as_ref())
-                    .cloned()
-                    .or_else(|| stat_fingerprint(&gem_dir));
-                st.filter(|s| stat_is_directory(s, &gem_dir)).map(Some)
-            };
-            if let Some(dir_st_opt) = dir_ok_and_stat {
+                } else {
+                    let dir_s_cand = gem_dir.to_string_lossy();
+                    let (st, dir_ns) = match precomputed_stats.get(dir_s_cand.as_ref()) {
+                        Some(s) => (Some(s.clone()), false),
+                        None => match stat_fingerprint_with_nonsymlink(&gem_dir) {
+                            Some((s, ns)) => (Some(s), ns),
+                            None => (None, false),
+                        },
+                    };
+                    st.filter(|s| stat_is_directory(s, &gem_dir))
+                        .map(|s| (Some(s), dir_ns))
+                };
+            if let Some((dir_st_opt, dir_non_symlink)) = dir_ok_and_stat {
                 let spec_s = spec_file.to_string_lossy().into_owned();
                 let dir_s = gem_dir.to_string_lossy().into_owned();
+                if spec_non_symlink {
+                    non_symlink_paths.insert(spec_s.clone());
+                }
+                if dir_non_symlink {
+                    non_symlink_paths.insert(dir_s.clone());
+                }
                 if let Some(st) = spec_st_opt {
                     spec_file_stats.insert(spec_s.clone(), st);
                 }
@@ -3214,15 +3444,16 @@ fn preverify_vendor_root_specs(
         }
     }
 
-    Some((
-        gem_paths_set,
-        spec_files_set,
+    Some(PreverifiedVendorRoot {
+        gem_paths: gem_paths_set,
+        spec_files: spec_files_set,
         gem_dirs_by_name,
         spec_files_by_name,
         gem_path_stats,
         spec_file_stats,
+        non_symlink_paths,
         remaining_spec_names,
-    ))
+    })
 }
 
 fn verify_specs_on_disk_impl(
@@ -3310,15 +3541,15 @@ fn verify_specs_on_disk_impl(
     let mut spec_files_by_name = BTreeMap::new();
     let mut gem_path_stats = BTreeMap::new();
     let mut spec_file_stats = BTreeMap::new();
-    let mut non_symlink_paths = HashSet::new();
+    let mut non_symlink_paths = HashSet::with_capacity(selected.len() * 2);
 
     #[cfg(unix)]
     let use_dir_scan = selected.len() >= DIR_SCAN_MIN_ENTRIES;
     #[cfg(unix)]
-    let mut specs_dir_cache: HashMap<PathBuf, Option<HashMap<OsString, DirEntryKind>>> =
+    let mut specs_dir_cache: HashMap<PathBuf, Option<Arc<HashMap<OsString, DirEntryKind>>>> =
         HashMap::new();
     #[cfg(unix)]
-    let mut gems_dir_cache: HashMap<PathBuf, Option<HashMap<OsString, DirEntryKind>>> =
+    let mut gems_dir_cache: HashMap<PathBuf, Option<Arc<HashMap<OsString, DirEntryKind>>>> =
         HashMap::new();
 
     for spec in selected.values() {
@@ -3336,8 +3567,8 @@ fn verify_specs_on_disk_impl(
             let gem_dir = root.join("gems").join(&full_name);
 
             // On Unix, scan `<root>/specifications` and `<root>/gems` once via
-            // `read_dir` (`getdents64`) for project roots instead of issuing
-            // 2 `statx` calls per gem (112 syscalls -> ~6 syscalls on RSpec).
+            // `read_dir_kinds_inflight` (`getdents64`) for project roots instead of
+            // issuing 2 `statx` calls per gem (112 syscalls -> ~6 syscalls on RSpec).
             // Skip `read_dir` on `shared_roots` for single-gem `bundler` lookups
             // so we avoid listing large system gem dirs for 1 gem.
             #[cfg(unix)]
@@ -3347,13 +3578,13 @@ fn verify_specs_on_disk_impl(
             if allow_scan_root {
                 let specs_map = specs_dir_cache
                     .entry(root.clone())
-                    .or_insert_with(|| read_dir_kinds(&root.join("specifications")));
+                    .or_insert_with(|| read_dir_kinds_inflight(&root.join("specifications")));
                 if let Some(smap) = specs_map.as_ref() {
-                    let spec_ok_and_stat: Option<Option<StatFingerprint>> =
+                    let spec_ok_and_stat: Option<(Option<StatFingerprint>, bool)> =
                         match smap.get(OsStr::new(&spec_filename)) {
                             Some(DirEntryKind::RegularFile) => {
                                 let spec_s_cand = spec_file.to_string_lossy();
-                                Some(precomputed_stats.get(spec_s_cand.as_ref()).cloned())
+                                Some((precomputed_stats.get(spec_s_cand.as_ref()).cloned(), true))
                             }
                             Some(DirEntryKind::Other) => {
                                 let spec_s_cand = spec_file.to_string_lossy();
@@ -3361,20 +3592,24 @@ fn verify_specs_on_disk_impl(
                                     .get(spec_s_cand.as_ref())
                                     .cloned()
                                     .or_else(|| stat_fingerprint(&spec_file));
-                                st.filter(|s| stat_is_regular_file(s, &spec_file)).map(Some)
+                                st.filter(|s| stat_is_regular_file(s, &spec_file))
+                                    .map(|s| (Some(s), false))
                             }
                             _ => None,
                         };
-                    if let Some(spec_st_opt) = spec_ok_and_stat {
+                    if let Some((spec_st_opt, spec_non_symlink)) = spec_ok_and_stat {
                         let gems_map = gems_dir_cache
                             .entry(root.clone())
-                            .or_insert_with(|| read_dir_kinds(&root.join("gems")));
-                        let dir_ok_and_stat: Option<Option<StatFingerprint>> =
+                            .or_insert_with(|| read_dir_kinds_inflight(&root.join("gems")));
+                        let dir_ok_and_stat: Option<(Option<StatFingerprint>, bool)> =
                             if let Some(gmap) = gems_map.as_ref() {
                                 match gmap.get(OsStr::new(&full_name)) {
                                     Some(DirEntryKind::Directory) => {
                                         let dir_s_cand = gem_dir.to_string_lossy();
-                                        Some(precomputed_stats.get(dir_s_cand.as_ref()).cloned())
+                                        Some((
+                                            precomputed_stats.get(dir_s_cand.as_ref()).cloned(),
+                                            true,
+                                        ))
                                     }
                                     Some(DirEntryKind::Other) => {
                                         let dir_s_cand = gem_dir.to_string_lossy();
@@ -3382,21 +3617,33 @@ fn verify_specs_on_disk_impl(
                                             .get(dir_s_cand.as_ref())
                                             .cloned()
                                             .or_else(|| stat_fingerprint(&gem_dir));
-                                        st.filter(|s| stat_is_directory(s, &gem_dir)).map(Some)
+                                        st.filter(|s| stat_is_directory(s, &gem_dir))
+                                            .map(|s| (Some(s), false))
                                     }
                                     _ => None,
                                 }
                             } else {
                                 let dir_s_cand = gem_dir.to_string_lossy();
-                                let st = precomputed_stats
-                                    .get(dir_s_cand.as_ref())
-                                    .cloned()
-                                    .or_else(|| stat_fingerprint(&gem_dir));
-                                st.filter(|s| stat_is_directory(s, &gem_dir)).map(Some)
+                                let (st, dir_ns) = match precomputed_stats.get(dir_s_cand.as_ref())
+                                {
+                                    Some(s) => (Some(s.clone()), false),
+                                    None => match stat_fingerprint_with_nonsymlink(&gem_dir) {
+                                        Some((s, ns)) => (Some(s), ns),
+                                        None => (None, false),
+                                    },
+                                };
+                                st.filter(|s| stat_is_directory(s, &gem_dir))
+                                    .map(|s| (Some(s), dir_ns))
                             };
-                        if let Some(dir_st_opt) = dir_ok_and_stat {
+                        if let Some((dir_st_opt, dir_non_symlink)) = dir_ok_and_stat {
                             let spec_s = spec_file.to_string_lossy().into_owned();
                             let dir_s = gem_dir.to_string_lossy().into_owned();
+                            if spec_non_symlink {
+                                non_symlink_paths.insert(spec_s.clone());
+                            }
+                            if dir_non_symlink {
+                                non_symlink_paths.insert(dir_s.clone());
+                            }
                             if let Some(st) = spec_st_opt {
                                 spec_file_stats.insert(spec_s.clone(), st);
                             }
@@ -3518,6 +3765,7 @@ fn compute_tz_source(
     selected: &BTreeMap<String, LockSpec>,
     gem_dirs: &BTreeMap<String, PathBuf>,
     precomputed_stats: &mut BTreeMap<String, StatFingerprint>,
+    non_symlink_paths: &mut HashSet<String>,
 ) -> Option<(String, Vec<String>)> {
     if !selected.contains_key("tzinfo") {
         return Some((String::new(), Vec::new()));
@@ -3525,13 +3773,15 @@ fn compute_tz_source(
     if selected.contains_key("tzinfo-data") {
         let dir = gem_dirs.get("tzinfo-data")?;
         let data_rb = dir.join("lib").join("tzinfo").join("data.rb");
-        let st = stat_fingerprint(&data_rb)?;
+        let (st, is_non_symlink) = stat_fingerprint_with_nonsymlink(&data_rb)?;
         if !stat_is_regular_file(&st, &data_rb) {
             return None;
         }
-        precomputed_stats
-            .entry(data_rb.to_string_lossy().into_owned())
-            .or_insert(st);
+        let data_rb_s = data_rb.to_string_lossy().into_owned();
+        if is_non_symlink {
+            non_symlink_paths.insert(data_rb_s.clone());
+        }
+        precomputed_stats.entry(data_rb_s).or_insert(st);
         return Some(("tzinfo-data".to_owned(), Vec::new()));
     }
     let iso = Path::new("/usr/share/misc/iso3166.tab").is_file()
@@ -3822,21 +4072,36 @@ impl<'a> RelocatableRoots<'a> {
             && !lmeta.file_type().is_symlink()
             && let Ok(mut map) = self.canon_parents.lock()
         {
-            return Self::canonicalize_dir_locked(&mut map, parent, 0).map(|cp| cp.join(name));
+            let res = Self::canonicalize_dir_locked(&mut map, parent, 0).map(|cp| cp.join(name));
+            if lmeta.file_type().is_dir() {
+                map.insert(path.to_path_buf(), res.clone());
+            }
+            return res;
         }
         canonicalize_path_cached(path).ok()
     }
 
     /// Canonicalize `path` when the caller has already verified via
-    /// `symlink_metadata` that the leaf component itself is not a symlink,
-    /// avoiding a redundant leaf `statx` syscall while still resolving any
-    /// uncached parent directories fail-closed.
-    fn canonicalize_non_symlink_path(&self, path: &Path) -> Option<PathBuf> {
+    /// `symlink_metadata` or `d_type` (`DT_REG`/`DT_DIR`) that the leaf
+    /// component itself is not a symlink, avoiding a redundant leaf `statx`
+    /// syscall while still resolving any uncached parent directories fail-closed.
+    /// When `cache_as_dir` is true, the caller has also verified the leaf is a
+    /// real directory (not a symlink), so it is cached in `canon_parents` for
+    /// descendant file lookups (e.g. `gems/<gem>/lib/...`).
+    fn canonicalize_non_symlink_path_inner(
+        &self,
+        path: &Path,
+        cache_as_dir: bool,
+    ) -> Option<PathBuf> {
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
             && !parent.as_os_str().is_empty()
             && let Ok(mut map) = self.canon_parents.lock()
         {
-            return Self::canonicalize_dir_locked(&mut map, parent, 0).map(|cp| cp.join(name));
+            let res = Self::canonicalize_dir_locked(&mut map, parent, 0).map(|cp| cp.join(name));
+            if cache_as_dir {
+                map.insert(path.to_path_buf(), res.clone());
+            }
+            return res;
         }
         canonicalize_path_cached(path).ok()
     }
@@ -3878,13 +4143,32 @@ impl RelocatablePath {
     }
 
     /// Fast-path of [`Self::from_path_with_roots`] when the caller has already
-    /// verified via `symlink_metadata` that `path`'s leaf is not a symlink
-    /// (e.g. external gems verified in `verify_specs_on_disk`), resolving the
-    /// parent directory against `roots`'s canonical-parent cache (`0` syscalls
-    /// when seeded with `default_gem_dir/{gems,specifications}`).
+    /// verified via `symlink_metadata` / `d_type` that `path`'s leaf is not a
+    /// symlink (e.g. external gems verified in `verify_specs_on_disk`),
+    /// resolving the parent directory against `roots`'s canonical-parent cache
+    /// (`0` syscalls when seeded with `default_gem_dir/{gems,specifications}`).
     pub(crate) fn from_non_symlink_path_with_roots(
         path: &Path,
         roots: &RelocatableRoots<'_>,
+    ) -> Option<Self> {
+        Self::from_non_symlink_path_with_roots_inner(path, roots, false)
+    }
+
+    /// Like [`Self::from_non_symlink_path_with_roots`] for a path already
+    /// verified to be a non-symlink directory (e.g. `DT_DIR` gem directories),
+    /// also seeding `roots.canon_parents` so descendant file paths avoid
+    /// re-statting the gem directory.
+    pub(crate) fn from_non_symlink_dir_with_roots(
+        path: &Path,
+        roots: &RelocatableRoots<'_>,
+    ) -> Option<Self> {
+        Self::from_non_symlink_path_with_roots_inner(path, roots, true)
+    }
+
+    fn from_non_symlink_path_with_roots_inner(
+        path: &Path,
+        roots: &RelocatableRoots<'_>,
+        cache_as_dir: bool,
     ) -> Option<Self> {
         if let Ok(rel) = path.strip_prefix(roots.project_dir) {
             return Some(Self::Project(rel.to_str()?.to_owned()));
@@ -3894,7 +4178,7 @@ impl RelocatablePath {
         {
             return Some(Self::Repo(rel.to_str()?.to_owned()));
         }
-        if let Some(canon_p) = roots.canonicalize_non_symlink_path(path) {
+        if let Some(canon_p) = roots.canonicalize_non_symlink_path_inner(path, cache_as_dir) {
             if let Some(canon_proj) = roots.canon_project()
                 && let Ok(rel) = canon_p.strip_prefix(canon_proj)
             {
@@ -4676,6 +4960,7 @@ pub(crate) fn collect_relocatable_tracked_files_parallel_with_roots(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn collect_relocatable_tracked_files_blake3_with_roots_hint(
     items: &[(&Path, bool, Option<&str>)],
     roots: &RelocatableRoots<'_>,
@@ -4690,6 +4975,28 @@ pub(crate) fn collect_relocatable_tracked_files_blake3_with_roots_hint(
         &[],
         precomputed_stats,
         None,
+        None,
+        paths_canonical,
+        true,
+    )
+}
+
+pub(crate) fn collect_relocatable_tracked_files_blake3_with_roots_and_nonsymlink(
+    items: &[(&Path, bool, Option<&str>)],
+    roots: &RelocatableRoots<'_>,
+    written_at_sec: i64,
+    precomputed_stats: Option<&BTreeMap<String, StatFingerprint>>,
+    non_symlink_paths: Option<&HashSet<String>>,
+    paths_canonical: bool,
+) -> Option<Vec<RelocatableTrackedFile>> {
+    collect_relocatable_tracked_files_impl(
+        items,
+        roots,
+        written_at_sec,
+        &[],
+        precomputed_stats,
+        None,
+        non_symlink_paths,
         paths_canonical,
         true,
     )
@@ -4710,6 +5017,7 @@ pub(crate) fn collect_relocatable_tracked_files_blake3_with_roots_hint_and_witne
         &[],
         precomputed_stats,
         precomputed_witnesses,
+        None,
         paths_canonical,
         true,
     )
@@ -4730,6 +5038,7 @@ pub(crate) fn collect_relocatable_tracked_files_parallel_with_roots_hint(
         digest_dirs,
         precomputed_stats,
         None,
+        None,
         paths_canonical,
         false,
     )
@@ -4743,6 +5052,7 @@ fn collect_relocatable_tracked_files_impl(
     digest_dirs: &[Utf8PathBuf],
     precomputed_stats: Option<&BTreeMap<String, StatFingerprint>>,
     precomputed_witnesses: Option<&BTreeMap<String, SqliteTrackedWitness>>,
+    non_symlink_paths: Option<&HashSet<String>>,
     paths_canonical: bool,
     use_blake3: bool,
 ) -> Option<Vec<RelocatableTrackedFile>> {
@@ -4754,6 +5064,12 @@ fn collect_relocatable_tracked_files_impl(
     for &(path, reject_symlinks, precomputed) in items {
         let rpath = if paths_canonical {
             RelocatablePath::from_canonical_path_with_roots(path, roots)?
+        } else if non_symlink_paths.is_some_and(|ns| {
+            path.to_str()
+                .map(|s| ns.contains(s))
+                .unwrap_or_else(|| ns.contains(path.to_string_lossy().as_ref()))
+        }) {
+            RelocatablePath::from_non_symlink_path_with_roots(path, roots)?
         } else {
             RelocatablePath::from_path_with_roots(path, roots)?
         };
@@ -7207,8 +7523,10 @@ struct LocatedSqliteGem {
     full_name: String,
     spec_path: PathBuf,
     spec_stat: StatFingerprint,
+    spec_non_symlink: bool,
     rb_path: PathBuf,
     rb_stat: StatFingerprint,
+    rb_non_symlink: bool,
     rb_src: String,
 }
 
@@ -7224,14 +7542,17 @@ fn locate_sqlite_gem_with_stats(
     for fn_name in sqlite_candidates.split(',').filter(|s| !s.is_empty()) {
         for r in &roots {
             let spec_path = r.join("specifications").join(format!("{fn_name}.gemspec"));
-            let Some(spec_stat) = stat_fingerprint(&spec_path) else {
+            let Some((spec_stat, spec_non_symlink)) = stat_fingerprint_with_nonsymlink(&spec_path)
+            else {
                 continue;
             };
             if !stat_is_regular_file(&spec_stat, &spec_path) {
                 continue;
             }
             let rb_path = r.join("gems").join(fn_name).join("lib").join("sqlite3.rb");
-            let Some((rb_stat, rb_bytes)) = read_regular_file_with_stat(&rb_path) else {
+            let Some((rb_stat, rb_bytes, rb_non_symlink)) =
+                read_regular_file_with_stat_nonsymlink(&rb_path)
+            else {
                 continue;
             };
             let Ok(rb_src) = String::from_utf8(rb_bytes) else {
@@ -7242,8 +7563,10 @@ fn locate_sqlite_gem_with_stats(
                 full_name: fn_name.to_owned(),
                 spec_path,
                 spec_stat,
+                spec_non_symlink,
                 rb_path,
                 rb_stat,
+                rb_non_symlink,
                 rb_src,
             });
         }
@@ -14780,22 +15103,20 @@ mod native_ruby_elf {
             },
         );
         let vendor_root = bundle_path.join("ruby").join(hint_api_ver);
-        let (
-            vendor_gem_paths,
-            vendor_spec_files,
-            vendor_gem_dirs_by_name,
-            vendor_spec_files_by_name,
-            vendor_gem_path_stats,
-            vendor_spec_file_stats,
-            remaining_spec_names,
-        ) = preverify_vendor_root_specs(&selected, &vendor_root, precomputed_stats)?;
+        let preverified = preverify_vendor_root_specs(&selected, &vendor_root, precomputed_stats)?;
         let mut tz_stats = BTreeMap::new();
+        let mut tz_non_symlink_paths = HashSet::new();
         let tz_result = if !rails_app || !selected.contains_key("tzinfo") {
             Some((String::new(), Vec::new()))
         } else if !selected.contains_key("tzinfo-data")
-            || vendor_gem_dirs_by_name.contains_key("tzinfo-data")
+            || preverified.gem_dirs_by_name.contains_key("tzinfo-data")
         {
-            compute_tz_source(&selected, &vendor_gem_dirs_by_name, &mut tz_stats)
+            compute_tz_source(
+                &selected,
+                &preverified.gem_dirs_by_name,
+                &mut tz_stats,
+                &mut tz_non_symlink_paths,
+            )
         } else {
             None
         };
@@ -14803,15 +15124,17 @@ mod native_ruby_elf {
             hint_api_ver: hint_api_ver.to_owned(),
             hint_pref_platforms,
             selected,
-            vendor_gem_paths,
-            vendor_spec_files,
-            vendor_gem_dirs_by_name,
-            vendor_spec_files_by_name,
-            vendor_gem_path_stats,
-            vendor_spec_file_stats,
-            remaining_spec_names,
+            vendor_gem_paths: preverified.gem_paths,
+            vendor_spec_files: preverified.spec_files,
+            vendor_gem_dirs_by_name: preverified.gem_dirs_by_name,
+            vendor_spec_files_by_name: preverified.spec_files_by_name,
+            vendor_gem_path_stats: preverified.gem_path_stats,
+            vendor_spec_file_stats: preverified.spec_file_stats,
+            vendor_non_symlink_paths: preverified.non_symlink_paths,
+            remaining_spec_names: preverified.remaining_spec_names,
             tz_result,
             tz_stats,
+            tz_non_symlink_paths,
         })
     }
 
@@ -15377,6 +15700,8 @@ mod native_ruby_elf {
         let mut sqlite_loaded_full_name: Option<String> = None;
         let mut extra_ext_paths: Vec<PathBuf> = Vec::new();
         let mut ext_files_canonical = true;
+        let mut non_symlink_paths: HashSet<String> = HashSet::new();
+        let mut sqlite_canon_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
 
         if sqlite_autoreq {
             let mut canon_cache = CanonCache::new();
@@ -15437,10 +15762,17 @@ mod native_ruby_elf {
             };
 
             let found_fn = located.full_name;
+            let spec_path_s = located.spec_path.to_string_lossy().into_owned();
+            if located.spec_non_symlink {
+                non_symlink_paths.insert(spec_path_s.clone());
+            }
             precomputed_stats
-                .entry(located.spec_path.to_string_lossy().into_owned())
+                .entry(spec_path_s)
                 .or_insert(located.spec_stat);
             let rb_path_s = located.rb_path.to_string_lossy().into_owned();
+            if located.rb_non_symlink {
+                non_symlink_paths.insert(rb_path_s.clone());
+            }
             precomputed_stats
                 .entry(rb_path_s.clone())
                 .or_insert(located.rb_stat);
@@ -15733,6 +16065,7 @@ mod native_ruby_elf {
 
             sqlite_version = Some(ver_str);
             sqlite_loaded_full_name = Some(found_fn);
+            sqlite_canon_dirs = canon_cache.export_dir_mappings();
         }
 
         let ext_files: Vec<String> = if extra_ext_paths.is_empty() {
@@ -15749,7 +16082,11 @@ mod native_ruby_elf {
         if let Some(rb_dir) = Path::new(&base_resolved.rbconfig_path).parent() {
             extra_canonical_dirs.push(rb_dir.to_path_buf());
         }
-        for (raw, canon) in &base_resolved.canon_dirs {
+        for (raw, canon) in base_resolved
+            .canon_dirs
+            .iter()
+            .chain(sqlite_canon_dirs.iter())
+        {
             if raw == canon && !extra_canonical_dirs.contains(canon) {
                 extra_canonical_dirs.push(canon.clone());
             }
@@ -15778,6 +16115,7 @@ mod native_ruby_elf {
                 precomputed_blake3s,
                 precomputed_elf_witnesses,
                 precomputed_stats,
+                non_symlink_paths,
                 ext_files_canonical,
                 extra_canonical_dirs,
                 speculative_bundle: matched_bundle_work,
@@ -17118,6 +17456,7 @@ BUNDLED WITH
             precomputed_blake3s: BTreeMap::new(),
             precomputed_elf_witnesses: BTreeMap::new(),
             precomputed_stats: BTreeMap::new(),
+            non_symlink_paths: HashSet::new(),
             ext_files_canonical: false,
             extra_canonical_dirs: Vec::new(),
             speculative_bundle: None,
@@ -17350,6 +17689,7 @@ BUNDLED WITH
             precomputed_blake3s: BTreeMap::new(),
             precomputed_elf_witnesses: BTreeMap::new(),
             precomputed_stats: BTreeMap::new(),
+            non_symlink_paths: HashSet::new(),
             ext_files_canonical: false,
             extra_canonical_dirs: Vec::new(),
             speculative_bundle: None,
@@ -19838,20 +20178,20 @@ end
         )
         .expect("baseline verify_specs_on_disk");
 
-        let (gp, sf, gdn, sfn, gps, sfs, rem) =
-            preverify_vendor_root_specs(&selected, &vendor_root, &precomputed_stats)
-                .expect("preverify vendor root");
-        assert_eq!(rem, vec!["bundler".to_owned()]);
+        let pre = preverify_vendor_root_specs(&selected, &vendor_root, &precomputed_stats)
+            .expect("preverify vendor root");
+        assert_eq!(pre.remaining_spec_names, vec!["bundler".to_owned()]);
 
         let actual = finish_verify_specs_on_disk(
             &selected,
-            gp,
-            sf,
-            gdn,
-            sfn,
-            gps,
-            sfs,
-            &rem,
+            pre.gem_paths,
+            pre.spec_files,
+            pre.gem_dirs_by_name,
+            pre.spec_files_by_name,
+            pre.gem_path_stats,
+            pre.spec_file_stats,
+            pre.non_symlink_paths,
+            &pre.remaining_spec_names,
             &bundle_cfg,
             "3.4.0",
             &default_root.to_string_lossy(),
@@ -19866,6 +20206,7 @@ end
         assert_eq!(actual.spec_files_by_name, expected.spec_files_by_name);
         assert_eq!(actual.gem_path_stats, expected.gem_path_stats);
         assert_eq!(actual.spec_file_stats, expected.spec_file_stats);
+        assert_eq!(actual.non_symlink_paths, expected.non_symlink_paths);
     }
 
     #[test]
@@ -23335,5 +23676,284 @@ end
         std::fs::write(&f2, b"v2-longer-content").unwrap();
         let after = stat_fingerprints_batch_inflight(&paths);
         assert_eq!(after[1].as_ref().map(|s| s.size), Some(17));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_dir_kinds_handles_large_dir_and_symlinks_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("scan");
+        std::fs::create_dir_all(dir.join("real_dir")).unwrap();
+        std::fs::write(dir.join("real_file.gemspec"), b"# spec\n").unwrap();
+        symlink(dir.join("real_file.gemspec"), dir.join("link_file.gemspec")).unwrap();
+        symlink(dir.join("real_dir"), dir.join("link_dir")).unwrap();
+
+        // Populate > 400 entries with long names to force multiple 8 KiB
+        // `SYS_getdents64` buffer refills on Linux.
+        for i in 0..420 {
+            let name = format!("gem_{i:04}_padding_for_multi_buffer_getdents64_scan.gemspec");
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+
+        let kinds = read_dir_kinds(&dir).expect("read_dir_kinds should succeed");
+        assert!(!kinds.contains_key(OsStr::new(".")));
+        assert!(!kinds.contains_key(OsStr::new("..")));
+        assert_eq!(
+            kinds.get(OsStr::new("real_dir")).copied(),
+            Some(DirEntryKind::Directory)
+        );
+        assert_eq!(
+            kinds.get(OsStr::new("real_file.gemspec")).copied(),
+            Some(DirEntryKind::RegularFile)
+        );
+        // Symlinks MUST be classified as `Other` (never `RegularFile`/`Directory`)
+        // so callers fall back to `statx` / canonicalization fail-closed.
+        assert_eq!(
+            kinds.get(OsStr::new("link_file.gemspec")).copied(),
+            Some(DirEntryKind::Other)
+        );
+        assert_eq!(
+            kinds.get(OsStr::new("link_dir")).copied(),
+            Some(DirEntryKind::Other)
+        );
+        for i in 0..420 {
+            let name = format!("gem_{i:04}_padding_for_multi_buffer_getdents64_scan.gemspec");
+            assert_eq!(
+                kinds.get(OsStr::new(&name)).copied(),
+                Some(DirEntryKind::RegularFile)
+            );
+        }
+
+        assert!(read_dir_kinds(&root.join("missing")).is_none());
+        assert!(read_dir_kinds(&dir.join("real_file.gemspec")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_dir_kinds_inflight_coalesces_concurrent_and_observes_sequential_mutation() {
+        use std::sync::Barrier;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("gems");
+        std::fs::create_dir_all(dir.join("gem_a-1.0.0")).unwrap();
+        std::fs::write(dir.join("spec_a.gemspec"), b"a").unwrap();
+
+        let barrier = Arc::new(Barrier::new(4));
+        let results: Vec<_> = std::thread::scope(|s| {
+            (0..4)
+                .map(|_| {
+                    let b = Arc::clone(&barrier);
+                    let d = &dir;
+                    s.spawn(move || {
+                        b.wait();
+                        read_dir_kinds_inflight(d).expect("dir listing")
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        for listing in &results {
+            assert_eq!(
+                listing.get(OsStr::new("gem_a-1.0.0")).copied(),
+                Some(DirEntryKind::Directory)
+            );
+            assert_eq!(
+                listing.get(OsStr::new("spec_a.gemspec")).copied(),
+                Some(DirEntryKind::RegularFile)
+            );
+        }
+
+        // Sequential mutation immediately after completion MUST be observed (0 retention).
+        std::fs::remove_file(dir.join("spec_a.gemspec")).unwrap();
+        std::fs::create_dir(dir.join("gem_b-2.0.0")).unwrap();
+        let after = read_dir_kinds_inflight(&dir).expect("fresh listing");
+        assert!(!after.contains_key(OsStr::new("spec_a.gemspec")));
+        assert_eq!(
+            after.get(OsStr::new("gem_b-2.0.0")).copied(),
+            Some(DirEntryKind::Directory)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preverify_and_verify_specs_populate_non_symlink_paths_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let bundle_path = root.join("external-vb");
+        let vendor_root = bundle_path.join("ruby/3.4.0");
+        let default_root = root.join("default_gems");
+        let ext_target = root.join("symlink_targets");
+        std::fs::create_dir_all(vendor_root.join("specifications")).unwrap();
+        std::fs::create_dir_all(vendor_root.join("gems")).unwrap();
+        std::fs::create_dir_all(default_root.join("specifications/default")).unwrap();
+        std::fs::create_dir_all(default_root.join("gems")).unwrap();
+        std::fs::create_dir_all(ext_target.join("symgem-1.0.0")).unwrap();
+        std::fs::write(ext_target.join("symgem-1.0.0.gemspec"), b"# sym\n").unwrap();
+
+        let mut selected = BTreeMap::new();
+        for i in 0..DIR_SCAN_MIN_ENTRIES {
+            let name = format!("gem{i}");
+            let spec = LockSpec {
+                name: name.clone(),
+                version: "1.0.0".to_owned(),
+                platform: "ruby".to_owned(),
+                deps: Vec::new(),
+            };
+            let full = spec.full_name();
+            std::fs::write(
+                vendor_root
+                    .join("specifications")
+                    .join(format!("{full}.gemspec")),
+                b"# real\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(vendor_root.join("gems").join(&full)).unwrap();
+            selected.insert(name, spec);
+        }
+        // Add one gem whose `.gemspec` AND gem directory are symlinks (`DT_LNK`).
+        selected.insert(
+            "symgem".to_owned(),
+            LockSpec {
+                name: "symgem".to_owned(),
+                version: "1.0.0".to_owned(),
+                platform: "ruby".to_owned(),
+                deps: Vec::new(),
+            },
+        );
+        let sym_spec = vendor_root.join("specifications/symgem-1.0.0.gemspec");
+        let sym_dir = vendor_root.join("gems/symgem-1.0.0");
+        symlink(ext_target.join("symgem-1.0.0.gemspec"), &sym_spec).unwrap();
+        symlink(ext_target.join("symgem-1.0.0"), &sym_dir).unwrap();
+
+        let bundle_cfg = BundleConfig {
+            path: Some(bundle_path),
+            isolated: true,
+        };
+        let env: ChildEnv = Some(vec![(
+            "HOME".into(),
+            root.to_string_lossy().into_owned().into(),
+        )]);
+        let precomputed = BTreeMap::new();
+
+        let direct = verify_specs_on_disk(
+            &selected,
+            &bundle_cfg,
+            "3.4.0",
+            &default_root.to_string_lossy(),
+            &env,
+            &precomputed,
+        )
+        .expect("verify_specs_on_disk");
+
+        let pre = preverify_vendor_root_specs(&selected, &vendor_root, &precomputed)
+            .expect("preverify_vendor_root_specs");
+        let via_pre = finish_verify_specs_on_disk(
+            &selected,
+            pre.gem_paths,
+            pre.spec_files,
+            pre.gem_dirs_by_name,
+            pre.spec_files_by_name,
+            pre.gem_path_stats,
+            pre.spec_file_stats,
+            pre.non_symlink_paths,
+            &pre.remaining_spec_names,
+            &bundle_cfg,
+            "3.4.0",
+            &default_root.to_string_lossy(),
+            &env,
+            &precomputed,
+        )
+        .expect("finish_verify_specs_on_disk");
+
+        assert_eq!(direct.non_symlink_paths, via_pre.non_symlink_paths);
+        for i in 0..DIR_SCAN_MIN_ENTRIES {
+            let g_s = vendor_root
+                .join(format!("gems/gem{i}-1.0.0"))
+                .to_string_lossy()
+                .into_owned();
+            let s_s = vendor_root
+                .join(format!("specifications/gem{i}-1.0.0.gemspec"))
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                direct.non_symlink_paths.contains(&g_s),
+                "DT_DIR gem dir should be marked non-symlink"
+            );
+            assert!(
+                direct.non_symlink_paths.contains(&s_s),
+                "DT_REG gemspec should be marked non-symlink"
+            );
+            assert!(
+                !direct.gem_path_stats.contains_key(&g_s),
+                "DT_DIR gem dir should not emit per-gem statx"
+            );
+            assert!(
+                !direct.spec_file_stats.contains_key(&s_s),
+                "DT_REG gemspec should not emit per-gem statx"
+            );
+        }
+
+        // Symlinked gem MUST NOT be in `non_symlink_paths` AND MUST retain full
+        // `StatFingerprint` entries fail-closed.
+        let sym_spec_s = sym_spec.to_string_lossy().into_owned();
+        let sym_dir_s = sym_dir.to_string_lossy().into_owned();
+        assert!(!direct.non_symlink_paths.contains(&sym_spec_s));
+        assert!(!direct.non_symlink_paths.contains(&sym_dir_s));
+        assert!(direct.spec_file_stats.contains_key(&sym_spec_s));
+        assert!(direct.gem_path_stats.contains_key(&sym_dir_s));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocatable_non_symlink_dir_caches_canon_parent_and_fails_closed_on_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let repo = base.join("repo");
+        let proj = repo.join("app");
+        let ext_vb = base.join("shared-vb/ruby/3.4.0");
+        let gem_dir = ext_vb.join("gems/tzinfo-data-1.2026.5");
+        let data_rb = gem_dir.join("lib/tzinfo/data.rb");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(data_rb.parent().unwrap()).unwrap();
+        std::fs::write(&data_rb, b"# tz\n").unwrap();
+
+        // Symlink pointing INSIDE project_dir: `from_path_with_roots` must
+        // resolve it to `RelocatablePath::Project(...)` fail-closed.
+        let in_proj_gem = proj.join("vendor/real_gem");
+        std::fs::create_dir_all(&in_proj_gem).unwrap();
+        let sym_in_ext = ext_vb.join("gems/linked_into_proj");
+        symlink(in_proj_gem.as_std_path(), sym_in_ext.as_std_path()).unwrap();
+
+        let roots = RelocatableRoots::new_with_canonical(&proj, &repo, true, &[]);
+        let rp_dir =
+            RelocatablePath::from_non_symlink_dir_with_roots(gem_dir.as_std_path(), &roots)
+                .expect("non-symlink external gem dir");
+        assert!(matches!(rp_dir, RelocatablePath::Absolute(_)));
+
+        // The gem dir should now be cached in `canon_parents`.
+        {
+            let map = roots.canon_parents.lock().unwrap();
+            assert_eq!(
+                map.get(gem_dir.as_std_path()).and_then(|o| o.as_deref()),
+                Some(gem_dir.as_std_path())
+            );
+        }
+
+        // Symlinked gem dir going through `from_path_with_roots` resolves into `Project`.
+        let rp_sym = RelocatablePath::from_path_with_roots(sym_in_ext.as_std_path(), &roots)
+            .expect("symlinked gem dir");
+        assert_eq!(
+            rp_sym,
+            RelocatablePath::Project("vendor/real_gem".to_owned())
+        );
     }
 }
