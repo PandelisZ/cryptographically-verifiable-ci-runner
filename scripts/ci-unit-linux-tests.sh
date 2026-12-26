@@ -76,22 +76,22 @@ if command -v go >/dev/null 2>&1; then
   export GOMAXPROCS="${GOMAXPROCS:-1}"
 fi
 
-# Outrank concurrent actions/cache/save@v4 tar/zstd workers (nice 0) across all
-# seven disjoint test buckets (nice -14..-9 vs nice 0 zstdmt, 7.4x-22.7x CFS
-# weight) so overlapped bins-cache/ws-cache saves use subprocess I/O-wait slack
-# instead of preempting test buckets.
-sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
+# Keep all seven disjoint test buckets ahead of overlapped actions/cache/save@v4
+# tar/zstd workers (nice 0) without starving main cache saves behind 23x CFS
+# weight (matching store-cli's renice -4/-5 budget).
+sudo -n renice -n -5 -p $$ >/dev/null 2>&1 || true
 ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
 
-# Prioritize the longest buckets (golang::tests::go_deps_ and cargo::receipt::)
-# on 4 vCPU, give adapter_rest/core/cargo_rest enough worker threads so they do
-# not trail behind golang_deps, and cap nested cargo build jobs inside the
-# cargo:: test buckets so subprocess rustc waves do not thrash 4 vCPU.
-nice -n 4 "$adapter_bin" nodetest:: --test-threads=3 >"$out_nodetest" 2>&1 &
+# Prioritize the longest buckets (golang::tests::go_deps_, cargo::receipt::,
+# and nodetest::) on 4 vCPU, give adapter_rest/core/cargo_rest enough worker
+# threads so they do not trail behind golang_deps, and cap nested cargo build
+# jobs inside the cargo:: test buckets so subprocess rustc waves do not thrash
+# 4 vCPU.
+nice -n 2 "$adapter_bin" nodetest:: --test-threads=4 >"$out_nodetest" 2>&1 &
 p_nodetest=$!
 "$adapter_bin" golang::tests::go_deps_ --skip nodetest:: --test-threads=5 >"$out_golang_deps" 2>&1 &
 p_golang_deps=$!
-nice -n 4 "$adapter_bin" golang:: --skip nodetest:: --skip golang::tests::go_deps_ --test-threads=2 >"$out_golang_rest" 2>&1 &
+nice -n 3 "$adapter_bin" golang:: --skip nodetest:: --skip golang::tests::go_deps_ --test-threads=2 >"$out_golang_rest" 2>&1 &
 p_golang_rest=$!
 CARGO_BUILD_JOBS=2 "$adapter_bin" cargo::receipt:: --skip nodetest:: --skip golang:: --test-threads=4 >"$out_cargo_receipt" 2>&1 &
 p_cargo_receipt=$!
@@ -99,7 +99,7 @@ CARGO_BUILD_JOBS=2 nice -n 1 "$adapter_bin" cargo:: --skip nodetest:: --skip gol
 p_cargo_rest=$!
 nice -n 2 "$adapter_bin" --skip nodetest:: --skip golang:: --skip cargo:: --test-threads=4 >"$out_adapter_rest" 2>&1 &
 p_adapter_rest=$!
-nice -n 3 "$core_bin" --test-threads=4 >"$out_core" 2>&1 &
+nice -n 4 "$core_bin" --test-threads=4 >"$out_core" 2>&1 &
 p_core=$!
 
 fail=0

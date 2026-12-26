@@ -2440,6 +2440,21 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      - name: Prefetch rustup toolchain metadata
+        run: |
+          if command -v rustup >/dev/null 2>&1; then
+            base="${RUNNER_TEMP:-/tmp}/vci-rustup-check"
+            rm -f "${base}.out" "${base}.tmp" "${base}.done"
+            : >"${base}.pending"
+            nohup bash -c '
+              out=$(rustup check --no-self-update 2>/dev/null || true)
+              printf "%s\n" "$out" >"$1.tmp"
+              mv -f "$1.tmp" "$1.out"
+              : >"$1.done"
+              rm -f "$1.pending"
+            ' _ "$base" </dev/null >/dev/null 2>&1 &
+            disown || true
+          fi
       - uses: actions/checkout@v4
       # Exact-hit prebuilt binary fast path: unit-linux still needs the pinned
       # stable rustup toolchain (cargo::toolchain unit tests inspect its sysroot
@@ -2448,9 +2463,8 @@ jobs:
       # deps into a single restore (unit-linux-toolchain-deps-v1).
       - name: Prepare prebuilt unit-linux binary cache key
         id: bins-key
-        run: |
-          scripts/ci-ws-cache.sh rustup-check-prefetch
-          scripts/ci-ws-cache.sh bins-key unit-linux-bins-v10 --unit-linux >> "$GITHUB_OUTPUT"
+        run: >-
+          scripts/ci-ws-cache.sh bins-key unit-linux-bins-v11 --unit-linux >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -2479,11 +2493,11 @@ jobs:
           if [ "${{ steps.bins-cache.outputs.cache-hit }}" != "true" ]; then
             target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
             if [ -n "$target" ]; then
-              scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v6 --unit-linux \
+              scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v7 --unit-linux \
                 --deps-prefix unit-linux-toolchain-deps-v1 \
                 --toolchain-target "$target" >> "$GITHUB_OUTPUT"
             else
-              scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v6 --unit-linux \
+              scripts/ci-ws-cache.sh prepare-cache unit-linux-ws-v7 --unit-linux \
                 --deps-prefix unit-linux-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
             fi
           fi
@@ -2514,7 +2528,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: (steps.bins-cache.outputs.cache-hit == 'true' || steps.deps-cache.outputs.cache-matched-key == '') && steps.rustup-cache.outputs.cache-hit != 'true'
       - uses: actions/cache/save@v4
-        if: (steps.bins-cache.outputs.cache-hit == 'true' || steps.deps-cache.outputs.cache-matched-key == '') && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && (steps.bins-cache.outputs.cache-hit == 'true' || steps.deps-cache.outputs.cache-matched-key == '') && steps.ws-key.outputs.rustup_cache_key != '' && steps.rustup-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2534,6 +2548,7 @@ jobs:
             target/debug/deps/libvci_core*
             target/debug/deps/vci_core-*
             target/debug/.fingerprint/vci-core-*
+            target/debug/incremental/vci_adapter-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -2555,8 +2570,9 @@ jobs:
               rustup_pid=""
             fi
             scripts/ci-bg.sh start unit-linux-compile -- bash -euo pipefail -c '
-              sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
+              sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true
               ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+              export CARGO_INCREMENTAL=1
               offline=$1
               json_out=$2
               shift 2
@@ -2664,10 +2680,10 @@ jobs:
             scripts/ci-ws-cache.sh save-manifest --unit-linux
           fi
           rm -f "$json"
-      # Start the seven disjoint unit-test shards in the background at nice -14..-9
-      # immediately after staging/stripping so overlapped main cache saves
-      # never preempt tests (and pull_request runs skip both ws-cache and
-      # bins-cache saves entirely).
+      # Start the seven disjoint unit-test shards in the background at nice -5..-1
+      # immediately after staging so overlapped main cache saves compress and
+      # upload without preempting tests (and pull_request runs skip all cache
+      # saves entirely).
       - name: Start unit tests of vci-adapter and vci-core
         run: scripts/ci-bg.sh start unit-linux-tests -- scripts/ci-unit-linux-tests.sh
       - uses: actions/cache/save@v4
@@ -2680,6 +2696,7 @@ jobs:
             target/debug/deps/libvci_core*
             target/debug/deps/vci_core-*
             target/debug/.fingerprint/vci-core-*
+            target/debug/incremental/vci_adapter-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
@@ -2694,10 +2711,10 @@ jobs:
       - name: Wait for unit tests of vci-adapter and vci-core
         run: scripts/ci-bg.sh wait unit-linux-tests
       - name: Prune workspace artifacts before saving unit-linux deps cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         run: scripts/ci-ws-cache.sh prune-deps --unit-linux
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3055,11 +3072,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v12 \
               --deps-prefix store-cli-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v12 \
               --deps-prefix store-cli-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -3108,6 +3125,8 @@ jobs:
             target/debug/build/vci-*
             target/debug/deps/libvci_*
             target/debug/.fingerprint/vci-*
+            target/debug/incremental/vci_git-*
+            target/debug/incremental/vci-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -3136,8 +3155,9 @@ jobs:
             test_targets=(-p vci-cli --test workflow_key)
           fi
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            export CARGO_INCREMENTAL=1
             offline=$1
             json_out=$2
             shift 2
@@ -3238,12 +3258,12 @@ jobs:
               if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
                 err=$(mktemp)
                 rc=0
-                cargo "${cargo_args[@]}" --offline >"$json" 2>"$err" || rc=$?
+                CARGO_INCREMENTAL=1 cargo "${cargo_args[@]}" --offline >"$json" 2>"$err" || rc=$?
                 cat "$err" >&2
                 if [ "$rc" -ne 0 ]; then
                   if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
                     rm -f "$err"
-                    cargo "${cargo_args[@]}" >"$json"
+                    CARGO_INCREMENTAL=1 cargo "${cargo_args[@]}" >"$json"
                   else
                     rm -f "$err"
                     exit "$rc"
@@ -3252,7 +3272,7 @@ jobs:
                   rm -f "$err"
                 fi
               else
-                cargo "${cargo_args[@]}" >"$json"
+                CARGO_INCREMENTAL=1 cargo "${cargo_args[@]}" >"$json"
               fi
             fi
             bin=$(grep '"reason":"compiler-artifact"' "$json" \
@@ -3306,6 +3326,8 @@ jobs:
             target/debug/build/vci-*
             target/debug/deps/libvci_*
             target/debug/.fingerprint/vci-*
+            target/debug/incremental/vci_git-*
+            target/debug/incremental/vci-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
       # store-cli-libsql owns saving the shared store-cli-bins-v14 and
@@ -3407,11 +3429,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v12 \
               --deps-prefix store-cli-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v12 \
               --deps-prefix store-cli-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -3460,6 +3482,8 @@ jobs:
             target/debug/build/vci-*
             target/debug/deps/libvci_*
             target/debug/.fingerprint/vci-*
+            target/debug/incremental/vci_git-*
+            target/debug/incremental/vci-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -3484,8 +3508,9 @@ jobs:
             test_targets=(-p vci-cli --test workflow_key)
           fi
           scripts/ci-bg.sh start store-cli-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            export CARGO_INCREMENTAL=1
             offline=$1
             json_out=$2
             shift 2
@@ -3582,12 +3607,12 @@ jobs:
               if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
                 err=$(mktemp)
                 rc=0
-                cargo "${cargo_args[@]}" --offline >"$json" 2>"$err" || rc=$?
+                CARGO_INCREMENTAL=1 cargo "${cargo_args[@]}" --offline >"$json" 2>"$err" || rc=$?
                 cat "$err" >&2
                 if [ "$rc" -ne 0 ]; then
                   if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
                     rm -f "$err"
-                    cargo "${cargo_args[@]}" >"$json"
+                    CARGO_INCREMENTAL=1 cargo "${cargo_args[@]}" >"$json"
                   else
                     rm -f "$err"
                     exit "$rc"
@@ -3596,7 +3621,7 @@ jobs:
                   rm -f "$err"
                 fi
               else
-                cargo "${cargo_args[@]}" >"$json"
+                CARGO_INCREMENTAL=1 cargo "${cargo_args[@]}" >"$json"
               fi
             fi
             bin=$(grep '"reason":"compiler-artifact"' "$json" \
@@ -3740,11 +3765,11 @@ jobs:
           printf '%s\n' "$rm_out" >> "$GITHUB_OUTPUT"
           target=$(printf '%s\n' "$rm_out" | sed -n 's/^target=//p' | head -n1)
           if [ -n "$target" ]; then
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v12 \
               --deps-prefix store-cli-toolchain-deps-v1 \
               --toolchain-target "$target" >> "$GITHUB_OUTPUT"
           else
-            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v11 \
+            scripts/ci-ws-cache.sh prepare-cache store-cli-ws-v12 \
               --deps-prefix store-cli-toolchain-deps-v1 >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/cache/restore@v4
@@ -3793,6 +3818,8 @@ jobs:
             target/debug/build/vci-*
             target/debug/deps/libvci_*
             target/debug/.fingerprint/vci-*
+            target/debug/incremental/vci_git-*
+            target/debug/incremental/vci-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
           restore-keys: |
@@ -3817,8 +3844,9 @@ jobs:
             test_targets=(-p vci-cli --test workflow_key)
           fi
           scripts/ci-bg.sh start credential-compile -- bash -euo pipefail -c '
-            sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
+            sudo -n renice -n -4 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
+            export CARGO_INCREMENTAL=1
             offline=$1
             json_out=$2
             shift 2
@@ -3922,12 +3950,12 @@ jobs:
               if [ "${VCI_CARGO_OFFLINE:-0}" = "1" ] && [ -d "${CARGO_HOME:-$HOME/.cargo}/registry/index" ]; then
                 err=$(mktemp)
                 rc=0
-                cargo "${cargo_args[@]}" --offline >"$json" 2>"$err" || rc=$?
+                CARGO_INCREMENTAL=1 cargo "${cargo_args[@]}" --offline >"$json" 2>"$err" || rc=$?
                 cat "$err" >&2
                 if [ "$rc" -ne 0 ]; then
                   if grep -qiE "offline|no matching package named|not cached locally" "$err"; then
                     rm -f "$err"
-                    cargo "${cargo_args[@]}" >"$json"
+                    CARGO_INCREMENTAL=1 cargo "${cargo_args[@]}" >"$json"
                   else
                     rm -f "$err"
                     exit "$rc"
@@ -3936,7 +3964,7 @@ jobs:
                   rm -f "$err"
                 fi
               else
-                cargo "${cargo_args[@]}" >"$json"
+                CARGO_INCREMENTAL=1 cargo "${cargo_args[@]}" >"$json"
               fi
             fi
             python3 - "$json" <<'PY'
@@ -4007,7 +4035,7 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
           VCI_PREBUILT_BINS: "1"
           VCI_GO_OVERLAY_WARM: ${{ steps.go-overlay-cache.outputs.cache-hit == 'true' && '1' || '0' }}
-          CARGO_TEST_CRED_REST_THREADS: "4"
+          CARGO_TEST_CRED_REST_THREADS: "6"
           VCI_JOBS: "2"
           GOMAXPROCS: "1"
         run: |
