@@ -91,6 +91,21 @@ impl<'a> Collector<'a> {
         }
     }
 
+    #[cfg(unix)]
+    fn record_direct_file_dep(
+        &mut self,
+        path: std::path::PathBuf,
+        fp: dir_stat_cache::FileFingerprint,
+    ) {
+        if let Some((_, existing)) = self.direct_file_deps.iter().find(|(p, _)| *p == path) {
+            if *existing != fp {
+                self.obs_cacheable = false;
+            }
+            return;
+        }
+        self.direct_file_deps.push((path, fp));
+    }
+
     fn observe(&mut self, abs: &Utf8Path) -> Result<bool> {
         self.observe_with_exists(abs, None)
     }
@@ -109,8 +124,7 @@ impl<'a> Collector<'a> {
                             if fp.is_racy(self.dir_cache.now_sec()) {
                                 self.obs_cacheable = false;
                             } else {
-                                self.direct_file_deps
-                                    .push((abs.as_std_path().to_path_buf(), fp));
+                                self.record_direct_file_dep(abs.as_std_path().to_path_buf(), fp);
                             }
                             true
                         }
@@ -413,8 +427,7 @@ impl<'a> Collector<'a> {
             let (exts, dep) =
                 dir_stat_cache::read_tsconfig_extends_with_dep(file, self.dir_cache.now_sec())?;
             if let Some(fp) = dep {
-                self.direct_file_deps
-                    .push((file.as_std_path().to_path_buf(), fp));
+                self.record_direct_file_dep(file.as_std_path().to_path_buf(), fp);
             } else {
                 self.obs_cacheable = false;
             }
@@ -435,8 +448,7 @@ impl<'a> Collector<'a> {
                 self.dir_cache.now_sec(),
             )?;
             if let Some(fp) = dep {
-                self.direct_file_deps
-                    .push((file.as_std_path().to_path_buf(), fp));
+                self.record_direct_file_dep(file.as_std_path().to_path_buf(), fp);
             } else {
                 self.obs_cacheable = false;
             }
@@ -507,8 +519,8 @@ impl<'a> Collector<'a> {
             let base = cur.join("node_modules").join(spec);
             let mut tries = vec![base.clone(), Utf8PathBuf::from(format!("{base}.json"))];
             if base.is_dir() {
-                let field = std::fs::read_to_string(base.join("package.json"))
-                    .ok()
+                let pkg = base.join("package.json");
+                let field = crate::externals::file_cache::read_utf8_if_file(pkg.as_std_path())
                     .and_then(|t| serde_json::from_str::<Value>(&t).ok())
                     .and_then(|v| v.get("tsconfig").and_then(Value::as_str).map(str::to_owned));
                 if let Some(f) = field {
@@ -859,11 +871,22 @@ const RUBY_VERSION_FILES: &[&str] = &[
 ];
 
 #[cfg(unix)]
+pub(crate) use dir_stat_cache::{DirSnapshot, EntryKind};
+
+/// Return a live stat-validated directory snapshot for `dir` when `dir` is a
+/// non-symlink directory, sharing the `dir_stat_cache` and `VitestAdapter`
+/// bridge across `global` and `early`.
+#[cfg(unix)]
+pub(crate) fn cached_dir_snapshot(dir: &std::path::Path) -> Option<dir_stat_cache::DirSnapshot> {
+    dir_stat_cache::listing_meta_at_opts(dir, dir_stat_cache::now_unix_secs(), false)
+        .map(|(_, _, snap)| snap)
+}
+
+#[cfg(unix)]
 mod dir_stat_cache {
     use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
     use std::hash::Hash;
-    use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -874,9 +897,10 @@ mod dir_stat_cache {
     use vci_core::{Observation, RepoPath};
 
     use super::AncestorProbeSet;
+    pub(super) use crate::externals::file_cache::FileFingerprint;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum EntryKind {
+    pub(crate) enum EntryKind {
         RegularFile,
         Directory,
         Other,
@@ -909,38 +933,6 @@ mod dir_stat_cache {
         /// Mirrors `rails_probe::is_stat_racy`: bypass cross-call caching while
         /// the directory was modified within the current 1-second granularity
         /// window (or 2 seconds on coarse `nsec == 0` filesystems).
-        pub(super) fn is_racy(self, now_sec: i64) -> bool {
-            self.mtime_sec >= now_sec
-                || self.ctime_sec >= now_sec
-                || (self.mtime_nsec == 0 && self.mtime_sec.saturating_add(1) >= now_sec)
-                || (self.ctime_nsec == 0 && self.ctime_sec.saturating_add(1) >= now_sec)
-        }
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub(super) struct FileFingerprint {
-        dev: u64,
-        ino: u64,
-        len: u64,
-        mtime_sec: i64,
-        mtime_nsec: i64,
-        ctime_sec: i64,
-        ctime_nsec: i64,
-    }
-
-    impl FileFingerprint {
-        pub(super) fn from_meta(m: &std::fs::Metadata) -> Self {
-            Self {
-                dev: m.dev(),
-                ino: m.ino(),
-                len: m.len(),
-                mtime_sec: m.mtime(),
-                mtime_nsec: m.mtime_nsec(),
-                ctime_sec: m.ctime(),
-                ctime_nsec: m.ctime_nsec(),
-            }
-        }
-
         pub(super) fn is_racy(self, now_sec: i64) -> bool {
             self.mtime_sec >= now_sec
                 || self.ctime_sec >= now_sec
@@ -1032,7 +1024,7 @@ mod dir_stat_cache {
         }
     }
 
-    pub(super) type DirSnapshot = Arc<HashMap<OsString, EntryKind>>;
+    pub(crate) type DirSnapshot = Arc<HashMap<OsString, EntryKind>>;
     type CacheMap = HashMap<PathBuf, (DirFingerprint, DirSnapshot)>;
     type FileListCacheMap = HashMap<PathBuf, (FileFingerprint, Arc<[String]>)>;
     type DirSingleflight = Singleflight<(PathBuf, DirFingerprint), DirSnapshot>;
@@ -1081,27 +1073,7 @@ mod dir_stat_cache {
     pub(super) fn read_file_to_string_with_meta(
         file: &Path,
     ) -> std::io::Result<(std::fs::Metadata, String)> {
-        let mut f = std::fs::File::open(file)?;
-        let meta = f.metadata()?;
-        let cap = usize::try_from(meta.len()).unwrap_or(0).saturating_add(1);
-        let mut buf = vec![0u8; cap.max(1)];
-        let mut filled = 0usize;
-        loop {
-            if filled == buf.len() {
-                let next = buf.len().saturating_mul(2).max(4096);
-                buf.resize(next, 0);
-            }
-            match f.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        buf.truncate(filled);
-        let text = String::from_utf8(buf)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        Ok((meta, text))
+        crate::externals::file_cache::read_file_to_string_sized(file)
     }
 
     #[cfg(test)]
@@ -1111,9 +1083,10 @@ mod dir_stat_cache {
 
     /// Return the parsed `relative_literals` of `file` and (when `file` is a
     /// non-symlink, non-racy regular file) its `FileFingerprint` for
-    /// observation-cache dependency tracking. Checks the `VitestAdapter`
-    /// stat-validated UTF-8 bridge before opening `file` so shared configs
-    /// (e.g. `vitest.config.ts`) are never re-opened within a run.
+    /// observation-cache dependency tracking. Checks the shared `vci-cli`
+    /// stat-validated UTF-8 cache and `VitestAdapter` bridge before opening
+    /// `file` so shared configs (e.g. `vitest.config.ts`) are never re-opened
+    /// within a run.
     pub(super) fn read_relative_literals_with_dep(
         file: &Path,
         now_sec: i64,
@@ -1129,6 +1102,7 @@ mod dir_stat_cache {
             if let Ok(mut g) = config_refs_cache().write() {
                 g.remove(file);
             }
+            crate::externals::file_cache::evict_shared_utf8(file);
             let lits = std::fs::read_to_string(file)
                 .ok()
                 .map(|t| Arc::from(super::relative_literals(&t)))?;
@@ -1149,16 +1123,8 @@ mod dir_stat_cache {
                 return Some((hit, dep));
             }
             if !is_symlink
-                && let Some(text) = vci_adapter::VitestAdapter::lookup_cached_utf8_if_stat_matches(
-                    file,
-                    fp.dev,
-                    fp.ino,
-                    fp.len,
-                    fp.mtime_sec,
-                    fp.mtime_nsec,
-                    fp.ctime_sec,
-                    fp.ctime_nsec,
-                )
+                && let Some(text) =
+                    crate::externals::file_cache::lookup_shared_utf8_with_fp(file, fp)
             {
                 let lits: Arc<[String]> = Arc::from(super::relative_literals(&text));
                 if let Ok(mut g) = config_refs_cache().write() {
@@ -1174,9 +1140,23 @@ mod dir_stat_cache {
         let load_and_store = || {
             let (open_meta, text) = read_file_to_string_with_meta(file).ok()?;
             let open_fp = FileFingerprint::from_meta(&open_meta);
+            let cache_ok = !racy
+                && open_meta.file_type().is_file()
+                && open_fp == fp
+                && !open_fp.is_racy(now_sec);
             let lits: Arc<[String]> = Arc::from(super::relative_literals(&text));
+            if cache_ok && !is_symlink {
+                crate::externals::file_cache::store_shared_utf8(
+                    file,
+                    open_fp,
+                    Arc::from(text),
+                    now_sec,
+                );
+            } else if !cache_ok {
+                crate::externals::file_cache::evict_shared_utf8(file);
+            }
             if let Ok(mut g) = config_refs_cache().write() {
-                if open_meta.file_type().is_file() && open_fp == fp && !open_fp.is_racy(now_sec) {
+                if cache_ok {
                     if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(file) {
                         g.clear();
                     }
@@ -1191,6 +1171,7 @@ mod dir_stat_cache {
         let lits = if !racy {
             config_refs_sf().run_or_wait((file.to_path_buf(), fp), lookup, load_and_store)
         } else {
+            crate::externals::file_cache::evict_shared_utf8(file);
             load_and_store()
         }?;
         Some((lits, dep))
@@ -1235,15 +1216,8 @@ mod dir_stat_cache {
                         }
                         if !is_symlink
                             && let Some(text) =
-                                vci_adapter::VitestAdapter::lookup_cached_utf8_if_stat_matches(
-                                    std_path,
-                                    fp.dev,
-                                    fp.ino,
-                                    fp.len,
-                                    fp.mtime_sec,
-                                    fp.mtime_nsec,
-                                    fp.ctime_sec,
-                                    fp.ctime_nsec,
+                                crate::externals::file_cache::lookup_shared_utf8_with_fp(
+                                    std_path, fp,
                                 )
                         {
                             let exts: Arc<[String]> =
@@ -1262,14 +1236,24 @@ mod dir_stat_cache {
                                 let loaded = (|| -> Result<Arc<[String]>> {
                                     let (open_meta, text) = read_file_to_string_with_meta(std_path)
                                         .with_context(|| format!("reading {file}"))?;
+                                    let open_fp = FileFingerprint::from_meta(&open_meta);
+                                    let cache_ok = open_meta.file_type().is_file()
+                                        && open_fp == fp
+                                        && !open_fp.is_racy(now_sec);
                                     let exts: Arc<[String]> =
                                         Arc::from(super::parse_tsconfig_extends(file, &text)?);
-                                    let open_fp = FileFingerprint::from_meta(&open_meta);
+                                    if cache_ok && !is_symlink {
+                                        crate::externals::file_cache::store_shared_utf8(
+                                            std_path,
+                                            open_fp,
+                                            Arc::from(text),
+                                            now_sec,
+                                        );
+                                    } else if !cache_ok {
+                                        crate::externals::file_cache::evict_shared_utf8(std_path);
+                                    }
                                     if let Ok(mut g) = tsconfig_cache().write() {
-                                        if open_meta.file_type().is_file()
-                                            && open_fp == fp
-                                            && !open_fp.is_racy(now_sec)
-                                        {
+                                        if cache_ok {
                                             if g.len() >= MAX_CACHE_ENTRIES
                                                 && !g.contains_key(std_path)
                                             {
@@ -1300,19 +1284,32 @@ mod dir_stat_cache {
                             return Err(e);
                         }
                         // Waiter observed a leader error; re-read directly to return exact error.
-                    } else if let Ok(mut g) = tsconfig_cache().write() {
+                    } else {
+                        crate::externals::file_cache::evict_shared_utf8(std_path);
+                        if let Ok(mut g) = tsconfig_cache().write() {
+                            g.remove(std_path);
+                        }
+                    }
+                } else {
+                    crate::externals::file_cache::evict_shared_utf8(std_path);
+                    if let Ok(mut g) = tsconfig_cache().write() {
                         g.remove(std_path);
                     }
-                } else if let Ok(mut g) = tsconfig_cache().write() {
+                }
+            } else {
+                crate::externals::file_cache::evict_shared_utf8(std_path);
+                if let Ok(mut g) = tsconfig_cache().write() {
                     g.remove(std_path);
                 }
-            } else if let Ok(mut g) = tsconfig_cache().write() {
+            }
+        } else {
+            crate::externals::file_cache::evict_shared_utf8(std_path);
+            if let Ok(mut g) = tsconfig_cache().write() {
                 g.remove(std_path);
             }
-        } else if let Ok(mut g) = tsconfig_cache().write() {
-            g.remove(std_path);
         }
-        let text = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
+        let (_, text) =
+            read_file_to_string_with_meta(std_path).with_context(|| format!("reading {file}"))?;
         Ok((Arc::from(super::parse_tsconfig_extends(file, &text)?), None))
     }
 
@@ -3256,5 +3253,70 @@ mod tests {
             !dir_stat_cache::is_observations_cached(&key),
             "symlinked vitest.config.ts must not cache VitestBase observations"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_utf8_cache_bridges_global_and_externals_with_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let future_now = dir_stat_cache::now_unix_secs() + 60;
+        let racy_now = dir_stat_cache::now_unix_secs() - 1;
+
+        // 1. `read_relative_literals_with_dep` populates `externals::file_cache`'s
+        //    shared UTF-8 cache on a non-racy read, and serves from it when
+        //    `externals::file_cache` primed the buffer first.
+        let cfg = root.join("vitest.config.ts");
+        write(
+            &root,
+            "vitest.config.ts",
+            "export default { test: { setupFiles: ['./setup.ts'] } };\n",
+        );
+        let (lits, dep) =
+            dir_stat_cache::read_relative_literals_with_dep(cfg.as_std_path(), future_now).unwrap();
+        assert_eq!(lits.as_ref(), &["./setup.ts"]);
+        assert!(dep.is_some());
+        assert!(crate::externals::file_cache::is_shared_utf8_cached(
+            cfg.as_std_path()
+        ));
+
+        // 2. Pre-populating `shared_utf8_cache` for a `tsconfig.json` lets
+        //    `read_tsconfig_extends_with_dep` parse without reopening disk.
+        let ts = root.join("tsconfig.json");
+        write(&root, "tsconfig.json", r#"{"extends":"./base.json"}"#);
+        let _ = crate::externals::file_cache::read_utf8_cached_at(ts.as_std_path(), future_now)
+            .unwrap();
+        assert!(crate::externals::file_cache::is_shared_utf8_cached(
+            ts.as_std_path()
+        ));
+        let (exts, ts_dep) =
+            dir_stat_cache::read_tsconfig_extends_with_dep(&ts, future_now).unwrap();
+        assert_eq!(exts.as_ref(), &["./base.json"]);
+        assert!(ts_dep.is_some());
+
+        // 3. In-place edit + racy-mtime fail-closed invalidates both caches.
+        write(&root, "tsconfig.json", r#"{"extends":"./next-base.json"}"#);
+        let (exts_racy, dep_racy) =
+            dir_stat_cache::read_tsconfig_extends_with_dep(&ts, racy_now).unwrap();
+        assert_eq!(exts_racy.as_ref(), &["./next-base.json"]);
+        assert!(dep_racy.is_none());
+        assert!(!crate::externals::file_cache::is_shared_utf8_cached(
+            ts.as_std_path()
+        ));
+
+        // 4. `Collector::record_direct_file_dep` deduplicates identical deps and
+        //    fails closed (`obs_cacheable = false`) if the fingerprint changes.
+        let meta = std::fs::symlink_metadata(cfg.as_std_path()).unwrap();
+        let fp1 = dir_stat_cache::FileFingerprint::from_meta(&meta);
+        let mut fp2 = fp1;
+        fp2.len += 1;
+        let mut c = Collector::new(&root);
+        c.record_direct_file_dep(cfg.as_std_path().to_path_buf(), fp1);
+        c.record_direct_file_dep(cfg.as_std_path().to_path_buf(), fp1);
+        assert_eq!(c.direct_file_deps.len(), 1);
+        assert!(c.obs_cacheable);
+        c.record_direct_file_dep(cfg.as_std_path().to_path_buf(), fp2);
+        assert_eq!(c.direct_file_deps.len(), 1);
+        assert!(!c.obs_cacheable);
     }
 }
