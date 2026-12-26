@@ -35,8 +35,15 @@ rustup_minimal() {
       echo "triple=$triple"
       echo "target=$target"
       echo "rustup_cache_key=rustup-stable-minimal-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${target}"
-      rustup toolchain uninstall stable >/dev/null 2>&1 || true
-      rm -rf "$rhome/toolchains/$triple" "$rhome/update-hashes/$triple"
+      local trash_dir="$rhome/tmp/.vci-old-tc-$$"
+      mkdir -p "$trash_dir"
+      if [ -e "$rhome/toolchains/$triple" ]; then
+        mv "$rhome/toolchains/$triple" "$trash_dir/toolchain" 2>/dev/null || rm -rf "$rhome/toolchains/$triple"
+      fi
+      if [ -e "$rhome/update-hashes/$triple" ]; then
+        mv "$rhome/update-hashes/$triple" "$trash_dir/hash" 2>/dev/null || rm -rf "$rhome/update-hashes/$triple"
+      fi
+      nohup bash -c 'nice -n 19 ionice -c 3 rm -rf "$1" >/dev/null 2>&1 || true' _ "$trash_dir" </dev/null >/dev/null 2>&1 &
       return 0
     else
       rustup component remove --toolchain stable clippy rustfmt 2>/dev/null || true

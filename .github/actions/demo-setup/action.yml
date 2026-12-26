@@ -156,7 +156,9 @@ runs:
 
         p_py=""
         expected_py="$PWD/demo/pytest-app/.venv/bin/python"
-        if [ ! -x "$expected_py" ] || [ "$(head -n1 demo/pytest-app/.venv/bin/pytest 2>/dev/null || true)" != "#!${expected_py}" ]; then
+        # Long runner paths (>127 bytes) cause uv to emit a #!/bin/sh exec wrapper
+        # referencing expected_py on line 2, so inspect the first 3 lines.
+        if [ ! -x "$expected_py" ] || ! head -n3 demo/pytest-app/.venv/bin/pytest 2>/dev/null | grep -qF "$expected_py"; then
           (cd demo/pytest-app && uv sync --locked) &
           p_py=$!
         fi
