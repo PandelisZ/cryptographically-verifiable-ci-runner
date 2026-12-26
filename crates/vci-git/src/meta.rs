@@ -1411,9 +1411,33 @@ struct LiveDbStamp {
     db_change_counter: u32,
 }
 
-fn read_live_db_stamp(path: &Utf8Path) -> Option<LiveDbStamp> {
+/// Scopes a single multi-query read operation into one `BEGIN DEFERRED` read
+/// transaction so SQLite acquires its WAL read-mark (`fcntl` + `fstat`) once
+/// instead of once per statement, while immediately releasing the snapshot on
+/// `Drop` so concurrent/external writers are never blocked or hidden from
+/// subsequent calls.
+struct ReadTxGuard<'a> {
+    db: &'a rusqlite::Connection,
+    started: bool,
+}
+
+impl<'a> ReadTxGuard<'a> {
+    fn new(db: &'a rusqlite::Connection) -> Self {
+        let started = db.is_autocommit() && db.execute_batch("BEGIN DEFERRED").is_ok();
+        Self { db, started }
+    }
+}
+
+impl Drop for ReadTxGuard<'_> {
+    fn drop(&mut self) {
+        if self.started && !self.db.is_autocommit() {
+            let _ = self.db.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+fn read_live_db_stamp_from_file(file: &mut std::fs::File) -> Option<LiveDbStamp> {
     use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut file = std::fs::File::open(path.as_std_path()).ok()?;
     let meta = file.metadata().ok()?;
     let db_len = meta.len();
     if db_len < 28 {
@@ -1427,6 +1451,11 @@ fn read_live_db_stamp(path: &Utf8Path) -> Option<LiveDbStamp> {
         db_len,
         db_change_counter: u32::from_be_bytes(cc),
     })
+}
+
+fn read_live_db_stamp(path: &Utf8Path) -> Option<LiveDbStamp> {
+    let mut file = std::fs::File::open(path.as_std_path()).ok()?;
+    read_live_db_stamp_from_file(&mut file)
 }
 
 type IncrementalPushCheck = (bool, Option<(String, BTreeSet<String>)>);
@@ -1708,27 +1737,38 @@ struct RoScopeState {
     from_rw: bool,
     conn: Option<rusqlite::Connection>,
     shared_slot: Option<std::sync::Arc<SharedRoSlot>>,
-    depth: usize,
+    depth: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn ro_scope_live(slot: &mut Option<RoScopeState>) -> Option<&mut RoScopeState> {
+    if slot
+        .as_ref()
+        .is_some_and(|st| st.depth.load(std::sync::atomic::Ordering::Acquire) == 0)
+    {
+        *slot = None;
+    }
+    slot.as_mut()
 }
 
 struct RoScopeGuard {
-    active: bool,
+    depth: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl Drop for RoScopeGuard {
     fn drop(&mut self) {
-        if !self.active {
+        let Some(depth) = self.depth.take() else {
+            return;
+        };
+        let prev = depth.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if prev > 1 {
             return;
         }
         let leftover = RO_SCOPE.with(|s| {
             let mut s = s.borrow_mut();
-            if let Some(state) = s.as_mut() {
-                if state.depth > 1 {
-                    state.depth -= 1;
-                    None
-                } else {
-                    s.take()
-                }
+            if s.as_ref()
+                .is_some_and(|st| std::sync::Arc::ptr_eq(&st.depth, &depth))
+            {
+                s.take()
             } else {
                 None
             }
@@ -1800,7 +1840,7 @@ impl Drop for PooledRo {
             SHARED_RO_BORROW_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
             RO_SCOPE.with(|s| {
                 let mut s = s.borrow_mut();
-                if let Some(state) = s.as_mut()
+                if let Some(state) = ro_scope_live(&mut s)
                     && state.path == self.path
                 {
                     state.file_id = self.file_id;
@@ -1823,7 +1863,7 @@ impl Drop for PooledRo {
         }
         let returned_to_scope = RO_SCOPE.with(|s| {
             let mut s = s.borrow_mut();
-            if let Some(state) = s.as_mut()
+            if let Some(state) = ro_scope_live(&mut s)
                 && state.path == self.path
                 && state.conn.is_none()
             {
@@ -1992,7 +2032,7 @@ fn park_global_rw_as_ro(
     path: Utf8PathBuf,
     file_id: Option<(u64, u64)>,
     conn: rusqlite::Connection,
-) {
+) -> std::sync::Arc<SharedRoSlot> {
     let slot = std::sync::Arc::new(SharedRoSlot {
         path: path.clone(),
         file_id,
@@ -2019,10 +2059,52 @@ fn park_global_rw_as_ro(
         if pool.len() >= GLOBAL_RO_POOL_MAX {
             evicted.push(pool.remove(0));
         }
-        pool.push(slot);
+        pool.push(std::sync::Arc::clone(&slot));
     }
     for old in evicted {
         evict_slot(old, false);
+    }
+    slot
+}
+
+/// Claim an already-idle `from_rw == true` slot matching `(path, file_id)`
+/// without evicting other (e.g. checked-out RO) slots. Used by
+/// `db_rw_keeping_ro` so a single-writer cache update (`hydrate_with_beside_local`)
+/// reuses the pooled RW handle instead of opening a second `O_RDWR` fd.
+fn take_idle_global_rw_keeping_others(
+    path: &Utf8Path,
+    file_id: Option<(u64, u64)>,
+) -> Option<CachedRwConn> {
+    let mut pool = GLOBAL_RO_SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut idx = None;
+    for (i, slot) in pool.iter().enumerate().rev() {
+        if slot.path != path || slot.file_id != file_id {
+            continue;
+        }
+        let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let SharedRoSlotState::Idle(ref cached) = *guard
+            && cached.from_rw
+        {
+            let prev = std::mem::replace(&mut *guard, SharedRoSlotState::Evicted);
+            slot.avail.notify_all();
+            if let SharedRoSlotState::Idle(cached) = prev {
+                idx = Some((
+                    i,
+                    CachedRwConn {
+                        path: cached.path,
+                        file_id: cached.file_id,
+                        conn: cached.conn,
+                    },
+                ));
+                break;
+            }
+        }
+    }
+    if let Some((i, conn)) = idx {
+        pool.remove(i);
+        Some(conn)
+    } else {
+        None
     }
 }
 
@@ -2130,6 +2212,8 @@ fn bump_sqlite_write_epoch() {
     SQLITE_WRITE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+type LastRwFileId = (Utf8PathBuf, Option<(u64, u64)>);
+
 thread_local! {
     static BATCH: std::cell::RefCell<Option<BatchConns>> = const { std::cell::RefCell::new(None) };
     static PENDING_GC_CLEAN: std::cell::RefCell<Option<(Utf8PathBuf, PendingGcClean)>> = const { std::cell::RefCell::new(None) };
@@ -2138,6 +2222,7 @@ thread_local! {
     static SHARED_RO_BORROW_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SHARED_RO: std::cell::RefCell<Option<CachedRoConn>> = const { std::cell::RefCell::new(None) };
     static SHARED_RW: std::cell::RefCell<Option<CachedRwConn>> = const { std::cell::RefCell::new(None) };
+    static LAST_RW_FILE_ID: std::cell::RefCell<Option<LastRwFileId>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Row indices and previous timestamps matched by a staged live-row removal.
@@ -2166,6 +2251,9 @@ pub(crate) fn clear_thread_sqlite_caches_for_root(root: &Utf8Path) {
     SHARED_RW.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    LAST_RW_FILE_ID.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
     clear_config_stamp_cache();
 }
 
@@ -2186,11 +2274,50 @@ fn sqlite_ro_tables(c: &rusqlite::Connection) -> rusqlite::Result<(bool, bool)> 
     )
 }
 
+fn open_shared_ro_from_slot(
+    path: &Utf8Path,
+    slot: std::sync::Arc<SharedRoSlot>,
+    require_all_four: bool,
+) -> Result<Option<PooledRo>, GitError> {
+    if SHARED_RO_BORROW_DEPTH.with(|d| d.get()) != 0 {
+        return Ok(None);
+    }
+    let Some((slot, mut cached)) = checkout_slot(slot) else {
+        return Ok(None);
+    };
+    SHARED_RO_BORROW_DEPTH.with(|d| d.set(d.get() + 1));
+    if require_all_four && !cached.has_all_four {
+        match sqlite_ro_tables(&cached.conn) {
+            Ok((_, all_four)) => {
+                cached.has_all_four = all_four;
+                if !cached.has_all_four {
+                    return_global_ro_slot(slot, cached);
+                    SHARED_RO_BORROW_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+                    return Ok(None);
+                }
+            }
+            Err(e) => {
+                return_global_ro_slot(slot, cached);
+                SHARED_RO_BORROW_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+                return Err(sql_err(path, e));
+            }
+        }
+    }
+    Ok(Some(PooledRo {
+        path: cached.path,
+        file_id: cached.file_id,
+        has_all_four: cached.has_all_four,
+        from_rw: cached.from_rw,
+        shared_slot: Some(slot),
+        conn: Some(cached.conn),
+    }))
+}
+
 fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<PooledRo>, GitError> {
     let borrow_depth = SHARED_RO_BORROW_DEPTH.with(|d| d.get());
     let from_scope = RO_SCOPE.with(|s| {
         let mut s = s.borrow_mut();
-        let state = s.as_mut().filter(|st| st.path == path)?;
+        let state = ro_scope_live(&mut s).filter(|st| st.path == path)?;
         if let Some(conn) = state.conn.take() {
             return Some((
                 state.file_id,
@@ -3915,9 +4042,17 @@ pub struct Reader {
     /// database about, while a plan reads those blobs before hydrate
     /// resolves the rows.
     promised_present: RefCell<Option<BTreeSet<String>>>,
-    /// Keeps `RO_SCOPE` active for the lifetime of this `Reader` so sequential
-    /// per-unit lookups on one plan reuse the pooled `GLOBAL_RO_SHARED` slot
-    /// without re-statting `git-meta.sqlite` on every unit.
+    /// Pooled `GLOBAL_RO_SHARED` slot bound to this `Reader` instance so
+    /// repeated queries on `Reader` — even after `GitMetaStore`'s `Mutex<Pool>`
+    /// migrates the `Reader` across worker threads — check out the live WAL
+    /// connection directly without re-statting `git-meta.sqlite`. Any
+    /// in-process eviction (`evict_global_ro_pool`) marks the slot `Evicted`,
+    /// causing `borrow_db` to clear this cache and fall back to a fresh `stat`.
+    ro_slot: RefCell<Option<std::sync::Arc<SharedRoSlot>>>,
+    /// Keeps `RO_SCOPE` active on the creating thread (with cross-thread safe
+    /// `Arc<AtomicUsize>` refcount drop) so sibling `AttestStore::db_ro()` /
+    /// `has_store_file()` / `passing_on()` calls on that thread also reuse the
+    /// pooled connection without re-statting `git-meta.sqlite`.
     _ro_scope: Option<RoScopeGuard>,
 }
 
@@ -4064,7 +4199,10 @@ struct KeyStringRow {
 impl Reader {
     fn open(root: &Utf8Path, db_path: Utf8PathBuf) -> Result<Self, GitError> {
         let ro_scope = ro_scope_for_path(db_path.clone());
-        let has_store = open_shared_ro(&db_path, false)?.is_some();
+        let initial = open_shared_ro(&db_path, false)?;
+        let has_store = initial.is_some();
+        let ro_slot = initial.as_ref().and_then(|ro| ro.shared_slot.clone());
+        drop(initial);
         Ok(Reader {
             db_path: has_store.then_some(db_path),
             root: root.to_owned(),
@@ -4073,6 +4211,7 @@ impl Reader {
             blobs: RefCell::new(None),
             present: RefCell::new(None),
             promised_present: RefCell::new(None),
+            ro_slot: RefCell::new(ro_slot),
             _ro_scope: has_store.then_some(ro_scope),
         })
     }
@@ -4081,7 +4220,24 @@ impl Reader {
         let Some(path) = self.db_path.as_deref() else {
             return Ok(None);
         };
-        Ok(open_shared_ro(path, false)?.map(|db| (path, db)))
+        let cached_slot = self.ro_slot.borrow().clone();
+        if let Some(slot) = cached_slot {
+            if let Some(db) = open_shared_ro_from_slot(path, slot, false)? {
+                return Ok(Some((path, db)));
+            }
+            // Only clear when not a nested borrow (evicted slot); nested
+            // borrows fall through to `open_shared_ro` while preserving the slot.
+            if SHARED_RO_BORROW_DEPTH.with(|d| d.get()) == 0 {
+                *self.ro_slot.borrow_mut() = None;
+            }
+        }
+        let db = open_shared_ro(path, false)?;
+        if let Some(ref ro) = db
+            && let Some(slot) = ro.shared_slot.as_ref()
+        {
+            *self.ro_slot.borrow_mut() = Some(std::sync::Arc::clone(slot));
+        }
+        Ok(db.map(|db| (path, db)))
     }
 
     /// False when the repository has no git-meta store (nothing was ever
@@ -4101,6 +4257,7 @@ impl Reader {
         let Some((path, db)) = self.borrow_db()? else {
             return Ok(Vec::new());
         };
+        let _rtx = ReadTxGuard::new(&db);
         READER_QUERIES.with(|n| n.set(n.get() + 1));
         let mut stmt = db
             .prepare_cached(
@@ -4550,6 +4707,7 @@ impl Reader {
             let Some((path, db)) = self.borrow_db()? else {
                 return Ok(vec![None; roots.len()]);
             };
+            let _rtx = ReadTxGuard::new(&db);
             let mut missing_keys: Vec<&str> = Vec::new();
             for chunk in unique_keys.chunks(SQL_CHUNK) {
                 let placeholders = std::iter::repeat_n("?", chunk.len())
@@ -4775,6 +4933,7 @@ impl Reader {
         let Some((path, db)) = self.borrow_db()? else {
             return Ok((crate::gc::Keys::default(), None));
         };
+        let _rtx = ReadTxGuard::new(&db);
         READER_QUERIES.with(|n| n.set(n.get() + 1));
         let (row_count, max_id): (i64, i64) = db
             .prepare_cached("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM metadata")
@@ -5269,6 +5428,7 @@ impl Reader {
     /// one id under two), and its text as [`Reader::object`] reads it. One
     /// listing of the object keys, then one lookup per object held.
     pub fn objects(&self, ids: &[&str]) -> Result<Vec<ObjectText>, GitError> {
+        use rusqlite::OptionalExtension as _;
         let _s = vci_core::span!(
             info,
             "vci.git_meta",
@@ -5278,22 +5438,69 @@ impl Reader {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let _ro = self.db_path.as_ref().map(|p| ro_scope_for_path(p.clone()));
         let asked: HashSet<&str> = ids.iter().copied().collect();
-        let mut kinds: HashMap<&str, ObjectKind> = HashMap::with_capacity(ids.len());
-        for r in self.object_rows()? {
-            if let Some(id) = asked.get(r.id.as_str()) {
-                kinds.entry(id).or_insert(r.kind);
-            }
-        }
-        let mut out = Vec::new();
-        for id in ids {
-            let Some(kind) = kinds.get(id) else {
-                continue;
+        let fetched: Vec<(&str, ObjectKind, Row)> = {
+            let Some((path, db)) = self.borrow_db()? else {
+                return Ok(Vec::new());
             };
-            if let Some(text) = self.object(*kind, id)? {
-                out.push(((*id).to_owned(), *kind, text));
+            let _rtx = ReadTxGuard::new(&db);
+            READER_QUERIES.with(|n| n.set(n.get() + 1));
+            let mut kinds: HashMap<&str, ObjectKind> = HashMap::with_capacity(ids.len());
+            for r in object_rows_on(path, &db)? {
+                if let Some(id) = asked.get(r.id.as_str()) {
+                    kinds.entry(id).or_insert(r.kind);
+                }
             }
+            let ty = TargetType::Project.as_str();
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT value, value_type, is_git_ref, is_promised
+                     FROM metadata WHERE target_type = ?1 AND target_value = '' AND key = ?2",
+                )
+                .map_err(|e| sql_err(path, e))?;
+            let mut rows = Vec::with_capacity(kinds.len());
+            for &id in ids {
+                let Some(&kind) = kinds.get(id) else {
+                    continue;
+                };
+                let key = object_key(kind, id);
+                READER_QUERIES.with(|n| n.set(n.get() + 1));
+                if let Some((value, value_type, is_git_ref, is_promised)) = stmt
+                    .query_row(rusqlite::params![ty, &key], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, bool>(2)?,
+                            r.get::<_, bool>(3)?,
+                        ))
+                    })
+                    .optional()
+                    .map_err(|e| sql_err(path, e))?
+                {
+                    rows.push((
+                        id,
+                        kind,
+                        Row {
+                            target: Target::project(),
+                            key,
+                            value,
+                            value_type,
+                            is_git_ref,
+                            is_promised,
+                        },
+                    ));
+                }
+            }
+            rows
+        };
+        let mut out = Vec::with_capacity(fetched.len());
+        for (id, kind, row) in fetched {
+            let text = if row.value_type != "string" {
+                Err(format!("a {} value, not a string", row.value_type))
+            } else {
+                self.value_bytes(row)
+            };
+            out.push((id.to_owned(), kind, text));
         }
         Ok(out)
     }
@@ -5308,6 +5515,7 @@ impl Reader {
         let Some((path, db)) = self.borrow_db()? else {
             return Ok(vec![None; ids.len()]);
         };
+        let _rtx = ReadTxGuard::new(&db);
         READER_QUERIES.with(|n| n.set(n.get() + 1));
         let mut stmt = db
             .prepare_cached(
@@ -5606,6 +5814,7 @@ impl Reader {
         if wanted.is_empty() {
             return Ok(BTreeSet::new());
         }
+        let _rtx = ReadTxGuard::new(&db);
         let mut by_unit: BTreeMap<(String, String, String), Vec<StoredEnvelope>> = BTreeMap::new();
         if wanted.len() <= 64 {
             let mut stmt = db
@@ -5753,6 +5962,7 @@ impl Reader {
         let Some((path, db)) = self.borrow_db()? else {
             return Ok(Vec::new());
         };
+        let _rtx = ReadTxGuard::new(&db);
         READER_QUERIES.with(|n| n.set(n.get() + 1));
         let prefix = format!("{KEY_PREFIX}:");
         let upper = format!("{KEY_PREFIX};");
@@ -6464,6 +6674,12 @@ struct Materialized {
     tombstone_count: Option<usize>,
     /// Minimum timestamp among post-materialize metadata tombstones when known.
     tombstone_min_ts: Option<i64>,
+    /// Whether the post-materialize store contains any `meta:filter` /
+    /// `local:meta:filter` set row when already checked on the open tx.
+    has_filter_rules: Option<bool>,
+    /// Whether the post-materialize store contains any `meta:prune:*` row when
+    /// already checked on the open tx.
+    has_prune_rules: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -7495,6 +7711,7 @@ pub(crate) fn run_state_keys_on(
 fn hints_db_fingerprint(
     db: &rusqlite::Connection,
 ) -> rusqlite::Result<Option<(i64, i64, i64, i64)>> {
+    let _rtx = ReadTxGuard::new(db);
     let data_version: i64 = db.pragma_query_value(None, "data_version", |r| r.get(0))?;
     let (meta_count, meta_max_id): (i64, i64) = db
         .prepare_cached("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM metadata")?
@@ -7516,6 +7733,7 @@ pub(crate) fn attestation_hints_on(
     path: &Utf8Path,
     db: &rusqlite::Connection,
 ) -> Result<BTreeSet<String>, GitError> {
+    let _rtx = ReadTxGuard::new(db);
     let write_epoch = SQLITE_WRITE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let cached_hit = LAST_ALL_META_HINTS.with(|cell| {
         let borrow = cell.borrow();
@@ -7862,15 +8080,18 @@ fn parse_memo_cache(data: &[u8]) -> Option<MemoEntries> {
 }
 
 fn ro_scope_for_path(path: Utf8PathBuf) -> RoScopeGuard {
-    let active = RO_SCOPE.with(|s| {
+    let depth = RO_SCOPE.with(|s| {
         let mut s = s.borrow_mut();
-        match s.as_mut() {
+        match ro_scope_live(&mut s) {
             Some(state) if state.path == path => {
-                state.depth += 1;
-                true
+                state
+                    .depth
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Some(std::sync::Arc::clone(&state.depth))
             }
-            Some(_) => false,
+            Some(_) => None,
             None => {
+                let d = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
                 *s = Some(RoScopeState {
                     path,
                     file_id: None,
@@ -7878,13 +8099,13 @@ fn ro_scope_for_path(path: Utf8PathBuf) -> RoScopeGuard {
                     from_rw: false,
                     conn: None,
                     shared_slot: None,
-                    depth: 1,
+                    depth: std::sync::Arc::clone(&d),
                 });
-                true
+                Some(d)
             }
         }
     });
-    RoScopeGuard { active }
+    RoScopeGuard { depth }
 }
 
 impl<'a> AttestStore<'a> {
@@ -11741,7 +11962,7 @@ impl<'a> AttestStore<'a> {
     /// never blocked by a cached reader.
     fn ro_scope(&self) -> RoScopeGuard {
         let Ok(path) = self.db_path() else {
-            return RoScopeGuard { active: false };
+            return RoScopeGuard { depth: None };
         };
         ro_scope_for_path(path)
     }
@@ -11762,13 +11983,27 @@ impl<'a> AttestStore<'a> {
         SHARED_RW.with(|cell| {
             *cell.borrow_mut() = None;
         });
+        LAST_RW_FILE_ID.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
     }
 
     fn stash_rw(path: Utf8PathBuf, conn: rusqlite::Connection) {
         let _ = conn.pragma_update(None, "query_only", true);
-        let file_id = std::fs::metadata(&path)
-            .ok()
-            .and_then(|m| sqlite_file_id_from_meta(&m));
+        let file_id = LAST_RW_FILE_ID
+            .with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.as_ref().is_some_and(|(p, _)| *p == path) {
+                    slot.take().map(|(_, fid)| fid)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                std::fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| sqlite_file_id_from_meta(&m))
+            });
         if SHARED_RO_BORROW_DEPTH.with(|d| d.get()) == 0 {
             SHARED_RW.with(|cell| {
                 let mut slot = cell.borrow_mut();
@@ -11776,7 +12011,19 @@ impl<'a> AttestStore<'a> {
                     *slot = None;
                 }
             });
-            park_global_rw_as_ro(path, file_id, conn);
+            let parked = park_global_rw_as_ro(path.clone(), file_id, conn);
+            RO_SCOPE.with(|s| {
+                let mut s = s.borrow_mut();
+                if let Some(state) = ro_scope_live(&mut s)
+                    && state.path == path
+                {
+                    state.file_id = file_id;
+                    state.has_all_four = true;
+                    state.from_rw = true;
+                    state.conn = None;
+                    state.shared_slot = Some(parked);
+                }
+            });
         } else {
             SHARED_RW.with(|cell| {
                 *cell.borrow_mut() = Some(CachedRwConn {
@@ -12006,9 +12253,13 @@ impl<'a> AttestStore<'a> {
         });
         evict_global_ro_pool(Some(&path), true);
         let shm_path = format!("{path}-shm");
-        if (std::path::Path::new(&wal_path).exists() || std::path::Path::new(&shm_path).exists())
-            && !std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0)
-        {
+        let wal_meta = std::fs::metadata(&wal_path).ok();
+        let has_wal = wal_meta.is_some();
+        let has_shm = std::path::Path::new(&shm_path).exists();
+        if has_wal || has_shm {
+            if wal_meta.is_some_and(|m| m.len() > 0) {
+                return None;
+            }
             // A prior process exiting with `NO_CKPT_ON_CLOSE = true` (or a
             // read-only connection, which cannot unlink WAL sidecars on close)
             // may have left a `0 B` `-wal` and `-shm` on an otherwise idle DB.
@@ -12021,11 +12272,13 @@ impl<'a> AttestStore<'a> {
                 let _ = probe.pragma_update(None, "synchronous", "OFF");
                 let _ = probe.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
             }
+            if std::path::Path::new(&wal_path).exists() || std::path::Path::new(&shm_path).exists()
+            {
+                return None;
+            }
         }
-        if std::path::Path::new(&wal_path).exists() || std::path::Path::new(&shm_path).exists() {
-            return None;
-        }
-        let pre_stamp = read_live_db_stamp(&path)?;
+        let mut src = std::fs::File::open(path.as_std_path()).ok()?;
+        let pre_stamp = read_live_db_stamp_from_file(&mut src)?;
         pre_stamp.file_id?;
         let parent = path.parent()?;
         let mut tmp = tempfile::Builder::new()
@@ -12034,7 +12287,7 @@ impl<'a> AttestStore<'a> {
             .ok()?;
         {
             use std::io::{Seek as _, SeekFrom, Write as _};
-            let mut src = std::fs::File::open(path.as_std_path()).ok()?;
+            src.seek(SeekFrom::Start(0)).ok()?;
             std::io::copy(&mut src, tmp.as_file_mut()).ok()?;
             // Clear WAL header version bytes [18..20] (2,2 -> 1,1) on the
             // private staged copy so SQLite opens it directly without
@@ -12044,6 +12297,7 @@ impl<'a> AttestStore<'a> {
             tmp.as_file_mut().seek(SeekFrom::Start(18)).ok()?;
             tmp.as_file_mut().write_all(&[1u8, 1u8]).ok()?;
         }
+        drop(src);
         // Re-verify live DB was untouched during copy.
         if read_live_db_stamp(&path) != Some(pre_stamp)
             || std::path::Path::new(&wal_path).exists()
@@ -12153,16 +12407,22 @@ impl<'a> AttestStore<'a> {
         });
         evict_global_ro_pool(Some(&path), true);
         let shm_path = format!("{path}-shm");
-        if (std::path::Path::new(&wal_path).exists() || std::path::Path::new(&shm_path).exists())
-            && !std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0)
-            && let Ok(probe) = rusqlite::Connection::open(&path)
-        {
-            let _ = probe.busy_timeout(Duration::from_millis(0));
-            let _ = probe.pragma_update(None, "synchronous", "OFF");
-            let _ = probe.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
-        }
-        if std::path::Path::new(&wal_path).exists() || std::path::Path::new(&shm_path).exists() {
-            return None;
+        let wal_meta = std::fs::metadata(&wal_path).ok();
+        let has_wal = wal_meta.is_some();
+        let has_shm = std::path::Path::new(&shm_path).exists();
+        if has_wal || has_shm {
+            if wal_meta.is_some_and(|m| m.len() > 0) {
+                return None;
+            }
+            if let Ok(probe) = rusqlite::Connection::open(&path) {
+                let _ = probe.busy_timeout(Duration::from_millis(0));
+                let _ = probe.pragma_update(None, "synchronous", "OFF");
+                let _ = probe.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
+            }
+            if std::path::Path::new(&wal_path).exists() || std::path::Path::new(&shm_path).exists()
+            {
+                return None;
+            }
         }
         let pre_stamp = read_live_db_stamp(&path)?;
         pre_stamp.file_id?;
@@ -12370,11 +12630,11 @@ impl<'a> AttestStore<'a> {
                 while let Some(r) = rows.next().ok()? {
                     total_meta += 1;
                     let rowid: i64 = r.get(0).ok()?;
-                    let ty: String = r.get(1).ok()?;
-                    let tv: String = r.get(2).ok()?;
-                    let key: String = r.get(3).ok()?;
-                    if let Some(&orig_idx) = rm_map.get(&(ty.as_str(), tv.as_str(), key.as_str())) {
-                        hits.push((orig_idx, ty, tv, key));
+                    let ty = r.get_ref(1).ok()?.as_str().ok()?;
+                    let tv = r.get_ref(2).ok()?.as_str().ok()?;
+                    let key = r.get_ref(3).ok()?.as_str().ok()?;
+                    if let Some(&orig_idx) = rm_map.get(&(ty, tv, key)) {
+                        hits.push((orig_idx, ty.to_owned(), tv.to_owned(), key.to_owned()));
                     } else {
                         surviving_rowids.push(rowid);
                     }
@@ -12806,14 +13066,43 @@ impl<'a> AttestStore<'a> {
     /// unwritten blocks.
     fn publish_staged_warm_merge(
         db: rusqlite::Connection,
-        tmp: tempfile::NamedTempFile,
+        mut tmp: tempfile::NamedTempFile,
         dest: &Utf8Path,
         pre_stamp: LiveDbStamp,
         sync: bool,
     ) -> Result<(), GitError> {
-        db.execute_batch("PRAGMA locking_mode = NORMAL; PRAGMA journal_mode = WAL;")
-            .map_err(|e| sql_err(dest, e))?;
+        use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+        // Close the exclusive `journal_mode = OFF` connection cleanly first,
+        // then mark header bytes 18..20 (`[1, 1] -> [2, 2]`) for WAL directly
+        // on the unpublished temp file (avoiding `PRAGMA journal_mode = WAL`'s
+        // rollback `-journal` creation and extra fsyncs, matching
+        // `publish_staged_wal_db`).
         drop(db);
+        let mut hdr = [0u8; 20];
+        let mut patched = false;
+        if tmp.as_file_mut().seek(SeekFrom::Start(0)).is_ok()
+            && tmp.as_file_mut().read_exact(&mut hdr).is_ok()
+            && &hdr[0..16] == b"SQLite format 3\0"
+        {
+            if hdr[18..20] == [1, 1] {
+                tmp.as_file_mut()
+                    .seek(SeekFrom::Start(18))
+                    .map_err(|e| GitError::Store(format!("patching {dest}: {e}")))?;
+                tmp.as_file_mut()
+                    .write_all(&[2u8, 2u8])
+                    .map_err(|e| GitError::Store(format!("patching {dest}: {e}")))?;
+                patched = true;
+            } else if hdr[18..20] == [2, 2] {
+                patched = true;
+            }
+        }
+        if !patched {
+            let db = rusqlite::Connection::open(tmp.path()).map_err(|e| sql_err(dest, e))?;
+            db.execute_batch("PRAGMA journal_mode = WAL;")
+                .map_err(|e| sql_err(dest, e))?;
+            drop(db);
+        }
         if sync {
             tmp.as_file()
                 .sync_all()
@@ -12963,6 +13252,9 @@ impl<'a> AttestStore<'a> {
             && meta.len() > 8192
         {
             let file_id = sqlite_file_id_from_meta(&meta);
+            LAST_RW_FILE_ID.with(|cell| {
+                *cell.borrow_mut() = Some((path.clone(), file_id));
+            });
             let cached = SHARED_RW
                 .with(|cell| {
                     let mut slot = cell.borrow_mut();
@@ -13137,36 +13429,37 @@ impl<'a> AttestStore<'a> {
     /// A read-write connection to the store, `None` when there is none yet.
     fn db_rw(&self) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
         Self::reclaim_ro_scope_rw();
-        if let Ok(path) = self.db_path() {
-            let has_local_rw =
-                SHARED_RW.with(|cell| cell.borrow().as_ref().is_some_and(|c| c.path == path));
-            if has_local_rw {
+        let path = self.db_path()?;
+        let meta = match std::fs::metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 evict_global_ro_pool(Some(&path), false);
-            } else if let Ok(meta) = std::fs::metadata(&path) {
-                let file_id = sqlite_file_id_from_meta(&meta);
-                if let Some(upgraded) = take_global_rw_for_upgrade(&path, file_id) {
-                    SHARED_RW.with(|cell| {
-                        let mut slot = cell.borrow_mut();
-                        if slot.is_none() {
-                            *slot = Some(upgraded);
-                        }
-                    });
-                }
-            } else {
-                evict_global_ro_pool(Some(&path), false);
+                Self::clear_rw_cache();
+                return Ok(None);
             }
+            Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
+            Ok(m) => m,
+        };
+        let file_id = sqlite_file_id_from_meta(&meta);
+        let has_local_rw = SHARED_RW.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|c| c.path == path && c.file_id == file_id)
+        });
+        if has_local_rw {
+            evict_global_ro_pool(Some(&path), false);
+        } else if let Some(upgraded) = take_global_rw_for_upgrade(&path, file_id) {
+            SHARED_RW.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(upgraded);
+                }
+            });
         }
-        self.db_rw_inner()
+        self.db_rw_inner_with_id(path, file_id)
     }
 
     fn db_rw_keeping_ro(&self) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
-        self.db_rw_inner()
-    }
-
-    fn db_rw_inner(&self) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
-        bump_sqlite_write_epoch();
         let path = self.db_path()?;
-        invalidate_hydrate_cache(Some(&path));
         let meta = match std::fs::metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Self::clear_rw_cache();
@@ -13176,6 +13469,33 @@ impl<'a> AttestStore<'a> {
             Ok(m) => m,
         };
         let file_id = sqlite_file_id_from_meta(&meta);
+        let has_local_rw = SHARED_RW.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|c| c.path == path && c.file_id == file_id)
+        });
+        if !has_local_rw && let Some(upgraded) = take_idle_global_rw_keeping_others(&path, file_id)
+        {
+            SHARED_RW.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(upgraded);
+                }
+            });
+        }
+        self.db_rw_inner_with_id(path, file_id)
+    }
+
+    fn db_rw_inner_with_id(
+        &self,
+        path: Utf8PathBuf,
+        file_id: Option<(u64, u64)>,
+    ) -> Result<Option<(Utf8PathBuf, rusqlite::Connection)>, GitError> {
+        bump_sqlite_write_epoch();
+        invalidate_hydrate_cache(Some(&path));
+        LAST_RW_FILE_ID.with(|cell| {
+            *cell.borrow_mut() = Some((path.clone(), file_id));
+        });
         let cached = SHARED_RW.with(|cell| {
             let mut slot = cell.borrow_mut();
             let matches = slot
@@ -13237,6 +13557,7 @@ impl<'a> AttestStore<'a> {
         match self.db_ro() {
             Ok(None) => return None,
             Ok(Some((_, ro))) => {
+                let _rtx = ReadTxGuard::new(&ro);
                 let local = ro
                     .query_row("SELECT local FROM vci_cover LIMIT 1", [], |r| {
                         r.get::<_, String>(0)
@@ -13275,8 +13596,52 @@ impl<'a> AttestStore<'a> {
             }
             Err(_) => {}
         }
-        let (_, db) = self.db_rw().ok()??;
-        Self::covered_commit_on(&db)
+        let (path, db) = self.db_rw().ok()??;
+        let restore_sync = store_sync_mode() == "NORMAL";
+        if restore_sync {
+            let _ = db.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF;");
+        }
+        let wal_path = format!("{path}-wal");
+        let had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+        let res = match db.unchecked_transaction() {
+            Ok(tx) => {
+                let pre_state = (!had_prior_wal)
+                    .then(|| Self::sqlite_structural_state(&tx))
+                    .flatten();
+                let out = Self::covered_commit_on(&tx);
+                let post_state = pre_state
+                    .is_some()
+                    .then(|| Self::sqlite_structural_state(&tx))
+                    .flatten();
+                let structural_unchanged = pre_state.is_some() && pre_state == post_state;
+                let committed = tx.commit().is_ok();
+                if committed {
+                    Self::checkpoint_rebuildable_markers(
+                        &path,
+                        &db,
+                        restore_sync,
+                        had_prior_wal,
+                        structural_unchanged,
+                    );
+                } else if restore_sync {
+                    let _ = db.pragma_update(None, "synchronous", "NORMAL");
+                }
+                if committed { out } else { None }
+            }
+            Err(_) => {
+                if restore_sync {
+                    let _ = db.pragma_update(None, "synchronous", "NORMAL");
+                }
+                None
+            }
+        };
+        let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+        let _ = db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
+        Self::stash_rw(path, db);
+        res
     }
 
     fn has_uncovered_loss_on(db: &rusqlite::Connection) -> rusqlite::Result<bool> {
@@ -13338,8 +13703,10 @@ impl<'a> AttestStore<'a> {
             return false;
         };
         let in_scope = RO_SCOPE.with(|s| {
-            s.borrow().as_ref().is_some_and(|st| {
-                st.path == path && (st.conn.is_some() || st.shared_slot.is_some())
+            let mut s = s.borrow_mut();
+            ro_scope_live(&mut s).is_some_and(|st| {
+                st.path == path
+                    && (st.conn.is_some() || st.shared_slot.is_some() || st.file_id.is_some())
             })
         });
         if in_scope {
@@ -15248,15 +15615,23 @@ impl<'a> AttestStore<'a> {
             Self::publish_staged_warm_merge(db, tmp, &path, pre_stamp, sync_staged && defer_sync)?;
         } else if checkpoint {
             Self::checkpoint_wal_durable(&path, &db, defer_sync);
+            let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
+            let _ = db.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            );
+            Self::stash_rw(path, db);
         } else {
             if defer_sync {
                 let _ = db.pragma_update(None, "synchronous", "NORMAL");
                 Self::sync_wal_file(&path);
             }
+            let _ = db.pragma_update(None, "wal_autocheckpoint", 1000);
             let _ = db.set_db_config(
                 rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
                 true,
             );
+            Self::stash_rw(path, db);
         }
         Ok(Some(promised))
     }
@@ -17633,28 +18008,45 @@ impl<'a> AttestStore<'a> {
             }
             Ok(out)
         };
+        let _rtx = ReadTxGuard::new(&ro);
         // If `Reader::all_meta` just verified every row in `metadata` against
         // `TargetType::from_str` + `valid_target` under an identical DB
         // fingerprint, skip rescanning `metadata` and check only `tombstones`.
-        let metadata_already_clean = hints_db_fingerprint(&ro).ok().flatten().is_some_and(
-            |(data_version, meta_count, meta_max_id, log_max_id)| {
-                let write_epoch = SQLITE_WRITE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let write_epoch = SQLITE_WRITE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let hint_candidate = LAST_ALL_META_HINTS.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .filter(|c| {
+                    c.metadata_all_valid_targets && c.path == path && c.write_epoch == write_epoch
+                })
+                .map(|c| {
+                    (
+                        c.db_stamp,
+                        c.wal_stamp,
+                        c.data_version,
+                        c.meta_count,
+                        c.meta_max_id,
+                        c.log_max_id,
+                    )
+                })
+        });
+        let metadata_already_clean = hint_candidate.is_some_and(
+            |(exp_db_stamp, exp_wal_stamp, exp_dv, exp_mc, exp_mid, exp_lid)| {
                 let db_stamp = crate::gix_read::file_stamp(path.as_std_path());
+                if db_stamp != exp_db_stamp {
+                    return false;
+                }
                 let wal_path = format!("{path}-wal");
                 let wal_stamp = crate::gix_read::file_stamp(std::path::Path::new(&wal_path));
-                LAST_ALL_META_HINTS.with(|cell| {
-                    cell.borrow().as_ref().is_some_and(|c| {
-                        c.metadata_all_valid_targets
-                            && c.path == path
-                            && c.write_epoch == write_epoch
-                            && c.db_stamp == db_stamp
-                            && c.wal_stamp == wal_stamp
-                            && c.data_version == data_version
-                            && c.meta_count == meta_count
-                            && c.meta_max_id == meta_max_id
-                            && c.log_max_id == log_max_id
+                if wal_stamp != exp_wal_stamp {
+                    return false;
+                }
+                hints_db_fingerprint(&ro)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(dv, mc, mid, lid)| {
+                        dv == exp_dv && mc == exp_mc && mid == exp_mid && lid == exp_lid
                     })
-                })
             },
         );
         let values = if metadata_already_clean {
@@ -17666,6 +18058,7 @@ impl<'a> AttestStore<'a> {
         if values.is_empty() && deletions.is_empty() {
             return Ok(0);
         }
+        drop(_rtx);
         drop(ro);
         let Some((path, db)) = self.db_rw()? else {
             return Ok(0);
@@ -20307,7 +20700,7 @@ impl<'a> AttestStore<'a> {
         let mut local_tree_listing: Option<(String, String, Vec<u8>)> = None;
         let mut pending_local_complete_check = false;
         if let Some(local) = local_initial.as_deref() {
-            if !self.has_store_file() && !for_push && !side {
+            if !for_push && !side && !self.has_store_file() {
                 pending_local_complete_check = true;
             } else {
                 let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.complete_local_tree");
@@ -20854,6 +21247,7 @@ impl<'a> AttestStore<'a> {
             self.flush_post_serialize_meta(p, !found || unchanged);
         }
         let mut cold_lazy_done = false;
+        let mut lazy_settings_clean = false;
         let mut lazy_to_commit: Option<String> = None;
         let mut lazy_tombstone_count: Option<usize> = None;
         let mut lazy_tombstone_min_ts: Option<i64> = None;
@@ -21200,7 +21594,10 @@ impl<'a> AttestStore<'a> {
                 || cold_db_synced_to_tip)
                 && restored_refs == 0
                 && !tip_has_filter
-                && if store_empty || cold_ff_active {
+                && if store_empty
+                    || cold_ff_active
+                    || lazy.as_ref().and_then(|m| m.has_filter_rules) == Some(false)
+                {
                     true
                 } else if let Ok(Some((db_path, ro))) = self.db_ro() {
                     match Self::ro_has_filter_rules(&ro, &db_path) {
@@ -21278,6 +21675,10 @@ impl<'a> AttestStore<'a> {
             }
             if let Some(m) = lazy {
                 cold_lazy_done = (store_empty || cold_ff_active) && !m.merged && restored_refs == 0;
+                lazy_settings_clean = m.has_filter_rules == Some(false)
+                    && m.has_prune_rules == Some(false)
+                    && !post_serialize_moved
+                    && restored_refs == 0;
                 lazy_tombstone_count = m.tombstone_count;
                 lazy_tombstone_min_ts = m.tombstone_min_ts;
                 if !post_serialize_moved && !adopted_tip && m.parent_is_tip {
@@ -21345,7 +21746,7 @@ impl<'a> AttestStore<'a> {
             .as_ref()
             .is_some_and(TipKeys::has_settings_or_filter);
         let t = std::time::Instant::now();
-        if !cold_lazy_done || tip_has_settings_or_filter {
+        if !lazy_settings_clean && (!cold_lazy_done || tip_has_settings_or_filter) {
             let _s = vci_core::span!(debug, "vci.git_meta", op = "fetch.settings_warnings");
             self.settings_warnings(&mut session, report);
         }
@@ -23345,6 +23746,8 @@ impl<'a> AttestStore<'a> {
                 tombstone_min_ts: up_to_date
                     .then(|| held.values().map(|t| t.timestamp).min())
                     .flatten(),
+                has_filter_rules: None,
+                has_prune_rules: None,
             }));
         }
         let (from_commit, mut to_commit, merged) = if cold_ancestor_ff.is_some() {
@@ -23431,6 +23834,8 @@ impl<'a> AttestStore<'a> {
                 tombstone_min_ts: up_to_date
                     .then(|| held.values().map(|t| t.timestamp).min())
                     .flatten(),
+                has_filter_rules: None,
+                has_prune_rules: None,
             }));
         }
         let merged_snap;
@@ -23722,6 +24127,8 @@ impl<'a> AttestStore<'a> {
                 tombstone_min_ts: up_to_date
                     .then(|| held.values().map(|t| t.timestamp).min())
                     .flatten(),
+                has_filter_rules: None,
+                has_prune_rules: None,
             }));
         }
 
@@ -23730,6 +24137,8 @@ impl<'a> AttestStore<'a> {
         let mut listing_written_in_tx = false;
         let mut post_meta_written_in_tx: Option<bool> = None;
         let mut tx_tombstone_stats: Option<(usize, Option<i64>)> = None;
+        let mut tx_has_filter_rules: Option<bool> = None;
+        let mut tx_has_prune_rules: Option<bool> = None;
         let mut records: Option<Records> = None;
         let mut tombstones_count = 0usize;
         let mut restamped_count = 0usize;
@@ -24183,6 +24592,23 @@ impl<'a> AttestStore<'a> {
                                     }
                                     tx_tombstone_stats = Some((count, min_ts));
                                 }
+                                tx_has_filter_rules = tx
+                                    .prepare_cached(
+                                        "SELECT EXISTS (SELECT 1 FROM metadata \
+                                         WHERE target_type = 'project' AND target_value = '' \
+                                           AND key IN ('local:meta:filter', 'meta:filter') \
+                                           AND value_type = 'set')",
+                                    )
+                                    .and_then(|mut s| s.query_row([], |r| r.get::<_, bool>(0)))
+                                    .ok();
+                                tx_has_prune_rules = tx
+                                    .prepare_cached(
+                                        "SELECT EXISTS (SELECT 1 FROM metadata \
+                                         WHERE target_type = 'project' AND target_value = '' \
+                                           AND key IN ('meta:prune:max-keys', 'meta:prune:max-size'))",
+                                    )
+                                    .and_then(|mut s| s.query_row([], |r| r.get::<_, bool>(0)))
+                                    .ok();
                             }
                         }
                     }
@@ -24342,6 +24768,8 @@ impl<'a> AttestStore<'a> {
             parent_is_tip: merged && linear_parent_tip,
             tombstone_count: tx_tombstone_stats.map(|(c, _)| c),
             tombstone_min_ts: tx_tombstone_stats.and_then(|(_, m)| m),
+            has_filter_rules: tx_has_filter_rules,
+            has_prune_rules: tx_has_prune_rules,
         }))
     }
 
