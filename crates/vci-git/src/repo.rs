@@ -32,8 +32,12 @@ impl GixCacheToken {
 
 impl Drop for GixCacheToken {
     fn drop(&mut self) {
-        if gix_read::evict_isolated_repo(self.id, &self.root) {
+        let (clear_thread, clear_global) = gix_read::evict_isolated_repo(self.id, &self.root);
+        if clear_thread {
             crate::meta::clear_thread_sqlite_caches_for_root(&self.root);
+        }
+        if clear_global {
+            crate::meta::clear_global_sqlite_caches_for_root(&self.root);
         }
     }
 }
@@ -203,6 +207,7 @@ impl Repo {
                 found.bare,
                 found.gix_repo,
                 found.has_full_config,
+                found.pack_stamp,
             );
             let repo = Repo {
                 root: found.root,
