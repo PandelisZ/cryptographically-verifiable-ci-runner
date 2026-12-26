@@ -866,7 +866,7 @@ fn locate_config(
             let p = base.join(name);
             let is_file = match dir_presence {
                 Some(presence) => match presence.get(name) {
-                    None => false,
+                    None | Some(ConfigEntryPresence::Dir) => false,
                     Some(ConfigEntryPresence::RegularFile) => true,
                     Some(ConfigEntryPresence::SymlinkOrOther) => p.is_file(),
                 },
