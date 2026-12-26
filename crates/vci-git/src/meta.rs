@@ -247,7 +247,16 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
     if let Some(system) = std::env::var_os("GIT_CONFIG_SYSTEM") {
         paths.push(Utf8PathBuf::from(system.to_string_lossy().as_ref()));
     }
-    paths.push(Utf8PathBuf::from("/etc/gitconfig"));
+    let no_system = std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|v| {
+        let s = v.to_string_lossy();
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if !no_system {
+        paths.push(Utf8PathBuf::from("/etc/gitconfig"));
+    }
     if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
         paths.push(Utf8PathBuf::from(global.to_string_lossy().as_ref()));
     } else {
@@ -266,8 +275,27 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
     let mut env_suffix = Vec::new();
     push_config_env_overrides(&mut env_suffix, |name| std::env::var_os(name))?;
     let mut files = Vec::with_capacity(paths.len() + 1);
-    for path in &paths {
-        files.push(config_file_meta(path)?);
+    let mut local_cfg_bytes: Option<std::sync::Arc<Vec<u8>>> = None;
+    for (idx, path) in paths.iter().enumerate() {
+        if idx == 0 {
+            if let Some((st, bytes)) =
+                crate::gix_read::read_local_config_bytes_cached(common.as_std_path())
+            {
+                #[cfg(unix)]
+                let id = Some((st.dev, st.ino, st.len, st.mtime, st.ctime));
+                #[cfg(not(unix))]
+                let id = Some((st.len, st.mtime));
+                files.push(ConfigFileMeta {
+                    path: path.to_owned(),
+                    id,
+                });
+                local_cfg_bytes = Some(bytes);
+            } else {
+                files.push(config_file_meta(path)?);
+            }
+        } else {
+            files.push(config_file_meta(path)?);
+        }
     }
     let worktree_cfg_path = git_dir.join("config.worktree");
     let cached_has_wt = CONFIG_STAMP_CACHE.with(|cell| {
@@ -303,8 +331,12 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
         if fm.id.is_none() {
             stamp.push(0);
         } else if idx == 0 {
-            match crate::gix_read::read_local_config_bytes_cached(common.as_std_path()) {
-                Some((_, bytes)) => {
+            let cfg_opt = local_cfg_bytes.clone().or_else(|| {
+                crate::gix_read::read_local_config_bytes_cached(common.as_std_path())
+                    .map(|(_, b)| b)
+            });
+            match cfg_opt {
+                Some(bytes) => {
                     if config_has_include(bytes.as_slice()) {
                         CONFIG_STAMP_CACHE.with(|cell| {
                             *cell.borrow_mut() = Some(CachedConfigStamp {
@@ -1583,6 +1615,14 @@ fn hydrate_epoch_for(path: &Utf8Path) -> Option<HydrateEpoch> {
 }
 
 fn invalidate_hydrate_cache(path: Option<&Utf8Path>) {
+    bump_store_mutation_epoch();
+    match path {
+        Some(p) => invalidate_missing_db_cache(p),
+        None => {
+            let mut missing = GLOBAL_MISSING_DB.lock().unwrap_or_else(|e| e.into_inner());
+            missing.clear();
+        }
+    }
     if let Ok(mut cache) = HYDRATE_STATE_CACHE.lock() {
         match path {
             Some(p) => {
@@ -1736,6 +1776,66 @@ enum SharedRoSlotState {
     Evicted,
 }
 
+/// Monotonic counter bumped whenever an in-process operation publishes or
+/// mutates `git-meta.sqlite` or repacks `.git/objects/pack`, allowing
+/// `GitMetaStore::prefetch*` to skip `refresh_readers()` on true no-op calls.
+static STORE_MUTATION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn store_mutation_epoch() -> u64 {
+    STORE_MUTATION_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn bump_store_mutation_epoch() {
+    STORE_MUTATION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Process-wide cache of absent `git-meta.sqlite` paths validated against the
+/// parent `.git` directory's settled `FileStamp`. Any directory change (file
+/// creation/rename) or in-process store write invalidates immediately.
+static GLOBAL_MISSING_DB: std::sync::Mutex<Vec<(Utf8PathBuf, crate::gix_read::FileStamp)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn is_known_missing_db_settled(path: &Utf8Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(stamp) = crate::gix_read::settled_dir_stamp(parent.as_std_path()) else {
+        return false;
+    };
+    let cache = GLOBAL_MISSING_DB.lock().unwrap_or_else(|e| e.into_inner());
+    cache.iter().any(|(p, s)| p == path && *s == stamp)
+}
+
+fn record_missing_db_settled(path: &Utf8Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(stamp) = crate::gix_read::settled_dir_stamp(parent.as_std_path()) else {
+        return;
+    };
+    let mut cache = GLOBAL_MISSING_DB.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, s)) = cache.iter_mut().find(|(p, _)| p == path) {
+        *s = stamp;
+        return;
+    }
+    if cache.len() >= 16 {
+        cache.remove(0);
+    }
+    cache.push((path.to_owned(), stamp));
+}
+
+fn invalidate_missing_db_cache(path: &Utf8Path) {
+    let mut cache = GLOBAL_MISSING_DB.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(p, _)| p != path);
+}
+
+fn ro_scope_known_missing(path: &Utf8Path) -> bool {
+    RO_SCOPE.with(|s| {
+        let mut s = s.borrow_mut();
+        ro_scope_live(&mut s).is_some_and(|st| st.path == path && st.missing)
+    })
+}
+
 /// Process-wide active read-scope counts per SQLite DB path so worker threads
 /// (e.g. `GitMetaStore::with_reader` rayon pool and background hydrate threads)
 /// and main-thread `passing_on`/`db_ro` calls reuse a live `GLOBAL_RO_SHARED`
@@ -1744,30 +1844,82 @@ enum SharedRoSlotState {
 /// path from `GLOBAL_RO_SHARED`, and dropping the last `Reader`/`ro_scope`
 /// returns the count to `0` so the next opener re-stats for external atomic
 /// inode replacement or deletion.
-static GLOBAL_RO_SCOPES: std::sync::Mutex<Vec<(Utf8PathBuf, usize)>> =
+///
+/// The third tuple field tracks whether the sibling `vci-memo.v1` sidecar was
+/// already observed absent during the current active read scope (cleared
+/// immediately by `remember_passing` / `store_memo_cache`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoScopeMemoState {
+    Unknown,
+    Missing,
+    Trusted,
+    Written,
+}
+
+static GLOBAL_RO_SCOPES: std::sync::Mutex<Vec<(Utf8PathBuf, usize, RoScopeMemoState)>> =
     std::sync::Mutex::new(Vec::new());
 
 fn global_ro_scope_active(path: &Utf8Path) -> bool {
     let scopes = GLOBAL_RO_SCOPES.lock().unwrap_or_else(|e| e.into_inner());
-    scopes.iter().any(|(p, n)| *n > 0 && p == path)
+    scopes.iter().any(|(p, n, _)| *n > 0 && p == path)
 }
 
 fn increment_global_ro_scope(path: &Utf8Path) {
     let mut scopes = GLOBAL_RO_SCOPES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, n)) = scopes.iter_mut().find(|(p, _)| p == path) {
+    if let Some((_, n, _)) = scopes.iter_mut().find(|(p, _, _)| p == path) {
         *n += 1;
     } else {
-        scopes.push((path.to_owned(), 1));
+        scopes.push((path.to_owned(), 1, RoScopeMemoState::Unknown));
     }
 }
 
 fn decrement_global_ro_scope(path: &Utf8Path) {
     let mut scopes = GLOBAL_RO_SCOPES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(idx) = scopes.iter().position(|(p, _)| p == path) {
+    if let Some(idx) = scopes.iter().position(|(p, _, _)| p == path) {
         if scopes[idx].1 > 1 {
             scopes[idx].1 -= 1;
         } else {
             scopes.swap_remove(idx);
+        }
+    }
+}
+
+fn global_ro_scope_memo_state(memo_path: &Utf8Path) -> RoScopeMemoState {
+    let Some(dir) = memo_path.parent() else {
+        return RoScopeMemoState::Unknown;
+    };
+    let db_path = dir.join(STORE_FILE);
+    let scopes = GLOBAL_RO_SCOPES.lock().unwrap_or_else(|e| e.into_inner());
+    scopes
+        .iter()
+        .find(|(p, n, _)| *n > 0 && p == &db_path)
+        .map(|(_, _, state)| *state)
+        .unwrap_or(RoScopeMemoState::Unknown)
+}
+
+fn set_global_ro_scope_memo_state(memo_path: &Utf8Path, state: RoScopeMemoState) {
+    let Some(dir) = memo_path.parent() else {
+        return;
+    };
+    let db_path = dir.join(STORE_FILE);
+    let mut scopes = GLOBAL_RO_SCOPES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, slot)) = scopes.iter_mut().find(|(p, n, _)| *n > 0 && p == &db_path) {
+        if *slot == RoScopeMemoState::Written && state != RoScopeMemoState::Written {
+            return;
+        }
+        *slot = state;
+    }
+}
+
+fn mark_global_ro_scope_memo_missing(memo_path: &Utf8Path) {
+    set_global_ro_scope_memo_state(memo_path, RoScopeMemoState::Missing);
+}
+
+fn clear_global_ro_scope_memo_state_for_root(root: &Utf8Path) {
+    let mut scopes = GLOBAL_RO_SCOPES.lock().unwrap_or_else(|e| e.into_inner());
+    for (p, _, slot) in scopes.iter_mut() {
+        if p.starts_with(root) {
+            *slot = RoScopeMemoState::Unknown;
         }
     }
 }
@@ -2546,8 +2698,12 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
             conn: Some(cached.conn),
         }));
     }
+    if is_known_missing_db_settled(path) {
+        return Ok(None);
+    }
     let meta = match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            record_missing_db_settled(path);
             SHARED_RO.with(|cell| {
                 let mut slot = cell.borrow_mut();
                 if slot.as_ref().is_some_and(|c| c.path == path) {
@@ -2576,6 +2732,7 @@ fn open_shared_ro(path: &Utf8Path, require_all_four: bool) -> Result<Option<Pool
         }
         Err(e) => return Err(GitError::Store(format!("cannot read {path}: {e}"))),
         Ok(m) if m.len() == 0 => {
+            invalidate_missing_db_cache(path);
             SHARED_RO.with(|cell| {
                 let mut slot = cell.borrow_mut();
                 if slot.as_ref().is_some_and(|c| c.path == path) {
@@ -4404,6 +4561,32 @@ impl Reader {
     /// attested or fetched here).
     pub fn has_store(&self) -> bool {
         self.db_path.is_some()
+    }
+
+    /// Fallback read of legacy `vci_memo` rows inside `git-meta.sqlite` using
+    /// this reader's pooled connection (and marking sibling `vci-memo.v1` as
+    /// absent for the active read scope when called after a sidecar miss).
+    pub(crate) fn passing_on_db(&self, tree16: &str) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        if let Some(db_path) = self.db_path.as_deref()
+            && let Some(dir) = db_path.parent()
+        {
+            mark_global_ro_scope_memo_missing(&dir.join("vci-memo.v1"));
+        }
+        let Ok(Some((_, db))) = self.borrow_db() else {
+            return out;
+        };
+        let Ok(mut stmt) =
+            db.prepare_cached("SELECT test_key, key FROM vci_memo WHERE tree16 = ?1")
+        else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map([tree16], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            out.extend(rows.flatten());
+        }
+        out
     }
 
     /// Look up specific `(target_type, target_value, key)` string rows via the
@@ -8112,11 +8295,13 @@ enum MemoRead {
 }
 
 fn evict_memo_cache_path(path: &Utf8Path) {
+    set_global_ro_scope_memo_state(path, RoScopeMemoState::Unknown);
     let mut cache = MEMO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.remove(path);
 }
 
 fn evict_memo_cache_for_root(root: &Utf8Path) {
+    clear_global_ro_scope_memo_state_for_root(root);
     let mut cache = MEMO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|p, _| !p.starts_with(root));
 }
@@ -8125,12 +8310,23 @@ fn store_memo_cache(
     path: &Utf8Path,
     stamp: MemoFileStamp,
     entries: Option<std::sync::Arc<MemoEntries>>,
+    from_write: bool,
 ) {
-    let mut cache = MEMO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if !cache.contains_key(path) && cache.len() >= MEMO_CACHE_MAX_PATHS {
-        cache.clear();
+    {
+        let mut cache = MEMO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.contains_key(path) && cache.len() >= MEMO_CACHE_MAX_PATHS {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), MemoCacheEntry { stamp, entries });
     }
-    cache.insert(path.to_owned(), MemoCacheEntry { stamp, entries });
+    set_global_ro_scope_memo_state(
+        path,
+        if from_write {
+            RoScopeMemoState::Written
+        } else {
+            RoScopeMemoState::Trusted
+        },
+    );
 }
 
 fn read_memo_cache_cached(path: &Utf8Path) -> MemoRead {
@@ -8140,11 +8336,16 @@ fn read_memo_cache_cached(path: &Utf8Path) -> MemoRead {
             .get(path)
             .map(|entry| (entry.stamp, entry.entries.clone()))
     };
+    let ro_state = global_ro_scope_memo_state(path);
     if let Some((cached_stamp, cached_entries)) = cached {
+        if ro_state == RoScopeMemoState::Trusted {
+            return MemoRead::Hit(cached_entries);
+        }
         let meta = match std::fs::metadata(path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 evict_memo_cache_path(path);
+                mark_global_ro_scope_memo_missing(path);
                 return MemoRead::Missing;
             }
             Err(_) => {
@@ -8153,13 +8354,17 @@ fn read_memo_cache_cached(path: &Utf8Path) -> MemoRead {
             }
         };
         if cached_stamp == memo_file_stamp(&meta) {
+            set_global_ro_scope_memo_state(path, RoScopeMemoState::Trusted);
             return MemoRead::Hit(cached_entries);
         }
+    } else if ro_state == RoScopeMemoState::Missing {
+        return MemoRead::Missing;
     }
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             evict_memo_cache_path(path);
+            mark_global_ro_scope_memo_missing(path);
             return MemoRead::Missing;
         }
         Err(_) => {
@@ -8172,13 +8377,22 @@ fn read_memo_cache_cached(path: &Utf8Path) -> MemoRead {
         return MemoRead::IoError;
     };
     let fd_stamp = memo_file_stamp(&fd_meta);
-    let mut data = Vec::with_capacity(fd_meta.len().min(4 * 1024 * 1024) as usize);
-    if std::io::Read::read_to_end(&mut f, &mut data).is_err() {
-        evict_memo_cache_path(path);
-        return MemoRead::IoError;
+    let cap = (fd_meta.len().min(4 * 1024 * 1024) as usize).saturating_add(1);
+    let mut data = Vec::with_capacity(cap);
+    let mut chunk = [0u8; 8192];
+    loop {
+        match std::io::Read::read(&mut f, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => data.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                evict_memo_cache_path(path);
+                return MemoRead::IoError;
+            }
+        }
     }
     let parsed = parse_memo_cache(&data).map(std::sync::Arc::new);
-    store_memo_cache(path, fd_stamp, parsed.clone());
+    store_memo_cache(path, fd_stamp, parsed.clone(), false);
     MemoRead::Hit(parsed)
 }
 
@@ -12443,6 +12657,8 @@ impl<'a> AttestStore<'a> {
             tmp.as_file().sync_data().map_err(GitError::Io)?;
         }
         tmp.persist(dest).map_err(|e| GitError::Io(e.error))?;
+        invalidate_missing_db_cache(dest);
+        bump_store_mutation_epoch();
         if sync
             && let Some(dir) = dest.parent()
             && let Ok(f) = std::fs::File::open(dir)
@@ -12493,6 +12709,9 @@ impl<'a> AttestStore<'a> {
         std::fs::File,
     )> {
         let path = self.db_path().ok()?;
+        if ro_scope_known_missing(&path) {
+            return None;
+        }
         let meta = std::fs::metadata(&path).ok()?;
         let db_len = meta.len();
         if db_len <= 8192
@@ -13600,8 +13819,10 @@ impl<'a> AttestStore<'a> {
     > {
         Self::reclaim_ro_scope_rw();
         let path = self.db_path()?;
+        let known_missing = ro_scope_known_missing(&path);
         invalidate_hydrate_cache(Some(&path));
-        if let Ok(meta) = std::fs::metadata(&path)
+        if !known_missing
+            && let Ok(meta) = std::fs::metadata(&path)
             && meta.len() > 8192
         {
             let file_id = sqlite_file_id_from_meta(&meta);
@@ -14097,6 +14318,34 @@ impl<'a> AttestStore<'a> {
         Some(dir.join("vci-memo.v1"))
     }
 
+    /// Fast sidecar-only check for [`AttestStore::passing_on`]. Returns
+    /// `Some(map)` when `vci-memo.v1` answered (or errored cleanly), or `None`
+    /// when `vci-memo.v1` is absent and the caller should check legacy
+    /// `vci_memo` rows in `git-meta.sqlite`.
+    pub(crate) fn passing_on_memo_file(&self, tree16: &str) -> Option<BTreeMap<String, String>> {
+        let path = self.memo_cache_path()?;
+        match read_memo_cache_cached(&path) {
+            MemoRead::Hit(parsed) => {
+                let mut out = BTreeMap::new();
+                if !self.has_store_file() {
+                    return Some(out);
+                }
+                if let Some(entries) = parsed {
+                    let start = (tree16.to_owned(), String::new());
+                    for ((t, tk), (key, _)) in entries.range(start..) {
+                        if t != tree16 {
+                            break;
+                        }
+                        out.insert(tk.clone(), key.clone());
+                    }
+                }
+                Some(out)
+            }
+            MemoRead::Missing => None,
+            MemoRead::IoError => Some(BTreeMap::new()),
+        }
+    }
+
     /// The attestations that passed for units on the tree whose id starts
     /// with `tree16`, as a plan run on that tree remembered them (2.7.29):
     /// test key -> the git-meta key of the passing attestation. A plan whose
@@ -14105,28 +14354,10 @@ impl<'a> AttestStore<'a> {
     /// and they are the likeliest to pass. A hint for the order of reading
     /// only; every candidate is verified as before.
     pub fn passing_on(&self, tree16: &str) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
-        if let Some(path) = self.memo_cache_path() {
-            match read_memo_cache_cached(&path) {
-                MemoRead::Hit(parsed) => {
-                    if !self.has_store_file() {
-                        return out;
-                    }
-                    if let Some(entries) = parsed {
-                        let start = (tree16.to_owned(), String::new());
-                        for ((t, tk), (key, _)) in entries.range(start..) {
-                            if t != tree16 {
-                                break;
-                            }
-                            out.insert(tk.clone(), key.clone());
-                        }
-                    }
-                    return out;
-                }
-                MemoRead::Missing => {}
-                MemoRead::IoError => return out,
-            }
+        if let Some(hit) = self.passing_on_memo_file(tree16) {
+            return hit;
         }
+        let mut out = BTreeMap::new();
         // Fallback for stores cached by earlier vci versions that populated
         // `vci_memo` inside `git-meta.sqlite`: read-only, zero DDL/writes.
         let Ok(Some((_, db))) = self.db_ro() else {
@@ -14293,6 +14524,7 @@ impl<'a> AttestStore<'a> {
                     &path,
                     memo_file_stamp(&post_meta),
                     Some(std::sync::Arc::new(entries)),
+                    true,
                 );
                 return;
             }
@@ -16343,6 +16575,7 @@ impl<'a> AttestStore<'a> {
         if self.pack_count().is_some_and(|n| n < PACKS_BEFORE_REPACK) {
             return;
         }
+        bump_store_mutation_epoch();
         let repack = |args: &[&str]| {
             self.repo
                 .git()
@@ -16640,6 +16873,23 @@ impl<'a> AttestStore<'a> {
             ])?;
             return Ok(());
         }
+        let promisor_key = format!("{section}.promisor");
+        if let Some(val) = crate::gix_read::config_get(self.repo.root(), &promisor_key) {
+            if val.as_deref() == Some("true") {
+                return Ok(());
+            }
+            self.config_set_entries(&[
+                ("remote", Some(NO_LAZY_FETCH_REMOTE), "skipFetchAll", "true"),
+                (
+                    "remote",
+                    Some(NO_LAZY_FETCH_REMOTE),
+                    "skipDefaultUpdate",
+                    "true",
+                ),
+                ("remote", Some(NO_LAZY_FETCH_REMOTE), "promisor", "true"),
+            ])?;
+            return Ok(());
+        }
         let root = self.repo.root().to_owned();
         let stamp = config_stamp(self.repo);
         if let Some(stamp) = stamp.as_ref()
@@ -16653,7 +16903,7 @@ impl<'a> AttestStore<'a> {
         {
             return Ok(());
         }
-        if self.config_get(&format!("{section}.promisor"))?.as_deref() == Some("true") {
+        if self.config_get(&promisor_key)?.as_deref() == Some("true") {
             if let Some(before) = stamp
                 && config_stamp(self.repo).as_ref() == Some(&before)
             {
@@ -22160,10 +22410,13 @@ impl<'a> AttestStore<'a> {
         };
         let round_local_parent_is_tip =
             local_parent_is_tip && round_local_now.is_some() && tip_now.is_some();
-        if let Some(c) = deferred_local_complete.take() {
+        let ran_deferred_complete = if let Some(c) = deferred_local_complete.take() {
             self.mark_complete(&c);
-        }
-        if !for_push {
+            true
+        } else {
+            false
+        };
+        if !for_push && (!cold_lazy_done || ran_deferred_complete) {
             self.truncate_wal_if_nonempty();
         }
         Ok(Round {
