@@ -58,14 +58,15 @@ use crate::pytest::{
     write_checked_cache,
 };
 use crate::rails_probe::{
-    DirectProbeData, PreparedDirectInputs, RelocatablePath, RelocatableRoots,
-    RelocatableTrackedFile, SqliteTrackedWitness, collect_relocatable_tracked_file_at,
+    DirectProbeData, PendingProbeScriptCache, PreparedDirectInputs, ProbeScriptMeta,
+    RAILS_PROBE_SCRIPT_CACHE_BUCKET, RelocatablePath, RelocatableRoots, RelocatableTrackedFile,
+    SqliteTrackedWitness, any_base_ruby_flight_in_flight, collect_relocatable_tracked_file_at,
     collect_relocatable_tracked_files_blake3_with_roots_hint,
     collect_relocatable_tracked_files_blake3_with_roots_hint_and_witnesses,
     collect_relocatable_tracked_files_parallel_with_roots,
     collect_relocatable_tracked_files_parallel_with_roots_hint, current_unix_secs,
     hash_dir_immediate_entries, inode_sha256_cache_dirs, is_stat_racy, rails_xdg_cache_dirs,
-    rails_xdg_cache_roots_for, read_probe_file_cached_with_version, read_regular_file_with_stat,
+    rails_xdg_cache_roots_for, read_probe_script_meta_cached, read_regular_file_with_stat,
     read_shared_optional_file_cached, resolve_ruby_native_executable,
     ruby_native_executable_is_in_flight, verify_paths_exist_batched,
     verify_relocatable_tracked_files_parallel,
@@ -680,7 +681,7 @@ fn light_script(rails_app: bool) -> String {
 
 type OptionalFileCache = HashMap<PathBuf, (StatFingerprint, Arc<Vec<u8>>)>;
 type LockfileCacheEntry = (Utf8PathBuf, StatFingerprint, Arc<Vec<u8>>);
-type PreloadedProbeFile = (Arc<Vec<u8>>, Option<String>);
+type PreloadedProbeFile = ProbeScriptMeta;
 
 struct PreloadedProjectLightFiles {
     gemfile_bytes: Vec<u8>,
@@ -1710,16 +1711,39 @@ impl RailsAdapter {
     /// the collector) and, when `vci_probe.rb` is present, return its cached
     /// bytes + parsed collector version in the same pass so `run_light` never
     /// issues a separate `is_file()` `statx` before `read_probe_file_cached`.
+    /// Return the path to `vci_probe.rb` (falling back to `vci_collector.rb`)
+    /// along with its stat-validated `(size, blake3, collector_version)` metadata
+    /// from `rails-probe-script-v1` (skipping the ~30 KiB file read on warm XDG
+    /// hits) and any deferred background XDG cache write.
+    fn light_probe_file_with_cached_meta(
+        &self,
+        existing_xdg_dirs: &[Utf8PathBuf],
+        write_xdg_dirs: &[Utf8PathBuf],
+    ) -> Result<
+        (
+            Utf8PathBuf,
+            Option<PreloadedProbeFile>,
+            Option<PendingProbeScriptCache>,
+        ),
+        AdapterError,
+    > {
+        let collector = self.collector_file()?;
+        let helper = collector.with_file_name(RUBY_PROBE_FILE);
+        if let Some((meta, pending)) =
+            read_probe_script_meta_cached(helper.as_std_path(), existing_xdg_dirs, write_xdg_dirs)
+        {
+            Ok((helper, Some(meta), pending))
+        } else {
+            Ok((collector, None, None))
+        }
+    }
+
+    #[cfg(test)]
     fn light_probe_file_with_cached(
         &self,
     ) -> Result<(Utf8PathBuf, Option<PreloadedProbeFile>), AdapterError> {
-        let collector = self.collector_file()?;
-        let helper = collector.with_file_name(RUBY_PROBE_FILE);
-        if let Some(cached) = read_probe_file_cached_with_version(helper.as_std_path()) {
-            Ok((helper, Some(cached)))
-        } else {
-            Ok((collector, None))
-        }
+        let (path, meta, _) = self.light_probe_file_with_cached_meta(&[], &[])?;
+        Ok((path, meta))
     }
 
     fn read_project_light_files(&self, gemfile: &Utf8Path) -> Option<PreloadedProjectLightFiles> {
@@ -1755,40 +1779,36 @@ impl RailsAdapter {
 
     fn run_light(&self, env: &ChildEnv) -> Result<Probe, AdapterError> {
         let rails_app = !self.plain_ruby();
-        let (loaded, preloaded_probe, project_entries, repo_root, gemfile, preloaded_files) =
-            if default_collector_is_in_flight() {
-                // Another project thread is actively resolving the shared
-                // collector and `vci_probe.rb`; overlap our own project-local
-                // file I/O instead of blocking idle on the singleflight condvar.
-                let project_entries = self.project_dir_entries();
-                let repo_root = self.repo_root_with_entries(project_entries.as_deref());
-                let gemfile = self.gemfile_with_entries(project_entries.as_deref());
-                let preloaded_files = (!probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE"))
-                    .then(|| self.read_project_light_files(&gemfile))
-                    .flatten();
-                let (loaded, preloaded_probe) = self.light_probe_file_with_cached()?;
-                (
-                    loaded,
-                    preloaded_probe,
-                    project_entries,
-                    repo_root,
-                    gemfile,
-                    preloaded_files,
-                )
-            } else {
-                let (loaded, preloaded_probe) = self.light_probe_file_with_cached()?;
-                let project_entries = self.project_dir_entries();
-                let repo_root = self.repo_root_with_entries(project_entries.as_deref());
-                let gemfile = self.gemfile_with_entries(project_entries.as_deref());
-                (
-                    loaded,
-                    preloaded_probe,
-                    project_entries,
-                    repo_root,
-                    gemfile,
-                    None,
-                )
-            };
+        let cache_disabled = probe_cache_disabled(env, "VCI_RAILS_PROBE_CACHE");
+
+        // Resolve purely project-local directory/repo/Gemfile paths and XDG
+        // cache roots before touching any shared singleflight (collector, Ruby
+        // executable, or base-Ruby ELF) so sibling projects (`rspec`) never
+        // stall before completing their own independent preparation.
+        let project_entries = self.project_dir_entries();
+        let repo_root = self.repo_root_with_entries(project_entries.as_deref());
+        let gemfile = self.gemfile_with_entries(project_entries.as_deref());
+        let cache_roots = (!cache_disabled).then(|| {
+            rails_xdg_cache_roots_for(
+                &self.project_dir,
+                &self.raw_project_dir,
+                &repo_root,
+                self.project_dir_canonical,
+                env,
+            )
+        });
+        let (probe_script_dirs, existing_probe_script_dirs) = match cache_roots.as_ref() {
+            Some(roots) => roots.xdg_first_dirs_with_existing(RAILS_PROBE_SCRIPT_CACHE_BUCKET),
+            None => (Vec::new(), Vec::new()),
+        };
+
+        let preloaded_files = (!cache_disabled
+            && (default_collector_is_in_flight() || any_base_ruby_flight_in_flight()))
+        .then(|| self.read_project_light_files(&gemfile))
+        .flatten();
+        let (loaded, preloaded_probe, pending_probe_script_cache) = self
+            .light_probe_file_with_cached_meta(&existing_probe_script_dirs, &probe_script_dirs)?;
+
         let mut prepared = self.light_probe_cache_key_with_inputs_for(
             env,
             rails_app,
@@ -1799,14 +1819,9 @@ impl RailsAdapter {
             project_entries.as_deref(),
             preloaded_files,
         );
-        let (cache_dirs, existing_cache_dirs, parent_exists, cache_roots) = if prepared.is_some() {
-            let roots = rails_xdg_cache_roots_for(
-                &self.project_dir,
-                &self.raw_project_dir,
-                &repo_root,
-                self.project_dir_canonical,
-                env,
-            );
+        let (cache_dirs, existing_cache_dirs, parent_exists, cache_roots) = if prepared.is_some()
+            && let Some(roots) = cache_roots
+        {
             let (dirs, existing, parents) =
                 roots.xdg_first_dirs_with_existing_and_parent_status(RAILS_LIGHT_CACHE_BUCKET);
             (dirs, existing, parents, Some(roots))
@@ -1831,6 +1846,11 @@ impl RailsAdapter {
                 rails_app,
             )
         {
+            if let Some(probe_cache) = pending_probe_script_cache {
+                self.spawn_cache_write(move || {
+                    probe_cache.write();
+                });
+            }
             return Ok(p);
         }
 
@@ -1915,11 +1935,15 @@ impl RailsAdapter {
         } else {
             None
         };
-        if pending_base_cache.is_some()
+        if pending_probe_script_cache.is_some()
+            || pending_base_cache.is_some()
             || pending_sqlite_cache.is_some()
             || light_write_task.is_some()
         {
             self.spawn_cache_write(move || {
+                if let Some(probe_cache) = pending_probe_script_cache {
+                    probe_cache.write();
+                }
                 if let Some(base_cache) = pending_base_cache {
                     base_cache.write();
                 }
@@ -1998,7 +2022,7 @@ impl RailsAdapter {
         env: &ChildEnv,
         rails_app: bool,
         loaded: &Utf8Path,
-        preloaded_probe: Option<(Arc<Vec<u8>>, Option<String>)>,
+        preloaded_probe: Option<PreloadedProbeFile>,
         portable: bool,
         repo_root: &Utf8Path,
         gemfile: &Utf8Path,
@@ -2021,9 +2045,11 @@ impl RailsAdapter {
             },
         ) = if let Some(files) = preloaded_files {
             (resolve_ruby_native_executable(&self.ruby, env)?, files)
-        } else if ruby_native_executable_is_in_flight(&self.ruby, env) {
+        } else if ruby_native_executable_is_in_flight(&self.ruby, env)
+            || any_base_ruby_flight_in_flight()
+        {
             // Overlap project-local file reads while a sibling thread
-            // finishes `resolve_ruby_native_executable`.
+            // finishes resolving the shared Ruby executable or base Ruby.
             let files = self.read_project_light_files(gemfile)?;
             (resolve_ruby_native_executable(&self.ruby, env)?, files)
         } else {
@@ -2093,13 +2119,13 @@ impl RailsAdapter {
         }
         ruby_bin.hash_into(h);
 
-        let (loaded_bytes, collector_version) = match preloaded_probe {
-            Some(pair) => pair,
-            None => read_probe_file_cached_with_version(loaded.as_std_path())?,
+        let probe_meta = match preloaded_probe {
+            Some(meta) => meta,
+            None => read_probe_script_meta_cached(loaded.as_std_path(), &[], &[])?.0,
         };
-        h.update(b"vci_probe.rb\0F");
-        h.update((loaded_bytes.len() as u64).to_le_bytes());
-        h.update(loaded_bytes.as_slice());
+        h.update(b"vci_probe.rb-blake3\0F");
+        h.update(probe_meta.size.to_le_bytes());
+        h.update(probe_meta.blake3.as_bytes());
         h.update(b"\0");
         h.update(b"gemfile\0F");
         h.update((gemfile_bytes.len() as u64).to_le_bytes());
@@ -2269,8 +2295,8 @@ impl RailsAdapter {
             gemfile_bytes,
             lockfile_bytes,
             db_yml_bytes,
-            loaded_bytes,
-            collector_version,
+            loaded_bytes: None,
+            collector_version: probe_meta.collector_version,
             ruby_version_bytes,
             project_bundle_config_bytes,
             repo_bundle_config_bytes,
@@ -2288,7 +2314,7 @@ impl RailsAdapter {
         env: &ChildEnv,
         rails_app: bool,
         loaded: &Utf8Path,
-        preloaded_probe: Option<(Arc<Vec<u8>>, Option<String>)>,
+        preloaded_probe: Option<PreloadedProbeFile>,
         repo_root: &Utf8Path,
         gemfile: &Utf8Path,
         project_entries: Option<&HashSet<OsString>>,

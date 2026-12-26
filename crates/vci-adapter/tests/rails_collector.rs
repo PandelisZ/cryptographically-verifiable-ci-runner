@@ -79,3 +79,140 @@ fn ruby_collector_tests() {
     assert!(out.status.success(), "ruby collector tests failed:\n{text}");
     assert!(text.contains(" 0 failures, 0 errors"), "{text}");
 }
+
+#[test]
+fn rails_probe_script_xdg_cache_and_concurrent_light_probe_parity() {
+    use camino::Utf8PathBuf;
+    use vci_adapter::{Adapter as _, RUBY_BIN_ENV, RailsAdapter};
+
+    let Some(ruby) = find_ruby() else {
+        eprintln!("SKIPPED: no Ruby 3.4 found");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let xdg = root.join("xdg");
+    let col_dir = root.join("collector");
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::create_dir_all(&col_dir).unwrap();
+    let src_col = workspace_root().join("ruby/vci-collector");
+    for name in ["vci_collector.rb", "vci_probe.rb"] {
+        let dst = col_dir.join(name);
+        std::fs::copy(src_col.join(name), &dst).unwrap();
+    }
+
+    // Build two minimal co-located projects with static zero-gem lockfiles so
+    // the native ELF fast path runs deterministically without external gems.
+    let rails_app = root.join("app-rails");
+    let rspec_app = root.join("app-rspec");
+    for (app, runner_gem, runner_ver) in [
+        (&rails_app, "minitest", "5.25.0"),
+        (&rspec_app, "rspec-core", "3.13.0"),
+    ] {
+        std::fs::create_dir_all(app.join("config")).unwrap();
+        std::fs::create_dir_all(app.join(".bundle")).unwrap();
+        std::fs::create_dir_all(app.join("vendor/bundle/ruby/3.4.0/specifications")).unwrap();
+        for (g, v) in [("railties", "8.1.3"), (runner_gem, runner_ver)] {
+            std::fs::create_dir_all(app.join(format!("vendor/bundle/ruby/3.4.0/gems/{g}-{v}/lib")))
+                .unwrap();
+            std::fs::write(
+                app.join(format!(
+                    "vendor/bundle/ruby/3.4.0/specifications/{g}-{v}.gemspec"
+                )),
+                format!("Gem::Specification.new {{ |s| s.name = \"{g}\"; s.version = \"{v}\" }}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            app.join("Gemfile"),
+            format!("source \"https://rubygems.org\"\ngem \"railties\"\ngem \"{runner_gem}\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("Gemfile.lock"),
+            format!(
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    {runner_gem} ({runner_ver})\n    railties (8.1.3)\n\nPLATFORMS\n  ruby\n  x86_64-linux\n  x86_64-linux-gnu\n  arm64-darwin\n\nDEPENDENCIES\n  {runner_gem}\n  railties\n\nBUNDLED WITH\n   4.0.9\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            app.join(".bundle/config"),
+            "---\nBUNDLE_PATH: \"vendor/bundle\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("config/database.yml"),
+            "test:\n  adapter: sqlite3\n",
+        )
+        .unwrap();
+    }
+    // Wait past the copy's ctime second so `is_stat_racy` allows XDG caching.
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+
+    let env: vci_adapter::ChildEnv = Some(vec![
+        ("XDG_CACHE_HOME".into(), xdg.as_os_str().to_os_string()),
+        (RUBY_BIN_ENV.into(), ruby.as_os_str().to_os_string()),
+        ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+    ]);
+
+    let col_dir_utf8 = Utf8PathBuf::from_path_buf(col_dir.clone()).unwrap();
+    let rails_dir = Utf8PathBuf::from_path_buf(rails_app).unwrap();
+    let rspec_dir = Utf8PathBuf::from_path_buf(rspec_app).unwrap();
+
+    // 1) Concurrent cold probe of rails + rspec exercises shared base-Ruby
+    //    singleflight overlap and writes `rails-probe-script-v1`.
+    let (v_rails_cold, v_rspec_cold) = std::thread::scope(|s| {
+        let h_rails = s.spawn(|| {
+            let a = RailsAdapter::new(&rails_dir).with_collector(col_dir_utf8.clone());
+            a.tool_versions_with_env(&env).expect("rails cold probe")
+        });
+        let h_rspec = s.spawn(|| {
+            let a = RailsAdapter::new(&rspec_dir).with_collector(col_dir_utf8.clone());
+            a.tool_versions_with_env(&env).expect("rspec cold probe")
+        });
+        (h_rails.join().unwrap(), h_rspec.join().unwrap())
+    });
+
+    let probe_script_dir = xdg.join("vci/rails-probe-script-v1");
+    assert!(
+        probe_script_dir.is_dir()
+            && std::fs::read_dir(&probe_script_dir)
+                .unwrap()
+                .next()
+                .is_some(),
+        "expected rails-probe-script-v1 XDG entry after cold probe"
+    );
+
+    // 2) Delete all other XDG buckets so only `rails-probe-script-v1` is warm,
+    //    and verify a fresh probe produces identical tool versions.
+    for entry in std::fs::read_dir(xdg.join("vci")).unwrap() {
+        let p = entry.unwrap().path();
+        if p.file_name().and_then(|n| n.to_str()) != Some("rails-probe-script-v1") {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+    let v_rails_warm_ps = RailsAdapter::new(&rails_dir)
+        .with_collector(col_dir_utf8.clone())
+        .tool_versions_with_env(&env)
+        .expect("rails probe with warm rails-probe-script-v1");
+    assert_eq!(v_rails_warm_ps, v_rails_cold);
+    assert_eq!(v_rspec_cold.ruby_libs, v_rails_cold.ruby_libs);
+
+    // 3) Mutate `VERSION` in `vci_probe.rb` -> must invalidate `rails-probe-script-v1`
+    //    and `rails-light-v3` fail-closed and surface the new collector version.
+    let probe_dst = col_dir.join("vci_probe.rb");
+    let orig = std::fs::read_to_string(&probe_dst).unwrap();
+    let updated = orig.replacen("VERSION = \"", "VERSION = \"99.", 1);
+    assert_ne!(updated, orig);
+    std::fs::write(&probe_dst, &updated).unwrap();
+    let v_rails_edited = RailsAdapter::new(&rails_dir)
+        .with_collector(col_dir_utf8)
+        .tool_versions_with_env(&env)
+        .expect("rails probe after vci_probe.rb edit");
+    assert_ne!(v_rails_edited.ruby_libs, v_rails_cold.ruby_libs);
+    assert!(
+        v_rails_edited.ruby_libs.contains("collector=99."),
+        "expected updated collector version in ruby_libs, got {:?}",
+        v_rails_edited.ruby_libs
+    );
+}
