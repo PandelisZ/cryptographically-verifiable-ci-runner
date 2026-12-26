@@ -15,8 +15,8 @@ use sha2::{Digest as _, Sha256};
 use crate::cache_util::{
     ExternalCacheRoots, GitRepo, NativeBinaryIdentity, StatFingerprint, canonicalize_path_cached,
     canonicalize_utf8_cached, env_var_pub, find_git_repo, find_git_root_fast, hash_env_matching,
-    looks_like_shim_path, probe_cache_disabled, read_checked_cache, resolve_executable_path,
-    stat_fingerprint, stat_fingerprint_from_meta, write_checked_cache,
+    looks_like_shim_path, probe_cache_disabled, read_checked_cache, stat_fingerprint,
+    stat_fingerprint_from_meta, write_checked_cache,
 };
 pub(crate) use crate::cache_util::{apply_env, describe};
 use crate::{
@@ -187,6 +187,7 @@ struct CachedDirEntry {
     stat: StatFingerprint,
     entries: Vec<(String, CachedEntryKind)>,
     has_non_utf8: bool,
+    verified_wave: Option<u64>,
 }
 
 impl CachedDirEntry {
@@ -202,6 +203,7 @@ struct CachedNodeModulesEntry {
     stat: StatFingerprint,
     digest: String,
     sentinel_mask: u8,
+    verified_wave: Option<u64>,
 }
 
 impl CachedNodeModulesEntry {
@@ -215,6 +217,7 @@ struct CachedFileEntry {
     stat: StatFingerprint,
     check: PortableFileCheck,
     bytes: Option<Vec<u8>>,
+    verified_wave: Option<u64>,
 }
 
 /// Pre-read 4 KiB head and tail edges of a native binary captured while
@@ -541,8 +544,8 @@ fn native_binary_identity_file_and_edges(
 }
 
 /// Locate the enclosing git repository starting from a known-canonical
-/// directory without re-canonicalizing on the common plain-`.git` path; falls
-/// back to `cache_util::find_git_repo` for worktrees, submodules, symlinks, or
+/// directory without repeating `canonicalize` on every ancestor. Falls back to
+/// `cache_util::find_git_repo` for worktrees, submodules, symlinks, or
 /// non-canonical start directories.
 fn find_git_repo_from_canonical(canonical_start: &Utf8Path, is_canonical: bool) -> Option<GitRepo> {
     if !is_canonical {
@@ -567,6 +570,292 @@ fn find_git_repo_from_canonical(canonical_start: &Utf8Path, is_canonical: bool) 
         }
         if lmeta.file_type().is_file() || lmeta.file_type().is_symlink() {
             return find_git_repo(canonical_start);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastDirEntryType {
+    File,
+    Dir,
+    Symlink,
+    Other,
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastReadDirError {
+    NotFound,
+    NotDirOrSymlink,
+    Io,
+}
+
+/// Open `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
+/// optionally `fstat` its descriptor for `StatFingerprint`, and stream entries
+/// via direct `SYS_getdents64` using an uninitialized 4 KiB stack buffer
+/// (eliminating separate path-walk `statx` calls, stack zero-init, and glibc
+/// `fdopendir` allocations).
+#[cfg(target_os = "linux")]
+fn for_each_dir_entry_no_symlink<F>(
+    dir: &Path,
+    need_stat: bool,
+    mut on_entry: F,
+) -> Result<Option<StatFingerprint>, FastReadDirError>
+where
+    F: FnMut(&[u8], FastDirEntryType) -> Result<(), FastReadDirError>,
+{
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| FastReadDirError::Io)?;
+    // SAFETY: `c_path` is a valid NUL-terminated path string; flags open a
+    // directory descriptor atomically without following symlinks.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ENOENT) => FastReadDirError::NotFound,
+            Some(libc::ELOOP | libc::ENOTDIR) => FastReadDirError::NotDirOrSymlink,
+            _ => FastReadDirError::Io,
+        });
+    }
+    // SAFETY: `fd` is a freshly opened owned file descriptor; `File` guarantees
+    // `close(fd)` on every return or unwind path.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let dir_stat = if need_stat {
+        let meta = file.metadata().map_err(|_| FastReadDirError::Io)?;
+        if !meta.file_type().is_dir() {
+            return Err(FastReadDirError::NotDirOrSymlink);
+        }
+        Some(stat_fingerprint_from_meta(&meta))
+    } else {
+        None
+    };
+
+    let mut aligned_buf = MaybeUninit::<[u64; 512]>::uninit();
+    let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+    let buf_len = std::mem::size_of::<[u64; 512]>();
+
+    loop {
+        // SAFETY: `file.as_raw_fd()` is a valid open directory fd and
+        // `[buf_ptr, buf_ptr + buf_len)` is valid writable memory.
+        let nread =
+            unsafe { libc::syscall(libc::SYS_getdents64, file.as_raw_fd(), buf_ptr, buf_len) };
+        if nread < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(FastReadDirError::Io);
+        }
+        if nread == 0 {
+            break;
+        }
+        let total = usize::try_from(nread).map_err(|_| FastReadDirError::Io)?;
+        if total > buf_len {
+            return Err(FastReadDirError::Io);
+        }
+        // SAFETY: kernel wrote `total` initialized bytes into `aligned_buf`.
+        let bytes = unsafe { std::slice::from_raw_parts(buf_ptr.cast_const(), total) };
+        let mut pos = 0usize;
+        while pos < total {
+            if pos + 19 > total {
+                return Err(FastReadDirError::Io);
+            }
+            let reclen = usize::from(u16::from_ne_bytes([bytes[pos + 16], bytes[pos + 17]]));
+            if reclen < 19 || pos + reclen > total {
+                return Err(FastReadDirError::Io);
+            }
+            let d_type = bytes[pos + 18];
+            let raw_name = &bytes[pos + 19..pos + reclen];
+            let name_end = raw_name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(raw_name.len());
+            let name = &raw_name[..name_end];
+            pos += reclen;
+
+            if name.is_empty() || name == b"." || name == b".." {
+                continue;
+            }
+            let entry_type = match d_type {
+                libc::DT_REG => FastDirEntryType::File,
+                libc::DT_DIR => FastDirEntryType::Dir,
+                libc::DT_LNK => FastDirEntryType::Symlink,
+                libc::DT_UNKNOWN => FastDirEntryType::Unknown,
+                _ => FastDirEntryType::Other,
+            };
+            on_entry(name, entry_type)?;
+        }
+    }
+
+    Ok(dir_stat)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_unknown_entry_type(dir: &Path, name: &OsStr) -> FastDirEntryType {
+    match std::fs::symlink_metadata(dir.join(name)) {
+        Ok(m) if m.file_type().is_symlink() => FastDirEntryType::Symlink,
+        Ok(m) if m.file_type().is_file() => FastDirEntryType::File,
+        Ok(m) if m.file_type().is_dir() => FastDirEntryType::Dir,
+        _ => FastDirEntryType::Other,
+    }
+}
+
+#[cfg(unix)]
+const KNOWN_VITEST_BUCKET_COUNT: usize = 5;
+
+#[cfg(unix)]
+fn known_vitest_bucket_index(name: &[u8]) -> Option<usize> {
+    match name {
+        b"node-elf-v1" => Some(0),
+        b"vitest-stat-memo-v1" => Some(1),
+        b"vitest-node-v1" => Some(2),
+        b"vitest-tools-v2" => Some(3),
+        b"vitest-list-v2" => Some(4),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BucketEntryState {
+    Missing,
+    Dir,
+    NonDirOrSymlink,
+    Unknown,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BucketDirScan {
+    Absent,
+    InvalidParent,
+    Entries([BucketEntryState; KNOWN_VITEST_BUCKET_COUNT]),
+}
+
+#[cfg(unix)]
+impl BucketDirScan {
+    fn entry_state(self, bucket: &str) -> Option<BucketEntryState> {
+        match self {
+            Self::Absent | Self::InvalidParent => None,
+            Self::Entries(slots) => match known_vitest_bucket_index(bucket.as_bytes()) {
+                Some(idx) => Some(slots[idx]),
+                None => Some(BucketEntryState::Unknown),
+            },
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct CachedBucketDirSnapshot {
+    wave: u64,
+    scan: BucketDirScan,
+}
+
+#[cfg(target_os = "linux")]
+fn scan_bucket_parent_dir(parent: &Path) -> BucketDirScan {
+    let mut slots = [BucketEntryState::Missing; KNOWN_VITEST_BUCKET_COUNT];
+    match for_each_dir_entry_no_symlink(parent, false, |name, ty| {
+        if let Some(idx) = known_vitest_bucket_index(name) {
+            slots[idx] = match ty {
+                FastDirEntryType::Dir => BucketEntryState::Dir,
+                FastDirEntryType::Unknown => BucketEntryState::Unknown,
+                FastDirEntryType::Symlink | FastDirEntryType::File | FastDirEntryType::Other => {
+                    BucketEntryState::NonDirOrSymlink
+                }
+            };
+        }
+        Ok(())
+    }) {
+        Ok(_) => BucketDirScan::Entries(slots),
+        Err(FastReadDirError::NotFound) => BucketDirScan::Absent,
+        Err(FastReadDirError::NotDirOrSymlink | FastReadDirError::Io) => {
+            BucketDirScan::InvalidParent
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn scan_bucket_parent_dir(parent: &Path) -> BucketDirScan {
+    let lmeta = match std::fs::symlink_metadata(parent) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BucketDirScan::Absent,
+        Err(_) => return BucketDirScan::InvalidParent,
+    };
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_dir() {
+        return BucketDirScan::InvalidParent;
+    }
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return BucketDirScan::InvalidParent;
+    };
+    let mut slots = [BucketEntryState::Missing; KNOWN_VITEST_BUCKET_COUNT];
+    for ent in rd {
+        let Ok(ent) = ent else {
+            return BucketDirScan::InvalidParent;
+        };
+        let fname = ent.file_name();
+        if let Some(s) = fname.to_str()
+            && let Some(idx) = known_vitest_bucket_index(s.as_bytes())
+        {
+            slots[idx] = match ent.file_type() {
+                Ok(ft) if ft.is_symlink() => BucketEntryState::NonDirOrSymlink,
+                Ok(ft) if ft.is_dir() => BucketEntryState::Dir,
+                Ok(_) => BucketEntryState::NonDirOrSymlink,
+                Err(_) => BucketEntryState::Unknown,
+            };
+        }
+    }
+    BucketDirScan::Entries(slots)
+}
+
+fn executable_file_meta(p: &Path) -> Option<std::fs::Metadata> {
+    let meta = std::fs::metadata(p).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    Some(meta)
+}
+
+fn resolve_executable_path_with_meta(
+    program: &OsStr,
+    env: &ChildEnv,
+) -> Option<(PathBuf, std::fs::Metadata)> {
+    let p = Path::new(program);
+    let has_sep = program.to_string_lossy().contains(['/', '\\']);
+    if has_sep {
+        if !p.is_absolute() {
+            return None;
+        }
+        let meta = executable_file_meta(p)?;
+        return Some((p.to_path_buf(), meta));
+    }
+    let path_env = env_var_pub(env, "PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let cand = dir.join(p);
+        if let Some(meta) = executable_file_meta(&cand) {
+            return Some((cand, meta));
         }
     }
     None
@@ -625,6 +914,7 @@ struct CachedNodeBin {
     cached_elf_version: Option<Option<String>>,
     from_xdg_hit: bool,
     generation: u64,
+    verified_wave: Option<u64>,
 }
 
 #[derive(Default)]
@@ -674,7 +964,8 @@ impl NodeBinCache {
         program: &OsStr,
         env: &ChildEnv,
         now: Option<(i64, u32)>,
-        node_elf_dirs: impl FnOnce(&Path) -> (Vec<Utf8PathBuf>, Option<Utf8PathBuf>),
+        wave: Option<u64>,
+        read_node_elf: impl FnOnce(&Path, &str) -> Option<NodeElfCacheEntry>,
     ) -> Option<ResolvedNodeBin> {
         let key = NodeBinCacheKey::new(program, env);
         let mut guard = self.state.lock().ok()?;
@@ -709,9 +1000,27 @@ impl NodeBinCache {
                 && let Some(hit) = guard.entries.iter().find(|e| e.key == key).cloned()
             {
                 drop(guard);
+                if wave.is_some() && hit.verified_wave == wave {
+                    return Some(ResolvedNodeBin {
+                        identity: hit.identity,
+                        file: hit.file,
+                        edges: hit.edges,
+                        cached_elf_version: hit.cached_elf_version,
+                        from_xdg_hit: hit.from_xdg_hit,
+                    });
+                }
                 if stat_is_stable_for_cache(&hit.identity.stat, now_ts)
                     && stat_fingerprint(&hit.resolved_path).as_ref() == Some(&hit.identity.stat)
                 {
+                    if let Some(w) = wave
+                        && let Ok(mut g) = self.state.lock()
+                        && let Some(e) = g
+                            .entries
+                            .iter_mut()
+                            .find(|e| e.key == key && e.generation == hit.generation)
+                    {
+                        e.verified_wave = Some(w);
+                    }
                     return Some(ResolvedNodeBin {
                         identity: hit.identity,
                         file: hit.file,
@@ -757,8 +1066,8 @@ impl NodeBinCache {
             key: key.clone(),
         };
 
-        let resolved_path = resolve_executable_path(program, env)?;
-        let canonical = canonicalize_path_cached(&resolved_path).ok()?;
+        let (resolved_path, resolved_meta) = resolve_executable_path_with_meta(program, env)?;
+        let canonical = std::fs::canonicalize(&resolved_path).ok()?;
         if looks_like_shim_path(&resolved_path, &canonical) {
             return None;
         }
@@ -767,20 +1076,19 @@ impl NodeBinCache {
         // warm-XDG runs issue 0 `openat`/`read`/`pread64` syscalls and fault 0
         // pages on the `node` binary while invalidating on any stat change.
         let mut xdg_hit: Option<(NativeBinaryIdentity, Option<Option<String>>)> = None;
-        if let Some(now_ts) = now
-            && let Ok(meta) = std::fs::metadata(&canonical)
-            && meta.is_file()
-        {
-            let st = stat_fingerprint_from_meta(&meta);
-            if stat_is_stable_for_cache(&st, now_ts) {
-                let (dirs, lazy_fb) = node_elf_dirs(&canonical);
-                if !dirs.is_empty() || lazy_fb.is_some() {
+        if let Some(now_ts) = now {
+            let meta_opt = if canonical == resolved_path {
+                Some(resolved_meta)
+            } else {
+                std::fs::metadata(&canonical).ok()
+            };
+            if let Some(meta) = meta_opt
+                && meta.is_file()
+            {
+                let st = stat_fingerprint_from_meta(&meta);
+                if stat_is_stable_for_cache(&st, now_ts) {
                     let cache_key = node_elf_cache_key(&canonical);
-                    if let Some(entry) = read_checked_cache_with_lazy_fallback::<NodeElfCacheEntry>(
-                        &dirs,
-                        lazy_fb.as_ref(),
-                        &cache_key,
-                    ) {
+                    if let Some(entry) = read_node_elf(&canonical, &cache_key) {
                         let canon_str = canonical.to_string_lossy();
                         if entry.stable_at_write
                             && entry.canonical_path == canon_str.as_ref()
@@ -820,6 +1128,10 @@ impl NodeBinCache {
             }
         };
 
+        let verified_wave = now
+            .filter(|now_ts| stat_is_stable_for_cache(&resolved.identity.stat, *now_ts))
+            .and(wave);
+
         if let Ok(mut guard) = self.state.lock() {
             guard.generation = guard.generation.wrapping_add(1).max(1);
             let generation = guard.generation;
@@ -836,6 +1148,7 @@ impl NodeBinCache {
                 cached_elf_version: resolved.cached_elf_version.clone(),
                 from_xdg_hit: resolved.from_xdg_hit,
                 generation,
+                verified_wave,
             });
         }
         Some(resolved)
@@ -901,6 +1214,10 @@ struct CachedExplicitXdg {
     /// validation time (so we do not need to re-`lstat` `vci_dir` on every
     /// bucket lookup).
     vci_dir_existed: bool,
+    /// Single-pass `O_NOFOLLOW | O_DIRECTORY` scan of `vci_dir` for the active
+    /// snapshot wave so repeated bucket lookups and write-path probes issue 0
+    /// duplicate `statx` calls while failing closed on symlinks/non-dirs.
+    bucket_scan: Option<CachedBucketDirSnapshot>,
 }
 
 /// Per-adapter stat-validated filesystem and root cache to eliminate repeated
@@ -926,8 +1243,21 @@ struct VitestFsCache {
     stat_memo_in_flight: bool,
     stat_memo_dirty: bool,
     active_snapshot_ops: usize,
+    snapshot_generation: u64,
+    flushing_snapshot_wave: bool,
     pending_node_elf_identity: Option<(NativeBinaryIdentity, (i64, u32))>,
     plugin: Option<CachedPlugin>,
+}
+
+impl VitestFsCache {
+    fn current_wave(&self) -> Option<u64> {
+        (self.active_snapshot_ops > 0).then_some(self.snapshot_generation)
+    }
+
+    fn current_bucket_wave(&self) -> Option<u64> {
+        (self.active_snapshot_ops > 0 || self.flushing_snapshot_wave)
+            .then_some(self.snapshot_generation)
+    }
 }
 
 #[derive(Default)]
@@ -1176,6 +1506,8 @@ pub struct VitestAdapter {
     fs_cache: Arc<VitestFsCacheSync>,
     #[cfg(unix)]
     explicit_xdg: Arc<Mutex<Option<CachedExplicitXdg>>>,
+    #[cfg(unix)]
+    git_vci_buckets: Arc<Mutex<Option<CachedBucketDirSnapshot>>>,
     node_bin_cache: Arc<NodeBinCache>,
     bg_writer: Arc<BgCacheWriter>,
 }
@@ -1656,25 +1988,6 @@ fn stat_is_stable_for_cache(st: &StatFingerprint, now: (i64, u32)) -> bool {
     now.1.saturating_sub(latest.1) >= 20_000_000
 }
 
-fn read_checked_cache_with_lazy_fallback<T: for<'de> Deserialize<'de>>(
-    primary_dirs: &[Utf8PathBuf],
-    lazy_fallback: Option<&Utf8PathBuf>,
-    key: &str,
-) -> Option<T> {
-    if !primary_dirs.is_empty()
-        && let Some(hit) = read_checked_cache::<T>(primary_dirs, key)
-    {
-        return Some(hit);
-    }
-    if let Some(fb) = lazy_fallback
-        && !primary_dirs.contains(fb)
-        && std::fs::symlink_metadata(fb.as_std_path()).is_ok_and(|m| m.file_type().is_dir())
-    {
-        return read_checked_cache::<T>(std::slice::from_ref(fb), key);
-    }
-    None
-}
-
 fn dir_entries_persistable_in_stat_memo(snap: &CachedDirEntry) -> bool {
     !snap.has_non_utf8
         && snap.entries.len() <= MAX_STAT_MEMO_DIR_ENTRIES
@@ -2025,6 +2338,39 @@ fn capture_portable_file_check_cached_mode(
 ) -> Option<(PortableFileCheck, Option<Vec<u8>>)> {
     let keep_bytes_on_read = bytes_mode != CachedBytesMode::Discard;
     let require_bytes = bytes_mode == CachedBytesMode::Require;
+    // Fast path: if a sibling thread in the exact same active snapshot wave
+    // already live-validated (or is actively reading) this non-symlink regular
+    // file, reuse that verification without a duplicate `statx`.
+    if let (Some(c), Some(_now_ts)) = (cache, now)
+        && let Ok(mut guard) = c.lock()
+        && let Some(wave) = guard.current_wave()
+    {
+        loop {
+            if let Some(hit) = guard.files.get(path)
+                && hit.verified_wave == Some(wave)
+                && (!require_bytes || hit.bytes.is_some() || hit.stat.size > MAX_CACHED_FILE_BYTES)
+            {
+                return Some((
+                    hit.check.clone(),
+                    if keep_bytes_on_read {
+                        hit.bytes.clone()
+                    } else {
+                        None
+                    },
+                ));
+            }
+            if guard.in_flight_files.contains(path) {
+                guard.waiters += 1;
+                let Ok(mut next) = c.notify.wait(guard) else {
+                    break;
+                };
+                next.waiters = next.waiters.saturating_sub(1);
+                guard = next;
+                continue;
+            }
+            break;
+        }
+    }
     let lmeta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e)
@@ -2065,13 +2411,17 @@ fn capture_portable_file_check_cached_mode(
         if stat_is_stable_for_cache(&st, now_ts)
             && let Ok(mut guard) = c.lock()
         {
+            let wave = guard.current_wave();
             loop {
-                if let Some(hit) = guard.files.get(path)
+                if let Some(hit) = guard.files.get_mut(path)
                     && hit.stat == st
                     && (!require_bytes
                         || hit.bytes.is_some()
                         || lmeta.len() > MAX_CACHED_FILE_BYTES)
                 {
+                    if let Some(w) = wave {
+                        hit.verified_wave = Some(w);
+                    }
                     return Some((
                         hit.check.clone(),
                         if keep_bytes_on_read {
@@ -2129,12 +2479,16 @@ fn capture_portable_file_check_cached_mode(
             if let Some(c) = cache
                 && let Ok(mut guard) = c.lock()
             {
+                let verified_wave = now
+                    .filter(|now_ts| stat_is_stable_for_cache(&st, *now_ts))
+                    .and_then(|_| guard.current_wave());
                 guard.files.insert(
                     path.to_path_buf(),
                     CachedFileEntry {
                         stat: st,
                         check: check.clone(),
                         bytes: bytes.clone(),
+                        verified_wave,
                     },
                 );
                 guard.stat_memo_dirty = true;
@@ -2184,6 +2538,50 @@ fn node_modules_entries_digest_and_sentinels(
         stat,
         digest,
         sentinel_mask,
+        verified_wave: None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn node_modules_entries_digest_and_sentinels_no_symlink(
+    dir: &Path,
+) -> Result<CachedNodeModulesEntry, FastReadDirError> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut rows: Vec<(Vec<u8>, u8)> = Vec::new();
+    let mut sentinel_mask = 0u8;
+    let stat = for_each_dir_entry_no_symlink(dir, true, |name, raw_ty| {
+        if let Ok(s) = std::str::from_utf8(name) {
+            for (idx, rel) in NODE_MODULES_SENTINELS.iter().enumerate() {
+                let leaf = rel.strip_prefix("node_modules/").unwrap_or(rel);
+                if s.eq_ignore_ascii_case(leaf) {
+                    sentinel_mask |= 1u8 << idx;
+                }
+            }
+            if EPHEMERAL_NODE_MODULES_ENTRIES.contains(&s) {
+                return Ok(());
+            }
+        }
+        let ty = match raw_ty {
+            FastDirEntryType::Unknown => resolve_unknown_entry_type(dir, OsStr::from_bytes(name)),
+            other => other,
+        };
+        let tag = match ty {
+            FastDirEntryType::Symlink => b'L',
+            FastDirEntryType::Dir => b'D',
+            FastDirEntryType::File => b'F',
+            FastDirEntryType::Other | FastDirEntryType::Unknown => b'O',
+        };
+        rows.push((name.to_vec(), tag));
+        Ok(())
+    })?
+    .ok_or(FastReadDirError::Io)?;
+    let digest = dir_rows_digest(b"vitest-nm-v2\0", &mut rows);
+    Ok(CachedNodeModulesEntry {
+        stat,
+        digest,
+        sentinel_mask,
+        verified_wave: None,
     })
 }
 
@@ -2195,6 +2593,56 @@ fn capture_node_modules_dir_check_cached(
     cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
 ) -> Option<(PortableFileCheck, Option<CachedNodeModulesEntry>)> {
+    let mut has_cached_entry = false;
+    if let (Some(c), Some(_now_ts)) = (cache, now)
+        && let Ok(guard) = c.lock()
+        && let Some(hit) = guard.node_modules.get(path)
+    {
+        has_cached_entry = true;
+        if let Some(wave) = guard.current_wave()
+            && hit.verified_wave == Some(wave)
+        {
+            return Some((
+                PortableFileCheck::Dir {
+                    symlink_target: None,
+                    entries_sha256: hit.digest.clone(),
+                },
+                Some(hit.clone()),
+            ));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if !has_cached_entry {
+        match node_modules_entries_digest_and_sentinels_no_symlink(path) {
+            Ok(mut snap) => {
+                if let Some(c) = cache
+                    && let Ok(mut guard) = c.lock()
+                {
+                    snap.verified_wave = now
+                        .filter(|now_ts| stat_is_stable_for_cache(&snap.stat, *now_ts))
+                        .and_then(|_| guard.current_wave());
+                    guard.node_modules.insert(path.to_path_buf(), snap.clone());
+                    guard.stat_memo_dirty = true;
+                }
+                return Some((
+                    PortableFileCheck::Dir {
+                        symlink_target: None,
+                        entries_sha256: snap.digest.clone(),
+                    },
+                    Some(snap),
+                ));
+            }
+            Err(FastReadDirError::NotFound) => {
+                return Some((PortableFileCheck::Absent, None));
+            }
+            Err(FastReadDirError::NotDirOrSymlink) => {
+                // Fall through to symlink/non-dir handling below.
+            }
+            Err(FastReadDirError::Io) => return None,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = has_cached_entry;
     let lmeta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e)
@@ -2225,23 +2673,32 @@ fn capture_node_modules_dir_check_cached(
     if !is_symlink
         && let (Some(c), Some(now_ts)) = (cache, now)
         && stat_is_stable_for_cache(&st, now_ts)
-        && let Ok(guard) = c.lock()
-        && let Some(hit) = guard.node_modules.get(&check_path)
-        && hit.stat == st
+        && let Ok(mut guard) = c.lock()
     {
-        return Some((
-            PortableFileCheck::Dir {
-                symlink_target,
-                entries_sha256: hit.digest.clone(),
-            },
-            Some(hit.clone()),
-        ));
+        let wave = guard.current_wave();
+        if let Some(hit) = guard.node_modules.get_mut(&check_path)
+            && hit.stat == st
+        {
+            if let Some(w) = wave {
+                hit.verified_wave = Some(w);
+            }
+            return Some((
+                PortableFileCheck::Dir {
+                    symlink_target,
+                    entries_sha256: hit.digest.clone(),
+                },
+                Some(hit.clone()),
+            ));
+        }
     }
-    let snap = node_modules_entries_digest_and_sentinels(&check_path, st)?;
+    let mut snap = node_modules_entries_digest_and_sentinels(&check_path, st)?;
     if !is_symlink
         && let Some(c) = cache
         && let Ok(mut guard) = c.lock()
     {
+        snap.verified_wave = now
+            .filter(|now_ts| stat_is_stable_for_cache(&snap.stat, *now_ts))
+            .and_then(|_| guard.current_wave());
         guard.node_modules.insert(check_path, snap.clone());
         guard.stat_memo_dirty = true;
     }
@@ -3268,20 +3725,6 @@ fn read_dir_snapshot_cached_inner(
     now: Option<(i64, u32)>,
     allow_symlink_dir: bool,
 ) -> Option<CachedDirEntry> {
-    let lmeta = std::fs::symlink_metadata(dir).ok()?;
-    let is_symlink = lmeta.file_type().is_symlink();
-    if is_symlink && !allow_symlink_dir {
-        return None;
-    }
-    let meta = if is_symlink {
-        std::fs::metadata(dir).ok()?
-    } else {
-        lmeta
-    };
-    if !meta.is_dir() {
-        return None;
-    }
-    let st = stat_fingerprint_from_meta(&meta);
     struct InFlightDirGuard<'a> {
         cache: &'a VitestFsCacheSync,
         dir: PathBuf,
@@ -3297,16 +3740,20 @@ fn read_dir_snapshot_cached_inner(
         }
     }
     let mut _in_flight_dir: Option<InFlightDirGuard<'_>> = None;
-    if !is_symlink
-        && let (Some(c), Some(now_ts)) = (cache, now)
-        && stat_is_stable_for_cache(&st, now_ts)
+    let mut has_cached_entry = false;
+    if let (Some(c), Some(_now_ts)) = (cache, now)
         && let Ok(mut guard) = c.lock()
     {
+        let wave = guard.current_wave();
         loop {
-            if let Some(hit) = guard.dirs.get(dir)
-                && hit.stat == st
-            {
-                return Some(hit.clone());
+            if let Some(hit) = guard.dirs.get(dir) {
+                has_cached_entry = true;
+                if let Some(w) = wave
+                    && hit.verified_wave == Some(w)
+                {
+                    return Some(hit.clone());
+                }
+                break;
             }
             if guard.in_flight_dirs.contains(dir) {
                 guard.waiters += 1;
@@ -3317,11 +3764,132 @@ fn read_dir_snapshot_cached_inner(
                 guard = next;
                 continue;
             }
+            // Claim in-flight slot before cold Linux `open + fstat + getdents64`
+            // so concurrent readers coalesce without a duplicate `statx`.
             guard.in_flight_dirs.insert(dir.to_path_buf());
             _in_flight_dir = Some(InFlightDirGuard {
                 cache: c,
                 dir: dir.to_path_buf(),
             });
+            break;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if !has_cached_entry {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let mut entries = Vec::new();
+        let mut has_non_utf8 = false;
+        match for_each_dir_entry_no_symlink(dir, true, |name, raw_ty| {
+            let ty = match raw_ty {
+                FastDirEntryType::Unknown => {
+                    resolve_unknown_entry_type(dir, OsStr::from_bytes(name))
+                }
+                other => other,
+            };
+            let kind = match ty {
+                FastDirEntryType::File => CachedEntryKind::File,
+                FastDirEntryType::Dir => CachedEntryKind::Dir,
+                FastDirEntryType::Symlink => CachedEntryKind::Symlink,
+                FastDirEntryType::Other | FastDirEntryType::Unknown => CachedEntryKind::Other,
+            };
+            if let Ok(s) = std::str::from_utf8(name) {
+                entries.push((s.to_owned(), kind));
+            } else {
+                has_non_utf8 = true;
+            }
+            Ok(())
+        }) {
+            Ok(Some(st)) => {
+                let mut snap = CachedDirEntry {
+                    stat: st,
+                    entries,
+                    has_non_utf8,
+                    verified_wave: None,
+                };
+                if !snap.has_non_utf8 {
+                    shared_fs_bridge::store_dir(dir, &snap.stat, &snap.entries);
+                }
+                if let Some(c) = cache
+                    && let Ok(mut guard) = c.lock()
+                {
+                    let stable =
+                        now.is_some_and(|now_ts| stat_is_stable_for_cache(&snap.stat, now_ts));
+                    if stable {
+                        snap.verified_wave = guard.current_wave();
+                    }
+                    let should_mark_dirty = dir_entries_persistable_in_stat_memo(&snap)
+                        && stable
+                        && (guard.dirs.len() < MAX_STAT_MEMO_DIRS || guard.dirs.contains_key(dir))
+                        && guard
+                            .dirs
+                            .get(dir)
+                            .is_none_or(|prev| prev.stat != snap.stat);
+                    guard.dirs.insert(dir.to_path_buf(), snap.clone());
+                    if should_mark_dirty {
+                        guard.stat_memo_dirty = true;
+                    }
+                }
+                return Some(snap);
+            }
+            Ok(None) | Err(FastReadDirError::NotFound | FastReadDirError::Io) => return None,
+            Err(FastReadDirError::NotDirOrSymlink) => {
+                if !allow_symlink_dir {
+                    return None;
+                }
+                // Fall through to symlink-allowing path below.
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = has_cached_entry;
+
+    let lmeta = std::fs::symlink_metadata(dir).ok()?;
+    let is_symlink = lmeta.file_type().is_symlink();
+    if is_symlink && !allow_symlink_dir {
+        return None;
+    }
+    let meta = if is_symlink {
+        std::fs::metadata(dir).ok()?
+    } else {
+        lmeta
+    };
+    if !meta.is_dir() {
+        return None;
+    }
+    let st = stat_fingerprint_from_meta(&meta);
+    if !is_symlink
+        && let (Some(c), Some(now_ts)) = (cache, now)
+        && stat_is_stable_for_cache(&st, now_ts)
+        && let Ok(mut guard) = c.lock()
+    {
+        let wave = guard.current_wave();
+        loop {
+            if let Some(hit) = guard.dirs.get_mut(dir)
+                && hit.stat == st
+            {
+                if let Some(w) = wave {
+                    hit.verified_wave = Some(w);
+                }
+                return Some(hit.clone());
+            }
+            if _in_flight_dir.is_none() && guard.in_flight_dirs.contains(dir) {
+                guard.waiters += 1;
+                let Ok(mut next) = c.notify.wait(guard) else {
+                    break;
+                };
+                next.waiters = next.waiters.saturating_sub(1);
+                guard = next;
+                continue;
+            }
+            if _in_flight_dir.is_none() {
+                guard.in_flight_dirs.insert(dir.to_path_buf());
+                _in_flight_dir = Some(InFlightDirGuard {
+                    cache: c,
+                    dir: dir.to_path_buf(),
+                });
+            }
             break;
         }
     }
@@ -3337,10 +3905,11 @@ fn read_dir_snapshot_cached_inner(
             has_non_utf8 = true;
         }
     }
-    let snap = CachedDirEntry {
+    let mut snap = CachedDirEntry {
         stat: st,
         entries,
         has_non_utf8,
+        verified_wave: None,
     };
     if !is_symlink {
         if !snap.has_non_utf8 {
@@ -3349,8 +3918,12 @@ fn read_dir_snapshot_cached_inner(
         if let Some(c) = cache
             && let Ok(mut guard) = c.lock()
         {
+            let stable = now.is_some_and(|now_ts| stat_is_stable_for_cache(&snap.stat, now_ts));
+            if stable {
+                snap.verified_wave = guard.current_wave();
+            }
             let should_mark_dirty = dir_entries_persistable_in_stat_memo(&snap)
-                && now.is_some_and(|now_ts| stat_is_stable_for_cache(&snap.stat, now_ts))
+                && stable
                 && (guard.dirs.len() < MAX_STAT_MEMO_DIRS || guard.dirs.contains_key(dir))
                 && guard
                     .dirs
@@ -3579,11 +4152,25 @@ impl Drop for SnapshotOpGuard<'_> {
     fn drop(&mut self) {
         let idle = if let Ok(mut guard) = self.adapter.fs_cache.lock() {
             guard.active_snapshot_ops = guard.active_snapshot_ops.saturating_sub(1);
-            guard.active_snapshot_ops == 0
+            if guard.active_snapshot_ops == 0 {
+                guard.flushing_snapshot_wave = true;
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
         if idle {
+            struct ClearFlushingWave<'a>(&'a VitestFsCacheSync);
+            impl Drop for ClearFlushingWave<'_> {
+                fn drop(&mut self) {
+                    if let Ok(mut guard) = self.0.lock() {
+                        guard.flushing_snapshot_wave = false;
+                    }
+                }
+            }
+            let _clear = ClearFlushingWave(&self.adapter.fs_cache);
             self.adapter.flush_persistent_memos_if_idle(self.env);
         }
     }
@@ -3645,6 +4232,8 @@ impl VitestAdapter {
             fs_cache: Arc::new(VitestFsCacheSync::default()),
             #[cfg(unix)]
             explicit_xdg: Arc::new(Mutex::new(None)),
+            #[cfg(unix)]
+            git_vci_buckets: Arc::new(Mutex::new(None)),
             node_bin_cache: Arc::new(NodeBinCache::default()),
             bg_writer: Arc::new(BgCacheWriter::default()),
         }
@@ -3784,14 +4373,83 @@ impl VitestAdapter {
         self.cache_dirs_for(env, NODE_ELF_CACHE_BUCKET, portable)
     }
 
+    fn current_snapshot_wave(&self) -> Option<u64> {
+        self.fs_cache.lock().ok().and_then(|g| g.current_wave())
+    }
+
+    #[cfg(unix)]
+    fn current_bucket_wave(&self) -> Option<u64> {
+        self.fs_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.current_bucket_wave())
+    }
+
+    fn git_vci_bucket_is_readable_dir(&self, bucket_dir: &Utf8Path) -> bool {
+        #[cfg(unix)]
+        if let Some(wave) = self.current_bucket_wave()
+            && let (Some(parent), Some(bucket_name)) = (bucket_dir.parent(), bucket_dir.file_name())
+            && let Ok(mut guard) = self.git_vci_buckets.lock()
+        {
+            let scan = match guard.as_ref() {
+                Some(cached) if cached.wave == wave => cached.scan,
+                _ => {
+                    let fresh = scan_bucket_parent_dir(parent.as_std_path());
+                    *guard = Some(CachedBucketDirSnapshot { wave, scan: fresh });
+                    fresh
+                }
+            };
+            return match scan.entry_state(bucket_name) {
+                None | Some(BucketEntryState::Missing | BucketEntryState::NonDirOrSymlink) => false,
+                Some(BucketEntryState::Dir) => true,
+                Some(BucketEntryState::Unknown) => {
+                    std::fs::symlink_metadata(bucket_dir.as_std_path())
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+                }
+            };
+        }
+        std::fs::symlink_metadata(bucket_dir.as_std_path())
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+    }
+
+    fn read_checked_cache_with_git_fallback<T: for<'de> Deserialize<'de>>(
+        &self,
+        primary_dirs: &[Utf8PathBuf],
+        lazy_fallback: Option<&Utf8PathBuf>,
+        key: &str,
+    ) -> Option<T> {
+        if !primary_dirs.is_empty()
+            && let Some(hit) = read_checked_cache::<T>(primary_dirs, key)
+        {
+            return Some(hit);
+        }
+        if let Some(fb) = lazy_fallback
+            && !primary_dirs.contains(fb)
+            && self.git_vci_bucket_is_readable_dir(fb)
+        {
+            return read_checked_cache::<T>(std::slice::from_ref(fb), key);
+        }
+        None
+    }
+
     fn cached_resolve_node_bin_full(
         &self,
         env: &ChildEnv,
         now: Option<(i64, u32)>,
     ) -> Option<ResolvedNodeBin> {
-        self.node_bin_cache.resolve(&self.node, env, now, |canon| {
-            self.node_elf_cache_dirs_for_read_with_fallback(env, canon)
-        })
+        let wave = self.current_snapshot_wave();
+        self.node_bin_cache
+            .resolve(&self.node, env, now, wave, |canon, cache_key| {
+                let (dirs, lazy_fb) = self.node_elf_cache_dirs_for_read_with_fallback(env, canon);
+                if dirs.is_empty() && lazy_fb.is_none() {
+                    return None;
+                }
+                self.read_checked_cache_with_git_fallback::<NodeElfCacheEntry>(
+                    &dirs,
+                    lazy_fb.as_ref(),
+                    cache_key,
+                )
+            })
     }
 
     fn cached_resolve_node_bin(
@@ -3899,7 +4557,7 @@ impl VitestAdapter {
             return;
         }
         let key = vitest_stat_memo_key(&self.project_dir);
-        let Some(memo) = read_checked_cache_with_lazy_fallback::<VitestProjectStatMemo>(
+        let Some(memo) = self.read_checked_cache_with_git_fallback::<VitestProjectStatMemo>(
             &dirs,
             lazy_fb.as_ref(),
             &key,
@@ -3921,6 +4579,7 @@ impl VitestAdapter {
                         sha256: f.sha256,
                     },
                     bytes: f.small_utf8.map(String::into_bytes),
+                    verified_wave: None,
                 });
             }
             for (path_str, nm) in memo.node_modules {
@@ -3932,6 +4591,7 @@ impl VitestAdapter {
                         stat: nm.stat,
                         digest: nm.digest,
                         sentinel_mask: nm.sentinel_mask,
+                        verified_wave: None,
                     });
             }
             for (path_str, d) in memo.dirs {
@@ -3959,6 +4619,7 @@ impl VitestAdapter {
                     stat: d.stat,
                     entries: decoded,
                     has_non_utf8: false,
+                    verified_wave: None,
                 });
             }
         }
@@ -4125,6 +4786,10 @@ impl VitestAdapter {
 
     fn begin_snapshot_op<'a>(&'a self, env: &'a ChildEnv) -> SnapshotOpGuard<'a> {
         if let Ok(mut guard) = self.fs_cache.lock() {
+            if guard.active_snapshot_ops == 0 {
+                guard.snapshot_generation = guard.snapshot_generation.wrapping_add(1).max(1);
+                guard.flushing_snapshot_wave = false;
+            }
             guard.active_snapshot_ops += 1;
         }
         SnapshotOpGuard { adapter: self, env }
@@ -4334,20 +4999,114 @@ impl VitestAdapter {
         }
         let xdg_root = Utf8PathBuf::from_path_buf(xdg_pb).ok()?;
 
-        let cached = self
-            .explicit_xdg
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().filter(|c| c.raw_xdg == xdg_os).cloned());
+        let wave = self.current_bucket_wave();
+        let mut read_dirs = Vec::with_capacity(1);
+        let mut write_dirs = Vec::with_capacity(2);
+        let mut resolved_from_scan = false;
 
-        let (vci_dir_opt, vci_dir_existed) = if let Some(c) = cached {
-            (c.vci_dir, c.vci_dir_existed)
+        let fast_result: Option<Option<(Utf8PathBuf, bool, bool)>> = {
+            let mut guard = self.explicit_xdg.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached_xdg) = guard.as_mut().filter(|c| c.raw_xdg == xdg_os) {
+                match cached_xdg.vci_dir.as_ref() {
+                    None => Some(None),
+                    Some(vci_dir) => {
+                        let vci_dir_owned = vci_dir.clone();
+                        let existed = cached_xdg.vci_dir_existed;
+                        if !bucket.is_empty()
+                            && let Some(w) = wave
+                        {
+                            let scan = match cached_xdg.bucket_scan {
+                                Some(snap) if snap.wave == w => snap.scan,
+                                _ => {
+                                    let fresh = scan_bucket_parent_dir(vci_dir_owned.as_std_path());
+                                    cached_xdg.bucket_scan = Some(CachedBucketDirSnapshot {
+                                        wave: w,
+                                        scan: fresh,
+                                    });
+                                    fresh
+                                }
+                            };
+                            let bucket_dir = vci_dir_owned.join(bucket);
+                            match scan {
+                                BucketDirScan::InvalidParent => Some(None),
+                                BucketDirScan::Absent => {
+                                    write_dirs.push(bucket_dir);
+                                    Some(Some((vci_dir_owned, existed, true)))
+                                }
+                                BucketDirScan::Entries(_) => match scan.entry_state(bucket) {
+                                    Some(BucketEntryState::Dir) => {
+                                        read_dirs.push(bucket_dir.clone());
+                                        write_dirs.push(bucket_dir);
+                                        Some(Some((vci_dir_owned, existed, true)))
+                                    }
+                                    Some(BucketEntryState::NonDirOrSymlink) => Some(None),
+                                    Some(BucketEntryState::Missing) | None => {
+                                        write_dirs.push(bucket_dir);
+                                        Some(Some((vci_dir_owned, existed, true)))
+                                    }
+                                    Some(BucketEntryState::Unknown) => {
+                                        Some(Some((vci_dir_owned, existed, false)))
+                                    }
+                                },
+                            }
+                        } else {
+                            Some(Some((vci_dir_owned, existed, false)))
+                        }
+                    }
+                }
+            } else {
+                None
+            }
+        };
+
+        let (vci_dir, vci_dir_existed) = if let Some(hit) = fast_result {
+            let (dir, existed, scanned) = hit?;
+            resolved_from_scan = scanned;
+            (dir, existed)
         } else {
             let git_repo = self.cached_git_repo();
             let stop_root = self.cached_stop_root();
             let mut guard = self.explicit_xdg.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(c) = guard.as_ref().filter(|c| c.raw_xdg == xdg_os) {
-                (c.vci_dir.clone(), c.vci_dir_existed)
+            if let Some(cached_xdg) = guard.as_mut().filter(|c| c.raw_xdg == xdg_os) {
+                let vci_dir_owned = cached_xdg.vci_dir.clone()?;
+                let existed = cached_xdg.vci_dir_existed;
+                if !bucket.is_empty()
+                    && let Some(w) = wave
+                {
+                    let scan = match cached_xdg.bucket_scan {
+                        Some(snap) if snap.wave == w => snap.scan,
+                        _ => {
+                            let fresh = scan_bucket_parent_dir(vci_dir_owned.as_std_path());
+                            cached_xdg.bucket_scan = Some(CachedBucketDirSnapshot {
+                                wave: w,
+                                scan: fresh,
+                            });
+                            fresh
+                        }
+                    };
+                    let bucket_dir = vci_dir_owned.join(bucket);
+                    match scan {
+                        BucketDirScan::InvalidParent => return None,
+                        BucketDirScan::Absent => {
+                            write_dirs.push(bucket_dir);
+                            resolved_from_scan = true;
+                        }
+                        BucketDirScan::Entries(_) => match scan.entry_state(bucket) {
+                            Some(BucketEntryState::Dir) => {
+                                read_dirs.push(bucket_dir.clone());
+                                write_dirs.push(bucket_dir);
+                                resolved_from_scan = true;
+                            }
+                            Some(BucketEntryState::NonDirOrSymlink) => return None,
+                            Some(BucketEntryState::Missing) | None => {
+                                write_dirs.push(bucket_dir);
+                                resolved_from_scan = true;
+                            }
+                            Some(BucketEntryState::Unknown) => {}
+                        },
+                    }
+                }
+                (vci_dir_owned, existed)
             } else {
                 let vci_dir = xdg_root.join("vci");
                 let inside_lexical = vci_dir.starts_with(&self.project_dir)
@@ -4397,43 +5156,95 @@ impl VitestAdapter {
                         (Some(vci_dir), existed)
                     }
                 };
+                let initial_scan = if let (Some(dir), Some(w)) = (validated.as_ref(), wave)
+                    && !bucket.is_empty()
+                {
+                    Some(CachedBucketDirSnapshot {
+                        wave: w,
+                        scan: scan_bucket_parent_dir(dir.as_std_path()),
+                    })
+                } else {
+                    None
+                };
+                if let (Some(dir), Some(snap)) = (validated.as_ref(), initial_scan) {
+                    let bucket_dir = dir.join(bucket);
+                    match snap.scan {
+                        BucketDirScan::InvalidParent => {
+                            if git_repo.is_some() {
+                                *guard = Some(CachedExplicitXdg {
+                                    raw_xdg: xdg_os,
+                                    vci_dir: validated,
+                                    vci_dir_existed: existed,
+                                    bucket_scan: initial_scan,
+                                });
+                            }
+                            return None;
+                        }
+                        BucketDirScan::Absent => {
+                            write_dirs.push(bucket_dir);
+                            resolved_from_scan = true;
+                        }
+                        BucketDirScan::Entries(_) => match snap.scan.entry_state(bucket) {
+                            Some(BucketEntryState::Dir) => {
+                                read_dirs.push(bucket_dir.clone());
+                                write_dirs.push(bucket_dir);
+                                resolved_from_scan = true;
+                            }
+                            Some(BucketEntryState::NonDirOrSymlink) => {
+                                if git_repo.is_some() {
+                                    *guard = Some(CachedExplicitXdg {
+                                        raw_xdg: xdg_os,
+                                        vci_dir: validated,
+                                        vci_dir_existed: existed,
+                                        bucket_scan: initial_scan,
+                                    });
+                                }
+                                return None;
+                            }
+                            Some(BucketEntryState::Missing) | None => {
+                                write_dirs.push(bucket_dir);
+                                resolved_from_scan = true;
+                            }
+                            Some(BucketEntryState::Unknown) => {}
+                        },
+                    }
+                }
                 if git_repo.is_some() {
                     *guard = Some(CachedExplicitXdg {
                         raw_xdg: xdg_os,
                         vci_dir: validated.clone(),
                         vci_dir_existed: existed,
+                        bucket_scan: initial_scan,
                     });
                 }
-                (validated, existed)
+                (validated?, existed)
             }
         };
 
-        let vci_dir = vci_dir_opt?;
-        if !vci_dir_existed
-            && std::fs::symlink_metadata(vci_dir.as_std_path())
-                .is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return None;
-        }
-
-        let mut read_dirs = Vec::with_capacity(1);
-        let mut write_dirs = Vec::with_capacity(2);
-        if bucket.is_empty() {
-            read_dirs.push(vci_dir.clone());
-            write_dirs.push(vci_dir);
-        } else {
-            let bucket_dir = vci_dir.join(bucket);
-            match std::fs::symlink_metadata(bucket_dir.as_std_path()) {
-                Ok(m) if m.file_type().is_symlink() => return None,
-                Ok(m) if m.file_type().is_dir() => {
-                    read_dirs.push(bucket_dir.clone());
-                    write_dirs.push(bucket_dir);
+        if !resolved_from_scan {
+            if !vci_dir_existed
+                && std::fs::symlink_metadata(vci_dir.as_std_path())
+                    .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return None;
+            }
+            if bucket.is_empty() {
+                read_dirs.push(vci_dir.clone());
+                write_dirs.push(vci_dir);
+            } else {
+                let bucket_dir = vci_dir.join(bucket);
+                match std::fs::symlink_metadata(bucket_dir.as_std_path()) {
+                    Ok(m) if m.file_type().is_symlink() => return None,
+                    Ok(m) if m.file_type().is_dir() => {
+                        read_dirs.push(bucket_dir.clone());
+                        write_dirs.push(bucket_dir);
+                    }
+                    Ok(_) => return None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        write_dirs.push(bucket_dir);
+                    }
+                    Err(_) => return None,
                 }
-                Ok(_) => return None,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    write_dirs.push(bucket_dir);
-                }
-                Err(_) => return None,
             }
         }
         let mut lazy_git_fallback = None;
@@ -4556,13 +5367,14 @@ impl VitestAdapter {
     }
 
     fn read_node_version_cache_from_ctx(
+        &self,
         node_bin: &NativeBinaryIdentity,
         key: &str,
         dirs: &[Utf8PathBuf],
         lazy_fb: Option<&Utf8PathBuf>,
     ) -> Option<String> {
         let entry: NodeVersionCacheEntry =
-            read_checked_cache_with_lazy_fallback(dirs, lazy_fb, key)?;
+            self.read_checked_cache_with_git_fallback(dirs, lazy_fb, key)?;
         if !entry.stable_at_write || entry.node_bin != *node_bin {
             return None;
         }
@@ -4687,7 +5499,7 @@ impl VitestAdapter {
         snap: &VitestToolsSnapshot,
     ) -> Option<ToolVersions> {
         let entry: VitestToolsCacheEntry =
-            read_checked_cache_with_lazy_fallback(dirs, lazy_fb, &snap.key)?;
+            self.read_checked_cache_with_git_fallback(dirs, lazy_fb, &snap.key)?;
         if entry.portable != snap.portable
             || !entry.node_stable_at_write
             || entry.node_bin != snap.node_bin
@@ -4833,7 +5645,7 @@ impl VitestAdapter {
         snap: &VitestListSnapshot,
     ) -> Option<Vec<ListedFile>> {
         let entry: VitestListCacheEntry =
-            read_checked_cache_with_lazy_fallback(dirs, lazy_fb, &snap.key)?;
+            self.read_checked_cache_with_git_fallback(dirs, lazy_fb, &snap.key)?;
         if entry.portable != snap.portable
             || !entry.node_stable_at_write
             || entry.node_bin != snap.node_bin
@@ -5203,7 +6015,7 @@ impl VitestAdapter {
         let mut cache_ctx = self.node_version_cache_ctx(env, known_node_bin);
         if let Some(ref ctx) = cache_ctx
             && (!ctx.read_dirs.is_empty() || ctx.lazy_fb.is_some())
-            && let Some(cached) = Self::read_node_version_cache_from_ctx(
+            && let Some(cached) = self.read_node_version_cache_from_ctx(
                 &ctx.node_bin,
                 &ctx.key,
                 &ctx.read_dirs,
@@ -9700,6 +10512,302 @@ mod tests {
             )
             .is_none(),
             "mutated directory must miss shared dir bridge"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bucket_dir_scan_and_xdg_wave_dedup_fail_closed_on_symlinks_and_invalidate_across_waves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let project = base.join("proj");
+        let xdg = base.join("xdg");
+        let decoy = base.join("decoy");
+        let home = base.join("home");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(xdg.join("vci")).unwrap();
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Populate a real bucket, a symlinked bucket, and a regular-file bucket
+        // under `xdg/vci`, plus a symlinked fallback bucket under `.git/vci`.
+        let real_bucket = xdg.join("vci").join(VITEST_LIST_CACHE_BUCKET);
+        std::fs::create_dir_all(&real_bucket).unwrap();
+        let sym_bucket = xdg.join("vci").join(NODE_ELF_CACHE_BUCKET);
+        std::os::unix::fs::symlink(&decoy, &sym_bucket).unwrap();
+        let file_bucket = xdg.join("vci").join(VITEST_TOOLS_CACHE_BUCKET);
+        std::fs::write(&file_bucket, "not a dir").unwrap();
+
+        std::fs::create_dir_all(project.join(".git/vci")).unwrap();
+        let git_sym_bucket = project.join(".git/vci").join(VITEST_LIST_CACHE_BUCKET);
+        std::os::unix::fs::symlink(&decoy, &git_sym_bucket).unwrap();
+        let git_real_bucket = project.join(".git/vci").join(VITEST_STAT_MEMO_BUCKET);
+        std::fs::create_dir_all(&git_real_bucket).unwrap();
+
+        let env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), OsString::from(xdg.as_str())),
+            ("HOME".into(), OsString::from(home.as_str())),
+        ]);
+        let adapter = VitestAdapter::new(&project);
+
+        // Wave 1: single `getdents64` scan serves all buckets, accepts real dir,
+        // skips absent dir on read while keeping write target, and fails closed
+        // on symlinked or regular-file buckets and symlinked `.git/vci` fallbacks.
+        {
+            let _wave1 = adapter.begin_snapshot_op(&env);
+            let (read_list, write_list, _) = adapter
+                .try_explicit_xdg_cache_dirs_rw(&env, VITEST_LIST_CACHE_BUCKET)
+                .expect("real bucket dir must resolve");
+            assert_eq!(read_list, vec![real_bucket.clone()]);
+            assert!(write_list.contains(&real_bucket));
+
+            let (read_absent, write_absent, _) = adapter
+                .try_explicit_xdg_cache_dirs_rw(&env, VITEST_STAT_MEMO_BUCKET)
+                .expect("absent bucket dir must stay writable without read dir");
+            assert!(read_absent.is_empty());
+            assert_eq!(
+                write_absent[0],
+                xdg.join("vci").join(VITEST_STAT_MEMO_BUCKET)
+            );
+
+            assert!(
+                adapter
+                    .try_explicit_xdg_cache_dirs_rw(&env, NODE_ELF_CACHE_BUCKET)
+                    .is_none(),
+                "symlinked XDG bucket must fail closed"
+            );
+            assert!(
+                adapter
+                    .try_explicit_xdg_cache_dirs_rw(&env, VITEST_TOOLS_CACHE_BUCKET)
+                    .is_none(),
+                "regular-file XDG bucket must fail closed"
+            );
+
+            assert!(
+                !adapter.git_vci_bucket_is_readable_dir(&git_sym_bucket),
+                "symlinked .git/vci bucket must fail closed"
+            );
+            assert!(
+                adapter.git_vci_bucket_is_readable_dir(&git_real_bucket),
+                "real .git/vci bucket must remain readable"
+            );
+        }
+
+        // Between waves, replace the real bucket with a symlink. Wave 2 bumps
+        // `snapshot_generation` and MUST observe the symlink immediately.
+        std::fs::remove_dir_all(&real_bucket).unwrap();
+        std::os::unix::fs::symlink(&decoy, &real_bucket).unwrap();
+        {
+            let _wave2 = adapter.begin_snapshot_op(&env);
+            assert!(
+                adapter
+                    .try_explicit_xdg_cache_dirs_rw(&env, VITEST_LIST_CACHE_BUCKET)
+                    .is_none(),
+                "wave 2 must re-scan xdg/vci and fail closed on new bucket symlink"
+            );
+        }
+
+        // Symlinked `xdg/vci` parent itself must fail closed (`InvalidParent`).
+        let sym_xdg = base.join("sym-xdg");
+        std::fs::create_dir_all(&sym_xdg).unwrap();
+        std::os::unix::fs::symlink(&decoy, sym_xdg.join("vci")).unwrap();
+        assert!(matches!(
+            scan_bucket_parent_dir(sym_xdg.join("vci").as_std_path()),
+            BucketDirScan::InvalidParent
+        ));
+
+        // Dangling symlink at `xdg/vci` must also fail closed (`InvalidParent`).
+        let dangling_xdg = base.join("dangling-xdg");
+        std::fs::create_dir_all(&dangling_xdg).unwrap();
+        std::os::unix::fs::symlink(base.join("does-not-exist"), dangling_xdg.join("vci")).unwrap();
+        assert!(matches!(
+            scan_bucket_parent_dir(dangling_xdg.join("vci").as_std_path()),
+            BucketDirScan::InvalidParent
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn getdents_dir_snapshot_config_snapshot_detection_and_symlink_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        std::fs::create_dir_all(root.join("src/__snapshots__")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/vitest")).unwrap();
+        std::fs::write(
+            root.join("vitest.config.ts"),
+            "export default { test: {} };\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/a.test.ts"), "export {};\n").unwrap();
+        std::fs::write(
+            root.join("src/__snapshots__/a.test.ts.snap"),
+            "// Vitest Snapshot v1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("node_modules/.package-lock.json"),
+            "{\"lockfileVersion\":3}\n",
+        )
+        .unwrap();
+
+        // Real project root + `src/` + `node_modules/` snapshots via Linux
+        // `O_NOFOLLOW | O_DIRECTORY` + `SYS_getdents64`.
+        let adapter = VitestAdapter::new(&root);
+        let future = Some((i64::MAX / 2, 0u32));
+        let root_snap =
+            read_dir_snapshot_cached(root.as_std_path(), Some(adapter.fs_cache.as_ref()), future)
+                .expect("root snapshot");
+        assert!(root_snap.may_contain("vitest.config.ts"));
+        assert!(!root_snap.may_contain("vite.config.ts"));
+        assert!(
+            root_snap
+                .entries
+                .iter()
+                .any(|(n, k)| n == "vitest.config.ts" && *k == CachedEntryKind::File)
+        );
+        assert!(
+            root_snap
+                .entries
+                .iter()
+                .any(|(n, k)| n == "src" && *k == CachedEntryKind::Dir)
+        );
+
+        let src_snap = read_dir_snapshot_cached(
+            root.join("src").as_std_path(),
+            Some(adapter.fs_cache.as_ref()),
+            future,
+        )
+        .expect("src snapshot");
+        assert!(
+            src_snap
+                .entries
+                .iter()
+                .any(|(n, k)| n == "__snapshots__" && *k == CachedEntryKind::Dir)
+        );
+
+        // `node_modules` fast `SYS_getdents64` digest matches `node_modules_entries_digest`
+        // and detects `.package-lock.json` sentinel.
+        let (nm_check, nm_snap) = capture_node_modules_dir_check_cached(
+            root.join("node_modules").as_std_path(),
+            &root,
+            &root,
+            &root,
+            Some(adapter.fs_cache.as_ref()),
+            future,
+        )
+        .expect("node_modules snapshot");
+        let expected_nm_digest =
+            node_modules_entries_digest(root.join("node_modules").as_std_path()).unwrap();
+        assert_eq!(
+            nm_check,
+            PortableFileCheck::Dir {
+                symlink_target: None,
+                entries_sha256: expected_nm_digest.clone(),
+            }
+        );
+        assert!(
+            nm_snap.as_ref().is_some_and(|s| s.may_contain_sentinel(0)),
+            ".package-lock.json sentinel must be detected"
+        );
+
+        // Symlinked subdirectory must fail closed when `allow_symlink_dir == false`.
+        let outside = tempfile::tempdir().unwrap();
+        let sym_sub = root.join("src/sym-sub");
+        std::os::unix::fs::symlink(outside.path(), &sym_sub).unwrap();
+        assert!(
+            read_dir_snapshot_cached_inner(
+                sym_sub.as_std_path(),
+                Some(adapter.fs_cache.as_ref()),
+                future,
+                false,
+            )
+            .is_none(),
+            "symlinked dir must fail closed when allow_symlink_dir is false"
+        );
+        // Same symlinked dir succeeds when `allow_symlink_dir == true` (project root case).
+        assert!(
+            read_dir_snapshot_cached_inner(
+                sym_sub.as_std_path(),
+                Some(adapter.fs_cache.as_ref()),
+                future,
+                true,
+            )
+            .is_some(),
+            "symlinked dir must still work when allow_symlink_dir is true"
+        );
+
+        // Symlinked `node_modules` falls through `O_NOFOLLOW` cleanly and records
+        // its canonical `symlink_target`.
+        let sym_proj = root.join("sym-proj");
+        std::fs::create_dir_all(&sym_proj).unwrap();
+        std::os::unix::fs::symlink(root.join("node_modules"), sym_proj.join("node_modules"))
+            .unwrap();
+        let (sym_nm_check, _) = capture_node_modules_dir_check_cached(
+            sym_proj.join("node_modules").as_std_path(),
+            &sym_proj,
+            &sym_proj,
+            &root,
+            Some(adapter.fs_cache.as_ref()),
+            future,
+        )
+        .expect("symlinked node_modules");
+        assert_eq!(
+            sym_nm_check,
+            PortableFileCheck::Dir {
+                symlink_target: Some(PortablePath::RepoRel("node_modules".to_owned())),
+                entries_sha256: expected_nm_digest,
+            }
+        );
+
+        // Wave-scoped `verified_wave` invalidates immediately across waves on mutation.
+        let cfg = root.join("vitest.config.ts");
+        let empty_env: ChildEnv = None;
+        let check_w1 = {
+            let _w1 = adapter.begin_snapshot_op(&empty_env);
+            let (c1, _) = capture_portable_file_check_cached(
+                cfg.as_std_path(),
+                &root,
+                &root,
+                &root,
+                true,
+                true,
+                Some(adapter.fs_cache.as_ref()),
+                future,
+            )
+            .unwrap();
+            let (c1_same_wave, _) = capture_portable_file_check_cached(
+                cfg.as_std_path(),
+                &root,
+                &root,
+                &root,
+                true,
+                true,
+                Some(adapter.fs_cache.as_ref()),
+                future,
+            )
+            .unwrap();
+            assert_eq!(c1, c1_same_wave);
+            c1
+        };
+        std::fs::write(&cfg, "export default { test: { globals: true } };\n").unwrap();
+        let check_w2 = {
+            let _w2 = adapter.begin_snapshot_op(&empty_env);
+            capture_portable_file_check_cached(
+                cfg.as_std_path(),
+                &root,
+                &root,
+                &root,
+                true,
+                true,
+                Some(adapter.fs_cache.as_ref()),
+                future,
+            )
+            .unwrap()
+            .0
+        };
+        assert_ne!(
+            check_w1, check_w2,
+            "new snapshot wave must re-stat and detect mutated vitest.config.ts"
         );
     }
 }
