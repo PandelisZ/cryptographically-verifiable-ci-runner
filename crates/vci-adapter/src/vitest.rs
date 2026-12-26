@@ -1,7 +1,7 @@
 //! Vitest adapter: drives `vitest` through a generated wrapper config that
 //! adds the `@vci/vitest` collectors, and parses their JSONL output.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -400,10 +400,36 @@ fn native_binary_identity_file_and_edges(
     native_binary_identity_file_and_edges_resolved(original, canonical)
 }
 
-/// Locate the enclosing git repository via the shared stat-validated
-/// `cache_util::find_git_repo` cache.
-fn find_git_repo_from_canonical(canonical_start: &Utf8Path) -> Option<GitRepo> {
-    find_git_repo(canonical_start)
+/// Locate the enclosing git repository starting from a known-canonical
+/// directory without re-canonicalizing on the common plain-`.git` path; falls
+/// back to `cache_util::find_git_repo` for worktrees, submodules, symlinks, or
+/// non-canonical start directories.
+fn find_git_repo_from_canonical(canonical_start: &Utf8Path, is_canonical: bool) -> Option<GitRepo> {
+    if !is_canonical {
+        return find_git_repo(canonical_start);
+    }
+    for dir in canonical_start.ancestors() {
+        let dot_git = dir.join(".git");
+        let Ok(lmeta) = std::fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if lmeta.file_type().is_dir() {
+            match std::fs::read_to_string(dot_git.join("commondir")) {
+                Ok(s) if !s.trim().is_empty() => return find_git_repo(canonical_start),
+                _ => {
+                    return Some(GitRepo {
+                        root: dir.to_owned(),
+                        raw_root: dir.to_owned(),
+                        common_dir: dot_git,
+                    });
+                }
+            }
+        }
+        if lmeta.file_type().is_file() || lmeta.file_type().is_symlink() {
+            return find_git_repo(canonical_start);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -720,6 +746,20 @@ struct CachedExternalRoots {
     roots: ExternalCacheRoots,
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+struct CachedExplicitXdg {
+    raw_xdg: OsString,
+    /// `Some(vci_dir)` when `XDG_CACHE_HOME/vci` is validated outside the
+    /// working tree; `None` when it falls inside the working tree (requiring
+    /// full `ExternalCacheRoots` fallback to `$HOME` / `<git-common>`).
+    vci_dir: Option<Utf8PathBuf>,
+    /// True when `vci_dir` already existed and was canonicalized directly at
+    /// validation time (so we do not need to re-`lstat` `vci_dir` on every
+    /// bucket lookup).
+    vci_dir_existed: bool,
+}
+
 /// Per-adapter stat-validated filesystem and root cache to eliminate repeated
 /// `statx`, `openat`, `read_dir`, and `canonicalize` (`readlink`) syscalls
 /// across `list_test_files`, `tool_versions_with_env`, `run_collect`, and
@@ -781,15 +821,220 @@ impl std::fmt::Debug for VitestFsCache {
     }
 }
 
+enum BgWritePayload {
+    NodeElf(NodeElfCacheEntry),
+    StatMemo(VitestProjectStatMemo),
+    NodeVersion(NodeVersionCacheEntry),
+    Tools(VitestToolsCacheEntry),
+    List(VitestListCacheEntry),
+}
+
+struct BgWriteJob {
+    bucket: &'static str,
+    dirs: Vec<Utf8PathBuf>,
+    key: String,
+    payload: BgWritePayload,
+}
+
+fn execute_bg_write_job(job: BgWriteJob) {
+    match job.payload {
+        BgWritePayload::NodeElf(entry) => write_checked_cache(&job.dirs, &job.key, &entry),
+        BgWritePayload::StatMemo(memo) => write_checked_cache(&job.dirs, &job.key, &memo),
+        BgWritePayload::NodeVersion(entry) => write_checked_cache(&job.dirs, &job.key, &entry),
+        BgWritePayload::Tools(entry) => write_checked_cache(&job.dirs, &job.key, &entry),
+        BgWritePayload::List(entry) => write_checked_cache(&job.dirs, &job.key, &entry),
+    }
+}
+
+#[derive(Default)]
+struct BgCacheWriterState {
+    queue: VecDeque<BgWriteJob>,
+    in_progress: bool,
+    flush_waiters: usize,
+    shutdown: bool,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct BgCacheWriterInner {
+    state: Mutex<BgCacheWriterState>,
+    notify: Condvar,
+}
+
+/// Lazily-spawned single-thread background writer for cold-miss XDG probe
+/// caches. Warm hits enqueue nothing and spawn zero threads; cold misses
+/// overlap serialization + atomic temp-file/rename persistence with downstream
+/// `vci plan` verification, coalesce duplicate `(bucket, key)` writes, self-exit
+/// after a short idle window so `Drop` on longer plans pays zero wake/context
+/// switch overhead, and join cleanly on `Drop` so no `.tmp` files are ever left
+/// behind.
+#[derive(Default)]
+struct BgCacheWriter {
+    inner: Arc<BgCacheWriterInner>,
+}
+
+impl std::fmt::Debug for BgCacheWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (queued, active) = self
+            .inner
+            .state
+            .lock()
+            .map(|g| (g.queue.len(), g.handle.is_some()))
+            .unwrap_or((0, false));
+        f.debug_struct("BgCacheWriter")
+            .field("queued", &queued)
+            .field("active", &active)
+            .finish()
+    }
+}
+
+impl BgCacheWriter {
+    const WORKER_STACK_BYTES: usize = 128 * 1024;
+
+    fn enqueue(&self, job: BgWriteJob) {
+        let fallback = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                Some(job)
+            } else {
+                if let Some(existing) = guard
+                    .queue
+                    .iter_mut()
+                    .find(|q| q.bucket == job.bucket && q.key == job.key)
+                {
+                    let keep_existing = matches!(
+                        (&existing.payload, &job.payload),
+                        (
+                            BgWritePayload::NodeElf(old),
+                            BgWritePayload::NodeElf(new)
+                        ) if old.elf_probed && !new.elf_probed
+                    );
+                    if !keep_existing {
+                        *existing = job;
+                    }
+                } else {
+                    guard.queue.push_back(job);
+                }
+                if guard.handle.is_none() {
+                    let worker_inner = Arc::clone(&self.inner);
+                    match std::thread::Builder::new()
+                        .name("vci-vitest-cache".into())
+                        .stack_size(Self::WORKER_STACK_BYTES)
+                        .spawn(move || Self::worker_loop(worker_inner))
+                    {
+                        Ok(handle) => {
+                            guard.handle = Some(handle);
+                            self.inner.notify.notify_one();
+                            None
+                        }
+                        Err(_) => guard.queue.pop_back(),
+                    }
+                } else {
+                    self.inner.notify.notify_one();
+                    None
+                }
+            }
+        };
+        if let Some(job) = fallback {
+            execute_bg_write_job(job);
+        }
+    }
+
+    fn worker_loop(inner: Arc<BgCacheWriterInner>) {
+        struct PanicCleanup(Arc<BgCacheWriterInner>);
+        impl Drop for PanicCleanup {
+            fn drop(&mut self) {
+                let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.in_progress = false;
+                if guard.flush_waiters > 0 {
+                    self.0.notify.notify_all();
+                }
+            }
+        }
+        let _cleanup = PanicCleanup(Arc::clone(&inner));
+        loop {
+            let job = {
+                let mut guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(job) = guard.queue.pop_front() {
+                        guard.in_progress = true;
+                        break Some(job);
+                    }
+                    if guard.in_progress {
+                        guard.in_progress = false;
+                        if guard.flush_waiters > 0 {
+                            inner.notify.notify_all();
+                        }
+                    }
+                    if guard.shutdown {
+                        break None;
+                    }
+                    guard = inner.notify.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let Some(job) = job else {
+                break;
+            };
+            execute_bg_write_job(job);
+        }
+    }
+
+    fn flush(&self) {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.queue.is_empty() && !guard.in_progress {
+            return;
+        }
+        guard.flush_waiters += 1;
+        while !guard.queue.is_empty() || guard.in_progress {
+            if guard.handle.is_none() {
+                break;
+            }
+            guard = self
+                .inner
+                .notify
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        guard.flush_waiters = guard.flush_waiters.saturating_sub(1);
+    }
+
+    #[cfg(test)]
+    fn has_spawned_worker(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .map(|g| g.handle.is_some())
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for BgCacheWriter {
+    fn drop(&mut self) {
+        let handle = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            self.inner.notify.notify_all();
+            guard.handle.take()
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+}
+
 /// The Vitest adapter.
 #[derive(Debug, Clone)]
 pub struct VitestAdapter {
     project_dir: Utf8PathBuf,
     raw_project_dir: Utf8PathBuf,
+    project_dir_is_canonical: bool,
     node: OsString,
     js_plugin: Option<Utf8PathBuf>,
     fs_cache: Arc<VitestFsCacheSync>,
+    #[cfg(unix)]
+    explicit_xdg: Arc<Mutex<Option<CachedExplicitXdg>>>,
     node_bin_cache: Arc<NodeBinCache>,
+    bg_writer: Arc<BgCacheWriter>,
 }
 
 pub(crate) fn walk_up_find(start: &Utf8Path, rel: &str) -> Option<Utf8PathBuf> {
@@ -3095,19 +3340,32 @@ impl VitestAdapter {
     /// `project_dir` must be absolute (it is canonicalised if possible).
     pub fn new(project_dir: &Utf8Path) -> Self {
         let raw_project_dir = project_dir.to_owned();
-        let project_dir =
-            canonicalize_utf8_cached(project_dir).unwrap_or_else(|_| project_dir.to_owned());
+        let (project_dir, project_dir_is_canonical) = match canonicalize_utf8_cached(project_dir) {
+            Ok(canon) => (canon, true),
+            Err(_) => (project_dir.to_owned(), false),
+        };
         let node = std::env::var_os(NODE_ENV)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "node".into());
         Self {
             project_dir,
             raw_project_dir,
+            project_dir_is_canonical,
             node,
             js_plugin: None,
             fs_cache: Arc::new(VitestFsCacheSync::default()),
+            #[cfg(unix)]
+            explicit_xdg: Arc::new(Mutex::new(None)),
             node_bin_cache: Arc::new(NodeBinCache::default()),
+            bg_writer: Arc::new(BgCacheWriter::default()),
         }
+    }
+
+    /// Wait for any deferred background XDG probe-cache writes enqueued by
+    /// this adapter to complete atomically on disk. Dropping the last clone of
+    /// `VitestAdapter` also flushes and joins automatically.
+    pub fn flush_cache_writes(&self) {
+        self.bg_writer.flush();
     }
 
     /// Use this `@vci/vitest` package directory instead of looking it up.
@@ -3121,7 +3379,7 @@ impl VitestAdapter {
 
     fn cached_git_repo(&self) -> Option<GitRepo> {
         let Ok(mut guard) = self.fs_cache.lock() else {
-            return find_git_repo_from_canonical(&self.project_dir);
+            return find_git_repo_from_canonical(&self.project_dir, self.project_dir_is_canonical);
         };
         loop {
             if let Some(ref repo) = guard.git_repo {
@@ -3134,7 +3392,12 @@ impl VitestAdapter {
                         g.waiters = g.waiters.saturating_sub(1);
                         g
                     }
-                    Err(_) => return find_git_repo_from_canonical(&self.project_dir),
+                    Err(_) => {
+                        return find_git_repo_from_canonical(
+                            &self.project_dir,
+                            self.project_dir_is_canonical,
+                        );
+                    }
                 };
                 if let Some(ref repo) = guard.git_repo {
                     return Some(repo.clone());
@@ -3162,7 +3425,7 @@ impl VitestAdapter {
             }
         }
         let _in_flight = GitRepoInFlight(&self.fs_cache);
-        let repo = find_git_repo_from_canonical(&self.project_dir)?;
+        let repo = find_git_repo_from_canonical(&self.project_dir, self.project_dir_is_canonical)?;
         if let Ok(mut guard) = self.fs_cache.lock() {
             guard.git_repo = Some(repo.clone());
         }
@@ -3196,56 +3459,6 @@ impl VitestAdapter {
         stop_root_for(&self.project_dir)
     }
 
-    fn fast_xdg_read_bucket_dirs(&self, env: &ChildEnv, bucket: &str) -> Option<Vec<Utf8PathBuf>> {
-        let synth = self.cache_env_for(env);
-        let eff = synth.as_ref().unwrap_or(env);
-        let xdg_os = env_var_pub(eff, "XDG_CACHE_HOME")?;
-        if xdg_os.is_empty() {
-            return None;
-        }
-        let xdg_pb = PathBuf::from(xdg_os);
-        if !xdg_pb.is_absolute() {
-            return None;
-        }
-        let xdg_root = Utf8PathBuf::from_path_buf(xdg_pb).ok()?;
-        let stop_root = self.cached_stop_root();
-        let mut dirs = Vec::with_capacity(2);
-
-        let vci_dir = xdg_root.join("vci");
-        let bucket_dir = vci_dir.join(bucket);
-        match std::fs::symlink_metadata(&bucket_dir) {
-            Ok(bmeta) if bmeta.file_type().is_dir() => {
-                let canon_xdg = canonicalize_utf8_cached(&xdg_root).ok()?;
-                if is_canonical_inside_clone(
-                    canon_xdg.as_std_path(),
-                    &self.project_dir,
-                    &self.raw_project_dir,
-                    &stop_root,
-                ) {
-                    return None;
-                }
-                match std::fs::symlink_metadata(&vci_dir) {
-                    Ok(meta) if meta.file_type().is_dir() => dirs.push(bucket_dir),
-                    _ => return None,
-                }
-            }
-            Ok(_) => return None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
-        }
-
-        if let Some(repo) = self.cached_git_repo() {
-            let git_bucket = repo.common_dir.join("vci").join(bucket);
-            if std::fs::symlink_metadata(&git_bucket)
-                .map(|m| m.file_type().is_dir())
-                .unwrap_or(false)
-            {
-                dirs.push(git_bucket);
-            }
-        }
-        Some(dirs)
-    }
-
     fn node_elf_cache_dirs_for_path(
         &self,
         env: &ChildEnv,
@@ -3262,13 +3475,11 @@ impl VitestAdapter {
             &self.raw_project_dir,
             &stop_root,
         );
-        if for_read
-            && portable
-            && let Some(dirs) = self.fast_xdg_read_bucket_dirs(env, NODE_ELF_CACHE_BUCKET)
-        {
-            return dirs;
+        if for_read {
+            self.cache_dirs_for_read(env, NODE_ELF_CACHE_BUCKET, portable)
+        } else {
+            self.cache_dirs_for(env, NODE_ELF_CACHE_BUCKET, portable)
         }
-        self.cache_dirs_for(env, NODE_ELF_CACHE_BUCKET, portable)
     }
 
     fn cached_resolve_node_bin_full(
@@ -3326,13 +3537,18 @@ impl VitestAdapter {
             elf_probed,
             elf_version: elf_version.clone(),
         };
-        write_checked_cache(&dirs, &key, &entry);
         self.node_bin_cache.record_elf_probe(
             &bin.canonical_path,
             &bin.stat,
             elf_probed,
             elf_version,
         );
+        self.bg_writer.enqueue(BgWriteJob {
+            bucket: NODE_ELF_CACHE_BUCKET,
+            dirs,
+            key,
+            payload: BgWritePayload::NodeElf(entry),
+        });
     }
 
     fn ensure_stat_memo_loaded(&self, env: &ChildEnv) {
@@ -3375,9 +3591,7 @@ impl VitestAdapter {
         }
         let _load_guard = StatMemoLoadGuard(&self.fs_cache);
 
-        let dirs = self
-            .fast_xdg_read_bucket_dirs(env, VITEST_STAT_MEMO_BUCKET)
-            .unwrap_or_else(|| self.vitest_xdg_cache_dirs(env, VITEST_STAT_MEMO_BUCKET));
+        let dirs = self.vitest_xdg_cache_dirs_for_read(env, VITEST_STAT_MEMO_BUCKET);
         if dirs.is_empty() {
             return;
         }
@@ -3499,7 +3713,12 @@ impl VitestAdapter {
             let dirs = self.vitest_xdg_cache_dirs(env, VITEST_STAT_MEMO_BUCKET);
             if !dirs.is_empty() {
                 let key = vitest_stat_memo_key(&self.project_dir);
-                write_checked_cache(&dirs, &key, &memo);
+                self.bg_writer.enqueue(BgWriteJob {
+                    bucket: VITEST_STAT_MEMO_BUCKET,
+                    dirs,
+                    key,
+                    payload: BgWritePayload::StatMemo(memo),
+                });
             }
         }
         if let Some((bin, captured_now)) = pending_node_elf
@@ -3718,7 +3937,158 @@ impl VitestAdapter {
         None
     }
 
+    #[cfg(unix)]
+    fn try_explicit_xdg_cache_dirs_rw(
+        &self,
+        env: &ChildEnv,
+        bucket: &str,
+    ) -> Option<(Vec<Utf8PathBuf>, Vec<Utf8PathBuf>)> {
+        let synth = self.cache_env_for(env);
+        let eff = synth.as_ref().unwrap_or(env);
+        let xdg_os = env_var_pub(eff, "XDG_CACHE_HOME")?;
+        if xdg_os.is_empty() {
+            return None;
+        }
+        let xdg_pb = PathBuf::from(&xdg_os);
+        if !xdg_pb.is_absolute() {
+            return None;
+        }
+        let xdg_root = Utf8PathBuf::from_path_buf(xdg_pb).ok()?;
+
+        let cached = self
+            .explicit_xdg
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|c| c.raw_xdg == xdg_os).cloned());
+
+        let (vci_dir_opt, vci_dir_existed) = if let Some(c) = cached {
+            (c.vci_dir, c.vci_dir_existed)
+        } else {
+            let git_repo = self.cached_git_repo();
+            let stop_root = self.cached_stop_root();
+            let mut guard = self.explicit_xdg.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = guard.as_ref().filter(|c| c.raw_xdg == xdg_os) {
+                (c.vci_dir.clone(), c.vci_dir_existed)
+            } else {
+                let vci_dir = xdg_root.join("vci");
+                let inside_lexical = vci_dir.starts_with(&self.project_dir)
+                    || vci_dir.starts_with(&self.raw_project_dir)
+                    || vci_dir.starts_with(&stop_root)
+                    || git_repo.as_ref().is_some_and(|g| {
+                        vci_dir.starts_with(&g.root) || vci_dir.starts_with(&g.raw_root)
+                    });
+                let (validated, existed) = if inside_lexical {
+                    (None, false)
+                } else {
+                    let (resolved, existed) = match canonicalize_utf8_cached(&vci_dir) {
+                        Ok(canon) => (Some(canon), true),
+                        Err(_) => {
+                            let mut tail: Vec<&str> = Vec::new();
+                            let mut cur = vci_dir.as_path();
+                            let mut base_canon = None;
+                            while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+                                tail.push(name);
+                                if let Ok(canon) = canonicalize_utf8_cached(parent) {
+                                    base_canon = Some(canon);
+                                    break;
+                                }
+                                cur = parent;
+                            }
+                            let resolved = base_canon.map(|mut base| {
+                                for seg in tail.into_iter().rev() {
+                                    base.push(seg);
+                                }
+                                base
+                            });
+                            (resolved, false)
+                        }
+                    };
+                    let resolved = resolved?;
+                    let inside_canon = is_canonical_inside_clone(
+                        resolved.as_std_path(),
+                        &self.project_dir,
+                        &self.raw_project_dir,
+                        &stop_root,
+                    ) || git_repo.as_ref().is_some_and(|g| {
+                        resolved.starts_with(&g.root) || resolved.starts_with(&g.raw_root)
+                    });
+                    if inside_canon {
+                        (None, false)
+                    } else {
+                        (Some(vci_dir), existed)
+                    }
+                };
+                if git_repo.is_some() {
+                    *guard = Some(CachedExplicitXdg {
+                        raw_xdg: xdg_os,
+                        vci_dir: validated.clone(),
+                        vci_dir_existed: existed,
+                    });
+                }
+                (validated, existed)
+            }
+        };
+
+        let vci_dir = vci_dir_opt?;
+        if !vci_dir_existed
+            && std::fs::symlink_metadata(vci_dir.as_std_path())
+                .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return None;
+        }
+
+        let mut read_dirs = Vec::with_capacity(2);
+        let mut write_dirs = Vec::with_capacity(2);
+        if bucket.is_empty() {
+            read_dirs.push(vci_dir.clone());
+            write_dirs.push(vci_dir);
+        } else {
+            let bucket_dir = vci_dir.join(bucket);
+            match std::fs::symlink_metadata(bucket_dir.as_std_path()) {
+                Ok(m) if m.file_type().is_symlink() => return None,
+                Ok(m) if m.file_type().is_dir() => {
+                    read_dirs.push(bucket_dir.clone());
+                    write_dirs.push(bucket_dir);
+                }
+                Ok(_) => return None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    write_dirs.push(bucket_dir);
+                }
+                Err(_) => return None,
+            }
+        }
+        if let Some(repo) = self.cached_git_repo() {
+            let git_bucket = if bucket.is_empty() {
+                repo.common_dir.join("vci")
+            } else {
+                repo.common_dir.join("vci").join(bucket)
+            };
+            if !write_dirs.contains(&git_bucket) {
+                write_dirs.push(git_bucket.clone());
+            }
+            if !read_dirs.contains(&git_bucket)
+                && std::fs::symlink_metadata(git_bucket.as_std_path())
+                    .is_ok_and(|m| m.file_type().is_dir())
+            {
+                read_dirs.push(git_bucket);
+            }
+        }
+        Some((read_dirs, write_dirs))
+    }
+
     fn vitest_xdg_cache_dirs(&self, env: &ChildEnv, bucket: &str) -> Vec<Utf8PathBuf> {
+        #[cfg(unix)]
+        if let Some((_, write_dirs)) = self.try_explicit_xdg_cache_dirs_rw(env, bucket) {
+            return write_dirs;
+        }
+        self.with_ext_roots(env, |r| r.xdg_first_dirs(bucket))
+    }
+
+    fn vitest_xdg_cache_dirs_for_read(&self, env: &ChildEnv, bucket: &str) -> Vec<Utf8PathBuf> {
+        #[cfg(unix)]
+        if let Some((read_dirs, _)) = self.try_explicit_xdg_cache_dirs_rw(env, bucket) {
+            return read_dirs;
+        }
         self.with_ext_roots(env, |r| r.xdg_first_dirs(bucket))
     }
 
@@ -3734,11 +4104,48 @@ impl VitestAdapter {
         }
     }
 
+    fn cache_dirs_for_read(
+        &self,
+        env: &ChildEnv,
+        bucket: &str,
+        portable: bool,
+    ) -> Vec<Utf8PathBuf> {
+        if portable {
+            self.vitest_xdg_cache_dirs_for_read(env, bucket)
+        } else {
+            self.vitest_local_cache_dirs(env, bucket)
+        }
+    }
+
+    fn cache_dirs_rw(
+        &self,
+        env: &ChildEnv,
+        bucket: &str,
+        portable: bool,
+    ) -> (Vec<Utf8PathBuf>, Vec<Utf8PathBuf>) {
+        if portable {
+            #[cfg(unix)]
+            if let Some(pair) = self.try_explicit_xdg_cache_dirs_rw(env, bucket) {
+                return pair;
+            }
+            let dirs = self.with_ext_roots(env, |r| r.xdg_first_dirs(bucket));
+            (dirs.clone(), dirs)
+        } else {
+            let dirs = self.vitest_local_cache_dirs(env, bucket);
+            (dirs.clone(), dirs)
+        }
+    }
+
     fn node_version_cache_ctx(
         &self,
         env: &ChildEnv,
         known_node_bin: Option<&NativeBinaryIdentity>,
-    ) -> Option<(NativeBinaryIdentity, String, Vec<Utf8PathBuf>)> {
+    ) -> Option<(
+        NativeBinaryIdentity,
+        String,
+        Vec<Utf8PathBuf>,
+        Vec<Utf8PathBuf>,
+    )> {
         if !cfg!(unix)
             || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV)
             || node_options_non_empty(env)
@@ -3761,8 +4168,8 @@ impl VitestAdapter {
             &stop_root,
         );
         let key = node_cache_key(&node_bin);
-        let dirs = self.cache_dirs_for(env, VITEST_NODE_CACHE_BUCKET, portable);
-        Some((node_bin, key, dirs))
+        let (read_dirs, write_dirs) = self.cache_dirs_rw(env, VITEST_NODE_CACHE_BUCKET, portable);
+        Some((node_bin, key, read_dirs, write_dirs))
     }
 
     fn read_node_version_cache_from_ctx(
@@ -3778,9 +4185,10 @@ impl VitestAdapter {
     }
 
     fn write_node_version_cache_from_ctx(
+        &self,
         node_bin: NativeBinaryIdentity,
-        key: &str,
-        dirs: &[Utf8PathBuf],
+        key: String,
+        dirs: Vec<Utf8PathBuf>,
         node_version: &str,
     ) {
         let entry = NodeVersionCacheEntry {
@@ -3788,7 +4196,12 @@ impl VitestAdapter {
             stable_at_write: true,
             node_version: node_version.to_owned(),
         };
-        write_checked_cache(dirs, key, &entry);
+        self.bg_writer.enqueue(BgWriteJob {
+            bucket: VITEST_NODE_CACHE_BUCKET,
+            dirs,
+            key,
+            payload: BgWritePayload::NodeVersion(entry),
+        });
     }
 
     fn capture_tools_snapshot(&self, env: &ChildEnv) -> Option<VitestToolsSnapshot> {
@@ -3922,7 +4335,12 @@ impl VitestAdapter {
             runner: versions.runner.clone(),
             bundler: versions.bundler.clone(),
         };
-        write_checked_cache(dirs, &snap.key, &entry);
+        self.bg_writer.enqueue(BgWriteJob {
+            bucket: VITEST_TOOLS_CACHE_BUCKET,
+            dirs: dirs.to_vec(),
+            key: snap.key.clone(),
+            payload: BgWritePayload::Tools(entry),
+        });
     }
 
     fn capture_list_snapshot(&self, env: &ChildEnv) -> Option<VitestListSnapshot> {
@@ -4107,7 +4525,12 @@ impl VitestAdapter {
             dir_checks: snap.dir_checks.clone(),
             files: cached_files,
         };
-        write_checked_cache(dirs, &snap.key, &entry);
+        self.bg_writer.enqueue(BgWriteJob {
+            bucket: VITEST_LIST_CACHE_BUCKET,
+            dirs: dirs.to_vec(),
+            key: snap.key.clone(),
+            payload: BgWritePayload::List(entry),
+        });
     }
 
     fn capture_list_file_checks(
@@ -4381,8 +4804,9 @@ impl VitestAdapter {
         known_cached_elf_version: Option<Option<&str>>,
     ) -> Result<String, AdapterError> {
         let mut cache_ctx = self.node_version_cache_ctx(env, known_node_bin);
-        if let Some((ref bin, ref key, ref dirs)) = cache_ctx
-            && let Some(cached) = Self::read_node_version_cache_from_ctx(bin, key, dirs)
+        if let Some((ref bin, ref key, ref read_dirs, _)) = cache_ctx
+            && !read_dirs.is_empty()
+            && let Some(cached) = Self::read_node_version_cache_from_ctx(bin, key, read_dirs)
         {
             return Ok(cached);
         }
@@ -4393,11 +4817,11 @@ impl VitestAdapter {
             known_node_edges,
             known_cached_elf_version,
         ) {
-            if let Some((bin, key, dirs)) = cache_ctx
+            if let Some((bin, key, _, write_dirs)) = cache_ctx
                 .take()
                 .or_else(|| self.node_version_cache_ctx(env, probed_bin.as_ref()))
             {
-                Self::write_node_version_cache_from_ctx(bin, &key, &dirs, &ver);
+                self.write_node_version_cache_from_ctx(bin, key, write_dirs, &ver);
             }
             return Ok(ver);
         }
@@ -4417,11 +4841,11 @@ impl VitestAdapter {
             .trim()
             .trim_start_matches('v')
             .to_owned();
-        if let Some((bin, key, dirs)) = cache_ctx
+        if let Some((bin, key, _, write_dirs)) = cache_ctx
             .take()
             .or_else(|| self.node_version_cache_ctx(env, known_node_bin))
         {
-            Self::write_node_version_cache_from_ctx(bin, &key, &dirs, &node);
+            self.write_node_version_cache_from_ctx(bin, key, write_dirs, &node);
         }
         Ok(node)
     }
@@ -6348,14 +6772,16 @@ impl Adapter for VitestAdapter {
         let _s = vci_core::span!(info, "vci.adapter.list_test_files", adapter = "vitest");
         let _op_guard = self.begin_snapshot_op(env);
         let snapshot = self.capture_list_snapshot(env);
-        let cache_dirs = snapshot
+        let cache_dirs_pair = snapshot
             .as_ref()
-            .map(|snap| self.cache_dirs_for(env, VITEST_LIST_CACHE_BUCKET, snap.portable));
-        if let (Some(snap), Some(dirs)) = (snapshot.as_ref(), cache_dirs.as_deref())
-            && let Some(cached) = self.read_list_cache(dirs, snap)
+            .map(|snap| self.cache_dirs_rw(env, VITEST_LIST_CACHE_BUCKET, snap.portable));
+        if let (Some(snap), Some((read_dirs, _))) = (snapshot.as_ref(), cache_dirs_pair.as_ref())
+            && !read_dirs.is_empty()
+            && let Some(cached) = self.read_list_cache(read_dirs, snap)
         {
             return Ok(cached);
         }
+        let cache_dirs = cache_dirs_pair.map(|(_, write_dirs)| write_dirs);
         let bin = match snapshot.as_ref() {
             Some(snap) => snap.vitest_bin_path.clone(),
             None => self.vitest_bin()?,
@@ -6434,14 +6860,16 @@ impl Adapter for VitestAdapter {
         let _s = vci_core::span!(info, "vci.adapter.tool_versions", adapter = "vitest");
         let _op_guard = self.begin_snapshot_op(env);
         let snapshot = self.capture_tools_snapshot(env);
-        let cache_dirs = snapshot
+        let cache_dirs_pair = snapshot
             .as_ref()
-            .map(|snap| self.cache_dirs_for(env, VITEST_TOOLS_CACHE_BUCKET, snap.portable));
-        if let (Some(snap), Some(dirs)) = (snapshot.as_ref(), cache_dirs.as_deref())
-            && let Some(cached) = self.read_tools_cache(dirs, snap)
+            .map(|snap| self.cache_dirs_rw(env, VITEST_TOOLS_CACHE_BUCKET, snap.portable));
+        if let (Some(snap), Some((read_dirs, _))) = (snapshot.as_ref(), cache_dirs_pair.as_ref())
+            && !read_dirs.is_empty()
+            && let Some(cached) = self.read_tools_cache(read_dirs, snap)
         {
             return Ok(cached);
         }
+        let cache_dirs = cache_dirs_pair.map(|(_, write_dirs)| write_dirs);
         let node = self.resolve_node_version_with_bin(
             env,
             snapshot.as_ref().map(|s| &s.node_bin),
@@ -8366,6 +8794,7 @@ mod tests {
             true,
             Some("22.23.4".to_owned()),
         );
+        a1.flush_cache_writes();
         let cache_file = xdg.join("vci").join(NODE_ELF_CACHE_BUCKET).join(format!(
             "{}.json",
             node_elf_cache_key(node_path.as_std_path())
@@ -8381,6 +8810,10 @@ mod tests {
         assert!(r2.file.is_none() && r2.edges.is_none());
         assert_eq!(r2.identity, r1.identity);
         assert_eq!(r2.cached_elf_version, Some(Some("22.23.4".to_owned())));
+        assert!(
+            !a2.bg_writer.has_spawned_worker(),
+            "warm hit must not spawn background cache writer thread"
+        );
 
         // 3. `VCI_VITEST_PROBE_CACHE=0` bypasses `node-elf-v1` and re-opens `node`.
         let env_bypass: ChildEnv = Some(vec![
@@ -8415,6 +8848,7 @@ mod tests {
             true,
             Some("22.23.4".to_owned()),
         );
+        drop(a3);
         let mut mutated = self_bytes;
         mutated.extend_from_slice(b"MUTATED-NODE-BINARY");
         std::fs::write(&node_path, &mutated).unwrap();
@@ -8496,6 +8930,7 @@ mod tests {
         )
         .unwrap();
         a1.flush_persistent_memos_if_idle(&env);
+        a1.flush_cache_writes();
 
         let memo_path = xdg
             .join("vci")
@@ -8582,5 +9017,79 @@ mod tests {
         let a_corrupt = VitestAdapter::new(&project);
         a_corrupt.ensure_stat_memo_loaded(&env);
         assert!(a_corrupt.fs_cache.lock().unwrap().files.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bg_cache_writer_coalesces_never_downgrades_node_elf_and_joins_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let node_elf_dir = dir.join(NODE_ELF_CACHE_BUCKET);
+        let key = "coalesce-key".to_owned();
+        let stat = StatFingerprint {
+            dev: 1,
+            ino: 2,
+            size: 3,
+            mtime_sec: 100,
+            mtime_nsec: 0,
+            ctime_sec: 100,
+            ctime_nsec: 0,
+            mode: 0o100755,
+        };
+        let probed = NodeElfCacheEntry {
+            canonical_path: "/usr/bin/node".into(),
+            stat: stat.clone(),
+            edge_sha256: "abc".into(),
+            stable_at_write: true,
+            elf_probed: true,
+            elf_version: Some("22.23.4".into()),
+        };
+        let unprobed = NodeElfCacheEntry {
+            canonical_path: "/usr/bin/node".into(),
+            stat,
+            edge_sha256: "abc".into(),
+            stable_at_write: true,
+            elf_probed: false,
+            elf_version: None,
+        };
+
+        // Pre-populate queue while holding worker lock via a fresh writer so we
+        // can deterministically verify in-queue coalescing and non-downgrade.
+        let writer = BgCacheWriter::default();
+        assert!(!writer.has_spawned_worker());
+        {
+            let mut guard = writer.inner.state.lock().unwrap();
+            guard.queue.push_back(BgWriteJob {
+                bucket: NODE_ELF_CACHE_BUCKET,
+                dirs: vec![node_elf_dir.clone()],
+                key: key.clone(),
+                payload: BgWritePayload::NodeElf(probed.clone()),
+            });
+        }
+        writer.enqueue(BgWriteJob {
+            bucket: NODE_ELF_CACHE_BUCKET,
+            dirs: vec![node_elf_dir.clone()],
+            key: key.clone(),
+            payload: BgWritePayload::NodeElf(unprobed),
+        });
+        assert!(writer.has_spawned_worker());
+        // Dropping `writer` without calling `flush()` must join and persist cleanly.
+        drop(writer);
+
+        let loaded: NodeElfCacheEntry =
+            read_checked_cache(std::slice::from_ref(&node_elf_dir), &key)
+                .expect("persisted on drop");
+        assert_eq!(loaded, probed);
+
+        // No leftover `.tmp*` files in the bucket directory.
+        let tmp_leftovers: Vec<_> = std::fs::read_dir(&node_elf_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp"))
+            .collect();
+        assert!(
+            tmp_leftovers.is_empty(),
+            "leftover tmp files: {tmp_leftovers:?}"
+        );
     }
 }
