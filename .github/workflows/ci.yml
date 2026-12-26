@@ -621,11 +621,12 @@ jobs:
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             exec scripts/ci-cargo-test.sh --prebuilt-dir target/debug/.vci-ci-git-main
           '
-      # Save both the slim library workspace overlay (on main) and the
-      # immutable prebuilt test binaries while the test suite runs in the
-      # background. PR ws-cache entries are isolated and never readable by
-      # main or other PRs, so skipping ws-cache saves on pull_request cuts
-      # background zstd contention during tests.
+      # Save both the slim library workspace overlay and the immutable prebuilt
+      # test binaries on main while the test suite runs in the background. PR
+      # cache entries are isolated and never readable by main or other PRs, so
+      # skipping ws-cache and bins-cache saves on pull_request cuts background
+      # zstd contention and upload time during PR tests while main continues
+      # seeding every warm cache key on merge.
       - uses: actions/cache/save@v4
         if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -644,7 +645,7 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -906,7 +907,7 @@ jobs:
             exec target/debug/.vci-ci-git-conformance/conformance
           '
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1207,7 +1208,7 @@ jobs:
             exit "$fail"
           '
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1475,7 +1476,7 @@ jobs:
             exit "$fail"
           '
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1836,7 +1837,7 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2230,9 +2231,8 @@ jobs:
             cat "$out_quiet"
             exit "$fail"
           '
-      # Save both the slim library workspace overlay (on main) and the
-      # immutable prebuilt test binaries while the libSQL suite runs in the
-      # background.
+      # Save both the slim library workspace overlay and the immutable prebuilt
+      # test binaries on main while the libSQL suite runs in the background.
       - uses: actions/cache/save@v4
         if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.ws-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -2246,7 +2246,7 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2550,9 +2550,9 @@ jobs:
           fi
           rm -f "$json"
       # Start the seven disjoint unit-test shards in the background at nice -14..-9
-      # immediately after staging/stripping so overlapped cache saves (only
-      # bins-cache on vci-adapter-only commits, since unit-linux-ws-v6 keys
-      # strictly on vci-core) never preempt tests.
+      # immediately after staging/stripping so overlapped main cache saves
+      # never preempt tests (and pull_request runs skip both ws-cache and
+      # bins-cache saves entirely).
       - name: Start unit tests of vci-adapter and vci-core
         run: scripts/ci-bg.sh start unit-linux-tests -- scripts/ci-unit-linux-tests.sh
       - uses: actions/cache/save@v4
@@ -2568,7 +2568,7 @@ jobs:
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -2785,7 +2785,7 @@ jobs:
           scripts/ci-bg.sh start otel-smoke --
           scripts/ci-otel-build.sh smoke "${{ runner.tool_cache }}/otelcol-contrib/0.116.1/x64"
       - uses: actions/cache/save@v4
-        if: steps.otel-bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.otel-bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3137,9 +3137,10 @@ jobs:
             target/debug/.fingerprint/vci-*
             target/debug/.vci-ci-src-manifest.tsv
           key: ${{ steps.ws-key.outputs.key }}
-      # store-cli-libsql owns saving the shared store-cli-bins-v11 cache (it has
-      # no ws-cache save and finishes compiling first), keeping duplicate zstd
-      # compression off store-cli's 22-test critical path.
+      # store-cli-libsql owns saving the shared store-cli-bins-v14 and
+      # store-cli-go-overlay-v1 caches on main (it has no ws-cache save and
+      # finishes first), keeping duplicate zstd compression and cache-reserve
+      # contention off store-cli's 22-test critical path.
       - name: Wait for stores end to end (SQLite, PostgreSQL, git-meta)
         run: scripts/ci-bg.sh wait store-cli-tests
       - name: Prune workspace artifacts before saving store-cli deps cache
@@ -3160,15 +3161,6 @@ jobs:
             target/debug/deps
             target/debug/.fingerprint
           key: ${{ steps.ws-key.outputs.deps_key }}
-      - uses: actions/cache/save@v4
-        if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          path: |
-            ${{ steps.go-overlay-key.outputs.gocache }}
-            ${{ steps.go-overlay-key.outputs.gomodcache }}
-          key: ${{ steps.go-overlay-key.outputs.key }}
 
   # The libSQL half of store_backends, on its own job beside store-cli so the
   # 42 end-to-end store tests split across two runners (22 + 20) using exact
@@ -3433,14 +3425,14 @@ jobs:
           scripts/ci-bg.sh start store-cli-libsql-tests -- bash -euo pipefail -c \
             'sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-store-cli-libsql-tests.sh'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.backends-harness-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
           path: target/debug/.vci-ci-store-backends
           key: ${{ steps.bins-key.outputs.harness_key }}
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3451,7 +3443,7 @@ jobs:
       - name: Wait for libSQL store end to end
         run: scripts/ci-bg.sh wait store-cli-libsql-tests
       - uses: actions/cache/save@v4
-        if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name != 'pull_request' && steps.go-overlay-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3775,7 +3767,7 @@ jobs:
           scripts/ci-bg.sh start credential-tests -- bash -euo pipefail -c \
             'sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true; ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true; exec scripts/ci-credential-tests.sh'
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.cred-harnesses-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3785,7 +3777,7 @@ jobs:
             target/debug/.vci-ci-cred-select
           key: ${{ steps.bins-key.outputs.harnesses_key }}
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -3795,17 +3787,10 @@ jobs:
             target/debug/.vci-ci-cred-credential
             target/debug/.vci-ci-cred-select
           key: ${{ steps.bins-key.outputs.key }}
+      # store-cli-libsql owns saving the shared store-cli-go-overlay-v1 cache
+      # on main, avoiding duplicate cache-reserve contention on this job's tail.
       - name: Wait for store selection and libSQL tokens against a server that checks them
         run: scripts/ci-bg.sh wait credential-tests
-      - uses: actions/cache/save@v4
-        if: success() && steps.go-overlay-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        with:
-          path: |
-            ${{ steps.go-overlay-key.outputs.gocache }}
-            ${{ steps.go-overlay-key.outputs.gomodcache }}
-          key: ${{ steps.go-overlay-key.outputs.key }}
 
   # The temporary-PostgreSQL helper's own path: no server is given, so
   # vci_store_postgres::testkit starts a throwaway cluster with the runner's
@@ -4045,7 +4030,7 @@ jobs:
             exit "$fail"
           '
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
