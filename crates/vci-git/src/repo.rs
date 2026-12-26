@@ -896,6 +896,16 @@ impl Repo {
     pub fn merge_base(&self, a: &str, b: &str) -> Result<String, GitError> {
         let ca = self.resolve(a)?;
         let cb = self.resolve(b)?;
+        if let Some(git_dir) = self.git_dir.get()
+            && let Some(linked) = self.linked_common.get()
+        {
+            let common = linked.as_deref().unwrap_or(git_dir);
+            if let Some(res) =
+                gix_read::merge_base_direct(git_dir.as_std_path(), common.as_std_path(), &ca, &cb)
+            {
+                return res.ok_or_else(|| GitError::NoMergeBase(a.to_owned(), b.to_owned()));
+            }
+        }
         if let Some(res) = self
             .gix_repo()
             .and_then(|r| gix_read::merge_base_in_repo(&r, &ca, &cb))
@@ -925,6 +935,14 @@ impl Repo {
     pub fn has_object(&self, oid: &str) -> Result<bool, GitError> {
         if !is_oid(oid) {
             return Ok(false);
+        }
+        if let Some(git_dir) = self.git_dir.get()
+            && let Some(linked) = self.linked_common.get()
+        {
+            let common = linked.as_deref().unwrap_or(git_dir);
+            if let Some(present) = gix_read::has_commit_object_direct(common.as_std_path(), oid) {
+                return Ok(present);
+            }
         }
         if let Some(present) = self
             .gix_repo()
