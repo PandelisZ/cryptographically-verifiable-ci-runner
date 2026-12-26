@@ -32,7 +32,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::pytest::{StatFingerprint, read_checked_cache, write_checked_cache};
+use crate::cache_util::{read_checked_cache_with_path, write_checked_cache_returning_path};
+use crate::pytest::StatFingerprint;
 
 /// Synthesized `cargo -vV`, `rustc -vV`, and (for verified Linux x86_64
 /// stable releases) sorted `rustc --print cfg` output matching the live
@@ -172,30 +173,32 @@ pub(super) fn write_direct_versions_cache(dirs: &[Utf8PathBuf], entry: &DirectVe
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
+    use std::collections::HashMap;
     use std::fs::{File, OpenOptions};
     use std::os::unix::fs::{FileExt, MetadataExt as _, OpenOptionsExt as _};
     use std::os::unix::io::AsRawFd as _;
     use std::path::Path;
-    use std::sync::{Condvar, Mutex};
+    use std::sync::{Condvar, Mutex, OnceLock};
 
     use camino::{Utf8Path, Utf8PathBuf};
 
     use super::{
         DirectVersions, DirectVersionsCacheEntry, DirectVersionsProof, StatFingerprint,
-        direct_versions_cache_key, read_checked_cache, write_checked_cache,
+        direct_versions_cache_key, read_checked_cache_with_path,
+        write_checked_cache_returning_path,
     };
 
     const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
-    const MANIFEST_HEAD_INITIAL: usize = 4 * 1024;
+    const MANIFEST_HEAD_INITIAL: usize = 512;
     const MANIFEST_HEAD_WIDEN: usize = 32 * 1024;
     /// Trailing `[pkg.rustc-dev]` / `[pkg.rustc-docs]` / `[pkg.rustfmt-preview]`
     /// section bytes that follow `[pkg.rustc]` in official rustup channel
     /// manifests (`[pkg.rustc]` sits ~65.5–66.0 KiB from EOF on 1.95–1.101 and
     /// ~44.8 KiB from EOF on 1.83).
-    const MANIFEST_TAIL_SKIP_BYTES: u64 = 60 * 1024;
-    /// Narrow Step 1 sub-band covering `[EOF - 72 KiB .. EOF - 60 KiB]`.
-    const MANIFEST_TAIL_BAND_INITIAL: usize = 12 * 1024;
-    /// Step 2a legacy tail boundary covering `[EOF - 60 KiB .. EOF - 40 KiB]`
+    const MANIFEST_TAIL_SKIP_BYTES: u64 = 64 * 1024;
+    /// Narrow Step 1 sub-band covering `[EOF - 68 KiB .. EOF - 64 KiB]` (1 page).
+    const MANIFEST_TAIL_BAND_INITIAL: usize = 4 * 1024;
+    /// Step 2a legacy tail boundary covering `[EOF - 64 KiB .. EOF - 40 KiB]`
     /// (catches older toolchains such as 1.83 where `[pkg.rustc]` sits at
     /// ~44.8 KiB from EOF).
     const MANIFEST_TAIL_LEGACY_SKIP_BYTES: u64 = 40 * 1024;
@@ -215,11 +218,11 @@ mod linux_x86_64 {
     const CARGO_RODATA_BAND_START_PCT: u64 = 18;
     const CARGO_RODATA_BAND_END_PCT: u64 = 35;
     const CARGO_RODATA_BAND_MAX_BYTES: u64 = 640 * 1024;
-    const CARGO_RODATA_STEP_BYTES: u64 = 24 * 1024;
+    const CARGO_RODATA_STEP_BYTES: u64 = 8 * 1024;
     const CARGO_RODATA_STEP_HALF_BYTES: u64 = CARGO_RODATA_STEP_BYTES / 2;
     const CARGO_RODATA_EXPAND_HALF_BYTES: u64 = 64 * 1024;
     const CARGO_RODATA_PAGE_SIZE: u64 = 4096;
-    const DRIVER_RODATA_STEP1_BYTES: usize = 16 * 1024;
+    const DRIVER_RODATA_STEP1_BYTES: usize = 4 * 1024;
     const DRIVER_RODATA_STEP2_BYTES: usize = 64 * 1024;
     const DRIVER_RODATA_SCAN_BYTES: usize = 512 * 1024;
     const RODATA_CHUNK_BYTES: usize = 1024 * 1024;
@@ -246,17 +249,17 @@ mod linux_x86_64 {
     const ELF64_SYM_SIZE: usize = 24;
     const ELF_PAGE_SIZE: u64 = 4096;
     /// `bin/rustc` places `ehdr`, `phdrs`, and `.dynstr` (`3184..4432`) inside
-    /// pages `0..1`, so an 8 KiB head read faults zero extra pages while
+    /// pages `0..1`, so a 5 KiB head read faults zero extra pages while
     /// avoiding separate `phdrs` and `.dynstr` `pread64`s.
-    const RUSTC_HEAD_BYTES: usize = 8192;
+    const RUSTC_HEAD_BYTES: usize = 5120;
     /// `libLLVM.so` keeps only page 0 hot at offset 0 (BOLT relocates `phdrs`
     /// and `.dynstr`), so keep the head read strictly within page 0.
     const LLVM_HEAD_BYTES: usize = 4096;
     /// Maximum combined span for page-aligned `[floor_4k(shoff)..shoff+sh_len]`
     /// reads that coalesce `shdrs` + adjacent `shstrtab` with zero extra pages.
     const MAX_SHDR_COALESCE_BYTES: usize = 16 * 1024;
-    /// Upper bound for page-clamped `.gnu.hash` chain read-ahead (64 u32s).
-    const MAX_GNU_HASH_CHAIN_BATCH_BYTES: u64 = 256;
+    /// Upper bound for page-clamped `.gnu.hash` chain read-ahead (16 u32s).
+    const MAX_GNU_HASH_CHAIN_BATCH_BYTES: u64 = 64;
 
     #[cfg(test)]
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -399,6 +402,8 @@ mod linux_x86_64 {
 
     /// Open a regular non-symlink file atomically with `O_NOFOLLOW | O_NONBLOCK`
     /// so a symlink swap cannot bypass the check and a FIFO cannot stall open.
+    /// Hints `POSIX_FADV_RANDOM` so sparse `pread64`s do not trigger speculative
+    /// kernel sequential read-ahead pages on evicted toolchain ELFs.
     fn open_regular_file_no_symlink(path: &Path) -> Option<(File, StatFingerprint)> {
         let file = OpenOptions::new()
             .read(true)
@@ -409,7 +414,16 @@ mod linux_x86_64 {
         if !fmeta.file_type().is_file() {
             return None;
         }
+        fadvise_random(&file);
         Some((file, stat_from_meta(&fmeta)))
+    }
+
+    fn fadvise_random(file: &File) {
+        // SAFETY: `file` is a valid open fd; `posix_fadvise` is strictly
+        // advisory and never mutates process memory or invalidates the fd.
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+        }
     }
 
     fn fadvise_willneed(file: &File, offset: u64, len: u64) {
@@ -1049,12 +1063,17 @@ mod linux_x86_64 {
 
             let mut windows: Vec<(u64, Vec<u8>)> = Vec::with_capacity(4);
             let mut hdr = [0u8; 16];
+            let hdr_window = if gh_end.saturating_sub(gh_off) <= ELF_PAGE_SIZE {
+                ELF_PAGE_SIZE
+            } else {
+                16
+            };
             self.read_cached_or_page_window(
                 &mut windows,
                 gh_off,
                 16,
                 gh_end,
-                ELF_PAGE_SIZE,
+                hdr_window,
                 &mut hdr,
             )?;
             let nbuckets = u32_le(&hdr, 0)?;
@@ -1075,12 +1094,17 @@ mod linux_x86_64 {
 
             let bucket_off = buckets_off.checked_add(u64::from(h % nbuckets).checked_mul(4)?)?;
             let mut bbuf = [0u8; 4];
+            let bucket_window = if chains_off / ELF_PAGE_SIZE == bucket_off / ELF_PAGE_SIZE {
+                ELF_PAGE_SIZE
+            } else {
+                4
+            };
             self.read_cached_or_page_window(
                 &mut windows,
                 bucket_off,
                 4,
                 gh_end,
-                ELF_PAGE_SIZE,
+                bucket_window,
                 &mut bbuf,
             )?;
             let mut idx = u32::from_le_bytes(bbuf);
@@ -2026,11 +2050,26 @@ mod linux_x86_64 {
         Step3,
     }
 
+    /// Clamp `librustc_driver` Step 1 `.bolt.org.rodata` / `.rodata` read to
+    /// the remainder of the first 4 KiB file page when at least 1 KiB remains
+    /// in that page so modern builds (where `/rustc/<40>/` sits at relative
+    /// offset `0..256`) fault only 1 evicted ELF page instead of 5.
+    fn driver_rodata_step1_len(rodata: Shdr, max_scan: usize) -> usize {
+        let base = max_scan.min(DRIVER_RODATA_STEP1_BYTES);
+        let rem_in_page = (ELF_PAGE_SIZE - (rodata.offset & (ELF_PAGE_SIZE - 1))) as usize;
+        if rem_in_page >= 1024 {
+            base.min(rem_in_page)
+        } else {
+            base
+        }
+    }
+
     /// Progressively scan `librustc_driver`'s `.bolt.org.rodata` / `.rodata`
-    /// in stepped sub-bands (`64 KiB` -> `+128 KiB` -> remaining up to `512 KiB`)
-    /// with 47-byte carry overlap so `/rustc/<40-hex>/` strings straddling step
-    /// boundaries are never missed and bytes are never re-read. Fails closed
-    /// (`None`, triggering live `rustc -vV`) on ambiguity or miss past `512 KiB`.
+    /// in stepped sub-bands (`<= 4 KiB` single page -> `+64 KiB` -> remaining
+    /// up to `512 KiB`) with 47-byte carry overlap so `/rustc/<40-hex>/`
+    /// strings straddling step boundaries are never missed and bytes are never
+    /// re-read. Fails closed (`None`, triggering live `rustc -vV`) on
+    /// ambiguity or miss past `512 KiB`.
     fn find_unique_rustc_commit_hash_progressive(
         elf: &Elf64,
         rodata: Shdr,
@@ -2047,7 +2086,7 @@ mod linux_x86_64 {
         }
         let step1_len = match pre_read_step1 {
             Some(buf) => buf.len().min(max_scan),
-            None => max_scan.min(DRIVER_RODATA_STEP1_BYTES),
+            None => driver_rodata_step1_len(rodata, max_scan),
         };
         if step1_len == 0 {
             return None;
@@ -2334,8 +2373,9 @@ mod linux_x86_64 {
                 let rodata_sh = driver_elf
                     .find_section_by_name(".bolt.org.rodata")
                     .or_else(|| driver_elf.find_section_by_name(".rodata"))?;
-                let step1_len =
-                    usize::try_from(rodata_sh.size.min(DRIVER_RODATA_STEP1_BYTES as u64)).ok()?;
+                let max_scan =
+                    usize::try_from(rodata_sh.size.min(DRIVER_RODATA_SCAN_BYTES as u64)).ok()?;
+                let step1_len = driver_rodata_step1_len(rodata_sh, max_scan);
                 if step1_len < 48 {
                     return None;
                 }
@@ -2493,25 +2533,37 @@ mod linux_x86_64 {
         })
     }
 
-    pub(super) fn read_cache(
-        dirs: &[Utf8PathBuf],
+    const MAX_MEM_DIRECT_VERSIONS_ENTRIES: usize = 32;
+
+    #[derive(Clone)]
+    struct MemDirectVersionsEntry {
+        cache_path: Utf8PathBuf,
+        cache_stat: StatFingerprint,
+        entry: DirectVersionsCacheEntry,
+    }
+
+    type MemDirectVersionsKey = (Vec<Utf8PathBuf>, String);
+
+    fn mem_direct_versions_cache()
+    -> &'static Mutex<HashMap<MemDirectVersionsKey, MemDirectVersionsEntry>> {
+        static CACHE: OnceLock<Mutex<HashMap<MemDirectVersionsKey, MemDirectVersionsEntry>>> =
+            OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn verify_direct_versions_proof(
+        p: &DirectVersionsProof,
         sysroot: &Utf8Path,
         toolchain_name: &str,
         host: &str,
-    ) -> Option<DirectVersions> {
-        if !sysroot.is_absolute() || dirs.is_empty() {
-            return None;
-        }
-        let key = direct_versions_cache_key(sysroot, toolchain_name, host);
-        let entry = read_checked_cache::<DirectVersionsCacheEntry>(dirs, &key)?;
-        let p = &entry.proof;
+    ) -> bool {
         if p.sysroot != sysroot.as_str()
             || p.toolchain_name != toolchain_name
             || p.host != host
             || !is_single_filename(&p.driver_name)
             || !is_single_filename(&p.llvm_name)
         {
-            return None;
+            return false;
         }
 
         let bin_dir = sysroot.join("bin");
@@ -2529,41 +2581,37 @@ mod linux_x86_64 {
             || p.driver_path != driver_path.as_str()
             || p.llvm_path != llvm_path.as_str()
         {
-            return None;
+            return false;
         }
 
-        if stat_dir_no_symlink(sysroot.as_std_path())? != p.sysroot_stat
-            || stat_dir_no_symlink(bin_dir.as_std_path())? != p.bin_dir_stat
-            || stat_dir_no_symlink(lib_dir.as_std_path())? != p.lib_dir_stat
-            || stat_dir_no_symlink(rustlib.as_std_path())? != p.rustlib_dir_stat
-            || stat_regular_file_no_symlink(manifest_path.as_std_path())? != p.manifest_stat
-            || stat_regular_file_no_symlink(
+        stat_dir_no_symlink(sysroot.as_std_path()).as_ref() == Some(&p.sysroot_stat)
+            && stat_dir_no_symlink(bin_dir.as_std_path()).as_ref() == Some(&p.bin_dir_stat)
+            && stat_dir_no_symlink(lib_dir.as_std_path()).as_ref() == Some(&p.lib_dir_stat)
+            && stat_dir_no_symlink(rustlib.as_std_path()).as_ref() == Some(&p.rustlib_dir_stat)
+            && stat_regular_file_no_symlink(manifest_path.as_std_path()).as_ref()
+                == Some(&p.manifest_stat)
+            && stat_regular_file_no_symlink(
                 rustlib.join(format!("manifest-rustc-{host}")).as_std_path(),
-            )? != p.manifest_rustc_stat
-            || stat_regular_file_no_symlink(
+            )
+            .as_ref()
+                == Some(&p.manifest_rustc_stat)
+            && stat_regular_file_no_symlink(
                 rustlib.join(format!("manifest-cargo-{host}")).as_std_path(),
-            )? != p.manifest_cargo_stat
-            || stat_regular_file_no_symlink(cargo_path.as_std_path())? != p.cargo_stat
-            || stat_regular_file_no_symlink(rustc_path.as_std_path())? != p.rustc_stat
-            || stat_regular_file_no_symlink(driver_path.as_std_path())? != p.driver_stat
-            || stat_regular_file_no_symlink(llvm_path.as_std_path())? != p.llvm_stat
-            || stat_dir_no_symlink(rustlib.join(host).join("lib").as_std_path())
-                != p.rustlib_host_lib_stat
-        {
-            return None;
-        }
-
-        Some(entry.versions)
+            )
+            .as_ref()
+                == Some(&p.manifest_cargo_stat)
+            && stat_regular_file_no_symlink(cargo_path.as_std_path()).as_ref()
+                == Some(&p.cargo_stat)
+            && stat_regular_file_no_symlink(rustc_path.as_std_path()).as_ref()
+                == Some(&p.rustc_stat)
+            && stat_regular_file_no_symlink(driver_path.as_std_path()).as_ref()
+                == Some(&p.driver_stat)
+            && stat_regular_file_no_symlink(llvm_path.as_std_path()).as_ref() == Some(&p.llvm_stat)
+            && stat_dir_no_symlink(rustlib.join(host).join("lib").as_std_path())
+                == p.rustlib_host_lib_stat
     }
 
-    pub(super) fn write_cache(dirs: &[Utf8PathBuf], entry: &DirectVersionsCacheEntry) {
-        if dirs.is_empty() {
-            return;
-        }
-        let Some(now) = now_unix_timespec() else {
-            return;
-        };
-        let p = &entry.proof;
+    fn direct_versions_proof_is_stable(p: &DirectVersionsProof, now: (i64, u32)) -> bool {
         let all_stats = [
             &p.sysroot_stat,
             &p.bin_dir_stat,
@@ -2577,17 +2625,105 @@ mod linux_x86_64 {
             &p.driver_stat,
             &p.llvm_stat,
         ];
-        if all_stats
+        !all_stats
             .iter()
             .any(|st| !stat_is_stable_for_cache(st, now))
-            || p.rustlib_host_lib_stat
+            && !p
+                .rustlib_host_lib_stat
                 .as_ref()
                 .is_some_and(|st| !stat_is_stable_for_cache(st, now))
+    }
+
+    fn store_mem_direct_versions(
+        dirs: &[Utf8PathBuf],
+        key: String,
+        cache_path: Utf8PathBuf,
+        cache_stat: StatFingerprint,
+        entry: DirectVersionsCacheEntry,
+    ) {
+        let map_key = (dirs.to_vec(), key);
+        let mut guard = mem_direct_versions_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_MEM_DIRECT_VERSIONS_ENTRIES && !guard.contains_key(&map_key) {
+            guard.clear();
+        }
+        guard.insert(
+            map_key,
+            MemDirectVersionsEntry {
+                cache_path,
+                cache_stat,
+                entry,
+            },
+        );
+    }
+
+    pub(super) fn read_cache(
+        dirs: &[Utf8PathBuf],
+        sysroot: &Utf8Path,
+        toolchain_name: &str,
+        host: &str,
+    ) -> Option<DirectVersions> {
+        if !sysroot.is_absolute() || dirs.is_empty() {
+            return None;
+        }
+        let key = direct_versions_cache_key(sysroot, toolchain_name, host);
+        let map_key = (dirs.to_vec(), key.clone());
+        let mem_candidate = {
+            let guard = mem_direct_versions_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.get(&map_key).cloned()
+        };
+        if let Some(cached) = mem_candidate {
+            let file_ok = now_unix_timespec().is_some_and(|now| {
+                stat_regular_file_no_symlink(cached.cache_path.as_std_path())
+                    .is_some_and(|st| st == cached.cache_stat && stat_is_stable_for_cache(&st, now))
+            });
+            if file_ok
+                && verify_direct_versions_proof(&cached.entry.proof, sysroot, toolchain_name, host)
+            {
+                return Some(cached.entry.versions);
+            }
+            let mut guard = mem_direct_versions_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(&map_key);
+        }
+
+        let (entry, cache_path) =
+            read_checked_cache_with_path::<DirectVersionsCacheEntry>(dirs, &key)?;
+        if !verify_direct_versions_proof(&entry.proof, sysroot, toolchain_name, host) {
+            return None;
+        }
+        if let Some(now) = now_unix_timespec()
+            && direct_versions_proof_is_stable(&entry.proof, now)
+            && let Some(cache_stat) = stat_regular_file_no_symlink(cache_path.as_std_path())
+            && stat_is_stable_for_cache(&cache_stat, now)
         {
+            store_mem_direct_versions(dirs, key, cache_path, cache_stat, entry.clone());
+        }
+        Some(entry.versions)
+    }
+
+    pub(super) fn write_cache(dirs: &[Utf8PathBuf], entry: &DirectVersionsCacheEntry) {
+        if dirs.is_empty() {
+            return;
+        }
+        let Some(now) = now_unix_timespec() else {
+            return;
+        };
+        let p = &entry.proof;
+        if !direct_versions_proof_is_stable(p, now) {
             return;
         }
         let key = direct_versions_cache_key(Utf8Path::new(&p.sysroot), &p.toolchain_name, &p.host);
-        write_checked_cache(dirs, &key, entry);
+        if let Some(cache_path) = write_checked_cache_returning_path(dirs, &key, entry)
+            && let Some(cache_stat) = stat_regular_file_no_symlink(cache_path.as_std_path())
+            && stat_is_stable_for_cache(&cache_stat, now)
+        {
+            store_mem_direct_versions(dirs, key, cache_path, cache_stat, entry.clone());
+        }
     }
 
     #[cfg(test)]
@@ -3129,7 +3265,7 @@ mod linux_x86_64 {
             );
 
             // Ambiguity inside Step 1 -> fail closed.
-            s1[4096..4096 + pat2.len()].copy_from_slice(pat2.as_bytes());
+            s1[2048..2048 + pat2.len()].copy_from_slice(pat2.as_bytes());
             assert_eq!(run_case(&s1), None);
 
             // 2. Miss in Step 1 -> hit in Step 2 (`64..192 KiB`), including boundary straddles.
@@ -3287,16 +3423,16 @@ mod linux_x86_64 {
                 tier
             };
 
-            // Step 1 (`[EOF - 72 KiB .. EOF - 60 KiB]`): modern 1.95-1.101 range (~65.5-66.0 KiB).
+            // Step 1 (`[EOF - 68 KiB .. EOF - 64 KiB]`): modern 1.95-1.101 range (~65.5-66.0 KiB).
             assert_eq!(run_at_tail_offset(66 * 1024), ManifestRustcTier::Step1);
             assert_eq!(run_at_tail_offset(65 * 1024), ManifestRustcTier::Step1);
 
-            // Boundary straddle across `EOF - 60 KiB` widens cleanly into Step 2a (`LegacyTail`).
+            // Boundary straddle across `EOF - 64 KiB` widens cleanly into Step 2a (`LegacyTail`).
             assert_eq!(
-                run_at_tail_offset(60 * 1024 + 8),
+                run_at_tail_offset(64 * 1024 + 8),
                 ManifestRustcTier::LegacyTail
             );
-            // Step 2a (`[EOF - 60 KiB .. EOF - 40 KiB]`): legacy 1.83 range (~44.8 KiB).
+            // Step 2a (`[EOF - 64 KiB .. EOF - 40 KiB]`): legacy 1.83 range (~44.8 KiB).
             assert_eq!(run_at_tail_offset(45 * 1024), ManifestRustcTier::LegacyTail);
 
             // Boundary straddle across `EOF - 40 KiB` & near-EOF widen into Step 2b (`NearEofTail`).
@@ -3306,9 +3442,9 @@ mod linux_x86_64 {
             );
             assert_eq!(run_at_tail_offset(8 * 1024), ManifestRustcTier::NearEofTail);
 
-            // Boundary straddle across `EOF - 72 KiB` & upper tail widen into Step 2c (`UpperTail`).
+            // Boundary straddle across `EOF - 68 KiB` & upper tail widen into Step 2c (`UpperTail`).
             assert_eq!(
-                run_at_tail_offset(72 * 1024 + 12),
+                run_at_tail_offset(68 * 1024 + 12),
                 ManifestRustcTier::UpperTail
             );
             assert_eq!(run_at_tail_offset(160 * 1024), ManifestRustcTier::UpperTail);
@@ -3637,9 +3773,49 @@ mod linux_x86_64 {
                         ),
                     },
                 };
-                // Write directly via `write_checked_cache` (bypassing stability sleep on fresh tempdir files).
+                // Write directly via `write_checked_cache_returning_path` (bypassing stability sleep on fresh tempdir files).
                 let fake_key = direct_versions_cache_key(&fake_sysroot, &name, host);
-                write_checked_cache(&dirs, &fake_key, &fake_entry);
+                assert!(
+                    write_checked_cache_returning_path(&dirs, &fake_key, &fake_entry).is_some()
+                );
+                reset_elf_pread_stats();
+                assert_eq!(
+                    read_cache(&dirs, &fake_sysroot, &name, host),
+                    Some(entry.versions.clone())
+                );
+                assert_eq!(
+                    take_elf_pread_stats(),
+                    ElfPreadStats::default(),
+                    "warm direct-versions cache hit must perform zero ELF preads"
+                );
+                // Corrupt/truncated JSON fails closed cleanly.
+                let fake_cache_file = cache_dir.join(format!("{fake_key}.json"));
+                std::fs::write(&fake_cache_file, b"{truncated-json").unwrap();
+                assert!(read_cache(&dirs, &fake_sysroot, &name, host).is_none());
+                assert!(
+                    write_checked_cache_returning_path(&dirs, &fake_key, &fake_entry).is_some()
+                );
+                assert_eq!(
+                    read_cache(&dirs, &fake_sysroot, &name, host),
+                    Some(entry.versions.clone())
+                );
+                // Modifying `multirust-channel-manifest.toml` invalidates immediately.
+                std::fs::write(&manifest_path, b"modified-manifest").unwrap();
+                assert!(read_cache(&dirs, &fake_sysroot, &name, host).is_none());
+                let mut refreshed = fake_entry.clone();
+                refreshed.proof.manifest_stat =
+                    stat_regular_file_no_symlink(manifest_path.as_std_path()).unwrap();
+                assert!(write_checked_cache_returning_path(&dirs, &fake_key, &refreshed).is_some());
+                assert_eq!(
+                    read_cache(&dirs, &fake_sysroot, &name, host),
+                    Some(entry.versions.clone())
+                );
+                // Modifying `lib/libLLVM.so.test` invalidates immediately.
+                std::fs::write(&f_llvm, b"modified-llvm").unwrap();
+                assert!(read_cache(&dirs, &fake_sysroot, &name, host).is_none());
+                refreshed.proof.llvm_stat =
+                    stat_regular_file_no_symlink(f_llvm.as_std_path()).unwrap();
+                assert!(write_checked_cache_returning_path(&dirs, &fake_key, &refreshed).is_some());
                 assert_eq!(
                     read_cache(&dirs, &fake_sysroot, &name, host),
                     Some(entry.versions.clone())
@@ -3973,6 +4149,88 @@ mod linux_x86_64 {
                 bad_elf
                     .lookup_gnu_hash_symbol_via_phdrs("LLVMGetVersion")
                     .is_none()
+            );
+        }
+
+        #[test]
+        fn driver_rodata_page_clamped_step1_handles_unaligned_offset_and_straddle() {
+            let short = "59807616e";
+            let h1 = "59807616e1111111111111111111111111111111";
+            let pat1 = format!("/rustc/{h1}/");
+            let tmp = tempfile::tempdir().unwrap();
+            let fake_path = tmp.path().join("fake-driver-unaligned");
+
+            let ro_off: u64 = 2048;
+            let ro_len: usize = 16 * 1024;
+            let rodata = Shdr {
+                name_off: 0,
+                sh_type: 1,
+                offset: ro_off,
+                size: ro_len as u64,
+                link: 0,
+                entsize: 0,
+            };
+            // Offset 2048 has 2048 bytes left in page 0 -> Step 1 clamps to 2048 B (1 page).
+            assert_eq!(driver_rodata_step1_len(rodata, ro_len), 2048);
+
+            // Offset 3584 has only 512 B (< 1024 B) left in page 0 -> uses full 4 KiB Step 1.
+            let near_end = Shdr {
+                offset: 3584,
+                ..rodata
+            };
+            assert_eq!(
+                driver_rodata_step1_len(near_end, ro_len),
+                DRIVER_RODATA_STEP1_BYTES
+            );
+
+            // Hit inside the clamped 2048 B page 0 -> Step 1 with <= 2048 B pread.
+            let mut img = vec![b'.'; ro_off as usize + ro_len];
+            img[ro_off as usize + 195..ro_off as usize + 195 + pat1.len()]
+                .copy_from_slice(pat1.as_bytes());
+            std::fs::write(&fake_path, &img).unwrap();
+            let (file, stat) = open_regular_file_no_symlink(&fake_path).unwrap();
+            let elf = Elf64 {
+                file,
+                file_len: img.len() as u64,
+                stat,
+                phoff: 0,
+                phentsize: 0,
+                phnum: 0,
+                shdrs: Vec::new(),
+                shstrtab: Vec::new(),
+                head: Vec::new(),
+                load_phdrs: Vec::new(),
+                dyn_phdr: None,
+            };
+            reset_elf_pread_stats();
+            let got = find_unique_rustc_commit_hash_progressive(&elf, rodata, short, None);
+            let stats = take_elf_pread_stats();
+            assert_eq!(got, Some((h1.to_owned(), DriverRodataTier::Step1)));
+            assert_eq!(stats.pread_calls, 1);
+            assert_eq!(stats.pread_bytes, 2048);
+
+            // Straddling the clamped 2048 B boundary -> caught cleanly by Step 2 overlap.
+            let mut straddle = vec![b'.'; ro_off as usize + ro_len];
+            straddle[ro_off as usize + 2030..ro_off as usize + 2030 + pat1.len()]
+                .copy_from_slice(pat1.as_bytes());
+            std::fs::write(&fake_path, &straddle).unwrap();
+            let (file2, stat2) = open_regular_file_no_symlink(&fake_path).unwrap();
+            let elf2 = Elf64 {
+                file: file2,
+                file_len: straddle.len() as u64,
+                stat: stat2,
+                phoff: 0,
+                phentsize: 0,
+                phnum: 0,
+                shdrs: Vec::new(),
+                shstrtab: Vec::new(),
+                head: Vec::new(),
+                load_phdrs: Vec::new(),
+                dyn_phdr: None,
+            };
+            assert_eq!(
+                find_unique_rustc_commit_hash_progressive(&elf2, rodata, short, None),
+                Some((h1.to_owned(), DriverRodataTier::Step2))
             );
         }
 
