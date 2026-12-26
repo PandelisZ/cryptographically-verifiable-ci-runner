@@ -1,26 +1,34 @@
 #!/usr/bin/env bash
 # Run the 20 libSQL end-to-end tests of `store_backends` (strictly disjoint
-# from store-cli's 22 tests: 42 total, 0 overlap) in balanced LPT buckets
-# against one shared native sqld 0.24.32 server started beside the compile.
+# from store-cli's 22 tests: 42 total, 0 overlap) in priority-differentiated
+# LPT buckets, each server-using bucket backed by its own native sqld 0.24.32
+# server so tests never serialize on sqld's single write lock or cross-pollute
+# embedded-replica replication logs.
 set -euo pipefail
 
 json="${RUNNER_TEMP:-/tmp}/store-cli-compile.json"
 shared_dir="${VCI_SHARED_SQLD_DIR:-}"
-sqld_dir=""
-out_timeout=$(mktemp)
-out_heavy=$(mktemp)
-out_mid=$(mktemp)
-out_fast=$(mktemp)
+out_remote_super=$(mktemp)
+out_replica_super=$(mktemp)
+out_pool_a=$(mktemp)
+out_pool_b=$(mktemp)
 bucket_dir=$(mktemp -d)
-sqld_pid=""
+sqld_pids=()
+sqld_dirs=()
+sqld_urls=()
 cleanup() {
-  if [ -n "${sqld_pid:-}" ]; then
-    kill -9 "$sqld_pid" 2>/dev/null || true
-  fi
-  if [ -n "${sqld_dir:-}" ]; then
-    rm -rf "$sqld_dir"
-  fi
-  rm -rf "$bucket_dir" "$json" "$out_timeout" "$out_heavy" "$out_mid" "$out_fast"
+  local p d
+  for p in "${sqld_pids[@]}"; do
+    if [ -n "$p" ]; then
+      kill -9 "$p" 2>/dev/null || true
+    fi
+  done
+  for d in "${sqld_dirs[@]}"; do
+    if [ -n "$d" ]; then
+      rm -rf "$d"
+    fi
+  done
+  rm -rf "$bucket_dir" "$json" "$out_remote_super" "$out_replica_super" "$out_pool_a" "$out_pool_b"
 }
 trap cleanup EXIT
 
@@ -37,150 +45,213 @@ fi
 test -x "$bin"
 export CARGO_BIN_EXE_vci="$PWD/target/debug/vci"
 
-# Reuse the shared sqld 0.24.32 server already started during compile/cache
-# restore, falling back to starting one locally if invoked standalone.
-sqld_url=""
+boost_sqld() {
+  local pid=$1
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    sudo -n renice -n -16 -p "$pid" >/dev/null 2>&1 || true
+    sudo -n ionice -c 2 -n 0 -p "$pid" >/dev/null 2>&1 || true
+  fi
+}
+
+# Reuse the pre-started shared sqld 0.24.32 server as bucket 0 when healthy,
+# and spawn the remaining dedicated sqld servers in parallel so each bucket has
+# its own write lock and replication log (overlapping boot with --list below).
+need_extra=4
 if [ -n "$shared_dir" ] && [ -s "$shared_dir/sqld.pid" ] && [ -s "$shared_dir/sqld.url" ]; then
   cand_pid=$(cat "$shared_dir/sqld.pid")
   cand_url=$(cat "$shared_dir/sqld.url")
   if [ -n "$cand_pid" ] && kill -0 "$cand_pid" 2>/dev/null && curl -fsS "${cand_url}/health" >/dev/null 2>&1; then
-    sqld_pid="$cand_pid"
-    sqld_dir="$shared_dir"
-    sqld_url="$cand_url"
+    sqld_pids+=("$cand_pid")
+    sqld_dirs+=("$shared_dir")
+    sqld_urls+=("$cand_url")
+    boost_sqld "$cand_pid"
+    need_extra=3
   fi
 fi
 
-if [ -z "$sqld_url" ]; then
-  sqld_dir=$(mktemp -d)
-  sqld_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-  sqld --db-path "$sqld_dir/data.sqld" --http-listen-addr "127.0.0.1:${sqld_port}" --no-welcome >"$sqld_dir/sqld.log" 2>&1 &
-  sqld_pid=$!
-  ready=0
-  for _ in $(seq 1 300); do
-    if curl -fsS "http://127.0.0.1:${sqld_port}/health" >/dev/null 2>&1; then
-      ready=1
-      break
-    fi
-    if ! kill -0 "$sqld_pid" 2>/dev/null; then
-      echo "store-cli-libsql: shared sqld exited early" >&2
-      cat "$sqld_dir/sqld.log" >&2 || true
-      exit 1
-    fi
-    sleep 0.05
+extra_start_idx=${#sqld_pids[@]}
+if [ "$need_extra" -gt 0 ]; then
+  mapfile -t extra_ports < <(python3 - "$need_extra" <<'PY'
+import socket, sys
+n = int(sys.argv[1])
+socks = []
+for _ in range(n):
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    socks.append(s)
+for s in socks:
+    print(s.getsockname()[1])
+for s in socks:
+    s.close()
+PY
+  )
+  for port in "${extra_ports[@]}"; do
+    d=$(mktemp -d)
+    sqld --db-path "$d/data.sqld" --http-listen-addr "127.0.0.1:${port}" --no-welcome >"$d/sqld.log" 2>&1 &
+    p=$!
+    boost_sqld "$p"
+    sqld_pids+=("$p")
+    sqld_dirs+=("$d")
+    sqld_urls+=("http://127.0.0.1:${port}")
   done
-  if [ "$ready" -ne 1 ]; then
-    echo "store-cli-libsql: shared sqld did not answer /health" >&2
-    cat "$sqld_dir/sqld.log" >&2 || true
-    exit 1
-  fi
-  sqld_url="http://127.0.0.1:${sqld_port}"
 fi
-export VCI_TEST_LIBSQL_URL="$sqld_url"
 
 fail=0
-timeout_test="a_libsql_server_that_never_answers_fails_open_in_time"
 warm_skip=""
 if [ "${VCI_GO_OVERLAY_WARM:-0}" != "1" ]; then
-  # Run one short libSQL test alone first so the vci-overlaid Go stdlib
-  # is compiled once into GOCACHE instead of colliding with the timeout
-  # test or parallel worker pool.
+  # Run one short local-file libSQL test alone first so the vci-overlaid Go
+  # stdlib is compiled once into GOCACHE instead of colliding with parallel
+  # buckets.
   warm_skip="libsql_has_nothing_to_fetch_or_push"
-  "$bin" --exact "$warm_skip" || fail=1
+  VCI_TEST_LIBSQL_URL="${sqld_urls[0]}" "$bin" --exact "$warm_skip" || fail=1
 fi
 
-# Partition the 20 libSQL tests in one --list pass into strictly disjoint
-# LPT buckets (normal priority across all 4 buckets; fast is no longer nice'd):
-# - timeout (5 tests, --test-threads=1): the sleeping fail-open timeout test
-#   paired with four fast non-heavy checks (including the no-sqld token test)
-# - heavy (4 tests, --test-threads=4): all 3 supersedes_and_prunes +
-#   remote_reads_newer_candidates start together at t=0 (1 wave)
-# - mid (5 tests, --test-threads=3): 3 runs_plans_and_explains + write-block
-#   admin sqld + no-sqld error-page test (2 waves, still only 2 shared-sqld tests)
-# - fast (6 tests, --test-threads=4): remaining 6 tests (3 medium + 3 fast)
-#   at normal priority so fast finishes beside heavy/mid instead of trailing.
-python3 - "$bin" "$bucket_dir" "$timeout_test" "$warm_skip" <<'PY'
+# Partition the 20 libSQL tests in one --list pass into 4 strictly disjoint
+# priority-differentiated LPT buckets (asserting 0 drops and 0 overlap):
+# - remote_super (2 tests, --test-threads=2, renice -16, sqld_0):
+#   libsql_remote_supersedes_and_prunes (5 runs, dedicated sqld) +
+#   libsql_supersedes_and_prunes (local file, zero sqld contention) at t=0.
+# - replica_super (4 tests, --test-threads=2, renice -16, sqld_1):
+#   two 0.00s vci 2.8 skips + a_libsql_server_that_never_answers_fails_open_in_time
+#   (pure sleep timeout, no sqld) + libsql_replica_supersedes_and_prunes
+#   (5 runs + replica syncs on its own dedicated sqld_1) both starting at t=0.
+# - pool_a (6 tests, --test-threads=3, nice +2, sqld_2):
+#   heavy wave-1 starts (blocks_writes [own admin sqld], remote_ci,
+#   remote_reads_newer_candidates) followed by remote_runs, local_runs,
+#   unreachable.
+# - pool_b (8 tests, --test-threads=3, nice +2, sqld_3):
+#   remaining medium/fast tests (and any newly added libSQL tests fail-closed).
+python3 - "$bin" "$bucket_dir" "$warm_skip" <<'PY'
 import os, subprocess, sys
 
-exe, bucket_dir, timeout_test, warm_skip = sys.argv[1:5]
+exe, bucket_dir, warm_skip = sys.argv[1:4]
 out = subprocess.check_output([exe, "--list"], text=True)
 libsql_extra = {"a_shared_input_manifest_the_store_refuses_is_not_relied_on"}
-timeout_tail = {
-    "a_2_8_binary_fails_open_on_a_format_3_libsql_namespace",
-    "a_2_8_binary_fails_open_on_a_format_3_libsql_replica",
-    "a_shared_input_manifest_the_store_refuses_is_not_relied_on",
-    "a_libsql_token_anywhere_in_the_settings_is_never_printed",
-}
-heavy = {
-    "libsql_remote_supersedes_and_prunes",
-    "libsql_replica_supersedes_and_prunes",
-    "libsql_supersedes_and_prunes",
-    "libsql_remote_reads_newer_candidates_after_an_inputs_failure",
-}
-mid = {
-    "a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code",
-    "libsql_remote_runs_plans_and_explains",
-    "libsql_replica_runs_plans_and_explains",
-    "libsql_runs_plans_and_explains",
-    "a_libsql_error_page_the_client_cannot_read_fails_open",
-}
-buckets = {"timeout": [timeout_test], "heavy": [], "mid": [], "fast": []}
+
+expected = []
 for line in out.splitlines():
     if not line.endswith(": test"):
         continue
     name = line[:-6]
     if "libsql" not in name and name not in libsql_extra:
         continue
-    if name == timeout_test or (warm_skip and name == warm_skip):
+    if warm_skip and name == warm_skip:
         continue
-    if name in timeout_tail:
-        buckets["timeout"].append(name)
-    elif name in heavy:
-        buckets["heavy"].append(name)
-    elif name in mid:
-        buckets["mid"].append(name)
+    expected.append(name)
+
+remote_super = {
+    "libsql_remote_supersedes_and_prunes",
+    "libsql_supersedes_and_prunes",
+}
+replica_super = {
+    "a_2_8_binary_fails_open_on_a_format_3_libsql_namespace",
+    "a_2_8_binary_fails_open_on_a_format_3_libsql_replica",
+    "a_libsql_server_that_never_answers_fails_open_in_time",
+    "libsql_replica_supersedes_and_prunes",
+}
+pool_a = {
+    "a_libsql_server_that_blocks_writes_keeps_the_tests_exit_code",
+    "libsql_remote_ci_stores_only_with_push",
+    "libsql_remote_reads_newer_candidates_after_an_inputs_failure",
+    "libsql_remote_runs_plans_and_explains",
+    "libsql_runs_plans_and_explains",
+    "unreachable_libsql_fails_open_and_keeps_its_tokens",
+}
+
+buckets = {"remote_super": [], "replica_super": [], "pool_a": [], "pool_b": []}
+for name in expected:
+    if name in remote_super:
+        buckets["remote_super"].append(name)
+    elif name in replica_super:
+        buckets["replica_super"].append(name)
+    elif name in pool_a:
+        buckets["pool_a"].append(name)
     else:
-        buckets["fast"].append(name)
+        buckets["pool_b"].append(name)
+
+assigned = [item for items in buckets.values() for item in items]
+if len(assigned) != len(expected) or len(set(assigned)) != len(expected):
+    sys.exit(f"store-cli-libsql: LPT partition mismatch ({len(assigned)} vs {len(expected)})")
+
 for key, items in buckets.items():
     with open(os.path.join(bucket_dir, key), "w", encoding="utf-8") as f:
         for item in items:
             f.write(item + "\n")
 PY
 
-mapfile -t timeout_bucket < "$bucket_dir/timeout"
-mapfile -t heavy < "$bucket_dir/heavy"
-mapfile -t mid < "$bucket_dir/mid"
-mapfile -t fast < "$bucket_dir/fast"
+# Wait for any newly launched sqld servers to answer /health (most or all are
+# already healthy after python3 --list above).
+for ((i = extra_start_idx; i < ${#sqld_pids[@]}; i++)); do
+  p="${sqld_pids[$i]}"
+  u="${sqld_urls[$i]}"
+  d="${sqld_dirs[$i]}"
+  ready=0
+  for _ in $(seq 1 300); do
+    if curl -fsS "${u}/health" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    if ! kill -0 "$p" 2>/dev/null; then
+      echo "store-cli-libsql: sqld[$i] exited early" >&2
+      cat "$d/sqld.log" >&2 || true
+      exit 1
+    fi
+    sleep 0.02
+  done
+  if [ "$ready" -ne 1 ]; then
+    echo "store-cli-libsql: sqld[$i] did not answer /health" >&2
+    cat "$d/sqld.log" >&2 || true
+    exit 1
+  fi
+done
 
-"$bin" --exact "${timeout_bucket[@]}" --test-threads=1 >"$out_timeout" 2>&1 &
-p_timeout=$!
-p_heavy=""
-if [ "${#heavy[@]}" -gt 0 ]; then
-  "$bin" --exact "${heavy[@]}" --test-threads=4 >"$out_heavy" 2>&1 &
-  p_heavy=$!
-fi
-p_mid=""
-if [ "${#mid[@]}" -gt 0 ]; then
-  "$bin" --exact "${mid[@]}" --test-threads=3 >"$out_mid" 2>&1 &
-  p_mid=$!
-fi
-p_fast=""
-if [ "${#fast[@]}" -gt 0 ]; then
-  "$bin" --exact "${fast[@]}" --test-threads=3 >"$out_fast" 2>&1 &
-  p_fast=$!
+mapfile -t remote_super < "$bucket_dir/remote_super"
+mapfile -t replica_super < "$bucket_dir/replica_super"
+mapfile -t pool_a < "$bucket_dir/pool_a"
+mapfile -t pool_b < "$bucket_dir/pool_b"
+
+p_remote_super=""
+if [ "${#remote_super[@]}" -gt 0 ]; then
+  (
+    sudo -n renice -n -16 -p $$ >/dev/null 2>&1 || true
+    export VCI_TEST_LIBSQL_URL="${sqld_urls[0]}"
+    exec "$bin" --exact "${remote_super[@]}" --test-threads=2
+  ) >"$out_remote_super" 2>&1 &
+  p_remote_super=$!
 fi
 
-wait "$p_timeout" || fail=1
-cat "$out_timeout"
-if [ -n "$p_heavy" ]; then
-  wait "$p_heavy" || fail=1
-  cat "$out_heavy"
+p_replica_super=""
+if [ "${#replica_super[@]}" -gt 0 ]; then
+  (
+    sudo -n renice -n -16 -p $$ >/dev/null 2>&1 || true
+    export VCI_TEST_LIBSQL_URL="${sqld_urls[1]}"
+    exec "$bin" --exact "${replica_super[@]}" --test-threads=2
+  ) >"$out_replica_super" 2>&1 &
+  p_replica_super=$!
 fi
-if [ -n "$p_mid" ]; then
-  wait "$p_mid" || fail=1
-  cat "$out_mid"
+
+p_pool_a=""
+if [ "${#pool_a[@]}" -gt 0 ]; then
+  VCI_TEST_LIBSQL_URL="${sqld_urls[2]}" nice -n 2 "$bin" --exact "${pool_a[@]}" --test-threads=3 >"$out_pool_a" 2>&1 &
+  p_pool_a=$!
 fi
-if [ -n "$p_fast" ]; then
-  wait "$p_fast" || fail=1
-  cat "$out_fast"
+
+p_pool_b=""
+if [ "${#pool_b[@]}" -gt 0 ]; then
+  VCI_TEST_LIBSQL_URL="${sqld_urls[3]}" nice -n 2 "$bin" --exact "${pool_b[@]}" --test-threads=3 >"$out_pool_b" 2>&1 &
+  p_pool_b=$!
 fi
+
+for pair in \
+  "$p_remote_super:$out_remote_super" \
+  "$p_replica_super:$out_replica_super" \
+  "$p_pool_a:$out_pool_a" \
+  "$p_pool_b:$out_pool_b"; do
+  p=${pair%%:*}
+  f=${pair#*:}
+  if [ -n "$p" ]; then
+    wait "$p" || fail=1
+    cat "$f"
+  fi
+done
 exit "$fail"

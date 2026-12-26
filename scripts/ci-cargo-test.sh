@@ -588,25 +588,18 @@ if [ "${#bins[@]}" -eq 0 ]; then
 fi
 
 # Build prioritized work items (priority<TAB>binary<TAB>mode<TAB>filter).
-# Long binaries and known solo straggler tests start first (LPT scheduling) so
-# the job wall is the longest single test rather than a late tail.
-split_store_trait="drop_deletion_records_in_batch_and_finish_and_compact_preserve_coverage_and_ro_fast_path"
+# Long binaries start first (LPT scheduling) so the job wall is the longest
+# single binary rather than a late tail.
 work_items=()
 for bin in "${bins[@]}"; do
   name=$(basename "$bin")
-  if [ "${#test_args[@]}" -eq 0 ] && [[ "$name" == store_trait-* ]] \
-    && "$bin" --list 2>/dev/null | grep -qx "${split_store_trait}: test"; then
-    work_items+=("0	${bin}	exact	${split_store_trait}")
-    work_items+=("2	${bin}	skip	${split_store_trait}")
-    continue
-  fi
   pri=9
   case "$name" in
-    store_lazy-*|store_backends-*|store_trait-*|vci_adapter-*) pri=0 ;;
-    store_drop_cost-*|store_gix_and_coalesce-*|store-*|vci_core-*) pri=1 ;;
-    conformance-*|vci_git-*) pri=2 ;;
-    store_objects-*|store_crash_safety-*|store_worktrees-*|sqlite*) pri=3 ;;
-    store_deletion_records_unpublished-*|store_deletion_records-*|store_rewrite*) pri=4 ;;
+    store_lazy-*|store_backends-*|conformance-*|store_gix_and_coalesce-*|memo_probe_deferred_prune_opt-*|ro_scope_diverged_prune_opt-*|vci_adapter-*) pri=0 ;;
+    vci_git-*|store_drop_cost-*|live_row_prune_pool_and_push_opt-*|diverged_merge_opt-*|prune_batch_and_push_io-*|store-*|vci_core-*) pri=1 ;;
+    store_trait-*) pri=2 ;;
+    single_tx_wal_skip-*|store_objects-*|store_crash_safety-*|store_worktrees-*|sqlite*) pri=3 ;;
+    commondir_statx_push_batch-*|shm_pool_fetched_prune_and_direct_ops-*|store_opt2_regressions-*|store_deletion_records_unpublished-*|store_deletion_records-*|store_rewrite*) pri=4 ;;
     store_robustness-*|repo-*) pri=5 ;;
     store_ref_damage-*|measure_run_state-*) pri=6 ;;
   esac

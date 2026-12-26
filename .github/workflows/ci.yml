@@ -358,6 +358,21 @@ jobs:
       # caching fast while keeping panic locations and overflow checks intact.
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      - name: Prefetch rustup toolchain metadata
+        run: |
+          if command -v rustup >/dev/null 2>&1; then
+            base="${RUNNER_TEMP:-/tmp}/vci-rustup-check"
+            rm -f "${base}.out" "${base}.tmp" "${base}.done"
+            : >"${base}.pending"
+            nohup bash -c '
+              out=$(rustup check --no-self-update 2>/dev/null || true)
+              printf "%s\n" "$out" >"$1.tmp"
+              mv -f "$1.tmp" "$1.out"
+              : >"$1.done"
+              rm -f "$1.pending"
+            ' _ "$base" </dev/null >/dev/null 2>&1 &
+            disown || true
+          fi
       - uses: actions/checkout@v4
       # Exact-hit prebuilt binary fast path: store-stock-git only executes
       # git 2.43.7 and its compiled test binaries (0 doctests), so when
@@ -366,7 +381,7 @@ jobs:
       # + cargo compilation.
       - name: Prepare prebuilt vci-git binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-main-bins-v6 --vci-git-main >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-main-bins-v7 --vci-git-main >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -466,15 +481,20 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
+          rustup_pid=""
           if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null
+            rustup default stable --force-non-host >/dev/null &
+            rustup_pid=$!
           fi
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
+          if [ -n "$rustup_pid" ]; then
+            wait "$rustup_pid"
+          fi
           test_args=(--lib)
           for f in crates/vci-git/tests/*.rs; do
             name=$(basename "$f" .rs)
             case "$name" in
-              conformance|store_trait|store_gix_and_coalesce|ro_scope_diverged_prune_opt|store_opt2_regressions|store_rewrite_killed|store_rewrite_stale_cache|store_ref_damage|store_history_rewrite|store_robustness|store|store_worktrees|hydrate_null_lm_prune_opt|store_lazy|store_drop_cost|repo|store_objects|post_prune_serialize_precheck) continue ;;
+              conformance|store_trait|store_gix_and_coalesce|ro_scope_diverged_prune_opt|store_opt2_regressions|live_row_prune_pool_and_push_opt|shm_pool_fetched_prune_and_direct_ops|single_tx_wal_skip|commondir_statx_push_batch|store_crash_safety|store_deletion_records|store_deletion_records_unpublished|measure_run_state|store_rewrite_killed|store_rewrite_stale_cache|store_ref_damage|store_history_rewrite|store_robustness|store|store_worktrees|hydrate_null_lm_prune_opt|diverged_merge_opt|prune_batch_and_push_io|store_lazy|store_drop_cost|repo|store_objects|post_prune_serialize_precheck) continue ;;
             esac
             test_args+=(--test "$name")
           done
@@ -570,7 +590,7 @@ jobs:
             *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
           esac
       - uses: actions/cache/save@v4
-        if: steps.stock-git-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -654,10 +674,10 @@ jobs:
       - name: Wait for git store tests
         run: scripts/ci-bg.sh wait stock-git-main-tests
       - name: Prune workspace artifacts before saving store-stock-git deps cache
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         run: scripts/ci-ws-cache.sh prune-deps --vci-git
       - uses: actions/cache/save@v4
-        if: steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
+        if: github.event_name != 'pull_request' && steps.bins-cache.outputs.cache-hit != 'true' && steps.deps-cache.outputs.cache-hit != 'true' && steps.ws-key.outputs.triple != ''
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -681,10 +701,25 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      - name: Prefetch rustup toolchain metadata
+        run: |
+          if command -v rustup >/dev/null 2>&1; then
+            base="${RUNNER_TEMP:-/tmp}/vci-rustup-check"
+            rm -f "${base}.out" "${base}.tmp" "${base}.done"
+            : >"${base}.pending"
+            nohup bash -c '
+              out=$(rustup check --no-self-update 2>/dev/null || true)
+              printf "%s\n" "$out" >"$1.tmp"
+              mv -f "$1.tmp" "$1.out"
+              : >"$1.done"
+              rm -f "$1.pending"
+            ' _ "$base" </dev/null >/dev/null 2>&1 &
+            disown || true
+          fi
       - uses: actions/checkout@v4
       - name: Prepare prebuilt vci-git conformance binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-conf-bins-v5 --vci-git-conformance >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-conf-bins-v6 --vci-git-conformance >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -780,10 +815,15 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
+          rustup_pid=""
           if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null
+            rustup default stable --force-non-host >/dev/null &
+            rustup_pid=$!
           fi
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
+          if [ -n "$rustup_pid" ]; then
+            wait "$rustup_pid"
+          fi
           scripts/ci-bg.sh start stock-git-conf-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
@@ -814,7 +854,7 @@ jobs:
             --config profile.dev.package.vci-store.codegen-units=64 \
             --config profile.dev.package.vci-git.codegen-units=64 \
             --config 'profile.dev.package.vci-git.strip="symbols"' \
-            -p vci-git --test conformance --test store_trait --test store_gix_and_coalesce --test ro_scope_diverged_prune_opt --test store_opt2_regressions
+            -p vci-git --test conformance --test store_trait --test store_gix_and_coalesce --test ro_scope_diverged_prune_opt --test store_opt2_regressions --test live_row_prune_pool_and_push_opt --test shm_pool_fetched_prune_and_direct_ops --test single_tx_wal_skip --test commondir_statx_push_batch --test store_crash_safety --test store_deletion_records --test store_deletion_records_unpublished --test measure_run_state
       - name: Compute stock git 2.43 cache key
         id: stock-git-key
         run: |
@@ -868,7 +908,7 @@ jobs:
             *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
           esac
       - uses: actions/cache/save@v4
-        if: steps.stock-git-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -895,7 +935,7 @@ jobs:
             ln -f "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
             rm -f "$b" "${b}.d"
           done
-          for req in conformance store_trait store_gix_and_coalesce ro_scope_diverged_prune_opt store_opt2_regressions; do
+          for req in conformance store_trait store_gix_and_coalesce ro_scope_diverged_prune_opt store_opt2_regressions live_row_prune_pool_and_push_opt shm_pool_fetched_prune_and_direct_ops single_tx_wal_skip commondir_statx_push_batch store_crash_safety store_deletion_records store_deletion_records_unpublished measure_run_state; do
             test -x "$prebuilt_dir/${req}-prebuilt"
           done
           rm -f "$json"
@@ -937,10 +977,25 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      - name: Prefetch rustup toolchain metadata
+        run: |
+          if command -v rustup >/dev/null 2>&1; then
+            base="${RUNNER_TEMP:-/tmp}/vci-rustup-check"
+            rm -f "${base}.out" "${base}.tmp" "${base}.done"
+            : >"${base}.pending"
+            nohup bash -c '
+              out=$(rustup check --no-self-update 2>/dev/null || true)
+              printf "%s\n" "$out" >"$1.tmp"
+              mv -f "$1.tmp" "$1.out"
+              : >"$1.done"
+              rm -f "$1.pending"
+            ' _ "$base" </dev/null >/dev/null 2>&1 &
+            disown || true
+          fi
       - uses: actions/checkout@v4
       - name: Prepare prebuilt vci-git rewrite binary cache key
         id: bins-key
-        run: scripts/ci-ws-cache.sh bins-key store-stock-git-rewrite-bins-v5 --vci-git-rewrite >> "$GITHUB_OUTPUT"
+        run: scripts/ci-ws-cache.sh bins-key store-stock-git-rewrite-bins-v6 --vci-git-rewrite >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bins-cache
         with:
@@ -1036,10 +1091,15 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
+          rustup_pid=""
           if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null
+            rustup default stable --force-non-host >/dev/null &
+            rustup_pid=$!
           fi
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
+          if [ -n "$rustup_pid" ]; then
+            wait "$rustup_pid"
+          fi
           scripts/ci-bg.sh start stock-git-rewrite-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
@@ -1070,7 +1130,7 @@ jobs:
             --config profile.dev.package.vci-store.codegen-units=64 \
             --config profile.dev.package.vci-git.codegen-units=64 \
             --config 'profile.dev.package.vci-git.strip="symbols"' \
-            -p vci-git --test store_rewrite_killed --test store_rewrite_stale_cache --test store_ref_damage --test store_history_rewrite --test store_robustness --test store --test store_worktrees --test hydrate_null_lm_prune_opt
+            -p vci-git --test store_rewrite_killed --test store_rewrite_stale_cache --test store_ref_damage --test store_history_rewrite --test store_robustness --test store --test store_worktrees --test hydrate_null_lm_prune_opt --test diverged_merge_opt --test prune_batch_and_push_io
       - name: Compute stock git 2.43 cache key
         id: stock-git-key
         run: |
@@ -1124,7 +1184,7 @@ jobs:
             *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
           esac
       - uses: actions/cache/save@v4
-        if: steps.stock-git-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1151,7 +1211,7 @@ jobs:
             ln -f "$b" "$dst" 2>/dev/null || cp -p "$b" "$dst"
             rm -f "$b" "${b}.d"
           done
-          for req in store_rewrite_killed store_rewrite_stale_cache store_ref_damage store_history_rewrite store_robustness store store_worktrees hydrate_null_lm_prune_opt; do
+          for req in store_rewrite_killed store_rewrite_stale_cache store_ref_damage store_history_rewrite store_robustness store store_worktrees hydrate_null_lm_prune_opt diverged_merge_opt prune_batch_and_push_io; do
             test -x "$prebuilt_dir/$req"
           done
           rm -f "$json"
@@ -1170,7 +1230,7 @@ jobs:
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
             prebuilt_dir="target/debug/.vci-ci-git-rewrite"
-            for req in store_rewrite_killed store_rewrite_stale_cache store_ref_damage store_history_rewrite store_robustness store store_worktrees hydrate_null_lm_prune_opt; do
+            for req in store_rewrite_killed store_rewrite_stale_cache store_ref_damage store_history_rewrite store_robustness store store_worktrees hydrate_null_lm_prune_opt diverged_merge_opt prune_batch_and_push_io; do
               test -x "$prebuilt_dir/$req"
             done
             run_item() {
@@ -1178,7 +1238,11 @@ jobs:
               local out rc=0
               out=$(mktemp)
               # shellcheck disable=SC2086
-              "$prebuilt_dir/"$spec --test-threads=2 >"$out" 2>&1 || rc=$?
+              if [[ "$spec" == *"--test-threads="* ]]; then
+                "$prebuilt_dir/"$spec >"$out" 2>&1 || rc=$?
+              else
+                "$prebuilt_dir/"$spec --test-threads=2 >"$out" 2>&1 || rc=$?
+              fi
               cat "$out"
               rm -f "$out"
               return "$rc"
@@ -1186,6 +1250,8 @@ jobs:
             export prebuilt_dir
             export -f run_item
             printf "%s\0" \
+              "prune_batch_and_push_io" \
+              "diverged_merge_opt" \
               "store" \
               "store_robustness" \
               "store_rewrite_killed --skip killed_after" \
@@ -1222,6 +1288,21 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      - name: Prefetch rustup toolchain metadata
+        run: |
+          if command -v rustup >/dev/null 2>&1; then
+            base="${RUNNER_TEMP:-/tmp}/vci-rustup-check"
+            rm -f "${base}.out" "${base}.tmp" "${base}.done"
+            : >"${base}.pending"
+            nohup bash -c '
+              out=$(rustup check --no-self-update 2>/dev/null || true)
+              printf "%s\n" "$out" >"$1.tmp"
+              mv -f "$1.tmp" "$1.out"
+              : >"$1.done"
+              rm -f "$1.pending"
+            ' _ "$base" </dev/null >/dev/null 2>&1 &
+            disown || true
+          fi
       - uses: actions/checkout@v4
       - name: Prepare prebuilt vci-git lazy binary cache key
         id: bins-key
@@ -1321,10 +1402,15 @@ jobs:
           VCI_CARGO_OFFLINE: ${{ steps.deps-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
+          rustup_pid=""
           if [ -n "${{ steps.deps-cache.outputs.cache-matched-key }}" ] || [ "${{ steps.rustup-cache.outputs.cache-hit }}" = "true" ]; then
-            rustup default stable --force-non-host >/dev/null
+            rustup default stable --force-non-host >/dev/null &
+            rustup_pid=$!
           fi
           scripts/ci-ws-cache.sh restore-mtimes --vci-git
+          if [ -n "$rustup_pid" ]; then
+            wait "$rustup_pid"
+          fi
           scripts/ci-bg.sh start stock-git-lazy-compile -- bash -euo pipefail -c '
             sudo -n renice -n -14 -p $$ >/dev/null 2>&1 || true
             ionice -c 2 -n 0 -p $$ >/dev/null 2>&1 || true
@@ -1409,7 +1495,7 @@ jobs:
             *) echo "::error::expected stock git 2.43.x, got: $git_ver" >&2; exit 1 ;;
           esac
       - uses: actions/cache/save@v4
-        if: steps.stock-git-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.stock-git-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1470,7 +1556,6 @@ jobs:
               rc=0
               run_buffered "$prebuilt_dir/store_lazy" --exact many_values_are_fetched_in_parallel || rc=1
               run_buffered "$prebuilt_dir/store_objects" --test-threads=2 || rc=1
-              run_buffered "$prebuilt_dir/post_prune_serialize_precheck" --test-threads=2 || rc=1
               exit "$rc"
             ) &
             p_many=$!
@@ -1481,7 +1566,12 @@ jobs:
               exit "$rc"
             ) &
             p_drop=$!
-            run_buffered nice -n 10 "$prebuilt_dir/store_lazy" --skip many_values_are_fetched_in_parallel --test-threads=2 &
+            (
+              rc=0
+              run_buffered nice -n 10 "$prebuilt_dir/store_lazy" --skip many_values_are_fetched_in_parallel --test-threads=2 || rc=1
+              run_buffered "$prebuilt_dir/post_prune_serialize_precheck" --test-threads=2 || rc=1
+              exit "$rc"
+            ) &
             p_rest=$!
             fail=0
             wait "$p_many" || fail=1
@@ -3258,10 +3348,6 @@ jobs:
             disown || true
           fi
       - uses: actions/checkout@v4
-      - name: Start installing and starting sqld 0.24.32
-        run: >-
-          scripts/ci-bg.sh start libsql-sqld --
-          scripts/ci-install-sqld.sh --start-shared "${{ runner.temp }}/vci-shared-sqld"
       # Share store-cli's exact-hit prebuilt binary cache so unchanged workspace
       # sources skip rustup + rust-cache + ws-cache (~683 MB) + cargo compile.
       - name: Prepare prebuilt binary cache key
@@ -3276,6 +3362,14 @@ jobs:
             target/debug/vci
             target/debug/.vci-ci-store-backends
           key: ${{ steps.bins-key.outputs.key }}
+      # Defer sqld download/untar until after bins-cache (and on bins-miss,
+      # until after deps-cache + ws-cache inside the compile step below) so its
+      # curl + xz extraction never competes for NIC/CPU with large cache restores.
+      - name: Start installing and starting sqld 0.24.32 (bins-hit fast path)
+        if: steps.bins-cache.outputs.cache-hit == 'true'
+        run: >-
+          scripts/ci-bg.sh start libsql-sqld --
+          nice -n 10 ionice -c 3 scripts/ci-install-sqld.sh --start-shared "${{ runner.temp }}/vci-shared-sqld"
       # Share store-cli's coalesced toolchain + third-party dependency cache so
       # its dependency fingerprints match the store-cli-ws-v11 workspace overlay
       # saved by store-cli (both run the identical store_backends compile).
@@ -3409,6 +3503,8 @@ jobs:
             --config profile.dev.package.vci-git.codegen-units=64 \
             --config profile.dev.package.vci-core.codegen-units=64 \
             "${test_targets[@]}"
+          scripts/ci-bg.sh start libsql-sqld -- \
+            nice -n 10 ionice -c 3 scripts/ci-install-sqld.sh --start-shared "${{ runner.temp }}/vci-shared-sqld"
       # Share store-cli's prebuilt store_backends test harness cache, overlapped
       # behind the background target/debug/vci compile.
       - uses: actions/cache/restore@v4
@@ -3573,8 +3669,6 @@ jobs:
             disown || true
           fi
       - uses: actions/checkout@v4
-      - name: Start installing sqld 0.24.32
-        run: scripts/ci-bg.sh start libsql-sqld -- scripts/ci-install-sqld.sh
       # Exact-hit prebuilt binary fast path: store_credential, store_select,
       # and libsql token tests only execute target/debug/vci, sqld, and go.
       - name: Prepare prebuilt credential binary cache key
@@ -3591,6 +3685,12 @@ jobs:
             target/debug/.vci-ci-cred-credential
             target/debug/.vci-ci-cred-select
           key: ${{ steps.bins-key.outputs.key }}
+      # Defer sqld download/untar until after bins-cache (and on bins-miss,
+      # until after deps-cache + ws-cache inside the compile step below) so its
+      # curl + xz extraction never competes for NIC/CPU with large cache restores.
+      - name: Start installing sqld 0.24.32 (bins-hit fast path)
+        if: steps.bins-cache.outputs.cache-hit == 'true'
+        run: scripts/ci-bg.sh start libsql-sqld -- nice -n 10 ionice -c 3 scripts/ci-install-sqld.sh
       # Share store-cli's coalesced toolchain + third-party dependency cache
       # (store-cli-toolchain-deps-v1) and read-only library workspace overlay
       # (store-cli-ws-v11; store-cli owns saving it).
@@ -3724,6 +3824,7 @@ jobs:
             --config profile.dev.package.vci-git.codegen-units=64 \
             --config profile.dev.package.vci-core.codegen-units=64 \
             "${test_targets[@]}"
+          scripts/ci-bg.sh start libsql-sqld -- nice -n 10 ionice -c 3 scripts/ci-install-sqld.sh
       # Restore all three prebuilt test harnesses (libsql, store_credential,
       # store_select) while cargo compiles target/debug/vci in the background.
       - uses: actions/cache/restore@v4
