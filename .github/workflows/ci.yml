@@ -2833,7 +2833,7 @@ jobs:
       - name: Prepare prebuilt binary cache key
         id: bins-key
         run: |
-          scripts/ci-ws-cache.sh bins-key store-cli-bins-v12 >> "$GITHUB_OUTPUT"
+          scripts/ci-ws-cache.sh bins-key store-cli-bins-v13 >> "$GITHUB_OUTPUT"
           harness_out=$(scripts/ci-ws-cache.sh bins-key store-cli-backends-harness-v1 --store-backends-harness)
           echo "harness_key=${harness_out#key=}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
@@ -3124,7 +3124,7 @@ jobs:
       - name: Prepare prebuilt binary cache key
         id: bins-key
         run: |
-          scripts/ci-ws-cache.sh bins-key store-cli-bins-v12 >> "$GITHUB_OUTPUT"
+          scripts/ci-ws-cache.sh bins-key store-cli-bins-v13 >> "$GITHUB_OUTPUT"
           harness_out=$(scripts/ci-ws-cache.sh bins-key store-cli-backends-harness-v1 --store-backends-harness)
           echo "harness_key=${harness_out#key=}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
@@ -3382,7 +3382,7 @@ jobs:
       - name: Prepare prebuilt credential binary cache key
         id: bins-key
         run: |
-          scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v11 --cred >> "$GITHUB_OUTPUT"
+          scripts/ci-ws-cache.sh bins-key store-cli-cred-bins-v12 --cred >> "$GITHUB_OUTPUT"
           harnesses_out=$(scripts/ci-ws-cache.sh bins-key store-cli-cred-harnesses-v1 --cred-harnesses)
           echo "harnesses_key=${harnesses_out#key=}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
