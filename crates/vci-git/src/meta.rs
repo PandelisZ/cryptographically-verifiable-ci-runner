@@ -184,6 +184,7 @@ struct ConfigFileMeta {
 struct CachedConfigStamp {
     git_dir: Utf8PathBuf,
     common: Utf8PathBuf,
+    has_worktree_config: bool,
     files: Vec<ConfigFileMeta>,
     env_suffix: Vec<u8>,
     stamp: Option<Vec<u8>>,
@@ -243,7 +244,6 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
     if git_dir != common {
         paths.push(git_dir.join("config"));
     }
-    paths.push(git_dir.join("config.worktree"));
     if let Some(system) = std::env::var_os("GIT_CONFIG_SYSTEM") {
         paths.push(Utf8PathBuf::from(system.to_string_lossy().as_ref()));
     }
@@ -265,9 +265,18 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
     }
     let mut env_suffix = Vec::new();
     push_config_env_overrides(&mut env_suffix, |name| std::env::var_os(name))?;
-    let mut files = Vec::with_capacity(paths.len());
+    let mut files = Vec::with_capacity(paths.len() + 1);
     for path in &paths {
         files.push(config_file_meta(path)?);
+    }
+    let worktree_cfg_path = git_dir.join("config.worktree");
+    let cached_has_wt = CONFIG_STAMP_CACHE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|c| c.git_dir == git_dir && c.common == common && c.has_worktree_config)
+    });
+    if cached_has_wt {
+        files.push(config_file_meta(&worktree_cfg_path)?);
     }
     let hit = CONFIG_STAMP_CACHE.with(|cell| {
         let borrow = cell.borrow();
@@ -285,8 +294,10 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
     if let Some(stamp) = hit {
         return stamp;
     }
+    let wt_meta_already = if cached_has_wt { files.pop() } else { None };
+    let mut has_worktree_config = false;
     let mut stamp = Vec::new();
-    for (path, fm) in paths.iter().zip(&files) {
+    for (idx, (path, fm)) in paths.iter().zip(&files).enumerate() {
         stamp.extend_from_slice(path.as_str().as_bytes());
         stamp.push(0);
         if fm.id.is_none() {
@@ -300,6 +311,45 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
                             *cell.borrow_mut() = Some(CachedConfigStamp {
                                 git_dir,
                                 common,
+                                has_worktree_config: false,
+                                files,
+                                env_suffix,
+                                stamp: None,
+                            });
+                        });
+                        return None;
+                    }
+                    if idx == 0 && crate::gix_read::config_mentions_worktree_config(&bytes) {
+                        has_worktree_config = true;
+                    }
+                    stamp.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                    stamp.extend_from_slice(&bytes);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => stamp.push(0),
+                Err(_) => return None,
+            }
+        }
+        stamp.push(0xff);
+    }
+    if has_worktree_config {
+        let wt_fm = match wt_meta_already {
+            Some(fm) => fm,
+            None => config_file_meta(&worktree_cfg_path)?,
+        };
+        stamp.extend_from_slice(worktree_cfg_path.as_str().as_bytes());
+        stamp.push(0);
+        if wt_fm.id.is_none() {
+            stamp.push(0);
+        } else {
+            match std::fs::read(worktree_cfg_path.as_std_path()) {
+                Ok(bytes) => {
+                    if config_has_include(&bytes) {
+                        files.push(wt_fm);
+                        CONFIG_STAMP_CACHE.with(|cell| {
+                            *cell.borrow_mut() = Some(CachedConfigStamp {
+                                git_dir,
+                                common,
+                                has_worktree_config: true,
                                 files,
                                 env_suffix,
                                 stamp: None,
@@ -315,6 +365,7 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
             }
         }
         stamp.push(0xff);
+        files.push(wt_fm);
     }
     // Include environment-supplied config overrides in the stamp so common
     // shell defaults (e.g. `GIT_CONFIG_COUNT=1` for `core.quotePath=false`)
@@ -324,6 +375,7 @@ fn config_stamp(repo: &Repo) -> Option<Vec<u8>> {
         *cell.borrow_mut() = Some(CachedConfigStamp {
             git_dir,
             common,
+            has_worktree_config,
             files,
             env_suffix,
             stamp: Some(stamp.clone()),
@@ -473,10 +525,10 @@ const PREFETCH_MANIFESTS_AND_OBJECTS_MAX: usize = 256;
 /// Minimum bulk-remove item count before an idle warm `git-meta.sqlite` batch
 /// stages its mutations in a sibling copy (`journal_mode = MEMORY;
 /// locking_mode = EXCLUSIVE`) instead of double-writing WAL + checkpoint.
-const STAGED_WARM_BATCH_MIN_ITEMS: usize = 64;
+const STAGED_WARM_BATCH_MIN_ITEMS: usize = 32;
 /// Upper bound on live `git-meta.sqlite` size eligible for staged warm-batch
 /// copy-on-write so copying stays sub-millisecond and bounded in disk space.
-const STAGED_WARM_BATCH_MAX_DB_BYTES: u64 = 16 * 1024 * 1024;
+const STAGED_WARM_BATCH_MAX_DB_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum number of `beside` blobs coalesced into the primary blob fetch
 /// ([`AttestStore::fetch_blobs_beside`]) instead of spawning a second
 /// concurrent `git fetch`. On failure, `fetch_blobs_beside` falls back to
@@ -2971,6 +3023,132 @@ fn oid_hex_eq(id: gix::ObjectId, expected_hex: &str) -> bool {
         buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
     }
     &buf[..bytes.len() * 2] == expected_hex.as_bytes()
+}
+
+/// Unescape a JSON string literal into `out` without heap allocation on the
+/// common ASCII-escape fast path (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`,
+/// `\t`). Matches `serde_json::from_str::<String>(s).unwrap_or_else(|_| s.to_owned())`
+/// byte-for-byte on every input, delegating `\uXXXX` and non-standard inputs
+/// to `serde_json`.
+fn unescape_json_string_into(s: &str, out: &mut Vec<u8>) {
+    out.clear();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+        let inner = &bytes[1..bytes.len() - 1];
+        let mut start = 0usize;
+        let mut i = 0usize;
+        let mut fast_ok = true;
+        while i < inner.len() {
+            let b = inner[i];
+            if b < 0x20 || b == b'"' {
+                fast_ok = false;
+                break;
+            }
+            if b == b'\\' {
+                if i + 1 >= inner.len() {
+                    fast_ok = false;
+                    break;
+                }
+                let esc = match inner[i + 1] {
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    b'/' => b'/',
+                    b'b' => 0x08,
+                    b'f' => 0x0c,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    _ => {
+                        fast_ok = false;
+                        break;
+                    }
+                };
+                out.extend_from_slice(&inner[start..i]);
+                out.push(esc);
+                i += 2;
+                start = i;
+                continue;
+            }
+            i += 1;
+        }
+        if fast_ok {
+            out.extend_from_slice(&inner[start..]);
+            return;
+        }
+        out.clear();
+    }
+    match serde_json::from_str::<String>(s) {
+        Ok(v) => out.extend_from_slice(v.as_bytes()),
+        Err(_) => out.extend_from_slice(bytes),
+    }
+}
+
+fn push_composite_meta_key(buf: &mut String, tt: &str, tv: &str, key: &str) {
+    buf.clear();
+    buf.reserve(tt.len() + tv.len() + key.len() + 2);
+    buf.push_str(tt);
+    buf.push('\0');
+    buf.push_str(tv);
+    buf.push('\0');
+    buf.push_str(key);
+}
+
+fn parse_composite_meta_key(k: &str) -> Option<(TargetType, &str, &str)> {
+    let (tt_s, rest) = k.split_once('\0')?;
+    let (tv, key) = rest.split_once('\0')?;
+    let tt = TargetType::from_str(tt_s).ok()?;
+    Some((tt, tv, key))
+}
+
+/// Zero-allocation fast parser for canonical `project/...` and unescaped
+/// `path/<tv>/__target__/...` tree paths. Returns `Some((ty, tv, is_tomb))`
+/// and writes the colon-joined key into `key_buf` when `p` matches the fast
+/// canonical form; returns `None` to fall back to `parse_path_parts`.
+fn parse_canonical_tree_path_fast<'a>(
+    p: &'a str,
+    key_buf: &mut String,
+) -> Option<(TargetType, &'a str, bool)> {
+    let (ty, tv, rest) = if let Some(rest) = p.strip_prefix("project/") {
+        (TargetType::Project, "", rest)
+    } else {
+        let after_path = p.strip_prefix("path/")?;
+        let (tv, rest) = after_path.split_once("/__target__/")?;
+        if tv.len() < 3
+            || tv.contains('\0')
+            || tv
+                .split('/')
+                .any(|seg| seg.is_empty() || seg.starts_with('~') || seg.starts_with("__"))
+        {
+            return None;
+        }
+        (TargetType::Path, tv, rest)
+    };
+    let (is_tomb, seg) = if let Some(seg) = rest
+        .strip_prefix("__tombstones/")
+        .and_then(|r| r.strip_suffix("/__deleted"))
+    {
+        (true, seg)
+    } else {
+        let seg = rest.strip_suffix("/__value")?;
+        (false, seg)
+    };
+    if seg.is_empty()
+        || seg.contains(':')
+        || seg
+            .split('/')
+            .any(|s| s.is_empty() || s.starts_with('~') || s.starts_with("__"))
+    {
+        return None;
+    }
+    key_buf.clear();
+    key_buf.reserve(seg.len());
+    for (i, part) in seg.split('/').enumerate() {
+        if i > 0 {
+            key_buf.push(':');
+        }
+        key_buf.push_str(part);
+    }
+    Some((ty, tv, is_tomb))
 }
 
 fn valid_key(k: &Key) -> bool {
@@ -10430,7 +10608,7 @@ impl<'a> AttestStore<'a> {
         let db_len = meta.len();
         if db_len <= 8192
             || db_len > STAGED_WARM_BATCH_MAX_DB_BYTES
-            || db_len > (bulk_rm_items as u64).saturating_mul(32 * 1024)
+            || db_len > (bulk_rm_items as u64).saturating_mul(128 * 1024)
         {
             return None;
         }
@@ -10471,6 +10649,22 @@ impl<'a> AttestStore<'a> {
             }
         });
         let shm_path = format!("{path}-shm");
+        if (std::path::Path::new(&wal_path).exists() || std::path::Path::new(&shm_path).exists())
+            && !std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0)
+        {
+            // A prior process exiting with `NO_CKPT_ON_CLOSE = true` (or a
+            // read-only connection, which cannot unlink WAL sidecars on close)
+            // may have left a `0 B` `-wal` and `-shm` on an otherwise idle DB.
+            // Open and immediately close one RW handle with default close
+            // behavior: SQLite's `sqlite3WalClose` acquires the exclusive WAL
+            // locks on `-shm` and unlinks both sidecars with 0 fsyncs iff no
+            // other connection holds the DB open.
+            if let Ok(probe) = rusqlite::Connection::open(&path) {
+                let _ = probe.busy_timeout(Duration::from_millis(0));
+                let _ = probe.pragma_update(None, "synchronous", "OFF");
+                let _ = probe.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
+            }
+        }
         if std::path::Path::new(&wal_path).exists() || std::path::Path::new(&shm_path).exists() {
             return None;
         }
@@ -10581,6 +10775,10 @@ impl<'a> AttestStore<'a> {
     }
 
     fn init_fresh_store_wal(path: &Utf8Path) -> Result<bool, GitError> {
+        Self::init_fresh_store_wal_with_sync(path, store_sync_mode() == "NORMAL")
+    }
+
+    fn init_fresh_store_wal_with_sync(path: &Utf8Path, sync: bool) -> Result<bool, GitError> {
         // An initialized v6 schema is > 64 KiB; skip opening on warm stores.
         if std::fs::metadata(path).is_ok_and(|m| m.len() > 8192) {
             return Ok(false);
@@ -10611,7 +10809,7 @@ impl<'a> AttestStore<'a> {
             tx.execute_batch(GIT_META_SCHEMA_V6_INDEXES_SQL)
                 .map_err(|e| sql_err(path, e))?;
             tx.commit().map_err(|e| sql_err(path, e))?;
-            Self::publish_staged_wal_db(db, tmp, path, restore_sync)?;
+            Self::publish_staged_wal_db(db, tmp, path, sync)?;
             return Ok(true);
         }
         let db = rusqlite::Connection::open(path).map_err(|e| sql_err(path, e))?;
@@ -11255,7 +11453,7 @@ impl<'a> AttestStore<'a> {
         let mut structural_unchanged = false;
         if let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
             had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
-            let pre_state = (!had_prior_wal && checkpoint_after)
+            let pre_state = (!had_prior_wal)
                 .then(|| Self::sqlite_structural_state(&tx))
                 .flatten();
             if Self::record_post_materialize_meta_in_tx(&tx, complete, covered).is_ok() {
@@ -11275,7 +11473,7 @@ impl<'a> AttestStore<'a> {
                 let _ = tx.commit();
             }
         }
-        if checkpoint_after {
+        if checkpoint_after || (!had_prior_wal && structural_unchanged) {
             Self::checkpoint_rebuildable_markers(
                 &path,
                 &db,
@@ -12359,7 +12557,7 @@ impl<'a> AttestStore<'a> {
             rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
         {
             had_prior_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
-            let pre_state = (!had_prior_wal && checkpoint_after)
+            let pre_state = (!had_prior_wal)
                 .then(|| Self::sqlite_structural_state(&tx))
                 .flatten();
             let _ = tx.execute(
@@ -12409,7 +12607,7 @@ impl<'a> AttestStore<'a> {
             structural_unchanged = pre_state.is_some() && pre_state == post_state;
             let _ = tx.commit();
         }
-        if checkpoint_after {
+        if checkpoint_after || (new_oid.is_none() && !had_prior_wal && structural_unchanged) {
             Self::checkpoint_rebuildable_markers(
                 &path,
                 &db,
@@ -12444,7 +12642,9 @@ impl<'a> AttestStore<'a> {
         inline_max: usize,
     ) -> Result<usize, GitError> {
         Ok(self
-            .mark_values_gated(entries, commit, now, inline_max, false, true, |_| Ok(true))?
+            .mark_values_gated(entries, commit, now, inline_max, false, true, true, |_| {
+                Ok(true)
+            })?
             .unwrap_or(0))
     }
 
@@ -12459,6 +12659,13 @@ impl<'a> AttestStore<'a> {
     /// even when `entries` is empty so `gate` can apply tombstones, dropped
     /// deletion records, tree listing, coverage, and `last_materialized` in
     /// one coalesced transaction.
+    ///
+    /// `sync_staged` controls whether a cold-staged temp DB publication
+    /// (`staged_tmp.is_some()`, i.e. initializing a previously absent DB)
+    /// executes `fdatasync` + directory `fsync`. Purely reconstructible cold
+    /// cache hydrations from authoritative git objects pass `false` while
+    /// keeping atomic temp-file-then-rename publication; all local-write and
+    /// merge/push paths pass `true`.
     #[allow(clippy::too_many_arguments)]
     fn mark_values_gated(
         &self,
@@ -12468,6 +12675,7 @@ impl<'a> AttestStore<'a> {
         inline_max: usize,
         always_tx: bool,
         checkpoint: bool,
+        sync_staged: bool,
         gate: impl FnOnce(
             Option<(&rusqlite::Transaction<'_>, &Utf8Path, bool, bool, bool)>,
         ) -> Result<bool, GitError>,
@@ -12800,7 +13008,7 @@ impl<'a> AttestStore<'a> {
         }
         tx.commit().map_err(|e| sql_err(&path, e))?;
         if let Some(tmp) = staged_tmp {
-            Self::publish_staged_wal_db(db, tmp, &path, defer_sync)?;
+            Self::publish_staged_wal_db(db, tmp, &path, sync_staged && defer_sync)?;
         } else if checkpoint {
             Self::checkpoint_wal_durable(&path, &db, defer_sync);
         } else {
@@ -15345,6 +15553,7 @@ impl<'a> AttestStore<'a> {
             inline_max,
             true,
             checkpoint,
+            false,
             |tx_ctx| {
                 if let Some((tx, path, store_was_empty, prior_state_empty, schema_init)) = tx_ctx {
                     if !batch.is_empty() {
@@ -16307,63 +16516,139 @@ impl<'a> AttestStore<'a> {
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .ok();
-                let mut all_tombstones: HashMap<MetaKey, (Tombstone, bool)> = HashMap::new();
-                for (k, t) in Self::ro_all_tombstones(&db, &db_path)? {
-                    all_tombstones.insert((k.target_type, k.target_value, k.key), (t, false));
-                }
-                let mut all_rows: HashMap<MetaKey, (String, i64, i64, bool)> = HashMap::new();
-                let mut stmt = db
-                    .prepare(
-                        "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised \
-                         FROM metadata",
-                    )
-                    .map_err(|e| sql_err(&db_path, e))?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, String>(4)?,
-                            r.get::<_, i64>(5)?,
-                            r.get::<_, i64>(6)?,
-                        ))
-                    })
-                    .map_err(|e| sql_err(&db_path, e))?;
-                for row in rows {
-                    let (tt, tv, key, value, vt, git_ref, promised) =
-                        row.map_err(|e| sql_err(&db_path, e))?;
-                    let Ok(tt) = TargetType::from_str(&tt) else {
-                        return Ok(None);
-                    };
-                    if vt != "string" || (promised == 0 && git_ref != 0 && !is_oid(&value)) {
-                        return Ok(None);
+                let cached_listing_clean = cached_listing_row
+                    .as_ref()
+                    .is_some_and(|(_, t, _)| Self::is_listing_marked_clean(&db, t));
+                let est_rows = cached_listing_row
+                    .as_ref()
+                    .map_or(256, |(_, _, l)| (l.len() / 200).max(256));
+
+                let mut all_tombstones: HashMap<String, (Tombstone, bool)> = HashMap::new();
+                {
+                    let mut tstmt = db
+                        .prepare(
+                            "SELECT target_type, target_value, key, email, timestamp FROM tombstones",
+                        )
+                        .map_err(|e| sql_err(&db_path, e))?;
+                    let trows = tstmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, i64>(4)?,
+                            ))
+                        })
+                        .map_err(|e| sql_err(&db_path, e))?;
+                    for row in trows {
+                        let (tt_s, tv, key, email, timestamp) =
+                            row.map_err(|e| sql_err(&db_path, e))?;
+                        let Ok(tt) = TargetType::from_str(&tt_s) else {
+                            continue;
+                        };
+                        if tv.contains('\0') {
+                            return Ok(None);
+                        }
+                        let mut ck = String::new();
+                        push_composite_meta_key(&mut ck, tt.as_str(), &tv, &key);
+                        all_tombstones.insert(ck, (Tombstone { email, timestamp }, false));
                     }
-                    all_rows.insert((tt, tv, key), (value, git_ref, promised, false));
                 }
-                drop(stmt);
+
+                let mut all_rows: HashMap<String, (String, i64, i64, bool)> =
+                    HashMap::with_capacity(est_rows);
+                {
+                    let mut stmt = db
+                        .prepare(
+                            "SELECT target_type, target_value, key, value, value_type, is_git_ref, is_promised \
+                             FROM metadata",
+                        )
+                        .map_err(|e| sql_err(&db_path, e))?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, i64>(5)?,
+                                r.get::<_, i64>(6)?,
+                            ))
+                        })
+                        .map_err(|e| sql_err(&db_path, e))?;
+                    for row in rows {
+                        let (tt, tv, key, value, vt, git_ref, promised) =
+                            row.map_err(|e| sql_err(&db_path, e))?;
+                        let Ok(tt) = TargetType::from_str(&tt) else {
+                            return Ok(None);
+                        };
+                        if tv.contains('\0')
+                            || vt != "string"
+                            || (promised == 0 && git_ref != 0 && !is_oid(&value))
+                        {
+                            return Ok(None);
+                        }
+                        let mut ck = String::new();
+                        push_composite_meta_key(&mut ck, tt.as_str(), &tv, &key);
+                        all_rows.insert(ck, (value, git_ref, promised, false));
+                    }
+                }
                 drop(db);
 
-                let prev_listing: Vec<u8> = match cached_listing_row {
-                    Some((c, _t, l)) if c == prev_oid && !l.is_empty() => l,
+                let (prev_listing, prev_listing_clean): (Vec<u8>, bool) = match cached_listing_row {
+                    Some((c, _t, l)) if c == prev_oid && !l.is_empty() => (l, cached_listing_clean),
                     other => {
                         let prev_tree = self.commit_tree_oid(prev_oid)?;
                         match other {
-                            Some((_c, t, l)) if t == prev_tree && !l.is_empty() => l,
-                            _ => match self.cached_tree_listing(prev_oid, &prev_tree, false) {
-                                Some(l) => l,
-                                None => match crate::gix_read::ls_tree_recursive(
+                            Some((_c, t, l)) if t == prev_tree && !l.is_empty() => {
+                                (l, cached_listing_clean)
+                            }
+                            Some((_c, at_tree, l)) if !l.is_empty() => {
+                                if let Some(diff_raw) = crate::gix_read::diff_trees_raw(
                                     self.repo.root(),
+                                    Some(&at_tree),
                                     &prev_tree,
-                                ) {
-                                    Some(l) => l,
-                                    None => self
-                                        .repo
+                                ) && let Some(patched) = Self::patch_tree_listing(&l, &diff_raw)
+                                {
+                                    let clean = cached_listing_clean
+                                        && verify_diff_clean(&patched, &diff_raw);
+                                    (patched, clean)
+                                } else {
+                                    match crate::gix_read::ls_tree_recursive(
+                                        self.repo.root(),
+                                        &prev_tree,
+                                    ) {
+                                        Some(l) => (l, false),
+                                        None => (
+                                            self.repo
+                                                .git()
+                                                .args([
+                                                    "ls-tree",
+                                                    "-r",
+                                                    "-z",
+                                                    "--full-tree",
+                                                    &prev_tree,
+                                                ])
+                                                .run()?,
+                                            false,
+                                        ),
+                                    }
+                                }
+                            }
+                            _ => match crate::gix_read::ls_tree_recursive(
+                                self.repo.root(),
+                                &prev_tree,
+                            ) {
+                                Some(l) => (l, false),
+                                None => (
+                                    self.repo
                                         .git()
                                         .args(["ls-tree", "-r", "-z", "--full-tree", &prev_tree])
                                         .run()?,
-                                },
+                                    false,
+                                ),
                             },
                         }
                     }
@@ -16372,88 +16657,110 @@ impl<'a> AttestStore<'a> {
                 let is_sha1 = prev_oid.len() == 40;
                 let mut parts: Vec<&str> = Vec::with_capacity(8);
                 let mut key_buf = String::with_capacity(96);
+                let mut lookup_buf = String::with_capacity(144);
+                let mut raw_buf = Vec::with_capacity(1024);
                 let mut target_base_cache: HashMap<(TargetType, String), String> = HashMap::new();
                 let mut tomb_hash_memo: HashMap<(i64, String), Option<String>> = HashMap::new();
 
                 for (mode, kind, oid_bytes, raw_path) in iter_ls_tree(&prev_listing) {
-                    if kind != b"blob" || mode != b"100644" {
+                    if !prev_listing_clean && (kind != b"blob" || mode != b"100644") {
                         return Ok(None);
                     }
                     let Ok(oid_str) = std::str::from_utf8(oid_bytes) else {
                         return Ok(None);
                     };
-                    if !is_oid(oid_str) {
+                    if !prev_listing_clean && !is_oid(oid_str) {
                         return Ok(None);
                     }
                     let Ok(p) = std::str::from_utf8(raw_path) else {
                         return Ok(None);
                     };
-                    parts.clear();
-                    parts.extend(p.split('/'));
-                    let Ok((ty, value, key_parts)) = parse_path_parts(&parts) else {
-                        return Ok(None);
-                    };
-                    if !valid_target(&ty, &value) {
-                        return Ok(None);
-                    }
-                    let Some(is_tomb) = classify_key_parts_into(key_parts, &mut key_buf) else {
-                        return Ok(None);
-                    };
-                    let rest = match strip_canonical_target_prefix(&ty, &value, p) {
-                        Some(r) => r,
-                        None => {
-                            let base_str = target_base_cache
-                                .entry((ty.clone(), value.clone()))
-                                .or_insert_with(|| {
-                                    let target = Key {
-                                        target_type: ty.clone(),
-                                        target_value: value.clone(),
-                                        key: String::new(),
-                                    }
-                                    .to_target();
-                                    let mut s = git_meta_lib::tree_paths::tree_base_path(&target);
-                                    s.push('/');
-                                    s
-                                });
-                            let Some(r) = p.strip_prefix(base_str.as_str()) else {
-                                return Ok(None);
-                            };
-                            r
-                        }
-                    };
-                    let is_canon = if is_tomb {
-                        rest.strip_prefix("__tombstones/")
-                            .and_then(|r| r.strip_suffix("/__deleted"))
-                            .is_some_and(|seg| {
-                                matches_key_segments(seg, &key_buf)
-                                    && git_meta_lib::types::validate_key(&key_buf).is_ok()
-                            })
-                    } else {
-                        rest.strip_suffix("/__value").is_some_and(|seg| {
-                            matches_key_segments(seg, &key_buf)
-                                && git_meta_lib::types::validate_key(&key_buf).is_ok()
-                        })
-                    };
-                    if !is_canon {
-                        let target = Key {
-                            target_type: ty.clone(),
-                            target_value: value.clone(),
-                            key: String::new(),
-                        }
-                        .to_target();
-                        let canonical = if is_tomb {
-                            git_meta_lib::tree_paths::tombstone_path(&target, &key_buf).ok()
-                        } else {
-                            git_meta_lib::tree_paths::tree_path(&target, &key_buf).ok()
-                        };
-                        if canonical.as_deref() != Some(p) {
+                    let is_tomb = if let Some((ty, tv, is_tomb)) =
+                        parse_canonical_tree_path_fast(p, &mut key_buf)
+                    {
+                        if !prev_listing_clean
+                            && git_meta_lib::types::validate_key(&key_buf).is_err()
+                        {
                             return Ok(None);
                         }
-                    }
+                        push_composite_meta_key(&mut lookup_buf, ty.as_str(), tv, &key_buf);
+                        is_tomb
+                    } else {
+                        parts.clear();
+                        parts.extend(p.split('/'));
+                        let Ok((ty, value, key_parts)) = parse_path_parts(&parts) else {
+                            return Ok(None);
+                        };
+                        if !prev_listing_clean && !valid_target(&ty, &value) {
+                            return Ok(None);
+                        }
+                        let Some(is_tomb) = classify_key_parts_into(key_parts, &mut key_buf) else {
+                            return Ok(None);
+                        };
+                        if !prev_listing_clean {
+                            let rest = match strip_canonical_target_prefix(&ty, &value, p) {
+                                Some(r) => r,
+                                None => {
+                                    let base_str = target_base_cache
+                                        .entry((ty.clone(), value.clone()))
+                                        .or_insert_with(|| {
+                                            let target = Key {
+                                                target_type: ty.clone(),
+                                                target_value: value.clone(),
+                                                key: String::new(),
+                                            }
+                                            .to_target();
+                                            let mut s =
+                                                git_meta_lib::tree_paths::tree_base_path(&target);
+                                            s.push('/');
+                                            s
+                                        });
+                                    let Some(r) = p.strip_prefix(base_str.as_str()) else {
+                                        return Ok(None);
+                                    };
+                                    r
+                                }
+                            };
+                            let is_canon = if is_tomb {
+                                rest.strip_prefix("__tombstones/")
+                                    .and_then(|r| r.strip_suffix("/__deleted"))
+                                    .is_some_and(|seg| {
+                                        matches_key_segments(seg, &key_buf)
+                                            && git_meta_lib::types::validate_key(&key_buf).is_ok()
+                                    })
+                            } else {
+                                rest.strip_suffix("/__value").is_some_and(|seg| {
+                                    matches_key_segments(seg, &key_buf)
+                                        && git_meta_lib::types::validate_key(&key_buf).is_ok()
+                                })
+                            };
+                            if !is_canon {
+                                let target = Key {
+                                    target_type: ty.clone(),
+                                    target_value: value.clone(),
+                                    key: String::new(),
+                                }
+                                .to_target();
+                                let canonical = if is_tomb {
+                                    git_meta_lib::tree_paths::tombstone_path(&target, &key_buf).ok()
+                                } else {
+                                    git_meta_lib::tree_paths::tree_path(&target, &key_buf).ok()
+                                };
+                                if canonical.as_deref() != Some(p) {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                        if value.contains('\0') {
+                            return Ok(None);
+                        }
+                        push_composite_meta_key(&mut lookup_buf, ty.as_str(), &value, &key_buf);
+                        is_tomb
+                    };
 
-                    let lookup = (ty, value, key_buf.clone());
                     if !is_tomb {
-                        if let Some((row_val, git_ref, promised, seen)) = all_rows.get_mut(&lookup)
+                        if let Some((row_val, git_ref, promised, seen)) =
+                            all_rows.get_mut(lookup_buf.as_str())
                         {
                             *seen = true;
                             if *promised == 0 {
@@ -16462,28 +16769,27 @@ impl<'a> AttestStore<'a> {
                                         by_oid.push((p.to_owned(), row_val.clone()));
                                     }
                                 } else {
-                                    let raw = serde_json::from_str::<String>(row_val)
-                                        .unwrap_or_else(|_| row_val.clone());
+                                    unescape_json_string_into(row_val, &mut raw_buf);
                                     let same = is_sha1
                                         && gix::objs::compute_hash(
                                             gix::hash::Kind::Sha1,
                                             gix::objs::Kind::Blob,
-                                            raw.as_bytes(),
+                                            &raw_buf,
                                         )
                                         .ok()
                                         .is_some_and(|id| oid_hex_eq(id, oid_str));
                                     if !same {
-                                        by_bytes.push((p.to_owned(), raw.into_bytes()));
+                                        by_bytes.push((p.to_owned(), raw_buf.clone()));
                                     }
                                 }
                             }
-                        } else if !all_tombstones.contains_key(&lookup) {
+                        } else if !all_tombstones.contains_key(lookup_buf.as_str()) {
                             // Genuine value drop without a deletion record: fail closed.
                             return Ok(None);
                         } else {
                             removed.push(p.to_owned());
                         }
-                    } else if let Some((t, seen)) = all_tombstones.get_mut(&lookup) {
+                    } else if let Some((t, seen)) = all_tombstones.get_mut(lookup_buf.as_str()) {
                         *seen = true;
                         let same = if is_sha1 {
                             let cached = tomb_hash_memo
@@ -16504,32 +16810,37 @@ impl<'a> AttestStore<'a> {
                     }
                 }
 
-                for ((tt, tv, key), (value, git_ref, promised, seen)) in &all_rows {
+                for (ck, (value, git_ref, promised, seen)) in &all_rows {
                     if *seen {
                         continue;
                     }
                     if *promised != 0 {
                         return Ok(None);
                     }
-                    let Some((vpath, _)) = target_paths(tt, tv, key) else {
+                    let Some((tt, tv, key)) = parse_composite_meta_key(ck) else {
+                        return Ok(None);
+                    };
+                    let Some((vpath, _)) = target_paths(&tt, tv, key) else {
                         return Ok(None);
                     };
                     if *git_ref != 0 {
                         by_oid.push((vpath, value.clone()));
                     } else {
-                        let raw =
-                            serde_json::from_str::<String>(value).unwrap_or_else(|_| value.clone());
-                        by_bytes.push((vpath, raw.into_bytes()));
+                        unescape_json_string_into(value, &mut raw_buf);
+                        by_bytes.push((vpath, raw_buf.clone()));
                     }
                 }
-                for ((tt, tv, key), (t, seen)) in &all_tombstones {
+                for (ck, (t, seen)) in &all_tombstones {
                     if *seen {
                         continue;
                     }
                     let Ok(bytes) = serde_json::to_vec(t) else {
                         return Ok(None);
                     };
-                    let Some((_, dpath)) = target_paths(tt, tv, key) else {
+                    let Some((tt, tv, key)) = parse_composite_meta_key(ck) else {
+                        return Ok(None);
+                    };
+                    let Some((_, dpath)) = target_paths(&tt, tv, key) else {
                         return Ok(None);
                     };
                     by_bytes.push((dpath, bytes));
@@ -21034,6 +21345,7 @@ impl<'a> AttestStore<'a> {
                     inline_max,
                     true,
                     true,
+                    merged || linear_parent_tip,
                     |tx_ctx| {
                     let (got, pre_parsed, took) = match (fetched, fetching) {
                         (Some(f), _) => f,
