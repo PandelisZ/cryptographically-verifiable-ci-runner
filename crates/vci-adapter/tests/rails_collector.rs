@@ -216,3 +216,167 @@ fn rails_probe_script_xdg_cache_and_concurrent_light_probe_parity() {
         v_rails_edited.ruby_libs
     );
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn colocated_rails_rspec_ld_cache_rbconfig_xdg_and_spec_walk_parity() {
+    use camino::Utf8PathBuf;
+    use vci_adapter::{Adapter as _, ChildEnv, RUBY_BIN_ENV, RailsAdapter};
+
+    let Some(ruby) = find_ruby() else {
+        eprintln!("SKIPPED: no Ruby 3.4 found");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let xdg = root.join("xdg");
+    let col_dir = root.join("collector");
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::create_dir_all(&col_dir).unwrap();
+    let src_col = workspace_root().join("ruby/vci-collector");
+    for name in ["vci_collector.rb", "vci_probe.rb"] {
+        std::fs::copy(src_col.join(name), col_dir.join(name)).unwrap();
+    }
+
+    let rails_app = root.join("app-rails");
+    let rspec_app = root.join("app-rspec");
+    for (app, runner_gem, runner_ver) in [
+        (&rails_app, "minitest", "5.25.0"),
+        (&rspec_app, "rspec-core", "3.13.0"),
+    ] {
+        std::fs::create_dir_all(app.join("config")).unwrap();
+        std::fs::create_dir_all(app.join(".bundle")).unwrap();
+        std::fs::create_dir_all(app.join("vendor/bundle/ruby/3.4.0/specifications")).unwrap();
+        for (g, v) in [("railties", "8.1.3"), (runner_gem, runner_ver)] {
+            std::fs::create_dir_all(app.join(format!("vendor/bundle/ruby/3.4.0/gems/{g}-{v}/lib")))
+                .unwrap();
+            std::fs::write(
+                app.join(format!(
+                    "vendor/bundle/ruby/3.4.0/specifications/{g}-{v}.gemspec"
+                )),
+                format!("Gem::Specification.new {{ |s| s.name = \"{g}\"; s.version = \"{v}\" }}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            app.join("Gemfile"),
+            format!("source \"https://rubygems.org\"\ngem \"railties\"\ngem \"{runner_gem}\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("Gemfile.lock"),
+            format!(
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    {runner_gem} ({runner_ver})\n    railties (8.1.3)\n\nPLATFORMS\n  ruby\n  x86_64-linux\n  x86_64-linux-gnu\n  arm64-darwin\n\nDEPENDENCIES\n  {runner_gem}\n  railties\n\nBUNDLED WITH\n   4.0.9\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            app.join(".bundle/config"),
+            "---\nBUNDLE_PATH: \"vendor/bundle\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("config/database.yml"),
+            "test:\n  adapter: sqlite3\n",
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(rspec_app.join("spec/models")).unwrap();
+    std::fs::create_dir_all(rspec_app.join("spec/support")).unwrap();
+    std::fs::create_dir_all(rspec_app.join("spec/factories")).unwrap();
+    std::fs::write(rspec_app.join(".rspec"), "--require spec_helper\n").unwrap();
+    std::fs::write(
+        rspec_app.join("spec/spec_helper.rb"),
+        "RSpec.configure { |c| c.order = :random }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rspec_app.join("spec/models/a_spec.rb"),
+        "RSpec.describe {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rspec_app.join("spec/support/helper.rb"),
+        "module SupportHelper; end\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rspec_app.join("spec/factories/users.rb"),
+        "module UserFactory; end\n",
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+
+    let env: ChildEnv = Some(vec![
+        ("XDG_CACHE_HOME".into(), xdg.as_os_str().to_os_string()),
+        (RUBY_BIN_ENV.into(), ruby.as_os_str().to_os_string()),
+        ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+    ]);
+
+    let col_dir_utf8 = Utf8PathBuf::from_path_buf(col_dir).unwrap();
+    let rails_dir = Utf8PathBuf::from_path_buf(rails_app).unwrap();
+    let rspec_dir = Utf8PathBuf::from_path_buf(rspec_app).unwrap();
+
+    // 1) Cold concurrent probe of co-located rails + rspec writes
+    //    `rails-ld-cache-v1` and `rails-rbconfig-v1` in XDG.
+    let (v_rails_cold, v_rspec_cold) = std::thread::scope(|s| {
+        let h_rails = s.spawn(|| {
+            let a = RailsAdapter::new(&rails_dir).with_collector(col_dir_utf8.clone());
+            a.tool_versions_with_env(&env).expect("rails cold probe")
+        });
+        let h_rspec = s.spawn(|| {
+            let a = RailsAdapter::new(&rspec_dir).with_collector(col_dir_utf8.clone());
+            a.tool_versions_with_env(&env).expect("rspec cold probe")
+        });
+        (h_rails.join().unwrap(), h_rspec.join().unwrap())
+    });
+
+    // Wait >1s so newly written XDG entries are strictly non-racy.
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+
+    let ld_bucket = xdg.join("vci/rails-ld-cache-v1");
+    let rbcfg_bucket = xdg.join("vci/rails-rbconfig-v1");
+    // When this test owned the process-wide base-Ruby singleflight (always true
+    // when run standalone, and true for whichever parallel test wins the cold
+    // flight), `rails-ld-cache-v1` and `rails-rbconfig-v1` must both be written.
+    if xdg.join("vci/rails-base-ruby-v1").is_dir() {
+        assert!(
+            ld_bucket.is_dir() && std::fs::read_dir(&ld_bucket).unwrap().next().is_some(),
+            "expected rails-ld-cache-v1 XDG entry alongside rails-base-ruby-v1"
+        );
+        assert!(
+            rbcfg_bucket.is_dir() && std::fs::read_dir(&rbcfg_bucket).unwrap().next().is_some(),
+            "expected rails-rbconfig-v1 XDG entry alongside rails-base-ruby-v1"
+        );
+    }
+
+    // 2) Keep ONLY `rails-ld-cache-v1` and `rails-rbconfig-v1` warm, drop all
+    //    higher-level buckets, and verify exact ToolVersions parity.
+    for entry in std::fs::read_dir(xdg.join("vci")).unwrap() {
+        let p = entry.unwrap().path();
+        let name = p.file_name().and_then(|n| n.to_str());
+        if name != Some("rails-ld-cache-v1") && name != Some("rails-rbconfig-v1") {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+    let v_rails_partial = RailsAdapter::new(&rails_dir)
+        .with_collector(col_dir_utf8.clone())
+        .tool_versions_with_env(&env)
+        .expect("rails probe with warm ld+rbconfig caches");
+    let v_rspec_partial = RailsAdapter::new(&rspec_dir)
+        .with_collector(col_dir_utf8)
+        .tool_versions_with_env(&env)
+        .expect("rspec probe with warm ld+rbconfig caches");
+    assert_eq!(v_rails_partial, v_rails_cold);
+    assert_eq!(v_rspec_partial, v_rspec_cold);
+
+    // 3) Repeated `list_test_files` on rspec-app hits memoized spec/ walk with identical output.
+    let rspec_adapter = RailsAdapter::new(&rspec_dir);
+    let specs_1 = rspec_adapter.list_test_files(&env).expect("list specs 1");
+    let specs_2 = rspec_adapter.list_test_files(&env).expect("list specs 2");
+    assert_eq!(specs_1.len(), 1);
+    assert_eq!(
+        specs_1.iter().map(|f| &f.abs).collect::<Vec<_>>(),
+        specs_2.iter().map(|f| &f.abs).collect::<Vec<_>>()
+    );
+}
