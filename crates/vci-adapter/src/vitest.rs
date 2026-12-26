@@ -13,9 +13,10 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::cache_util::{
-    ExternalCacheRoots, GitRepo, NativeBinaryIdentity, StatFingerprint, env_var_pub, find_git_repo,
-    hash_env_matching, looks_like_shim_path, probe_cache_disabled, read_checked_cache,
-    resolve_executable_path, stat_fingerprint, stat_fingerprint_from_meta, write_checked_cache,
+    ExternalCacheRoots, GitRepo, NativeBinaryIdentity, StatFingerprint, canonicalize_path_cached,
+    canonicalize_utf8_cached, env_var_pub, find_git_repo, find_git_root_fast, hash_env_matching,
+    looks_like_shim_path, probe_cache_disabled, read_checked_cache, resolve_executable_path,
+    stat_fingerprint, stat_fingerprint_from_meta, write_checked_cache,
 };
 pub(crate) use crate::cache_util::{apply_env, describe};
 use crate::{
@@ -51,6 +52,8 @@ const JS_PACKAGE_NAME: &str = "@vci/vitest";
 
 const VITEST_PROBE_CACHE_ENV: &str = "VCI_VITEST_PROBE_CACHE";
 const VITEST_ELF_PROBE_ENV: &str = "VCI_VITEST_ELF_PROBE";
+const NODE_ELF_CACHE_BUCKET: &str = "node-elf-v1";
+const VITEST_STAT_MEMO_BUCKET: &str = "vitest-stat-memo-v1";
 const VITEST_NODE_CACHE_BUCKET: &str = "vitest-node-v1";
 const VITEST_TOOLS_CACHE_BUCKET: &str = "vitest-tools-v2";
 const VITEST_LIST_CACHE_BUCKET: &str = "vitest-list-v2";
@@ -61,6 +64,9 @@ const MAX_STATIC_WALKED_FILES: usize = 65_536;
 const MAX_CACHED_FILE_BYTES: u64 = 512 * 1024;
 const MAX_RACY_HASH_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CONFIG_IMPORT_DEPTH: usize = 8;
+const MAX_STAT_MEMO_SMALL_UTF8: usize = 2048;
+const MAX_STAT_MEMO_FILES: usize = 64;
+const MAX_STAT_MEMO_NODE_MODULES: usize = 8;
 
 /// Ephemeral tool cache directories inside `node_modules/` created by Vite /
 /// Vitest / VCI during `vitest list` or `vitest run`. Ignoring them in the
@@ -163,12 +169,22 @@ impl CachedEntryKind {
             Self::Other
         }
     }
+
+    fn tag(self) -> u8 {
+        match self {
+            Self::Symlink => b'L',
+            Self::Dir => b'D',
+            Self::File => b'F',
+            Self::Other => b'O',
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 struct CachedDirEntry {
     stat: StatFingerprint,
     entries: Vec<(String, CachedEntryKind)>,
+    has_non_utf8: bool,
 }
 
 impl CachedDirEntry {
@@ -247,25 +263,96 @@ fn is_native_binary_magic_bytes(head: &[u8]) -> bool {
     head.len() >= 2 && &head[..2] == b"MZ"
 }
 
-fn native_binary_identity_file_and_edges(
-    original: &Path,
-) -> Option<(NativeBinaryIdentity, Arc<std::fs::File>, Arc<ElfFileEdges>)> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct NodeElfCacheEntry {
+    canonical_path: String,
+    stat: StatFingerprint,
+    edge_sha256: String,
+    stable_at_write: bool,
+    elf_probed: bool,
+    elf_version: Option<String>,
+}
 
-    let canonical = std::fs::canonicalize(original).ok()?;
+fn node_elf_cache_key(canonical_path: &Path) -> String {
+    let mut h = Sha256::new();
+    h.update(b"vci-node-elf-v1\0");
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(b"\0");
+    h.update(std::env::consts::ARCH.as_bytes());
+    h.update(b"\0");
+    h.update(os_name_bytes(canonical_path.as_os_str()));
+    hex::encode(h.finalize())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VitestStatMemoFileEntry {
+    stat: StatFingerprint,
+    sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    small_utf8: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VitestStatMemoNodeModulesEntry {
+    stat: StatFingerprint,
+    digest: String,
+    sentinel_mask: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct VitestProjectStatMemo {
+    files: BTreeMap<String, VitestStatMemoFileEntry>,
+    node_modules: BTreeMap<String, VitestStatMemoNodeModulesEntry>,
+}
+
+fn vitest_stat_memo_key(project_dir: &Utf8Path) -> String {
+    let mut h = Sha256::new();
+    h.update(b"vci-vitest-stat-memo-v1\0");
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(b"\0");
+    h.update(std::env::consts::ARCH.as_bytes());
+    h.update(b"\0");
+    h.update(project_dir.as_str().as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn native_binary_identity_file_and_edges_resolved(
+    original: &Path,
+    canonical: PathBuf,
+) -> Option<(NativeBinaryIdentity, Arc<std::fs::File>, Arc<ElfFileEdges>)> {
     if looks_like_shim_path(original, &canonical) {
         return None;
     }
-    let mut f = std::fs::File::open(&canonical).ok()?;
+    let f = std::fs::File::open(&canonical).ok()?;
     let meta = f.metadata().ok()?;
     if !meta.is_file() {
         return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        // Advise random access before reading head/tail so the kernel skips
+        // sequential 16 KiB readahead on cold-evicted `node` ELFs.
+        unsafe {
+            let _ = libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+        }
     }
     let stat = stat_fingerprint_from_meta(&meta);
     let file_len = meta.len();
     const EDGE: usize = 4096;
     let mut head = vec![0u8; EDGE.min(file_len as usize)];
-    f.read_exact(&mut head).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        f.read_exact_at(&mut head, 0).ok()?;
+    }
+    #[cfg(not(unix))]
+    let mut f = {
+        use std::io::Read as _;
+        let mut f = f;
+        f.read_exact(&mut head).ok()?;
+        f
+    };
     if !is_native_binary_magic_bytes(&head) {
         return None;
     }
@@ -273,10 +360,20 @@ fn native_binary_identity_file_and_edges(
     h.update(&head);
     let (tail_offset, tail) = if file_len > EDGE as u64 {
         let mut tail = vec![0u8; EDGE];
-        f.seek(SeekFrom::End(-(EDGE as i64))).ok()?;
-        f.read_exact(&mut tail).ok()?;
+        let off = file_len - EDGE as u64;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            f.read_exact_at(&mut tail, off).ok()?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            f.seek(SeekFrom::End(-(EDGE as i64))).ok()?;
+            f.read_exact(&mut tail).ok()?;
+        }
         h.update(&tail);
-        (file_len - EDGE as u64, tail)
+        (off, tail)
     } else {
         (0, Vec::new())
     };
@@ -295,31 +392,18 @@ fn native_binary_identity_file_and_edges(
     ))
 }
 
-/// Locate the enclosing git repository starting from a known-canonical
-/// directory without re-canonicalizing on the common non-worktree path.
+#[cfg(test)]
+fn native_binary_identity_file_and_edges(
+    original: &Path,
+) -> Option<(NativeBinaryIdentity, Arc<std::fs::File>, Arc<ElfFileEdges>)> {
+    let canonical = canonicalize_path_cached(original).ok()?;
+    native_binary_identity_file_and_edges_resolved(original, canonical)
+}
+
+/// Locate the enclosing git repository via the shared stat-validated
+/// `cache_util::find_git_repo` cache.
 fn find_git_repo_from_canonical(canonical_start: &Utf8Path) -> Option<GitRepo> {
-    for dir in canonical_start.ancestors() {
-        let dot_git = dir.join(".git");
-        let Ok(lmeta) = std::fs::symlink_metadata(&dot_git) else {
-            continue;
-        };
-        if lmeta.file_type().is_dir() {
-            match std::fs::read_to_string(dot_git.join("commondir")) {
-                Ok(s) if !s.trim().is_empty() => return find_git_repo(canonical_start),
-                _ => {
-                    return Some(GitRepo {
-                        root: dir.to_owned(),
-                        raw_root: dir.to_owned(),
-                        common_dir: dot_git,
-                    });
-                }
-            }
-        }
-        if lmeta.file_type().is_file() || lmeta.file_type().is_symlink() {
-            return find_git_repo(canonical_start);
-        }
-    }
-    None
+    find_git_repo(canonical_start)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,8 +454,10 @@ struct CachedNodeBin {
     key: NodeBinCacheKey,
     resolved_path: PathBuf,
     identity: NativeBinaryIdentity,
-    file: Arc<std::fs::File>,
-    edges: Arc<ElfFileEdges>,
+    file: Option<Arc<std::fs::File>>,
+    edges: Option<Arc<ElfFileEdges>>,
+    cached_elf_version: Option<Option<String>>,
+    from_xdg_hit: bool,
     generation: u64,
 }
 
@@ -383,11 +469,19 @@ struct NodeBinCacheState {
     generation: u64,
 }
 
-type ResolvedNodeBin = (
+type ResolvedNodeBinTuple = (
     NativeBinaryIdentity,
     Option<Arc<std::fs::File>>,
     Option<Arc<ElfFileEdges>>,
 );
+
+struct ResolvedNodeBin {
+    identity: NativeBinaryIdentity,
+    file: Option<Arc<std::fs::File>>,
+    edges: Option<Arc<ElfFileEdges>>,
+    cached_elf_version: Option<Option<String>>,
+    from_xdg_hit: bool,
+}
 
 #[derive(Default)]
 struct NodeBinCache {
@@ -414,7 +508,8 @@ impl NodeBinCache {
         program: &OsStr,
         env: &ChildEnv,
         now: Option<(i64, u32)>,
-    ) -> Option<(NativeBinaryIdentity, Arc<std::fs::File>, Arc<ElfFileEdges>)> {
+        node_elf_dirs: impl FnOnce(&Path) -> Vec<Utf8PathBuf>,
+    ) -> Option<ResolvedNodeBin> {
         let key = NodeBinCacheKey::new(program, env);
         let mut guard = self.state.lock().ok()?;
         loop {
@@ -433,11 +528,13 @@ impl NodeBinCache {
                     .iter()
                     .find(|e| e.key == key && e.generation > wait_gen)
                 {
-                    return Some((
-                        hit.identity.clone(),
-                        Arc::clone(&hit.file),
-                        Arc::clone(&hit.edges),
-                    ));
+                    return Some(ResolvedNodeBin {
+                        identity: hit.identity.clone(),
+                        file: hit.file.as_ref().map(Arc::clone),
+                        edges: hit.edges.as_ref().map(Arc::clone),
+                        cached_elf_version: hit.cached_elf_version.clone(),
+                        from_xdg_hit: hit.from_xdg_hit,
+                    });
                 }
                 continue;
             }
@@ -449,7 +546,13 @@ impl NodeBinCache {
                 if stat_is_stable_for_cache(&hit.identity.stat, now_ts)
                     && stat_fingerprint(&hit.resolved_path).as_ref() == Some(&hit.identity.stat)
                 {
-                    return Some((hit.identity, hit.file, hit.edges));
+                    return Some(ResolvedNodeBin {
+                        identity: hit.identity,
+                        file: hit.file,
+                        edges: hit.edges,
+                        cached_elf_version: hit.cached_elf_version,
+                        from_xdg_hit: hit.from_xdg_hit,
+                    });
                 }
                 guard = self.state.lock().ok()?;
                 guard.entries.retain(|e| e.key != key);
@@ -489,7 +592,65 @@ impl NodeBinCache {
         };
 
         let resolved_path = resolve_executable_path(program, env)?;
-        let (identity, file, edges) = native_binary_identity_file_and_edges(&resolved_path)?;
+        let canonical = canonicalize_path_cached(&resolved_path).ok()?;
+        if looks_like_shim_path(&resolved_path, &canonical) {
+            return None;
+        }
+
+        // Check stat-validated XDG `node-elf-v1` cache before opening `node` so
+        // warm-XDG runs issue 0 `openat`/`read`/`pread64` syscalls and fault 0
+        // pages on the `node` binary while invalidating on any stat change.
+        let mut xdg_hit: Option<(NativeBinaryIdentity, Option<Option<String>>)> = None;
+        if let Some(now_ts) = now
+            && let Ok(meta) = std::fs::metadata(&canonical)
+            && meta.is_file()
+        {
+            let st = stat_fingerprint_from_meta(&meta);
+            if stat_is_stable_for_cache(&st, now_ts) {
+                let dirs = node_elf_dirs(&canonical);
+                if !dirs.is_empty() {
+                    let cache_key = node_elf_cache_key(&canonical);
+                    if let Some(entry) = read_checked_cache::<NodeElfCacheEntry>(&dirs, &cache_key)
+                    {
+                        let canon_str = canonical.to_string_lossy();
+                        if entry.stable_at_write
+                            && entry.canonical_path == canon_str.as_ref()
+                            && entry.stat == st
+                            && !entry.edge_sha256.is_empty()
+                        {
+                            let identity = NativeBinaryIdentity {
+                                canonical_path: entry.canonical_path,
+                                stat: st,
+                                edge_sha256: entry.edge_sha256,
+                            };
+                            let cached_elf = entry.elf_probed.then_some(entry.elf_version);
+                            xdg_hit = Some((identity, cached_elf));
+                        }
+                    }
+                }
+            }
+        }
+
+        let resolved = if let Some((identity, cached_elf_version)) = xdg_hit {
+            ResolvedNodeBin {
+                identity,
+                file: None,
+                edges: None,
+                cached_elf_version,
+                from_xdg_hit: true,
+            }
+        } else {
+            let (identity, file, edges) =
+                native_binary_identity_file_and_edges_resolved(&resolved_path, canonical)?;
+            ResolvedNodeBin {
+                identity,
+                file: Some(file),
+                edges: Some(edges),
+                cached_elf_version: None,
+                from_xdg_hit: false,
+            }
+        };
+
         if let Ok(mut guard) = self.state.lock() {
             guard.generation = guard.generation.wrapping_add(1).max(1);
             let generation = guard.generation;
@@ -500,13 +661,46 @@ impl NodeBinCache {
             guard.entries.push(CachedNodeBin {
                 key,
                 resolved_path,
-                identity: identity.clone(),
-                file: Arc::clone(&file),
-                edges: Arc::clone(&edges),
+                identity: resolved.identity.clone(),
+                file: resolved.file.as_ref().map(Arc::clone),
+                edges: resolved.edges.as_ref().map(Arc::clone),
+                cached_elf_version: resolved.cached_elf_version.clone(),
+                from_xdg_hit: resolved.from_xdg_hit,
                 generation,
             });
         }
-        Some((identity, file, edges))
+        Some(resolved)
+    }
+
+    fn record_elf_probe(
+        &self,
+        canonical_path: &str,
+        stat: &StatFingerprint,
+        elf_probed: bool,
+        elf_version: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            for e in &mut guard.entries {
+                if e.identity.canonical_path == canonical_path && &e.identity.stat == stat {
+                    if elf_probed {
+                        e.cached_elf_version = Some(elf_version.clone());
+                    }
+                    e.from_xdg_hit = true;
+                }
+            }
+        }
+    }
+
+    fn needs_identity_persist(&self, canonical_path: &str, stat: &StatFingerprint) -> bool {
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        guard.entries.iter().any(|e| {
+            e.identity.canonical_path == canonical_path
+                && &e.identity.stat == stat
+                && !e.from_xdg_hit
+                && e.cached_elf_version.is_none()
+        })
     }
 }
 
@@ -538,11 +732,18 @@ struct VitestFsCache {
     git_repo_in_flight: bool,
     raw_git_repo: Option<GitRepo>,
     ext_roots: Option<CachedExternalRoots>,
+    ext_roots_in_flight: bool,
     files: BTreeMap<PathBuf, CachedFileEntry>,
     in_flight_files: BTreeSet<PathBuf>,
+    in_flight_dirs: BTreeSet<PathBuf>,
     waiters: usize,
     dirs: BTreeMap<PathBuf, CachedDirEntry>,
     node_modules: BTreeMap<PathBuf, CachedNodeModulesEntry>,
+    stat_memo_loaded: bool,
+    stat_memo_in_flight: bool,
+    stat_memo_dirty: bool,
+    active_snapshot_ops: usize,
+    pending_node_elf_identity: Option<(NativeBinaryIdentity, (i64, u32))>,
     plugin: Option<CachedPlugin>,
 }
 
@@ -672,7 +873,7 @@ pub fn find_js_plugin(project_dir: &Utf8Path) -> Result<Utf8PathBuf, AdapterErro
     // puts in VCI_JS_PLUGIN; a pnpm link) would otherwise give Node one
     // spelling of the collector's files and the collector another, and its
     // own files would look like inputs outside the repository.
-    Ok(dir.canonicalize_utf8()?)
+    Ok(canonicalize_utf8_cached(&dir)?)
 }
 
 fn wrapper_module_from_json(
@@ -997,6 +1198,7 @@ struct VitestToolsSnapshot {
     node_bin: NativeBinaryIdentity,
     node_file: Option<Arc<std::fs::File>>,
     node_edges: Option<Arc<ElfFileEdges>>,
+    node_cached_elf_version: Option<Option<String>>,
     vitest_pj_path: Utf8PathBuf,
     vitest_pj_bytes: Option<Vec<u8>>,
     vite_pj_path: Utf8PathBuf,
@@ -1063,12 +1265,58 @@ fn read_and_sha256_file_with_meta(
     meta: &std::fs::Metadata,
     keep_bytes: bool,
 ) -> Option<(String, Option<Vec<u8>>)> {
+    use std::io::Read as _;
+
     if !meta.is_file() || meta.len() > MAX_RACY_HASH_BYTES {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    let mut f = std::fs::File::open(path).ok()?;
+    let want_bytes = keep_bytes && meta.len() <= MAX_CACHED_FILE_BYTES;
+    if !want_bytes {
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 32 * 1024];
+        let mut total = 0u64;
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total = total.saturating_add(n as u64);
+                    if total > MAX_RACY_HASH_BYTES {
+                        return None;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        return Some((hex::encode(hasher.finalize()), None));
+    }
+    let cap = (meta.len() as usize).saturating_add(1);
+    let mut bytes = vec![0u8; cap];
+    let mut filled = 0usize;
+    loop {
+        if filled == bytes.len() {
+            if bytes.len() as u64 > MAX_RACY_HASH_BYTES {
+                return None;
+            }
+            let next_len = bytes
+                .len()
+                .saturating_mul(2)
+                .max(4096)
+                .min((MAX_RACY_HASH_BYTES as usize).saturating_add(1));
+            bytes.resize(next_len, 0);
+        }
+        match f.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    bytes.truncate(filled);
     let sha256 = hex::encode(Sha256::digest(&bytes));
-    let keep = (keep_bytes && meta.len() <= MAX_CACHED_FILE_BYTES).then_some(bytes);
+    let keep = (bytes.len() as u64 <= MAX_CACHED_FILE_BYTES).then_some(bytes);
     Some((sha256, keep))
 }
 
@@ -1137,13 +1385,7 @@ fn os_name_bytes(s: &OsStr) -> Vec<u8> {
 }
 
 fn find_git_root(start: &Utf8Path) -> Option<Utf8PathBuf> {
-    for ancestor in start.ancestors() {
-        let dot_git = ancestor.join(".git");
-        if std::fs::symlink_metadata(&dot_git).is_ok() {
-            return Some(ancestor.to_owned());
-        }
-    }
-    None
+    find_git_root_fast(start)
 }
 
 fn stop_root_for(project_dir: &Utf8Path) -> Utf8PathBuf {
@@ -1264,6 +1506,18 @@ fn capture_portable_file_check(
     .map(|(check, _)| check)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedBytesMode {
+    /// Never need file bytes (digest only).
+    Discard,
+    /// Return cached bytes if already resident (and retain bytes when reading
+    /// on a cold miss), but accept a stat-validated digest-only hit from
+    /// `vitest-stat-memo-v1` without re-opening the file.
+    PreferIfCached,
+    /// Callers require the raw bytes (if `<= MAX_CACHED_FILE_BYTES`).
+    Require,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_portable_file_check_cached(
     path: &Path,
@@ -1275,6 +1529,35 @@ fn capture_portable_file_check_cached(
     cache: Option<&VitestFsCacheSync>,
     now: Option<(i64, u32)>,
 ) -> Option<(PortableFileCheck, Option<Vec<u8>>)> {
+    capture_portable_file_check_cached_mode(
+        path,
+        project_dir,
+        raw_project_dir,
+        stop_root,
+        disallow_external_symlink,
+        if keep_bytes {
+            CachedBytesMode::Require
+        } else {
+            CachedBytesMode::Discard
+        },
+        cache,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_portable_file_check_cached_mode(
+    path: &Path,
+    project_dir: &Utf8Path,
+    raw_project_dir: &Utf8Path,
+    stop_root: &Utf8Path,
+    disallow_external_symlink: bool,
+    bytes_mode: CachedBytesMode,
+    cache: Option<&VitestFsCacheSync>,
+    now: Option<(i64, u32)>,
+) -> Option<(PortableFileCheck, Option<Vec<u8>>)> {
+    let keep_bytes_on_read = bytes_mode != CachedBytesMode::Discard;
+    let require_bytes = bytes_mode == CachedBytesMode::Require;
     let lmeta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e)
@@ -1318,11 +1601,17 @@ fn capture_portable_file_check_cached(
             loop {
                 if let Some(hit) = guard.files.get(path)
                     && hit.stat == st
-                    && (!keep_bytes || hit.bytes.is_some() || lmeta.len() > MAX_CACHED_FILE_BYTES)
+                    && (!require_bytes
+                        || hit.bytes.is_some()
+                        || lmeta.len() > MAX_CACHED_FILE_BYTES)
                 {
                     return Some((
                         hit.check.clone(),
-                        if keep_bytes { hit.bytes.clone() } else { None },
+                        if keep_bytes_on_read {
+                            hit.bytes.clone()
+                        } else {
+                            None
+                        },
                     ));
                 }
                 if guard.in_flight_files.contains(path) {
@@ -1344,7 +1633,7 @@ fn capture_portable_file_check_cached(
         }
     }
     let (symlink_target, check_path, tmeta) = if is_symlink {
-        let canon = std::fs::canonicalize(path).ok()?;
+        let canon = canonicalize_path_cached(path).ok()?;
         let canon_utf8 = Utf8PathBuf::from_path_buf(canon.clone()).ok()?;
         let classified =
             classify_portable_path(&canon_utf8, project_dir, raw_project_dir, stop_root)?;
@@ -1358,7 +1647,8 @@ fn capture_portable_file_check_cached(
     };
     if tmeta.is_file() {
         let st = stat_fingerprint_from_meta(&tmeta);
-        let (sha256, bytes) = read_and_sha256_file_with_meta(&check_path, &tmeta, keep_bytes)?;
+        let (sha256, bytes) =
+            read_and_sha256_file_with_meta(&check_path, &tmeta, keep_bytes_on_read)?;
         let check = PortableFileCheck::File {
             symlink_target,
             sha256,
@@ -1375,6 +1665,7 @@ fn capture_portable_file_check_cached(
                     bytes: bytes.clone(),
                 },
             );
+            guard.stat_memo_dirty = true;
         }
         Some((check, bytes))
     } else if tmeta.is_dir() {
@@ -1445,7 +1736,7 @@ fn capture_node_modules_dir_check_cached(
     };
     let is_symlink = lmeta.file_type().is_symlink();
     let (symlink_target, check_path, tmeta) = if is_symlink {
-        let canon = std::fs::canonicalize(path).ok()?;
+        let canon = canonicalize_path_cached(path).ok()?;
         let canon_utf8 = Utf8PathBuf::from_path_buf(canon.clone()).ok()?;
         let classified =
             classify_portable_path(&canon_utf8, project_dir, raw_project_dir, stop_root)?;
@@ -1479,6 +1770,7 @@ fn capture_node_modules_dir_check_cached(
         && let Ok(mut guard) = c.lock()
     {
         guard.node_modules.insert(check_path, snap.clone());
+        guard.stat_memo_dirty = true;
     }
     Some((
         PortableFileCheck::Dir {
@@ -1503,13 +1795,13 @@ fn capture_walk_up_portable_cached(
     for dir in project_dir.ancestors() {
         let p = dir.join(rel);
         let in_repo = dir.starts_with(stop_root);
-        let (check, bytes) = capture_portable_file_check_cached(
+        let (check, bytes) = capture_portable_file_check_cached_mode(
             p.as_std_path(),
             project_dir,
             raw_project_dir,
             stop_root,
             false,
-            true,
+            CachedBytesMode::PreferIfCached,
             cache,
             now,
         )?;
@@ -1540,13 +1832,13 @@ fn capture_vite_pj_portable_cached(
     for dir in project_dir.ancestors() {
         let p = dir.join("node_modules/vite/package.json");
         let in_repo = dir.starts_with(stop_root);
-        let (check, bytes) = capture_portable_file_check_cached(
+        let (check, bytes) = capture_portable_file_check_cached_mode(
             p.as_std_path(),
             project_dir,
             raw_project_dir,
             stop_root,
             false,
-            true,
+            CachedBytesMode::PreferIfCached,
             cache,
             now,
         )?;
@@ -1566,19 +1858,19 @@ fn capture_vite_pj_portable_cached(
 
     // Not found in any ancestor of `project_dir` (including above `stop_root`).
     // Mirror Vitest/collector fallback: walk up from `vitest`'s canonical dir.
-    let real = vitest_pj.parent()?.canonicalize_utf8().ok()?;
+    let real = canonicalize_utf8_cached(vitest_pj.parent()?).ok()?;
     let mut fallback_probes = Vec::new();
     let mut portable = true;
     for dir in real.ancestors() {
         let p = dir.join("node_modules/vite/package.json");
         let in_repo = dir.starts_with(stop_root);
-        let (check, bytes) = capture_portable_file_check_cached(
+        let (check, bytes) = capture_portable_file_check_cached_mode(
             p.as_std_path(),
             project_dir,
             raw_project_dir,
             stop_root,
             false,
-            true,
+            CachedBytesMode::PreferIfCached,
             cache,
             now,
         )?;
@@ -2290,7 +2582,7 @@ fn resolve_local_config_import(
         let std_p = cand.as_std_path();
         if std_p.is_file() {
             // Also verify canonical path stays inside `stop_root` (no symlink escape).
-            let canon = std::fs::canonicalize(std_p).ok()?;
+            let canon = canonicalize_path_cached(std_p).ok()?;
             if !canon.starts_with(stop_root.as_std_path()) {
                 return None;
             }
@@ -2451,7 +2743,7 @@ fn track_tsconfig_extends(
                     return None;
                 }
                 if cand.as_std_path().is_file() {
-                    let canon = std::fs::canonicalize(cand.as_std_path()).ok()?;
+                    let canon = canonicalize_path_cached(cand.as_std_path()).ok()?;
                     if !canon.starts_with(stop_root.as_std_path()) {
                         return None;
                     }
@@ -2505,25 +2797,66 @@ fn read_dir_snapshot_cached(
         return None;
     }
     let st = stat_fingerprint_from_meta(&meta);
+    struct InFlightDirGuard<'a> {
+        cache: &'a VitestFsCacheSync,
+        dir: PathBuf,
+    }
+    impl Drop for InFlightDirGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.cache.lock() {
+                guard.in_flight_dirs.remove(&self.dir);
+                if guard.waiters > 0 {
+                    self.cache.notify.notify_all();
+                }
+            }
+        }
+    }
+    let mut _in_flight_dir: Option<InFlightDirGuard<'_>> = None;
     if !is_symlink
         && let (Some(c), Some(now_ts)) = (cache, now)
         && stat_is_stable_for_cache(&st, now_ts)
-        && let Ok(guard) = c.lock()
-        && let Some(hit) = guard.dirs.get(dir)
-        && hit.stat == st
+        && let Ok(mut guard) = c.lock()
     {
-        return Some(hit.clone());
+        loop {
+            if let Some(hit) = guard.dirs.get(dir)
+                && hit.stat == st
+            {
+                return Some(hit.clone());
+            }
+            if guard.in_flight_dirs.contains(dir) {
+                guard.waiters += 1;
+                let Ok(mut next) = c.notify.wait(guard) else {
+                    break;
+                };
+                next.waiters = next.waiters.saturating_sub(1);
+                guard = next;
+                continue;
+            }
+            guard.in_flight_dirs.insert(dir.to_path_buf());
+            _in_flight_dir = Some(InFlightDirGuard {
+                cache: c,
+                dir: dir.to_path_buf(),
+            });
+            break;
+        }
     }
     let mut entries = Vec::new();
+    let mut has_non_utf8 = false;
     for ent in std::fs::read_dir(dir).ok()? {
         let ent = ent.ok()?;
         let fname = ent.file_name();
         let ft = ent.file_type().ok()?;
         if let Some(s) = fname.to_str() {
             entries.push((s.to_owned(), CachedEntryKind::from_file_type(ft)));
+        } else {
+            has_non_utf8 = true;
         }
     }
-    let snap = CachedDirEntry { stat: st, entries };
+    let snap = CachedDirEntry {
+        stat: st,
+        entries,
+        has_non_utf8,
+    };
     if !is_symlink
         && let Some(c) = cache
         && let Ok(mut guard) = c.lock()
@@ -2539,6 +2872,7 @@ fn read_dir_snapshot_cached(
 fn capture_project_dir_checks_full(
     project_dir: &Utf8Path,
     cache: Option<&VitestFsCacheSync>,
+    now: Option<(i64, u32)>,
 ) -> Option<(
     Vec<PortableDirCheck>,
     CachedDirEntry,
@@ -2554,10 +2888,6 @@ fn capture_project_dir_checks_full(
             return None;
         }
         let std_dir = dir.as_std_path();
-        let lmeta = std::fs::symlink_metadata(std_dir).ok()?;
-        if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
-            return None;
-        }
         let is_root = dir == project_dir;
         let rel_path = if is_root {
             String::new()
@@ -2570,68 +2900,99 @@ fn capture_project_dir_checks_full(
         };
         let mut rows: Vec<(Vec<u8>, u8)> = Vec::new();
         let mut subdirs = Vec::new();
-        let mut root_entries = is_root.then(Vec::new);
-        for ent in std::fs::read_dir(std_dir).ok()? {
-            let ent = ent.ok()?;
-            let name = ent.file_name();
-            let name_str = name.to_str()?;
-            let ft = ent.file_type().ok()?;
-            if let Some(entries) = root_entries.as_mut() {
-                entries.push((name_str.to_owned(), CachedEntryKind::from_file_type(ft)));
+        if is_root {
+            let snap = read_dir_snapshot_cached(std_dir, cache, now)?;
+            if snap.has_non_utf8 {
+                return None;
             }
-            if !IGNORED_PROJECT_DIR_ENTRIES.contains(&name_str) {
-                rows.push((os_name_bytes(&name), file_type_tag(ft)));
-            }
-            if SKIP_WALK_DIRS.contains(&name_str) {
-                continue;
-            }
-            if static_eligible {
-                if name_str.contains(['\\', '\r', '\n', '\u{2028}', '\u{2029}'])
-                    || !(ft.is_file() || ft.is_dir())
-                {
-                    static_eligible = false;
-                } else if is_root {
-                    let lower = name_str.to_ascii_lowercase();
-                    if lower.starts_with("vitest.workspace.")
-                        || ((lower.starts_with("vitest.config.")
-                            || lower.starts_with("vite.config."))
-                            && !USER_CONFIG_NAMES.contains(&name_str))
+            for (name_str, kind) in &snap.entries {
+                if !IGNORED_PROJECT_DIR_ENTRIES.contains(&name_str.as_str()) {
+                    rows.push((name_str.as_bytes().to_vec(), kind.tag()));
+                }
+                if SKIP_WALK_DIRS.contains(&name_str.as_str()) {
+                    continue;
+                }
+                if static_eligible {
+                    if name_str.contains(['\\', '\r', '\n', '\u{2028}', '\u{2029}'])
+                        || !matches!(kind, CachedEntryKind::File | CachedEntryKind::Dir)
                     {
                         static_eligible = false;
+                    } else {
+                        let lower = name_str.to_ascii_lowercase();
+                        if lower.starts_with("vitest.workspace.")
+                            || ((lower.starts_with("vitest.config.")
+                                || lower.starts_with("vite.config."))
+                                && !USER_CONFIG_NAMES.contains(&name_str.as_str()))
+                        {
+                            static_eligible = false;
+                        }
+                    }
+                }
+                let child = dir.join(name_str);
+                match kind {
+                    CachedEntryKind::Symlink => {
+                        let Ok(tmeta) = std::fs::metadata(child.as_std_path()) else {
+                            return None;
+                        };
+                        if tmeta.is_dir() {
+                            return None;
+                        }
+                    }
+                    CachedEntryKind::Dir => subdirs.push(child),
+                    CachedEntryKind::File if static_eligible => {
+                        if static_files.len() >= MAX_STATIC_WALKED_FILES {
+                            static_eligible = false;
+                            static_files.clear();
+                        } else {
+                            static_files.push(Utf8Path::new(&rel_path).join(name_str));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            root_snap = Some(snap);
+        } else {
+            let lmeta = std::fs::symlink_metadata(std_dir).ok()?;
+            if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
+                return None;
+            }
+            for ent in std::fs::read_dir(std_dir).ok()? {
+                let ent = ent.ok()?;
+                let name = ent.file_name();
+                let name_str = name.to_str()?;
+                let ft = ent.file_type().ok()?;
+                if !IGNORED_PROJECT_DIR_ENTRIES.contains(&name_str) {
+                    rows.push((os_name_bytes(&name), file_type_tag(ft)));
+                }
+                if SKIP_WALK_DIRS.contains(&name_str) {
+                    continue;
+                }
+                if static_eligible
+                    && (name_str.contains(['\\', '\r', '\n', '\u{2028}', '\u{2029}'])
+                        || !(ft.is_file() || ft.is_dir()))
+                {
+                    static_eligible = false;
+                }
+                let child = dir.join(name_str);
+                if ft.is_symlink() {
+                    // Fail closed on symlinked directories (or broken symlinks) inside the project tree.
+                    let Ok(tmeta) = std::fs::metadata(child.as_std_path()) else {
+                        return None;
+                    };
+                    if tmeta.is_dir() {
+                        return None;
+                    }
+                } else if ft.is_dir() {
+                    subdirs.push(child);
+                } else if ft.is_file() && static_eligible {
+                    if static_files.len() >= MAX_STATIC_WALKED_FILES {
+                        static_eligible = false;
+                        static_files.clear();
+                    } else {
+                        static_files.push(Utf8Path::new(&rel_path).join(name_str));
                     }
                 }
             }
-            let child = dir.join(name_str);
-            if ft.is_symlink() {
-                // Fail closed on symlinked directories (or broken symlinks) inside the project tree.
-                let Ok(tmeta) = std::fs::metadata(child.as_std_path()) else {
-                    return None;
-                };
-                if tmeta.is_dir() {
-                    return None;
-                }
-            } else if ft.is_dir() {
-                subdirs.push(child);
-            } else if ft.is_file() && static_eligible {
-                if static_files.len() >= MAX_STATIC_WALKED_FILES {
-                    static_eligible = false;
-                    static_files.clear();
-                } else {
-                    static_files.push(Utf8Path::new(&rel_path).join(name_str));
-                }
-            }
-        }
-        if is_root {
-            let snap = CachedDirEntry {
-                stat: stat_fingerprint_from_meta(&lmeta),
-                entries: root_entries.unwrap_or_default(),
-            };
-            if let Some(c) = cache
-                && let Ok(mut guard) = c.lock()
-            {
-                guard.dirs.insert(std_dir.to_path_buf(), snap.clone());
-            }
-            root_snap = Some(snap);
         }
         let entries_sha256 = dir_rows_digest(b"vitest-dir-v2\0", &mut rows);
         out.push(PortableDirCheck {
@@ -2653,7 +3014,7 @@ fn capture_project_dir_checks_full(
 /// count exceeds `MAX_WALKED_DIRS`.
 #[cfg(test)]
 fn capture_project_dir_checks(project_dir: &Utf8Path) -> Option<Vec<PortableDirCheck>> {
-    capture_project_dir_checks_full(project_dir, None).map(|(dirs, _, _)| dirs)
+    capture_project_dir_checks_full(project_dir, None, None).map(|(dirs, _, _)| dirs)
 }
 
 fn collect_manifest_checks_cached(
@@ -2711,13 +3072,31 @@ fn collect_manifest_checks_cached(
     Some(map.into_iter().collect())
 }
 
+struct SnapshotOpGuard<'a> {
+    adapter: &'a VitestAdapter,
+    env: &'a ChildEnv,
+}
+
+impl Drop for SnapshotOpGuard<'_> {
+    fn drop(&mut self) {
+        let idle = if let Ok(mut guard) = self.adapter.fs_cache.lock() {
+            guard.active_snapshot_ops = guard.active_snapshot_ops.saturating_sub(1);
+            guard.active_snapshot_ops == 0
+        } else {
+            false
+        };
+        if idle {
+            self.adapter.flush_persistent_memos_if_idle(self.env);
+        }
+    }
+}
+
 impl VitestAdapter {
     /// `project_dir` must be absolute (it is canonicalised if possible).
     pub fn new(project_dir: &Utf8Path) -> Self {
         let raw_project_dir = project_dir.to_owned();
-        let project_dir = project_dir
-            .canonicalize_utf8()
-            .unwrap_or_else(|_| project_dir.to_owned());
+        let project_dir =
+            canonicalize_utf8_cached(project_dir).unwrap_or_else(|_| project_dir.to_owned());
         let node = std::env::var_os(NODE_ENV)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "node".into());
@@ -2817,18 +3196,340 @@ impl VitestAdapter {
         stop_root_for(&self.project_dir)
     }
 
+    fn fast_xdg_read_bucket_dirs(&self, env: &ChildEnv, bucket: &str) -> Option<Vec<Utf8PathBuf>> {
+        let synth = self.cache_env_for(env);
+        let eff = synth.as_ref().unwrap_or(env);
+        let xdg_os = env_var_pub(eff, "XDG_CACHE_HOME")?;
+        if xdg_os.is_empty() {
+            return None;
+        }
+        let xdg_pb = PathBuf::from(xdg_os);
+        if !xdg_pb.is_absolute() {
+            return None;
+        }
+        let xdg_root = Utf8PathBuf::from_path_buf(xdg_pb).ok()?;
+        let stop_root = self.cached_stop_root();
+        let mut dirs = Vec::with_capacity(2);
+
+        let vci_dir = xdg_root.join("vci");
+        let bucket_dir = vci_dir.join(bucket);
+        match std::fs::symlink_metadata(&bucket_dir) {
+            Ok(bmeta) if bmeta.file_type().is_dir() => {
+                let canon_xdg = canonicalize_utf8_cached(&xdg_root).ok()?;
+                if is_canonical_inside_clone(
+                    canon_xdg.as_std_path(),
+                    &self.project_dir,
+                    &self.raw_project_dir,
+                    &stop_root,
+                ) {
+                    return None;
+                }
+                match std::fs::symlink_metadata(&vci_dir) {
+                    Ok(meta) if meta.file_type().is_dir() => dirs.push(bucket_dir),
+                    _ => return None,
+                }
+            }
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+
+        if let Some(repo) = self.cached_git_repo() {
+            let git_bucket = repo.common_dir.join("vci").join(bucket);
+            if std::fs::symlink_metadata(&git_bucket)
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false)
+            {
+                dirs.push(git_bucket);
+            }
+        }
+        Some(dirs)
+    }
+
+    fn node_elf_cache_dirs_for_path(
+        &self,
+        env: &ChildEnv,
+        canonical_node: &Path,
+        for_read: bool,
+    ) -> Vec<Utf8PathBuf> {
+        if !cfg!(unix) || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV) {
+            return Vec::new();
+        }
+        let stop_root = self.cached_stop_root();
+        let portable = !is_canonical_inside_clone(
+            canonical_node,
+            &self.project_dir,
+            &self.raw_project_dir,
+            &stop_root,
+        );
+        if for_read
+            && portable
+            && let Some(dirs) = self.fast_xdg_read_bucket_dirs(env, NODE_ELF_CACHE_BUCKET)
+        {
+            return dirs;
+        }
+        self.cache_dirs_for(env, NODE_ELF_CACHE_BUCKET, portable)
+    }
+
+    fn cached_resolve_node_bin_full(
+        &self,
+        env: &ChildEnv,
+        now: Option<(i64, u32)>,
+    ) -> Option<ResolvedNodeBin> {
+        self.node_bin_cache.resolve(&self.node, env, now, |canon| {
+            self.node_elf_cache_dirs_for_path(env, canon, true)
+        })
+    }
+
     fn cached_resolve_node_bin(
         &self,
         env: &ChildEnv,
         now: Option<(i64, u32)>,
         want_file: bool,
-    ) -> Option<ResolvedNodeBin> {
-        let (identity, file, edges) = self.node_bin_cache.resolve(&self.node, env, now)?;
+    ) -> Option<ResolvedNodeBinTuple> {
+        let resolved = self.cached_resolve_node_bin_full(env, now)?;
         if want_file {
-            Some((identity, Some(file), Some(edges)))
+            Some((resolved.identity, resolved.file, resolved.edges))
         } else {
-            Some((identity, None, None))
+            Some((resolved.identity, None, None))
         }
+    }
+
+    fn persist_node_elf_cache(
+        &self,
+        env: &ChildEnv,
+        bin: &NativeBinaryIdentity,
+        now: Option<(i64, u32)>,
+        elf_probed: bool,
+        elf_version: Option<String>,
+    ) {
+        if !cfg!(unix) || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV) {
+            return;
+        }
+        let Some(now_ts) = now else {
+            return;
+        };
+        if !stat_is_stable_for_cache(&bin.stat, now_ts) {
+            return;
+        }
+        let canonical = Path::new(&bin.canonical_path);
+        let dirs = self.node_elf_cache_dirs_for_path(env, canonical, false);
+        if dirs.is_empty() {
+            return;
+        }
+        let key = node_elf_cache_key(canonical);
+        let entry = NodeElfCacheEntry {
+            canonical_path: bin.canonical_path.clone(),
+            stat: bin.stat.clone(),
+            edge_sha256: bin.edge_sha256.clone(),
+            stable_at_write: true,
+            elf_probed,
+            elf_version: elf_version.clone(),
+        };
+        write_checked_cache(&dirs, &key, &entry);
+        self.node_bin_cache.record_elf_probe(
+            &bin.canonical_path,
+            &bin.stat,
+            elf_probed,
+            elf_version,
+        );
+    }
+
+    fn ensure_stat_memo_loaded(&self, env: &ChildEnv) {
+        if !cfg!(unix) || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV) {
+            return;
+        }
+        let Ok(mut guard) = self.fs_cache.lock() else {
+            return;
+        };
+        loop {
+            if guard.stat_memo_loaded {
+                return;
+            }
+            if guard.stat_memo_in_flight {
+                guard.waiters += 1;
+                guard = match self.fs_cache.notify.wait(guard) {
+                    Ok(mut g) => {
+                        g.waiters = g.waiters.saturating_sub(1);
+                        g
+                    }
+                    Err(_) => return,
+                };
+                continue;
+            }
+            guard.stat_memo_in_flight = true;
+            drop(guard);
+            break;
+        }
+        struct StatMemoLoadGuard<'a>(&'a VitestFsCacheSync);
+        impl Drop for StatMemoLoadGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.stat_memo_in_flight = false;
+                    guard.stat_memo_loaded = true;
+                    if guard.waiters > 0 {
+                        self.0.notify.notify_all();
+                    }
+                }
+            }
+        }
+        let _load_guard = StatMemoLoadGuard(&self.fs_cache);
+
+        let dirs = self
+            .fast_xdg_read_bucket_dirs(env, VITEST_STAT_MEMO_BUCKET)
+            .unwrap_or_else(|| self.vitest_xdg_cache_dirs(env, VITEST_STAT_MEMO_BUCKET));
+        if dirs.is_empty() {
+            return;
+        }
+        let key = vitest_stat_memo_key(&self.project_dir);
+        let Some(memo) = read_checked_cache::<VitestProjectStatMemo>(&dirs, &key) else {
+            return;
+        };
+        if let Ok(mut guard) = self.fs_cache.lock() {
+            for (path_str, f) in memo.files {
+                let pb = PathBuf::from(path_str);
+                guard.files.entry(pb).or_insert_with(|| CachedFileEntry {
+                    stat: f.stat,
+                    check: PortableFileCheck::File {
+                        symlink_target: None,
+                        sha256: f.sha256,
+                    },
+                    bytes: f.small_utf8.map(String::into_bytes),
+                });
+            }
+            for (path_str, nm) in memo.node_modules {
+                let pb = PathBuf::from(path_str);
+                guard
+                    .node_modules
+                    .entry(pb)
+                    .or_insert_with(|| CachedNodeModulesEntry {
+                        stat: nm.stat,
+                        digest: nm.digest,
+                        sentinel_mask: nm.sentinel_mask,
+                    });
+            }
+        }
+    }
+
+    fn flush_persistent_memos_if_idle(&self, env: &ChildEnv) {
+        if !cfg!(unix) || probe_cache_disabled(env, VITEST_PROBE_CACHE_ENV) {
+            return;
+        }
+        let Some(now_ts) = current_unix_time() else {
+            return;
+        };
+        let (memo_opt, pending_node_elf) = {
+            let Ok(mut guard) = self.fs_cache.lock() else {
+                return;
+            };
+            if guard.active_snapshot_ops > 0 {
+                return;
+            }
+            let pending_node_elf = guard.pending_node_elf_identity.take();
+            let memo_opt = if guard.stat_memo_dirty {
+                guard.stat_memo_dirty = false;
+                let mut files = BTreeMap::new();
+                for (path, entry) in &guard.files {
+                    if files.len() >= MAX_STAT_MEMO_FILES {
+                        break;
+                    }
+                    if !stat_is_stable_for_cache(&entry.stat, now_ts) {
+                        continue;
+                    }
+                    let PortableFileCheck::File {
+                        symlink_target: None,
+                        sha256,
+                    } = &entry.check
+                    else {
+                        continue;
+                    };
+                    let Some(path_str) = path.to_str() else {
+                        continue;
+                    };
+                    let small_utf8 = entry
+                        .bytes
+                        .as_ref()
+                        .filter(|b| b.len() <= MAX_STAT_MEMO_SMALL_UTF8)
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .map(str::to_owned);
+                    files.insert(
+                        path_str.to_owned(),
+                        VitestStatMemoFileEntry {
+                            stat: entry.stat.clone(),
+                            sha256: sha256.clone(),
+                            small_utf8,
+                        },
+                    );
+                }
+                let mut node_modules = BTreeMap::new();
+                for (path, entry) in &guard.node_modules {
+                    if node_modules.len() >= MAX_STAT_MEMO_NODE_MODULES {
+                        break;
+                    }
+                    if !stat_is_stable_for_cache(&entry.stat, now_ts) {
+                        continue;
+                    }
+                    let Some(path_str) = path.to_str() else {
+                        continue;
+                    };
+                    node_modules.insert(
+                        path_str.to_owned(),
+                        VitestStatMemoNodeModulesEntry {
+                            stat: entry.stat.clone(),
+                            digest: entry.digest.clone(),
+                            sentinel_mask: entry.sentinel_mask,
+                        },
+                    );
+                }
+                if files.is_empty() && node_modules.is_empty() {
+                    None
+                } else {
+                    Some(VitestProjectStatMemo {
+                        files,
+                        node_modules,
+                    })
+                }
+            } else {
+                None
+            };
+            (memo_opt, pending_node_elf)
+        };
+
+        if let Some(memo) = memo_opt {
+            let dirs = self.vitest_xdg_cache_dirs(env, VITEST_STAT_MEMO_BUCKET);
+            if !dirs.is_empty() {
+                let key = vitest_stat_memo_key(&self.project_dir);
+                write_checked_cache(&dirs, &key, &memo);
+            }
+        }
+        if let Some((bin, captured_now)) = pending_node_elf
+            && self
+                .node_bin_cache
+                .needs_identity_persist(&bin.canonical_path, &bin.stat)
+        {
+            self.persist_node_elf_cache(env, &bin, Some(captured_now), false, None);
+        }
+    }
+
+    fn record_pending_node_elf_identity(
+        &self,
+        bin: &NativeBinaryIdentity,
+        now: (i64, u32),
+        from_xdg_hit: bool,
+    ) {
+        if !from_xdg_hit
+            && stat_is_stable_for_cache(&bin.stat, now)
+            && let Ok(mut guard) = self.fs_cache.lock()
+        {
+            guard.pending_node_elf_identity = Some((bin.clone(), now));
+        }
+    }
+
+    fn begin_snapshot_op<'a>(&'a self, env: &'a ChildEnv) -> SnapshotOpGuard<'a> {
+        if let Ok(mut guard) = self.fs_cache.lock() {
+            guard.active_snapshot_ops += 1;
+        }
+        SnapshotOpGuard { adapter: self, env }
     }
 
     fn cached_plugin(&self) -> Result<(Utf8PathBuf, Utf8PathBuf, Utf8PathBuf), AdapterError> {
@@ -2850,7 +3551,7 @@ impl VitestAdapter {
             ));
         }
         let plugin_dir = match &self.js_plugin {
-            Some(p) => p.canonicalize_utf8().unwrap_or_else(|_| p.clone()),
+            Some(p) => canonicalize_utf8_cached(p).unwrap_or_else(|_| p.clone()),
             None => find_js_plugin(&self.project_dir)?,
         };
         let (index, main_preload) = resolve_plugin_modules(&plugin_dir)?;
@@ -2873,22 +3574,57 @@ impl VitestAdapter {
         #[cfg(windows)]
         let local_app_data = env_var_pub(eff, "LOCALAPPDATA");
 
-        if let Ok(guard) = self.fs_cache.lock()
-            && let Some(ref cached) = guard.ext_roots
-            && cached.xdg == xdg
-            && cached.home == home
-        {
+        let matches_cached = |cached: &CachedExternalRoots| -> bool {
             #[cfg(windows)]
             let win_ok = cached.local_app_data == local_app_data;
             #[cfg(not(windows))]
             let win_ok = true;
-            if win_ok {
-                return f(&cached.roots);
+            cached.xdg == xdg && cached.home == home && win_ok
+        };
+
+        let mut claim_in_flight = false;
+        if let Ok(mut guard) = self.fs_cache.lock() {
+            loop {
+                if let Some(ref cached) = guard.ext_roots
+                    && matches_cached(cached)
+                {
+                    return f(&cached.roots);
+                }
+                if guard.ext_roots_in_flight {
+                    guard.waiters += 1;
+                    let Ok(mut next) = self.fs_cache.notify.wait(guard) else {
+                        break;
+                    };
+                    next.waiters = next.waiters.saturating_sub(1);
+                    guard = next;
+                    continue;
+                }
+                guard.ext_roots_in_flight = true;
+                claim_in_flight = true;
+                break;
             }
         }
+        struct ExtRootsInFlight<'a>(&'a VitestFsCacheSync, bool);
+        impl Drop for ExtRootsInFlight<'_> {
+            fn drop(&mut self) {
+                if self.1
+                    && let Ok(mut guard) = self.0.lock()
+                {
+                    guard.ext_roots_in_flight = false;
+                    if guard.waiters > 0 {
+                        self.0.notify.notify_all();
+                    }
+                }
+            }
+        }
+        let _in_flight = ExtRootsInFlight(&self.fs_cache, claim_in_flight);
 
         let git_repo = self.cached_git_repo();
-        let raw_git_repo = self.cached_raw_git_repo();
+        let raw_git_repo = if self.raw_project_dir == self.project_dir {
+            git_repo.clone()
+        } else {
+            self.cached_raw_git_repo()
+        };
         let roots = ExternalCacheRoots::resolve(
             &self.project_dir,
             &self.raw_project_dir,
@@ -3063,6 +3799,7 @@ impl VitestAdapter {
             return None;
         }
         let now = current_unix_time()?;
+        self.ensure_stat_memo_loaded(env);
         // Resolve git root and manifest/package.json checks BEFORE resolving
         // `node`: `list_test_files` runs concurrently and starts with
         // `cached_resolve_node_bin`, so staging the work in opposite order
@@ -3100,11 +3837,16 @@ impl VitestAdapter {
             Some(&self.fs_cache),
             Some(now),
         )?;
-        let (node_bin, node_file, node_edges) =
-            self.cached_resolve_node_bin(env, Some(now), true)?;
-        if !stat_is_stable_for_cache(&node_bin.stat, now) {
+        let resolved_node = self.cached_resolve_node_bin_full(env, Some(now))?;
+        if !stat_is_stable_for_cache(&resolved_node.identity.stat, now) {
             return None;
         }
+        self.record_pending_node_elf_identity(
+            &resolved_node.identity,
+            now,
+            resolved_node.from_xdg_hit,
+        );
+        let node_bin = resolved_node.identity;
         let portable = vitest_pj_portable
             && vite_pj_portable
             && !is_canonical_inside_clone(
@@ -3127,8 +3869,9 @@ impl VitestAdapter {
             key,
             portable,
             node_bin,
-            node_file,
-            node_edges,
+            node_file: resolved_node.file,
+            node_edges: resolved_node.edges,
+            node_cached_elf_version: resolved_node.cached_elf_version,
             vitest_pj_path,
             vitest_pj_bytes,
             vite_pj_path,
@@ -3190,10 +3933,17 @@ impl VitestAdapter {
             return None;
         }
         let now = current_unix_time()?;
-        let (node_bin, _, _) = self.cached_resolve_node_bin(env, Some(now), false)?;
-        if !stat_is_stable_for_cache(&node_bin.stat, now) {
+        let resolved_node = self.cached_resolve_node_bin_full(env, Some(now))?;
+        if !stat_is_stable_for_cache(&resolved_node.identity.stat, now) {
             return None;
         }
+        self.record_pending_node_elf_identity(
+            &resolved_node.identity,
+            now,
+            resolved_node.from_xdg_hit,
+        );
+        self.ensure_stat_memo_loaded(env);
+        let node_bin = resolved_node.identity;
         let stop_root = self.cached_stop_root();
         let project_rel = self
             .project_dir
@@ -3237,7 +3987,7 @@ impl VitestAdapter {
         )?;
         portable &= vite_pj_portable;
         let (dir_checks, root_snap, static_walked_files) =
-            capture_project_dir_checks_full(&self.project_dir, Some(&self.fs_cache))?;
+            capture_project_dir_checks_full(&self.project_dir, Some(&self.fs_cache), Some(now))?;
         let (file_checks, static_user_config) =
             self.capture_list_file_checks(&stop_root, &root_snap, now)?;
         let key = list_cache_key(
@@ -3628,6 +4378,7 @@ impl VitestAdapter {
         known_node_bin: Option<&NativeBinaryIdentity>,
         known_node_file: Option<&std::fs::File>,
         known_node_edges: Option<&ElfFileEdges>,
+        known_cached_elf_version: Option<Option<&str>>,
     ) -> Result<String, AdapterError> {
         let mut cache_ctx = self.node_version_cache_ctx(env, known_node_bin);
         if let Some((ref bin, ref key, ref dirs)) = cache_ctx
@@ -3635,9 +4386,13 @@ impl VitestAdapter {
         {
             return Ok(cached);
         }
-        if let Some((ver, probed_bin)) =
-            self.try_linux_elf_node_version(env, known_node_bin, known_node_file, known_node_edges)
-        {
+        if let Some((ver, probed_bin)) = self.try_linux_elf_node_version(
+            env,
+            known_node_bin,
+            known_node_file,
+            known_node_edges,
+            known_cached_elf_version,
+        ) {
             if let Some((bin, key, dirs)) = cache_ctx
                 .take()
                 .or_else(|| self.node_version_cache_ctx(env, probed_bin.as_ref()))
@@ -3677,6 +4432,7 @@ impl VitestAdapter {
         known_node_bin: Option<&NativeBinaryIdentity>,
         known_node_file: Option<&std::fs::File>,
         known_node_edges: Option<&ElfFileEdges>,
+        known_cached_elf_version: Option<Option<&str>>,
     ) -> Option<(String, Option<NativeBinaryIdentity>)> {
         if !cfg!(target_os = "linux")
             || node_options_non_empty(env)
@@ -3691,24 +4447,43 @@ impl VitestAdapter {
             "vci.adapter.node_elf_probe",
             outcome = vci_core::trace::Empty,
         );
+        let now = current_unix_time();
         let mut owned_bin = None;
         let mut owned_file = None;
         let mut owned_edges = None;
+        let mut cached_elf: Option<Option<String>> =
+            known_cached_elf_version.map(|o| o.map(str::to_owned));
         let bin = match known_node_bin {
             Some(bin) => bin,
             None => {
-                let (b, f, e) = self.cached_resolve_node_bin(env, current_unix_time(), true)?;
-                owned_bin = Some(b);
-                owned_file = f;
-                owned_edges = e;
+                let resolved = self.cached_resolve_node_bin_full(env, now)?;
+                owned_bin = Some(resolved.identity);
+                owned_file = resolved.file;
+                owned_edges = resolved.edges;
+                if cached_elf.is_none() {
+                    cached_elf = resolved.cached_elf_version;
+                }
                 owned_bin.as_ref()?
             }
         };
+        if let Some(hit) = cached_elf {
+            return match hit {
+                Some(ver) => {
+                    vci_core::record!(_s, "outcome", "hit_elf_cache");
+                    Some((ver, owned_bin))
+                }
+                None => {
+                    vci_core::record!(_s, "outcome", "miss_elf_cache");
+                    None
+                }
+            };
+        }
         let edges = known_node_edges.or(owned_edges.as_deref());
         let ver = match known_node_file.or(owned_file.as_deref()) {
             Some(f) => inspect_linux_elf_node_version_file_with_edges(f, edges),
             None => inspect_linux_elf_node_version(Path::new(&bin.canonical_path)),
         };
+        self.persist_node_elf_cache(env, bin, now, true, ver.clone());
         match ver {
             Some(ver) => {
                 vci_core::record!(_s, "outcome", "hit_elf");
@@ -3873,6 +4648,120 @@ fn inspect_linux_elf_node_version_file_with_edges(
     edges: Option<&ElfFileEdges>,
 ) -> Option<String> {
     inspect_linux_elf_node_version_file_with_edges_and_stats(file, edges, None)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_canonical_semver_triplet(ver: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = ver.split('.');
+    let a = parts.next()?;
+    let b = parts.next()?;
+    let c = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let parse_part = |s: &str| -> Option<u32> {
+        if s.is_empty()
+            || (s.len() > 1 && s.starts_with('0'))
+            || !s.bytes().all(|ch| ch.is_ascii_digit())
+        {
+            return None;
+        }
+        s.parse::<u32>().ok()
+    };
+    let major = parse_part(a)?;
+    let minor = parse_part(b)?;
+    let patch = parse_part(c)?;
+    if !(1..=999).contains(&major) || minor > 999 || patch > 999 {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_official_node_release_url(s: &str, is_headers: bool) -> Option<String> {
+    let rest = s.strip_prefix("https://nodejs.org/download/release/v")?;
+    let (v1, tail) = rest.split_once("/node-v")?;
+    let suffix = if is_headers {
+        "-headers.tar.gz"
+    } else {
+        ".tar.gz"
+    };
+    let v2 = tail.strip_suffix(suffix)?;
+    if v1 != v2 {
+        return None;
+    }
+    parse_canonical_semver_triplet(v1)?;
+    Some(v1.to_owned())
+}
+
+/// Detect GCC/libstdc++'s inline SSO construction of `Metadata::Release::name = "node"`
+/// on x86_64 (`movl $"node", disp8(%rdi|%rbx)` paired with `movq $4, (disp8-8)(%reg)`
+/// and `movb $0, (disp8+4)(%reg)` in the same constructor).
+#[cfg(target_os = "linux")]
+fn has_inline_sso_node_name_x86_64(code: &[u8]) -> bool {
+    if code.len() < 7 {
+        return false;
+    }
+    for i in 0..=code.len() - 7 {
+        if code[i] == 0xc7
+            && (code[i + 1] == 0x47 || code[i + 1] == 0x43)
+            && &code[i + 3..i + 7] == b"node"
+        {
+            let modrm = code[i + 1];
+            let disp = code[i + 2] as i8;
+            let (Some(len_disp), Some(nul_disp)) = (disp.checked_sub(8), disp.checked_add(4))
+            else {
+                continue;
+            };
+            let len_pat = [0x48, 0xc7, modrm, len_disp as u8, 0x04, 0x00, 0x00, 0x00];
+            let nul_pat = [0xc6, modrm, nul_disp as u8, 0x00];
+            let win = &code[i.saturating_sub(24)..(i + 32).min(code.len())];
+            let has_len = win.windows(len_pat.len()).any(|w| w == len_pat);
+            let has_nul = win.windows(nul_pat.len()).any(|w| w == nul_pat);
+            if has_len && has_nul {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn verify_release_c1ev_fast_path(
+    rel_code: &[u8],
+    is_x86_64: bool,
+    rel_cstrs: &[&str],
+) -> Option<String> {
+    let mut fast_source_ver: Option<String> = None;
+    let mut fast_headers_ver: Option<String> = None;
+    let mut fast_conflict = false;
+    let mut rel_has_rodata_node_name = false;
+    for &s in rel_cstrs {
+        if s == "node" {
+            rel_has_rodata_node_name = true;
+        } else if let Some(v) = parse_official_node_release_url(s, false) {
+            match &fast_source_ver {
+                None => fast_source_ver = Some(v),
+                Some(prev) if prev == &v => {}
+                Some(_) => fast_conflict = true,
+            }
+        } else if let Some(v) = parse_official_node_release_url(s, true) {
+            match &fast_headers_ver {
+                None => fast_headers_ver = Some(v),
+                Some(prev) if prev == &v => {}
+                Some(_) => fast_conflict = true,
+            }
+        }
+    }
+    let rel_has_inline_node_name = is_x86_64 && has_inline_sso_node_name_x86_64(rel_code);
+    if !fast_conflict
+        && let Some(ver) = fast_source_ver
+        && fast_headers_ver.as_deref() == Some(ver.as_str())
+        && (rel_has_rodata_node_name || rel_has_inline_node_name)
+    {
+        return Some(ver);
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -4741,27 +5630,25 @@ fn inspect_linux_elf_node_version_file_with_edges_and_stats(
             (parse_gnu_hash_header(&hdr, sh_gnuhash.sh_size)?, None)
         };
 
-    // 1. Batch-lookup all 3 required Node symbols in `.gnu.hash`.
-    let [
-        (napi_shndx, napi_vaddr, napi_size),
-        (ver_shndx, ver_vaddr, ver_size),
-        (rel_shndx, rel_vaddr, rel_size),
-    ] = lookup_gnu_hash_funcs_batch(
-        file,
-        edges,
-        sh_gnuhash,
-        gh,
-        small_gnuhash,
-        sh_dynsym,
-        sh_dynstr,
-        sections.len(),
-        [
-            b"napi_get_node_version",
-            b"_ZN4node8Metadata8VersionsC1Ev",
-            b"_ZN4node8Metadata7ReleaseC1Ev",
-        ],
-        &mut stats,
-    )?;
+    fn vaddr_to_ro_off_and_avail(sections: &[Shdr64], vaddr: u64) -> Option<(u64, u64)> {
+        for sh in sections {
+            let is_ro = sh.sh_type != SHT_NOBITS
+                && (sh.sh_flags & SHF_ALLOC) != 0
+                && (sh.sh_flags & SHF_WRITE) == 0
+                && (sh.sh_flags & SHF_EXECINSTR) == 0;
+            if !is_ro || sh.sh_addr == 0 {
+                continue;
+            }
+            let Some(sec_end) = sh.sh_addr.checked_add(sh.sh_size) else {
+                continue;
+            };
+            if vaddr >= sh.sh_addr && vaddr < sec_end {
+                let off = sh.sh_offset.checked_add(vaddr - sh.sh_addr)?;
+                return Some((off, sec_end - vaddr));
+            }
+        }
+        None
+    }
 
     let func_span =
         |shndx: u16, func_vaddr: u64, func_size: u64, max_len: u64| -> Option<(u64, usize)> {
@@ -4782,12 +5669,102 @@ fn inspect_linux_elf_node_version_file_with_edges_and_stats(
             Some((file_off, usize::try_from(take).ok()?))
         };
 
-    // 2. Batch-read `.text` prefixes for all 3 functions (coalesces adjacent
-    //    `Metadata::Release::Release()` and `Metadata::Versions::Versions()`).
+    // 1. Single-symbol fast path: lookup only `_ZN4node8Metadata7ReleaseC1Ev`
+    //    (cuts cold `.gnu.hash`/`.dynsym`/`.dynstr`/`.text`/`.rodata` preads
+    //    by ~65% and evicted-ELF page faults from ~24 down to ~9-10).
+    //    An official Node.js release constructor references:
+    //      - `source_url  == "https://nodejs.org/download/release/v{M}.{m}.{p}/node-v{M}.{m}.{p}.tar.gz"`
+    //      - `headers_url == "https://nodejs.org/download/release/v{M}.{m}.{p}/node-v{M}.{m}.{p}-headers.tar.gz"`
+    //      - `name        == "node"` (`.rodata` `"node\0"` or inline SSO store)
+    //    which jointly prove `NODE_VERSION_IS_RELEASE == 1`, `NODE_TAG == ""`,
+    //    and `NODE_RELEASE == "node"`. If any check is absent (e.g. stripped
+    //    headers URL or non-x86_64 inline SSO), fall back to the full 3-symbol
+    //    verification via `napi_get_node_version` + `Metadata::Versions`.
+    let [(rel_shndx, rel_vaddr, rel_size)] = lookup_gnu_hash_funcs_batch(
+        file,
+        edges,
+        sh_gnuhash,
+        gh,
+        small_gnuhash,
+        sh_dynsym,
+        sh_dynstr,
+        sections.len(),
+        [b"_ZN4node8Metadata7ReleaseC1Ev"],
+        &mut stats,
+    )?;
+
+    let rel_text_span = func_span(rel_shndx, rel_vaddr, rel_size, 512)?;
+    let rel_text_bufs = read_coalesced_file_spans(
+        file,
+        edges,
+        &[rel_text_span],
+        TEXT_COALESCE_MAX_GAP,
+        TEXT_COALESCE_MAX_SPAN,
+        &mut stats,
+    )?;
+    let rel_code = &rel_text_bufs[0];
+    let is_et_exec = e_type == ET_EXEC;
+    let rel_refs = match e_machine {
+        EM_X86_64 => collect_rodata_refs_x86_64(rel_code, rel_vaddr, is_et_exec, &sections),
+        EM_AARCH64 => collect_rodata_refs_aarch64(rel_code, rel_vaddr, &sections),
+        _ => return None,
+    };
+
+    // Longest official release URL (`v999.999.999-headers.tar.gz\0`) is 84 B.
+    const MAX_RELEASE_URL_CSTR: u64 = 88;
+    let mut rel_reqs: Vec<(u64, usize)> = Vec::with_capacity(rel_refs.len());
+    for &addr in &rel_refs {
+        if let Some((off, avail)) = vaddr_to_ro_off_and_avail(&sections, addr) {
+            let take = usize::try_from(avail.min(MAX_RELEASE_URL_CSTR)).ok()?;
+            if take > 0 {
+                rel_reqs.push((off, take));
+            }
+        }
+    }
+    let rel_rodata_bufs = if !rel_reqs.is_empty() {
+        read_coalesced_file_spans(
+            file,
+            edges,
+            &rel_reqs,
+            RODATA_COALESCE_MAX_GAP,
+            RODATA_COALESCE_MAX_SPAN,
+            &mut stats,
+        )?
+    } else {
+        Vec::new()
+    };
+
+    let mut rel_cstrs: Vec<&str> = Vec::with_capacity(rel_rodata_bufs.len());
+    for buf in &rel_rodata_bufs {
+        if let Some(s) = read_cstr_slice(buf, 0) {
+            rel_cstrs.push(s);
+        }
+    }
+    if let Some(ver) = verify_release_c1ev_fast_path(rel_code, e_machine == EM_X86_64, &rel_cstrs) {
+        return Some(ver);
+    }
+
+    // 2. Fallback: batch-lookup `napi_get_node_version` + `Metadata::Versions`
+    //    and cross-verify against `Metadata::Release` (reusing `rel_cstrs`).
+    let [
+        (napi_shndx, napi_vaddr, napi_size),
+        (ver_shndx, ver_vaddr, ver_size),
+    ] = lookup_gnu_hash_funcs_batch(
+        file,
+        edges,
+        sh_gnuhash,
+        gh,
+        small_gnuhash,
+        sh_dynsym,
+        sh_dynstr,
+        sections.len(),
+        [b"napi_get_node_version", b"_ZN4node8Metadata8VersionsC1Ev"],
+        &mut stats,
+    )?;
+
     let text_reqs = [
         func_span(napi_shndx, napi_vaddr, napi_size, 256)?,
         func_span(ver_shndx, ver_vaddr, ver_size, 512)?,
-        func_span(rel_shndx, rel_vaddr, rel_size, 512)?,
     ];
     let text_bufs = read_coalesced_file_spans(
         file,
@@ -4797,10 +5774,9 @@ fn inspect_linux_elf_node_version_file_with_edges_and_stats(
         TEXT_COALESCE_MAX_SPAN,
         &mut stats,
     )?;
-    let (napi_code, ver_code, rel_code) = (&text_bufs[0], &text_bufs[1], &text_bufs[2]);
+    let (napi_code, ver_code) = (&text_bufs[0], &text_bufs[1]);
 
-    // 3. Decode `napi_get_node_version`, `Metadata::Versions`, and `Metadata::Release`.
-    let is_et_exec = e_type == ET_EXEC;
+    // 3. Decode `napi_get_node_version` and `Metadata::Versions`.
     let struct_vaddr = match e_machine {
         EM_X86_64 => extract_napi_struct_vaddr_x86_64(napi_code, napi_vaddr, is_et_exec)?,
         EM_AARCH64 => extract_napi_struct_vaddr_aarch64(napi_code, napi_vaddr)?,
@@ -4809,11 +5785,6 @@ fn inspect_linux_elf_node_version_file_with_edges_and_stats(
     let ver_refs = match e_machine {
         EM_X86_64 => collect_rodata_refs_x86_64(ver_code, ver_vaddr, is_et_exec, &sections),
         EM_AARCH64 => collect_rodata_refs_aarch64(ver_code, ver_vaddr, &sections),
-        _ => return None,
-    };
-    let rel_refs = match e_machine {
-        EM_X86_64 => collect_rodata_refs_x86_64(rel_code, rel_vaddr, is_et_exec, &sections),
-        EM_AARCH64 => collect_rodata_refs_aarch64(rel_code, rel_vaddr, &sections),
         _ => return None,
     };
 
@@ -4852,14 +5823,14 @@ fn inspect_linux_elf_node_version_file_with_edges_and_stats(
     let version = format!("{major}.{minor}.{patch}");
     let expected_url =
         format!("https://nodejs.org/download/release/v{version}/node-v{version}.tar.gz");
+    if !rel_cstrs.iter().any(|&s| s == expected_url) {
+        return None;
+    }
 
-    // 5. Coalesced `.rodata` verification of:
-    //    - `release_ptr == "node\0"`
-    //    - `Versions` referencing `"{M}.{m}.{p}\0"`
-    //    - `Release` referencing official release tarball URL (`NODE_VERSION_IS_RELEASE == 1`, `NODE_TAG == ""`).
+    // 5. Coalesced `.rodata` verification of `release_ptr == "node\0"` and
+    //    `Versions` referencing `"{M}.{m}.{p}\0"`.
     let release_off = vaddr_to_ro_off(&sections, release_ptr, 5)?;
     let ver_need = version.len().checked_add(1)?;
-    let rel_need = expected_url.len().checked_add(1)?;
 
     let ver_offs: Vec<u64> = ver_refs
         .iter()
@@ -4868,32 +5839,12 @@ fn inspect_linux_elf_node_version_file_with_edges_and_stats(
     if ver_offs.is_empty() {
         return None;
     }
-    // Any `Release` ref inside `[release_off .. release_off + 5)` points into
-    // `"node\0"`, which starts with `'n'|'o'|'d'|'e'|'\0'` and can never match
-    // `"https://..."`; skipping it avoids redundant `.rodata` reads.
-    let rel_offs: Vec<u64> = rel_refs
-        .iter()
-        .filter_map(|&addr| vaddr_to_ro_off(&sections, addr, rel_need as u64))
-        .filter(|&off| !(off >= release_off && off < release_off.saturating_add(5)))
-        .collect();
-    if rel_offs.is_empty() {
-        return None;
-    }
 
     let ver_clusters = cluster_rodata_offsets(&ver_offs, RODATA_COALESCE_MAX_GAP);
-    let rel_clusters = cluster_rodata_offsets(&rel_offs, RODATA_COALESCE_MAX_GAP);
-
-    // Batch-read `release_ptr` + first `Versions` cluster + first `Release` cluster.
-    let mut batch_reqs: Vec<(u64, usize)> =
-        Vec::with_capacity(1 + ver_clusters[0].len() + rel_clusters[0].len());
+    let mut batch_reqs: Vec<(u64, usize)> = Vec::with_capacity(1 + ver_clusters[0].len());
     batch_reqs.push((release_off, 5));
-    let ver_start = batch_reqs.len();
     for &off in &ver_clusters[0] {
         batch_reqs.push((off, ver_need));
-    }
-    let rel_start = batch_reqs.len();
-    for &off in &rel_clusters[0] {
-        batch_reqs.push((off, rel_need));
     }
     let batch_bufs = read_coalesced_file_spans(
         file,
@@ -4914,7 +5865,7 @@ fn inspect_linux_elf_node_version_file_with_edges_and_stats(
             && buf[expected.len()] == 0
     };
 
-    let mut ver_ok = batch_bufs[ver_start..rel_start]
+    let mut ver_ok = batch_bufs[1..]
         .iter()
         .any(|b| matches_cstr(b, version.as_bytes()));
     if !ver_ok {
@@ -4935,33 +5886,6 @@ fn inspect_linux_elf_node_version_file_with_edges_and_stats(
         }
     }
     if !ver_ok {
-        return None;
-    }
-
-    let mut rel_ok = batch_bufs[rel_start..]
-        .iter()
-        .any(|b| matches_cstr(b, expected_url.as_bytes()));
-    if !rel_ok {
-        for cluster in &rel_clusters[1..] {
-            let reqs: Vec<(u64, usize)> = cluster.iter().map(|&o| (o, rel_need)).collect();
-            let bufs = read_coalesced_file_spans(
-                file,
-                edges,
-                &reqs,
-                RODATA_COALESCE_MAX_GAP,
-                RODATA_COALESCE_MAX_SPAN,
-                &mut stats,
-            )?;
-            if bufs
-                .iter()
-                .any(|b| matches_cstr(b, expected_url.as_bytes()))
-            {
-                rel_ok = true;
-                break;
-            }
-        }
-    }
-    if !rel_ok {
         return None;
     }
 
@@ -5243,7 +6167,7 @@ mod static_list {
             return false;
         }
         let vite_pj = walk_up_find(root, "node_modules/vite/package.json").or_else(|| {
-            let real = vitest_dir.canonicalize_utf8().ok()?;
+            let real = canonicalize_utf8_cached(vitest_dir).ok()?;
             walk_up_find(&real, "node_modules/vite/package.json")
         });
         let Some(vite_pj) = vite_pj else {
@@ -5422,6 +6346,7 @@ impl Adapter for VitestAdapter {
 
     fn list_test_files(&self, env: &ChildEnv) -> Result<Vec<ListedFile>, AdapterError> {
         let _s = vci_core::span!(info, "vci.adapter.list_test_files", adapter = "vitest");
+        let _op_guard = self.begin_snapshot_op(env);
         let snapshot = self.capture_list_snapshot(env);
         let cache_dirs = snapshot
             .as_ref()
@@ -5507,6 +6432,7 @@ impl Adapter for VitestAdapter {
 
     fn tool_versions_with_env(&self, env: &ChildEnv) -> Result<ToolVersions, AdapterError> {
         let _s = vci_core::span!(info, "vci.adapter.tool_versions", adapter = "vitest");
+        let _op_guard = self.begin_snapshot_op(env);
         let snapshot = self.capture_tools_snapshot(env);
         let cache_dirs = snapshot
             .as_ref()
@@ -5521,6 +6447,10 @@ impl Adapter for VitestAdapter {
             snapshot.as_ref().map(|s| &s.node_bin),
             snapshot.as_ref().and_then(|s| s.node_file.as_deref()),
             snapshot.as_ref().and_then(|s| s.node_edges.as_deref()),
+            snapshot
+                .as_ref()
+                .and_then(|s| s.node_cached_elf_version.as_ref())
+                .map(|o| o.as_deref()),
         )?;
         let runner = if let Some(snap) = snapshot.as_ref()
             && let Some(ref bytes) = snap.vitest_pj_bytes
@@ -5549,7 +6479,7 @@ impl Adapter for VitestAdapter {
                             .ok_or_else(|| AdapterError::NotFound("vitest package.json".into()))?;
                     walk_up_find(&self.project_dir, "node_modules/vite/package.json")
                         .or_else(|| {
-                            let real = vitest_pj.parent()?.canonicalize_utf8().ok()?;
+                            let real = canonicalize_utf8_cached(vitest_pj.parent()?).ok()?;
                             walk_up_find(&real, "node_modules/vite/package.json")
                         })
                         .ok_or_else(|| AdapterError::NotFound("vite package.json".into()))?
@@ -6370,7 +7300,7 @@ mod tests {
                     (VITEST_PROBE_CACHE_ENV.into(), "0".into()),
                 ]);
                 let got_ver = adapter
-                    .resolve_node_version_with_bin(&env_clean, None, None, None)
+                    .resolve_node_version_with_bin(&env_clean, None, None, None, None)
                     .unwrap();
                 assert_eq!(got_ver, expected);
 
@@ -6387,7 +7317,7 @@ mod tests {
                     ]);
                     assert!(
                         adapter
-                            .try_linux_elf_node_version(&env_guard, None, None, None)
+                            .try_linux_elf_node_version(&env_guard, None, None, None, None)
                             .is_none(),
                         "ELF probe must fail closed when {k}={v}"
                     );
@@ -6421,12 +7351,12 @@ mod tests {
             ]);
             assert!(
                 adapter
-                    .try_linux_elf_node_version(&env_shim, None, None, None)
+                    .try_linux_elf_node_version(&env_shim, None, None, None, None)
                     .is_none()
             );
             assert_eq!(
                 adapter
-                    .resolve_node_version_with_bin(&env_shim, None, None, None)
+                    .resolve_node_version_with_bin(&env_shim, None, None, None, None)
                     .unwrap(),
                 "20.99.1-custom"
             );
@@ -6868,14 +7798,86 @@ mod tests {
                 "expected edges to eliminate >=4 pread64s: with={stats_with_edges:?} without={stats_no_edges:?}"
             );
             assert!(
-                stats_with_edges.pread_calls <= 18,
-                "too many pread64s with edges: {stats_with_edges:?}"
+                stats_with_edges.pread_calls <= 8,
+                "too many pread64s with edges (expected <=8 coalesced reads): {stats_with_edges:?}"
             );
             assert!(
-                stats_with_edges.pread_bytes <= 4096,
+                stats_with_edges.pread_bytes <= 1536,
                 "pread64 bytes grew too large (evicted-ELF risk): {stats_with_edges:?}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_elf_release_c1ev_single_symbol_fast_path_and_fail_closed() {
+        // 1. Canonical `.rodata` `"node\0"` + matching `source_url` & `headers_url` -> Some("22.23.4").
+        let rel_rodata = [
+            "node",
+            "https://nodejs.org/download/release/v22.23.4/node-v22.23.4.tar.gz",
+            "https://nodejs.org/download/release/v22.23.4/node-v22.23.4-headers.tar.gz",
+        ];
+        assert_eq!(
+            verify_release_c1ev_fast_path(&[], true, &rel_rodata).as_deref(),
+            Some("22.23.4")
+        );
+
+        // 2. x86_64 GCC/libstdc++ inline SSO `"node"` store (`movl $0x65646f6e`, `movq $4`, `movb $0`)
+        //    with only `source_url` and `headers_url` in `.rodata` -> Some("22.23.4").
+        let mut sso_code = Vec::new();
+        // `movl $0x65646f6e, 0x10(%rbx)` (c7 43 10 6e 6f 64 65)
+        sso_code.extend_from_slice(&[0xc7, 0x43, 0x10, b'n', b'o', b'd', b'e']);
+        // `movq $4, 0x08(%rbx)` (48 c7 43 08 04 00 00 00)
+        sso_code.extend_from_slice(&[0x48, 0xc7, 0x43, 0x08, 0x04, 0x00, 0x00, 0x00]);
+        // `movb $0, 0x14(%rbx)` (c6 43 14 00)
+        sso_code.extend_from_slice(&[0xc6, 0x43, 0x14, 0x00]);
+        assert!(has_inline_sso_node_name_x86_64(&sso_code));
+        let rel_urls_only = [
+            "https://nodejs.org/download/release/v22.23.4/node-v22.23.4.tar.gz",
+            "https://nodejs.org/download/release/v22.23.4/node-v22.23.4-headers.tar.gz",
+        ];
+        assert_eq!(
+            verify_release_c1ev_fast_path(&sso_code, true, &rel_urls_only).as_deref(),
+            Some("22.23.4")
+        );
+        // Non-x86_64 must not interpret x86_64 opcodes as SSO `"node"`.
+        assert_eq!(
+            verify_release_c1ev_fast_path(&sso_code, false, &rel_urls_only),
+            None
+        );
+
+        // 3. Fail-closed: missing `"node"` name (neither `.rodata` nor SSO).
+        assert_eq!(
+            verify_release_c1ev_fast_path(&[], true, &rel_urls_only),
+            None
+        );
+
+        // 4. Fail-closed: mismatched `source_url` vs `headers_url` versions.
+        let rel_mismatch = [
+            "node",
+            "https://nodejs.org/download/release/v22.23.4/node-v22.23.4.tar.gz",
+            "https://nodejs.org/download/release/v22.23.5/node-v22.23.5-headers.tar.gz",
+        ];
+        assert_eq!(
+            verify_release_c1ev_fast_path(&[], true, &rel_mismatch),
+            None
+        );
+
+        // 5. Fail-closed: prerelease / nightly URLs.
+        let rel_pre = [
+            "node",
+            "https://nodejs.org/download/release/v22.23.4-rc.1/node-v22.23.4-rc.1.tar.gz",
+            "https://nodejs.org/download/release/v22.23.4-rc.1/node-v22.23.4-rc.1-headers.tar.gz",
+        ];
+        assert_eq!(verify_release_c1ev_fast_path(&[], true, &rel_pre), None);
+
+        // 6. Fail-closed: fork URL domain or non-node binary name.
+        let rel_fork = [
+            "io.js",
+            "https://example.invalid/download/release/v22.23.4/node-v22.23.4.tar.gz",
+            "https://example.invalid/download/release/v22.23.4/node-v22.23.4-headers.tar.gz",
+        ];
+        assert_eq!(verify_release_c1ev_fast_path(&[], true, &rel_fork), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -7318,5 +8320,267 @@ mod tests {
                 .cwd
                 .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_elf_xdg_cache_hit_invalidation_corrupt_and_bypass() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let project = base.join("proj");
+        let bin_dir = base.join("bin");
+        let xdg = base.join("xdg");
+        let home = base.join("home");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let self_bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let node_path = bin_dir.join("node");
+        std::fs::write(&node_path, &self_bytes).unwrap();
+        std::fs::set_permissions(&node_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env: ChildEnv = Some(vec![
+            ("PATH".into(), OsString::from(bin_dir.as_str())),
+            ("XDG_CACHE_HOME".into(), OsString::from(xdg.as_str())),
+            ("HOME".into(), OsString::from(home.as_str())),
+        ]);
+        let future = (i64::MAX / 2, 0u32);
+
+        // 1. Cold resolve misses XDG, opens binary, computes edges, and persists `node-elf-v1`.
+        let a1 = VitestAdapter::new(&project);
+        let r1 = a1
+            .cached_resolve_node_bin_full(&env, Some(future))
+            .expect("cold resolve");
+        assert!(!r1.from_xdg_hit);
+        assert!(r1.file.is_some() && r1.edges.is_some());
+        assert_eq!(r1.cached_elf_version, None);
+
+        a1.persist_node_elf_cache(
+            &env,
+            &r1.identity,
+            Some(future),
+            true,
+            Some("22.23.4".to_owned()),
+        );
+        let cache_file = xdg.join("vci").join(NODE_ELF_CACHE_BUCKET).join(format!(
+            "{}.json",
+            node_elf_cache_key(node_path.as_std_path())
+        ));
+        assert!(cache_file.exists(), "node-elf-v1 cache file must exist");
+
+        // 2. Fresh adapter hits `node-elf-v1` WITHOUT opening `node` (`file.is_none()`).
+        let a2 = VitestAdapter::new(&project);
+        let r2 = a2
+            .cached_resolve_node_bin_full(&env, Some(future))
+            .expect("warm XDG hit");
+        assert!(r2.from_xdg_hit);
+        assert!(r2.file.is_none() && r2.edges.is_none());
+        assert_eq!(r2.identity, r1.identity);
+        assert_eq!(r2.cached_elf_version, Some(Some("22.23.4".to_owned())));
+
+        // 3. `VCI_VITEST_PROBE_CACHE=0` bypasses `node-elf-v1` and re-opens `node`.
+        let env_bypass: ChildEnv = Some(vec![
+            ("PATH".into(), OsString::from(bin_dir.as_str())),
+            ("XDG_CACHE_HOME".into(), OsString::from(xdg.as_str())),
+            ("HOME".into(), OsString::from(home.as_str())),
+            (VITEST_PROBE_CACHE_ENV.into(), "0".into()),
+        ]);
+        let a_bypass = VitestAdapter::new(&project);
+        let r_bypass = a_bypass
+            .cached_resolve_node_bin_full(&env_bypass, Some(future))
+            .expect("bypass resolve");
+        assert!(!r_bypass.from_xdg_hit);
+        assert!(r_bypass.file.is_some());
+        assert_eq!(r_bypass.cached_elf_version, None);
+
+        // 4. Corrupt `node-elf-v1` JSON falls back cleanly to opening `node`.
+        std::fs::write(&cache_file, "{not valid json").unwrap();
+        let a3 = VitestAdapter::new(&project);
+        let r3 = a3
+            .cached_resolve_node_bin_full(&env, Some(future))
+            .expect("corrupt fallback");
+        assert!(!r3.from_xdg_hit);
+        assert!(r3.file.is_some());
+        assert_eq!(r3.identity, r1.identity);
+
+        // Re-populate valid cache, then mutate `node` binary -> stat invalidates cache.
+        a3.persist_node_elf_cache(
+            &env,
+            &r3.identity,
+            Some(future),
+            true,
+            Some("22.23.4".to_owned()),
+        );
+        let mut mutated = self_bytes;
+        mutated.extend_from_slice(b"MUTATED-NODE-BINARY");
+        std::fs::write(&node_path, &mutated).unwrap();
+        std::fs::set_permissions(&node_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let a4 = VitestAdapter::new(&project);
+        let r4 = a4
+            .cached_resolve_node_bin_full(&env, Some(future))
+            .expect("mutated resolve");
+        assert!(!r4.from_xdg_hit);
+        assert!(r4.file.is_some());
+        assert_ne!(r4.identity.edge_sha256, r1.identity.edge_sha256);
+        assert_eq!(r4.cached_elf_version, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vitest_stat_memo_xdg_cache_hit_invalidation_corrupt_and_bypass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(tmp.path().canonicalize().unwrap()).unwrap();
+        let project = base.join("proj");
+        let xdg = base.join("xdg");
+        let home = base.join("home");
+        std::fs::create_dir_all(project.join("node_modules/vitest")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let pkg_json = project.join("package.json");
+        let lockfile = project.join("package-lock.json");
+        let cfg_file = project.join("vitest.config.ts");
+        std::fs::write(&pkg_json, r#"{"name":"demo","private":true}"#).unwrap();
+        std::fs::write(&lockfile, r#"{"name":"demo","lockfileVersion":3}"#).unwrap();
+        std::fs::write(&cfg_file, "export default { test: {} };\n").unwrap();
+        // Wait past the 20 ms racy-timestamp guard so flush persists entries.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let env: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), OsString::from(xdg.as_str())),
+            ("HOME".into(), OsString::from(home.as_str())),
+        ]);
+        let now = current_unix_time();
+
+        // 1. Cold adapter hashes lockfile, package.json, config, and node_modules, then flushes memo.
+        let a1 = VitestAdapter::new(&project);
+        let nm_dir = project.join("node_modules");
+        let (lock_check_1, _) = capture_portable_file_check_cached(
+            lockfile.as_std_path(),
+            &project,
+            &project,
+            &project,
+            false,
+            false,
+            Some(a1.fs_cache.as_ref()),
+            now,
+        )
+        .unwrap();
+        let (cfg_check_1, cfg_bytes_1) = capture_portable_file_check_cached(
+            cfg_file.as_std_path(),
+            &project,
+            &project,
+            &project,
+            false,
+            true,
+            Some(a1.fs_cache.as_ref()),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg_bytes_1.as_deref(),
+            Some(b"export default { test: {} };\n".as_slice())
+        );
+        let (nm_check_1, _) = capture_node_modules_dir_check_cached(
+            nm_dir.as_std_path(),
+            &project,
+            &project,
+            &project,
+            Some(a1.fs_cache.as_ref()),
+            now,
+        )
+        .unwrap();
+        a1.flush_persistent_memos_if_idle(&env);
+
+        let memo_path = xdg
+            .join("vci")
+            .join(VITEST_STAT_MEMO_BUCKET)
+            .join(format!("{}.json", vitest_stat_memo_key(&project)));
+        assert!(memo_path.exists(), "vitest-stat-memo-v1 file must exist");
+
+        // 2. Fresh adapter loads `vitest-stat-memo-v1` and reuses cached entries on stat match.
+        let a2 = VitestAdapter::new(&project);
+        a2.ensure_stat_memo_loaded(&env);
+        {
+            let guard = a2.fs_cache.lock().unwrap();
+            assert!(guard.files.contains_key(lockfile.as_std_path()));
+            assert!(guard.files.contains_key(cfg_file.as_std_path()));
+            assert!(guard.node_modules.contains_key(nm_dir.as_std_path()));
+        }
+        let (lock_check_2, _) = capture_portable_file_check_cached(
+            lockfile.as_std_path(),
+            &project,
+            &project,
+            &project,
+            false,
+            false,
+            Some(a2.fs_cache.as_ref()),
+            now,
+        )
+        .unwrap();
+        let (cfg_check_2, cfg_bytes_2) = capture_portable_file_check_cached(
+            cfg_file.as_std_path(),
+            &project,
+            &project,
+            &project,
+            false,
+            true,
+            Some(a2.fs_cache.as_ref()),
+            now,
+        )
+        .unwrap();
+        let (nm_check_2, _) = capture_node_modules_dir_check_cached(
+            nm_dir.as_std_path(),
+            &project,
+            &project,
+            &project,
+            Some(a2.fs_cache.as_ref()),
+            now,
+        )
+        .unwrap();
+        assert_eq!(lock_check_2, lock_check_1);
+        assert_eq!(cfg_check_2, cfg_check_1);
+        assert_eq!(cfg_bytes_2, cfg_bytes_1);
+        assert_eq!(nm_check_2, nm_check_1);
+
+        // 3. Mutating `package-lock.json` invalidates its cached digest immediately.
+        std::fs::write(
+            &lockfile,
+            r#"{"name":"demo","lockfileVersion":3,"packages":{"changed":true}}"#,
+        )
+        .unwrap();
+        let (lock_check_mut, _) = capture_portable_file_check_cached(
+            lockfile.as_std_path(),
+            &project,
+            &project,
+            &project,
+            false,
+            false,
+            Some(a2.fs_cache.as_ref()),
+            current_unix_time(),
+        )
+        .unwrap();
+        assert_ne!(lock_check_mut, lock_check_1);
+
+        // 4. `VCI_VITEST_PROBE_CACHE=0` bypasses loading `vitest-stat-memo-v1`.
+        let env_bypass: ChildEnv = Some(vec![
+            ("XDG_CACHE_HOME".into(), OsString::from(xdg.as_str())),
+            ("HOME".into(), OsString::from(home.as_str())),
+            (VITEST_PROBE_CACHE_ENV.into(), "0".into()),
+        ]);
+        let a_bypass = VitestAdapter::new(&project);
+        a_bypass.ensure_stat_memo_loaded(&env_bypass);
+        assert!(a_bypass.fs_cache.lock().unwrap().files.is_empty());
+
+        // 5. Corrupt `vitest-stat-memo-v1` falls back cleanly with empty pre-loaded cache.
+        std::fs::write(&memo_path, "{corrupt json").unwrap();
+        let a_corrupt = VitestAdapter::new(&project);
+        a_corrupt.ensure_stat_memo_loaded(&env);
+        assert!(a_corrupt.fs_cache.lock().unwrap().files.is_empty());
     }
 }
