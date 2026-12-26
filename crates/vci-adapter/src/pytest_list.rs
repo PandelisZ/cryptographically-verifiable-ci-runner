@@ -618,13 +618,12 @@ impl Walker<'_> {
         if self.ignore_glob.iter().any(|g| fnmatch(g, path.as_str())) {
             return true;
         }
-        if is_dir
-            && !self.collect_in_virtualenv
-            && (path.join("pyvenv.cfg").is_file() || path.join("conda-meta/history").is_file())
-        {
+        if is_dir && self.norecursedirs.iter().any(|p| fnmatch_ex(p, path)) {
             return true;
         }
-        is_dir && self.norecursedirs.iter().any(|p| fnmatch_ex(p, path))
+        is_dir
+            && !self.collect_in_virtualenv
+            && (path.join("pyvenv.cfg").is_file() || path.join("conda-meta/history").is_file())
     }
 
     /// `pytest_collect_file` of the python and doctest plugins: does `path`
@@ -1921,5 +1920,23 @@ mod tests {
             err.contains("outside the project dir"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn norecursedirs_short_circuits_before_virtualenv_marker_checks() {
+        let (_t, d) = project(&[
+            ("tests/test_ok.py", T),
+            (".venv/pyvenv.cfg", "home = /usr/bin\n"),
+            (".venv/test_hidden.py", T),
+            ("build/test_build.py", T),
+            ("custom_env/pyvenv.cfg", "home = /usr/bin\n"),
+            ("custom_env/test_venv.py", T),
+        ]);
+        let found: Vec<String> = list(&d, None)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.strip_prefix(&d).unwrap().to_string())
+            .collect();
+        assert_eq!(found, vec!["tests/test_ok.py"]);
     }
 }

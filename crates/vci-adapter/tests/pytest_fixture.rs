@@ -997,3 +997,44 @@ fn pytest_run_precompiles_empty_xdg_despite_shipped_pycache_and_invalidates_fail
         "adding uv.toml must miss previous portable probe cache key fail-closed"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn cold_xdg_single_and_multi_unit_preserve_toolchain_and_attestation_parity() {
+    if !uv_available() {
+        return;
+    }
+    let Some((_tmp, dir)) = copy_fixture() else {
+        return;
+    };
+    let xdg_tmp = tempfile::tempdir().unwrap();
+    let xdg = Utf8PathBuf::from_path_buf(std::fs::canonicalize(xdg_tmp.path()).unwrap()).unwrap();
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            k != "VIRTUAL_ENV"
+                && k != "XDG_CACHE_HOME"
+                && k != "PYTHONPYCACHEPREFIX"
+                && k != "VCI_PYTEST_PRECOMPILE"
+                && k != "VCI_PYTEST_PROBE_CACHE"
+                && k != "VCI_PROBE_CACHE"
+        })
+        .collect();
+    vars.push(("XDG_CACHE_HOME".into(), xdg.clone().into_os_string()));
+    let env = Some(vars);
+
+    let cold_tv = adapter(&dir).tool_versions_with_env(&env).unwrap();
+    let warm_tv = adapter(&dir).tool_versions_with_env(&env).unwrap();
+    assert_eq!(cold_tv, warm_tv);
+
+    let single = adapter(&dir)
+        .run_collect(&["tests/test_a.py".into()], &env)
+        .unwrap();
+    assert_eq!(single.exit_code, Some(0));
+    assert_eq!(single.files.len(), 1);
+
+    let multi = adapter(&dir)
+        .run_collect(&["tests/test_a.py".into(), "tests/test_b.py".into()], &env)
+        .unwrap();
+    assert_eq!(multi.exit_code, Some(0));
+    assert_eq!(multi.files.len(), 2);
+}
