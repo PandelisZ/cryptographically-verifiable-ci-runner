@@ -716,3 +716,98 @@ fn direct_versions_xdg_cache_tamper_rustflags_and_cargo_lock_single_read_parity(
         }
     }
 }
+
+#[test]
+fn cargo_config_walk_and_cargo_home_edits_invalidate_probe_and_path_dedup() {
+    if Command::new("cargo").arg("--version").output().is_err() {
+        eprintln!("SKIPPED: cargo is not installed");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonical(Utf8Path::from_path(tmp.path()).unwrap());
+    let ws = root.join("ws");
+    let xdg = root.join("xdg");
+    let ch = root.join("cargo-home");
+    std::fs::create_dir_all(ws.join("p/src")).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::create_dir_all(&ch).unwrap();
+    std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"p\"]\n").unwrap();
+    std::fs::write(
+        ws.join("p/Cargo.toml"),
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("p/src/lib.rs"), "#[test] fn ok() {}\n").unwrap();
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Duplicate the real PATH entries to exercise CargoBinCache PATH deduplication.
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let dup_path = format!("{orig_path}{sep}{orig_path}");
+
+    let env = base_env(&[
+        ("XDG_CACHE_HOME", xdg.as_str()),
+        ("CARGO_HOME", ch.as_str()),
+        ("PATH", &dup_path),
+    ]);
+
+    // 1. Baseline probe with absent .cargo and absent $CARGO_HOME/config.toml.
+    let v_base = CargoAdapter::new(&ws).tool_versions_with_env(&env).unwrap();
+    assert!(
+        !v_base
+            .rust_cfg
+            .iter()
+            .any(|c| c == "vci_dot_cargo_edit_flag" || c == "vci_cargo_home_edit_flag")
+    );
+
+    // 2. Adding `<ws>/.cargo/config.toml` must immediately invalidate any
+    // memoized absent `.cargo` entry and reflect the new rustflag.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::create_dir_all(ws.join(".cargo")).unwrap();
+    std::fs::write(
+        ws.join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"--cfg\", \"vci_dot_cargo_edit_flag\"]\n",
+    )
+    .unwrap();
+    let v_dot = CargoAdapter::new(&ws).tool_versions_with_env(&env).unwrap();
+    assert!(
+        v_dot
+            .rust_cfg
+            .iter()
+            .any(|c| c == "vci_dot_cargo_edit_flag"),
+        "creating .cargo/config.toml must invalidate absent .cargo cache"
+    );
+
+    // 3. Removing `<ws>/.cargo` and creating `$CARGO_HOME/config.toml` with
+    // `build.rustflags` must invalidate both `.cargo` and `$CARGO_HOME` absence
+    // caches immediately so vci fails closed on the unhashed external rustflags,
+    // and removing `$CARGO_HOME/config.toml` must recover the baseline versions.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::remove_dir_all(ws.join(".cargo")).unwrap();
+    std::fs::write(
+        ch.join("config.toml"),
+        "[build]\nrustflags = [\"--cfg\", \"vci_cargo_home_edit_flag\"]\n",
+    )
+    .unwrap();
+    let err = CargoAdapter::new(&ws)
+        .tool_versions_with_env(&env)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("config.toml") && err.contains("build.rustflags"),
+        "creating $CARGO_HOME/config.toml must invalidate absence cache and fail closed: {err}"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::remove_file(ch.join("config.toml")).unwrap();
+    let v_recovered = CargoAdapter::new(&ws).tool_versions_with_env(&env).unwrap();
+    assert_eq!(v_recovered, v_base);
+}
