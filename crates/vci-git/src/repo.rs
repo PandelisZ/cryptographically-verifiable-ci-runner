@@ -324,7 +324,7 @@ impl Repo {
     /// [`Repo::linked_worktree_common_dir`], asked of git once.
     pub(crate) fn linked_common(&self) -> Option<Utf8PathBuf> {
         self.linked_common
-            .get_or_init(|| self.linked_worktree_common_dir())
+            .get_or_init(|| self.resolve_linked_worktree_common_dir())
             .clone()
     }
 
@@ -332,6 +332,10 @@ impl Repo {
     /// git directory, whose `config` every worktree shares; `None` in the
     /// main worktree (or when git cannot say).
     pub fn linked_worktree_common_dir(&self) -> Option<Utf8PathBuf> {
+        self.linked_common()
+    }
+
+    fn resolve_linked_worktree_common_dir(&self) -> Option<Utf8PathBuf> {
         let canon = |p: &str| {
             Utf8Path::new(p)
                 .canonicalize_utf8()

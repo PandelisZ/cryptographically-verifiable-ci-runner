@@ -4633,7 +4633,7 @@ impl Reader {
             if slot.is_none() {
                 *slot = Some(crate::gix_read::BlobReader::open(&self.root));
             }
-            if let Some(reader) = slot.as_ref().and_then(Option::as_ref)
+            if let Some(reader) = slot.as_mut().and_then(Option::as_mut)
                 && let Some(present) = reader.has_blob(oid)
             {
                 return present;
@@ -9010,6 +9010,9 @@ impl<'a> AttestStore<'a> {
     /// Resolve `user.email` from git config without opening a `git_meta_lib::Session`
     /// (matching `git-meta-lib`'s `git_utils::get_email` default `"unknown"`).
     fn config_email(&self) -> String {
+        if let Some(email) = crate::gix_read::local_config_get(self.repo.root(), "user.email") {
+            return email.unwrap_or_else(|| "unknown".to_owned());
+        }
         self.repo
             .gix_repo()
             .and_then(|r| {
